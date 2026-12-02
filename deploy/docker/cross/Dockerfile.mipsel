@@ -45,6 +45,7 @@ RUN mkdir -p /tmp/build && cd /tmp/build && \
     echo '9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23  zlib-1.3.1.tar.gz' | sha256sum -c - && \
     tar -xzf zlib-1.3.1.tar.gz && cd zlib-1.3.1 && \
     CC="${TARGET_TRIPLE}-gcc" AR="${TARGET_TRIPLE}-ar" RANLIB="${TARGET_TRIPLE}-ranlib" \
+    CFLAGS="-O2 -fPIC" \
     ./configure --prefix=${TOOLCHAIN_DIR} --static && \
     make -j$(nproc) && make install && \
     cd / && rm -rf /tmp/build
@@ -53,7 +54,8 @@ RUN mkdir -p /tmp/build && cd /tmp/build && \
 RUN mkdir -p /tmp/build && cd /tmp/build && \
     curl -fsSL https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz -o zstd-1.5.6.tar.gz && \
     tar -xzf zstd-1.5.6.tar.gz && cd zstd-1.5.6 && \
-    make -j$(nproc) -C lib libzstd.a CC="${TARGET_TRIPLE}-gcc" AR="${TARGET_TRIPLE}-ar" && \
+    make -j$(nproc) -C lib libzstd.a CC="${TARGET_TRIPLE}-gcc" AR="${TARGET_TRIPLE}-ar" \
+      CFLAGS="-O2 -fPIC" && \
     cp lib/libzstd.a ${TOOLCHAIN_DIR}/lib/ && \
     cp lib/zstd.h ${TOOLCHAIN_DIR}/include/ && \
     cp lib/zstd_errors.h ${TOOLCHAIN_DIR}/include/ && \
@@ -83,7 +85,7 @@ RUN mkdir -p /tmp/build && cd /tmp/build && \
       --without-bzlib \
       --with-zlib \
       --with-zstd \
-      CFLAGS="-I${TOOLCHAIN_DIR}/include -O2" \
+      CFLAGS="-I${TOOLCHAIN_DIR}/include -O2 -fPIC" \
       LDFLAGS="-L${TOOLCHAIN_DIR}/lib" && \
     make -C lib -j$(nproc) && \
     make -C libelf -j$(nproc) libelf.a && \
@@ -100,7 +102,7 @@ RUN mkdir -p /tmp/build && cd /tmp/build && \
     make -j$(nproc) libbpf.a \
       CC="${TARGET_TRIPLE}-gcc" \
       AR="${TARGET_TRIPLE}-ar" \
-      EXTRA_CFLAGS="-I${TOOLCHAIN_DIR}/include" \
+      EXTRA_CFLAGS="-I${TOOLCHAIN_DIR}/include -fPIC" \
       BUILD_STATIC_ONLY=1 && \
     cp libbpf.a ${TOOLCHAIN_DIR}/lib/ && \
     make install_headers \
