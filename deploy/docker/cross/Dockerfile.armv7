@@ -22,8 +22,8 @@ RUN mkdir -p /tmp/target-pkgs && cd /tmp/target-pkgs && \
     curl -fsSL https://dl-cdn.alpinelinux.org/alpine/v3.21/main/armhf/elfutils-dev-0.191-r0.apk -o elfutils-dev.apk && \
     curl -fsSL https://dl-cdn.alpinelinux.org/alpine/v3.21/main/armhf/zlib-dev-1.4-r0.apk -o zlib-dev.apk && \
     curl -fsSL https://dl-cdn.alpinelinux.org/alpine/v3.21/main/armhf/zlib-static-1.4-r0.apk -o zlib-static.apk && \
-    curl -fsSL https://dl-cdn.alpinelinux.org/alpine/v3.21/main/armhf/zstd-dev-1.5.6-r2.apk -o zstd-dev.apk && \
-    curl -fsSL https://dl-cdn.alpinelinux.org/alpine/v3.21/main/armhf/zstd-static-1.5.6-r2.apk -o zstd-static.apk && \
+    curl -fsSL https://dl-cdn.alpinelinux.org/alpine/v3.21/main/armhf/zstd-dev-1.6.0-r1.apk -o zstd-dev.apk && \
+    curl -fsSL https://dl-cdn.alpinelinux.org/alpine/v3.21/main/armhf/zstd-static-1.6.0-r1.apk -o zstd-static.apk && \
     curl -fsSL https://dl-cdn.alpinelinux.org/alpine/v3.21/main/armhf/libbpf-dev-1.5.0-r0.apk -o libbpf-dev.apk && \
     for f in *.apk; do \
         tar -xzf "$f" -C /usr/local/arm-linux-musleabi 2>/dev/null || true; \
