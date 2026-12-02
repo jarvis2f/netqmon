@@ -8,10 +8,11 @@ use std::time::Duration;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use futures_util::{SinkExt as _, StreamExt as _};
+#[cfg(feature = "storage-v2")]
 use netqmon_protocol::policy::{
-    PolicyAckStatus, PolicyCapabilities, PolicyCapability, PolicyResult, PolicyResultStatus,
-    PolicyWireFrame,
+    PolicyAckStatus, PolicyCapability, PolicyResult, PolicyResultStatus,
 };
+use netqmon_protocol::policy::{PolicyCapabilities, PolicyWireFrame};
 use netqmon_storage::{ClickHouseConfig, ClickHouseStorage, Storage};
 use tower::ServiceExt;
 
@@ -303,6 +304,7 @@ async fn failed_policy_upgrade_does_not_register_a_session() {
     );
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn policy_mutation_pushes_the_latest_snapshot_and_ack_updates_deployment() {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
@@ -588,6 +590,7 @@ async fn policy_mutation_pushes_the_latest_snapshot_and_ack_updates_deployment()
     server.abort();
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn policy_stream_drops_old_boot_frames_without_closing() {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
@@ -865,6 +868,7 @@ async fn policy_api_checks_gateway_pagination_and_preconditions() {
     assert_eq!(missing_revision.status(), StatusCode::PRECONDITION_REQUIRED);
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn sqlite_client_options_and_validation_use_canonical_mac_addresses() {
     let state = state_with_gateway();
@@ -906,44 +910,6 @@ async fn sqlite_client_options_and_validation_use_canonical_mac_addresses() {
         value["data"]["normalized_spec"]["selectors"]["clients"][0],
         "AA:BB:CC:DD:EE:FF"
     );
-}
-
-#[tokio::test]
-async fn sqlite_policy_named_options_preserve_union_search_and_empty_page_totals() {
-    let state = state_with_gateway();
-    {
-        let inner = state.lock();
-        let connection = inner.storage.sqlite_connection().unwrap();
-        connection.execute_batch(
-            "INSERT INTO flow_sessions(id, gateway_id, ip_version, protocol, client_ip, client_port,
-                remote_ip, remote_port, direction, application_id, category_id, upload_bytes,
-                download_bytes, packets, started_at, last_seen_at, checkpointed_at)
-             VALUES ('flow-1', 'gw-1', 4, 6, x'01020304', 1234, x'05060708', 443, 1,
-                'app-a', 'cat-a', 1, 1, 1, 1, 1, 1);
-             INSERT INTO traffic_application_minute VALUES
-                (1, 'gw-1', 'app-a', 'cat-a', 1, 1, 1, 1),
-                (2, 'gw-1', 'app-b', 'cat-b', 1, 1, 1, 1),
-                (3, 'gw-1', 'unknown', 'unknown', 1, 1, 1, 1);",
-        ).unwrap();
-    }
-    let app = internal_router(state);
-    for (kind, search, page, total, expected) in [
-        ("applications", "", 1, 2, Some("app-a")),
-        ("applications", "APP-B", 1, 1, Some("app-b")),
-        ("categories", "", 1, 2, Some("cat-a")),
-        ("categories", "CAT-B", 1, 1, Some("cat-b")),
-        ("categories", "", 3, 2, None),
-    ] {
-        let response = app.clone().oneshot(request(
-            &format!("/internal/policies/options?gateway_id=gw-1&kind={kind}&q={search}&page={page}&page_size=1"),
-            "GET", Some("valid-session"), Body::empty(),
-        )).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(value["data"]["total"], total);
-        assert_eq!(value["data"]["items"][0]["id"].as_str(), expected);
-    }
 }
 
 #[test]
@@ -1023,6 +989,7 @@ fn serve_clickhouse_request(mut stream: TcpStream) -> std::io::Result<()> {
     stream.write_all(response)
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn client_total_validation_warns_when_agent_capability_is_unknown() {
     let state = state_with_gateway();
@@ -1054,6 +1021,7 @@ async fn client_total_validation_warns_when_agent_capability_is_unknown() {
     );
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn internet_client_limit_validation_warns_when_priority_backend_is_active() {
     use crate::policy::service::SessionIdentity;
@@ -1104,6 +1072,7 @@ async fn internet_client_limit_validation_warns_when_priority_backend_is_active(
     );
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn validate_reports_unsupported_scope_without_writing() {
     let state = state_with_gateway();

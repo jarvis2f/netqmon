@@ -197,8 +197,9 @@ async fn create(
         Ok(spec) => spec,
         Err(response) => return response,
     };
-    let Ok((spec, errors, warnings)) = validate_spec(&state, spec) else {
-        return store_unavailable();
+    let (spec, errors, warnings) = match validate_spec(&state, spec) {
+        Ok(result) => result,
+        Err(error) => return policy_lookup_failure(error),
     };
     if !errors.is_empty() {
         return validation_failure(&errors);
@@ -231,8 +232,9 @@ async fn update(
         Ok(spec) => spec,
         Err(response) => return response,
     };
-    let Ok((spec, errors, warnings)) = validate_spec(&state, spec) else {
-        return store_unavailable();
+    let (spec, errors, warnings) = match validate_spec(&state, spec) {
+        Ok(result) => result,
+        Err(error) => return policy_lookup_failure(error),
     };
     if !errors.is_empty() {
         return validation_failure(&errors);
@@ -379,8 +381,9 @@ async fn validate(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let Ok((spec, errors, warnings)) = validate_spec(&state, request.spec) else {
-        return store_unavailable();
+    let (spec, errors, warnings) = match validate_spec(&state, request.spec) {
+        Ok(result) => result,
+        Err(error) => return policy_lookup_failure(error),
     };
     let valid = errors.is_empty();
     let normalized_spec = valid.then_some(spec);
@@ -524,7 +527,7 @@ async fn options(
             {
                 Ok(true) => {}
                 Ok(false) => return Ok(None),
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             }
         }
         policy_options(
@@ -546,10 +549,7 @@ async fn options(
             "gateway was not found",
             None,
         ),
-        Ok(Err(error)) => {
-            tracing::error!(%error, "policy options lookup failed");
-            store_unavailable()
-        }
+        Ok(Err(error)) => policy_lookup_failure(error),
         Err(error) => {
             tracing::error!(%error, "policy options worker failed");
             store_unavailable()
@@ -564,17 +564,17 @@ fn policy_options(
     search: &str,
     page: u32,
     page_size: u32,
-) -> Result<Value, String> {
+) -> Result<Value, PolicyLookupError> {
     let inner = state.query();
     let gateway = inner.storage.gateway().map_err(|error| error.to_string())?;
     let Some(gateway) = gateway else {
         if kind == "gateways" {
             return Ok(json!({ "items": [], "total": 0, "page": page, "page_size": page_size }));
         }
-        return Err("no gateway is registered".to_owned());
+        return Err("no gateway is registered".to_owned().into());
     };
     if requested_gateway.is_some_and(|requested| requested != gateway.id) {
-        return Err("gateway was not found".to_owned());
+        return Err("gateway was not found".to_owned().into());
     }
     let gateway_id = gateway.id.clone();
     let offset = i64::from(page.saturating_sub(1)) * i64::from(page_size);
@@ -595,16 +595,43 @@ fn policy_options(
     }
 
     let classifier = inner.classifier.clone();
-    let mut result = options_result(&PolicyOptionsQuery {
-        storage: &inner.storage,
-        gateway_id: &gateway_id,
-        kind,
-        search,
-        page,
-        page_size,
-        offset,
-    })?;
-    drop(inner);
+    #[cfg(feature = "storage-v2")]
+    let mut result = if let Some(v2) = &state.v2_queries
+        && matches!(kind, "applications" | "categories")
+    {
+        drop(inner);
+        crate::query_api::store::serve_result(v2, |queries| {
+            queries
+                .policy_named_options(&gateway_id, kind, search, page, page_size)
+                .map_err(PolicyLookupError::from)
+        })?
+    } else {
+        let result = options_result(&PolicyOptionsQuery {
+            storage: &inner.storage,
+            gateway_id: &gateway_id,
+            kind,
+            search,
+            page,
+            page_size,
+            offset,
+        })?;
+        drop(inner);
+        result
+    };
+    #[cfg(not(feature = "storage-v2"))]
+    let mut result = {
+        let result = options_result(&PolicyOptionsQuery {
+            storage: &inner.storage,
+            gateway_id: &gateway_id,
+            kind,
+            search,
+            page,
+            page_size,
+            offset,
+        })?;
+        drop(inner);
+        result
+    };
     if kind == "applications" {
         if let Some(items) = result["items"].as_array_mut() {
             for item in items {
@@ -637,14 +664,20 @@ mod options_concurrency_tests {
         let worker_state = state.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            for kind in ["clients", "applications", "categories"] {
+            let kinds: &[&str] = if cfg!(feature = "storage-v2") {
+                &["clients", "applications", "categories"]
+            } else {
+                &["clients"]
+            };
+            for kind in kinds {
                 let result = policy_options(&worker_state, Some("gw-1"), kind, "", 1, 100);
                 if tx.send(result).is_err() {
                     return;
                 }
             }
         });
-        let results: Vec<_> = (0..3)
+        let expected_count = if cfg!(feature = "storage-v2") { 3 } else { 1 };
+        let results: Vec<_> = (0..expected_count)
             .map(|_| rx.recv_timeout(Duration::from_secs(2)))
             .collect();
         drop(guard);
@@ -666,17 +699,6 @@ struct PolicyOptionsQuery<'a> {
 }
 
 fn options_result(query: &PolicyOptionsQuery<'_>) -> Result<Value, String> {
-    if matches!(query.kind, "applications" | "categories") {
-        if let Some(connection) = query.storage.sqlite_connection() {
-            let (items, total) = sqlite_named_options(connection, query)?;
-            return Ok(json!({
-                "items": items,
-                "page": query.page,
-                "page_size": query.page_size,
-                "total": total,
-            }));
-        }
-    }
     let items = match query.kind {
         "clients" => option_clients(
             query.storage,
@@ -707,57 +729,6 @@ fn options_result(query: &PolicyOptionsQuery<'_>) -> Result<Value, String> {
         "page_size": query.page_size,
         "total": items_total(query.storage, query.gateway_id, query.kind, query.search)?,
     }))
-}
-
-fn sqlite_named_options(
-    connection: &rusqlite::Connection,
-    query: &PolicyOptionsQuery<'_>,
-) -> Result<(Vec<Value>, u64), String> {
-    let (column, predicate) = match query.kind {
-        "applications" => ("application_id", "application_id NOT IN ('unknown', '')"),
-        "categories" => (
-            "category_id",
-            "category_id IS NOT NULL AND category_id != '' AND category_id != 'unknown'",
-        ),
-        _ => return Err("unsupported option kind".to_owned()),
-    };
-    // Materialize the filtered set once: pagination and the total must agree,
-    // including when the requested page is empty.
-    let sql = format!(
-        "WITH ids AS MATERIALIZED (
-            SELECT {column} AS id FROM flow_sessions WHERE gateway_id = ?1 AND {predicate}
-            UNION SELECT {column} AS id FROM traffic_application_minute WHERE gateway_id = ?1 AND {predicate}
-         ), filtered AS MATERIALIZED (
-            SELECT id FROM ids WHERE (?2 = '' OR instr(lower(id), lower(?2)) > 0)
-         ), page AS (
-            SELECT id FROM filtered ORDER BY id LIMIT ?3 OFFSET ?4
-         )
-         SELECT page.id, (SELECT count(*) FROM filtered) FROM (SELECT 1) LEFT JOIN page ON 1 = 1 ORDER BY page.id"
-    );
-    let mut statement = connection
-        .prepare(&sql)
-        .map_err(|error| error.to_string())?;
-    let rows = statement
-        .query_map(
-            params![
-                query.gateway_id,
-                query.search,
-                i64::from(query.page_size),
-                query.offset
-            ],
-            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?)),
-        )
-        .map_err(|error| error.to_string())?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|error| error.to_string())?;
-    let total = rows
-        .first()
-        .map_or(0, |row| u64::try_from(row.1).unwrap_or(0));
-    let items = rows
-        .into_iter()
-        .filter_map(|(id, _)| id.map(|id| json!({ "id": id, "name": id })))
-        .collect();
-    Ok((items, total))
 }
 
 fn option_clients(
@@ -828,41 +799,21 @@ fn option_applications(
     page_size: u32,
     offset: i64,
 ) -> Result<Vec<Value>, String> {
-    let ids = if let Some(connection) = storage.sqlite_connection() {
-        let mut statement = connection
-            .prepare(
-                "SELECT application_id FROM (
-                    SELECT application_id FROM flow_sessions WHERE gateway_id = ?1 AND application_id NOT IN ('unknown', '')
-                    UNION SELECT application_id FROM traffic_application_minute WHERE gateway_id = ?1 AND application_id NOT IN ('unknown', '')
-                 ) WHERE (?2 = '' OR instr(lower(application_id), lower(?2)) > 0)
-                 ORDER BY application_id LIMIT ?3 OFFSET ?4",
-            )
-            .map_err(|error| error.to_string())?;
-        statement
-            .query_map(
-                params![gateway_id, search, i64::from(page_size), offset],
-                |row| row.get::<_, String>(0),
-            )
-            .map_err(|error| error.to_string())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|error| error.to_string())?
-    } else {
-        let clickhouse = storage
-            .clickhouse_storage()
-            .ok_or_else(|| "storage backend unavailable".to_owned())?;
-        let filter = clickhouse_search("application_id", search);
-        clickhouse_rows(clickhouse, &format!(
-            "SELECT application_id FROM (
-                SELECT application_id FROM flow_sessions FINAL WHERE gateway_id = {} AND application_id NOT IN ('unknown', '')
-                UNION DISTINCT SELECT application_id FROM traffic_application_minute FINAL WHERE gateway_id = {} AND application_id NOT IN ('unknown', '')
-             ) WHERE {}
-             ORDER BY application_id LIMIT {} OFFSET {}",
-            clickhouse_literal(gateway_id), clickhouse_literal(gateway_id), filter, page_size, offset
-        ))?
-        .into_iter()
-        .filter_map(|row| row["application_id"].as_str().map(str::to_owned))
-        .collect()
-    };
+    let clickhouse = storage
+        .clickhouse_storage()
+        .ok_or_else(|| "V2 query engine required for SQLite policy options".to_owned())?;
+    let filter = clickhouse_search("application_id", search);
+    let ids: Vec<String> = clickhouse_rows(clickhouse, &format!(
+        "SELECT application_id FROM (
+            SELECT application_id FROM flow_sessions FINAL WHERE gateway_id = {} AND application_id NOT IN ('unknown', '')
+            UNION DISTINCT SELECT application_id FROM traffic_application_minute FINAL WHERE gateway_id = {} AND application_id NOT IN ('unknown', '')
+         ) WHERE {}
+         ORDER BY application_id LIMIT {} OFFSET {}",
+        clickhouse_literal(gateway_id), clickhouse_literal(gateway_id), filter, page_size, offset
+    ))?
+    .into_iter()
+    .filter_map(|row| row["application_id"].as_str().map(str::to_owned))
+    .collect();
     Ok(ids
         .into_iter()
         .map(|id| json!({ "id": id, "name": id }))
@@ -876,40 +827,20 @@ fn option_categories(
     page_size: u32,
     offset: i64,
 ) -> Result<Vec<Value>, String> {
-    let ids = if let Some(connection) = storage.sqlite_connection() {
-        let mut statement = connection
-            .prepare(
-                "SELECT category_id FROM (
-                    SELECT category_id FROM flow_sessions WHERE gateway_id = ?1 AND category_id IS NOT NULL AND category_id != '' AND category_id != 'unknown'
-                    UNION SELECT category_id FROM traffic_application_minute WHERE gateway_id = ?1 AND category_id IS NOT NULL AND category_id != '' AND category_id != 'unknown'
-                 ) WHERE (?2 = '' OR instr(lower(category_id), lower(?2)) > 0)
-                 ORDER BY category_id LIMIT ?3 OFFSET ?4",
-            )
-            .map_err(|error| error.to_string())?;
-        statement
-            .query_map(
-                params![gateway_id, search, i64::from(page_size), offset],
-                |row| row.get::<_, String>(0),
-            )
-            .map_err(|error| error.to_string())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|error| error.to_string())?
-    } else {
-        let clickhouse = storage
-            .clickhouse_storage()
-            .ok_or_else(|| "storage backend unavailable".to_owned())?;
-        let filter = clickhouse_search("category_id", search);
-        clickhouse_rows(clickhouse, &format!(
-            "SELECT category_id FROM (
-                SELECT category_id FROM flow_sessions FINAL WHERE gateway_id = {} AND category_id IS NOT NULL AND category_id != '' AND category_id != 'unknown'
-                UNION DISTINCT SELECT category_id FROM traffic_application_minute FINAL WHERE gateway_id = {} AND category_id IS NOT NULL AND category_id != '' AND category_id != 'unknown'
-             ) WHERE {} ORDER BY category_id LIMIT {} OFFSET {}",
-            clickhouse_literal(gateway_id), clickhouse_literal(gateway_id), filter, page_size, offset
-        ))?
-        .into_iter()
-        .filter_map(|row| row["category_id"].as_str().map(str::to_owned))
-        .collect()
-    };
+    let clickhouse = storage
+        .clickhouse_storage()
+        .ok_or_else(|| "V2 query engine required for SQLite policy options".to_owned())?;
+    let filter = clickhouse_search("category_id", search);
+    let ids: Vec<String> = clickhouse_rows(clickhouse, &format!(
+        "SELECT category_id FROM (
+            SELECT category_id FROM flow_sessions FINAL WHERE gateway_id = {} AND category_id IS NOT NULL AND category_id != '' AND category_id != 'unknown'
+            UNION DISTINCT SELECT category_id FROM traffic_application_minute FINAL WHERE gateway_id = {} AND category_id IS NOT NULL AND category_id != '' AND category_id != 'unknown'
+         ) WHERE {} ORDER BY category_id LIMIT {} OFFSET {}",
+        clickhouse_literal(gateway_id), clickhouse_literal(gateway_id), filter, page_size, offset
+    ))?
+    .into_iter()
+    .filter_map(|row| row["category_id"].as_str().map(str::to_owned))
+    .collect();
     Ok(ids
         .into_iter()
         .map(|id| json!({ "id": id, "name": id }))
@@ -928,24 +859,12 @@ fn items_total(
                 "SELECT COUNT(*) FROM devices WHERE gateway_id = ?1
                  AND (?2 = '' OR instr(lower(hex(mac)), lower(replace(?2, ':', ''))) > 0 OR instr(lower(display_name), lower(?2)) > 0 OR instr(lower(hostname), lower(?2)) > 0)",
                 params![gateway_id, search], |row| row.get(0),
-            ),
-            "applications" => connection.query_row(
-                "SELECT COUNT(*) FROM (
-                    SELECT application_id FROM flow_sessions WHERE gateway_id = ?1 AND application_id NOT IN ('unknown', '')
-                    UNION SELECT application_id FROM traffic_application_minute WHERE gateway_id = ?1 AND application_id NOT IN ('unknown', '')
-                 ) WHERE (?2 = '' OR instr(lower(application_id), lower(?2)) > 0)",
-                params![gateway_id, search], |row| row.get(0),
-            ),
-            "categories" => connection.query_row(
-                "SELECT COUNT(*) FROM (
-                    SELECT category_id FROM flow_sessions WHERE gateway_id = ?1 AND category_id IS NOT NULL AND category_id != '' AND category_id != 'unknown'
-                    UNION SELECT category_id FROM traffic_application_minute WHERE gateway_id = ?1 AND category_id IS NOT NULL AND category_id != '' AND category_id != 'unknown'
-                 ) WHERE (?2 = '' OR instr(lower(category_id), lower(?2)) > 0)",
-                params![gateway_id, search], |row| row.get(0),
-            ),
+            ).map_err(|error| error.to_string())?,
+            "applications" | "categories" => {
+                return Err("V2 query engine required for SQLite policy options".to_owned());
+            }
             _ => return Err("unsupported option kind".to_owned()),
-        }
-        .map_err(|error| error.to_string())?;
+        };
         return Ok(u64::try_from(count).unwrap_or(0));
     }
     let clickhouse = storage
@@ -993,7 +912,10 @@ fn items_total(
         .unwrap_or(0))
 }
 
-fn policy_catalog(state: &CollectorState, spec: &PolicySpecV1) -> Result<KnownSelectors, String> {
+fn policy_catalog(
+    state: &CollectorState,
+    spec: &PolicySpecV1,
+) -> Result<KnownSelectors, PolicyLookupError> {
     let inner = state.lock();
     let registered = inner.storage.gateway().map_err(|error| error.to_string())?;
     let gateway_exists = registered
@@ -1007,11 +929,32 @@ fn policy_catalog(state: &CollectorState, spec: &PolicySpecV1) -> Result<KnownSe
         return Ok(known);
     }
     let classifier = inner.classifier.clone();
-    if let Some(connection) = inner.storage.sqlite_connection() {
-        known = sqlite_selector_catalog(connection, spec)?;
+    #[cfg(feature = "storage-v2")]
+    if let Some(v2) = &state.v2_queries
+        && let Some(connection) = inner.storage.sqlite_connection()
+    {
+        known = sqlite_client_only_selector_catalog(connection, spec)?;
         drop(inner);
+        let (apps, cats) = crate::query_api::store::serve_result(v2, |queries| {
+            queries
+                .policy_known_selectors(
+                    &spec.gateway_id,
+                    &spec.selectors.applications,
+                    &spec.selectors.categories,
+                )
+                .map_err(PolicyLookupError::from)
+        })?;
+        known.applications.extend(apps);
+        known.categories.extend(cats);
         add_application_metadata(&mut known, &classifier, spec);
         return Ok(known);
+    }
+    if inner.storage.sqlite_connection().is_some() {
+        return Err(
+            "V2 query engine required for SQLite policy selector catalog"
+                .to_owned()
+                .into(),
+        );
     }
 
     let clickhouse = inner
@@ -1025,7 +968,8 @@ fn policy_catalog(state: &CollectorState, spec: &PolicySpecV1) -> Result<KnownSe
     Ok(known)
 }
 
-fn sqlite_selector_catalog(
+#[cfg(feature = "storage-v2")]
+fn sqlite_client_only_selector_catalog(
     connection: &rusqlite::Connection,
     spec: &PolicySpecV1,
 ) -> Result<KnownSelectors, String> {
@@ -1033,49 +977,32 @@ fn sqlite_selector_catalog(
         gateway_exists: true,
         ..KnownSelectors::default()
     };
+    if spec.selectors.clients.is_empty() {
+        return Ok(known);
+    }
     let mut clauses = Vec::new();
     let mut values = vec![rusqlite::types::Value::Text(spec.gateway_id.clone())];
-    for (kind, selectors) in [
-        ("client", &spec.selectors.clients),
-        ("application", &spec.selectors.applications),
-        ("category", &spec.selectors.categories),
-    ] {
-        for selector in selectors {
-            let parameter = values.len() + 1;
-            clauses.push(match kind {
-                "client" => format!(
-                    "SELECT 'client' AS kind, ?{parameter} AS selector_id
-                     WHERE EXISTS(SELECT 1 FROM devices WHERE gateway_id = ?1
-                                  AND upper(hex(mac)) = upper(replace(?{parameter}, ':', '')))"
-                ),
-                "application" => format!(
-                    "SELECT 'application' AS kind, ?{parameter} AS selector_id
-                     WHERE EXISTS(SELECT 1 FROM flow_sessions WHERE gateway_id = ?1 AND application_id = ?{parameter})
-                        OR EXISTS(SELECT 1 FROM traffic_application_minute WHERE gateway_id = ?1 AND application_id = ?{parameter})"
-                ),
-                _ => format!(
-                    "SELECT 'category' AS kind, ?{parameter} AS selector_id
-                     WHERE EXISTS(SELECT 1 FROM flow_sessions WHERE gateway_id = ?1 AND category_id = ?{parameter})
-                        OR EXISTS(SELECT 1 FROM traffic_application_minute WHERE gateway_id = ?1 AND category_id = ?{parameter})"
-                ),
-            });
-            values.push(rusqlite::types::Value::Text(selector.clone()));
-        }
+    for selector in &spec.selectors.clients {
+        let parameter = values.len() + 1;
+        clauses.push(format!(
+            "SELECT ?{parameter} AS selector_id
+             WHERE EXISTS(SELECT 1 FROM devices WHERE gateway_id = ?1
+                          AND upper(hex(mac)) = upper(replace(?{parameter}, ':', '')))"
+        ));
+        values.push(rusqlite::types::Value::Text(selector.clone()));
     }
-    if !clauses.is_empty() {
-        let mut statement = connection
-            .prepare(&clauses.join(" UNION ALL "))
-            .map_err(|error| error.to_string())?;
-        let rows = statement
-            .query_map(rusqlite::params_from_iter(values.iter()), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|error| error.to_string())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|error| error.to_string())?;
-        for (kind, selector) in rows {
-            insert_known_selector(&mut known, &kind, selector);
-        }
+    let mut statement = connection
+        .prepare(&clauses.join(" UNION ALL "))
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(|error| error.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())?;
+    for selector in rows {
+        known.clients.insert(selector);
     }
     Ok(known)
 }
@@ -1197,7 +1124,7 @@ fn registered_gateway(state: &CollectorState, gateway_id: &str) -> Result<bool, 
 fn validate_spec(
     state: &CollectorState,
     mut spec: PolicySpecV1,
-) -> Result<(PolicySpecV1, Vec<ValidationIssue>, Vec<String>), String> {
+) -> Result<(PolicySpecV1, Vec<ValidationIssue>, Vec<String>), PolicyLookupError> {
     let structural_errors = normalize_and_validate(&mut spec, None);
     if spec.selectors.clients.len() > 32
         || spec.selectors.applications.len() > 32
@@ -1552,4 +1479,43 @@ fn store_unavailable() -> Response {
         "policy storage is temporarily unavailable",
         None,
     )
+}
+
+#[derive(Debug)]
+enum PolicyLookupError {
+    Storage(String),
+    #[cfg(feature = "storage-v2")]
+    Busy,
+}
+
+impl From<String> for PolicyLookupError {
+    fn from(error: String) -> Self {
+        Self::Storage(error)
+    }
+}
+
+#[cfg(feature = "storage-v2")]
+impl From<netqmon_storage::query::QueryError> for PolicyLookupError {
+    fn from(error: netqmon_storage::query::QueryError) -> Self {
+        match error {
+            netqmon_storage::query::QueryError::Busy => Self::Busy,
+            error => Self::Storage(error.to_string()),
+        }
+    }
+}
+
+fn policy_lookup_failure(error: PolicyLookupError) -> Response {
+    match error {
+        PolicyLookupError::Storage(error) => {
+            tracing::error!(%error, "policy lookup failed");
+            store_unavailable()
+        }
+        #[cfg(feature = "storage-v2")]
+        PolicyLookupError::Busy => crate::query_api::store::with_retry_after(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "query_busy",
+            "V2 query executor is busy",
+            None,
+        )),
+    }
 }

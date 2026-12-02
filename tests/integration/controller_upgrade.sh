@@ -1,46 +1,81 @@
 #!/bin/sh
 set -eu
 
-if ! command -v docker >/dev/null 2>&1; then
-  echo "docker is required" >&2
-  exit 1
-fi
-
-image_old="${NETQMON_UPGRADE_OLD_IMAGE:-ghcr.io/jarvis2f/netqmon:latest}"
+image_old="${NETQMON_UPGRADE_OLD_IMAGE:?set this to the previous V1 image digest or tag}"
 image_new="${NETQMON_UPGRADE_NEW_IMAGE:-netqmon-controller:phase21}"
-volume="${NETQMON_UPGRADE_VOLUME:-netqmon_phase21_upgrade_data}"
-container_old="netqmon-upgrade-old"
-container_new="netqmon-upgrade-new"
-token="${NETQMON_COLLECTOR_ENROLLMENT_TOKEN:-netqmon-upgrade-test-token}"
+old_backend="${NETQMON_UPGRADE_V1_BACKEND:-sqlite}"
+token="netqmon-upgrade-test-token"
+work=$(mktemp -d)
+container="netqmon-upgrade-$(basename "$work")"
+mkdir "$work/v1" "$work/v2"
 
 cleanup() {
-  docker rm -f "$container_old" "$container_new" >/dev/null 2>&1 || true
+  docker rm -f "$container" >/dev/null 2>&1 || true
+  rm -rf "$work"
 }
 trap cleanup EXIT
 
-docker volume create "$volume" >/dev/null
+start_controller() {
+  image=$1
+  data=$2
+  backend=$3
+  docker run -d --name "$container" \
+    -e NETQMON_STORAGE_BACKEND="$backend" \
+    -e NETQMON_COLLECTOR_ENROLLMENT_TOKEN="$token" \
+    -e NETQMON_COLLECTOR_DATABASE_PATH=/data/netqmon.db \
+    -e NETQMON_COLLECTOR_POLICY_DB_PATH=/data/netqmon-policies.db \
+    -v "$data":/data "$image" >/dev/null
+}
 
-cleanup
-docker run -d \
-  --name "$container_old" \
-  -e NETQMON_COLLECTOR_ENROLLMENT_TOKEN="$token" \
-  -e NETQMON_COLLECTOR_DATABASE_PATH=/var/lib/netqmon/netqmon.db \
-  -v "$volume":/var/lib/netqmon \
-  "$image_old" >/dev/null
+wait_for_health() {
+  for _ in $(seq 1 30); do
+    if docker exec "$container" wget -q -O - http://127.0.0.1:8091/internal/health | grep -q '^ok$'; then
+      return 0
+    fi
+    [ "$(docker inspect -f '{{.State.Running}}' "$container")" = true ] || break
+    sleep 1
+  done
+  docker logs "$container" >&2
+  return 1
+}
 
-sleep 5
-docker exec "$container_old" test -f /var/lib/netqmon/netqmon.db
-docker stop "$container_old" >/dev/null
+snapshot() (
+  cd "$1"
+  find . -maxdepth 1 -type f -name 'netqmon.db*' -print0 | sort -z | xargs -0 -r sha256sum
+)
 
-docker run -d \
-  --name "$container_new" \
-  -e NETQMON_COLLECTOR_ENROLLMENT_TOKEN="$token" \
-  -e NETQMON_COLLECTOR_DATABASE_PATH=/data/netqmon.db \
-  -v "$volume":/data \
-  "$image_new" >/dev/null
+start_controller "$image_old" "$work/v1" "$old_backend"
+wait_for_health
+docker stop "$container" >/dev/null
+docker rm "$container" >/dev/null
+test -s "$work/v1/netqmon.db"
+cp -a "$work/v1" "$work/v1-backup"
+snapshot "$work/v1-backup" >"$work/before"
+snapshot "$work/v1" >"$work/current"
+cmp "$work/before" "$work/current"
 
-sleep 8
-docker exec "$container_new" wget -q -O - http://127.0.0.1:8091/internal/health | grep -q '^ok$'
-docker exec "$container_new" test -f /data/netqmon.db
+start_controller "$image_new" "$work/v1" v2
+for _ in $(seq 1 30); do
+  [ "$(docker inspect -f '{{.State.Running}}' "$container")" = true ] || break
+  sleep 1
+done
+test "$(docker inspect -f '{{.State.Running}}' "$container")" = false
+test "$(docker inspect -f '{{.State.ExitCode}}' "$container")" -ne 0
+docker logs "$container" >"$work/refusal.log" 2>&1
+grep -E 'refusing to start storage-v2.*(legacy V1 SQLite database|WAL sidecar)' "$work/refusal.log"
+test ! -e "$work/v1/netqmon.db.v2"
+snapshot "$work/v1" >"$work/current"
+cmp "$work/before" "$work/current"
+docker rm "$container" >/dev/null
 
-echo "controller upgrade smoke test passed"
+start_controller "$image_new" "$work/v2" v2
+wait_for_health
+test -s "$work/v2/netqmon.db"
+test -f "$work/v2/netqmon.db.v2/ingest-seal.json"
+docker stop "$container" >/dev/null
+docker rm "$container" >/dev/null
+
+start_controller "$image_old" "$work/v1" "$old_backend"
+wait_for_health
+
+echo "Verified V1 refusal, original database and backup, V2 cold start, and V1 rollback"

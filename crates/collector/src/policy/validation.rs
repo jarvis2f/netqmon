@@ -243,6 +243,10 @@ fn validate_action(spec: &PolicySpecV1, issues: &mut Vec<ValidationIssue>) {
     }
 }
 
+pub(crate) fn is_named_selector(id: &str) -> bool {
+    !matches!(id, "" | "unknown")
+}
+
 fn validate_ids(
     values: &mut [String],
     max: usize,
@@ -277,7 +281,7 @@ fn validate_ids(
             );
         }
         if let Some(known_values) = known_values
-            && !known_values.contains(value)
+            && (!is_named_selector(value) || !known_values.contains(value))
         {
             issue(
                 issues,

@@ -24,5 +24,8 @@ impl fmt::Display for FlowState {
 pub struct FlowLifecycleEvent {
     pub key: FlowKey,
     pub policy_flow_id: Option<String>,
+    /// Monotonic first-seen clock of the BPF flow, identical to the value
+    /// reported by the flow deltas for the same flow lifetime.
+    pub first_seen_ns: u64,
     pub state: FlowState,
 }

@@ -12,6 +12,7 @@ log_file=${temporary_directory}/collector.log
 mock_log_file=${temporary_directory}/mock-classifierd.log
 database_path=${temporary_directory}/netqmon.db
 classifier_socket=${temporary_directory}/classifierd.sock
+start_ms="$(( $(date +%s) * 1000 ))"
 collector_pid=
 mock_classifier_pid=
 
@@ -42,6 +43,9 @@ for _ in $(seq 1 50); do
 done
 [[ -S "${classifier_socket}" ]] || { cat "${mock_log_file}"; exit 1; }
 
+NETQMON_STORAGE_BACKEND=v2 \
+NETQMON_FLOW_SAMPLE_MATCHING_ENABLED=true \
+NETQMON_COLLECTOR_MAC_DATASET_SOURCE_URL=http://127.0.0.1:1 \
 NETQMON_COLLECTOR_PUBLIC_ADDR=${public_address} \
 NETQMON_COLLECTOR_INTERNAL_ADDR=${internal_address} \
 NETQMON_COLLECTOR_ENROLLMENT_TOKEN=${enrollment_token} \
@@ -71,21 +75,24 @@ if command -v ss >/dev/null 2>&1; then
 elif command -v lsof >/dev/null 2>&1; then
   lsof -nP -iTCP:18091 -sTCP:LISTEN | grep -F "127.0.0.1:18091" >/dev/null
 fi
-if ! "${loadgen}" "${public_address}" "${enrollment_token}" 3 --scenario basic \
-  --boot-id collector-ingestion-smoke; then
+if ! "${loadgen}" "${public_address}" "${enrollment_token}" 3 --scenario basic --verify-replay \
+  --boot-id collector-ingestion-smoke --start-ms "${start_ms}"; then
   cat "${log_file}"
   exit 1
 fi
 
-python3 - "${internal_address}" <<'PY'
+assert_api() {
+python3 - "${internal_address}" "${start_ms}" <<'PY'
 import json
 import sys
 import urllib.request
 
 base = f"http://{sys.argv[1]}"
+minute = int(sys.argv[2]) // 60000 * 60000
+traffic_path = f"/internal/traffic?scope=all&from={minute}&to={minute + 120000}"
 paths = [
     "/internal/overview?limit=10&offset=0",
-    "/internal/traffic?from=0&to=9223372036854775807&limit=10&offset=0",
+    traffic_path,
     "/internal/clients?limit=10&offset=0",
     "/internal/applications?limit=10&offset=0",
     "/internal/domains?limit=10&offset=0",
@@ -97,11 +104,19 @@ for path in paths:
         payload = json.load(response)
         assert payload["schema_version"] == 1, (path, payload)
         assert "data" in payload, (path, payload)
+        if path == traffic_path:
+            points = payload["data"]["points"]
+            assert sum(p["upload_bytes"] + p["download_bytes"] for p in points) == 65700, points
+        if path.startswith("/internal/overview"):
+            assert payload["data"]["gateway"] is not None, payload
 
 with urllib.request.urlopen(base + "/internal/realtime/stream", timeout=2) as response:
     assert response.readline().decode().strip() == "event: snapshot"
     assert response.readline().decode().startswith("data: {")
 PY
+}
+
+assert_api
 
 kill "${collector_pid}"
 wait "${collector_pid}" || true
@@ -113,13 +128,12 @@ import sys
 
 connection = sqlite3.connect(sys.argv[1])
 gateway_count = connection.execute("SELECT COUNT(*) FROM gateways").fetchone()[0]
-traffic_bytes = connection.execute(
-    "SELECT SUM(upload_bytes + download_bytes) FROM traffic_total_minute"
-).fetchone()[0]
 assert gateway_count == 1, gateway_count
-assert traffic_bytes == 65700, traffic_bytes
 PY
 
+NETQMON_STORAGE_BACKEND=v2 \
+NETQMON_FLOW_SAMPLE_MATCHING_ENABLED=true \
+NETQMON_COLLECTOR_MAC_DATASET_SOURCE_URL=http://127.0.0.1:1 \
 NETQMON_COLLECTOR_PUBLIC_ADDR=${public_address} \
 NETQMON_COLLECTOR_INTERNAL_ADDR=${internal_address} \
 NETQMON_COLLECTOR_ENROLLMENT_TOKEN=${enrollment_token} \
@@ -132,7 +146,8 @@ collector_pid=$!
 
 for _ in $(seq 1 50); do
   if curl --fail --silent "http://${public_address}/health" >/dev/null; then
-    echo "Collector restart preserved Gateway and synthetic traffic bytes"
+    assert_api
+    echo "Collector restart and replay preserved Gateway and synthetic traffic bytes"
     exit 0
   fi
   if ! kill -0 "${collector_pid}" 2>/dev/null; then

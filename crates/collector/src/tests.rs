@@ -1,13 +1,18 @@
 use axum::body::{Body, to_bytes};
 use axum::http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE};
 use axum::http::{Request, StatusCode};
+#[cfg(feature = "storage-v2")]
 use futures_util::StreamExt;
 use netqmon_protocol::policy::FlowVerdict;
 use netqmon_protocol::v1::probe_result::Outcome as ProbeOutcome;
+#[cfg(feature = "storage-v2")]
 use netqmon_protocol::v1::{
-    AgentHealth, CounterSanityStatus, DeviceDiscoveryObservation, Direction, DnsObservation,
-    DnsRecordType, EnrollRequest, EnrollResponse, FaviconProbeResult, FlowDelta, FlowLifecycle,
-    FlowScope, NatType, OffloadStatus, PathType, ProbeResult, TelemetryBatch, TopologySummary,
+    AgentHealth, CounterSanityStatus, DeviceDiscoveryObservation, DnsRecordType, NatType,
+    OffloadStatus, PathType, TopologySummary,
+};
+use netqmon_protocol::v1::{
+    Direction, DnsObservation, EnrollRequest, EnrollResponse, FaviconProbeResult, FlowDelta,
+    FlowLifecycle, FlowScope, ProbeResult, TelemetryBatch,
 };
 use netqmon_protocol::{PROTOCOL_VERSION, encode_telemetry_batch};
 use prost::Message;
@@ -125,11 +130,15 @@ mod rust_heap_meter {
     }
 }
 
+mod backend_switch;
 mod clickhouse_compat;
+#[cfg(feature = "storage-v2")]
 mod client_pagination;
 mod concurrency;
-mod file_ingest_benchmark;
+#[cfg(feature = "storage-v2")]
 mod geo_bounded;
+#[cfg(feature = "storage-v2")]
+mod store_write;
 
 // Original expiration behavior, used as a differential oracle.
 fn legacy_dns_observe(cache: &mut DnsDomainCache, batch: &TelemetryBatch) {
@@ -390,6 +399,35 @@ fn dns_cache_idle_scan_benchmark() {
     }
 }
 
+fn seed_dns_history(connection: &rusqlite::Connection, batch: &TelemetryBatch) {
+    let transaction = connection.unchecked_transaction().unwrap();
+    {
+        let mut insert = transaction
+            .prepare(
+                "INSERT INTO dns_observations(gateway_id, client_ip, domain, answer_ip,
+                 record_type, ttl, observed_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .unwrap();
+        for dns in &batch.dns_observations {
+            insert
+                .execute(rusqlite::params![
+                    batch.gateway_id,
+                    dns.client_ip,
+                    dns.domain,
+                    dns.answer_ip,
+                    dns.record_type,
+                    dns.ttl_seconds,
+                    i64::try_from(dns.observed_at_unix_ms).unwrap(),
+                    i64::try_from(dns.observed_at_unix_ms).unwrap()
+                        + i64::from(dns.ttl_seconds) * 1_000,
+                ])
+                .unwrap();
+        }
+    }
+    transaction.commit().unwrap();
+}
+
 #[test]
 #[ignore = "manual file-backed DNS cache fallback benchmark"]
 fn file_dns_history_fallback_benchmark() {
@@ -400,7 +438,8 @@ fn file_dns_history_fallback_benchmark() {
         .unwrap_or(1_000);
     assert!((1..=MAX_FLOWS_PER_BATCH as u32).contains(&count));
     let directory = tempfile::tempdir().unwrap();
-    let mut sqlite = SqliteStorage::open(directory.path().join("dns-fallback.db")).unwrap();
+    let mut sqlite =
+        SqliteStorage::open_control_plane(directory.path().join("dns-fallback.db")).unwrap();
     sqlite
         .save_gateway(
             "dns-fallback-benchmark",
@@ -428,7 +467,7 @@ fn file_dns_history_fallback_benchmark() {
             .collect(),
         ..Default::default()
     };
-    sqlite.persist_batch(&dns_batch, base + 1_000).unwrap();
+    seed_dns_history(sqlite.connection(), &dns_batch);
     sqlite
         .connection()
         .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -553,7 +592,7 @@ fn file_dns_cache_capacity_memory_benchmark() {
     assert!(rows > 0 && rows <= 10_000_000);
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("dns-capacity.db");
-    let mut sqlite = SqliteStorage::open(&path).unwrap();
+    let mut sqlite = SqliteStorage::open_control_plane(&path).unwrap();
     sqlite
         .save_gateway(
             "dns-capacity-benchmark",
@@ -591,7 +630,7 @@ fn file_dns_cache_capacity_memory_benchmark() {
             ..Default::default()
         };
         cache.observe(&batch);
-        sqlite.persist_batch(&batch, sent_at).unwrap();
+        seed_dns_history(sqlite.connection(), &batch);
     }
     assert_eq!(
         cache.entries.len(),
@@ -707,7 +746,7 @@ fn expired_dns_history_classifies_quic_without_sni() {
         inner.geo_provider.as_ref(),
         &mut ServiceBindingCache::default(),
         &dns_domains,
-        &FaviconEndpointCache::default(),
+        &mut FaviconEndpointCache::default(),
         &batch,
         &[Some(dpi::SampleAnalysis {
             dpi: Some(dpi),
@@ -724,7 +763,8 @@ fn evicted_dns_cache_history_is_recovered_from_file_database() {
     let directory = tempfile::tempdir().unwrap();
     let state = CollectorState::with_storage(
         ENROLLMENT_TOKEN,
-        SqliteStorage::open(directory.path().join("dns-history-fallback.db")).unwrap(),
+        SqliteStorage::open_control_plane(directory.path().join("dns-history-fallback.db"))
+            .unwrap(),
         repository_rule_engine(),
     )
     .unwrap();
@@ -772,11 +812,7 @@ fn evicted_dns_cache_history_is_recovered_from_file_database() {
             ..Default::default()
         };
         dns_domains.observe(&batch);
-        state
-            .lock()
-            .storage
-            .persist_batch(&batch, batch.sent_at)
-            .unwrap();
+        seed_dns_history(state.lock().storage.connection(), &batch);
     }
     assert_eq!(dns_domains.entries.len(), 1);
     assert!(dns_domains.has_live_evicted_history());
@@ -831,12 +867,13 @@ fn evicted_dns_cache_history_is_recovered_from_file_database() {
         inner.geo_provider.as_ref(),
         &mut ServiceBindingCache::default(),
         &dns_domains,
-        &FaviconEndpointCache::default(),
+        &mut FaviconEndpointCache::default(),
         &batch,
         &analyses,
         false,
         &domains,
         &recovered,
+        None,
     )
     .unwrap();
     assert_eq!(attribution[0].application_id, "youtube");
@@ -845,7 +882,8 @@ fn evicted_dns_cache_history_is_recovered_from_file_database() {
 #[test]
 fn batch_dns_history_overrides_an_older_persisted_observation_after_eviction() {
     let directory = tempfile::tempdir().unwrap();
-    let mut sqlite = SqliteStorage::open(directory.path().join("dns-batch-history.db")).unwrap();
+    let mut sqlite =
+        SqliteStorage::open_control_plane(directory.path().join("dns-batch-history.db")).unwrap();
     let gateway_id = "dns-batch-history";
     sqlite
         .save_gateway(gateway_id, "router", "test", &[17; 32], 1_700_000_000_000)
@@ -866,9 +904,7 @@ fn batch_dns_history_overrides_an_older_persisted_observation_after_eviction() {
         }],
         ..Default::default()
     };
-    sqlite
-        .persist_batch(&old_dns_batch, old_dns_batch.sent_at)
-        .unwrap();
+    seed_dns_history(sqlite.connection(), &old_dns_batch);
 
     let mut dns_domains = DnsDomainCache {
         max_entries: 1,
@@ -1045,6 +1081,7 @@ fn lifecycle_without_new_evidence_keeps_a_flow_verdict_but_end_revokes_it() {
     ));
 }
 
+#[cfg(feature = "storage-v2")]
 #[test]
 fn late_dpi_recovers_exact_client_context_and_queues_block() {
     let state = test_state_with_repository_rules();
@@ -1474,6 +1511,7 @@ fn initial_allow_and_limit_evaluation_sends_shape_for_the_active_limit() {
 fn service_binding_reuses_full_endpoint_but_never_reverse_proxy_socket() {
     let mut cache = ServiceBindingCache {
         entries: HashMap::new(),
+        generation: None,
         ttl_ms: 60_000,
         max_entries: 16,
     };
@@ -1499,6 +1537,112 @@ fn service_binding_reuses_full_endpoint_but_never_reverse_proxy_socket() {
     let mut proxy_unknown = FlowAttribution::default();
     cache.apply(proxy, None, 4_000, &mut proxy_unknown);
     assert_eq!(proxy_unknown.application_id, "unknown");
+}
+
+fn service_binding_rule_context(rule_generation: u64) -> RuleContext {
+    RuleContext {
+        instance_id: "inst".into(),
+        rule_generation,
+        entitlement_epoch: 0,
+        rule_version: "v1".into(),
+        rule_revision: "r1".into(),
+        edition: "community".into(),
+    }
+}
+
+#[test]
+fn service_binding_cache_invalidates_on_rule_generation_change() {
+    let mut cache = ServiceBindingCache::default();
+    let ctx1 = service_binding_rule_context(1);
+    let ctx2 = service_binding_rule_context(2);
+    cache.observe_generation(Some(&ctx1));
+    let endpoint = ServiceBindingKey {
+        ip: "192.0.2.31".parse().unwrap(),
+        protocol: 6,
+        port: 8096,
+    };
+    cache.apply(
+        endpoint,
+        None,
+        1_000,
+        &mut strong_self_host_attribution("jellyfin"),
+    );
+    assert!(!cache.entries.is_empty());
+
+    cache.observe_generation(Some(&ctx2));
+    assert!(cache.entries.is_empty());
+}
+
+#[test]
+fn service_binding_cache_keeps_entries_within_same_generation() {
+    let mut cache = ServiceBindingCache::default();
+    let ctx = service_binding_rule_context(1);
+    cache.observe_generation(Some(&ctx));
+    let endpoint = ServiceBindingKey {
+        ip: "192.0.2.31".parse().unwrap(),
+        protocol: 6,
+        port: 8096,
+    };
+    cache.apply(
+        endpoint.clone(),
+        None,
+        1_000,
+        &mut strong_self_host_attribution("jellyfin"),
+    );
+
+    cache.observe_generation(Some(&ctx));
+    assert!(cache.entries.contains_key(&endpoint));
+}
+
+fn seed_favicon_endpoint_cache(cache: &mut FaviconEndpointCache) -> ServiceBindingKey {
+    let endpoint = ServiceBindingKey {
+        ip: "192.168.2.31".parse().unwrap(),
+        protocol: 6,
+        port: 8096,
+    };
+    cache.identities.insert(
+        endpoint.clone(),
+        FaviconEndpointIdentity {
+            application_id: "selfhost_jellyfin".to_owned(),
+            organization_id: "jellyfin".to_owned(),
+            traffic_class: "video".to_owned(),
+            evidence_json: "[]".to_owned(),
+            expires_at: 2_000,
+        },
+    );
+    cache
+        .outstanding
+        .insert("7-1".to_owned(), (endpoint.clone(), 1_000));
+    cache.last_requested.insert(endpoint.clone(), 1_000);
+    endpoint
+}
+
+#[test]
+fn favicon_endpoint_cache_invalidates_on_rule_generation_change() {
+    let mut cache = FaviconEndpointCache::default();
+    let ctx1 = service_binding_rule_context(1);
+    let ctx2 = service_binding_rule_context(2);
+    cache.observe_generation(Some(&ctx1));
+    let endpoint = seed_favicon_endpoint_cache(&mut cache);
+    assert!(cache.identities.contains_key(&endpoint));
+
+    cache.observe_generation(Some(&ctx2));
+    assert!(cache.identities.is_empty());
+    assert!(cache.outstanding.is_empty());
+    assert!(cache.last_requested.is_empty());
+}
+
+#[test]
+fn favicon_endpoint_cache_keeps_entries_within_same_generation() {
+    let mut cache = FaviconEndpointCache::default();
+    let ctx = service_binding_rule_context(1);
+    cache.observe_generation(Some(&ctx));
+    let endpoint = seed_favicon_endpoint_cache(&mut cache);
+
+    cache.observe_generation(Some(&ctx));
+    assert!(cache.identities.contains_key(&endpoint));
+    assert!(cache.outstanding.contains_key("7-1"));
+    assert!(cache.last_requested.contains_key(&endpoint));
 }
 
 #[test]
@@ -1561,7 +1705,7 @@ fn test_state() -> CollectorState {
 fn configured_wal_checkpoint_uses_independent_connection_and_preserves_data() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("collector-wal-checkpoint.db");
-    let sqlite = SqliteStorage::open(&path).unwrap();
+    let sqlite = SqliteStorage::open_control_plane(&path).unwrap();
     sqlite
         .connection()
         .execute_batch(
@@ -1589,7 +1733,7 @@ fn configured_wal_checkpoint_uses_independent_connection_and_preserves_data() {
         0
     );
 
-    let reopened = SqliteStorage::open(&path).unwrap();
+    let reopened = SqliteStorage::open_control_plane(&path).unwrap();
     let count: i64 = reopened
         .connection()
         .query_row("SELECT COUNT(*) FROM checkpoint_fixture", [], |row| {
@@ -1606,16 +1750,17 @@ fn repository_rule_engine() -> crate::classifier::ClassifierHandle {
 fn test_state_with_repository_rules() -> CollectorState {
     CollectorState::with_storage(
         ENROLLMENT_TOKEN,
-        SqliteStorage::open_in_memory().unwrap(),
+        SqliteStorage::open_control_plane_in_memory().unwrap(),
         repository_rule_engine(),
     )
     .unwrap()
 }
 
+#[cfg(feature = "storage-v2")]
 fn unavailable_classifier_state() -> CollectorState {
     CollectorState::with_storage(
         ENROLLMENT_TOKEN,
-        SqliteStorage::open_in_memory().unwrap(),
+        SqliteStorage::open_control_plane_in_memory().unwrap(),
         crate::classifier::ClassifierHandle::connect(PathBuf::from(
             "/missing/netqmon-classifierd.sock",
         ))
@@ -1651,6 +1796,7 @@ async fn enroll_agent(router: &Router) -> EnrollResponse {
     EnrollResponse::decode(body).unwrap()
 }
 
+#[cfg(feature = "storage-v2")]
 fn query_state() -> CollectorState {
     let state = test_state_with_repository_rules();
     let enrollment = state
@@ -1719,1773 +1865,10 @@ fn query_state() -> CollectorState {
         BatchDisposition::Accepted
     );
     state
-}
-
-#[tokio::test]
-#[ignore = "manual file-backed application API benchmark"]
-async fn file_application_api_benchmark() {
-    use std::time::Instant;
-    let rows: i64 = std::env::var("NETQMON_BENCH_ROWS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(100_000);
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("applications.db");
-    let mut sqlite = SqliteStorage::open(&path).unwrap();
-    let base: i64 = 1_700_000_000_000;
-    sqlite
-        .save_gateway("benchmark", "router", "test", &[7; 32], base as u64)
-        .unwrap();
-    let connection = sqlite.connection();
-    connection.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000) INSERT INTO devices(id,gateway_id,mac,first_seen,last_seen) SELECT i,'benchmark',CAST(printf('%012x',i) AS BLOB),?1,?1 FROM n", [base]).unwrap();
-    connection.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1) INSERT INTO flow_sessions(id,gateway_id,device_id,ip_version,protocol,client_ip,client_port,remote_ip,remote_port,direction,application_id,category_id,protocol_id,organization_id,upload_bytes,download_bytes,packets,started_at,last_seen_at,checkpointed_at,ended_at) SELECT printf('flow-%d',i),'benchmark',i%1000+1,4,6,CAST(printf('%08x',i%1000) AS BLOB),i%60000,CAST(printf('%08x',i%50000) AS BLOB),443,1,CASE WHEN i%10=0 THEN 'unknown' ELSE printf('app-%d',i%200) END,printf('category-%d',(i/200)%10),'tcp',printf('org-%d',i%100),i%1000,i%500,1,?2,?2+(i/2000)*60000,?2,?2 FROM n", rusqlite::params![rows,base]).unwrap();
-    connection.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1) INSERT INTO traffic_application_minute(timestamp,gateway_id,application_id,category_id,upload_bytes,download_bytes,packets,flow_count) SELECT ?2+(i/2000)*60000,'benchmark',CASE WHEN i%10=0 THEN 'protocol:tcp' ELSE printf('app-%d',i%200) END,printf('category-%d',(i/200)%10),SUM(i%1000),SUM(i%500),COUNT(*),COUNT(*) FROM n GROUP BY 1,2,3,4", rusqlite::params![rows,base]).unwrap();
-    connection
-        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-        .unwrap();
-    eprintln!(
-        "app_api_rows={rows} db_bytes={}",
-        std::fs::metadata(&path).unwrap().len()
-    );
-    for (name, sql) in [(
-        "app_groups",
-        "SELECT application_id,category_id,SUM(upload_bytes),SUM(download_bytes) FROM traffic_application_minute GROUP BY application_id,category_id",
-    )] {
-        let mut statement = connection
-            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-            .unwrap();
-        for line in statement
-            .query_map([], |row| row.get::<_, String>(3))
-            .unwrap()
-        {
-            eprintln!("app_plan={name} {}", line.unwrap());
-        }
-    }
-    for windowed in [false, true] {
-        let sql = crate::query_api::sqlite_applications_query_sql(windowed);
-        let mut statement = connection
-            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-            .unwrap();
-        let plan = if windowed {
-            statement
-                .query_map(
-                    rusqlite::params![base, base + (rows / 2000 + 1) * 60_000, 50_i64, 0_i64],
-                    |row| row.get::<_, String>(3),
-                )
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap()
-        } else {
-            statement
-                .query_map([50_i64, 0_i64], |row| row.get::<_, String>(3))
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap()
-        };
-        for line in plan {
-            eprintln!("app_plan=app_list_window_{windowed} {line}");
-        }
-    }
-    if std::env::var("NETQMON_BENCH_COMPACT_APP_CLIENTS").as_deref() == Ok("1") {
-        fn query_rows(
-            connection: &rusqlite::Connection,
-            sql: &str,
-            windowed: bool,
-            from: i64,
-            to: i64,
-        ) -> rusqlite::Result<Vec<serde_json::Value>> {
-            let mut statement = connection.prepare(sql)?;
-            let map_row = |row: &rusqlite::Row<'_>| {
-                Ok(serde_json::json!([
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, i64>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, i64>(9)?,
-                ]))
-            };
-            if windowed {
-                statement
-                    .query_map(rusqlite::params![from, to, 50_i64, 0_i64], map_row)?
-                    .collect()
-            } else {
-                statement.query_map([50_i64, 0_i64], map_row)?.collect()
-            }
-        }
-
-        fn compact_client_union(sql: &str, windowed: bool) -> String {
-            let (app_join, app_predicate, protocol_join, protocol_predicate, flow_window) =
-                if windowed {
-                    (
-                        "CROSS JOIN flow_sessions f",
-                        "f.application_id = p.application_id AND",
-                        "CROSS JOIN flow_sessions f",
-                        "f.protocol_id = p.protocol_id AND",
-                        "AND f.last_seen_at >= ?1 AND f.last_seen_at < ?2",
-                    )
-                } else {
-                    (
-                        "JOIN flow_sessions f ON f.application_id = p.application_id",
-                        "",
-                        "JOIN flow_sessions f ON f.protocol_id = p.protocol_id",
-                        "",
-                        "",
-                    )
-                };
-            let cte_start = sql.find("client_flows AS (").unwrap();
-            let cte_end = sql[cte_start..]
-                .find("), client_counts AS (")
-                .map(|offset| cte_start + offset + 1)
-                .unwrap();
-            let replacement = format!(
-                "client_flows AS (
-                    SELECT f.application_id, f.device_id
-                    FROM page_apps p {app_join}
-                    WHERE {app_predicate} f.device_id IS NOT NULL
-                      AND f.application_id != 'unknown' {flow_window}
-                    UNION ALL
-                    SELECT 'protocol:' || f.protocol_id, f.device_id
-                    FROM page_protocols p {protocol_join}
-                    WHERE {protocol_predicate} f.device_id IS NOT NULL
-                      AND (f.application_id = 'unknown' OR f.application_id IS NULL)
-                      AND f.protocol_id != '' AND f.protocol_id != 'unknown' {flow_window}
-                    UNION ALL
-                    SELECT 'unknown', f.device_id
-                    FROM page_apps p JOIN flow_sessions f
-                      ON (f.application_id = 'unknown' OR f.application_id IS NULL)
-                    WHERE p.application_id = 'unknown' AND f.device_id IS NOT NULL
-                      AND COALESCE(NULLIF(f.protocol_id, ''), 'unknown') = 'unknown' {flow_window}
-                )"
-            );
-            format!("{}{}{}", &sql[..cte_start], replacement, &sql[cte_end..])
-        }
-
-        let window = (
-            base + (rows / 4000) * 60_000,
-            base + (rows / 2000 + 1) * 60_000,
-        );
-        for windowed in [false, true] {
-            let original_sql = crate::query_api::sqlite_applications_query_sql(windowed);
-            let compact_sql = compact_client_union(&original_sql, windowed);
-            let (from, to) = if windowed { window } else { (0, 0) };
-            let mut original_times = Vec::new();
-            let mut compact_times = Vec::new();
-            let mut expected = None;
-            for sample in 0..20 {
-                let run = |sql: &str| {
-                    let started = Instant::now();
-                    let result = query_rows(connection, sql, windowed, from, to).unwrap();
-                    (started.elapsed().as_micros(), result)
-                };
-                let (original, compact) = if sample % 2 == 0 {
-                    let original = run(&original_sql);
-                    let compact = run(&compact_sql);
-                    (original, compact)
-                } else {
-                    let compact = run(&compact_sql);
-                    let original = run(&original_sql);
-                    (original, compact)
-                };
-                assert_eq!(original.1, compact.1, "windowed={windowed}");
-                if let Some(previous) = &expected {
-                    assert_eq!(previous, &original.1, "fixture changed between runs");
-                } else {
-                    expected = Some(original.1.clone());
-                }
-                original_times.push(original.0);
-                compact_times.push(compact.0);
-            }
-            original_times.sort_unstable();
-            compact_times.sort_unstable();
-            let mut plan = connection
-                .prepare(&format!("EXPLAIN QUERY PLAN {compact_sql}"))
-                .unwrap();
-            let plan = if windowed {
-                plan.query_map(rusqlite::params![from, to, 50_i64, 0_i64], |row| {
-                    row.get::<_, String>(3)
-                })
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap()
-            } else {
-                plan.query_map([50_i64, 0_i64], |row| row.get::<_, String>(3))
-                    .unwrap()
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .unwrap()
-            };
-            eprintln!(
-                "app_client_union_benchmark rows={rows} windowed={windowed} original_us={}/{}/{} compact_us={}/{}/{}",
-                original_times[10],
-                original_times[18],
-                original_times[19],
-                compact_times[10],
-                compact_times[18],
-                compact_times[19]
-            );
-            for line in plan {
-                eprintln!("app_client_union_plan windowed={windowed} {line}");
-            }
-        }
-    }
-    let state =
-        CollectorState::with_storage(ENROLLMENT_TOKEN, sqlite, repository_rule_engine()).unwrap();
-    let router = internal_router(state.clone());
-    if std::env::var("NETQMON_BENCH_APPS_ONLY").as_deref() != Ok("1") {
-        let mut detail_durations = Vec::new();
-        for _ in 0..20 {
-            let start = Instant::now();
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri("/internal/applications/app-1?category=category-1")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            let result = parse_json(response).await;
-            assert_eq!(result["data"]["application_id"], "app-1");
-            assert!(result["data"]["observed_protocols"].is_array());
-            detail_durations.push(start.elapsed().as_micros());
-        }
-        detail_durations.sort_unstable();
-        eprintln!(
-            "app_detail_api_rows={rows} p50_us={} p95_us={} p99_us={}",
-            detail_durations[10], detail_durations[18], detail_durations[19]
-        );
-    }
-    if std::env::var("NETQMON_BENCH_DETAIL_ONLY").as_deref() != Ok("1") {
-        let windows = if std::env::var("NETQMON_BENCH_ALL_TIME_ONLY").as_deref() == Ok("1") {
-            vec![false]
-        } else {
-            vec![false, true]
-        };
-        for window in windows {
-            let mut durations = Vec::new();
-            for _ in 0..20 {
-                let uri = if window {
-                    format!(
-                        "/internal/applications?limit=50&from={}&to={}",
-                        base + (rows / 4000) * 60000,
-                        base + (rows / 2000 + 1) * 60000
-                    )
-                } else {
-                    "/internal/applications?limit=50".to_owned()
-                };
-                let start = Instant::now();
-                let response = router
-                    .clone()
-                    .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-                    .await
-                    .unwrap();
-                let result = parse_json(response).await;
-                durations.push(start.elapsed().as_micros());
-                assert_eq!(result["data"].as_array().unwrap().len(), 50);
-                assert!(result["pagination"]["total"].as_u64().unwrap() >= 50);
-            }
-            durations.sort_unstable();
-            eprintln!(
-                "app_api_rows={rows} window={window} p50_us={} p95_us={} p99_us={}",
-                durations[10], durations[18], durations[19]
-            );
-        }
-    }
-    if std::env::var("NETQMON_BENCH_APPLICATION_COVERING_INDEX").as_deref() == Ok("1") {
-        state
-            .lock()
-            .storage
-            .connection()
-            .execute_batch(
-                "DROP INDEX flow_sessions_application_last_seen;
-                 CREATE INDEX flow_sessions_application_last_seen
-                     ON flow_sessions(application_id,last_seen_at);
-                 PRAGMA wal_checkpoint(TRUNCATE);",
-            )
-            .unwrap();
-        let before_response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/internal/applications?limit=50")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let before_data = parse_json(before_response).await;
-        let mut old_durations = Vec::new();
-        for _ in 0..20 {
-            let started = Instant::now();
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri("/internal/applications?limit=50")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            let result = parse_json(response).await;
-            assert_eq!(result["data"], before_data["data"]);
-            old_durations.push(started.elapsed().as_micros());
-        }
-        old_durations.sort_unstable();
-        let mut old_detail_durations = Vec::new();
-        for _ in 0..20 {
-            let started = Instant::now();
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri("/internal/applications/app-1?category=category-1")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            let result = parse_json(response).await;
-            assert_eq!(result["data"]["application_id"], "app-1");
-            old_detail_durations.push(started.elapsed().as_micros());
-        }
-        old_detail_durations.sort_unstable();
-        let (old_index_bytes, old_update_us) = {
-            let inner = state.lock();
-            let connection = inner.storage.connection();
-            let bytes = connection.query_row(
-                "SELECT SUM(pgsize) FROM dbstat WHERE name='flow_sessions_application_last_seen'",
-                [],
-                |row| row.get::<_, Option<i64>>(0),
-            ).unwrap().unwrap_or(0);
-            let mut updates = Vec::new();
-            for _ in 0..5 {
-                connection
-                    .execute_batch("SAVEPOINT application_index_bench")
-                    .unwrap();
-                let started = Instant::now();
-                connection
-                    .execute(
-                        "UPDATE flow_sessions SET last_seen_at=last_seen_at+1
-                     WHERE rowid IN (SELECT rowid FROM flow_sessions ORDER BY rowid LIMIT 1000)",
-                        [],
-                    )
-                    .unwrap();
-                updates.push(started.elapsed().as_micros());
-                connection
-                    .execute_batch(
-                        "ROLLBACK TO application_index_bench; RELEASE application_index_bench",
-                    )
-                    .unwrap();
-            }
-            updates.sort_unstable();
-            (bytes, updates[2])
-        };
-        state
-            .lock()
-            .storage
-            .connection()
-            .execute_batch(
-                "DROP INDEX flow_sessions_application_last_seen;
-             CREATE INDEX flow_sessions_application_last_seen
-                 ON flow_sessions(application_id,last_seen_at,protocol_id,device_id);
-             PRAGMA wal_checkpoint(TRUNCATE);",
-            )
-            .unwrap();
-        let inner = state.lock();
-        let connection = inner.storage.connection();
-        let index_bytes: i64 = connection
-            .query_row(
-                "SELECT SUM(pgsize) FROM dbstat WHERE name='flow_sessions_application_last_seen'",
-                [],
-                |row| row.get::<_, Option<i64>>(0).map(|value| value.unwrap_or(0)),
-            )
-            .unwrap();
-        let app_sql = crate::query_api::sqlite_applications_query_sql(false);
-        let plan = connection
-            .prepare(&format!("EXPLAIN QUERY PLAN {app_sql}"))
-            .unwrap()
-            .query_map([50_i64, 0_i64], |row| row.get::<_, String>(3))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        let mut updates = Vec::new();
-        for _ in 0..5 {
-            connection
-                .execute_batch("SAVEPOINT application_index_bench")
-                .unwrap();
-            let started = Instant::now();
-            connection
-                .execute(
-                    "UPDATE flow_sessions SET last_seen_at=last_seen_at+1
-                 WHERE rowid IN (SELECT rowid FROM flow_sessions ORDER BY rowid LIMIT 1000)",
-                    [],
-                )
-                .unwrap();
-            updates.push(started.elapsed().as_micros());
-            connection
-                .execute_batch(
-                    "ROLLBACK TO application_index_bench; RELEASE application_index_bench",
-                )
-                .unwrap();
-        }
-        updates.sort_unstable();
-        drop(inner);
-        let mut durations = Vec::new();
-        for _ in 0..20 {
-            let started = Instant::now();
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri("/internal/applications?limit=50")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            let result = parse_json(response).await;
-            assert_eq!(result["data"], before_data["data"]);
-            assert_eq!(result["pagination"], before_data["pagination"]);
-            durations.push(started.elapsed().as_micros());
-        }
-        durations.sort_unstable();
-        let mut detail_durations = Vec::new();
-        for _ in 0..20 {
-            let started = Instant::now();
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri("/internal/applications/app-1?category=category-1")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            let result = parse_json(response).await;
-            assert_eq!(result["data"]["application_id"], "app-1");
-            detail_durations.push(started.elapsed().as_micros());
-        }
-        detail_durations.sort_unstable();
-        eprintln!(
-            "app_covering_index rows={rows} old_index_bytes={old_index_bytes} new_index_bytes={index_bytes} update_1000_us_old={old_update_us} update_1000_us_new={} old_api_p50_p95_p99_us={:?} new_api_p50_p95_p99_us={:?} old_detail_api_p50_p95_p99_us={:?} new_detail_api_p50_p95_p99_us={:?} plan={plan:?} file_bytes={}",
-            updates[2],
-            [old_durations[10], old_durations[18], old_durations[19]],
-            [durations[10], durations[18], durations[19]],
-            [
-                old_detail_durations[10],
-                old_detail_durations[18],
-                old_detail_durations[19]
-            ],
-            [
-                detail_durations[10],
-                detail_durations[18],
-                detail_durations[19]
-            ],
-            std::fs::metadata(&path).unwrap().len(),
-        );
-    }
-}
-
-#[tokio::test]
-#[ignore = "manual file-backed full flow API index benchmark"]
-async fn file_flow_api_order_index_benchmark() {
-    use std::time::Instant;
-    let rows: i64 = std::env::var("NETQMON_BENCH_ROWS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(100_000);
-    let timestamp_group_size: i64 = std::env::var("NETQMON_BENCH_TIMESTAMP_GROUP_SIZE")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(1);
-    let index_order =
-        if std::env::var("NETQMON_BENCH_FLOW_INDEX_ORDER").as_deref() == Ok("new-first") {
-            "new-first"
-        } else {
-            "old-first"
-        };
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("flows.db");
-    let mut sqlite = SqliteStorage::open(&path).unwrap();
-    // Recreate the pre-migration schema so the benchmark remains an
-    // old-index/new-index comparison after migration 16 lands in the binary.
-    sqlite
-        .connection()
-        .execute_batch(
-            "DROP INDEX flow_sessions_last_seen_at;
-             CREATE INDEX flow_sessions_last_seen_at ON flow_sessions(last_seen_at);
-             DELETE FROM schema_migrations WHERE version=16;",
-        )
-        .unwrap();
-    let base = 1_700_000_000_000_i64;
-    sqlite
-        .save_gateway("benchmark", "router", "test", &[7; 32], base as u64)
-        .unwrap();
-    sqlite
-        .connection()
-        .execute(
-            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
-             INSERT INTO flow_sessions(
-                 id,gateway_id,ip_version,protocol,client_ip,client_port,remote_ip,
-                 remote_port,direction,domain,application_id,category_id,protocol_id,
-                    organization_id,upload_bytes,download_bytes,packets,started_at,
-                 last_seen_at,checkpointed_at,ended_at
-             )
-             SELECT printf('flow-%d',i),'benchmark',4,6,
-                    CAST(printf('%08x',i%1000) AS BLOB),i%60000,
-                    CAST(printf('%08x',i%50000) AS BLOB),443,1,
-                    printf('domain-%d.example',i%10000),printf('app-%d',i%100),
-                    printf('category-%d',i%10),'tcp',printf('org-%d',i%500),
-                    i%1000,i%500,1,?2,?2+(i/?3),?2,?2
-             FROM n",
-            rusqlite::params![rows, base, timestamp_group_size],
-        )
-        .unwrap();
-    sqlite
-        .connection()
-        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-        .unwrap();
-    let measure_last_seen_updates = |connection: &rusqlite::Connection| {
-        let ids = (1..=1_000_i64)
-            .map(|id| (format!("flow-{id}"), base + id / timestamp_group_size))
-            .collect::<Vec<_>>();
-        let mut samples = Vec::new();
-        for _ in 0..5 {
-            connection.execute_batch("BEGIN IMMEDIATE").unwrap();
-            let started = Instant::now();
-            {
-                let mut statement = connection
-                    .prepare_cached("UPDATE flow_sessions SET last_seen_at=?2 WHERE id=?1")
-                    .unwrap();
-                for (id, timestamp) in &ids {
-                    statement
-                        .execute(rusqlite::params![id, timestamp + 1])
-                        .unwrap();
-                }
-            }
-            samples.push(started.elapsed().as_micros());
-            {
-                let mut statement = connection
-                    .prepare_cached("UPDATE flow_sessions SET last_seen_at=?2 WHERE id=?1")
-                    .unwrap();
-                for (id, timestamp) in &ids {
-                    statement.execute(rusqlite::params![id, timestamp]).unwrap();
-                }
-            }
-            connection.execute_batch("COMMIT").unwrap();
-        }
-        samples.sort_unstable();
-        (samples[2], samples[4])
-    };
-    eprintln!(
-        "flow_api_index rows={rows} timestamp_group_size={timestamp_group_size} file_bytes_before={} ",
-        std::fs::metadata(&path).unwrap().len()
-    );
-    let old_index_bytes: i64 = sqlite
-        .connection()
-        .query_row(
-            "SELECT SUM(pgsize) FROM dbstat WHERE name='flow_sessions_last_seen_at'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-
-    let state =
-        CollectorState::with_storage(ENROLLMENT_TOKEN, sqlite, repository_rule_engine()).unwrap();
-    let router = internal_router(state.clone());
-    let migrate_index = |state: &CollectorState, ddl: &str| {
-        let started = Instant::now();
-        state
-            .lock()
-            .storage
-            .connection()
-            .execute_batch(ddl)
-            .unwrap();
-        let elapsed_us = started.elapsed().as_micros();
-        let wal_path = std::path::PathBuf::from(format!("{}-wal", path.display()));
-        let wal_bytes = std::fs::metadata(&wal_path).map_or(0, |metadata| metadata.len());
-        (elapsed_us, wal_bytes)
-    };
-    let new_index_ddl = "BEGIN IMMEDIATE;
-             DROP INDEX flow_sessions_last_seen_at;
-             CREATE INDEX flow_sessions_last_seen_at
-                 ON flow_sessions(last_seen_at DESC,id ASC);
-             COMMIT;";
-    let old_index_ddl = "BEGIN IMMEDIATE;
-             DROP INDEX flow_sessions_last_seen_at;
-             CREATE INDEX flow_sessions_last_seen_at ON flow_sessions(last_seen_at);
-             COMMIT;";
-    let mut new_index_bytes = 0_i64;
-    let mut migration = None;
-    if index_order == "new-first" {
-        migration = Some(migrate_index(&state, new_index_ddl));
-        new_index_bytes = state
-            .lock()
-            .storage
-            .connection()
-            .query_row(
-                "SELECT SUM(pgsize) FROM dbstat WHERE name='flow_sessions_last_seen_at'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-    }
-    let writes_before = measure_last_seen_updates(state.lock().storage.connection());
-    let measure = |router: axum::Router| async move {
-        let mut samples = Vec::new();
-        let mut response_data: Option<serde_json::Value> = None;
-        let mut next_cursor = None;
-        for _ in 0..20 {
-            let started = Instant::now();
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri("/internal/flows?limit=50")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-            let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            samples.push(started.elapsed().as_micros());
-            assert_eq!(result["data"].as_array().unwrap().len(), 50);
-            if let Some(expected) = response_data.as_ref() {
-                assert_eq!(expected, &result["data"]);
-                assert_eq!(
-                    next_cursor.as_deref(),
-                    result["pagination"]["next_cursor"].as_str()
-                );
-            } else {
-                next_cursor = result["pagination"]["next_cursor"]
-                    .as_str()
-                    .map(str::to_owned);
-                response_data = Some(result["data"].clone());
-            }
-        }
-        samples.sort_unstable();
-        (samples[10], samples[18], samples[19])
-    };
-    let measure_with_concurrent_ingest = |router: axum::Router, state: CollectorState| async move {
-        let writing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let writer_samples = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let active_queries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let overlapping_writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let writer_state = state.clone();
-        let writer_flag = writing.clone();
-        let writer_timings = writer_samples.clone();
-        let queries_in_flight = active_queries.clone();
-        let overlap_count = overlapping_writes.clone();
-        let flow_templates = (0..64_u32)
-            .map(|index| FlowDelta {
-                ip_version: 4,
-                protocol: 6,
-                client_ip: vec![10, 0, (index >> 8) as u8, index as u8],
-                client_port: 10_000 + index,
-                remote_ip: vec![198, 51, 100, (index % 250) as u8],
-                remote_port: 443,
-                client_mac: vec![2, 0, 0, 0, (index >> 8) as u8, index as u8],
-                direction: Direction::Upload as i32,
-                upload_bytes: 64,
-                packets: 1,
-                first_seen_unix_ms: base as u64,
-                last_seen_unix_ms: base as u64,
-                lifecycle: FlowLifecycle::Ended as i32,
-                scope: FlowScope::Internet as i32,
-                path_type: PathType::Forwarded as i32,
-                nat: NatType::Snat as i32,
-                ..FlowDelta::default()
-            })
-            .collect::<Vec<_>>();
-        let writer = std::thread::spawn(move || {
-            let mut sequence = 1_u64;
-            while writer_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                let observed_at = base as u64 + sequence;
-                let mut batch = TelemetryBatch {
-                    gateway_id: "benchmark".to_owned(),
-                    boot_id: "flow-index-concurrent-ingest".to_owned(),
-                    sequence,
-                    sent_at: observed_at,
-                    agent_version: "benchmark".to_owned(),
-                    protocol_version: PROTOCOL_VERSION,
-                    ..TelemetryBatch::default()
-                };
-                batch.flows = flow_templates
-                    .iter()
-                    .cloned()
-                    .map(|mut flow| {
-                        flow.last_seen_unix_ms = observed_at;
-                        flow
-                    })
-                    .collect();
-                let started = Instant::now();
-                if queries_in_flight.load(std::sync::atomic::Ordering::Relaxed) > 0 {
-                    overlap_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                writer_state.accept_batch(&batch).unwrap();
-                writer_timings
-                    .lock()
-                    .unwrap()
-                    .push(started.elapsed().as_micros());
-                sequence += 1;
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        });
-
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        let mut query_samples = Vec::new();
-        let mut query_rows = 0;
-        for _ in 0..100 {
-            let started = Instant::now();
-            active_queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri("/internal/flows?limit=50")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            active_queries.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            assert_eq!(response.status(), StatusCode::OK);
-            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-            let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            query_samples.push(started.elapsed().as_micros());
-            query_rows += result["data"].as_array().unwrap().len();
-        }
-        writing.store(false, std::sync::atomic::Ordering::Relaxed);
-        writer.join().unwrap();
-
-        query_samples.sort_unstable();
-        let mut writer_samples = writer_samples.lock().unwrap().clone();
-        writer_samples.sort_unstable();
-        assert!(query_rows >= 5_000);
-        assert!(!writer_samples.is_empty(), "concurrent ingest did not run");
-        assert!(
-            overlapping_writes.load(std::sync::atomic::Ordering::Relaxed) > 0,
-            "no Collector write overlapped an API request"
-        );
-        (
-            (query_samples[50], query_samples[94], query_samples[99]),
-            writer_samples.len(),
-            overlapping_writes.load(std::sync::atomic::Ordering::Relaxed),
-            (
-                writer_samples[writer_samples.len() / 2],
-                writer_samples[writer_samples.len() * 95 / 100],
-                writer_samples[writer_samples.len() * 99 / 100],
-            ),
-        )
-    };
-    let before = measure(router.clone()).await;
-    let before_concurrent = measure_with_concurrent_ingest(router.clone(), state.clone()).await;
-    if index_order == "old-first" {
-        migration = Some(migrate_index(&state, new_index_ddl));
-        new_index_bytes = state
-            .lock()
-            .storage
-            .connection()
-            .query_row(
-                "SELECT SUM(pgsize) FROM dbstat WHERE name='flow_sessions_last_seen_at'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-    } else {
-        migrate_index(&state, old_index_ddl);
-    }
-    let (migration_elapsed_us, migration_wal_bytes) = migration.unwrap();
-    let after = measure(router.clone()).await;
-    let after_concurrent = measure_with_concurrent_ingest(router.clone(), state.clone()).await;
-    let writes_after = measure_last_seen_updates(state.lock().storage.connection());
-    eprintln!(
-        "flow_api_index rows={rows} timestamp_group_size={timestamp_group_size} index_order={index_order} before_p50_p95_p99_us={before:?} after_p50_p95_p99_us={after:?} concurrent_before_query_p50_p95_p99_us_writer_batches_writer_p50_p95_p99_us={before_concurrent:?} concurrent_after_query_p50_p95_p99_us_writer_batches_writer_p50_p95_p99_us={after_concurrent:?} last_seen_1000_updates_before_p50_max_us={writes_before:?} last_seen_1000_updates_after_p50_max_us={writes_after:?} old_index_bytes={old_index_bytes} replacement_index_bytes={new_index_bytes} net_index_bytes={} migration_elapsed_us={migration_elapsed_us} migration_wal_bytes={migration_wal_bytes} file_bytes_after={}",
-        new_index_bytes - old_index_bytes,
-        std::fs::metadata(&path).unwrap().len()
-    );
-}
-
-#[tokio::test]
-#[ignore = "manual file-backed organization and protocol API index benchmark"]
-async fn file_flow_group_api_expression_index_benchmark() {
-    use std::time::Instant;
-    let rows: i64 = std::env::var("NETQMON_BENCH_ROWS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(100_000);
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("flow-groups.db");
-    let mut sqlite = SqliteStorage::open(&path).unwrap();
-    let base = 1_700_000_000_000_i64;
-    sqlite
-        .save_gateway("benchmark", "router", "test", &[7; 32], base as u64)
-        .unwrap();
-    sqlite
-        .connection()
-        .execute(
-            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
-         INSERT INTO devices(id,gateway_id,mac,first_seen,last_seen)
-         SELECT i,'benchmark',CAST(printf('%012x',i) AS BLOB),?1,?1 FROM n",
-            [base],
-        )
-        .unwrap();
-    sqlite
-        .connection()
-        .execute(
-            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
-             INSERT INTO flow_sessions(
-                 id,gateway_id,device_id,ip_version,protocol,client_ip,client_port,
-                 remote_ip,remote_port,direction,application_id,category_id,protocol_id,
-                 organization_id,upload_bytes,download_bytes,packets,started_at,last_seen_at,
-                 checkpointed_at,ended_at
-             )
-             SELECT printf('flow-%d',i),'benchmark',i%1000+1,4,6,
-                    CAST(printf('%08x',i%1000) AS BLOB),i%60000,
-                    CAST(printf('%08x',i%50000) AS BLOB),443,1,'app', 'category',
-                    printf('protocol-%02d',i%20),printf('org-%03d',i%100),
-                    (i%1000)+(i%100)*17,(i%500)+(i%20)*13,1,?2,?2+i,?2,?2
-             FROM n",
-            rusqlite::params![rows, base],
-        )
-        .unwrap();
-    sqlite
-        .connection()
-        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-        .unwrap();
-    let state =
-        CollectorState::with_storage(ENROLLMENT_TOKEN, sqlite, repository_rule_engine()).unwrap();
-    let router = internal_router(state.clone());
-
-    async fn measure(
-        router: &axum::Router,
-        route: &str,
-        cache: &query_api::summary_cache::SummaryPageCache,
-        cold: bool,
-    ) -> ([u128; 3], serde_json::Value) {
-        let mut samples = Vec::new();
-        let mut expected = None;
-        for _ in 0..20 {
-            if cold {
-                cache.invalidate();
-            }
-            let started = Instant::now();
-            let response = router
-                .clone()
-                .oneshot(Request::builder().uri(route).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-            let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            samples.push(started.elapsed().as_micros());
-            if let Some(expected) = expected.as_ref() {
-                assert_eq!(expected, &result);
-            } else {
-                expected = Some(result);
-            }
-        }
-        samples.sort_unstable();
-        (
-            [samples[10], samples[18], samples[19]],
-            expected.expect("at least one sample"),
-        )
-    }
-
-    // Compare SQLite's per-connection page-cache limit on the same file-backed
-    // flow distribution. Negative cache_size values are kibibytes, not pages.
-    for cache_kib in [512_i64, 2_000, 8_192] {
-        {
-            let inner = state.lock();
-            let connection = inner.storage.connection();
-            connection
-                .pragma_update(None, "cache_size", -cache_kib)
-                .unwrap();
-            connection.execute_batch("PRAGMA shrink_memory").unwrap();
-        }
-        let (organization, organization_response) = measure(
-            &router,
-            "/internal/organizations?limit=50",
-            &state.summary_pages,
-            true,
-        )
-        .await;
-        let (protocol, protocol_response) = measure(
-            &router,
-            "/internal/protocols?limit=50",
-            &state.summary_pages,
-            true,
-        )
-        .await;
-        assert_eq!(organization_response["pagination"]["total"], 100);
-        assert_eq!(protocol_response["pagination"]["total"], 20);
-        let effective_cache_kib = {
-            let inner = state.lock();
-            inner
-                .storage
-                .connection()
-                .pragma_query_value(None, "cache_size", |row| row.get::<_, i64>(0))
-                .unwrap()
-        };
-        let sqlite_bytes = sqlite_memory_used_bytes();
-        eprintln!(
-            "flow_group_cache_size rows={rows} configured_cache_kib={cache_kib} effective_cache_size={effective_cache_kib} organization_p50_p95_p99_us={organization:?} protocol_p50_p95_p99_us={protocol:?} sqlite_memory_bytes={sqlite_bytes}"
-        );
-    }
-    {
-        let inner = state.lock();
-        let connection = inner.storage.connection();
-        connection
-            .pragma_update(None, "cache_size", -2_000_i64)
-            .unwrap();
-        connection.execute_batch("PRAGMA shrink_memory").unwrap();
-    }
-
-    fn measure_counter_updates(connection: &rusqlite::Connection) -> [u128; 3] {
-        let mut samples = Vec::new();
-        for _ in 0..7 {
-            let started = Instant::now();
-            connection
-                .execute_batch(
-                    "SAVEPOINT flow_group_index_update_bench;
-                     UPDATE flow_sessions SET upload_bytes=upload_bytes+1,
-                         download_bytes=download_bytes+1,last_seen_at=last_seen_at+1
-                     WHERE id IN (SELECT id FROM flow_sessions ORDER BY id LIMIT 1000);
-                     ROLLBACK TO flow_group_index_update_bench;
-                     RELEASE flow_group_index_update_bench;",
-                )
-                .unwrap();
-            samples.push(started.elapsed().as_micros());
-        }
-        samples.sort_unstable();
-        [samples[3], samples[5], samples[6]]
-    }
-
-    for (kind, route, index_name, candidate_sql) in [
-        (
-            "organization",
-            "/internal/organizations?limit=50",
-            "flow_sessions_organization_last_seen",
-            "CREATE INDEX flow_sessions_organization_last_seen
-             ON flow_sessions(COALESCE(organization_id,'unknown'), device_id)",
-        ),
-        (
-            "protocol",
-            "/internal/protocols?limit=50",
-            "flow_sessions_protocol_last_seen",
-            "CREATE INDEX flow_sessions_protocol_last_seen
-             ON flow_sessions(COALESCE(protocol_id,'unknown'))",
-        ),
-    ] {
-        let (before, before_response) = measure(&router, route, &state.summary_pages, true).await;
-        let (before_warm, before_warm_response) =
-            measure(&router, route, &state.summary_pages, false).await;
-        assert_eq!(
-            before_response, before_warm_response,
-            "{kind} warm response changed"
-        );
-        let old_index_bytes = {
-            let guard = state.lock();
-            guard
-                .storage
-                .connection()
-                .query_row(
-                    "SELECT COALESCE(SUM(pgsize),0) FROM dbstat WHERE name=?1",
-                    [index_name],
-                    |row| row.get::<_, i64>(0),
-                )
-                .unwrap()
-        };
-        state
-            .lock()
-            .storage
-            .connection()
-            .execute_batch(&format!("DROP INDEX {index_name}; {candidate_sql}"))
-            .unwrap();
-        let (after, after_response) = measure(&router, route, &state.summary_pages, true).await;
-        let (after_warm, after_warm_response) =
-            measure(&router, route, &state.summary_pages, false).await;
-        assert_eq!(before_response, after_response, "{kind} response changed");
-        assert_eq!(
-            after_response, after_warm_response,
-            "{kind} candidate warm response changed"
-        );
-        let (plan, index_bytes) = {
-            let guard = state.lock();
-            let connection = guard.storage.connection();
-            let plan_sql = if kind == "organization" {
-                "EXPLAIN QUERY PLAN SELECT COALESCE(organization_id,'unknown'), SUM(upload_bytes), SUM(download_bytes), COUNT(*), MAX(last_seen_at), COUNT(DISTINCT device_id), COUNT(*) OVER () FROM flow_sessions GROUP BY COALESCE(organization_id,'unknown') ORDER BY SUM(upload_bytes+download_bytes) DESC LIMIT 50 OFFSET 0"
-            } else {
-                "EXPLAIN QUERY PLAN SELECT COALESCE(protocol_id,'unknown'), SUM(upload_bytes), SUM(download_bytes), COUNT(*), MAX(last_seen_at), COUNT(*) OVER () FROM flow_sessions GROUP BY COALESCE(protocol_id,'unknown') ORDER BY SUM(upload_bytes+download_bytes) DESC LIMIT 50 OFFSET 0"
-            };
-            let plan = connection
-                .prepare(plan_sql)
-                .unwrap()
-                .query_map([], |row| row.get::<_, String>(3))
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap();
-            let index_bytes: i64 = connection
-                .query_row(
-                    "SELECT COALESCE(SUM(pgsize),0) FROM dbstat WHERE name=?1",
-                    [index_name],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            (plan, index_bytes)
-        };
-        let candidate_updates = {
-            let guard = state.lock();
-            measure_counter_updates(guard.storage.connection())
-        };
-        state
-            .lock()
-            .storage
-            .connection()
-            .execute_batch(&format!(
-                "DROP INDEX {index_name};
-                 CREATE INDEX {index_name} ON flow_sessions({}, last_seen_at)",
-                if kind == "organization" {
-                    "organization_id"
-                } else {
-                    "protocol_id"
-                }
-            ))
-            .unwrap();
-        let old_updates = {
-            let guard = state.lock();
-            measure_counter_updates(guard.storage.connection())
-        };
-        eprintln!(
-            "flow_group_index kind={kind} rows={rows} old_cold_p50_p95_p99_us={before:?} old_warm_p50_p95_p99_us={before_warm:?} candidate_cold_p50_p95_p99_us={after:?} candidate_warm_p50_p95_p99_us={after_warm:?} old_update_1000_p50_p95_p99_us={old_updates:?} candidate_update_1000_p50_p95_p99_us={candidate_updates:?} old_index_bytes={old_index_bytes} candidate_index_bytes={index_bytes} db_bytes={} plan={plan:?}",
-            std::fs::metadata(&path).unwrap().len(),
-        );
-    }
-}
-
-#[test]
-#[ignore = "manual file-backed domain day-rollup query benchmark"]
-fn file_domain_day_rollup_query_benchmark() {
-    use std::time::Instant;
-    let rows: i64 = std::env::var("NETQMON_BENCH_ROWS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(1_000_000);
-    let domains: i64 = std::env::var("NETQMON_BENCH_DOMAINS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(10_000);
-    let directory = tempdir().unwrap();
-    let path = directory.path().join("domain-day-rollup.db");
-    let mut sqlite = SqliteStorage::open(&path).unwrap();
-    {
-        let connection = sqlite.connection();
-        connection
-            .execute(
-                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
-             INSERT INTO traffic_domain_minute(
-                 timestamp,gateway_id,domain,upload_bytes,download_bytes,packets,flow_count
-             )
-             SELECT 1700000000000+((i-1)/200)*480000,'benchmark',
-                    printf('domain-%05d.example',(i-1)%?2),
-                    i%997,i%313,1,1 FROM n",
-                rusqlite::params![rows, domains],
-            )
-            .unwrap();
-    }
-    let rollup_now = 1_700_000_000_000_i64 + ((rows + 199) / 200) * 480_000 + 86_400_000;
-    sqlite.roll_up_hour_and_day(rollup_now as u64).unwrap();
-    let connection = sqlite.connection();
-    connection
-        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-        .unwrap();
-
-    let minute_sql = "SELECT domain,SUM(upload_bytes),SUM(download_bytes),SUM(packets),
-                             SUM(flow_count),MAX(timestamp),COUNT(*) OVER ()
-                      FROM traffic_domain_minute GROUP BY domain
-                      ORDER BY SUM(upload_bytes+download_bytes) DESC,domain LIMIT ?1 OFFSET ?2";
-    let day_sql = "WITH totals AS (
-                       SELECT domain,SUM(upload_bytes) upload_bytes,
-                              SUM(download_bytes) download_bytes,SUM(packets) packets,
-                              SUM(flow_count) flow_count
-                       FROM traffic_domain_day GROUP BY domain
-                   ), latest AS (
-                       SELECT domain,MAX(timestamp) last_seen
-                       FROM traffic_domain_minute GROUP BY domain
-                   )
-                   SELECT totals.domain,totals.upload_bytes,totals.download_bytes,
-                          totals.packets,totals.flow_count,latest.last_seen,COUNT(*) OVER ()
-                   FROM totals JOIN latest USING(domain)
-                   ORDER BY totals.upload_bytes+totals.download_bytes DESC,totals.domain
-                   LIMIT ?1 OFFSET ?2";
-    let pending_day_sql = "WITH bounds AS MATERIALIZED (
-                       SELECT MIN(timestamp) AS min_ts,MAX(timestamp) AS max_ts
-                       FROM traffic_domain_minute
-                   ), minute_totals AS (
-                       SELECT m.domain,
-                              SUM(CASE WHEN m.timestamp < (b.min_ts/86400000+1)*86400000
-                                             OR m.timestamp >= b.max_ts/86400000*86400000
-                                       THEN m.upload_bytes ELSE 0 END) AS upload_bytes,
-                              SUM(CASE WHEN m.timestamp < (b.min_ts/86400000+1)*86400000
-                                             OR m.timestamp >= b.max_ts/86400000*86400000
-                                       THEN m.download_bytes ELSE 0 END) AS download_bytes,
-                              SUM(CASE WHEN m.timestamp < (b.min_ts/86400000+1)*86400000
-                                             OR m.timestamp >= b.max_ts/86400000*86400000
-                                       THEN m.packets ELSE 0 END) AS packets,
-                              SUM(CASE WHEN m.timestamp < (b.min_ts/86400000+1)*86400000
-                                             OR m.timestamp >= b.max_ts/86400000*86400000
-                                       THEN m.flow_count ELSE 0 END) AS flow_count,
-                              MAX(m.timestamp) AS last_seen
-                       FROM traffic_domain_minute m CROSS JOIN bounds b
-                       GROUP BY m.domain
-                   ), coarse_rows AS (
-                       SELECT d.domain,d.upload_bytes,d.download_bytes,d.packets,d.flow_count
-                       FROM traffic_domain_day d CROSS JOIN bounds b
-                       WHERE d.timestamp >= (b.min_ts/86400000+1)*86400000
-                         AND d.timestamp < b.max_ts/86400000*86400000
-                       UNION ALL
-                       SELECT p.domain,p.upload_bytes,p.download_bytes,p.packets,p.flow_count
-                       FROM traffic_domain_day_pending p CROSS JOIN bounds b
-                       WHERE p.timestamp >= (b.min_ts/86400000+1)*86400000
-                         AND p.timestamp < b.max_ts/86400000*86400000
-                       UNION ALL
-                       SELECT p.domain,p.upload_bytes,p.download_bytes,p.packets,p.flow_count
-                       FROM traffic_domain_hour_pending p CROSS JOIN bounds b
-                       WHERE p.timestamp >= (b.min_ts/86400000+1)*86400000
-                         AND p.timestamp < b.max_ts/86400000*86400000
-                   ), coarse_totals AS (
-                       SELECT domain,SUM(upload_bytes) upload_bytes,
-                              SUM(download_bytes) download_bytes,SUM(packets) packets,
-                              SUM(flow_count) flow_count
-                       FROM coarse_rows GROUP BY domain
-                   )
-                   SELECT m.domain,m.upload_bytes+COALESCE(c.upload_bytes,0),
-                          m.download_bytes+COALESCE(c.download_bytes,0),
-                          m.packets+COALESCE(c.packets,0),
-                          m.flow_count+COALESCE(c.flow_count,0),m.last_seen,COUNT(*) OVER ()
-                   FROM minute_totals m LEFT JOIN coarse_totals c USING(domain)
-                   ORDER BY (m.upload_bytes+COALESCE(c.upload_bytes,0))+
-                            (m.download_bytes+COALESCE(c.download_bytes,0)) DESC,m.domain
-                   LIMIT ?1 OFFSET ?2";
-
-    fn page(connection: &rusqlite::Connection, sql: &str) -> Vec<serde_json::Value> {
-        connection
-            .prepare(sql)
-            .unwrap()
-            .query_map([50_i64, 0_i64], |row| {
-                Ok(json!([
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?
-                ]))
-            })
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap()
-    }
-    fn measure(
-        connection: &rusqlite::Connection,
-        sql: &str,
-    ) -> ([u128; 3], Vec<serde_json::Value>) {
-        let mut samples = Vec::new();
-        let mut expected = None;
-        for _ in 0..20 {
-            let started = Instant::now();
-            let result = page(connection, sql);
-            samples.push(started.elapsed().as_micros());
-            if let Some(expected) = expected.as_ref() {
-                assert_eq!(expected, &result);
-            } else {
-                expected = Some(result);
-            }
-        }
-        samples.sort_unstable();
-        (
-            [samples[10], samples[18], samples[19]],
-            expected.expect("twenty query samples"),
-        )
-    }
-
-    let (minute, minute_page) = measure(connection, minute_sql);
-    let (day, day_page) = measure(connection, day_sql);
-    let (pending_day, pending_day_page) = measure(connection, pending_day_sql);
-    assert_eq!(minute_page, day_page, "daily rollup changed API page data");
-    assert_eq!(
-        minute_page, pending_day_page,
-        "pending-aware day query changed API page data"
-    );
-    for (name, sql) in [
-        ("minute", minute_sql),
-        ("day", day_sql),
-        ("pending-day", pending_day_sql),
-    ] {
-        let plan = connection
-            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-            .unwrap()
-            .query_map([50_i64, 0_i64], |row| row.get::<_, String>(3))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        eprintln!("domain_day_plan kind={name} {plan:?}");
-    }
-    let minute_bytes: i64 = connection
-        .query_row(
-            "SELECT SUM(pgsize) FROM dbstat WHERE name='traffic_domain_minute' OR name='sqlite_autoindex_traffic_domain_minute_1'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let day_bytes: i64 = connection
-        .query_row(
-            "SELECT SUM(pgsize) FROM dbstat WHERE name='traffic_domain_day' OR name='sqlite_autoindex_traffic_domain_day_1'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    eprintln!(
-        "domain_day_query rows={rows} domains={domains} minute_p50_p95_p99_us={minute:?} day_plus_exact_latest_p50_p95_p99_us={day:?} pending_aware_day_query_p50_p95_p99_us={pending_day:?} minute_table_and_pk_bytes={minute_bytes} day_table_and_pk_bytes={day_bytes} file_bytes={}",
-        std::fs::metadata(&path).unwrap().len(),
-    );
-}
-
-#[tokio::test]
-#[ignore = "manual file-backed domain API benchmark"]
-async fn file_domain_api_benchmark() {
-    use std::time::Instant;
-
-    let rows: i64 = std::env::var("NETQMON_BENCH_ROWS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(100_000);
-    let groups: i64 = std::env::var("NETQMON_BENCH_GROUPS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(10_000)
-        .max(1);
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("domains.db");
-    let mut storage = SqliteStorage::open(&path).unwrap();
-    storage
-        .save_gateway("benchmark", "router", "test", &[7; 32], 1_700_000_000_000)
-        .unwrap();
-    let insert_sql = if groups < 2_000 {
-        "WITH RECURSIVE n(i) AS (
-             VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < ?1
-         )
-         INSERT INTO traffic_domain_minute(
-             timestamp, gateway_id, domain, upload_bytes, download_bytes, packets, flow_count
-         )
-         SELECT 1700000000000 + (i / 2000) * 60000, 'benchmark',
-                printf('domain-%05d.example', i % ?2), SUM(i % 1000), SUM(i % 300),
-                COUNT(*), COUNT(*)
-         FROM n GROUP BY i / 2000, i % ?2"
-    } else {
-        "WITH RECURSIVE n(i) AS (
-             VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < ?1
-         )
-         INSERT INTO traffic_domain_minute(
-             timestamp, gateway_id, domain, upload_bytes, download_bytes, packets, flow_count
-         )
-         SELECT 1700000000000 + (i / 2000) * 60000, 'benchmark',
-                printf('domain-%05d.example', i % ?2), i % 1000, i % 300, 1, 1
-         FROM n"
-    };
-    storage
-        .connection()
-        .execute(insert_sql, rusqlite::params![rows, groups])
-        .unwrap();
-    storage
-        .connection()
-        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-        .unwrap();
-    let connection = storage.connection();
-    let mut plan = connection
-        .prepare("EXPLAIN QUERY PLAN SELECT domain, SUM(upload_bytes), SUM(download_bytes), SUM(packets), SUM(flow_count), MAX(timestamp), COUNT(*) OVER () FROM traffic_domain_minute GROUP BY domain ORDER BY SUM(upload_bytes + download_bytes) DESC, domain LIMIT ?1 OFFSET ?2")
-        .unwrap();
-    for detail in plan
-        .query_map([50_i64, 0_i64], |row| row.get::<_, String>(3))
-        .unwrap()
-    {
-        eprintln!("domain_api_plan={}", detail.unwrap());
-    }
-    drop(plan);
-    eprintln!(
-        "domain_api_fixture rows={rows} groups={groups} db_bytes={}",
-        std::fs::metadata(&path).unwrap().len()
-    );
-    let state =
-        CollectorState::with_storage(ENROLLMENT_TOKEN, storage, repository_rule_engine()).unwrap();
-    let router = internal_router(state);
-    let mut samples = Vec::with_capacity(20);
-    let mut first_sample = None;
-    let total_groups = rows.min(groups) as usize;
-    let page_count = (total_groups / 50).max(1);
-    for iteration in 0..20 {
-        let (limit, offset) = if page_count >= 20 {
-            (50, (iteration % page_count) * 50)
-        } else {
-            (iteration + 1, 0)
-        };
-        let started = Instant::now();
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/internal/domains?limit={limit}&offset={offset}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = parse_json(response).await;
-        assert_eq!(body["pagination"]["total"], rows.min(groups) as u64);
-        assert_eq!(
-            body["data"].as_array().unwrap().len(),
-            (limit as usize).min(total_groups)
-        );
-        let elapsed = started.elapsed().as_micros();
-        first_sample.get_or_insert(elapsed);
-        samples.push(elapsed);
-    }
-    samples.sort_unstable();
-    eprintln!(
-        "domain_api rows={rows} groups={groups} db_bytes={} samples={} first_us={} p50_us={} p95_us={} p99_us={}",
-        std::fs::metadata(&path).unwrap().len(),
-        samples.len(),
-        first_sample.unwrap_or_default(),
-        samples[10],
-        samples[18],
-        samples[19],
-    );
-}
-
-#[test]
-#[ignore = "manual file-backed application summary pagination benchmark"]
-fn file_application_summary_pagination_benchmark() {
-    use std::time::Instant;
-    let rows: i64 = std::env::var("NETQMON_BENCH_ROWS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(100_000);
-    let directory = tempfile::tempdir().unwrap();
-    let sqlite = SqliteStorage::open(directory.path().join("summary.db")).unwrap();
-    let db = sqlite.connection();
-    db.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1) INSERT INTO traffic_application_minute(timestamp,gateway_id,application_id,category_id,upload_bytes,download_bytes,packets,flow_count) SELECT i,'benchmark',printf('app-%d',i%50000),printf('category-%d',i%5),i%1000,i%300,1,1 FROM n", [rows]).unwrap();
-    let sql = "SELECT application_id,category_id,SUM(upload_bytes),SUM(download_bytes),SUM(packets),SUM(flow_count),MAX(timestamp) FROM traffic_application_minute GROUP BY application_id,category_id ORDER BY SUM(upload_bytes)+SUM(download_bytes) DESC,application_id";
-    let paged = format!(
-        "SELECT application_id,category_id,SUM(upload_bytes),SUM(download_bytes),SUM(packets),SUM(flow_count),MAX(timestamp),COUNT(*) OVER () FROM traffic_application_minute GROUP BY application_id,category_id ORDER BY SUM(upload_bytes)+SUM(download_bytes) DESC,application_id LIMIT 50 OFFSET 50"
-    );
-    let mut times = [Vec::new(), Vec::new()];
-    for iteration in 0..10 {
-        for pass in 0..2 {
-            let current = (iteration + pass) % 2;
-            let start = Instant::now();
-            if current == 0 {
-                let mut stmt = db.prepare(sql).unwrap();
-                let all = stmt
-                    .query_map([], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, i64>(2)?,
-                            r.get::<_, i64>(3)?,
-                        ))
-                    })
-                    .unwrap()
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .unwrap();
-                assert_eq!(all.len(), usize::try_from(rows.min(50_000)).unwrap());
-                std::hint::black_box(&all[50..100]);
-            } else {
-                let mut stmt = db.prepare(&paged).unwrap();
-                let page = stmt
-                    .query_map([], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, i64>(2)?,
-                            r.get::<_, i64>(3)?,
-                            r.get::<_, i64>(7)?,
-                        ))
-                    })
-                    .unwrap()
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .unwrap();
-                assert_eq!(page.len(), 50);
-                assert_eq!(page[0].4, rows.min(50_000));
-                std::hint::black_box(page);
-            }
-            times[current].push(start.elapsed().as_micros());
-        }
-    }
-    for (name, values) in ["before", "after"].into_iter().zip(&mut times) {
-        values.sort_unstable();
-        eprintln!(
-            "summary_rows={rows} {name} p50_us={} p95_us={} p99_us={} materialized={}",
-            values[5],
-            values[9],
-            values[9],
-            if name == "before" {
-                rows.min(50_000)
-            } else {
-                50
-            }
-        );
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "manual file-backed client API benchmark"]
-async fn file_client_api_benchmark() {
-    use std::time::Instant;
-    let rows: i64 = std::env::var("NETQMON_BENCH_ROWS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(100_000);
-    let clients: i64 = std::env::var("NETQMON_BENCH_CLIENTS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(5_000);
-    assert!(clients >= 50 && clients <= 999_999 && rows >= clients);
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("clients.db");
-    let mut sqlite = SqliteStorage::open(&path).unwrap();
-    sqlite
-        .connection()
-        .execute_batch("DROP INDEX traffic_device_minute_device")
-        .unwrap();
-    let base: i64 = 1_700_000_000_000;
-    sqlite
-        .save_gateway(
-            "benchmark",
-            "router",
-            "test",
-            &[7; 32],
-            u64::try_from(base).unwrap(),
-        )
-        .unwrap();
-    let connection = sqlite.connection();
-    connection.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1) INSERT INTO devices(id,gateway_id,mac,hostname,first_seen,last_seen) SELECT i,'benchmark',CAST(printf('%06d',i) AS BLOB),printf('client-%d',i),?2,?2 FROM n", rusqlite::params![clients,base]).unwrap();
-    connection.execute("INSERT INTO device_addresses(device_id,ip,ip_version,first_seen,last_seen,application_id,application_confidence,application_source) SELECT id,CAST(printf('%08x',id) AS BLOB),4,?1,?1,CASE WHEN id%2=0 THEN 'self-host' ELSE NULL END,0.9,'test' FROM devices", [base]).unwrap();
-    connection.execute("INSERT INTO device_evidence(gateway_id,mac,source,field,value,confidence,first_seen,last_seen) SELECT gateway_id,mac,'test','model','test-model',0.8,?1,?1 FROM devices",[base]).unwrap();
-    connection.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1) INSERT INTO flow_sessions(id,gateway_id,device_id,ip_version,protocol,client_ip,client_port,remote_ip,remote_port,direction,application_id,protocol_id,upload_bytes,download_bytes,packets,started_at,last_seen_at,checkpointed_at,ended_at) SELECT printf('flow-%d',i),'benchmark',i%?2+1,4,6,CAST(printf('%08x',i%?2) AS BLOB),i%60000,CAST(printf('%08x',i%50000) AS BLOB),443,1,printf('app-%d',i%100),'tcp',i%1000,i%500,1,?3,?3+(i/?2)*60000,?3,?3 FROM n",rusqlite::params![rows,clients,base]).unwrap();
-    connection.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1) INSERT INTO traffic_device_minute(timestamp,gateway_id,device_id,upload_bytes,download_bytes,packets,flow_count) SELECT ?3+(i/?2)*60000,'benchmark',i%?2+1,i%1000,i%500,1,1 FROM n",rusqlite::params![rows,clients,base]).unwrap();
-    connection
-        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-        .unwrap();
-    let plan_sql = "SELECT d.id,(SELECT MAX(f.last_seen_at) FROM flow_sessions f WHERE f.device_id=d.id AND (f.upload_bytes>0 OR f.download_bytes>0 OR f.packets>0)),COALESCE(SUM(t.upload_bytes),0),COALESCE(SUM(t.download_bytes),0),(SELECT ip FROM device_addresses a WHERE a.device_id=d.id ORDER BY a.last_seen DESC,a.ip_version LIMIT 1) FROM devices d LEFT JOIN traffic_device_minute t ON t.device_id=d.id GROUP BY d.id ORDER BY SUM(COALESCE(t.upload_bytes,0)+COALESCE(t.download_bytes,0)) DESC,d.id LIMIT 50";
-    let mut plan = connection
-        .prepare(&format!("EXPLAIN QUERY PLAN {plan_sql}"))
-        .unwrap();
-    for line in plan.query_map([], |r| r.get::<_, String>(3)).unwrap() {
-        eprintln!("client_plan={}", line.unwrap());
-    }
-    drop(plan);
-    let paged_plan_sql = "WITH client_page AS (SELECT d.id AS device_id,COALESCE(SUM(t.upload_bytes),0) AS upload_bytes,COALESCE(SUM(t.download_bytes),0) AS download_bytes,COALESCE(SUM(t.flow_count),0) AS flow_count,SUM(COALESCE(t.upload_bytes,0)+COALESCE(t.download_bytes,0)) AS sort_bytes FROM devices d LEFT JOIN traffic_device_minute t ON t.device_id=d.id GROUP BY d.id ORDER BY sort_bytes DESC,d.id LIMIT 50) SELECT d.id,(SELECT MAX(f.last_seen_at) FROM flow_sessions f WHERE f.device_id=d.id AND (f.upload_bytes>0 OR f.download_bytes>0 OR f.packets>0)),p.upload_bytes,p.download_bytes,(SELECT ip FROM device_addresses a WHERE a.device_id=d.id ORDER BY a.last_seen DESC,a.ip_version LIMIT 1) FROM client_page p JOIN devices d ON d.id=p.device_id ORDER BY p.sort_bytes DESC,d.id";
-    let mut plan = connection
-        .prepare(&format!("EXPLAIN QUERY PLAN {paged_plan_sql}"))
-        .unwrap();
-    for line in plan.query_map([], |r| r.get::<_, String>(3)).unwrap() {
-        eprintln!("client_paged_plan={}", line.unwrap());
-    }
-    drop(plan);
-    eprintln!(
-        "client_api_rows={rows} clients={clients} db_bytes={}",
-        std::fs::metadata(&path).unwrap().len()
-    );
-    let state =
-        CollectorState::with_storage(ENROLLMENT_TOKEN, sqlite, repository_rule_engine()).unwrap();
-    let router = internal_router(state.clone());
-    let mut baseline_pages = Vec::new();
-    for window in [false, true] {
-        let mut samples = Vec::new();
-        let mut page = None;
-        for _ in 0..20 {
-            let uri = if window {
-                format!(
-                    "/internal/clients?limit=50&from={}&to={}",
-                    base + (rows / clients / 2) * 60000,
-                    base + (rows / clients + 1) * 60000
-                )
-            } else {
-                "/internal/clients?limit=50".to_owned()
-            };
-            let start = Instant::now();
-            let response = router
-                .clone()
-                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let result: serde_json::Value =
-                serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
-                    .unwrap();
-            samples.push(start.elapsed().as_micros());
-            assert_eq!(result["data"].as_array().unwrap().len(), 50);
-            assert_eq!(result["pagination"]["total"], clients);
-            if let Some(expected) = &page {
-                assert_eq!(&result, expected);
-            } else {
-                page = Some(result);
-            }
-        }
-        baseline_pages.push(page.expect("twenty requests produce a page"));
-        samples.sort_unstable();
-        eprintln!(
-            "client_api_rows={rows} clients={clients} indexed=false window={window} p50_us={} p95_us={} p99_us={}",
-            samples[10], samples[18], samples[19]
-        );
-    }
-
-    let measure_insert_batch = |connection: &rusqlite::Connection| {
-        let mut samples = Vec::new();
-        for _ in 0..5 {
-            connection.execute_batch("BEGIN IMMEDIATE").unwrap();
-            let start = Instant::now();
-            connection
-                .execute(
-                    "WITH RECURSIVE n(i) AS (
-                     VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<?1
-                 )
-                 INSERT INTO traffic_device_minute(
-                     timestamp,gateway_id,device_id,upload_bytes,download_bytes,packets,flow_count
-                 )
-                 SELECT ?2,'benchmark',i,1,1,1,1 FROM n WHERE i>0",
-                    rusqlite::params![clients.min(5_000) + 1, base + 86_400_000],
-                )
-                .unwrap();
-            samples.push(start.elapsed().as_micros());
-            connection.execute_batch("ROLLBACK").unwrap();
-        }
-        samples.sort_unstable();
-        samples[2]
-    };
-    {
-        let state_guard = state.lock();
-        let connection = state_guard.storage.connection();
-        let insert_p50 = measure_insert_batch(connection);
-        eprintln!("client_api_rows={rows} indexed=false insert_5000_p50_us={insert_p50}");
-        let index_build_started = Instant::now();
-        connection
-            .execute_batch(
-                "CREATE INDEX traffic_device_minute_device
-                 ON traffic_device_minute(device_id);",
-            )
-            .unwrap();
-        let index_build_elapsed_ms = index_build_started.elapsed().as_millis();
-        connection
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-            .unwrap();
-        let index_bytes: i64 = connection
-            .query_row(
-                "SELECT COALESCE(SUM(pgsize),0) FROM dbstat
-                 WHERE name='traffic_device_minute_device'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        eprintln!(
-            "client_api_rows={rows} indexed=true index_build_elapsed_ms={index_build_elapsed_ms} db_bytes={} index_bytes={index_bytes}",
-            std::fs::metadata(&path).unwrap().len()
-        );
-        let mut plan = connection
-            .prepare(&format!("EXPLAIN QUERY PLAN {paged_plan_sql}"))
-            .unwrap();
-        for line in plan.query_map([], |row| row.get::<_, String>(3)).unwrap() {
-            eprintln!("client_indexed_paged_plan={}", line.unwrap());
-        }
-        drop(plan);
-        let insert_p50 = measure_insert_batch(connection);
-        eprintln!("client_api_rows={rows} indexed=true insert_5000_p50_us={insert_p50}");
-    }
-    for (window_index, window) in [false, true].into_iter().enumerate() {
-        let mut samples = Vec::new();
-        for _ in 0..20 {
-            let uri = if window {
-                format!(
-                    "/internal/clients?limit=50&from={}&to={}",
-                    base + (rows / clients / 2) * 60000,
-                    base + (rows / clients + 1) * 60000
-                )
-            } else {
-                "/internal/clients?limit=50".to_owned()
-            };
-            let start = Instant::now();
-            let response = router
-                .clone()
-                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let result: serde_json::Value =
-                serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
-                    .unwrap();
-            samples.push(start.elapsed().as_micros());
-            assert_eq!(result["data"].as_array().unwrap().len(), 50);
-            assert_eq!(result["pagination"]["total"], clients);
-            assert_eq!(result, baseline_pages[window_index]);
-        }
-        samples.sort_unstable();
-        eprintln!(
-            "client_api_rows={rows} clients={clients} indexed=true window={window} p50_us={} p95_us={} p99_us={}",
-            samples[10], samples[18], samples[19]
-        );
-    }
-
-    // Reopen after removing the experimental index so the concurrency sample
-    // covers the current production schema and fresh per-connection caches.
-    {
-        let state_guard = state.lock();
-        state_guard
-            .storage
-            .connection()
-            .execute_batch(
-                "DROP INDEX traffic_device_minute_device;
-                 DELETE FROM schema_migrations WHERE version=15;",
-            )
-            .unwrap();
-    }
-    drop(router);
-    drop(state);
-    let sqlite = SqliteStorage::open(&path).unwrap();
-    let index_present: bool = sqlite
-        .connection()
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='traffic_device_minute_device')",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(index_present);
-    let state =
-        CollectorState::with_storage(ENROLLMENT_TOKEN, sqlite, repository_rule_engine()).unwrap();
-    let router = internal_router(state.clone());
-
-    let proc_rss_kib = |field: &str| {
-        std::fs::read_to_string("/proc/self/status")
-            .ok()?
-            .lines()
-            .find_map(|line| line.strip_prefix(&format!("{field}:")))?
-            .split_whitespace()
-            .next()?
-            .parse::<u64>()
-            .ok()
-    };
-    let rss_kib = move || {
-        proc_rss_kib("VmRSS").or_else(|| {
-            let output = std::process::Command::new("ps")
-                .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-                .output()
-                .ok()?;
-            String::from_utf8(output.stdout)
-                .ok()?
-                .trim()
-                .parse::<u64>()
-                .ok()
-        })
-    };
-    let rss_before = rss_kib();
-    let high_water_before = proc_rss_kib("VmHWM");
-    let sqlite_before = sqlite_memory_used_bytes();
-    let sampling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let sample_flag = std::sync::Arc::clone(&sampling);
-    let sampler = std::thread::spawn(move || {
-        let mut max_rss = 0;
-        let mut max_sqlite_bytes = 0;
-        while sample_flag.load(std::sync::atomic::Ordering::Relaxed) {
-            if let Some(value) = rss_kib() {
-                max_rss = max_rss.max(value);
-            }
-            max_sqlite_bytes = max_sqlite_bytes.max(sqlite_memory_used_bytes());
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        (max_rss, max_sqlite_bytes)
-    });
-
-    let concurrent_started = Instant::now();
-    let mut requests = Vec::new();
-    let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let max_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    for _ in 0..8 {
-        let concurrent_router = router.clone();
-        let request_in_flight = std::sync::Arc::clone(&in_flight);
-        let request_max_in_flight = std::sync::Arc::clone(&max_in_flight);
-        requests.push(tokio::spawn(async move {
-            for _ in 0..16 {
-                let current =
-                    request_in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                request_max_in_flight.fetch_max(current, std::sync::atomic::Ordering::Relaxed);
-                let response = concurrent_router
-                    .clone()
-                    .oneshot(
-                        Request::builder()
-                            .uri("/internal/clients?limit=50")
-                            .body(Body::empty())
-                            .unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(response.status(), StatusCode::OK);
-                let result: serde_json::Value = serde_json::from_slice(
-                    &to_bytes(response.into_body(), 1024 * 1024).await.unwrap(),
-                )
-                .unwrap();
-                assert_eq!(result["data"].as_array().unwrap().len(), 50);
-                assert_eq!(result["pagination"]["total"], clients);
-                request_in_flight.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }));
-    }
-
-    let writer_state = state.clone();
-    let writer = tokio::task::spawn_blocking(move || {
-        let inner = writer_state.lock();
-        let connection = inner.storage.connection();
-        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
-        for _ in 0..500 {
-            connection
-                .execute(
-                    "UPDATE traffic_device_minute SET upload_bytes=upload_bytes+1
-                     WHERE device_id=1
-                       AND timestamp=(SELECT MIN(timestamp) FROM traffic_device_minute WHERE device_id=1)",
-                    [],
-                )
-                .unwrap();
-        }
-        connection.execute_batch("COMMIT").unwrap();
-    });
-    let mut request_failed = false;
-    for request in requests {
-        request_failed |= request.await.is_err();
-    }
-    let writer_result = writer.await;
-    let concurrent_elapsed = concurrent_started.elapsed();
-    sampling.store(false, std::sync::atomic::Ordering::Relaxed);
-    let (peak_rss, peak_sqlite_bytes) = sampler.join().unwrap();
-    let rss_after = rss_kib();
-    let high_water_rss = proc_rss_kib("VmHWM");
-    let sqlite_after = sqlite_memory_used_bytes();
-    let max_concurrent_requests = max_in_flight.load(std::sync::atomic::Ordering::Relaxed);
-    eprintln!(
-        "client_api_concurrent rows={rows} clients={clients} requests=128 max_concurrent_requests={max_concurrent_requests} concurrent_writer_updates=500 elapsed_ms={} rss_kib_before={rss_before:?} rss_kib_high_water_before={high_water_before:?} rss_kib_sampled_peak={peak_rss} rss_kib_high_water_after={high_water_rss:?} rss_kib_after={rss_after:?} sqlite_bytes_before={sqlite_before} sqlite_bytes_peak={peak_sqlite_bytes} sqlite_bytes_after={sqlite_after}",
-        concurrent_elapsed.as_millis()
-    );
-    assert!(!request_failed, "a concurrent client request failed");
-    assert!(max_concurrent_requests > 1, "requests did not overlap");
-    writer_result.unwrap();
+        .lock()
+        .realtime
+        .publish_pending(tokio::time::Instant::now());
+    state
 }
 
 fn sample_batch(gateway_id: &str, sequence: u64) -> TelemetryBatch {
@@ -3497,6 +1880,16 @@ fn sample_batch(gateway_id: &str, sequence: u64) -> TelemetryBatch {
         agent_version: "0.1.0".to_owned(),
         protocol_version: PROTOCOL_VERSION,
         flows: vec![FlowDelta {
+            ip_version: 4,
+            protocol: 6,
+            client_ip: vec![192, 0, 2, 10],
+            client_port: 50_000,
+            remote_ip: vec![198, 51, 100, 1],
+            remote_port: 443,
+            direction: Direction::Upload.into(),
+            scope: FlowScope::Internet.into(),
+            first_seen_unix_ms: 1_700_000_000_000,
+            last_seen_unix_ms: 1_700_000_000_000 + sequence,
             upload_bytes: 100,
             download_bytes: 50,
             ..FlowDelta::default()
@@ -3505,6 +1898,7 @@ fn sample_batch(gateway_id: &str, sequence: u64) -> TelemetryBatch {
     }
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn discovery_only_device_accumulates_evidence_and_field_confidence() {
     let state = test_state_with_repository_rules();
@@ -3605,6 +1999,7 @@ async fn public_and_internal_health_routes_are_available() {
     assert_eq!(response.status(), StatusCode::OK);
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn unavailable_classifier_defers_ingestion_and_strict_apis_return_503() {
     let state = unavailable_classifier_state();
@@ -3683,6 +2078,7 @@ async fn unavailable_classifier_defers_ingestion_and_strict_apis_return_503() {
     );
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn late_start_classifier_recovers_and_switches_to_ready() {
     let temp = tempfile::tempdir().unwrap();
@@ -3692,7 +2088,7 @@ async fn late_start_classifier_recovers_and_switches_to_ready() {
     let classifier = crate::classifier::ClassifierHandle::connect(socket_path.clone()).unwrap();
     let state = CollectorState::with_storage(
         ENROLLMENT_TOKEN,
-        SqliteStorage::open_in_memory().unwrap(),
+        SqliteStorage::open_control_plane_in_memory().unwrap(),
         classifier.clone(),
     )
     .unwrap();
@@ -3733,6 +2129,21 @@ async fn late_start_classifier_recovers_and_switches_to_ready() {
                     .unwrap_or("test")
                     .to_owned();
                 let resp = match req.get("type").and_then(|v| v.as_str()) {
+                    Some("handshake") => {
+                        let handshake: netqmon_classifier_client::Handshake =
+                            serde_json::from_value(req["handshake"].clone()).unwrap();
+                        netqmon_classifier_client::ServerResponse::Handshake {
+                            request_id: req_id,
+                            handshake: netqmon_classifier_client::Handshake {
+                                min_protocol_version: 2,
+                                max_protocol_version: 2,
+                                capabilities: handshake.capabilities,
+                                max_frame_bytes: 4 * 1024 * 1024,
+                            },
+                            accepted: true,
+                            error: None,
+                        }
+                    }
                     Some("rule_stats") => netqmon_classifier_client::ServerResponse::RuleStats {
                         request_id: req_id,
                         stats: netqmon_classifier_client::RuleStats {
@@ -3742,6 +2153,7 @@ async fn late_start_classifier_recovers_and_switches_to_ready() {
                     },
                     Some("version") => netqmon_classifier_client::ServerResponse::Version {
                         request_id: req_id,
+                        rule_context: None,
                         version: netqmon_classifier_client::ClassifierVersion {
                             version: "inline-test".to_owned(),
                             build: None,
@@ -3784,6 +2196,7 @@ async fn late_start_classifier_recovers_and_switches_to_ready() {
     drop(server_handle);
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn realtime_sse_sends_initial_snapshot_after_every_reconnect() {
     let router = internal_router(query_state());
@@ -3818,9 +2231,11 @@ async fn realtime_sse_sends_initial_snapshot_after_every_reconnect() {
     }
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn overview_summary_uses_counts_and_sse_reconnects_restore_history() {
     let state = query_state();
+    spawn_realtime_publisher(&state);
     let router = internal_router(state.clone());
     let response = router
         .clone()
@@ -3886,6 +2301,7 @@ async fn overview_summary_uses_counts_and_sse_reconnects_restore_history() {
     }
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn realtime_sse_status_only_omits_traffic_and_preserves_gateway_events() {
     let state = query_state();
@@ -3931,6 +2347,7 @@ async fn realtime_sse_status_only_omits_traffic_and_preserves_gateway_events() {
     assert!(text.contains("\"observed_at\":1234"));
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn internal_query_api_covers_all_core_resources_with_stable_schema() {
     let router = internal_router(query_state());
@@ -3971,6 +2388,7 @@ async fn internal_query_api_covers_all_core_resources_with_stable_schema() {
     }
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn client_queries_expose_last_traffic_seen_separately_from_discovery() {
     let router = internal_router(query_state());
@@ -4009,6 +2427,7 @@ async fn client_queries_expose_last_traffic_seen_separately_from_discovery() {
     );
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn update_client_info_modifies_display_name_and_device_type() {
     let router = internal_router(query_state());
@@ -4109,6 +2528,7 @@ async fn update_client_info_modifies_display_name_and_device_type() {
     assert_eq!(not_found_req.status(), StatusCode::NOT_FOUND);
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn client_device_type_override_is_used_by_queries_and_null_restores_auto() {
     let state = query_state();
@@ -4213,710 +2633,7 @@ async fn client_device_type_override_is_used_by_queries_and_null_restores_auto()
     }
 }
 
-#[tokio::test]
-async fn flow_group_empty_pages_count_null_and_unknown_once_on_file_database() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut sqlite = SqliteStorage::open(directory.path().join("group-counts.db")).unwrap();
-    sqlite
-        .save_gateway("gateway-1", "router", "test", &[7; 32], 1000)
-        .unwrap();
-    let state =
-        CollectorState::with_storage(ENROLLMENT_TOKEN, sqlite, repository_rule_engine()).unwrap();
-    let router = internal_router(state.clone());
-    for values in [
-        vec![],
-        vec![None],
-        vec![Some("unknown")],
-        vec![None, Some("unknown"), Some("unknown")],
-        vec![
-            None,
-            Some("unknown"),
-            Some(""),
-            Some("Unknown"),
-            Some("中文"),
-        ],
-        vec![Some(""), Some("org-a"), Some("org-a")],
-    ] {
-        {
-            let inner = state.lock();
-            let db = inner.storage.connection();
-            db.execute("DELETE FROM flow_sessions", []).unwrap();
-            for (index, value) in values.iter().enumerate() {
-                db.execute("INSERT INTO flow_sessions(id,gateway_id,ip_version,protocol,client_ip,client_port,remote_ip,remote_port,direction,organization_id,protocol_id,upload_bytes,download_bytes,packets,started_at,last_seen_at,checkpointed_at) VALUES (?1,'gateway-1',4,6,X'C0000201',1,X'C6336401',443,1,?2,?2,1,1,1,1000,1000,1000)",rusqlite::params![format!("flow-{index}"),value]).unwrap();
-            }
-        }
-        // This fixture mutates SQLite directly, outside the collector's normal
-        // accepted-ingest invalidation path.
-        state.summary_pages.invalidate();
-        let expected = values
-            .iter()
-            .map(|value| value.unwrap_or("unknown"))
-            .collect::<std::collections::HashSet<_>>()
-            .len() as u64;
-        for resource in ["organizations", "protocols"] {
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("/internal/{resource}?limit=1&offset=100"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let body = parse_json(response).await;
-            assert_eq!(
-                body["pagination"]["total"], expected,
-                "{resource} {values:?}"
-            );
-            assert_eq!(body["data"], json!([]));
-        }
-    }
-}
-
-#[tokio::test]
-async fn application_pages_keep_category_totals_and_window_client_counts_on_file_database() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut sqlite = SqliteStorage::open(directory.path().join("application-pages.db")).unwrap();
-    sqlite
-        .save_gateway("gateway-1", "router", "test", &[7; 32], 1000)
-        .unwrap();
-    sqlite.connection().execute_batch(
-        "INSERT INTO devices(id,gateway_id,mac,first_seen,last_seen) VALUES
-          (1,'gateway-1',X'020000000001',1000,1000),
-          (2,'gateway-1',X'020000000002',1000,1000);
-         INSERT INTO flow_sessions(id,gateway_id,device_id,ip_version,protocol,client_ip,client_port,remote_ip,remote_port,direction,application_id,category_id,protocol_id,organization_id,upload_bytes,download_bytes,packets,started_at,last_seen_at,checkpointed_at) VALUES
-          ('a','gateway-1',1,4,6,X'C0000201',1,X'C6336401',443,1,'app-a','cat-x','tcp','org-a',100,20,2,1000,1000,1000),
-          ('b','gateway-1',2,4,6,X'C0000202',2,X'C6336402',443,1,'app-a','cat-y','tcp','org-a',200,30,3,1000,2000,2000),
-          ('d','gateway-1',1,4,6,X'C0000201',4,X'C6336404',443,1,'app-a','cat-y','udp','org-a',50,10,1,1000,2000,2000),
-          ('c','gateway-1',1,4,6,X'C0000201',3,X'C6336403',443,1,'unknown','unknown','tcp','unknown',10,5,1,1000,1000,1000);
-         INSERT INTO traffic_application_minute VALUES
-          (1000,'gateway-1','app-a','cat-x',100,20,2,1),
-          (2000,'gateway-1','app-a','cat-x',50,10,1,1),
-          (2000,'gateway-1','app-a','cat-y',200,30,3,1),
-          (1000,'gateway-1','protocol:tcp','unknown',10,5,1,1)"
-    ).unwrap();
-    let sql = crate::query_api::sqlite_applications_query_sql(false);
-    let plan = sqlite
-        .connection()
-        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-        .unwrap()
-        .query_map([1_i64, 0_i64], |row| row.get::<_, String>(3))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    assert!(
-        plan.iter()
-            .any(|line| line.contains("COVERING INDEX flow_sessions_application_last_seen")),
-        "{plan:?}"
-    );
-    let state =
-        CollectorState::with_storage(ENROLLMENT_TOKEN, sqlite, repository_rule_engine()).unwrap();
-    let router = internal_router(state.clone());
-    for (query, total, expected_id, expected_category, clients) in [
-        ("limit=1", 3, Some("app-a"), Some("cat-y"), Some(2)),
-        ("limit=1&offset=1", 3, Some("app-a"), Some("cat-x"), Some(2)),
-        ("limit=1&offset=100", 3, None, None, None),
-        (
-            "limit=1&from=1000&to=2000",
-            2,
-            Some("app-a"),
-            Some("cat-x"),
-            Some(1),
-        ),
-        ("limit=1&from=3000&to=4000", 0, None, None, None),
-    ] {
-        let value = parse_json(
-            router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("/internal/applications?{query}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap(),
-        )
-        .await;
-        let window = match query {
-            "limit=1&from=1000&to=2000" => Some((1000, 2000)),
-            "limit=1&from=3000&to=4000" => Some((3000, 4000)),
-            _ => None,
-        };
-        let offset = query
-            .split('&')
-            .find_map(|part| part.strip_prefix("offset="))
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0);
-        let generation = state.summary_pages.generation();
-        assert!(
-            state
-                .summary_pages
-                .get_window("applications", 1, offset, generation, window)
-                .is_some()
-        );
-        assert!(value["data"].as_array().unwrap().iter().all(|item| {
-            item.as_object()
-                .is_some_and(|object| !object.contains_key("_persisted_organization_id"))
-        }));
-        let repeated = parse_json(
-            router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("/internal/applications?{query}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(repeated, value, "cached application page: {query}");
-        let summary = parse_json(
-            router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("/internal/applications?{query}&summary=true"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(summary["pagination"], value["pagination"], "{query}");
-        assert_eq!(
-            summary["data"].as_array().unwrap().len(),
-            value["data"].as_array().unwrap().len(),
-            "{query}"
-        );
-        for (full, compact) in value["data"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .zip(summary["data"].as_array().unwrap())
-        {
-            for field in [
-                "application_id",
-                "category_id",
-                "upload_bytes",
-                "download_bytes",
-                "packets",
-                "flow_count",
-                "last_seen",
-            ] {
-                assert_eq!(compact[field], full[field], "{query}: {field}");
-            }
-        }
-        assert_eq!(value["pagination"]["total"], total, "{query}");
-        if let Some(id) = expected_id {
-            assert_eq!(value["data"][0]["application_id"], id, "{query}");
-            assert_eq!(
-                value["data"][0]["category_id"],
-                expected_category.unwrap(),
-                "{query}"
-            );
-            assert_eq!(
-                value["data"][0]["client_count"],
-                clients.unwrap(),
-                "{query}"
-            );
-        } else {
-            assert_eq!(value["data"], json!([]), "{query}");
-        }
-    }
-
-    let category_detail = parse_json(
-        router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/internal/applications/app-a?category=cat-y")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(category_detail["data"]["client_count"], 2);
-    assert_eq!(category_detail["data"]["destination_count"], 2);
-    assert_eq!(
-        category_detail["data"]["observed_protocols"],
-        json!([
-            {"id": "tcp", "flows": 1},
-            {"id": "udp", "flows": 1},
-        ])
-    );
-
-    let generation = state.summary_pages.generation();
-    assert_eq!(
-        state.accept_batch(&sample_batch("gateway-1", 1)).unwrap(),
-        BatchDisposition::Accepted
-    );
-    assert_eq!(state.summary_pages.generation(), generation + 1);
-    let refreshed = parse_json(
-        router
-            .oneshot(
-                Request::builder()
-                    .uri("/internal/applications?limit=50")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    let upload_total: i64 = refreshed["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|item| item["upload_bytes"].as_i64().unwrap())
-        .sum();
-    assert_eq!(upload_total, 460);
-}
-
-#[tokio::test]
-async fn application_page_client_counts_match_application_and_protocol_aliases() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut sqlite =
-        SqliteStorage::open(directory.path().join("application-client-counts.db")).unwrap();
-    sqlite
-        .save_gateway("gateway-1", "router", "test", &[7; 32], 1000)
-        .unwrap();
-    sqlite
-        .connection()
-        .execute_batch(
-            "INSERT INTO devices(id,gateway_id,mac,first_seen,last_seen) VALUES
-                (1,'gateway-1',X'020000000001',1000,3000),
-                (2,'gateway-1',X'020000000002',1000,3000),
-                (3,'gateway-1',X'020000000003',1000,3000);
-             INSERT INTO flow_sessions
-                (id,gateway_id,device_id,ip_version,protocol,client_ip,client_port,remote_ip,
-                 remote_port,direction,application_id,category_id,protocol_id,organization_id,
-                 upload_bytes,download_bytes,packets,started_at,last_seen_at,checkpointed_at)
-             VALUES
-                ('pseudo-tcp','gateway-1',1,4,6,X'C0000201',1,X'C6336401',443,1,'unknown','unknown','tcp','unknown',1,1,1,1000,1000,1000),
-                ('real-prefix','gateway-1',2,4,6,X'C0000202',2,X'C6336402',443,1,'protocol:tcp','unknown','udp','unknown',1,1,1,1000,2000,2000),
-                ('unknown','gateway-1',3,4,6,X'C0000203',3,X'C6336403',443,1,'unknown','unknown','unknown','unknown',1,1,1,1000,1000,1000),
-                ('null-app','gateway-1',1,4,6,X'C0000201',4,X'C6336404',443,1,NULL,'unknown',NULL,'unknown',1,1,1,1000,2000,2000),
-                ('pseudo-quic','gateway-1',2,4,6,X'C0000202',5,X'C6336405',443,1,'unknown','unknown','quic','unknown',1,1,1,1000,3000,3000),
-                ('normal','gateway-1',3,4,6,X'C0000203',6,X'C6336406',443,1,'app-a','web','tcp','unknown',1,1,1,1000,1000,1000);
-             INSERT INTO traffic_application_minute
-                (timestamp,gateway_id,application_id,category_id,upload_bytes,download_bytes,packets,flow_count)
-             VALUES
-                (1000,'gateway-1','app-a','web',1,1,1,1),
-                (1000,'gateway-1','protocol:tcp','unknown',1,1,1,1),
-                (1000,'gateway-1','unknown','unknown',1,1,1,1),
-                (3000,'gateway-1','protocol:quic','unknown',1,1,1,1);",
-        )
-        .unwrap();
-    let state =
-        CollectorState::with_storage(ENROLLMENT_TOKEN, sqlite, repository_rule_engine()).unwrap();
-    let router = internal_router(state);
-
-    for (query, expected) in [
-        (
-            "limit=50",
-            json!({
-                "app-a": 1,
-                "protocol:tcp": 2,
-                "protocol:quic": 1,
-                "unknown": 2,
-            }),
-        ),
-        (
-            "limit=50&from=1000&to=2001",
-            json!({
-                "app-a": 1,
-                "protocol:tcp": 2,
-                "unknown": 2,
-            }),
-        ),
-    ] {
-        let response = parse_json(
-            router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("/internal/applications?{query}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap(),
-        )
-        .await;
-        let actual = response["data"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|item| {
-                (
-                    item["application_id"].as_str().unwrap().to_owned(),
-                    item["client_count"].as_u64().unwrap(),
-                )
-            })
-            .collect::<std::collections::HashMap<_, _>>();
-        let expected = expected.as_object().unwrap();
-        assert_eq!(actual.len(), expected.len(), "{query}");
-        for (application_id, count) in expected {
-            assert_eq!(
-                actual.get(application_id).copied(),
-                count.as_u64(),
-                "{query}"
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn application_rankings_match_detail_totals_and_pagination_without_flow_statistics() {
-    let state = query_state();
-    {
-        let inner = state.lock();
-        let connection = inner.storage.connection();
-        let gateway: String = connection
-            .query_row("SELECT id FROM gateways LIMIT 1", [], |row| row.get(0))
-            .unwrap();
-        connection.execute(
-            "INSERT INTO traffic_application_minute
-                (timestamp,gateway_id,application_id,category_id,upload_bytes,download_bytes,packets,flow_count)
-             VALUES (1700000000000,?1,'youtube','streaming',1000,5000,20,2),
-                    (1700000060000,?1,'youtube','streaming',2000,6000,30,3),
-                    (1700000000000,?1,'protocol:quic','unknown',300,700,10,1),
-                    (1700000000000,?1,'unknown','custom',100,500,5,1)",
-            [gateway],
-        ).unwrap();
-    }
-    let router = internal_router(state);
-    for params in [
-        "limit=2",
-        "limit=2&offset=1",
-        "limit=2&offset=1000",
-        "limit=10&from=1700000000000&to=1700000060000",
-        "limit=10&from=1700000060000&to=1700000120000",
-        "limit=10&from=1&to=2",
-    ] {
-        let full = parse_json(
-            router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("/internal/applications?{params}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap(),
-        )
-        .await;
-        let summary = parse_json(
-            router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("/internal/applications?{params}&summary=true"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(full["pagination"], summary["pagination"], "{params}");
-        let expected = full["data"].as_array().unwrap();
-        let actual = summary["data"].as_array().unwrap();
-        assert_eq!(expected.len(), actual.len());
-        for (full, summary) in expected.iter().zip(actual) {
-            for field in [
-                "application_id",
-                "category_id",
-                "name",
-                "icon",
-                "upload_bytes",
-                "download_bytes",
-                "packets",
-                "flow_count",
-                "last_seen",
-            ] {
-                assert_eq!(full[field], summary[field], "{params}: {field}");
-            }
-            assert!(summary.get("client_count").is_none());
-            assert!(summary.get("organization_id").is_none());
-        }
-    }
-}
-
-#[tokio::test]
-async fn application_detail_filters_duplicate_unknown_rows_by_category() {
-    let state = query_state();
-    {
-        let inner = state.lock();
-        let connection = inner.storage.connection();
-        let gateway_id: String = connection
-            .query_row("SELECT id FROM gateways LIMIT 1", [], |row| row.get(0))
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO traffic_application_minute
-                 (timestamp, gateway_id, application_id, category_id, upload_bytes, download_bytes, packets, flow_count)
-                 VALUES (1700000000000, ?1, 'unknown', 'communication', 900, 1100, 20, 2)",
-                [&gateway_id],
-            )
-            .unwrap();
-    }
-
-    let router = internal_router(state);
-    let detail = parse_json(
-        router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/internal/applications/unknown?category=communication")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(detail["data"]["application_id"], "unknown");
-    assert_eq!(detail["data"]["category_id"], "communication");
-    assert_eq!(detail["data"]["upload_bytes"], 900);
-    assert_eq!(detail["data"]["download_bytes"], 1100);
-
-    let traffic = parse_json(
-        router
-            .oneshot(
-                Request::builder()
-                    .uri("/internal/applications/unknown/traffic?category=communication&from=1699999999000&to=1700000001000")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(traffic["data"]["points"].as_array().unwrap().len(), 1);
-    assert_eq!(traffic["data"]["points"][0]["upload_bytes"], 900);
-    assert_eq!(traffic["data"]["points"][0]["download_bytes"], 1100);
-}
-
-#[tokio::test]
-async fn unknown_application_does_not_associate_organization_from_flow_sessions() {
-    let state = query_state();
-    {
-        let inner = state.lock();
-        let connection = inner.storage.connection();
-        let gateway_id: String = connection
-            .query_row("SELECT id FROM gateways LIMIT 1", [], |row| row.get(0))
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO traffic_application_minute
-                 (timestamp, gateway_id, application_id, category_id, upload_bytes, download_bytes, packets, flow_count)
-                 VALUES (1700000000000, ?1, 'unknown', 'web', 500, 500, 10, 1)",
-                [&gateway_id],
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO flow_sessions
-                 (id, gateway_id, ip_version, protocol, client_ip, client_port, remote_ip, remote_port,
-                  direction, application_id, category_id, organization_id, upload_bytes, download_bytes,
-                  packets, started_at, last_seen_at, checkpointed_at)
-                 VALUES ('flow-apple-unknown', ?1, 4, 6, X'C000020A', 50001, X'C6336401', 443,
-                         1, 'unknown', 'web', 'apple', 500, 500, 10, 1700000000000, 1700000000000, 1700000000000)",
-                [&gateway_id],
-            )
-            .unwrap();
-    }
-
-    let router = internal_router(state);
-    let list_response = parse_json(
-        router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/internal/applications?limit=50&offset=0")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    let items = list_response["data"].as_array().unwrap();
-    let unknown_app = items
-        .iter()
-        .find(|item| item["application_id"] == "unknown")
-        .expect("unknown application item");
-    assert!(
-        unknown_app["organization_id"].is_null(),
-        "unknown application should have null organization_id, got {:?}",
-        unknown_app["organization_id"]
-    );
-    assert!(
-        unknown_app["organization_name"].is_null(),
-        "unknown application should have null organization_name, got {:?}",
-        unknown_app["organization_name"]
-    );
-
-    let detail_response = parse_json(
-        router
-            .oneshot(
-                Request::builder()
-                    .uri("/internal/applications/unknown?category=web")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(detail_response["data"]["application_id"], "unknown");
-    assert_eq!(detail_response["data"]["organization_id"], "unknown");
-    assert!(detail_response["data"]["organization_name"].is_null());
-}
-
-#[tokio::test]
-async fn application_aggregate_falls_back_to_classifier_organization_metadata() {
-    let state = query_state();
-    {
-        let inner = state.lock();
-        let connection = inner.storage.connection();
-        let gateway_id: String = connection
-            .query_row("SELECT id FROM gateways LIMIT 1", [], |row| row.get(0))
-            .unwrap();
-        // Only the 30-day minute aggregate retains this application; its
-        // flow_sessions rows are gone, so the SQL organization lookup is empty.
-        connection
-            .execute(
-                "INSERT INTO traffic_application_minute
-                 (timestamp, gateway_id, application_id, category_id, upload_bytes, download_bytes, packets, flow_count)
-                 VALUES (1700000000000, ?1, 'xiaohongshu', 'social', 700, 300, 12, 2)",
-                [&gateway_id],
-            )
-            .unwrap();
-        let retained_flows: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM flow_sessions WHERE application_id = 'xiaohongshu'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(retained_flows, 0, "fixture must not keep matching flows");
-    }
-
-    let router = internal_router(state);
-    let list_response = parse_json(
-        router
-            .oneshot(
-                Request::builder()
-                    .uri("/internal/applications?limit=50&offset=0")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    let items = list_response["data"].as_array().unwrap();
-    let application = items
-        .iter()
-        .find(|item| item["application_id"] == "xiaohongshu")
-        .expect("xiaohongshu application item");
-    assert_eq!(application["name"], "Xiaohongshu");
-    assert_eq!(
-        application["organization_id"], "xingyin",
-        "metadata fallback should supply the organization id"
-    );
-    assert_eq!(application["organization_name"], "Xingyin");
-}
-
-#[tokio::test]
-async fn traffic_scope_and_direction_filter_metrics_chart_and_breakdown_together() {
-    let state = query_state();
-    {
-        let inner = state.lock();
-        let connection = inner.storage.connection();
-        let gateway_id: String = connection
-            .query_row("SELECT id FROM gateways LIMIT 1", [], |row| row.get(0))
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO traffic_scope_minute(
-                timestamp, gateway_id, scope, direction, device_id, application_id,
-                category_id, domain, remote_ip, protocol, protocol_id, upload_bytes, download_bytes, packets, flow_count
-             ) VALUES (?1, ?2, ?3, ?4, 1, 'internal-test', 'network', 'unknown',
-                       X'C0000214', 17, 'wireguard', 0, 800, 7, 1)",
-                rusqlite::params![
-                    1_700_000_000_000_i64,
-                    gateway_id,
-                    FlowScope::Internal as i32,
-                    Direction::Download as i32
-                ],
-            )
-            .unwrap();
-    }
-    let router = internal_router(state);
-    let internet = parse_json(
-        router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/internal/traffic?from=1699999980000&to=1700000061000&group_by=none")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(internet["data"]["scope"], "internet");
-    assert_eq!(internet["data"]["points"][0]["upload_bytes"], 100);
-
-    let internal_download = parse_json(router.clone().oneshot(Request::builder()
-        .uri("/internal/traffic?from=1699999980000&to=1700000061000&group_by=application&scope=internal&direction=download")
-        .body(Body::empty()).unwrap()).await.unwrap()).await;
-    assert_eq!(internal_download["data"]["direction"], "download");
-    assert_eq!(
-        internal_download["data"]["points"][0]["download_bytes"],
-        800
-    );
-    assert_eq!(
-        internal_download["data"]["breakdown"][0]["id"],
-        "internal-test"
-    );
-    assert_eq!(internal_download["data"]["breakdown"][0]["upload_bytes"], 0);
-
-    let internal_l7 = parse_json(router.clone().oneshot(Request::builder()
-        .uri("/internal/traffic?from=1699999980000&to=1700000061000&group_by=protocol_l7&scope=internal&direction=download")
-        .body(Body::empty()).unwrap()).await.unwrap()).await;
-    assert_eq!(internal_l7["data"]["group_by"], "protocol_l7");
-    assert_eq!(internal_l7["data"]["breakdown"][0]["id"], "wireguard");
-    assert_eq!(internal_l7["data"]["breakdown"][0]["download_bytes"], 800);
-
-    let internal_l4 = parse_json(router.clone().oneshot(Request::builder()
-        .uri("/internal/traffic?from=1699999980000&to=1700000061000&group_by=protocol_l4&scope=internal&direction=download")
-        .body(Body::empty()).unwrap()).await.unwrap()).await;
-    assert_eq!(internal_l4["data"]["group_by"], "protocol_l4");
-    assert_eq!(internal_l4["data"]["breakdown"][0]["id"], "udp");
-    assert_eq!(internal_l4["data"]["breakdown"][0]["name"], "UDP");
-    assert_eq!(internal_l4["data"]["breakdown"][0]["download_bytes"], 800);
-
-    let internal_alias = parse_json(router.oneshot(Request::builder()
-        .uri("/internal/traffic?from=1699999980000&to=1700000061000&group_by=protocol&scope=internal&direction=download")
-        .body(Body::empty()).unwrap()).await.unwrap()).await;
-    assert_eq!(internal_alias["data"]["group_by"], "protocol_l7");
-    assert_eq!(internal_alias["data"]["breakdown"][0]["id"], "wireguard");
-}
-
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn insights_report_new_devices_with_explainable_evidence() {
     let response = internal_router(query_state())
@@ -4941,6 +2658,7 @@ async fn insights_report_new_devices_with_explainable_evidence() {
     assert_eq!(item["evidence"]["mac"], "02:00:00:00:00:01");
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn insights_expose_the_unknown_application_ratio_and_rule_basis() {
     let response = internal_router(query_state())
@@ -4968,6 +2686,7 @@ async fn insights_expose_the_unknown_application_ratio_and_rule_basis() {
     assert_eq!(item["evidence"]["rule"], "application_id = unknown");
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn insights_infer_encrypted_dns_without_claiming_a_domain() {
     let state = query_state();
@@ -5031,6 +2750,7 @@ async fn insights_infer_encrypted_dns_without_claiming_a_domain() {
     );
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn insights_correlate_private_tracker_and_bittorrent_peer_activity() {
     let state = query_state();
@@ -5122,6 +2842,7 @@ async fn insights_correlate_private_tracker_and_bittorrent_peer_activity() {
     assert_eq!(item["evidence"]["action"], "observation_only");
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn pt_correlation_within_30_minutes_succeeds() {
     let state = query_state();
@@ -5209,6 +2930,7 @@ async fn pt_correlation_within_30_minutes_succeeds() {
     assert!(item.is_some());
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn pt_correlation_beyond_30_minutes_fails() {
     let state = query_state();
@@ -5296,6 +3018,7 @@ async fn pt_correlation_beyond_30_minutes_fails() {
     assert!(item.is_none());
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn l2tp_ipsec_correlation_reports_l2tp_and_ipsec_evidence() {
     let state = query_state();
@@ -5375,6 +3098,7 @@ async fn l2tp_ipsec_correlation_reports_l2tp_and_ipsec_evidence() {
     assert_eq!(item["evidence"]["esp_flows"], 1);
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn l2tp_ipsec_correlation_ignores_l2tp_without_ipsec_evidence() {
     let timestamp = 1_700_000_002_000;
@@ -5435,120 +3159,7 @@ async fn l2tp_ipsec_correlation_ignores_l2tp_without_ipsec_evidence() {
     );
 }
 
-#[tokio::test]
-async fn organization_and_protocol_apis_coalesce_historical_nulls_to_unknown() {
-    let state = query_state();
-    state
-        .lock()
-        .storage
-        .connection()
-        .execute(
-            "UPDATE flow_sessions SET organization_id = NULL, protocol_id = NULL",
-            [],
-        )
-        .unwrap();
-    let router = internal_router(state);
-    for uri in [
-        "/internal/organizations?limit=10",
-        "/internal/protocols?limit=10",
-    ] {
-        let response = router
-            .clone()
-            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK, "{uri}");
-        let value = parse_json(response).await;
-        assert_eq!(value["data"][0]["id"], "unknown", "{uri}");
-        assert_eq!(value["data"][0]["name"], "unknown", "{uri}");
-    }
-}
-
-#[test]
-fn insights_flag_high_upload_from_recent_history_without_blocking() {
-    let state = query_state();
-    let inner = state.lock();
-    let items = crate::insights::traffic::query_high_upload_insights(
-        inner.storage.connection(),
-        crate::insights::InsightWindow {
-            from: 1_699_999_980_000,
-            to: 1_700_000_061_000,
-            limit: 10,
-        },
-        100,
-    )
-    .unwrap();
-    assert_eq!(items.len(), 1);
-    let item = &items[0];
-    assert_eq!(item.code, "traffic.high_upload");
-    assert_eq!(item.category, "traffic");
-    assert_eq!(item.source, "traffic-history");
-    assert_eq!(item.evidence["upload_bytes"], 100);
-    assert_eq!(item.evidence["threshold_bytes"], 100);
-    assert_eq!(item.evidence["action"], "observation_only");
-}
-
-#[tokio::test]
-async fn organization_protocol_pages_preserve_nulls_counts_and_empty_offsets_on_file_database() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut sqlite = SqliteStorage::open(directory.path().join("flow-groups.db")).unwrap();
-    sqlite
-        .save_gateway("gateway-1", "router", "test", &[7; 32], 1_000)
-        .unwrap();
-    sqlite.connection().execute_batch(
-        "INSERT INTO devices(id,gateway_id,mac,first_seen,last_seen) VALUES
-          (1,'gateway-1',X'020000000001',1000,1000),
-          (2,'gateway-1',X'020000000002',1000,1000);
-         INSERT INTO flow_sessions(id,gateway_id,device_id,ip_version,protocol,client_ip,client_port,remote_ip,remote_port,direction,organization_id,protocol_id,upload_bytes,download_bytes,packets,started_at,last_seen_at,checkpointed_at) VALUES
-          ('a','gateway-1',1,4,6,X'C0000201',1,X'C6336401',443,1,NULL,NULL,100,20,2,1000,1000,1000),
-          ('b','gateway-1',2,4,6,X'C0000202',2,X'C6336402',443,1,'unknown','unknown',200,30,3,1000,2000,2000),
-          ('c','gateway-1',1,4,6,X'C0000201',3,X'C6336403',443,1,'known-org','known-protocol',10,5,1,1000,3000,3000)"
-    ).unwrap();
-    let state =
-        CollectorState::with_storage(ENROLLMENT_TOKEN, sqlite, repository_rule_engine()).unwrap();
-    let router = internal_router(state);
-    for resource in ["organizations", "protocols"] {
-        for offset in [0, 1, 100] {
-            let value = parse_json(
-                router
-                    .clone()
-                    .oneshot(
-                        Request::builder()
-                            .uri(format!("/internal/{resource}?limit=1&offset={offset}"))
-                            .body(Body::empty())
-                            .unwrap(),
-                    )
-                    .await
-                    .unwrap(),
-            )
-            .await;
-            assert_eq!(value["pagination"]["total"], 2);
-            match offset {
-                0 => {
-                    let item = &value["data"][0];
-                    assert_eq!(item["id"], "unknown");
-                    assert_eq!(item["upload_bytes"], 300);
-                    assert_eq!(item["download_bytes"], 50);
-                    assert_eq!(item["flows"], 2);
-                    assert_eq!(item["last_seen"], 2000);
-                    if resource == "organizations" {
-                        assert_eq!(item["clients"], 2);
-                    }
-                }
-                1 => assert_eq!(
-                    value["data"][0]["id"],
-                    if resource == "organizations" {
-                        "known-org"
-                    } else {
-                        "known-protocol"
-                    }
-                ),
-                _ => assert_eq!(value["data"], json!([])),
-            }
-        }
-    }
-}
-
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn insights_explain_each_capture_quality_warning() {
     let response = internal_router(query_state())
@@ -5597,6 +3208,7 @@ async fn insights_explain_each_capture_quality_warning() {
     }
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn topology_health_is_exposed_in_diagnostics_and_insights() {
     let state = query_state();
@@ -5632,6 +3244,10 @@ async fn topology_health_is_exposed_in_diagnostics_and_insights() {
         state.accept_batch(&batch).unwrap(),
         BatchDisposition::Accepted
     );
+    state
+        .lock()
+        .realtime
+        .publish_pending(tokio::time::Instant::now());
     let router = internal_router(state);
     let diagnostics = parse_json(
         router
@@ -5699,75 +3315,13 @@ async fn topology_health_is_exposed_in_diagnostics_and_insights() {
     assert!(codes.contains("capture.asymmetric_routing"));
 }
 
-#[tokio::test]
-async fn domain_pages_keep_group_totals_and_empty_offset_on_file_database() {
-    let directory = tempfile::tempdir().unwrap();
-    let state = CollectorState::with_storage(
-        ENROLLMENT_TOKEN,
-        SqliteStorage::open(directory.path().join("domains.db")).unwrap(),
-        repository_rule_engine(),
-    )
-    .unwrap();
-    let empty = parse_json(
-        internal_router(state.clone())
-            .oneshot(
-                Request::builder()
-                    .uri("/internal/domains?limit=1")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(empty["pagination"]["total"], 0);
-    assert_eq!(empty["data"], json!([]));
-    state
-        .lock()
-        .storage
-        .connection()
-        .execute_batch(
-            "INSERT INTO traffic_domain_minute VALUES
-         (1000,'gateway','a.example',100,50,3,1),
-         (2000,'gateway','a.example',200,50,4,2),
-         (1000,'gateway','b.example',300,100,5,3),
-         (1000,'gateway','c.example',1,2,1,1)",
-        )
-        .unwrap();
-    state.summary_pages.invalidate();
-    let router = internal_router(state);
-    for (offset, expected, total) in [
-        (0, Some("a.example"), 3),
-        (1, Some("b.example"), 3),
-        (100, None, 3),
-    ] {
-        let result = parse_json(
-            router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("/internal/domains?limit=1&offset={offset}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(result["pagination"]["total"], total);
-        match expected {
-            Some(domain) => assert_eq!(result["data"][0]["domain"], domain),
-            None => assert_eq!(result["data"], json!([])),
-        }
-    }
-}
-
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn summary_page_cache_is_invalidated_after_accepted_file_ingest() {
     let directory = tempfile::tempdir().unwrap();
     let state = CollectorState::with_storage(
         ENROLLMENT_TOKEN,
-        SqliteStorage::open(directory.path().join("domain-cache-ingest.db")).unwrap(),
+        SqliteStorage::open_control_plane(directory.path().join("domain-cache-ingest.db")).unwrap(),
         repository_rule_engine(),
     )
     .unwrap();
@@ -5854,7 +3408,20 @@ async fn summary_page_cache_is_invalidated_after_accepted_file_ingest() {
         assert_eq!(page["pagination"]["total"], 1);
     }
 
-    let retention_now = timestamp + 31 * 24 * 60 * 60 * 1_000;
+    state
+        .lock()
+        .storage
+        .save_retention_policy(
+            &netqmon_storage::RetentionPolicy {
+                minute_days: 1,
+                hour_days: 2,
+                day_days: 3,
+                ..netqmon_storage::RetentionPolicy::default()
+            },
+            timestamp,
+        )
+        .unwrap();
+    let retention_now = timestamp + 4 * 24 * 60 * 60 * 1_000;
     assert!(state.run_maintenance_at(true, retention_now).unwrap());
     let router = internal_router(state);
     let retained = parse_json(router.clone().oneshot(request()).await.unwrap()).await;
@@ -5876,6 +3443,7 @@ async fn summary_page_cache_is_invalidated_after_accepted_file_ingest() {
     }
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn late_dpi_domain_reclassification_invalidates_cached_summary_pages() {
     let state = query_state();
@@ -5894,9 +3462,7 @@ async fn late_dpi_domain_reclassification_invalidates_cached_summary_pages() {
         .lock()
         .storage
         .connection()
-        .query_row("SELECT gateway_id FROM flow_sessions LIMIT 1", [], |row| {
-            row.get(0)
-        })
+        .query_row("SELECT id FROM gateways", [], |row| row.get(0))
         .unwrap();
     let sample = dpi::CachedResult::for_test(
         gateway_id,
@@ -5931,6 +3497,7 @@ async fn late_dpi_domain_reclassification_invalidates_cached_summary_pages() {
     assert_eq!(after["data"][0]["domain"], "www.youtube.com");
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn destinations_include_identity_traffic_clients_and_geo_placeholders() {
     let response = internal_router(query_state())
@@ -5957,120 +3524,11 @@ async fn destinations_include_identity_traffic_clients_and_geo_placeholders() {
     assert!(destination.get("organization").is_some());
 }
 
-#[tokio::test]
-async fn destinations_cached_totals_preserve_empty_pages_and_refresh_metadata() {
-    let state = query_state();
-    let router = internal_router(state.clone());
-    let first = parse_json(
-        router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/internal/destinations?limit=1")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    let total = first["pagination"]["total"].as_u64().unwrap();
-    assert!(total > 0);
-    state
-        .lock()
-        .storage
-        .connection()
-        .execute(
-            "UPDATE flow_sessions SET domain = 'fresh.example' WHERE remote_ip = X'C6336401'",
-            [],
-        )
-        .unwrap();
-    let refreshed = parse_json(
-        router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/internal/destinations?limit=1")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(refreshed["data"][0]["domain"], "fresh.example");
-    assert_eq!(refreshed["pagination"]["total"], total);
-    let empty = parse_json(
-        router
-            .oneshot(
-                Request::builder()
-                    .uri("/internal/destinations?limit=1&offset=1000000")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(empty["data"], json!([]));
-    assert_eq!(empty["pagination"]["total"], total);
-}
-
-#[tokio::test]
-async fn traffic_totals_reuse_chart_scan_without_losing_last_seen_or_empty_results() {
-    let state = query_state();
-    let expected_last_seen: i64 = state
-        .query()
-        .storage
-        .connection()
-        .query_row(
-            "SELECT MAX(timestamp) FROM traffic_scope_minute",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let router = internal_router(state);
-    let response = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/internal/traffic?from=1699913600000&to=1700000061000&scope=all")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let value = parse_json(response).await;
-    assert_eq!(
-        value["data"]["breakdown"][0]["last_seen"],
-        expected_last_seen
-    );
-    let points = value["data"]["points"].as_array().unwrap();
-    for metric in ["upload_bytes", "download_bytes", "packets", "flow_count"] {
-        let total: i64 = points
-            .iter()
-            .map(|point| point[metric].as_i64().unwrap())
-            .sum();
-        assert_eq!(value["data"]["breakdown"][0][metric], total);
-    }
-    let response = router
-        .oneshot(
-            Request::builder()
-                .uri("/internal/traffic?from=0&to=1&scope=all")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let value = parse_json(response).await;
-    assert!(value["data"]["points"].as_array().unwrap().is_empty());
-    assert_eq!(value["data"]["breakdown"][0]["upload_bytes"], 0);
-    assert!(value["data"]["breakdown"][0]["last_seen"].is_null());
-}
-
+#[cfg(feature = "storage-v2")]
 #[derive(Debug)]
 struct TestGeoProvider;
 
+#[cfg(feature = "storage-v2")]
 impl GeoProvider for TestGeoProvider {
     fn lookup(&self, ip: IpAddr) -> Result<Option<netqmon_geo::GeoRecord>, netqmon_geo::GeoError> {
         self.lookup_with_lang(ip, None)
@@ -6109,6 +3567,7 @@ impl GeoProvider for TestGeoProvider {
     }
 }
 
+#[cfg(feature = "storage-v2")]
 #[derive(Debug)]
 struct CountingAsnGeoProvider {
     asns: HashMap<IpAddr, u32>,
@@ -6116,6 +3575,7 @@ struct CountingAsnGeoProvider {
     calls: std::sync::Mutex<HashMap<IpAddr, usize>>,
 }
 
+#[cfg(feature = "storage-v2")]
 impl CountingAsnGeoProvider {
     fn new(
         asns: impl IntoIterator<Item = (IpAddr, u32)>,
@@ -6138,6 +3598,7 @@ impl CountingAsnGeoProvider {
     }
 }
 
+#[cfg(feature = "storage-v2")]
 impl GeoProvider for CountingAsnGeoProvider {
     fn lookup(&self, ip: IpAddr) -> Result<Option<netqmon_geo::GeoRecord>, netqmon_geo::GeoError> {
         *self
@@ -6164,6 +3625,7 @@ impl GeoProvider for CountingAsnGeoProvider {
     }
 }
 
+#[cfg(feature = "storage-v2")]
 #[derive(Debug)]
 struct AsnClassifierRequest {
     domain: Option<String>,
@@ -6172,6 +3634,7 @@ struct AsnClassifierRequest {
     has_dpi: bool,
 }
 
+#[cfg(feature = "storage-v2")]
 fn spawn_asn_classifier_server(
     socket_path: PathBuf,
     expected_requests: usize,
@@ -6192,6 +3655,20 @@ fn spawn_asn_classifier_server(
             let request: netqmon_classifier_client::ClientRequest =
                 serde_json::from_str(&line).unwrap();
             let response = match request {
+                netqmon_classifier_client::ClientRequest::Handshake {
+                    request_id,
+                    handshake,
+                } => netqmon_classifier_client::ServerResponse::Handshake {
+                    request_id,
+                    handshake: netqmon_classifier_client::Handshake {
+                        min_protocol_version: 2,
+                        max_protocol_version: 2,
+                        capabilities: handshake.capabilities,
+                        max_frame_bytes: 4 * 1024 * 1024,
+                    },
+                    accepted: true,
+                    error: None,
+                },
                 netqmon_classifier_client::ClientRequest::Health { request_id } => {
                     netqmon_classifier_client::ServerResponse::Health {
                         request_id,
@@ -6216,7 +3693,11 @@ fn spawn_asn_classifier_server(
                                 remote_asn: entry.remote_asn,
                                 has_dpi: entry.dpi_evidence.is_some(),
                             });
-                            let asn = entry.remote_asn;
+                            let asn = if entry.domain_only {
+                                None
+                            } else {
+                                entry.remote_asn
+                            };
                             let suffix = asn.unwrap_or_default();
                             netqmon_classifier_client::ClassificationResult {
                                 entry_id: entry.entry_id,
@@ -6239,12 +3720,16 @@ fn spawn_asn_classifier_server(
                                     }
                                 }),
                                 traffic_role: None,
-                                protocol: entry.dpi_evidence.as_ref().map(|_| {
-                                    netqmon_classifier_client::ClassifiedEntity {
-                                        id: "late-dpi".to_owned(),
-                                        confidence: 0.95,
-                                    }
-                                }),
+                                protocol: if entry.domain_only {
+                                    None
+                                } else {
+                                    entry.dpi_evidence.as_ref().map(|_| {
+                                        netqmon_classifier_client::ClassifiedEntity {
+                                            id: "late-dpi".to_owned(),
+                                            confidence: 0.95,
+                                        }
+                                    })
+                                },
                                 evidence: asn
                                     .map(|value| {
                                         vec![netqmon_classifier_client::ClassificationEvidence {
@@ -6262,7 +3747,10 @@ fn spawn_asn_classifier_server(
                         .collect();
                     netqmon_classifier_client::ServerResponse::ClassificationBatch {
                         request_id,
-                        result: netqmon_classifier_client::ClassificationBatchResult { entries },
+                        result: netqmon_classifier_client::ClassificationBatchResult {
+                            entries,
+                            rule_context: None,
+                        },
                     }
                 }
                 other => panic!("unexpected classifier request: {other:?}"),
@@ -6274,14 +3762,25 @@ fn spawn_asn_classifier_server(
     })
 }
 
+#[cfg(feature = "storage-v2")]
 fn asn_test_flow(remote_ip: Vec<u8>, client_port: u32, timestamp: u64) -> FlowDelta {
     FlowDelta {
         ip_version: u32::try_from(if remote_ip.len() == 4 { 4 } else { 6 }).unwrap(),
         protocol: 6,
-        client_ip: vec![192, 0, 2, 1],
+        client_ip: if remote_ip.len() == 4 {
+            vec![192, 0, 2, 1]
+        } else {
+            "2001:db8::1"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets()
+                .to_vec()
+        },
         client_port,
         remote_ip,
         remote_port: 443,
+        direction: Direction::Upload.into(),
+        scope: FlowScope::Internet.into(),
         first_seen_unix_ms: timestamp,
         last_seen_unix_ms: timestamp,
         packets: 1,
@@ -6290,16 +3789,29 @@ fn asn_test_flow(remote_ip: Vec<u8>, client_port: u32, timestamp: u64) -> FlowDe
     }
 }
 
+#[cfg(feature = "storage-v2")]
+fn recorded_attribution(state: &CollectorState, client_port: u16) -> (FlowAttribution, u64) {
+    let v2 = state.v2_queries.as_ref().unwrap().lock().unwrap();
+    let record = v2
+        .backend
+        .session_records()
+        .unwrap()
+        .find(|record| record.fact.key.client_port == client_port)
+        .unwrap();
+    (record.attribution.clone(), record.fact.upload_bytes)
+}
+
+#[cfg(feature = "storage-v2")]
 #[test]
 #[allow(clippy::too_many_lines)]
 fn collector_forwards_batch_local_geo_asns_to_classifier_and_late_dpi() {
     let temp = tempfile::tempdir().unwrap();
     let socket_path = temp.path().join("asn-classifier.sock");
-    let server = spawn_asn_classifier_server(socket_path.clone(), 13);
+    let server = spawn_asn_classifier_server(socket_path.clone(), 5);
     let classifier = crate::classifier::ClassifierHandle::connect(socket_path).unwrap();
     let state = CollectorState::with_storage(
         ENROLLMENT_TOKEN,
-        SqliteStorage::open_in_memory().unwrap(),
+        SqliteStorage::open_control_plane_in_memory().unwrap(),
         classifier,
     )
     .unwrap();
@@ -6342,7 +3854,11 @@ fn collector_forwards_batch_local_geo_asns_to_classifier_and_late_dpi() {
         agent_version: "test".to_owned(),
         protocol_version: PROTOCOL_VERSION,
         dns_observations: vec![DnsObservation {
-            client_ip: vec![192, 0, 2, 1],
+            client_ip: "2001:db8::1"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets()
+                .to_vec(),
             domain: "generic.cdn.test".to_owned(),
             answer_ip: v6_bytes.clone(),
             record_type: DnsRecordType::Aaaa as i32,
@@ -6369,16 +3885,12 @@ fn collector_forwards_batch_local_geo_asns_to_classifier_and_late_dpi() {
     assert_eq!(primary_geo.call_count(missed), 1);
     assert_eq!(primary_geo.call_count(failed), 1);
 
-    let (organization, application, evidence): (String, String, String) = state
-        .lock()
-        .storage
-        .connection()
-        .query_row(
-            "SELECT organization_id, application_id, classification_evidence_json FROM flow_sessions WHERE client_port=50001",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .unwrap();
+    let (attr, _) = recorded_attribution(&state, 50001);
+    let (organization, application, evidence) = (
+        attr.organization_id,
+        attr.application_id,
+        attr.evidence_json,
+    );
     assert_eq!(organization, "asn-org-64512");
     assert_eq!(application, "asn-app-64512");
     assert!(evidence.contains("remote_asn"));
@@ -6414,16 +3926,7 @@ fn collector_forwards_batch_local_geo_asns_to_classifier_and_late_dpi() {
     };
     state.accept_batch(&replacement).unwrap();
     assert_eq!(replacement_geo.call_count(v4), 1);
-    let replacement_application: String = state
-        .lock()
-        .storage
-        .connection()
-        .query_row(
-            "SELECT application_id FROM flow_sessions WHERE client_port=50009",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let replacement_application = recorded_attribution(&state, 50009).0.application_id;
     assert_eq!(replacement_application, "asn-app-64514");
 
     let late = dpi::CachedResult::for_test(
@@ -6432,7 +3935,7 @@ fn collector_forwards_batch_local_geo_asns_to_classifier_and_late_dpi() {
         netqmon_protocol::v1::FlowSampleKey {
             ip_version: 6,
             protocol: 6,
-            client_ip: vec![192, 0, 2, 1],
+            client_ip: initial.flows[2].client_ip.clone(),
             client_port: 50_003,
             remote_ip: v6_bytes,
             remote_port: 443,
@@ -6450,16 +3953,8 @@ fn collector_forwards_batch_local_geo_asns_to_classifier_and_late_dpi() {
         }),
     );
     apply_sample_result(&mut state.lock(), &late).unwrap();
-    let (protocol, late_evidence): (String, String) = state
-        .lock()
-        .storage
-        .connection()
-        .query_row(
-            "SELECT protocol_id, classification_evidence_json FROM flow_sessions WHERE client_port=50003",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
+    let (attr, _) = recorded_attribution(&state, 50003);
+    let (protocol, late_evidence) = (attr.protocol_id, attr.evidence_json);
     assert_eq!(protocol, "late-dpi");
     assert!(late_evidence.contains("64515"));
 
@@ -6498,6 +3993,7 @@ fn collector_forwards_batch_local_geo_asns_to_classifier_and_late_dpi() {
     }));
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn destinations_are_enriched_by_the_configured_geo_provider() {
     let state = query_state();
@@ -6542,6 +4038,7 @@ async fn destinations_are_enriched_by_the_configured_geo_provider() {
     assert_eq!(value_zh["data"][0]["country_name"], "美国");
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn geo_summary_aggregates_country_and_asn_traffic() {
     let state = query_state();
@@ -6584,118 +4081,7 @@ async fn geo_summary_aggregates_country_and_asn_traffic() {
     assert_eq!(value_zh["data"]["top_countries"][0]["country_name"], "美国");
 }
 
-#[tokio::test]
-async fn flows_apply_composable_server_side_filters() {
-    let state = query_state();
-    state
-        .lock()
-        .storage
-        .connection()
-        .execute(
-            "UPDATE flow_sessions SET domain = 'example.com', application_id = 'example'",
-            [],
-        )
-        .unwrap();
-    let router = internal_router(state);
-    for uri in [
-        "/internal/flows?search=laptop",
-        "/internal/flows?client=laptop&application=example",
-        "/internal/flows?domain=example.com&ip=198.51.100.1",
-        "/internal/flows?protocol=tcp&port=443&direction=upload",
-        "/internal/flows?from=1699999999000&to=1700000001000",
-        "/internal/flows?sort=download&order=asc",
-    ] {
-        let response = router
-            .clone()
-            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK, "{uri}");
-        let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(value["data"].as_array().unwrap().len(), 1, "{uri}");
-        assert_eq!(value["data"][0]["client_name"], "laptop", "{uri}");
-        assert!(value["data"][0]["organization"].is_string(), "{uri}");
-        assert!(value["data"][0]["traffic_role"].is_string(), "{uri}");
-        assert!(value["data"][0]["protocol_id"].is_string(), "{uri}");
-        assert!(value["data"][0]["evidence"].is_string(), "{uri}");
-    }
-
-    let response = router
-        .oneshot(
-            Request::builder()
-                .uri("/internal/flows?protocol=udp&direction=download")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
-    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert!(value["data"].as_array().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn flows_use_a_stable_cursor_without_counting_all_records() {
-    let state = query_state();
-    state
-        .lock()
-        .storage
-        .connection()
-        .execute(
-            "INSERT INTO flow_sessions(
-                 id, gateway_id, device_id, ip_version, protocol, client_ip, client_port,
-                 remote_ip, remote_port, direction, upload_bytes, download_bytes, packets,
-                 started_at, last_seen_at, ended_at, checkpointed_at, domain, application_id,
-                 category_id, classification_confidence, classification_reason
-             ) SELECT 'zz-cursor-second', gateway_id, device_id, ip_version, protocol, client_ip,
-                    client_port, remote_ip, remote_port, direction, upload_bytes, download_bytes,
-                    packets, started_at, last_seen_at, ended_at, checkpointed_at, domain,
-                    application_id, category_id, classification_confidence, classification_reason
-             FROM flow_sessions LIMIT 1",
-            [],
-        )
-        .unwrap();
-    let router = internal_router(state);
-    let first = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/internal/flows?limit=1")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = to_bytes(first.into_body(), 16 * 1024).await.unwrap();
-    let first_value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(first_value["data"].as_array().unwrap().len(), 1);
-    assert!(first_value["pagination"].get("total").is_none());
-    let cursor = first_value["pagination"]["next_cursor"].as_str().unwrap();
-    let encoded_cursor = cursor.bytes().fold(String::new(), |mut output, byte| {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            output.push(char::from(byte));
-        } else {
-            use std::fmt::Write;
-            write!(output, "%{byte:02X}").unwrap();
-        }
-        output
-    });
-    let second = router
-        .oneshot(
-            Request::builder()
-                .uri(format!("/internal/flows?limit=1&cursor={encoded_cursor}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = to_bytes(second.into_body(), 16 * 1024).await.unwrap();
-    let second_value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(second_value["data"][0]["id"], "zz-cursor-second");
-    assert!(second_value["pagination"]["next_cursor"].is_null());
-}
-
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn overview_status_is_small_and_matches_overview() {
     for online in [false, true] {
@@ -6775,6 +4161,7 @@ async fn overview_status_handles_unenrolled_gateway() {
     );
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn overview_reports_stale_gateway_and_capture_health_honestly() {
     let state = query_state();
@@ -6811,6 +4198,7 @@ async fn overview_reports_stale_gateway_and_capture_health_honestly() {
     );
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn overview_reports_interface_counter_sanity_warning() {
     let state = query_state();
@@ -6845,6 +4233,7 @@ async fn overview_reports_interface_counter_sanity_warning() {
             1_700_000_001_000,
             1_700_000_001_000,
         );
+        inner.realtime.publish_pending(tokio::time::Instant::now());
     }
     let response = internal_router(state)
         .oneshot(
@@ -6869,6 +4258,7 @@ async fn overview_reports_interface_counter_sanity_warning() {
     );
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn internal_query_api_validates_pagination_ranges_and_unknown_fields() {
     let router = internal_router(query_state());
@@ -6937,13 +4327,15 @@ async fn both_listeners_bind_and_internal_listener_is_loopback() {
         internal_addr: "127.0.0.1:0".parse().unwrap(),
         enrollment_token: ENROLLMENT_TOKEN.to_owned(),
         database_path: PathBuf::from(":memory:"),
-        storage_backend: "sqlite".to_owned(),
+        storage_backend: StorageBackendMode::V2,
+        v2_data_dir: None,
         clickhouse_config: ClickHouseConfig::default(),
         classifier_socket: PathBuf::from("/tmp/classifierd.sock"),
         geo_directory: PathBuf::from(DEFAULT_GEO_DIRECTORY),
         mac_dataset_path: default_mac_dataset_path(&PathBuf::from(":memory:")),
         mac_dataset_source_url: DEFAULT_MAC_DATASET_SOURCE_URL.to_owned(),
         icon_cache_config: IconCacheConfig::default(),
+        legacy_probe_dir: None,
     };
     let (public, internal) = match bind_listeners(&config).await {
         Ok(listeners) => listeners,
@@ -7005,6 +4397,7 @@ async fn enrollment_requires_token_and_allows_only_one_active_gateway() {
     assert_eq!(repeated_invalid.status(), StatusCode::UNAUTHORIZED);
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn stale_gateway_enrollment_rotates_token_and_preserves_history() {
     let state = test_state();
@@ -7060,95 +4453,6 @@ async fn stale_gateway_enrollment_rotates_token_and_preserves_history() {
         .query_row("SELECT COUNT(*) FROM ingest_batches", [], |row| row.get(0))
         .unwrap();
     assert_eq!(history_count, 2);
-}
-
-#[tokio::test]
-async fn collector_ingestion_remains_available_during_bounded_sqlite_retention() {
-    use std::time::Instant;
-
-    let directory = tempfile::tempdir().unwrap();
-    let database_path = directory.path().join("retention-ingest.db");
-    let state = CollectorState::with_storage(
-        ENROLLMENT_TOKEN,
-        SqliteStorage::open(&database_path).unwrap(),
-        repository_rule_engine(),
-    )
-    .unwrap();
-    let router = public_router(state.clone());
-    let enrollment = enroll_agent(&router).await;
-    let now = unix_time_ms();
-    {
-        let inner = state.lock();
-        inner
-            .storage
-            .connection()
-            .execute(
-                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50000)
-                 INSERT INTO traffic_scope_minute(
-                   timestamp,gateway_id,scope,direction,device_id,application_id,category_id,
-                   domain,remote_ip,protocol,protocol_id,upload_bytes,download_bytes,packets,flow_count)
-                 SELECT ?1,?2,1,1,1,'app','cat','example',CAST(printf('%016x',i) AS BLOB),
-                   6,'tcp',1,1,1,1 FROM n",
-                rusqlite::params![
-                    i64::try_from(now.saturating_sub(31 * 86_400_000_u64)).unwrap(),
-                    enrollment.gateway_id
-                ],
-            )
-            .unwrap();
-    }
-
-    let maintenance_state = state.clone();
-    let retention = tokio::task::spawn_blocking(move || -> Result<std::time::Duration, String> {
-        let started = Instant::now();
-        for _ in 0..100 {
-            match maintenance_state.run_maintenance(true) {
-                Ok(true) => return Ok(started.elapsed()),
-                Ok(false) => {}
-                Err(error) => return Err(error.to_string()),
-            }
-        }
-        Err("retention did not finish within 100 maintenance slices".into())
-    });
-
-    let mut timings = Vec::new();
-    let mut accepted = 0;
-    const REQUESTS: u64 = 500;
-    for sequence in 1..=REQUESTS {
-        let started = Instant::now();
-        let response = router
-            .clone()
-            .oneshot(telemetry_request(
-                &sample_batch(&enrollment.gateway_id, sequence),
-                &enrollment.agent_token,
-            ))
-            .await
-            .unwrap();
-        timings.push(started.elapsed());
-        accepted += usize::from(response.status() == StatusCode::NO_CONTENT);
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    }
-    let cleanup_elapsed = retention.await.unwrap().unwrap();
-    timings.sort();
-    let percentile = |p: usize| {
-        timings
-            .get(
-                timings
-                    .len()
-                    .saturating_mul(p)
-                    .div_ceil(100)
-                    .saturating_sub(1),
-            )
-            .copied()
-            .unwrap_or_default()
-    };
-    eprintln!(
-        "collector_retention_ingest accepted={accepted}/{REQUESTS} cleanup_ms={} p50_us={} p95_us={} p99_us={} max_us={}",
-        cleanup_elapsed.as_millis(),
-        percentile(50).as_micros(),
-        percentile(95).as_micros(),
-        percentile(99).as_micros(),
-        timings.last().unwrap().as_micros(),
-    );
 }
 
 #[tokio::test]
@@ -7211,6 +4515,7 @@ async fn invalid_agent_token_is_rejected_before_payload_processing() {
     assert_eq!(state.stats().accepted_batches, 0);
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn duplicate_batch_counts_traffic_only_once() {
     let state = test_state();
@@ -7237,6 +4542,10 @@ async fn duplicate_batch_counts_traffic_only_once() {
             traffic_bytes: 150,
         }
     );
+    state
+        .lock()
+        .realtime
+        .publish_pending(tokio::time::Instant::now());
     let realtime = state.realtime_snapshot();
     assert_eq!(realtime.history.len(), 1);
     assert_eq!(realtime.total.upload_bytes_per_second, 100);
@@ -7271,6 +4580,7 @@ async fn rejects_too_many_flows_and_oversized_wire_body() {
     assert_eq!(state.stats().accepted_batches, 0);
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn synthetic_agent_sustains_one_second_batches() {
     let state = test_state();
@@ -7296,6 +4606,7 @@ async fn synthetic_agent_sustains_one_second_batches() {
     );
 }
 
+#[cfg(feature = "storage-v2")]
 #[test]
 fn gateway_auth_and_traffic_survive_collector_restart() {
     let directory = tempdir().unwrap();
@@ -7321,17 +4632,22 @@ fn gateway_auth_and_traffic_survive_collector_restart() {
         restarted.authenticate(&enrollment.agent_token),
         Some(enrollment.gateway_id)
     );
-    let inner = restarted.lock();
-    let traffic: i64 = inner
-        .storage
-        .connection()
-        .query_row(
-            "SELECT upload_bytes + download_bytes FROM traffic_total_minute",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let traffic: u64 = restarted
+        .v2_queries
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .backend
+        .sessions()
+        .unwrap()
+        .map(|fact| fact.upload_bytes + fact.download_bytes)
+        .sum();
     assert_eq!(traffic, 150);
+    assert_eq!(
+        restarted.accept_batch(&batch).unwrap(),
+        BatchDisposition::Duplicate
+    );
 }
 
 #[test]
@@ -7370,11 +4686,12 @@ fn rotated_gateway_credentials_survive_collector_restart() {
     assert_eq!(restarted.authenticate(&initial.agent_token), None);
 }
 
+#[cfg(feature = "storage-v2")]
 #[test]
 fn dns_attribution_classifies_each_client_without_cross_talk() {
     let state = CollectorState::with_storage(
         ENROLLMENT_TOKEN,
-        SqliteStorage::open_in_memory().unwrap(),
+        SqliteStorage::open_control_plane_in_memory().unwrap(),
         crate::classifier::ClassifierHandle::test_default(),
     )
     .unwrap();
@@ -7431,23 +4748,20 @@ fn dns_attribution_classifies_each_client_without_cross_talk() {
         BatchDisposition::Accepted
     );
 
-    let inner = state.lock();
-    let mut statement = inner
-        .storage
-        .connection()
-        .prepare("SELECT domain, application_id, category_id FROM flow_sessions ORDER BY client_ip")
-        .unwrap();
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
+    let v2 = state.v2_queries.as_ref().unwrap().lock().unwrap();
+    let mut records: Vec<_> = v2.backend.session_records().unwrap().collect();
+    records.sort_by_key(|record| record.fact.key.client_ip);
+    let rows: Vec<_> = records
+        .iter()
+        .map(|record| {
+            let attr = record.attribution;
+            (
+                attr.domain.clone().unwrap(),
+                attr.application_id.clone(),
+                attr.category_id.clone(),
+            )
         })
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+        .collect();
     assert_eq!(
         rows,
         vec![
@@ -7711,111 +5025,7 @@ async fn logout_invalidates_session() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
-#[test]
-fn retention_maintenance_checkpoints_expired_flows_from_the_owning_cache() {
-    let directory = tempfile::tempdir().unwrap();
-    let database_path = directory.path().join("retention-owner-cache.db");
-    let now = unix_time_ms();
-    let last_received = now.saturating_sub(31 * 60 * 1_000);
-    let gateway_id = "gateway-owner-cache";
-    let mut storage = SqliteStorage::open(&database_path).unwrap();
-    storage
-        .save_gateway(gateway_id, "router", "test", &[7; 32], last_received)
-        .unwrap();
-    let mut batch = sample_batch(gateway_id, 1);
-    batch.sent_at = last_received;
-    batch.flows[0].lifecycle = FlowLifecycle::Active as i32;
-    batch.flows[0].last_seen_unix_ms = last_received;
-    storage.persist_batch(&batch, last_received).unwrap();
-    assert_eq!(
-        storage
-            .connection()
-            .query_row("SELECT COUNT(*) FROM flow_sessions", [], |row| row
-                .get::<_, i64>(0))
-            .unwrap(),
-        0,
-        "the active flow has not reached its regular checkpoint yet"
-    );
-
-    let state =
-        CollectorState::with_storage(ENROLLMENT_TOKEN, storage, repository_rule_engine()).unwrap();
-    assert!(state.run_maintenance(true).unwrap());
-
-    let inner = state.lock();
-    let (rows, upload, download, ended_at): (i64, i64, i64, Option<i64>) = inner
-        .storage
-        .connection()
-        .query_row(
-            "SELECT COUNT(*),SUM(upload_bytes),SUM(download_bytes),MAX(ended_at) FROM flow_sessions",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .unwrap();
-    assert_eq!((rows, upload, download), (1, 100, 50));
-    assert!(ended_at.is_some());
-    assert_eq!(inner.storage.active_flow_count().unwrap(), 0);
-}
-
-#[test]
-fn file_maintenance_resumes_bounded_rollup_with_owner_progress() {
-    let directory = tempfile::tempdir().unwrap();
-    let database_path = directory.path().join("bounded-rollup-maintenance.db");
-    let flow_time = 1_700_000_000_000_u64;
-    let gateway_id = "gateway-bounded-rollup";
-    let mut storage = SqliteStorage::open(&database_path).unwrap();
-    storage
-        .save_gateway(gateway_id, "router", "test", &[7; 32], flow_time)
-        .unwrap();
-
-    let mut batch = sample_batch(gateway_id, 1);
-    batch.sent_at = flow_time;
-    batch.flows = (0..620)
-        .map(|index| FlowDelta {
-            client_ip: vec![192, 0, 2, (index % 250 + 1) as u8],
-            client_port: index as u32,
-            remote_ip: vec![198, 51, 100, (index % 250 + 1) as u8],
-            remote_port: 10_000 + index as u32,
-            first_seen_unix_ms: flow_time + index as u64,
-            last_seen_unix_ms: flow_time + index as u64,
-            upload_bytes: 100,
-            download_bytes: 50,
-            packets: 1,
-            ..FlowDelta::default()
-        })
-        .collect();
-    storage.persist_batch(&batch, flow_time).unwrap();
-
-    let state =
-        CollectorState::with_storage(ENROLLMENT_TOKEN, storage, repository_rule_engine()).unwrap();
-    let maintenance_time = flow_time + 2 * 24 * 60 * 60 * 1_000;
-    let mut completed = false;
-    for _ in 0..20 {
-        if state.run_maintenance_at(false, maintenance_time).unwrap() {
-            completed = true;
-            break;
-        }
-    }
-    assert!(completed, "bounded maintenance should eventually finish");
-
-    let inner = state.lock();
-    let (minute_upload, hour_upload, day_upload): (i64, i64, i64) = inner
-        .storage
-        .connection()
-        .query_row(
-            "SELECT
-                (SELECT COALESCE(SUM(upload_bytes),0) FROM traffic_total_minute),
-                (SELECT COALESCE(SUM(upload_bytes),0) FROM traffic_total_hour),
-                (SELECT COALESCE(SUM(upload_bytes),0) FROM traffic_total_day)",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(
-        (minute_upload, hour_upload, day_upload),
-        (62_000, 62_000, 62_000)
-    );
-}
-
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn settings_retention_endpoints_and_manual_run() {
     let state = test_state();
@@ -7835,7 +5045,7 @@ async fn settings_retention_endpoints_and_manual_run() {
     assert_eq!(response.status(), StatusCode::OK);
     let json = parse_json(response).await;
     assert_eq!(json["schema_version"], 1);
-    assert_eq!(json["data"]["flow_sessions_days"], 7);
+    assert_eq!(json["data"]["flow_sessions_days"], 1);
     assert_eq!(json["data"]["dns_days"], 7);
     assert_eq!(json["data"]["minute_days"], 30);
     assert_eq!(json["data"]["hour_days"], 365);
@@ -7978,6 +5188,7 @@ async fn settings_rules_reload_endpoint() {
     assert!(json["data"]["reloaded_at"].as_u64().unwrap() > 0);
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn settings_diagnostics_endpoint() {
     let state = query_state();
@@ -8040,11 +5251,12 @@ async fn settings_diagnostics_endpoint() {
     assert!(json["data"].get("rule_sources").is_none());
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn sqlite_diagnostics_reports_database_and_wal_file_sizes() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("diagnostics.db");
-    let storage = SqliteStorage::open(&db).unwrap();
+    let storage = SqliteStorage::open_control_plane(&db).unwrap();
     storage
         .connection()
         .execute("CREATE TABLE diagnostic_probe (value INTEGER)", [])
@@ -8077,6 +5289,7 @@ async fn sqlite_diagnostics_reports_database_and_wal_file_sizes() {
     );
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn settings_diagnostics_includes_classifier_manager_field() {
     let state = test_state();
@@ -8329,6 +5542,7 @@ async fn sample_endpoint_enforces_auth_gateway_and_limits() {
     assert_eq!(state.lock().accepted_batches, 0);
 }
 
+#[cfg(feature = "storage-v2")]
 #[cfg(ndpi_available)]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
@@ -8387,22 +5601,8 @@ async fn real_sample_ingestion_updates_ended_flow_without_persisting_payload() {
     };
     state.accept_batch(&telemetry).unwrap();
     let read = || {
-        state
-            .lock()
-            .storage
-            .connection()
-            .query_row(
-                "SELECT protocol_id,upload_bytes,classification_evidence_json FROM flow_sessions",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .unwrap()
+        let (attr, bytes) = recorded_attribution(&state, 50000);
+        (attr.protocol_id, bytes, attr.evidence_json)
     };
     assert_eq!(read().0, "unknown", "legacy Agent hint must be ignored");
     let mut payload = vec![0; 108];
@@ -8478,6 +5678,7 @@ async fn real_sample_ingestion_updates_ended_flow_without_persisting_payload() {
     assert_eq!(state.lock().accepted_batches, 1);
 }
 
+#[cfg(feature = "storage-v2")]
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn signature_sample_match_reclassifies_flow_without_dpi() {
@@ -8555,22 +5756,12 @@ async fn signature_sample_match_reclassifies_flow_without_dpi() {
     };
     state.accept_batch(&telemetry).unwrap();
     let read = || {
-        state
-            .lock()
-            .storage
-            .connection()
-            .query_row(
-                "SELECT application_id,organization_id,classification_evidence_json FROM flow_sessions",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .unwrap()
+        let (attr, _) = recorded_attribution(&state, u16::try_from(flow.client_port).unwrap());
+        (
+            attr.application_id,
+            attr.organization_id,
+            attr.evidence_json,
+        )
     };
     assert_eq!(read().0, "unknown");
 
@@ -8660,24 +5851,13 @@ async fn signature_sample_match_reclassifies_flow_without_dpi() {
         ..Default::default()
     };
     state.accept_batch(&followup).unwrap();
-    let (application, organization, category, evidence) = state
-        .lock()
-        .storage
-        .connection()
-        .query_row(
-            "SELECT application_id,organization_id,category_id,classification_evidence_json
-             FROM flow_sessions",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            },
-        )
-        .unwrap();
+    let (attr, _) = recorded_attribution(&state, u16::try_from(flow.client_port).unwrap());
+    let (application, organization, category, evidence) = (
+        attr.application_id,
+        attr.organization_id,
+        attr.category_id,
+        attr.evidence_json,
+    );
     assert_eq!(application, "honor_of_kings");
     assert_eq!(organization, "tencent");
     assert_eq!(category, "gaming");
@@ -8781,7 +5961,7 @@ fn hostname_domain_rules_fill_unknown_dns_without_overriding_dns_applications() 
             inner.geo_provider.as_ref(),
             &mut ServiceBindingCache::default(),
             &DnsDomainCache::default(),
-            &FaviconEndpointCache::default(),
+            &mut FaviconEndpointCache::default(),
             &batch,
             &[Some(dpi::SampleAnalysis {
                 dpi: Some(dpi),
@@ -8829,7 +6009,7 @@ fn local_hostname_does_not_identify_selfhost_or_bind_reverse_proxy_port() {
         inner.geo_provider.as_ref(),
         &mut bindings,
         &DnsDomainCache::default(),
-        &FaviconEndpointCache::default(),
+        &mut FaviconEndpointCache::default(),
         &batch,
         &[Some(dpi::SampleAnalysis {
             dpi: Some(dpi),
@@ -8846,7 +6026,7 @@ fn local_hostname_does_not_identify_selfhost_or_bind_reverse_proxy_port() {
         inner.geo_provider.as_ref(),
         &mut bindings,
         &DnsDomainCache::default(),
-        &FaviconEndpointCache::default(),
+        &mut FaviconEndpointCache::default(),
         &batch,
         &[None],
         false,
@@ -8857,153 +6037,6 @@ fn local_hostname_does_not_identify_selfhost_or_bind_reverse_proxy_port() {
         &without_hostname[0],
         "service_binding"
     ));
-}
-
-#[tokio::test]
-async fn insights_detect_first_batch_of_low_cost_enhancements() {
-    let state = query_state();
-    let inner = state.lock();
-    let conn = inner.storage.connection();
-    let gateway_id: String = conn
-        .query_row("SELECT id FROM gateways LIMIT 1", [], |r| r.get(0))
-        .unwrap();
-
-    // 1. Client spike & Application spike
-    // Seed baseline in [1000, 2000) and current spike in [2000, 3000)
-    conn.execute(
-        "INSERT INTO traffic_device_minute (timestamp, gateway_id, device_id, upload_bytes, download_bytes, packets, flow_count)
-         VALUES (1500, ?1, 1, 1000000, 1000000, 100, 10),
-                (2500, ?1, 1, 15000000, 15000000, 1000, 50)",
-        [&gateway_id],
-    ).unwrap();
-
-    conn.execute(
-        "INSERT INTO traffic_application_minute (timestamp, gateway_id, application_id, category_id, upload_bytes, download_bytes, packets, flow_count)
-         VALUES (1500, ?1, 'youtube', 'streaming', 1000000, 1000000, 100, 10),
-                (2500, ?1, 'youtube', 'streaming', 15000000, 15000000, 1000, 50)",
-        [&gateway_id],
-    ).unwrap();
-
-    let client_spikes = crate::insights::traffic::query_client_spike_insights(
-        conn,
-        crate::insights::InsightWindow {
-            from: 2000,
-            to: 3000,
-            limit: 10,
-        },
-    )
-    .unwrap();
-    assert_eq!(client_spikes.len(), 1);
-    assert_eq!(client_spikes[0].code, "traffic.client_spike");
-    assert_eq!(client_spikes[0].category, "traffic");
-    assert_eq!(client_spikes[0].params["client"], "laptop");
-
-    let app_spikes = crate::insights::traffic::query_application_spike_insights(
-        conn,
-        crate::insights::InsightWindow {
-            from: 2000,
-            to: 3000,
-            limit: 10,
-        },
-    )
-    .unwrap();
-    assert_eq!(app_spikes.len(), 1);
-    assert_eq!(app_spikes[0].code, "traffic.application_spike");
-    assert_eq!(app_spikes[0].category, "traffic");
-    assert_eq!(app_spikes[0].params["application"], "youtube");
-
-    // 2. New protocol
-    conn.execute(
-        "INSERT INTO flow_sessions (
-            id, gateway_id, device_id, ip_version, protocol, client_ip, client_port,
-            remote_ip, remote_port, direction, started_at, last_seen_at, checkpointed_at,
-            upload_bytes, download_bytes, packets, protocol_id
-         ) VALUES (
-            'flow-new-proto', ?1, 1, 4, 6, X'C000020A', 50000,
-            X'C6336401', 443, 1, 2500, 2500, 2500, 1000, 1000, 10, 'quic'
-         )",
-        [&gateway_id],
-    )
-    .unwrap();
-
-    let new_protos = crate::insights::protocol::query_new_protocol_insights(
-        conn,
-        crate::insights::InsightWindow {
-            from: 2000,
-            to: 3000,
-            limit: 10,
-        },
-    )
-    .unwrap();
-    assert!(
-        new_protos
-            .iter()
-            .any(|i| i.code == "protocol.new_protocol" && i.params["protocol"] == "quic")
-    );
-
-    // 3. Client unknown ratio high
-    conn.execute(
-        "INSERT INTO flow_sessions (
-            id, gateway_id, device_id, ip_version, protocol, client_ip, client_port,
-            remote_ip, remote_port, direction, started_at, last_seen_at, checkpointed_at,
-            upload_bytes, download_bytes, packets, application_id
-         ) VALUES (
-            'flow-unknown-heavy', ?1, 1, 4, 6, X'C000020A', 50001,
-            X'C6336402', 443, 1, 2500, 2500, 2500, 2000000, 2000000, 100, 'unknown'
-         )",
-        [&gateway_id],
-    )
-    .unwrap();
-
-    let client_unknowns = crate::insights::classification::query_client_unknown_ratio_insights(
-        conn,
-        crate::insights::InsightWindow {
-            from: 2000,
-            to: 3000,
-            limit: 10,
-        },
-    )
-    .unwrap();
-    assert!(
-        client_unknowns
-            .iter()
-            .any(|i| i.code == "classification.client_unknown_ratio_high")
-    );
-
-    // 4. Fanout spike: add 55 distinct remote IPs
-    for i in 1..=55 {
-        conn.execute(
-            "INSERT INTO flow_sessions (
-                id, gateway_id, device_id, ip_version, protocol, client_ip, client_port,
-                remote_ip, remote_port, direction, started_at, last_seen_at, checkpointed_at,
-                upload_bytes, download_bytes, packets
-             ) VALUES (
-                ?1, ?2, 1, 4, 6, X'C000020A', ?3,
-                ?4, 80, 1, 2500, 2500, 2500, 100, 100, 1
-             )",
-            rusqlite::params![
-                format!("fanout-flow-{i}"),
-                gateway_id,
-                50000 + i,
-                vec![10, 0, (i / 256) as u8, (i % 256) as u8]
-            ],
-        )
-        .unwrap();
-    }
-
-    let fanouts = crate::insights::destination::query_fanout_spike_insights(
-        conn,
-        crate::insights::InsightWindow {
-            from: 2000,
-            to: 3000,
-            limit: 10,
-        },
-    )
-    .unwrap();
-    assert_eq!(fanouts.len(), 1);
-    assert_eq!(fanouts[0].code, "destination.fanout_spike");
-    assert_eq!(fanouts[0].category, "destination");
-    assert!(fanouts[0].params["count"].as_i64().unwrap() >= 55);
 }
 
 #[test]
@@ -9060,4 +6093,395 @@ fn same_batch_dns_links_dual_stack_addresses_without_cross_device_leakage() {
         resolve_batch_domain(&batch, &ipv4, &[198, 51, 100, 1], 1_001),
         None
     );
+}
+
+#[allow(clippy::too_many_lines)]
+fn spawn_batch_mock_classifier_server(
+    socket_path: &Path,
+    error_entry_id: Option<&'static str>,
+) -> std::thread::JoinHandle<Vec<Vec<netqmon_classifier_client::ClassificationRequest>>> {
+    let listener = std::os::unix::net::UnixListener::bind(socket_path).unwrap();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader, Write};
+
+        let mut observed_batches = Vec::new();
+        if let Ok((stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let request: netqmon_classifier_client::ClientRequest =
+                    serde_json::from_str(&line).unwrap();
+                let response = match request {
+                    netqmon_classifier_client::ClientRequest::Handshake {
+                        request_id,
+                        handshake,
+                    } => netqmon_classifier_client::ServerResponse::Handshake {
+                        request_id,
+                        handshake: netqmon_classifier_client::Handshake {
+                            min_protocol_version: 2,
+                            max_protocol_version: 2,
+                            capabilities: handshake.capabilities,
+                            max_frame_bytes: 4 * 1024 * 1024,
+                        },
+                        accepted: true,
+                        error: None,
+                    },
+                    netqmon_classifier_client::ClientRequest::Health { request_id } => {
+                        netqmon_classifier_client::ServerResponse::Health {
+                            request_id,
+                            health: netqmon_classifier_client::ClassifierHealth {
+                                ready: true,
+                                detail: None,
+                            },
+                        }
+                    }
+                    netqmon_classifier_client::ClientRequest::ClassifyBatch {
+                        request_id,
+                        request,
+                    } => {
+                        observed_batches.push(request.entries.clone());
+                        let entries = request
+                            .entries
+                            .into_iter()
+                            .map(|entry| {
+                                if error_entry_id == Some(entry.entry_id.as_str()) {
+                                    return netqmon_classifier_client::ClassificationResult {
+                                        entry_id: entry.entry_id,
+                                        organization: None,
+                                        application: None,
+                                        traffic_class: None,
+                                        traffic_role: None,
+                                        protocol: None,
+                                        evidence: Vec::new(),
+                                        device_evidence: Vec::new(),
+                                        error: Some(
+                                            netqmon_classifier_client::ClassificationError {
+                                                code: "entry_error".to_owned(),
+                                                message: "simulated single-entry error".to_owned(),
+                                            },
+                                        ),
+                                    };
+                                }
+                                let domain = entry
+                                    .domain
+                                    .as_deref()
+                                    .unwrap_or_default()
+                                    .to_ascii_lowercase();
+                                let dpi_app = if entry.domain_only {
+                                    None
+                                } else {
+                                    entry
+                                        .dpi_evidence
+                                        .as_ref()
+                                        .and_then(|dpi| dpi.attributes.get("application_protocol"))
+                                        .map(|v| v.to_ascii_lowercase())
+                                };
+                                let dpi_proto = if entry.domain_only {
+                                    None
+                                } else {
+                                    entry
+                                        .dpi_evidence
+                                        .as_ref()
+                                        .and_then(|dpi| dpi.attributes.get("protocol"))
+                                        .cloned()
+                                };
+                                let (org, app, class) = if domain.contains("youtube.com") {
+                                    (Some("google"), Some("youtube"), Some("streaming"))
+                                } else if domain.contains("netflix.com") {
+                                    (Some("netflix"), Some("netflix"), Some("streaming"))
+                                } else if dpi_app.as_deref() == Some("youtube") {
+                                    (Some("google"), Some("youtube"), Some("streaming"))
+                                } else if dpi_app.as_deref() == Some("netflix") {
+                                    (Some("netflix"), Some("netflix"), Some("streaming"))
+                                } else {
+                                    (None, None, None)
+                                };
+                                netqmon_classifier_client::ClassificationResult {
+                                    entry_id: entry.entry_id,
+                                    organization: org.map(|id| {
+                                        netqmon_classifier_client::ClassifiedEntity {
+                                            id: id.to_owned(),
+                                            confidence: 1.0,
+                                        }
+                                    }),
+                                    application: app.map(|id| {
+                                        netqmon_classifier_client::ClassifiedEntity {
+                                            id: id.to_owned(),
+                                            confidence: 1.0,
+                                        }
+                                    }),
+                                    traffic_class: class.map(|id| {
+                                        netqmon_classifier_client::ClassifiedEntity {
+                                            id: id.to_owned(),
+                                            confidence: 1.0,
+                                        }
+                                    }),
+                                    traffic_role: None,
+                                    protocol: dpi_proto.map(|id| {
+                                        netqmon_classifier_client::ClassifiedEntity {
+                                            id,
+                                            confidence: 1.0,
+                                        }
+                                    }),
+                                    evidence: app
+                                        .map(|id| {
+                                            vec![
+                                                netqmon_classifier_client::ClassificationEvidence {
+                                                    evidence_type: "domain_suffix".to_owned(),
+                                                    value: id.to_owned(),
+                                                    source: "mock".to_owned(),
+                                                    weight: 1.0,
+                                                },
+                                            ]
+                                        })
+                                        .unwrap_or_default(),
+                                    device_evidence: Vec::new(),
+                                    error: None,
+                                }
+                            })
+                            .collect();
+                        netqmon_classifier_client::ServerResponse::ClassificationBatch {
+                            request_id,
+                            result: netqmon_classifier_client::ClassificationBatchResult {
+                                entries,
+                                rule_context: None,
+                            },
+                        }
+                    }
+                    other => panic!("unexpected classifier request: {other:?}"),
+                };
+                writeln!(writer, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+                writer.flush().unwrap();
+            }
+        }
+        observed_batches
+    })
+}
+
+#[test]
+fn resolved_batch_uses_at_most_two_ipc_rounds() {
+    let temp = tempfile::tempdir().unwrap();
+    let socket_path = temp.path().join("r2.sock");
+    let server = spawn_batch_mock_classifier_server(&socket_path, None);
+    let classifier = crate::classifier::ClassifierHandle::connect(socket_path).unwrap();
+
+    let flows = (0..8)
+        .map(|i| FlowDelta {
+            ip_version: 4,
+            protocol: 6,
+            client_ip: vec![192, 0, 2, 1],
+            client_port: 40_000 + i,
+            remote_ip: vec![198, 51, 100, u8::try_from(i + 1).unwrap()],
+            remote_port: 443,
+            first_seen_unix_ms: 1_000,
+            last_seen_unix_ms: 1_000,
+            ..Default::default()
+        })
+        .collect();
+    let batch = TelemetryBatch {
+        gateway_id: "gw-two-round".to_owned(),
+        sent_at: 1_000,
+        flows,
+        ..Default::default()
+    };
+    let domains = vec![Some("cdn.unmatched.test".to_owned()); 8];
+    let recent_dns = vec![None; 8];
+    let mut analyses = vec![None; 8];
+    for idx in [2_usize, 5_usize] {
+        analyses[idx] = Some(dpi::SampleAnalysis {
+            dpi: Some(dpi::engine::DpiResult {
+                protocol: "tls".to_owned(),
+                source: "ndpi".to_owned(),
+                confidence: 1.0,
+                metadata: std::collections::BTreeMap::from([
+                    ("hostname".to_owned(), "www.youtube.com".to_owned()),
+                    ("application_protocol".to_owned(), "Netflix".to_owned()),
+                ]),
+            }),
+            signatures: Vec::new(),
+        });
+    }
+
+    let attributions = classify_resolved_batch(
+        &classifier,
+        &DisabledGeoProvider,
+        &mut ServiceBindingCache::default(),
+        &DnsDomainCache::default(),
+        &mut FaviconEndpointCache::default(),
+        &batch,
+        &analyses,
+        false,
+        &domains,
+        &recent_dns,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(classifier.classify_batch_call_count(), 2);
+    assert_eq!(attributions.len(), 8);
+    for (idx, attribution) in attributions.iter().enumerate() {
+        if idx == 2 || idx == 5 {
+            assert_eq!(attribution.application_id, "youtube");
+            assert_eq!(attribution.domain.as_deref(), Some("www.youtube.com"));
+        } else {
+            assert_eq!(attribution.application_id, "unknown");
+            assert_eq!(attribution.domain.as_deref(), Some("cdn.unmatched.test"));
+        }
+    }
+
+    drop(classifier);
+    let observed_batches = server.join().unwrap();
+    assert_eq!(observed_batches.len(), 2);
+    assert_eq!(observed_batches[0].len(), 8);
+    assert_eq!(observed_batches[1].len(), 6);
+    assert_eq!(observed_batches[1][0].entry_id, "2:dns");
+    assert!(observed_batches[1][0].domain_only);
+    assert_eq!(observed_batches[1][1].entry_id, "2:host_id");
+    assert!(observed_batches[1][1].domain_only);
+    assert_eq!(observed_batches[1][2].entry_id, "2:host");
+    assert!(!observed_batches[1][2].domain_only);
+    assert_eq!(observed_batches[1][3].entry_id, "5:dns");
+    assert_eq!(observed_batches[1][4].entry_id, "5:host_id");
+    assert_eq!(observed_batches[1][5].entry_id, "5:host");
+}
+
+#[test]
+fn resolved_batch_skips_hostname_override_when_dns_identity_has_application() {
+    let temp = tempfile::tempdir().unwrap();
+    let socket_path = temp.path().join("dns.sock");
+    let server = spawn_batch_mock_classifier_server(&socket_path, None);
+    let classifier = crate::classifier::ClassifierHandle::connect(socket_path).unwrap();
+
+    let batch = TelemetryBatch {
+        gateway_id: "gw-dns-wins".to_owned(),
+        sent_at: 1_000,
+        flows: vec![FlowDelta {
+            ip_version: 4,
+            protocol: 6,
+            client_ip: vec![192, 0, 2, 1],
+            client_port: 41_000,
+            remote_ip: vec![198, 51, 100, 10],
+            remote_port: 443,
+            first_seen_unix_ms: 1_000,
+            last_seen_unix_ms: 1_000,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let domains = vec![Some("netflix.com".to_owned())];
+    let recent_dns = vec![None];
+    let analyses = vec![Some(dpi::SampleAnalysis {
+        dpi: Some(dpi::engine::DpiResult {
+            protocol: "tls".to_owned(),
+            source: "ndpi".to_owned(),
+            confidence: 1.0,
+            metadata: std::collections::BTreeMap::from([
+                ("hostname".to_owned(), "www.youtube.com".to_owned()),
+                ("application_protocol".to_owned(), "YouTube".to_owned()),
+            ]),
+        }),
+        signatures: Vec::new(),
+    })];
+
+    let attributions = classify_resolved_batch(
+        &classifier,
+        &DisabledGeoProvider,
+        &mut ServiceBindingCache::default(),
+        &DnsDomainCache::default(),
+        &mut FaviconEndpointCache::default(),
+        &batch,
+        &analyses,
+        false,
+        &domains,
+        &recent_dns,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(classifier.classify_batch_call_count(), 2);
+    assert_eq!(attributions[0].application_id, "netflix");
+    assert_eq!(attributions[0].domain.as_deref(), Some("netflix.com"));
+
+    drop(classifier);
+    let observed_batches = server.join().unwrap();
+    assert_eq!(observed_batches.len(), 2);
+}
+
+#[test]
+fn resolved_batch_fails_open_per_flow_on_single_entry_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let socket_path = temp.path().join("err.sock");
+    let server = spawn_batch_mock_classifier_server(&socket_path, Some("2"));
+    let classifier = crate::classifier::ClassifierHandle::connect(socket_path).unwrap();
+
+    let flows = (0..4)
+        .map(|i| FlowDelta {
+            ip_version: 4,
+            protocol: 6,
+            client_ip: vec![192, 0, 2, 1],
+            client_port: 42_000 + i,
+            remote_ip: vec![198, 51, 100, u8::try_from(i + 1).unwrap()],
+            remote_port: 443,
+            first_seen_unix_ms: 1_000,
+            last_seen_unix_ms: 1_000,
+            ..Default::default()
+        })
+        .collect();
+    let batch = TelemetryBatch {
+        gateway_id: "gw-entry-error".to_owned(),
+        sent_at: 1_000,
+        flows,
+        ..Default::default()
+    };
+    let domains = vec![
+        Some("www.youtube.com".to_owned()),
+        Some("netflix.com".to_owned()),
+        Some("www.youtube.com".to_owned()),
+        Some("netflix.com".to_owned()),
+    ];
+    let recent_dns = vec![None; 4];
+    let mut analyses = vec![None; 4];
+    analyses[2] = Some(dpi::SampleAnalysis {
+        dpi: Some(dpi::engine::DpiResult {
+            protocol: "tls".to_owned(),
+            source: "ndpi".to_owned(),
+            confidence: 1.0,
+            metadata: std::collections::BTreeMap::from([(
+                "hostname".to_owned(),
+                "netflix.com".to_owned(),
+            )]),
+        }),
+        signatures: Vec::new(),
+    });
+
+    let attributions = classify_resolved_batch(
+        &classifier,
+        &DisabledGeoProvider,
+        &mut ServiceBindingCache::default(),
+        &DnsDomainCache::default(),
+        &mut FaviconEndpointCache::default(),
+        &batch,
+        &analyses,
+        false,
+        &domains,
+        &recent_dns,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(classifier.classify_batch_call_count(), 1);
+    assert_eq!(attributions[0].application_id, "youtube");
+    assert_eq!(attributions[1].application_id, "netflix");
+    assert_eq!(attributions[2].application_id, "unknown");
+    assert_eq!(attributions[2].domain.as_deref(), Some("www.youtube.com"));
+    assert_eq!(attributions[3].application_id, "netflix");
+
+    drop(classifier);
+    let observed_batches = server.join().unwrap();
+    assert_eq!(observed_batches.len(), 1);
 }

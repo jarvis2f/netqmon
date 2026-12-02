@@ -11,6 +11,7 @@ fn published_snapshots_remain_immutable_when_a_flow_changes() {
         2_000,
         2_000,
     );
+    engine.publish_pending(tokio::time::Instant::now());
     let original = engine.snapshot();
     let mut receiver = engine.subscribe();
     engine.update(
@@ -19,6 +20,7 @@ fn published_snapshots_remain_immutable_when_a_flow_changes() {
         3_000,
         3_000,
     );
+    engine.publish_pending(tokio::time::Instant::now());
     assert_eq!(original.active_flows[0].upload_bytes, 100);
     assert_eq!(engine.snapshot().active_flows[0].upload_bytes, 200);
     assert_eq!(engine.flow_order.len(), engine.active_flows.len());
@@ -50,6 +52,7 @@ fn large_realtime_snapshot_benchmark() {
         })
         .collect();
     engine.update(&initial, &[], 2_000, 2_000);
+    engine.publish_pending(tokio::time::Instant::now());
     let start = std::time::Instant::now();
     for sequence in 2..102 {
         let mut input = batch(sequence, FlowLifecycle::Active);
@@ -81,6 +84,7 @@ fn status_snapshots_stay_small_with_10000_active_flows() {
         })
         .collect();
     engine.update(&input, &[], 2_000, 2_000);
+    engine.publish_pending(tokio::time::Instant::now());
     let event = RealtimeEvent::Snapshot(engine.snapshot());
     let full = event.json().unwrap();
     let status = event.status_json().unwrap().unwrap();
@@ -118,6 +122,7 @@ fn overview_summary_omits_flows_and_sends_history_only_on_connect() {
     engine.update(&input, &[], 2_000, 2_000);
     input.sequence = 2;
     engine.update(&input, &[], 3_000, 3_000);
+    engine.publish_pending(tokio::time::Instant::now());
     let snapshot = engine.snapshot();
     let initial = snapshot.summary(true);
     let update = snapshot.summary(false);
@@ -152,6 +157,7 @@ fn client_summary_counts_each_address_and_scope_without_flow_details() {
     second.scope = WireFlowScope::Internal as i32;
     input.flows.push(second);
     engine.update(&input, &[], 2_000, 2_000);
+    engine.publish_pending(tokio::time::Instant::now());
     let snapshot = engine.snapshot();
     let summary = snapshot.client_summary(false);
     let ip = snapshot.active_flows[0].client_ip.as_str();
@@ -231,6 +237,7 @@ fn tracks_one_second_rates_and_active_flow_lifecycle() {
         2_000,
         2_000,
     );
+    engine.publish_pending(tokio::time::Instant::now());
     let first = engine.snapshot();
     assert_eq!(first.total.upload_bytes_per_second, 100);
     assert_eq!(first.total.download_bytes_per_second, 200);
@@ -262,6 +269,7 @@ fn tracks_one_second_rates_and_active_flow_lifecycle() {
         3_000,
         3_000,
     );
+    engine.publish_pending(tokio::time::Instant::now());
     assert_eq!(engine.snapshot().active_flows[0].upload_bytes, 200);
 
     engine.update(
@@ -270,6 +278,7 @@ fn tracks_one_second_rates_and_active_flow_lifecycle() {
         4_000,
         4_000,
     );
+    engine.publish_pending(tokio::time::Instant::now());
     let ended = engine.snapshot();
     assert!(ended.active_flows.is_empty());
     assert_eq!(ended.history.len(), 3);
@@ -291,6 +300,7 @@ fn partitions_total_throughput_by_scope() {
 fn engine_update_assertions(batch: TelemetryBatch) {
     let mut engine = RealtimeEngine::default();
     engine.update(&batch, &[attribution(), attribution()], 2_000, 2_000);
+    engine.publish_pending(tokio::time::Instant::now());
     let snapshot = engine.snapshot();
     assert_eq!(snapshot.total.upload_bytes_per_second, 140);
     assert_eq!(snapshot.internet.upload_bytes_per_second, 100);
@@ -310,6 +320,7 @@ async fn publishes_all_realtime_event_types() {
         2_000,
         2_000,
     );
+    engine.publish_pending(tokio::time::Instant::now());
     let mut names = Vec::new();
     while let Ok(event) = receiver.try_recv() {
         names.push(event.name());
@@ -331,6 +342,7 @@ fn history_is_bounded_to_fifteen_minutes() {
             sequence * 1_000,
         );
     }
+    engine.publish_pending(tokio::time::Instant::now());
     assert_eq!(engine.snapshot().history.len(), MAX_HISTORY_POINTS);
 }
 
@@ -351,11 +363,13 @@ fn snapshot_time_and_active_clients_follow_received_telemetry() {
     };
     realtime.update(&batch, &[FlowAttribution::default()], 1_000, 50_000);
 
+    realtime.publish_pending(tokio::time::Instant::now());
     assert_eq!(realtime.snapshot.generated_at, 50_000);
     assert_eq!(realtime.snapshot.agent_batch_time, 1_000);
     assert_eq!(realtime.snapshot.clients.len(), 1);
 
     realtime.update(&TelemetryBatch::default(), &[], 2_000, 55_000);
+    realtime.publish_pending(tokio::time::Instant::now());
     assert_eq!(realtime.snapshot.generated_at, 55_000);
     assert_eq!(realtime.snapshot.clients.len(), 1);
     assert_eq!(
@@ -364,5 +378,138 @@ fn snapshot_time_and_active_clients_follow_received_telemetry() {
     );
 
     realtime.update(&TelemetryBatch::default(), &[], 3_000, 81_000);
+    realtime.publish_pending(tokio::time::Instant::now());
     assert!(realtime.snapshot.clients.is_empty());
+}
+
+#[test]
+fn throttles_snapshots_without_losing_ingested_deltas_or_events() {
+    let mut engine = RealtimeEngine::default();
+    let mut receiver = engine.subscribe();
+    let start = tokio::time::Instant::now();
+    for sequence in 1..=5 {
+        let offset = (sequence - 1) * 100;
+        engine.update(
+            &batch(sequence, FlowLifecycle::Active),
+            &[FlowAttribution::default()],
+            2_000 + offset,
+            2_000 + offset,
+        );
+        engine.publish_if_due(start + std::time::Duration::from_millis(offset));
+        for expected in ["gateway_status", "device_seen", "warning"] {
+            assert_eq!(receiver.try_recv().unwrap().name(), expected);
+        }
+        if sequence == 1 {
+            assert_eq!(receiver.try_recv().unwrap().name(), "snapshot");
+        }
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+    assert_eq!(engine.snapshot_rebuilds, 1);
+    let deadline = start + std::time::Duration::from_millis(DEFAULT_INTERVAL_MS);
+    engine.publish_if_due(deadline);
+    let RealtimeEvent::Snapshot(snapshot) = receiver.try_recv().unwrap() else {
+        panic!("expected the accumulated snapshot");
+    };
+    assert_eq!(engine.snapshot_rebuilds, 2);
+    assert_eq!(snapshot.active_flows[0].upload_bytes, 500);
+    assert_eq!(snapshot.history.len(), 5);
+    assert_eq!(snapshot.generated_at, 2_400);
+    let event = RealtimeEvent::Snapshot(snapshot);
+    for clients in [false, true] {
+        let summary: serde_json::Value =
+            serde_json::from_str(&event.summary_json(false, clients).unwrap()).unwrap();
+        assert_eq!(summary["history"].as_array().unwrap().len(), 4);
+    }
+    engine.publish_if_due(deadline + std::time::Duration::from_secs(1));
+    assert_eq!(engine.snapshot_rebuilds, 2);
+}
+
+#[test]
+fn coalesced_snapshot_omits_flows_that_end_before_publication() {
+    let mut engine = RealtimeEngine::default();
+    engine.update(&batch(1, FlowLifecycle::Active), &[], 2_000, 2_000);
+    engine.update(&batch(2, FlowLifecycle::Ended), &[], 2_100, 2_100);
+    engine.publish_pending(tokio::time::Instant::now());
+    assert!(engine.snapshot().active_flows.is_empty());
+    assert_eq!(engine.snapshot().history.len(), 2);
+}
+
+#[test]
+fn coalesced_snapshot_uses_latest_batch_rates() {
+    let mut engine = RealtimeEngine::default();
+    engine.update(&batch(1, FlowLifecycle::Active), &[], 2_000, 2_000);
+    let mut latest = batch(2, FlowLifecycle::Active);
+    latest.flows[0].upload_bytes = 250;
+    engine.update(&latest, &[], 2_500, 2_500);
+    engine.publish_pending(tokio::time::Instant::now());
+    let snapshot = engine.snapshot();
+    assert_eq!(snapshot.total.upload_bytes_per_second, 500);
+    assert_eq!(snapshot.active_flows[0].upload_bytes, 350);
+}
+
+#[test]
+fn latest_health_survives_an_unpublished_batch_without_health() {
+    let mut engine = RealtimeEngine::default();
+    engine.update(&batch(1, FlowLifecycle::Active), &[], 2_000, 2_000);
+    engine.update(&batch(2, FlowLifecycle::Active), &[], 2_100, 2_100);
+    engine.update(&TelemetryBatch::default(), &[], 2_200, 2_200);
+    engine.publish_pending(tokio::time::Instant::now());
+    let snapshot = engine.snapshot();
+    assert_eq!(snapshot.generated_at, 2_200);
+    assert_eq!(snapshot.gateway_health.as_ref().unwrap().uptime_seconds, 2);
+}
+
+#[test]
+fn refreshed_client_survives_its_previous_expiration() {
+    let mut engine = RealtimeEngine::default();
+    engine.update(&batch(1, FlowLifecycle::Active), &[], 2_000, 2_000);
+    let refreshed_at = 2_000 + ACTIVE_CLIENT_WINDOW_MS;
+    engine.update(
+        &batch(2, FlowLifecycle::Active),
+        &[],
+        refreshed_at,
+        refreshed_at,
+    );
+    engine.update(
+        &TelemetryBatch::default(),
+        &[],
+        refreshed_at + 1,
+        refreshed_at + 1,
+    );
+    engine.publish_pending(tokio::time::Instant::now());
+    assert_eq!(engine.client_order.len(), 1);
+    assert_eq!(engine.snapshot().clients.len(), 1);
+}
+
+#[test]
+fn client_expiration_is_preserved_when_receive_clock_goes_backwards() {
+    let mut engine = RealtimeEngine::default();
+    engine.update(&batch(1, FlowLifecycle::Active), &[], 2_000, 2_000);
+    engine.update(
+        &TelemetryBatch::default(),
+        &[],
+        3_000,
+        2_001 + ACTIVE_CLIENT_WINDOW_MS,
+    );
+    engine.update(&TelemetryBatch::default(), &[], 4_000, 2_001);
+    engine.publish_pending(tokio::time::Instant::now());
+    assert!(engine.snapshot().clients.is_empty());
+}
+
+#[test]
+fn summary_publication_caps_unpublished_history_to_the_retained_window() {
+    let mut engine = RealtimeEngine::default();
+    for received_at in 1..=(MAX_HISTORY_POINTS as u64 + 1) {
+        engine.update(&TelemetryBatch::default(), &[], received_at, received_at);
+    }
+    engine.publish_pending(tokio::time::Instant::now());
+    let event = RealtimeEvent::Snapshot(engine.snapshot());
+    let summary: serde_json::Value =
+        serde_json::from_str(&event.summary_json(false, false).unwrap()).unwrap();
+    let history = summary["history"].as_array().unwrap();
+    assert_eq!(history.len(), MAX_HISTORY_POINTS);
+    assert_eq!(history[0]["timestamp"], 2);
 }

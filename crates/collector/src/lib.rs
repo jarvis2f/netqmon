@@ -1,6 +1,7 @@
 //! Bounded, authenticated telemetry ingestion for netqmon.
 
 mod auth;
+mod classification_cache;
 mod classifier;
 mod device_identification;
 mod dpi;
@@ -20,7 +21,6 @@ use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -34,13 +34,17 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use classification_cache::{ClassificationCache, ClassificationKey};
 use classifier::{ClassificationInput, ClassificationResult, ClassifierHandle, DpiEvidence};
-use futures_util::stream;
+use futures_util::{FutureExt, stream};
 use getrandom::fill;
+use netqmon_classifier_client::RuleContext;
 #[cfg(test)]
 use netqmon_geo::DisabledGeoProvider;
 use netqmon_geo::{DEFAULT_GEO_DIRECTORY, GeoProvider, LocalDbProvider};
 use netqmon_protocol::policy::{FlowCommandOperation, POLICY_WIRE_VERSION, PolicyWireFrame};
+#[cfg(feature = "storage-v2")]
+use netqmon_protocol::v1::Direction;
 use netqmon_protocol::v1::probe_request::Target as ProbeTarget;
 use netqmon_protocol::v1::probe_result::Outcome as ProbeOutcome;
 use netqmon_protocol::v1::{
@@ -73,6 +77,11 @@ pub(crate) mod geo_updater;
 const DEFAULT_PUBLIC_ADDR: &str = "0.0.0.0:8090";
 const DEFAULT_INTERNAL_ADDR: &str = "127.0.0.1:8091";
 const DEFAULT_CLASSIFIER_SOCKET: &str = "/run/netqmon/classifierd.sock";
+const STORAGE_BACKEND_ENV: &str = "NETQMON_STORAGE_BACKEND";
+const STORAGE_BACKEND_V2: &str = "v2";
+const STORAGE_BACKEND_CLICKHOUSE: &str = "clickhouse";
+const DEFAULT_STORAGE_BACKEND: &str = STORAGE_BACKEND_V2;
+const STORAGE_V2_DIR_ENV: &str = "NETQMON_STORAGE_V2_QUERY_DIR";
 const DEFAULT_MAC_DATASET_FILENAME: &str = "mac-prefixes.json";
 const DEFAULT_MAC_DATASET_SOURCE_URL: &str = "https://standards-oui.ieee.org/oui/oui.txt,https://standards-oui.ieee.org/oui28/mam.txt,https://standards-oui.ieee.org/oui36/oui36.txt";
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -91,6 +100,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(25);
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
+#[cfg(feature = "storage-v2")]
 fn sqlite_retention_budget() -> netqmon_storage::RetentionBudget {
     let defaults = netqmon_storage::RetentionBudget::default();
     let positive = |name: &str, default: u64| match std::env::var(name) {
@@ -144,7 +154,12 @@ fn sqlite_wal_truncate_threshold_bytes() -> u64 {
 /// Returns an error for missing or invalid configuration, listener binding
 /// failures, or serving failures.
 pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
-    let config = CollectorConfig::from_env()?;
+    let cli_probe_dir = parse_legacy_probe_dir_args(env::args_os().skip(1))?;
+    let mut config = CollectorConfig::from_env()?;
+    if let Some(dir) = cli_probe_dir {
+        config.legacy_probe_dir = Some(dir);
+    }
+    let storage = open_configured_storage(&config)?;
     let dpi_enabled = dpi_enabled_from_env()?;
     let flow_sample_matching_enabled = flow_sample_matching_enabled_from_env(dpi_enabled)?;
     if dpi_enabled && !dpi::native_available() {
@@ -165,45 +180,27 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
         directory = %config.geo_directory.display(),
         "Geo enrichment configured"
     );
-
-    let storage = if config.storage_backend == "clickhouse" {
-        tracing::info!(
-            url = %config.clickhouse_config.url,
-            database = %config.clickhouse_config.database,
-            "connecting to ClickHouse backend"
-        );
-        let ch = ClickHouseStorage::open(config.clickhouse_config.clone())
-            .map_err(|err| ConfigError(format!("failed to connect to ClickHouse: {err}")))?;
-        Storage::clickhouse(ch)
-    } else {
-        if let Some(parent) = config.database_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let sqlite = SqliteStorage::open(&config.database_path)
-            .map_err(|err| ConfigError(format!("failed to open SQLite: {err}")))?;
-        Storage::sqlite(sqlite)
-    };
     let policy_service =
         Arc::new(PolicyService::open_from_env().map_err(|error| {
             ConfigError(format!("failed to initialize policy storage: {error}"))
         })?);
 
-    let state = CollectorState::with_geo_provider(
-        &config.enrollment_token,
+    let state = initialize_collector_state(
+        &config,
         storage,
         classifier.clone(),
         Arc::new(geo_load.provider),
-        config.geo_directory.clone(),
         DeviceIdentifier::load(&config.mac_dataset_path),
-        config.icon_cache_config,
         policy_service,
         flow_sample_matching_enabled,
-    )
-    .map_err(|err| ConfigError(format!("failed to initialize collector state: {err}")))?;
+    )?;
     state.license.ensure_identity().map_err(ConfigError)?;
 
     let (public_listener, internal_listener) = bind_listeners(&config).await?;
 
+    spawn_realtime_publisher(&state);
+    #[cfg(feature = "storage-v2")]
+    spawn_endpoint_evidence_maintenance(&state);
     spawn_maintenance(state.clone(), ROLLUP_INTERVAL, false);
     spawn_maintenance(state.clone(), RETENTION_INTERVAL, true);
     spawn_mac_dataset_updates(
@@ -222,10 +219,57 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
     tracing::info!(address = %config.public_addr, "public ingestion listener started");
     tracing::info!(address = %config.internal_addr, "internal listener started");
 
-    let public = axum::serve(public_listener, public_router(state.clone()));
-    let internal = axum::serve(internal_listener, internal_router(state));
-    tokio::try_join!(public, internal)?;
+    // Close the control-plane SQLite connections on ordinary service stops so
+    // the fail-closed upgrade probe can distinguish a clean restart.
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let shutdown = async move {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    .shared();
+
+    let serving = async {
+        let public = axum::serve(public_listener, public_router(state.clone()))
+            .with_graceful_shutdown(shutdown.clone());
+        let internal = axum::serve(internal_listener, internal_router(state))
+            .with_graceful_shutdown(shutdown.clone());
+        tokio::try_join!(public, internal).map(|_| ())
+    };
+    tokio::pin!(serving);
+    tokio::select! {
+        result = &mut serving => result?,
+        () = shutdown.clone() => {
+            // Long-lived SSE sessions may outlast the service stop budget.
+            if let Ok(result) = tokio::time::timeout(Duration::from_secs(4), serving).await {
+                result?;
+            }
+        }
+    }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StorageBackendMode {
+    V2,
+    ClickHouse,
+}
+
+impl StorageBackendMode {
+    fn parse(raw: &str) -> Result<Self, ConfigError> {
+        match raw {
+            STORAGE_BACKEND_V2 | "sqlite" => Ok(Self::V2),
+            STORAGE_BACKEND_CLICKHOUSE => Ok(Self::ClickHouse),
+            other => Err(ConfigError(format!(
+                "invalid {STORAGE_BACKEND_ENV}={other:?}; expected '{STORAGE_BACKEND_V2}' (default, alias 'sqlite') or '{STORAGE_BACKEND_CLICKHOUSE}'"
+            ))),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -234,25 +278,74 @@ struct CollectorConfig {
     internal_addr: SocketAddr,
     enrollment_token: String,
     database_path: PathBuf,
-    storage_backend: String,
+    storage_backend: StorageBackendMode,
+    v2_data_dir: Option<PathBuf>,
     clickhouse_config: ClickHouseConfig,
     classifier_socket: PathBuf,
     geo_directory: PathBuf,
     mac_dataset_path: PathBuf,
     mac_dataset_source_url: String,
     icon_cache_config: IconCacheConfig,
+    legacy_probe_dir: Option<PathBuf>,
+}
+
+fn parse_legacy_probe_dir_args<I, S>(args: I) -> Result<Option<PathBuf>, ConfigError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString>,
+{
+    let mut iter = args.into_iter().map(Into::into);
+    let mut probe_dir = None;
+    while let Some(arg) = iter.next() {
+        let lossy = arg.to_string_lossy();
+        if lossy == "--legacy-probe-dir" {
+            let value = iter.next().ok_or_else(|| {
+                ConfigError("--legacy-probe-dir requires a directory path".to_owned())
+            })?;
+            if value.is_empty() {
+                return Err(ConfigError(
+                    "--legacy-probe-dir must not be empty".to_owned(),
+                ));
+            }
+            probe_dir = Some(PathBuf::from(value));
+        } else if let Some(rest) = lossy.strip_prefix("--legacy-probe-dir=") {
+            if rest.is_empty() {
+                return Err(ConfigError(
+                    "--legacy-probe-dir must not be empty".to_owned(),
+                ));
+            }
+            probe_dir = Some(PathBuf::from(rest));
+        }
+    }
+    Ok(probe_dir)
 }
 
 impl CollectorConfig {
     fn from_env() -> Result<Self, ConfigError> {
-        let public_addr = parse_addr("NETQMON_COLLECTOR_PUBLIC_ADDR", DEFAULT_PUBLIC_ADDR)?;
-        let internal_addr = parse_addr("NETQMON_COLLECTOR_INTERNAL_ADDR", DEFAULT_INTERNAL_ADDR)?;
+        Self::from_env_with(|key| env::var_os(key))
+    }
+
+    fn from_env_with<F>(mut get_var: F) -> Result<Self, ConfigError>
+    where
+        F: FnMut(&str) -> Option<std::ffi::OsString>,
+    {
+        let public_addr = parse_addr_with(
+            &mut get_var,
+            "NETQMON_COLLECTOR_PUBLIC_ADDR",
+            DEFAULT_PUBLIC_ADDR,
+        )?;
+        let internal_addr = parse_addr_with(
+            &mut get_var,
+            "NETQMON_COLLECTOR_INTERNAL_ADDR",
+            DEFAULT_INTERNAL_ADDR,
+        )?;
         if !internal_addr.ip().is_loopback() {
             return Err(ConfigError(
                 "NETQMON_COLLECTOR_INTERNAL_ADDR must use a loopback address".to_owned(),
             ));
         }
-        let enrollment_token = env::var("NETQMON_COLLECTOR_ENROLLMENT_TOKEN").map_err(|_| {
+        let enrollment_token = get_var_string(&mut get_var, "NETQMON_COLLECTOR_ENROLLMENT_TOKEN")
+            .ok_or_else(|| {
             ConfigError("NETQMON_COLLECTOR_ENROLLMENT_TOKEN is required".to_owned())
         })?;
         if enrollment_token.is_empty() {
@@ -260,17 +353,23 @@ impl CollectorConfig {
                 "NETQMON_COLLECTOR_ENROLLMENT_TOKEN must not be empty".to_owned(),
             ));
         }
-        let database_path = env::var_os("NETQMON_COLLECTOR_DATABASE_PATH")
+        let database_path = get_var("NETQMON_COLLECTOR_DATABASE_PATH")
+            .filter(|value| !value.is_empty())
             .map_or_else(|| PathBuf::from(DEFAULT_DATABASE_PATH), PathBuf::from);
-        let storage_backend = env::var("NETQMON_STORAGE_BACKEND")
-            .unwrap_or_else(|_| "sqlite".to_owned())
-            .to_ascii_lowercase();
-        let clickhouse_url = env::var("NETQMON_CLICKHOUSE_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:8123".to_owned());
-        let clickhouse_database =
-            env::var("NETQMON_CLICKHOUSE_DATABASE").unwrap_or_else(|_| "default".to_owned());
-        let clickhouse_user = env::var("NETQMON_CLICKHOUSE_USER").ok();
-        let clickhouse_password = env::var("NETQMON_CLICKHOUSE_PASSWORD").ok();
+        let storage_backend = get_var_string(&mut get_var, STORAGE_BACKEND_ENV)
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| DEFAULT_STORAGE_BACKEND.to_owned());
+        let storage_backend = StorageBackendMode::parse(&storage_backend)?;
+        let v2_data_dir = get_var(STORAGE_V2_DIR_ENV)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let clickhouse_url = get_var_string(&mut get_var, "NETQMON_CLICKHOUSE_URL")
+            .unwrap_or_else(|| "http://127.0.0.1:8123".to_owned());
+        let clickhouse_database = get_var_string(&mut get_var, "NETQMON_CLICKHOUSE_DATABASE")
+            .unwrap_or_else(|| "default".to_owned());
+        let clickhouse_user = get_var_string(&mut get_var, "NETQMON_CLICKHOUSE_USER");
+        let clickhouse_password = get_var_string(&mut get_var, "NETQMON_CLICKHOUSE_PASSWORD");
         let clickhouse_config = ClickHouseConfig {
             url: clickhouse_url,
             database: clickhouse_database,
@@ -278,29 +377,59 @@ impl CollectorConfig {
             password: clickhouse_password,
             timeout_ms: 5000,
         };
-        let classifier_socket = env::var_os("NETQMON_CLASSIFIER_SOCKET")
+        let classifier_socket = get_var("NETQMON_CLASSIFIER_SOCKET")
+            .filter(|value| !value.is_empty())
             .map_or_else(|| PathBuf::from(DEFAULT_CLASSIFIER_SOCKET), PathBuf::from);
-        let geo_directory = env::var_os("NETQMON_COLLECTOR_GEO_DIR")
+        let geo_directory = get_var("NETQMON_COLLECTOR_GEO_DIR")
+            .filter(|value| !value.is_empty())
             .map_or_else(|| default_geo_directory(&database_path), PathBuf::from);
-        let mac_dataset_path = env::var_os("NETQMON_COLLECTOR_MAC_DATASET_PATH")
+        let mac_dataset_path = get_var("NETQMON_COLLECTOR_MAC_DATASET_PATH")
+            .filter(|value| !value.is_empty())
             .map_or_else(|| default_mac_dataset_path(&database_path), PathBuf::from);
-        let mac_dataset_source_url = env::var("NETQMON_COLLECTOR_MAC_DATASET_SOURCE_URL")
-            .unwrap_or_else(|_| DEFAULT_MAC_DATASET_SOURCE_URL.to_owned());
+        let mac_dataset_source_url =
+            get_var_string(&mut get_var, "NETQMON_COLLECTOR_MAC_DATASET_SOURCE_URL")
+                .unwrap_or_else(|| DEFAULT_MAC_DATASET_SOURCE_URL.to_owned());
         let icon_cache_config = IconCacheConfig::from_env();
+        let legacy_probe_dir = get_var("NETQMON_LEGACY_PROBE_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
         Ok(Self {
             public_addr,
             internal_addr,
             enrollment_token,
             database_path,
             storage_backend,
+            v2_data_dir,
             clickhouse_config,
             classifier_socket,
             geo_directory,
             mac_dataset_path,
             mac_dataset_source_url,
             icon_cache_config,
+            legacy_probe_dir,
         })
     }
+
+    #[cfg_attr(not(feature = "storage-v2"), allow(dead_code))]
+    fn resolved_v2_data_dir(&self) -> PathBuf {
+        self.v2_data_dir
+            .clone()
+            .unwrap_or_else(|| default_v2_data_dir(&self.database_path))
+    }
+}
+
+#[cfg_attr(not(feature = "storage-v2"), allow(dead_code))]
+fn default_v2_data_dir(database_path: &Path) -> PathBuf {
+    let mut path = database_path.as_os_str().to_owned();
+    path.push(".v2");
+    PathBuf::from(path)
+}
+
+fn get_var_string<F>(get_var: &mut F, name: &str) -> Option<String>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    get_var(name).map(|value| value.to_string_lossy().into_owned())
 }
 
 pub(crate) fn default_geo_directory(database_path: &Path) -> PathBuf {
@@ -325,11 +454,130 @@ fn default_mac_dataset_path(database_path: &Path) -> PathBuf {
         )
 }
 
-fn parse_addr(name: &str, default: &str) -> Result<SocketAddr, ConfigError> {
-    env::var(name)
-        .unwrap_or_else(|_| default.to_owned())
+fn parse_addr_with<F>(get_var: &mut F, name: &str, default: &str) -> Result<SocketAddr, ConfigError>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    get_var_string(get_var, name)
+        .unwrap_or_else(|| default.to_owned())
         .parse()
         .map_err(|error| ConfigError(format!("invalid {name}: {error}")))
+}
+
+fn open_configured_storage(config: &CollectorConfig) -> Result<Storage, Box<dyn Error>> {
+    let storage = match config.storage_backend {
+        StorageBackendMode::ClickHouse => {
+            if config.v2_data_dir.is_some() {
+                return Err(ConfigError(format!(
+                    "{STORAGE_V2_DIR_ENV} is only valid with the V2 backend"
+                ))
+                .into());
+            }
+            tracing::info!(
+                url = %config.clickhouse_config.url,
+                database = %config.clickhouse_config.database,
+                "connecting to ClickHouse backend"
+            );
+            let ch = ClickHouseStorage::open(config.clickhouse_config.clone())
+                .map_err(|err| ConfigError(format!("failed to connect to ClickHouse: {err}")))?;
+            Storage::clickhouse(ch)
+        }
+        StorageBackendMode::V2 => {
+            #[cfg(not(feature = "storage-v2"))]
+            {
+                return Err(ConfigError(format!(
+                    "{STORAGE_BACKEND_ENV}={DEFAULT_STORAGE_BACKEND} requires building netqmon-collector with the default `storage-v2` feature; rebuild with `storage-v2` or set {STORAGE_BACKEND_ENV}={STORAGE_BACKEND_CLICKHOUSE}"
+                ))
+                .into());
+            }
+            #[cfg(feature = "storage-v2")]
+            {
+                let v2_dir = config.resolved_v2_data_dir();
+                if v2_dir == config.database_path {
+                    return Err(ConfigError(format!(
+                        "{STORAGE_V2_DIR_ENV} ({}) must be a separate directory from NETQMON_COLLECTOR_DATABASE_PATH ({})",
+                        v2_dir.display(),
+                        config.database_path.display()
+                    ))
+                    .into());
+                }
+                if v2_dir.exists() && !v2_dir.is_dir() {
+                    return Err(ConfigError(format!(
+                        "{STORAGE_V2_DIR_ENV} ({}) exists and is not a directory",
+                        v2_dir.display()
+                    ))
+                    .into());
+                }
+                Storage::sqlite(open_sqlite_for_collector(
+                    &config.database_path,
+                    config.legacy_probe_dir.as_deref(),
+                )?)
+            }
+        }
+    };
+    Ok(storage)
+}
+
+fn initialize_collector_state(
+    config: &CollectorConfig,
+    storage: Storage,
+    classifier: ClassifierHandle,
+    geo_provider: Arc<dyn GeoProvider>,
+    device_identifier: DeviceIdentifier,
+    policy_service: Arc<PolicyService>,
+    flow_sample_matching_enabled: bool,
+) -> Result<CollectorState, Box<dyn Error>> {
+    let state = CollectorState::with_geo_provider(
+        &config.enrollment_token,
+        storage,
+        classifier,
+        geo_provider,
+        config.geo_directory.clone(),
+        device_identifier,
+        config.icon_cache_config,
+        policy_service,
+        flow_sample_matching_enabled,
+    )
+    .map_err(|err| ConfigError(format!("failed to initialize collector state: {err}")))?;
+
+    #[cfg(feature = "storage-v2")]
+    let state = if config.storage_backend == StorageBackendMode::V2 {
+        let dir = config.resolved_v2_data_dir();
+        tracing::info!(
+            control_plane_db = %config.database_path.display(),
+            v2_data_dir = %dir.display(),
+            "initializing V2 storage backend"
+        );
+        state.with_v2_traffic(&dir)?
+    } else {
+        state
+    };
+
+    Ok(state)
+}
+
+#[cfg(feature = "storage-v2")]
+fn open_sqlite_for_collector(
+    database_path: &Path,
+    legacy_probe_dir: Option<&Path>,
+) -> Result<SqliteStorage, ConfigError> {
+    if let Some(parent) = database_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| ConfigError(format!("failed to create SQLite directory: {err}")))?;
+    }
+    SqliteStorage::open_control_plane_with_probe_dir(database_path, legacy_probe_dir).map_err(|err| {
+        tracing::error!(
+            path = %database_path.display(),
+            error = %err,
+            "refusing to start V2 storage on incompatible SQLite database; use a clean directory for V2 or deploy the previous V1 release to roll back"
+        );
+        ConfigError(format!(
+            "{err} V1 SQLite traffic storage has been removed; use a clean directory for V2 or deploy the previous V1 release against your unmodified V1 backup."
+        ))
+    })
 }
 
 #[derive(Debug)]
@@ -357,58 +605,83 @@ struct CollectorState {
     inner: Arc<Mutex<CollectorInner>>,
     processing: Arc<Mutex<()>>,
     query_storage: Option<Arc<Mutex<Storage>>>,
+    #[cfg(feature = "storage-v2")]
+    v2_queries: Option<Arc<Mutex<query_api::store::StoreQueries>>>,
     query_classifier: ClassifierHandle,
     query_geo: Arc<RwLock<Arc<dyn GeoProvider>>>,
-    destination_traffic: query_api::destination_cache::DestinationTrafficCache,
     summary_pages: query_api::summary_cache::SummaryPageCache,
-    active_flow_count: Arc<AtomicI64>,
     icon_service: Arc<IconService>,
     sampling: Arc<dpi::SamplingService>,
     license: Arc<license::LicenseCoordinator>,
     policy_service: Arc<PolicyService>,
     policy_hub: PolicyHub,
-    #[cfg(test)]
-    maintenance_phases: Arc<Mutex<Vec<MaintenancePhaseTimes>>>,
-    #[cfg(test)]
-    accept_batch_phases: Arc<Mutex<Vec<AcceptBatchPhaseTimes>>>,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-#[allow(dead_code)] // Read by the file-backed maintenance benchmark under cfg(test).
-struct MaintenancePhaseTimes {
-    state_lock_wait_us: u128,
-    owner_cache_us: u128,
-    recovery_gc_us: u128,
-    rollup_us: u128,
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default)]
-struct AcceptBatchPhaseTimes {
-    state_lock_wait_us: u128,
-    storage_persist_us: u128,
-    in_memory_update_us: u128,
-    state_lock_hold_us: u128,
+    #[cfg(all(test, feature = "storage-v2"))]
+    _test_v2_dir: Option<Arc<tempfile::TempDir>>,
 }
 
 impl CollectorState {
     #[cfg(test)]
     fn open(enrollment_token: &str, database_path: &Path) -> Result<Self, rusqlite::Error> {
-        Self::with_storage(
+        let storage = SqliteStorage::open_control_plane(database_path).map_err(|e| match e {
+            StorageError::Sqlite(err) => err,
+            _ => rusqlite::Error::InvalidQuery,
+        })?;
+        let state = Self::with_geo_provider(
             enrollment_token,
-            SqliteStorage::open(database_path)?,
+            Storage::sqlite(storage),
             ClassifierHandle::test_default(),
+            Arc::new(DisabledGeoProvider),
+            PathBuf::from(DEFAULT_GEO_DIRECTORY),
+            DeviceIdentifier::load(Path::new("/missing/netqmon-test-mac-prefixes.json")),
+            IconCacheConfig::default(),
+            Arc::new(
+                PolicyService::open_in_memory().expect("in-memory test policy database must open"),
+            ),
+            false,
         )
+        .map_err(|e| match e {
+            StorageError::Sqlite(err) => err,
+            _ => rusqlite::Error::InvalidQuery,
+        })?;
+        #[cfg(feature = "storage-v2")]
+        let state = state
+            .with_v2_traffic(&default_v2_data_dir(database_path))
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        Ok(state)
+    }
+
+    #[cfg(all(test, feature = "storage-v2"))]
+    fn open_v2(
+        enrollment_token: &str,
+        database_path: &Path,
+        v2_dir: &Path,
+    ) -> Result<Self, Box<dyn Error>> {
+        let sqlite = open_sqlite_for_collector(database_path, None)?;
+        let state = Self::with_geo_provider(
+            enrollment_token,
+            Storage::sqlite(sqlite),
+            ClassifierHandle::test_default(),
+            Arc::new(DisabledGeoProvider),
+            PathBuf::from(DEFAULT_GEO_DIRECTORY),
+            DeviceIdentifier::load(Path::new("/missing/netqmon-test-mac-prefixes.json")),
+            IconCacheConfig::default(),
+            Arc::new(
+                PolicyService::open_in_memory().expect("in-memory test policy database must open"),
+            ),
+            false,
+        )?;
+        state.with_v2_traffic(v2_dir)
     }
 
     #[cfg(test)]
     fn new(enrollment_token: &str) -> Self {
         Self::with_storage(
             enrollment_token,
-            SqliteStorage::open_in_memory().expect("in-memory SQLite must open"),
+            SqliteStorage::open_control_plane_in_memory()
+                .expect("in-memory control-plane SQLite must open"),
             ClassifierHandle::test_default(),
         )
-        .expect("in-memory SQLite must load")
+        .expect("in-memory control-plane SQLite must load")
     }
 
     #[cfg(test)]
@@ -420,7 +693,7 @@ impl CollectorState {
         let policy_service = Arc::new(
             PolicyService::open_in_memory().expect("in-memory test policy database must open"),
         );
-        Self::with_geo_provider(
+        let state = Self::with_geo_provider(
             enrollment_token,
             Storage::sqlite(storage),
             classifier,
@@ -434,7 +707,17 @@ impl CollectorState {
         .map_err(|e| match e {
             StorageError::Sqlite(err) => err,
             _ => rusqlite::Error::InvalidQuery,
-        })
+        })?;
+        #[cfg(feature = "storage-v2")]
+        let state = {
+            let temp_dir = tempfile::tempdir().map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let mut state = state
+                .with_v2_traffic(temp_dir.path())
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            state._test_v2_dir = Some(Arc::new(temp_dir));
+            state
+        };
+        Ok(state)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -462,19 +745,16 @@ impl CollectorState {
             .map(|reader| Arc::new(Mutex::new(reader)));
         let query_classifier = classifier.clone();
         let query_geo = Arc::new(RwLock::new(Arc::clone(&geo_provider)));
-        let active_flow_count =
-            Arc::new(AtomicI64::new(if matches!(storage, Storage::Sqlite(_)) {
-                storage.active_flow_count()?
-            } else {
-                0
-            }));
         let inner = Arc::new(Mutex::new(CollectorInner {
             gateway,
             storage,
+            #[cfg(feature = "storage-v2")]
+            v2_traffic: None,
             classifier,
             geo_provider,
             geo_directory,
             device_identifier,
+            classification_cache: ClassificationCache::default(),
             service_bindings: ServiceBindingCache::default(),
             dns_domains: DnsDomainCache::default(),
             favicon_endpoints: FaviconEndpointCache::default(),
@@ -531,21 +811,34 @@ impl CollectorState {
             inner,
             processing,
             query_storage,
+            #[cfg(feature = "storage-v2")]
+            v2_queries: None,
             query_classifier,
             query_geo,
-            destination_traffic: query_api::destination_cache::DestinationTrafficCache::new(),
             summary_pages,
-            active_flow_count,
             icon_service: Arc::new(IconService::new(icon_cache_config)),
             sampling,
             license,
             policy_service,
             policy_hub,
-            #[cfg(test)]
-            maintenance_phases: Arc::new(Mutex::new(Vec::new())),
-            #[cfg(test)]
-            accept_batch_phases: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(all(test, feature = "storage-v2"))]
+            _test_v2_dir: None,
         })
+    }
+
+    #[cfg(feature = "storage-v2")]
+    fn with_v2_traffic(mut self, dir: &Path) -> Result<Self, Box<dyn Error>> {
+        // Production callers have already passed the guard in open_sqlite_for_collector.
+        std::fs::create_dir_all(dir)?;
+        let parent = dir
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::File::open(parent)?.sync_all()?;
+        let v2 = Arc::new(Mutex::new(query_api::store::StoreQueries::open(dir)?));
+        self.lock().v2_traffic = Some(Arc::clone(&v2));
+        self.v2_queries = Some(v2);
+        Ok(self)
     }
 
     fn lock(&self) -> MutexGuard<'_, CollectorInner> {
@@ -561,8 +854,6 @@ impl CollectorState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .query_reader();
             if let Ok(Some(storage)) = reader {
-                let active_flows = matches!(storage, Storage::Sqlite(_))
-                    .then(|| self.active_flow_count.load(Ordering::Relaxed));
                 return QueryContext {
                     storage: QueryStorage::Independent(storage),
                     classifier: self.query_classifier.clone(),
@@ -572,18 +863,12 @@ impl CollectorState {
                             .read()
                             .unwrap_or_else(std::sync::PoisonError::into_inner),
                     ),
-                    active_flows,
                 };
             }
         }
         let inner = self.lock();
         let classifier = inner.classifier.clone();
         let geo_provider = Arc::clone(&inner.geo_provider);
-        let active_flows = if matches!(inner.storage, Storage::Sqlite(_)) {
-            inner.storage.active_flow_count().ok()
-        } else {
-            None
-        };
         let storage = match inner.storage.query_reader() {
             Ok(Some(storage)) => QueryStorage::Independent(storage),
             Ok(None) => QueryStorage::Locked(inner),
@@ -596,7 +881,6 @@ impl CollectorState {
             storage,
             classifier,
             geo_provider,
-            active_flows,
         }
     }
 
@@ -749,12 +1033,13 @@ impl CollectorState {
                 work.geo_provider.as_ref(),
                 &mut work.service_bindings,
                 &work.dns_domains,
-                &work.favicon_endpoints,
+                &mut work.favicon_endpoints,
                 batch,
                 &analyses,
                 false,
                 &domains,
                 &recent_dns_domains,
+                Some(&mut work.classification_cache),
             )?;
             let mut supplemental_evidence =
                 DeviceIdentifier::destination_evidence(&work.classifier, batch, &attributions);
@@ -830,17 +1115,13 @@ impl CollectorState {
             );
             Ok((effective_batch, attributions, device_identities))
         })();
-        #[cfg(test)]
-        let state_lock_started = std::time::Instant::now();
         let mut inner = self.lock();
-        #[cfg(test)]
-        let state_lock_wait_us = state_lock_started.elapsed().as_micros();
         work.restore(&mut inner);
         let (effective_batch, attributions, device_identities) = prepared?;
         let mut ready_samples = Vec::new();
         let mut late_sample_decisions = Vec::new();
         let persist_started = std::time::Instant::now();
-        let persisted = inner.storage.persist_classified_batch(
+        let persisted = inner.persist_classified_batch(
             &effective_batch,
             &attributions,
             &device_identities,
@@ -852,17 +1133,12 @@ impl CollectorState {
             success = persisted.is_ok(),
             "telemetry storage transaction completed"
         );
-        #[cfg(test)]
-        let storage_persist_us = persist_started.elapsed().as_micros();
-        #[cfg(test)]
-        let in_memory_update_started = std::time::Instant::now();
         let result = match persisted? {
             PersistDisposition::Duplicate => {
                 inner.dedupe_hits = inner.dedupe_hits.saturating_add(1);
                 Ok(BatchDisposition::Duplicate)
             }
             PersistDisposition::Accepted => {
-                self.destination_traffic.invalidate_totals();
                 self.summary_pages.invalidate();
                 inner
                     .policy_flow_contexts
@@ -899,18 +1175,6 @@ impl CollectorState {
                 Ok(BatchDisposition::Accepted)
             }
         };
-        self.refresh_active_flow_count(&inner.storage);
-        #[cfg(test)]
-        let in_memory_update_us = in_memory_update_started.elapsed().as_micros();
-        #[cfg(test)]
-        let state_lock_hold_us = state_lock_started.elapsed().as_micros();
-        #[cfg(test)]
-        self.record_accept_batch_phases(AcceptBatchPhaseTimes {
-            state_lock_wait_us,
-            storage_persist_us,
-            in_memory_update_us,
-            state_lock_hold_us,
-        });
         if matches!(&result, Ok(BatchDisposition::Accepted)) {
             drop(inner);
             for sample in ready_samples {
@@ -947,110 +1211,43 @@ impl CollectorState {
     }
 
     fn run_maintenance_at(&self, retention: bool, now: u64) -> Result<bool, StorageError> {
-        let state_lock_started = std::time::Instant::now();
         let mut inner = self.lock();
-        let state_lock_wait_us = state_lock_started.elapsed().as_micros();
-        // The maintenance writer has an empty cache. Checkpoint expired entries
-        // on their owning storage before allowing the independent writer to GC.
-        let owner_cache_started = std::time::Instant::now();
-        let cache_complete = inner
-            .storage
-            .prune_owned_flow_cache(now, sqlite_retention_budget())?;
-        let owner_cache_us = owner_cache_started.elapsed().as_micros();
-        self.refresh_active_flow_count(&inner.storage);
-        if !cache_complete {
-            self.record_maintenance_phases(MaintenancePhaseTimes {
-                state_lock_wait_us,
-                owner_cache_us,
-                ..MaintenancePhaseTimes::default()
-            });
-            return Ok(false);
-        }
-        if let Some(mut writer) = inner.storage.maintenance_writer()? {
-            drop(inner);
-            return if retention {
-                let policy = writer.load_retention_policy()?;
-                let result = writer.run_retention_bounded(now, policy, sqlite_retention_budget());
-                self.destination_traffic.invalidate_totals();
-                self.summary_pages.invalidate();
-                result
-            } else {
-                let recovery_gc_started = std::time::Instant::now();
-                let recovery_gc = writer
-                    .prune_reclassification_for_maintenance_bounded(now, sqlite_retention_budget());
-                let recovery_gc_us = recovery_gc_started.elapsed().as_micros();
-                // Carry adaptive recovery batch sizing across the short lived
-                // maintenance writer so an interrupted slice is retried smaller.
-                if recovery_gc.is_ok() {
-                    self.lock().storage.sync_maintenance_state_from(&writer);
-                }
-                let recovery_complete = match recovery_gc {
-                    Ok(complete) => complete,
-                    Err(error) => {
-                        self.record_maintenance_phases(MaintenancePhaseTimes {
-                            state_lock_wait_us,
-                            owner_cache_us,
-                            recovery_gc_us,
-                            ..MaintenancePhaseTimes::default()
-                        });
-                        return Err(error);
-                    }
-                };
-                let rollup_started = std::time::Instant::now();
-                let rollup = writer.roll_up_hour_and_day_bounded(now, sqlite_retention_budget());
-                let rollup_us = rollup_started.elapsed().as_micros();
-                let mut owner = self.lock();
-                owner.storage.sync_maintenance_state_from(&writer);
-                drop(owner);
-                self.record_maintenance_phases(MaintenancePhaseTimes {
-                    state_lock_wait_us,
-                    owner_cache_us,
-                    recovery_gc_us,
-                    rollup_us,
-                });
-                rollup.map(|rollup_complete| recovery_complete && rollup_complete)
+        #[cfg(feature = "storage-v2")]
+        if let Some(v2) = inner.v2_traffic.clone() {
+            let policy = inner.storage.load_retention_policy()?;
+            v2.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .backend
+                .maintain_retention(
+                    now,
+                    netqmon_storage::engine::TrafficRetention {
+                        minute_days: policy.minute_days,
+                        hour_days: policy.hour_days,
+                        day_days: policy.day_days,
+                    },
+                    policy.flow_sessions_days,
+                )
+                .map_err(StorageError::V2)?;
+            self.summary_pages.invalidate();
+            return match &mut inner.storage {
+                Storage::Sqlite(sqlite) if retention => sqlite
+                    .prune_v2_dns(
+                        now,
+                        policy.dns_days,
+                        sqlite_retention_budget().max_rows_per_batch,
+                    )
+                    .map_err(Into::into),
+                _ => Ok(true),
             };
         }
         if retention {
             let policy = inner.storage.load_retention_policy()?;
-            let result =
-                inner
-                    .storage
-                    .run_retention_bounded(now, policy, sqlite_retention_budget());
-            self.destination_traffic.invalidate_totals();
+            inner.storage.run_retention(now, policy)?;
             self.summary_pages.invalidate();
-            result
         } else {
-            let recovery_gc_started = std::time::Instant::now();
-            let recovery_gc = inner
-                .storage
-                .prune_reclassification_bounded(now, sqlite_retention_budget());
-            let recovery_gc_us = recovery_gc_started.elapsed().as_micros();
-            let recovery_complete = match recovery_gc {
-                Ok(complete) => complete,
-                Err(error) => {
-                    self.record_maintenance_phases(MaintenancePhaseTimes {
-                        state_lock_wait_us,
-                        owner_cache_us,
-                        recovery_gc_us,
-                        ..MaintenancePhaseTimes::default()
-                    });
-                    return Err(error);
-                }
-            };
-            let rollup_started = std::time::Instant::now();
-            let rollup = inner
-                .storage
-                .roll_up_hour_and_day_bounded(now, sqlite_retention_budget());
-            let rollup_us = rollup_started.elapsed().as_micros();
-            self.record_maintenance_phases(MaintenancePhaseTimes {
-                state_lock_wait_us,
-                owner_cache_us,
-                recovery_gc_us,
-                rollup_us,
-            });
-            rollup.map(|rollup_complete| recovery_complete && rollup_complete)
+            inner.storage.roll_up_hour_and_day(now)?;
         }
+        Ok(true)
     }
 
     fn maybe_checkpoint_sqlite_wal(&self) {
@@ -1092,51 +1289,6 @@ impl CollectorState {
             Err(error) => {
                 tracing::warn!(%error, threshold_bytes, "SQLite WAL threshold checkpoint failed")
             }
-        }
-    }
-
-    fn record_maintenance_phases(&self, sample: MaintenancePhaseTimes) {
-        #[cfg(test)]
-        self.maintenance_phases
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(sample);
-        #[cfg(not(test))]
-        let _ = sample;
-    }
-
-    #[cfg(test)]
-    fn record_accept_batch_phases(&self, sample: AcceptBatchPhaseTimes) {
-        self.accept_batch_phases
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(sample);
-    }
-
-    #[cfg(test)]
-    fn take_maintenance_phase_times(&self) -> Vec<MaintenancePhaseTimes> {
-        std::mem::take(
-            &mut *self
-                .maintenance_phases
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    }
-
-    #[cfg(test)]
-    fn take_accept_batch_phase_times(&self) -> Vec<AcceptBatchPhaseTimes> {
-        std::mem::take(
-            &mut *self
-                .accept_batch_phases
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    }
-
-    fn refresh_active_flow_count(&self, storage: &Storage) {
-        if matches!(storage, Storage::Sqlite(_)) {
-            self.active_flow_count
-                .store(storage.active_flow_count().unwrap_or(0), Ordering::Relaxed);
         }
     }
 
@@ -1196,7 +1348,6 @@ struct QueryContext<'a> {
     storage: QueryStorage<'a>,
     classifier: ClassifierHandle,
     geo_provider: Arc<dyn GeoProvider>,
-    active_flows: Option<i64>,
 }
 
 enum QueryStorage<'a> {
@@ -1218,6 +1369,7 @@ struct ClassificationWork {
     classifier: ClassifierHandle,
     geo_provider: Arc<dyn GeoProvider>,
     device_identifier: DeviceIdentifier,
+    classification_cache: ClassificationCache,
     service_bindings: ServiceBindingCache,
     dns_domains: DnsDomainCache,
     favicon_endpoints: FaviconEndpointCache,
@@ -1229,6 +1381,7 @@ impl ClassificationWork {
             classifier: inner.classifier.clone(),
             geo_provider: Arc::clone(&inner.geo_provider),
             device_identifier: inner.device_identifier.clone(),
+            classification_cache: std::mem::take(&mut inner.classification_cache),
             service_bindings: std::mem::take(&mut inner.service_bindings),
             dns_domains: std::mem::take(&mut inner.dns_domains),
             favicon_endpoints: std::mem::take(&mut inner.favicon_endpoints),
@@ -1236,6 +1389,7 @@ impl ClassificationWork {
     }
 
     fn restore(self, inner: &mut CollectorInner) {
+        inner.classification_cache = self.classification_cache;
         inner.service_bindings = self.service_bindings;
         inner.dns_domains = self.dns_domains;
         inner.favicon_endpoints = self.favicon_endpoints;
@@ -1245,11 +1399,14 @@ impl ClassificationWork {
 struct CollectorInner {
     gateway: Option<GatewayCredential>,
     storage: Storage,
+    #[cfg(feature = "storage-v2")]
+    v2_traffic: Option<Arc<Mutex<query_api::store::StoreQueries>>>,
     classifier: ClassifierHandle,
     geo_provider: Arc<dyn GeoProvider>,
     geo_directory: PathBuf,
     realtime: RealtimeEngine,
     device_identifier: DeviceIdentifier,
+    classification_cache: ClassificationCache,
     service_bindings: ServiceBindingCache,
     dns_domains: DnsDomainCache,
     favicon_endpoints: FaviconEndpointCache,
@@ -1259,6 +1416,58 @@ struct CollectorInner {
     accepted_batches: u64,
     dedupe_hits: u64,
     traffic_bytes: u64,
+}
+
+impl CollectorInner {
+    fn persist_classified_batch(
+        &mut self,
+        batch: &TelemetryBatch,
+        attributions: &[FlowAttribution],
+        device_identities: &[netqmon_storage::DeviceIdentityUpdate],
+        received_at: u64,
+    ) -> Result<PersistDisposition, StorageError> {
+        #[cfg(feature = "storage-v2")]
+        if let (Some(v2), Storage::Sqlite(sqlite)) = (&self.v2_traffic, &mut self.storage) {
+            let mut v2 = v2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            return sqlite.persist_v2_batch(
+                &mut v2.backend,
+                batch,
+                attributions,
+                device_identities,
+                received_at,
+            );
+        }
+        self.storage
+            .persist_classified_batch(batch, attributions, device_identities, received_at)
+    }
+
+    fn reclassify_sample(
+        &mut self,
+        gateway: &str,
+        flow: &netqmon_protocol::v1::FlowDelta,
+        attribution: &FlowAttribution,
+    ) -> Result<(), StorageError> {
+        #[cfg(feature = "storage-v2")]
+        if let Some(v2) = &self.v2_traffic {
+            let mut v2 = v2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let observed_at = unix_time_ms();
+            let mut flow = flow.clone();
+            // Flow samples do not carry direction. Match the exact lifetime in
+            // each direction, as ClickHouse does for active flows.
+            for direction in [
+                Direction::Unspecified,
+                Direction::Upload,
+                Direction::Download,
+            ] {
+                flow.direction = direction.into();
+                v2.backend
+                    .reclassify_flow(gateway, &flow, attribution, observed_at)
+                    .map_err(StorageError::V2)?;
+            }
+            return Ok(());
+        }
+        self.storage.reclassify_flow(gateway, flow, attribution)
+    }
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -1282,6 +1491,7 @@ struct FaviconEndpointCache {
     identities: HashMap<ServiceBindingKey, FaviconEndpointIdentity>,
     outstanding: HashMap<String, (ServiceBindingKey, u64)>,
     last_requested: HashMap<ServiceBindingKey, u64>,
+    generation: Option<CacheGeneration>,
     next_request: u64,
     ttl_ms: u64,
     retry_ms: u64,
@@ -1293,6 +1503,7 @@ impl Default for FaviconEndpointCache {
             identities: HashMap::new(),
             outstanding: HashMap::new(),
             last_requested: HashMap::new(),
+            generation: None,
             next_request: 0,
             ttl_ms: 24 * 60 * 60 * 1_000,
             retry_ms: 6 * 60 * 60 * 1_000,
@@ -1301,6 +1512,17 @@ impl Default for FaviconEndpointCache {
 }
 
 impl FaviconEndpointCache {
+    fn observe_generation(&mut self, ctx: Option<&RuleContext>) {
+        let Some(ctx) = ctx else { return };
+        let next = CacheGeneration::from_context(ctx);
+        if self.generation.as_ref() != Some(&next) {
+            self.identities.clear();
+            self.outstanding.clear();
+            self.last_requested.clear();
+            self.generation = Some(next);
+        }
+    }
+
     fn observe_results(&mut self, classifier: &ClassifierHandle, batch: &TelemetryBatch) {
         let now = if batch.sent_at == 0 {
             unix_time_ms()
@@ -1466,9 +1688,33 @@ struct ServiceBinding {
     expires_at: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CacheGeneration {
+    instance_id: String,
+    rule_generation: u64,
+    entitlement_epoch: u64,
+}
+
+impl CacheGeneration {
+    fn from_context(ctx: &RuleContext) -> Self {
+        Self {
+            instance_id: ctx.instance_id.clone(),
+            rule_generation: ctx.rule_generation,
+            entitlement_epoch: ctx.entitlement_epoch,
+        }
+    }
+
+    fn matches_context(&self, context: &RuleContext) -> bool {
+        self.instance_id == context.instance_id
+            && self.rule_generation == context.rule_generation
+            && self.entitlement_epoch == context.entitlement_epoch
+    }
+}
+
 #[derive(Debug)]
 struct ServiceBindingCache {
     entries: HashMap<ServiceBindingKey, ServiceBinding>,
+    generation: Option<CacheGeneration>,
     ttl_ms: u64,
     max_entries: usize,
 }
@@ -1633,6 +1879,7 @@ impl Default for ServiceBindingCache {
             .unwrap_or(4_096);
         Self {
             entries: HashMap::new(),
+            generation: None,
             ttl_ms: ttl_seconds.saturating_mul(1_000),
             max_entries,
         }
@@ -1640,6 +1887,15 @@ impl Default for ServiceBindingCache {
 }
 
 impl ServiceBindingCache {
+    fn observe_generation(&mut self, ctx: Option<&RuleContext>) {
+        let Some(ctx) = ctx else { return };
+        let next = CacheGeneration::from_context(ctx);
+        if self.generation.as_ref() != Some(&next) {
+            self.entries.clear();
+            self.generation = Some(next);
+        }
+    }
+
     fn apply(
         &mut self,
         key: ServiceBindingKey,
@@ -1786,7 +2042,7 @@ fn classify_batch(
     geo_provider: &dyn GeoProvider,
     service_bindings: &mut ServiceBindingCache,
     dns_domains: &DnsDomainCache,
-    favicon_endpoints: &FaviconEndpointCache,
+    favicon_endpoints: &mut FaviconEndpointCache,
     batch: &TelemetryBatch,
     analyses: &[Option<dpi::SampleAnalysis>],
     fail_open_on_classifier_error: bool,
@@ -1803,6 +2059,7 @@ fn classify_batch(
         fail_open_on_classifier_error,
         &domains,
         &vec![None; batch.flows.len()],
+        None,
     )
 }
 
@@ -1977,271 +2234,505 @@ fn classify_resolved_batch(
     geo_provider: &dyn GeoProvider,
     service_bindings: &mut ServiceBindingCache,
     dns_domains: &DnsDomainCache,
-    favicon_endpoints: &FaviconEndpointCache,
+    favicon_endpoints: &mut FaviconEndpointCache,
     batch: &TelemetryBatch,
     analyses: &[Option<dpi::SampleAnalysis>],
     fail_open_on_classifier_error: bool,
     domains: &[Option<String>],
     recent_dns_domains: &[Option<String>],
+    mut classification_cache: Option<&mut ClassificationCache>,
 ) -> Result<Vec<FlowAttribution>, TelemetryIngestError> {
+    // Requires classifierd protocol v2 with `domain_only` support (paired release
+    // with netqmon-cloud; no runtime downgrade). Calls `classify_many` /
+    // `classify_requests`, which chunk batches exceeding 1024 entries into
+    // 1024-entry IPC requests to match classifierd's `MAX_BATCH_ENTRIES`.
+    let flow_count = batch.flows.len();
+    if flow_count == 0 {
+        return Ok(Vec::new());
+    }
+
     let remote_asns = lookup_batch_remote_asns(geo_provider, batch);
-    batch
-        .flows
-        .iter()
-        .enumerate()
-        .map(|(index, flow)| {
-            let observed_at = if flow.last_seen_unix_ms == 0 {
-                batch.sent_at
-            } else {
-                flow.last_seen_unix_ms
-            };
-            let dpi_result = analyses
-                .get(index)
-                .and_then(Option::as_ref)
-                .and_then(|analysis| analysis.dpi.as_ref());
-            let signature_matches = analyses
-                .get(index)
-                .and_then(Option::as_ref)
-                .map(|analysis| analysis.signatures.clone())
-                .unwrap_or_default();
-            let ambiguous_signature_ids =
-                ambiguous_signature_application_ids(&signature_matches);
-            let ambiguous_signatures = !ambiguous_signature_ids.is_empty();
-            let mut domain = domains.get(index).cloned().flatten();
-            if domain.is_none() {
-                domain = dpi_result
-                    .and_then(|r| r.metadata.get("hostname"))
-                    .filter(|host| !host.is_empty())
-                    .cloned();
-            }
-            if domain.is_none() {
-                let encrypted = dpi_result.is_some_and(|result| {
-                    matches!(result.protocol.as_str(), "tls" | "quic")
-                }) || (flow.protocol == 17 && flow.remote_port == 443);
-                if encrypted {
-                    domain = dns_domains
-                        .resolve(
-                            &batch.gateway_id,
-                            &flow.client_ip,
-                            &flow.remote_ip,
-                            observed_at,
-                        )
-                        .map(str::to_owned)
-                        .or_else(|| recent_dns_domains.get(index).cloned().flatten());
-                }
-            }
-            let Some(remote_ip) = decode_ip(&flow.remote_ip) else {
-                return Ok(FlowAttribution {
-                    domain,
-                    ..FlowAttribution::default()
-                });
-            };
-            let input = ClassificationInput {
-                domain: domain.as_deref(),
-                remote_ip,
-                remote_asn: remote_asns
-                    .get(&remote_ip)
-                    .copied()
-                    .and_then(BatchAsnLookup::asn),
-                remote_port: u16::try_from(flow.remote_port).unwrap_or(0),
-                protocol: u8::try_from(flow.protocol).unwrap_or(0),
-                dpi: dpi_result.map(|result| DpiEvidence {
-                    protocol: &result.protocol,
-                    application_protocol: result
-                        .metadata
-                        .get("application_protocol")
-                        .map(String::as_str),
-                    source: &result.source,
-                    confidence: result.confidence,
-                }),
-                signatures: signature_matches,
-            };
-            let (mut classification, classifier_available) = match classifier.classify(&input) {
-                Ok(classification) => (classification, true),
-                Err(error) => {
-                    if !fail_open_on_classifier_error {
-                        return Err(TelemetryIngestError::ClassifierUnavailable(error));
-                    }
-                    tracing::debug!(%error, "classifier unavailable; flow attribution fails open");
-                    (ClassificationResult::default(), false)
-                }
-            };
-            // A DNS attribution can be a generic CDN name. Still run SNI/Host through
-            // the same domain rules, while retaining an already matched DNS application.
-            if let Some(hostname) = dpi_result
+    let mut observed_at = Vec::with_capacity(flow_count);
+    let mut resolved_domains = Vec::with_capacity(flow_count);
+    let mut dpi_results = Vec::with_capacity(flow_count);
+    let mut signature_matches_per_flow = Vec::with_capacity(flow_count);
+    let mut ambiguous_signature_ids_per_flow = Vec::with_capacity(flow_count);
+    let mut remote_ips = Vec::with_capacity(flow_count);
+
+    for (index, flow) in batch.flows.iter().enumerate() {
+        let flow_observed_at = if flow.last_seen_unix_ms == 0 {
+            batch.sent_at
+        } else {
+            flow.last_seen_unix_ms
+        };
+        observed_at.push(flow_observed_at);
+
+        let dpi_result = analyses
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(|analysis| analysis.dpi.as_ref());
+        dpi_results.push(dpi_result);
+
+        let signature_matches = analyses
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(|analysis| analysis.signatures.clone())
+            .unwrap_or_default();
+        ambiguous_signature_ids_per_flow
+            .push(ambiguous_signature_application_ids(&signature_matches));
+        signature_matches_per_flow.push(signature_matches);
+
+        let mut domain = domains.get(index).cloned().flatten();
+        if domain.is_none() {
+            domain = dpi_result
                 .and_then(|r| r.metadata.get("hostname"))
-                .filter(|h| classifier_available && !h.is_empty() && domain.as_ref() != Some(h))
-            {
-                // Ask for domain-only identities: domain evidence can describe
-                // an organization while the application came from unrelated DPI.
-                // This also avoids depending on private evidence type names.
-                let host_result = (|| -> Result<Option<ClassificationResult>, String> {
-                    let dns_identity =
-                        classifier.classify_domain(domain.as_deref().unwrap_or_default())?;
-                    if dns_identity.application.is_some() {
-                        return Ok(None);
-                    }
-                    let host_input = ClassificationInput {
-                        domain: Some(hostname),
-                        ..input.clone()
-                    };
-                    let host_result = classifier.classify(&host_input)?;
-                    let host_identity = classifier.classify_domain(hostname)?;
-                    Ok(host_identity.application.is_some().then_some(host_result))
-                })();
-                match host_result {
-                    Ok(Some(host_result)) => {
-                        classification = host_result;
-                        domain = Some(hostname.clone());
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        if !fail_open_on_classifier_error {
-                            return Err(TelemetryIngestError::ClassifierUnavailable(error));
-                        }
-                        tracing::debug!(%error, "classifier unavailable for DPI hostname; flow attribution fails open");
-                    }
-                }
-            }
-            // A single flow can contain multiplexed or colliding application
-            // signatures. Choosing the classifier's highest-ranked match would
-            // guess which application owns the whole flow, so leave it on the
-            // client's default budget and avoid endpoint-cache attribution too.
-            if ambiguous_signatures {
-                classification.application = None;
-                classification.traffic_class = None;
-                classification.traffic_role = None;
-                classification.evidence.retain(|evidence| {
-                    !matches!(
-                        evidence.evidence_type.as_str(),
-                        "payload_signature" | "domain_application"
+                .filter(|host| !host.is_empty())
+                .cloned();
+        }
+        if domain.is_none() {
+            let encrypted = dpi_result
+                .is_some_and(|result| matches!(result.protocol.as_str(), "tls" | "quic"))
+                || (flow.protocol == 17 && flow.remote_port == 443);
+            if encrypted {
+                domain = dns_domains
+                    .resolve(
+                        &batch.gateway_id,
+                        &flow.client_ip,
+                        &flow.remote_ip,
+                        flow_observed_at,
                     )
-                });
+                    .map(str::to_owned)
+                    .or_else(|| recent_dns_domains.get(index).cloned().flatten());
             }
-            let organization_id = classification
-                .organization
-                .as_ref()
-                .map_or_else(|| "unknown".to_owned(), |value| value.id.clone());
-            let organization_confidence = classification
-                .organization
-                .as_ref()
-                .map_or(0.0, |value| value.confidence);
-            let application_id = classification
-                .application
-                .as_ref()
-                .map_or_else(|| "unknown".to_owned(), |value| value.id.clone());
-            let application_confidence = classification
-                .application
-                .as_ref()
-                .map_or(0.0, |value| value.confidence);
-            let category_id = classification
-                .traffic_class
-                .as_ref()
-                .map_or_else(|| "unknown".to_owned(), |value| value.id.clone());
-            let traffic_role = classification
-                .traffic_role
-                .clone()
-                .unwrap_or_else(|| "unknown".to_owned());
-            let protocol_id = classification
-                .protocol
-                .as_ref()
-                .map_or_else(|| "unknown".to_owned(), |value| value.id.clone());
-            let protocol_confidence = classification
-                .protocol
-                .as_ref()
-                .map_or(0.0, |value| value.confidence);
-            let confidence = if application_id != "unknown" {
-                application_confidence
-            } else if protocol_id != "unknown" {
-                protocol_confidence
-            } else {
-                organization_confidence
-            };
-            let evidence_json = serde_json::to_string(
-                &classification
-                    .evidence
-                    .iter()
-                    .map(|value| {
-                        json!({
-                            "type": value.evidence_type,
-                            "value": value.value,
-                            "source": value.source,
-                            "weight": value.weight
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap_or_else(|_| "[]".to_owned());
-            let mut attribution = FlowAttribution {
-                domain,
-                organization_id,
-                application_id,
-                category_id,
-                traffic_role,
-                protocol_id,
-                organization_confidence,
-                application_confidence,
-                protocol_confidence,
-                confidence,
-                reason: if ambiguous_signatures {
-                    format!(
-                        "ambiguous_application_signatures:{}",
-                        ambiguous_signature_ids.join(",")
-                    )
-                } else {
-                    classification.evidence.first().map_or_else(
-                        || "no matching rule".to_owned(),
-                        |value| format!("{}:{}", value.evidence_type, value.value),
-                    )
-                },
-                evidence_json,
-            };
-            if ambiguous_signatures {
-                attribution.evidence_json = append_evidence(
-                    &attribution.evidence_json,
-                    json!({
-                        "type": "ambiguous_application_signatures",
-                        "value": ambiguous_signature_ids,
-                        "source": "payload_signature",
-                        "weight": 0.0
-                    }),
-                );
-            }
-            let endpoint_key = ServiceBindingKey {
-                ip: remote_ip,
-                protocol: u8::try_from(flow.protocol).unwrap_or(0),
-                port: u16::try_from(flow.remote_port).unwrap_or(0),
-            };
-            if attribution.application_id == "unknown" && !ambiguous_signatures {
-                if let Some(identity) = favicon_endpoints.identity(&endpoint_key, observed_at) {
-                    attribution
-                        .organization_id
-                        .clone_from(&identity.organization_id);
-                    attribution
-                        .application_id
-                        .clone_from(&identity.application_id);
-                    attribution.category_id.clone_from(&identity.traffic_class);
-                    attribution.traffic_role = "server".to_owned();
-                    attribution.organization_confidence = 1.0;
-                    attribution.application_confidence = 1.0;
-                    attribution.confidence = 1.0;
-                    attribution.reason = format!("favicon_sha256:{}", identity.application_id);
-                    attribution
-                        .evidence_json
-                        .clone_from(&identity.evidence_json);
-                }
-            }
-            if !ambiguous_signatures {
-                service_bindings.apply(
-                    endpoint_key,
-                    decode_ip(&flow.client_ip),
-                    observed_at,
-                    &mut attribution,
-                );
-            }
-            Ok(attribution)
+        }
+        resolved_domains.push(domain);
+        remote_ips.push(decode_ip(&flow.remote_ip));
+    }
+
+    let hostnames: Vec<_> = dpi_results
+        .iter()
+        .map(|result| {
+            result
+                .and_then(|result| result.metadata.get("hostname"))
+                .map(String::as_str)
         })
-        .collect()
+        .collect();
+    let mut inputs: Vec<Option<ClassificationInput<'_>>> = Vec::with_capacity(flow_count);
+    let mut cache_keys = vec![None; flow_count];
+    let mut live: Vec<usize> = Vec::with_capacity(flow_count);
+    let mut classifications = vec![ClassificationResult::default(); flow_count];
+    let mut classifier_available = vec![false; flow_count];
+    let mut use_hostname = vec![false; flow_count];
+    let mut cache_hits = 0;
+    let mut hit_generation = None;
+    let lookup_at = classification_cache.as_ref().map(|cache| cache.now());
+    let gateway_id = lookup_at.map(|_| Arc::<str>::from(batch.gateway_id.as_str()));
+    if let Some(cache) = classification_cache.as_deref_mut() {
+        cache.observe_generation(classifier.rule_context().as_ref());
+    }
+
+    for index in 0..flow_count {
+        let Some(remote_ip) = remote_ips[index] else {
+            inputs.push(None);
+            continue;
+        };
+        let flow = &batch.flows[index];
+        let dpi_result = dpi_results[index];
+        let input = ClassificationInput {
+            domain: resolved_domains[index].as_deref(),
+            remote_ip,
+            remote_asn: remote_asns
+                .get(&remote_ip)
+                .copied()
+                .and_then(BatchAsnLookup::asn),
+            remote_port: u16::try_from(flow.remote_port).unwrap_or(0),
+            protocol: u8::try_from(flow.protocol).unwrap_or(0),
+            dpi: dpi_result.map(|result| DpiEvidence {
+                protocol: &result.protocol,
+                application_protocol: result
+                    .metadata
+                    .get("application_protocol")
+                    .map(String::as_str),
+                source: &result.source,
+                confidence: result.confidence,
+            }),
+            signatures: signature_matches_per_flow[index].clone(),
+        };
+        if let (Some(cache), Some(gateway_id)) = (classification_cache.as_deref_mut(), &gateway_id)
+        {
+            cache_keys[index] = ClassificationKey::new(
+                gateway_id,
+                flow,
+                &input,
+                domains.get(index).and_then(|domain| domain.as_deref()),
+                hostnames[index],
+            );
+            if let Some(key) = &cache_keys[index]
+                && let Some((result, selected_hostname)) = cache.get(key, classifier)
+            {
+                classifications[index] = result;
+                use_hostname[index] = selected_hostname;
+                cache_hits += 1;
+                if hit_generation.is_none() {
+                    hit_generation = cache.generation();
+                }
+                inputs.push(None);
+                continue;
+            }
+        }
+        inputs.push(Some(input));
+        live.push(index);
+    }
+
+    // Round 1: batch the flows without a final cached classification.
+    let mut batch_context = None;
+    if !live.is_empty() {
+        let round1_inputs: Vec<ClassificationInput<'_>> = live
+            .iter()
+            .map(|&index| inputs[index].clone().expect("live index has input"))
+            .collect();
+        let (results, context) = classifier.classify_many_with_context(&round1_inputs);
+        batch_context = context;
+        if !classifier.is_ready() && !fail_open_on_classifier_error {
+            if let Some(error) = results
+                .iter()
+                .find_map(|result| result.as_ref().err().cloned())
+            {
+                let context = classifier.rule_context();
+                service_bindings.observe_generation(context.as_ref());
+                favicon_endpoints.observe_generation(context.as_ref());
+                if let Some(cache) = classification_cache.as_deref_mut() {
+                    cache.discard_hits(cache_hits);
+                    cache.clear();
+                    cache.observe_generation(context.as_ref());
+                }
+                return Err(TelemetryIngestError::ClassifierUnavailable(error));
+            }
+        }
+        for (&index, result) in live.iter().zip(results) {
+            match result {
+                Ok(classification) => {
+                    classifications[index] = classification;
+                    classifier_available[index] = true;
+                }
+                Err(error) => {
+                    if classifier.is_ready() {
+                        tracing::warn!(
+                            %error,
+                            flow_index = index,
+                            "classifier entry failed; flow attribution fails open"
+                        );
+                    } else {
+                        tracing::debug!(%error, "classifier unavailable; flow attribution fails open");
+                    }
+                }
+            }
+        }
+    }
+
+    // Round 2: a DNS attribution can be a generic CDN name. Batch all SNI/Host
+    // domain-only identity checks and host classifications into a single IPC
+    // round (also chunked at 1024 entries when needed), retaining an already
+    // matched DNS application.
+    let mut host_candidates: Vec<(usize, &str)> = Vec::new();
+    for index in 0..flow_count {
+        if !classifier_available[index] {
+            continue;
+        }
+        if let Some(hostname) = hostnames[index]
+            .filter(|h| !h.is_empty() && resolved_domains[index].as_deref() != Some(*h))
+        {
+            host_candidates.push((index, hostname));
+        }
+    }
+
+    if !host_candidates.is_empty() {
+        let mut round2_requests = Vec::with_capacity(host_candidates.len() * 3);
+        let mut round2_ids = Vec::with_capacity(host_candidates.len() * 3);
+        for &(index, hostname) in &host_candidates {
+            let base_input = inputs[index].as_ref().expect("available flow has input");
+            let host_input = ClassificationInput {
+                domain: Some(hostname),
+                ..base_input.clone()
+            };
+            let dns_id = format!("{index}:dns");
+            let host_id_key = format!("{index}:host_id");
+            let host_key = format!("{index}:host");
+            round2_requests.push(base_input.to_request(dns_id.clone(), true));
+            round2_ids.push(dns_id);
+            round2_requests.push(host_input.to_request(host_id_key.clone(), true));
+            round2_ids.push(host_id_key);
+            round2_requests.push(host_input.to_request(host_key.clone(), false));
+            round2_ids.push(host_key);
+        }
+
+        let (round2_results, context) = classifier.classify_requests_with_context(round2_requests);
+        if context != batch_context {
+            batch_context = None;
+        }
+        #[derive(Default)]
+        struct HostProbeResults {
+            dns: Option<Result<ClassificationResult, String>>,
+            host_id: Option<Result<ClassificationResult, String>>,
+            host: Option<Result<ClassificationResult, String>>,
+        }
+        let mut by_flow: HashMap<usize, HostProbeResults> =
+            HashMap::with_capacity(host_candidates.len());
+        for (entry_id, result) in round2_ids.into_iter().zip(round2_results) {
+            if let Some((prefix, kind)) = entry_id.split_once(':')
+                && let Ok(index) = prefix.parse::<usize>()
+            {
+                let slot = by_flow.entry(index).or_default();
+                match kind {
+                    "dns" => slot.dns = Some(result),
+                    "host_id" => slot.host_id = Some(result),
+                    "host" => slot.host = Some(result),
+                    _ => {}
+                }
+            }
+        }
+
+        for (index, _) in host_candidates {
+            let Some(probe) = by_flow.remove(&index) else {
+                classifier_available[index] = false;
+                continue;
+            };
+            match (probe.dns, probe.host_id, probe.host) {
+                (Some(Ok(dns_identity)), Some(Ok(host_identity)), Some(Ok(host_result))) => {
+                    if dns_identity.application.is_none() && host_identity.application.is_some() {
+                        classifications[index] = host_result;
+                        use_hostname[index] = true;
+                    }
+                }
+                (dns_res, host_id_res, host_res) => {
+                    classifier_available[index] = false;
+                    if let Some(Err(error)) = [dns_res, host_id_res, host_res]
+                        .into_iter()
+                        .flatten()
+                        .find(|result| result.is_err())
+                    {
+                        tracing::warn!(
+                            %error,
+                            flow_index = index,
+                            "classifier unavailable for DPI hostname; keeping first-round attribution"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // A long batch can cross the next probe deadline after looking up hits.
+    let hits_still_valid = cache_hits == 0
+        || classification_cache
+            .as_deref_mut()
+            .is_some_and(|cache| cache.validate_generation(classifier));
+    let observed_context = classifier.rule_context();
+    service_bindings.observe_generation(observed_context.as_ref());
+    favicon_endpoints.observe_generation(observed_context.as_ref());
+    if let (Some(cache), Some(now)) = (classification_cache, lookup_at) {
+        let consistent_batch = live.is_empty() || batch_context == observed_context;
+        let reuse_hits = hits_still_valid
+            && consistent_batch
+            && hit_generation
+                .zip(observed_context.as_ref())
+                .is_some_and(|(generation, context)| generation.matches_context(context));
+        cache.observe_generation(observed_context.as_ref());
+        if cache_hits > 0 && !reuse_hits {
+            cache.discard_hits(cache_hits);
+            cache.clear();
+            // A miss can discover a generation change after this batch found
+            // hits. Replay once without cache so those hits cannot escape.
+            return classify_resolved_batch(
+                classifier,
+                geo_provider,
+                service_bindings,
+                dns_domains,
+                favicon_endpoints,
+                batch,
+                analyses,
+                fail_open_on_classifier_error,
+                domains,
+                recent_dns_domains,
+                None,
+            );
+        }
+        if consistent_batch && batch_context.is_some() {
+            for index in live {
+                if classifier_available[index]
+                    && let Some(key) = cache_keys[index].take()
+                {
+                    cache.insert(
+                        key,
+                        classifications[index].clone(),
+                        use_hostname[index],
+                        now,
+                    );
+                }
+            }
+        }
+        tracing::trace!(stats = ?cache.stats(), "flow classification cache");
+    }
+
+    let mut attributions = Vec::with_capacity(flow_count);
+    for index in 0..flow_count {
+        let domain = if use_hostname[index] {
+            hostnames[index].map(str::to_owned)
+        } else {
+            resolved_domains[index].take()
+        };
+        let Some(remote_ip) = remote_ips[index] else {
+            attributions.push(FlowAttribution {
+                domain,
+                ..FlowAttribution::default()
+            });
+            continue;
+        };
+        let flow = &batch.flows[index];
+        let flow_observed_at = observed_at[index];
+        let ambiguous_signature_ids = &ambiguous_signature_ids_per_flow[index];
+        let ambiguous_signatures = !ambiguous_signature_ids.is_empty();
+        let mut classification = std::mem::take(&mut classifications[index]);
+        // A single flow can contain multiplexed or colliding application
+        // signatures. Choosing the classifier's highest-ranked match would
+        // guess which application owns the whole flow, so leave it on the
+        // client's default budget and avoid endpoint-cache attribution too.
+        if ambiguous_signatures {
+            classification.application = None;
+            classification.traffic_class = None;
+            classification.traffic_role = None;
+            classification.evidence.retain(|evidence| {
+                !matches!(
+                    evidence.evidence_type.as_str(),
+                    "payload_signature" | "domain_application"
+                )
+            });
+        }
+        let organization_id = classification
+            .organization
+            .as_ref()
+            .map_or_else(|| "unknown".to_owned(), |value| value.id.clone());
+        let organization_confidence = classification
+            .organization
+            .as_ref()
+            .map_or(0.0, |value| value.confidence);
+        let application_id = classification
+            .application
+            .as_ref()
+            .map_or_else(|| "unknown".to_owned(), |value| value.id.clone());
+        let application_confidence = classification
+            .application
+            .as_ref()
+            .map_or(0.0, |value| value.confidence);
+        let category_id = classification
+            .traffic_class
+            .as_ref()
+            .map_or_else(|| "unknown".to_owned(), |value| value.id.clone());
+        let traffic_role = classification
+            .traffic_role
+            .clone()
+            .unwrap_or_else(|| "unknown".to_owned());
+        let protocol_id = classification
+            .protocol
+            .as_ref()
+            .map_or_else(|| "unknown".to_owned(), |value| value.id.clone());
+        let protocol_confidence = classification
+            .protocol
+            .as_ref()
+            .map_or(0.0, |value| value.confidence);
+        let confidence = if application_id != "unknown" {
+            application_confidence
+        } else if protocol_id != "unknown" {
+            protocol_confidence
+        } else {
+            organization_confidence
+        };
+        let evidence_json = serde_json::to_string(
+            &classification
+                .evidence
+                .iter()
+                .map(|value| {
+                    json!({
+                        "type": value.evidence_type,
+                        "value": value.value,
+                        "source": value.source,
+                        "weight": value.weight
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap_or_else(|_| "[]".to_owned());
+        let mut attribution = FlowAttribution {
+            domain,
+            organization_id,
+            application_id,
+            category_id,
+            traffic_role,
+            protocol_id,
+            organization_confidence,
+            application_confidence,
+            protocol_confidence,
+            confidence,
+            reason: if ambiguous_signatures {
+                format!(
+                    "ambiguous_application_signatures:{}",
+                    ambiguous_signature_ids.join(",")
+                )
+            } else {
+                classification.evidence.first().map_or_else(
+                    || "no matching rule".to_owned(),
+                    |value| format!("{}:{}", value.evidence_type, value.value),
+                )
+            },
+            evidence_json,
+        };
+        if ambiguous_signatures {
+            attribution.evidence_json = append_evidence(
+                &attribution.evidence_json,
+                json!({
+                    "type": "ambiguous_application_signatures",
+                    "value": ambiguous_signature_ids,
+                    "source": "payload_signature",
+                    "weight": 0.0
+                }),
+            );
+        }
+        let endpoint_key = ServiceBindingKey {
+            ip: remote_ip,
+            protocol: u8::try_from(flow.protocol).unwrap_or(0),
+            port: u16::try_from(flow.remote_port).unwrap_or(0),
+        };
+        if attribution.application_id == "unknown" && !ambiguous_signatures {
+            if let Some(identity) = favicon_endpoints.identity(&endpoint_key, flow_observed_at) {
+                attribution
+                    .organization_id
+                    .clone_from(&identity.organization_id);
+                attribution
+                    .application_id
+                    .clone_from(&identity.application_id);
+                attribution.category_id.clone_from(&identity.traffic_class);
+                attribution.traffic_role = "server".to_owned();
+                attribution.organization_confidence = 1.0;
+                attribution.application_confidence = 1.0;
+                attribution.confidence = 1.0;
+                attribution.reason = format!("favicon_sha256:{}", identity.application_id);
+                attribution
+                    .evidence_json
+                    .clone_from(&identity.evidence_json);
+            }
+        }
+        if !ambiguous_signatures {
+            service_bindings.apply(
+                endpoint_key,
+                decode_ip(&flow.client_ip),
+                flow_observed_at,
+                &mut attribution,
+            );
+        }
+        attributions.push(attribution);
+    }
+
+    Ok(attributions)
 }
 
 fn ambiguous_signature_application_ids(
@@ -2750,6 +3241,61 @@ fn unix_time_ms() -> u64 {
         })
 }
 
+fn spawn_realtime_publisher(state: &CollectorState) {
+    let inner = Arc::downgrade(&state.inner);
+    let interval = Duration::from_millis(realtime::DEFAULT_INTERVAL_MS);
+    tokio::spawn(async move {
+        let mut deadline = tokio::time::Instant::now() + interval;
+        loop {
+            tokio::time::sleep_until(deadline).await;
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            let mut inner = inner.lock().unwrap_or_else(|error| error.into_inner());
+            let now = tokio::time::Instant::now();
+            inner.realtime.publish_if_due(now);
+            deadline = now + interval;
+        }
+    });
+}
+
+#[cfg(feature = "storage-v2")]
+fn spawn_endpoint_evidence_maintenance(state: &CollectorState) {
+    let inner = Arc::downgrade(&state.inner);
+    tokio::spawn(async move {
+        loop {
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            let result = tokio::task::spawn_blocking(move || {
+                let mut inner = inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match &mut inner.storage {
+                    Storage::Sqlite(sqlite) => {
+                        Some(sqlite.maintain_endpoint_evidence(unix_time_ms()))
+                    }
+                    Storage::ClickHouse(_) => None,
+                }
+            })
+            .await;
+            let delay = match result {
+                Ok(Some(Ok(delay))) => delay,
+                Ok(None) => return,
+                Ok(Some(Err(error))) => {
+                    tracing::warn!(%error, "endpoint evidence cleanup failed");
+                    Duration::from_secs(1)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "endpoint evidence maintenance task failed");
+                    Duration::from_secs(1)
+                }
+            };
+            tokio::time::sleep(delay).await;
+        }
+    });
+}
+
 fn spawn_maintenance(state: CollectorState, interval: Duration, retention: bool) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
@@ -2783,14 +3329,14 @@ fn spawn_maintenance(state: CollectorState, interval: Duration, retention: bool)
                     }
                     Ok(Err(error)) => {
                         let retry = should_retry_maintenance_after_error(retention, &error);
-                        tracing::error!(%error, retention, "SQLite maintenance failed");
+                        tracing::error!(%error, retention, "storage maintenance failed");
                         if retry {
                             backoff = (backoff * 2).min(Duration::from_secs(10));
                         }
                         retry
                     }
                     Err(error) => {
-                        tracing::error!(%error, retention, "SQLite maintenance task failed");
+                        tracing::error!(%error, retention, "storage maintenance task failed");
                         retention
                     }
                 };
@@ -3183,7 +3729,7 @@ fn canonical_mac(value: &[u8]) -> Option<String> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "storage-v2"))]
 fn apply_sample_result(
     inner: &mut CollectorInner,
     cached: &dpi::CachedResult,
@@ -3196,7 +3742,7 @@ fn apply_sample_result(
         inner.geo_provider.as_ref(),
         &mut service_bindings,
         &inner.dns_domains,
-        &inner.favicon_endpoints,
+        &mut inner.favicon_endpoints,
         &batch,
         &[Some(dpi::SampleAnalysis {
             dpi: cached.result.clone(),
@@ -3272,7 +3818,7 @@ fn process_sample(
         work.geo_provider.as_ref(),
         &mut work.service_bindings,
         &work.dns_domains,
-        &work.favicon_endpoints,
+        &mut work.favicon_endpoints,
         &batch,
         &[Some(dpi::SampleAnalysis {
             dpi: cached.result.clone(),
@@ -3281,6 +3827,9 @@ fn process_sample(
         false,
         &domains,
         &recent_dns_domains,
+        // A late sample can supply a policy verdict even without an explicit
+        // policy flow ID, through the flow context's tuple/lifetime match.
+        None,
     );
     let mut inner = shared
         .lock()
@@ -3308,9 +3857,7 @@ fn commit_sample_result(
     batch: &TelemetryBatch,
     attributions: &[FlowAttribution],
 ) -> Result<Vec<(TelemetryBatch, FlowAttribution)>, StorageError> {
-    inner
-        .storage
-        .reclassify_flow(&cached.gateway, &batch.flows[0], &attributions[0])?;
+    inner.reclassify_sample(&cached.gateway, &batch.flows[0], &attributions[0])?;
     let contexts = inner
         .policy_flow_contexts
         .matching(cached, std::time::Instant::now())

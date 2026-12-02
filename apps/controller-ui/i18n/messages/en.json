@@ -284,6 +284,13 @@
     "aggregatedSamples": "Aggregated samples",
     "groupedBy": "Grouped by {group}",
     "historyUnavailable": "Traffic history unavailable",
+    "precision": "Stored at {tiers} resolution. Rates are averages over the covered intervals.",
+    "precisionUnavailable": "Traffic for this time range is outside the retained history.",
+    "precisionTier": {
+      "minute": "1 minute",
+      "hour": "1 hour",
+      "day": "1 day"
+    },
     "trafficBreakdown": "Traffic breakdown",
     "breakdownDesc": "Totals for the selected range, ordered by traffic volume.",
     "groupsCount": "{count} groups",

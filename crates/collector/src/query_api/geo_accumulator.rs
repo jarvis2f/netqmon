@@ -3,78 +3,6 @@ use std::collections::HashMap;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
-pub(super) struct ReadSnapshot<'a> {
-    connection: &'a Connection,
-    active: bool,
-}
-
-impl<'a> ReadSnapshot<'a> {
-    pub(super) fn begin(connection: &'a Connection) -> rusqlite::Result<Self> {
-        connection.execute_batch("SAVEPOINT netqmon_geo_snapshot")?;
-        Ok(Self {
-            connection,
-            active: true,
-        })
-    }
-
-    pub(super) fn finish(mut self) -> rusqlite::Result<()> {
-        self.connection
-            .execute_batch("RELEASE netqmon_geo_snapshot")?;
-        self.active = false;
-        Ok(())
-    }
-}
-
-impl Drop for ReadSnapshot<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = self
-                .connection
-                .execute_batch("ROLLBACK TO netqmon_geo_snapshot; RELEASE netqmon_geo_snapshot");
-        }
-    }
-}
-
-struct SqliteGeoTotal;
-
-impl rusqlite::functions::Aggregate<i128, Vec<u8>> for SqliteGeoTotal {
-    fn init(&self, _: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<i128> {
-        Ok(0)
-    }
-
-    fn step(
-        &self,
-        context: &mut rusqlite::functions::Context<'_>,
-        total: &mut i128,
-    ) -> rusqlite::Result<()> {
-        *total = total
-            .saturating_add(i128::from(context.get::<i64>(0)?))
-            .saturating_add(i128::from(context.get::<i64>(1)?));
-        Ok(())
-    }
-
-    fn finalize(
-        &self,
-        _: &mut rusqlite::functions::Context<'_>,
-        total: Option<i128>,
-    ) -> rusqlite::Result<Vec<u8>> {
-        let total = total.unwrap_or(0).clamp(0, i128::from(u64::MAX));
-        Ok(u64::try_from(total)
-            .expect("clamped to u64")
-            .to_be_bytes()
-            .to_vec())
-    }
-}
-
-pub(super) fn register_sqlite_total(connection: &Connection) -> rusqlite::Result<()> {
-    connection.create_aggregate_function(
-        "netqmon_geo_total",
-        2,
-        rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
-        SqliteGeoTotal,
-    )
-}
-
 // Most installations fit in memory. Large cardinalities spill to a private,
 // automatically deleted SQLite temporary database rather than growing the heap.
 const GROUP_LIMIT: usize = 4096;
@@ -232,54 +160,6 @@ fn words(hi: u32, lo: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn file_read_snapshot_releases_on_error_and_nests_in_transactions() {
-        let dir = tempfile::tempdir().unwrap();
-        let connection = Connection::open(dir.path().join("snapshot.db")).unwrap();
-        connection
-            .execute_batch("CREATE TABLE t(value INTEGER); BEGIN; INSERT INTO t VALUES (1)")
-            .unwrap();
-        {
-            let _snapshot = ReadSnapshot::begin(&connection).unwrap();
-            assert!(connection.execute("SELECT * FROM missing", []).is_err());
-        }
-        assert!(!connection.is_autocommit());
-        assert_eq!(
-            connection
-                .query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))
-                .unwrap(),
-            1
-        );
-        connection.execute_batch("ROLLBACK").unwrap();
-        assert!(connection.is_autocommit());
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _snapshot = ReadSnapshot::begin(&connection).unwrap();
-            panic!("exercise snapshot cleanup");
-        }));
-        assert!(connection.is_autocommit());
-    }
-
-    #[test]
-    fn file_sqlite_geo_total_saturates_only_after_signed_aggregation() {
-        let dir = tempfile::tempdir().unwrap();
-        let connection = Connection::open(dir.path().join("geo-total.db")).unwrap();
-        register_sqlite_total(&connection).unwrap();
-        connection.execute_batch("CREATE TABLE input(group_id INTEGER, up INTEGER, down INTEGER); INSERT INTO input VALUES (1,-10,2),(1,0,3),(2,-10,20),(2,5,-3)").unwrap();
-        connection
-            .execute("INSERT INTO input VALUES (3,?1,?1),(3,1,1)", [i64::MAX])
-            .unwrap();
-        for (group, expected) in [(1, 0_u64), (2, 12), (3, u64::MAX)] {
-            let value: Vec<u8> = connection
-                .query_row(
-                    "SELECT netqmon_geo_total(up,down) FROM input WHERE group_id=?1",
-                    [group],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(u64::from_be_bytes(value.try_into().unwrap()), expected);
-        }
-    }
 
     #[test]
     fn spill_matches_in_memory_with_unsigned_saturation() {

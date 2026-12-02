@@ -1356,6 +1356,8 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                                         FlowState::Idle => WireFlowLifecycle::Idle,
                                         FlowState::End => WireFlowLifecycle::Ended,
                                     },
+                                    boot_epoch_ms,
+                                    event.first_seen_ns,
                                     telemetry::unix_ms(SystemTime::now()),
                                     event.policy_flow_id.as_deref(),
                                 ));

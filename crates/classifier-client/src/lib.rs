@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -22,7 +22,43 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// The version understood by both ends of this IPC protocol.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
+const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const LEGACY_FRAME_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Handshake {
+    pub min_protocol_version: u32,
+    pub max_protocol_version: u32,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub max_frame_bytes: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RuleContext {
+    pub instance_id: String,
+    pub rule_generation: u64,
+    pub entitlement_epoch: u64,
+    pub rule_version: String,
+    pub rule_revision: String,
+    pub edition: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RuleExpectation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_exact: bool,
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 /// Default location used by [`ClassifierClientConfig`].
 pub const DEFAULT_SOCKET_PATH: &str = "/run/netqmon/classifierd.sock";
@@ -32,6 +68,8 @@ pub const DEFAULT_SOCKET_PATH: &str = "/run/netqmon/classifierd.sock";
 pub struct ClassificationRequest {
     /// Caller-chosen identifier for correlating this entry with its result.
     pub entry_id: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub domain_only: bool,
     /// Observed domain name, when available.
     pub domain: Option<String>,
     /// Remote IP address in textual form, when available.
@@ -104,6 +142,8 @@ pub struct DeviceEvidenceResult {
 pub struct ClassificationBatchRequest {
     /// Flows to classify.
     pub entries: Vec<ClassificationRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_rule_context: Option<RuleExpectation>,
 }
 
 /// Structured evidence supplied by DPI.
@@ -195,6 +235,8 @@ pub struct EntityMetadata {
 pub struct ClassificationBatchResult {
     /// One result for each processed request entry.
     pub entries: Vec<ClassificationResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_context: Option<RuleContext>,
 }
 
 /// A failure associated with a single classification entry.
@@ -334,7 +376,39 @@ pub struct SamplePacketInput {
     /// Raw packet bytes starting at the IPv4/IPv6 header (no Ethernet
     /// header), possibly truncated. Memory-only input: never persisted,
     /// logged, or forwarded beyond the local classifier.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub payload: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_b64: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FlowSampleMatchBatchRequest {
+    pub entries: Vec<FlowSampleMatchRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_rule_context: Option<RuleExpectation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FlowSampleMatchBatchResult {
+    pub entries: Vec<FlowSampleMatchResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<Option<ClassificationError>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_context: Option<RuleContext>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MetadataBatchRequest {
+    pub kind: EntityKind,
+    pub ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MetadataBatchResult {
+    pub entries: Vec<Option<EntityMetadata>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_context: Option<RuleContext>,
 }
 
 /// Bounded packets of one flow to match against Pro payload signatures.
@@ -370,6 +444,10 @@ pub struct FlowSampleMatchResult {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientRequest {
+    Handshake {
+        request_id: String,
+        handshake: Handshake,
+    },
     /// Classify multiple flow entries.
     ClassifyBatch {
         /// Client-generated correlation identifier.
@@ -383,6 +461,14 @@ pub enum ClientRequest {
         request_id: String,
         /// Flow sample to match.
         request: FlowSampleMatchRequest,
+    },
+    MatchFlowSamplesBatch {
+        request_id: String,
+        request: FlowSampleMatchBatchRequest,
+    },
+    MetadataBatch {
+        request_id: String,
+        request: MetadataBatchRequest,
     },
     /// Read liveness and readiness information.
     Health {
@@ -436,6 +522,12 @@ pub enum ClientRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerResponse {
+    Handshake {
+        request_id: String,
+        handshake: Handshake,
+        accepted: bool,
+        error: Option<String>,
+    },
     /// Completed classification batch.
     ClassificationBatch {
         /// Identifier copied from the corresponding client request.
@@ -450,6 +542,14 @@ pub enum ServerResponse {
         /// Applications matched from the sampled packets.
         result: FlowSampleMatchResult,
     },
+    MatchFlowSamplesBatch {
+        request_id: String,
+        result: FlowSampleMatchBatchResult,
+    },
+    MetadataBatch {
+        request_id: String,
+        result: MetadataBatchResult,
+    },
     /// Health response.
     Health {
         /// Identifier copied from the corresponding client request.
@@ -463,6 +563,8 @@ pub enum ServerResponse {
         request_id: String,
         /// Running classifier version.
         version: ClassifierVersion,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule_context: Option<RuleContext>,
     },
     /// Rule-set version response.
     RuleVersion {
@@ -620,17 +722,22 @@ pub struct ClassifierClient {
     config: ClassifierClientConfig,
     connection: Mutex<Option<Connection>>,
     request_sequence: AtomicU64,
+    negotiated_protocol_version: AtomicU64,
+    v1_fallback: AtomicBool,
+    rule_context: Mutex<Option<RuleContext>>,
 }
 
 struct Connection {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
+    max_frame_bytes: usize,
 }
 
 #[derive(Clone, Copy)]
 enum ExpectedResponse {
     ClassificationBatch,
     FlowSampleMatch,
+    MatchFlowSamplesBatch,
     Health,
     Version,
     RuleVersion,
@@ -656,6 +763,9 @@ impl ClassifierClient {
             config,
             connection: Mutex::new(None),
             request_sequence: AtomicU64::new(1),
+            negotiated_protocol_version: AtomicU64::new(1),
+            v1_fallback: AtomicBool::new(false),
+            rule_context: Mutex::new(None),
         })
     }
 
@@ -663,6 +773,33 @@ impl ClassifierClient {
     #[must_use]
     pub fn config(&self) -> &ClassifierClientConfig {
         &self.config
+    }
+
+    #[must_use]
+    pub fn negotiated_protocol_version(&self) -> u32 {
+        self.negotiated_protocol_version.load(Ordering::Relaxed) as u32
+    }
+
+    #[must_use]
+    pub fn v1_fallback(&self) -> bool {
+        self.v1_fallback.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn negotiated_max_frame_bytes(&self) -> usize {
+        self.connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or(LEGACY_FRAME_BYTES, |c| c.max_frame_bytes)
+    }
+
+    #[must_use]
+    pub fn rule_context(&self) -> Option<RuleContext> {
+        self.rule_context
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Classifies a batch of independent flows.
@@ -708,6 +845,28 @@ impl ClassifierClient {
         }
     }
 
+    /// Matches a batch of bounded flow-sample packets against Pro payload signatures.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the classifier cannot be contacted, does not
+    /// support batch sample matching, times out, violates the IPC protocol,
+    /// is not ready, or rejects the batch.
+    pub fn match_flow_samples_batch(
+        &self,
+        request: FlowSampleMatchBatchRequest,
+    ) -> Result<FlowSampleMatchBatchResult, ClassifierClientError> {
+        let request_id = self.next_request_id();
+        let request = ClientRequest::MatchFlowSamplesBatch {
+            request_id,
+            request,
+        };
+        match self.request(&request, ExpectedResponse::MatchFlowSamplesBatch)? {
+            ServerResponse::MatchFlowSamplesBatch { result, .. } => Ok(result),
+            _ => unreachable!("response type was validated"),
+        }
+    }
+
     /// Returns liveness information, or [`ClassifierClientError::NotReady`].
     ///
     /// # Errors
@@ -731,10 +890,26 @@ impl ClassifierClient {
     /// Returns an error when the classifier cannot be contacted, times out,
     /// violates the IPC protocol, is not ready, or rejects the request.
     pub fn classifier_version(&self) -> Result<ClassifierVersion, ClassifierClientError> {
+        self.classifier_version_with_rule_context()
+            .map(|(version, _)| version)
+    }
+
+    /// Returns the classifier version and the rule context from the same response.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the version request fails.
+    pub fn classifier_version_with_rule_context(
+        &self,
+    ) -> Result<(ClassifierVersion, Option<RuleContext>), ClassifierClientError> {
         let request_id = self.next_request_id();
         let request = ClientRequest::Version { request_id };
         match self.request(&request, ExpectedResponse::Version)? {
-            ServerResponse::Version { version, .. } => Ok(version),
+            ServerResponse::Version {
+                version,
+                rule_context,
+                ..
+            } => Ok((version, rule_context)),
             _ => unreachable!("response type was validated"),
         }
     }
@@ -871,7 +1046,70 @@ impl ClassifierClient {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if connection.is_none() {
-            *connection = Some(Connection::connect(&self.config)?);
+            let mut connected = Connection::connect(&self.config)?;
+            let handshake_id = self.next_request_id();
+            let request = ClientRequest::Handshake {
+                request_id: handshake_id.clone(),
+                handshake: Handshake {
+                    min_protocol_version: 2,
+                    max_protocol_version: 2,
+                    capabilities: vec![
+                        "classify_batch_v2".into(),
+                        "match_flow_samples_batch_v1".into(),
+                        "payload_b64_v1".into(),
+                        "rule_context_v1".into(),
+                    ],
+                    max_frame_bytes: MAX_FRAME_BYTES,
+                },
+            };
+            match connected.exchange(&request, &self.config)? {
+                ServerResponse::Handshake {
+                    request_id,
+                    handshake,
+                    accepted: true,
+                    ..
+                } if request_id == handshake_id => {
+                    self.negotiated_protocol_version
+                        .store(handshake.max_protocol_version as u64, Ordering::Relaxed);
+                    connected.max_frame_bytes = if handshake.max_frame_bytes == 0 {
+                        LEGACY_FRAME_BYTES
+                    } else {
+                        handshake.max_frame_bytes.min(MAX_FRAME_BYTES)
+                    };
+                }
+                ServerResponse::Error {
+                    request_id, code, ..
+                } if request_id == handshake_id && code == "invalid_request" => {
+                    self.negotiated_protocol_version.store(1, Ordering::Relaxed);
+                    self.v1_fallback.store(true, Ordering::Relaxed);
+                    connected.max_frame_bytes = LEGACY_FRAME_BYTES;
+                }
+                ServerResponse::Handshake {
+                    accepted: false,
+                    error,
+                    ..
+                } => {
+                    return Err(ClassifierClientError::Protocol {
+                        message: format!(
+                            "classifier rejected handshake: {}",
+                            error.unwrap_or_else(|| "unknown error".into())
+                        ),
+                    });
+                }
+                ServerResponse::Error { code, message, .. }
+                    if code == "unsupported_protocol_version" =>
+                {
+                    return Err(ClassifierClientError::Protocol {
+                        message: format!("unsupported protocol version: {message}"),
+                    });
+                }
+                _ => {
+                    return Err(ClassifierClientError::Protocol {
+                        message: "invalid classifier handshake response".into(),
+                    });
+                }
+            }
+            *connection = Some(connected);
         }
 
         let result = connection
@@ -913,6 +1151,7 @@ impl Connection {
         Ok(Self {
             reader: BufReader::new(stream),
             writer,
+            max_frame_bytes: config.max_line_bytes.min(LEGACY_FRAME_BYTES),
         })
     }
 
@@ -925,12 +1164,12 @@ impl Connection {
             serde_json::to_vec(request).map_err(|error| ClassifierClientError::Protocol {
                 message: format!("could not serialize request: {error}"),
             })?;
-        if encoded.len() > config.max_line_bytes {
+        if encoded.len() > self.max_frame_bytes {
             return Err(ClassifierClientError::Protocol {
                 message: format!(
                     "encoded request is {} bytes, exceeding max_line_bytes {}",
                     encoded.len(),
-                    config.max_line_bytes
+                    self.max_frame_bytes
                 ),
             });
         }
@@ -953,7 +1192,8 @@ impl Connection {
         })?;
 
         let mut line = Vec::new();
-        let limit = u64::try_from(config.max_line_bytes)
+        let max_frame_bytes = self.max_frame_bytes;
+        let limit = u64::try_from(max_frame_bytes)
             .expect("configuration validation ensures max_line_bytes fits u64")
             + 1;
         let count = self
@@ -974,11 +1214,11 @@ impl Connection {
                 message: "classifier closed the connection before sending a response".into(),
             });
         }
-        if count > config.max_line_bytes || line.last() != Some(&b'\n') {
+        if count > max_frame_bytes || line.last() != Some(&b'\n') {
             return Err(ClassifierClientError::Protocol {
                 message: format!(
                     "classifier response exceeds max_line_bytes {} or is not newline-delimited",
-                    config.max_line_bytes
+                    max_frame_bytes
                 ),
             });
         }
@@ -1077,8 +1317,11 @@ fn map_io_error(
 
 fn request_id(request: &ClientRequest) -> &str {
     match request {
-        ClientRequest::ClassifyBatch { request_id, .. }
+        ClientRequest::Handshake { request_id, .. }
+        | ClientRequest::ClassifyBatch { request_id, .. }
         | ClientRequest::MatchFlowSamples { request_id, .. }
+        | ClientRequest::MatchFlowSamplesBatch { request_id, .. }
+        | ClientRequest::MetadataBatch { request_id, .. }
         | ClientRequest::Health { request_id }
         | ClientRequest::Version { request_id }
         | ClientRequest::RuleVersion { request_id }
@@ -1093,8 +1336,11 @@ fn request_id(request: &ClientRequest) -> &str {
 
 fn response_request_id(response: &ServerResponse) -> &str {
     match response {
-        ServerResponse::ClassificationBatch { request_id, .. }
+        ServerResponse::Handshake { request_id, .. }
+        | ServerResponse::ClassificationBatch { request_id, .. }
         | ServerResponse::FlowSampleMatch { request_id, .. }
+        | ServerResponse::MatchFlowSamplesBatch { request_id, .. }
+        | ServerResponse::MetadataBatch { request_id, .. }
         | ServerResponse::Health { request_id, .. }
         | ServerResponse::Version { request_id, .. }
         | ServerResponse::RuleVersion { request_id, .. }
@@ -1137,6 +1383,9 @@ fn validate_response(
         ) | (
             ExpectedResponse::FlowSampleMatch,
             ServerResponse::FlowSampleMatch { .. }
+        ) | (
+            ExpectedResponse::MatchFlowSamplesBatch,
+            ServerResponse::MatchFlowSamplesBatch { .. }
         ) | (ExpectedResponse::Health, ServerResponse::Health { .. })
             | (ExpectedResponse::Version, ServerResponse::Version { .. })
             | (
@@ -1188,12 +1437,94 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sample_packet_input_payload_is_optional_and_compact() {
+        let json = r#"{"direction":"upload","captured_length":0}"#;
+        let decoded: SamplePacketInput = serde_json::from_str(json).unwrap();
+        assert!(decoded.payload.is_empty());
+        assert_eq!(
+            serde_json::to_value(&decoded).unwrap(),
+            serde_json::json!({
+                "direction": "upload",
+                "captured_length": 0
+            })
+        );
+
+        let packet = SamplePacketInput {
+            direction: SamplePacketDirection::Upload,
+            captured_length: 3,
+            payload: vec![0x12, 0x00, 0xff],
+            payload_b64: None,
+        };
+        let encoded = serde_json::to_string(&packet).unwrap();
+        let round_trip: SamplePacketInput = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(round_trip.payload, packet.payload);
+        assert_eq!(round_trip, packet);
+    }
+
+    #[test]
+    fn v2_protocol_version_and_handshake_round_trip() {
+        assert_eq!(PROTOCOL_VERSION, 2);
+        let request = ClientRequest::Handshake {
+            request_id: "handshake-1".into(),
+            handshake: Handshake {
+                min_protocol_version: 2,
+                max_protocol_version: 2,
+                capabilities: vec!["classify_batch_v2".into()],
+                max_frame_bytes: 4 * 1024 * 1024,
+            },
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.contains("\"type\":\"handshake\""));
+        assert_eq!(
+            serde_json::from_str::<ClientRequest>(&json).unwrap(),
+            request
+        );
+    }
+
+    #[test]
+    fn v1_json_deserializes_with_new_field_defaults() {
+        let json = r#"{"entries":[{"entry_id":"legacy-1","domain":null,"remote_ip":null,"remote_asn":null,"remote_port":null,"protocol":null,"favicon_sha256":null,"dpi_evidence":null,"device_evidence":[] }]}"#;
+        let batch: ClassificationBatchRequest = serde_json::from_str(json).unwrap();
+        assert!(batch.expected_rule_context.is_none());
+        assert!(!batch.entries[0].domain_only);
+    }
+
+    #[test]
+    fn v2_enum_tag_strings_match_protocol() {
+        let flow = ClientRequest::MatchFlowSamplesBatch {
+            request_id: "flow-batch".into(),
+            request: FlowSampleMatchBatchRequest {
+                entries: vec![],
+                expected_rule_context: None,
+            },
+        };
+        let metadata = ClientRequest::MetadataBatch {
+            request_id: "metadata-batch".into(),
+            request: MetadataBatchRequest {
+                kind: EntityKind::Application,
+                ids: vec![],
+            },
+        };
+        assert!(
+            serde_json::to_string(&flow)
+                .unwrap()
+                .contains("\"type\":\"match_flow_samples_batch\"")
+        );
+        assert!(
+            serde_json::to_string(&metadata)
+                .unwrap()
+                .contains("\"type\":\"metadata_batch\"")
+        );
+    }
+
+    #[test]
     fn dto_golden_json_matches_classifier_protocol_wire_shape() {
         let request = ClientRequest::ClassifyBatch {
             request_id: "request-42".into(),
             request: ClassificationBatchRequest {
                 entries: vec![ClassificationRequest {
                     entry_id: "flow-1".into(),
+                    domain_only: false,
                     domain: Some("video.example".into()),
                     remote_ip: Some("203.0.113.10".into()),
                     remote_asn: Some(64_496),
@@ -1212,6 +1543,7 @@ mod tests {
                     }],
                     signature_evidence: Vec::new(),
                 }],
+                expected_rule_context: None,
             },
         };
         assert_eq!(
@@ -1256,6 +1588,7 @@ mod tests {
                     version: "1.2.3".into(),
                     build: None,
                 },
+                rule_context: None,
             })
             .unwrap(),
             serde_json::to_string(&ServerResponse::RuleVersion {
@@ -1308,6 +1641,159 @@ mod tests {
     }
 
     #[test]
+    fn handshake_negotiates_v2_and_frame_limit() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let socket_path = tempdir.path().join("classifier.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let ClientRequest::Handshake { request_id, .. } =
+                serde_json::from_str(line.trim_end()).unwrap()
+            else {
+                panic!("expected handshake");
+            };
+            let handshake = Handshake {
+                min_protocol_version: 2,
+                max_protocol_version: 2,
+                capabilities: vec!["classify_batch_v2".into()],
+                max_frame_bytes: MAX_FRAME_BYTES,
+            };
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string(&ServerResponse::Handshake {
+                    request_id,
+                    handshake,
+                    accepted: true,
+                    error: None
+                })
+                .unwrap()
+            )
+            .unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let request: ClientRequest = serde_json::from_str(line.trim_end()).unwrap();
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string(&response_for(request)).unwrap()
+            )
+            .unwrap();
+        });
+        let client = ClassifierClient::new(test_config(socket_path)).unwrap();
+        assert!(
+            client
+                .classify_batch(ClassificationBatchRequest {
+                    entries: vec![],
+                    expected_rule_context: None
+                })
+                .is_ok()
+        );
+        assert_eq!(client.negotiated_protocol_version(), 2);
+        assert_eq!(client.negotiated_max_frame_bytes(), MAX_FRAME_BYTES);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn handshake_rejected_returns_protocol_error() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let socket_path = tempdir.path().join("classifier.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let ClientRequest::Handshake { request_id, .. } =
+                serde_json::from_str(line.trim_end()).unwrap()
+            else {
+                panic!("expected handshake");
+            };
+            let handshake = Handshake {
+                min_protocol_version: 2,
+                max_protocol_version: 2,
+                capabilities: vec![],
+                max_frame_bytes: MAX_FRAME_BYTES,
+            };
+            writeln!(
+                stream,
+                "{}",
+                serde_json::to_string(&ServerResponse::Handshake {
+                    request_id,
+                    handshake,
+                    accepted: false,
+                    error: Some("unsupported".into())
+                })
+                .unwrap()
+            )
+            .unwrap();
+        });
+        let client = ClassifierClient::new(test_config(socket_path)).unwrap();
+        assert!(matches!(
+            client.classify_batch(ClassificationBatchRequest {
+                entries: vec![],
+                expected_rule_context: None
+            }),
+            Err(ClassifierClientError::Protocol { .. })
+        ));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn handshake_invalid_request_falls_back_to_v1() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let socket_path = tempdir.path().join("classifier.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let ClientRequest::Handshake { request_id, .. } =
+                serde_json::from_str(line.trim_end()).unwrap()
+            else {
+                panic!("expected handshake");
+            };
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string(&ServerResponse::Error {
+                    request_id,
+                    code: "invalid_request".into(),
+                    message: "unknown request".into()
+                })
+                .unwrap()
+            )
+            .unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let request: ClientRequest = serde_json::from_str(line.trim_end()).unwrap();
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string(&response_for(request)).unwrap()
+            )
+            .unwrap();
+        });
+        let client = ClassifierClient::new(test_config(socket_path)).unwrap();
+        assert!(
+            client
+                .classify_batch(ClassificationBatchRequest {
+                    entries: vec![],
+                    expected_rule_context: None
+                })
+                .is_ok()
+        );
+        assert!(client.v1_fallback());
+        server.join().unwrap();
+    }
+
+    #[test]
     fn client_reuses_connection_and_handles_all_supported_calls() {
         let tempdir = tempfile::tempdir().unwrap();
         let socket_path = tempdir.path().join("classifier.sock");
@@ -1316,7 +1802,7 @@ mod tests {
             let (stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut writer = stream;
-            for _ in 0..5 {
+            for _ in 0..6 {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 let request: ClientRequest = serde_json::from_str(line.trim_end()).unwrap();
@@ -1328,7 +1814,10 @@ mod tests {
 
         assert_eq!(
             client
-                .classify_batch(ClassificationBatchRequest { entries: vec![] })
+                .classify_batch(ClassificationBatchRequest {
+                    entries: vec![],
+                    expected_rule_context: None
+                })
                 .unwrap()
                 .entries,
             vec![]
@@ -1364,13 +1853,22 @@ mod tests {
             BufReader::new(stream.try_clone().unwrap())
                 .read_line(&mut line)
                 .unwrap();
-            let request: ClientRequest = serde_json::from_str(line.trim_end()).unwrap();
-            writeln!(
-                stream,
-                "{}",
-                serde_json::to_string(&response_for(request)).unwrap()
-            )
-            .unwrap();
+            for index in 0..2 {
+                let request: ClientRequest = serde_json::from_str(line.trim_end()).unwrap();
+                writeln!(
+                    stream,
+                    "{}",
+                    serde_json::to_string(&response_for(request)).unwrap()
+                )
+                .unwrap();
+                if index == 1 {
+                    break;
+                }
+                line.clear();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+            }
         });
         assert!(client.health().unwrap().ready);
         server.join().unwrap();
@@ -1391,13 +1889,30 @@ mod tests {
             ClientRequest::ClassifyBatch { request_id, .. } => {
                 ServerResponse::ClassificationBatch {
                     request_id,
-                    result: ClassificationBatchResult { entries: vec![] },
+                    result: ClassificationBatchResult {
+                        entries: vec![],
+                        rule_context: None,
+                    },
                 }
             }
             ClientRequest::MatchFlowSamples { request_id, .. } => ServerResponse::FlowSampleMatch {
                 request_id,
                 result: FlowSampleMatchResult::default(),
             },
+            ClientRequest::Handshake { request_id, .. } => ServerResponse::Handshake {
+                request_id,
+                handshake: Handshake {
+                    min_protocol_version: 2,
+                    max_protocol_version: 2,
+                    capabilities: vec!["classify_batch_v2".into()],
+                    max_frame_bytes: MAX_FRAME_BYTES,
+                },
+                accepted: true,
+                error: None,
+            },
+            ClientRequest::MatchFlowSamplesBatch { .. } | ClientRequest::MetadataBatch { .. } => {
+                panic!("unexpected v2 request in legacy mock")
+            }
             ClientRequest::Health { request_id } => ServerResponse::Health {
                 request_id,
                 health: ClassifierHealth {
@@ -1411,6 +1926,7 @@ mod tests {
                     version: "1.2.3".into(),
                     build: None,
                 },
+                rule_context: None,
             },
             ClientRequest::RuleVersion { request_id } => ServerResponse::RuleVersion {
                 request_id,
@@ -1486,6 +2002,7 @@ mod tests {
                     direction: SamplePacketDirection::Upload,
                     captured_length: 4,
                     payload: vec![0x33, 0x66, 0x00, 0x0b],
+                    payload_b64: None,
                 }],
             },
         };
@@ -1523,6 +2040,7 @@ mod tests {
             request: ClassificationBatchRequest {
                 entries: vec![ClassificationRequest {
                     entry_id: "flow-1".into(),
+                    domain_only: false,
                     domain: None,
                     remote_ip: None,
                     remote_asn: None,
@@ -1538,6 +2056,7 @@ mod tests {
                         signature_hits: 1,
                     }],
                 }],
+                expected_rule_context: None,
             },
         };
         let json = serde_json::to_string(&request).unwrap();
@@ -1551,6 +2070,7 @@ mod tests {
             request: ClassificationBatchRequest {
                 entries: vec![ClassificationRequest {
                     entry_id: "flow-2".into(),
+                    domain_only: false,
                     domain: None,
                     remote_ip: None,
                     remote_asn: None,
@@ -1561,6 +2081,7 @@ mod tests {
                     device_evidence: Vec::new(),
                     signature_evidence: Vec::new(),
                 }],
+                expected_rule_context: None,
             },
         })
         .unwrap();

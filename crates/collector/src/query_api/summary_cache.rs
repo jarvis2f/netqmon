@@ -8,11 +8,13 @@ use moka::sync::Cache;
 use serde_json::Value;
 
 #[derive(Clone)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct SummaryPageCache {
     pages: Cache<(&'static str, u32, u64, u64, Option<(i64, i64)>), Arc<(Vec<Value>, u64)>>,
     generation: Arc<AtomicU64>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl SummaryPageCache {
     pub(crate) fn new() -> Self {
         Self {

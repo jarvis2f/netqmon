@@ -25,18 +25,27 @@ pub(crate) fn diagnostics(storage: &Storage, since: u64) -> Result<Value, String
             flows["data"].as_array().cloned().unwrap_or_default(),
         )
     } else {
-        let connection = storage.connection();
-        let mut statement = connection.prepare(device_sql).map_err(|e| e.to_string())?;
-        let devices = statement.query_map([], |r| Ok(json!({"device_type":r.get::<_,Option<String>>(0)?, "vendor":r.get::<_,Option<String>>(1)?, "private_mac":r.get::<_,i64>(2)?, "identity_evidence_json":r.get::<_,String>(3)?})))
-            .map_err(|e| e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?;
-        let mut statement = connection
-            .prepare(&flow_sql.replace("{final}", ""))
-            .map_err(|e| e.to_string())?;
-        let flows = statement.query_map([], |r| Ok(json!({"application_id":r.get::<_,Option<String>>(0)?, "protocol_id":r.get::<_,Option<String>>(1)?, "domain":r.get::<_,Option<String>>(2)?, "classification_evidence_json":r.get::<_,String>(3)?, "count":r.get::<_,i64>(4)?})))
-            .map_err(|e| e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?;
-        (devices, flows)
+        return Err("SQLite V1 traffic recognition diagnostics removed; use V2".to_owned());
     };
     Ok(summarize(&devices, &flows, since))
+}
+
+#[cfg_attr(not(feature = "storage-v2"), allow(dead_code))]
+pub(crate) fn query_device_rows(connection: &rusqlite::Connection) -> Result<Vec<Value>, String> {
+    let device_sql = "SELECT device_type, vendor, private_mac, identity_evidence_json FROM devices";
+    let mut statement = connection.prepare(device_sql).map_err(|e| e.to_string())?;
+    statement
+        .query_map([], |r| {
+            Ok(json!({
+                "device_type": r.get::<_, Option<String>>(0)?,
+                "vendor": r.get::<_, Option<String>>(1)?,
+                "private_mac": r.get::<_, i64>(2)?,
+                "identity_evidence_json": r.get::<_, String>(3)?,
+            }))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 fn known(value: &Value) -> bool {
     value
@@ -65,7 +74,7 @@ fn top(values: BTreeMap<String, u64>) -> Vec<Value> {
         .collect()
 }
 #[allow(clippy::cast_precision_loss)]
-fn summarize(devices: &[Value], flows: &[Value], since: u64) -> Value {
+pub(crate) fn summarize(devices: &[Value], flows: &[Value], since: u64) -> Value {
     let (mut typed, mut vendors, mut private, mut no_rules, mut no_evidence) =
         (0_u64, 0_u64, 0_u64, 0_u64, 0_u64);
     let mut coverage = BTreeMap::<String, u64>::new();

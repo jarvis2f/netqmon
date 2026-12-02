@@ -209,6 +209,7 @@ impl FlowRuntime {
                     policy_flow_id: policy_ids_enabled.then(|| {
                         policy_flow_id(&self.boot_id, &key, previous.counters.first_seen_ns)
                     }),
+                    first_seen_ns: previous.counters.first_seen_ns,
                     state: FlowState::End,
                 });
                 previous.counters = FlowCounters::default();
@@ -230,6 +231,7 @@ impl FlowRuntime {
                         key: key.clone(),
                         policy_flow_id: policy_ids_enabled
                             .then(|| policy_flow_id(&self.boot_id, &key, counters.first_seen_ns)),
+                        first_seen_ns: counters.first_seen_ns,
                         state: FlowState::Active,
                     });
                 }
@@ -258,6 +260,7 @@ impl FlowRuntime {
                     key: key.clone(),
                     policy_flow_id: policy_ids_enabled
                         .then(|| policy_flow_id(&self.boot_id, key, state.counters.first_seen_ns)),
+                    first_seen_ns: state.counters.first_seen_ns,
                     state: FlowState::End,
                 });
                 false
@@ -269,6 +272,7 @@ impl FlowRuntime {
                         policy_flow_id: policy_ids_enabled.then(|| {
                             policy_flow_id(&self.boot_id, key, state.counters.first_seen_ns)
                         }),
+                        first_seen_ns: state.counters.first_seen_ns,
                         state: FlowState::Idle,
                     });
                 }
@@ -377,8 +381,10 @@ mod tests {
 
         let idle = runtime.update(HashMap::new(), Duration::from_secs(1));
         assert_eq!(idle.lifecycle_events[0].state, FlowState::Idle);
+        assert_eq!(idle.lifecycle_events[0].first_seen_ns, 1);
         let ended = runtime.update(HashMap::new(), Duration::from_secs(30));
         assert_eq!(ended.lifecycle_events[0].state, FlowState::End);
+        assert_eq!(ended.lifecycle_events[0].first_seen_ns, 1);
         assert_eq!(runtime.len(), 0);
     }
 
@@ -420,11 +426,13 @@ mod tests {
         let next_id = next.deltas[0].policy_flow_id.clone().unwrap();
         assert_ne!(first_id, next_id);
         assert_eq!(next.lifecycle_events[0].state, FlowState::End);
+        assert_eq!(next.lifecycle_events[0].first_seen_ns, 10);
         assert_eq!(
             next.lifecycle_events[0].policy_flow_id.as_deref(),
             Some(first_id.as_str())
         );
         assert_eq!(next.lifecycle_events[1].state, FlowState::Active);
+        assert_eq!(next.lifecycle_events[1].first_seen_ns, 20);
         assert_eq!(
             next.lifecycle_events[1].policy_flow_id.as_deref(),
             Some(next_id.as_str())

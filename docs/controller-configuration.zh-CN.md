@@ -38,23 +38,84 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 
 | 环境变量 | 默认值 | 作用说明 |
 | :--- | :--- | :--- |
-| `NETQMON_STORAGE_BACKEND` | `sqlite` | 数据存储后端类型，可选 `sqlite` 或 `clickhouse`。普通家庭环境推荐 `sqlite`，千万级流数据推荐 `clickhouse`。 |
-| `NETQMON_COLLECTOR_DATABASE_PATH` | `/data/netqmon.db` | SQLite 数据库文件存储路径（位于持久化卷 `/data` 中）。 |
+| `NETQMON_STORAGE_BACKEND` | `v2` | 支持 `v2`（SQLite 控制面 + V2 Journal/Parquet/DuckDB 流量引擎）、`sqlite`（`v2` 的兼容别名）和 `clickhouse`。使用 `--no-default-features` 构建的 Collector 仅支持 `clickhouse`。 |
+| `NETQMON_COLLECTOR_DATABASE_PATH` | `/data/netqmon.db` | 本地 V2 控制面 SQLite 数据库路径。 |
+| `NETQMON_STORAGE_V2_QUERY_DIR` | `<NETQMON_COLLECTOR_DATABASE_PATH>.v2` | V2 独立流量数据目录（存放 `journal-*.log`、`ingest-seal.json`、`ingest-checkpoint.json`、`ingest-batches.log`、`.v2-writer.lock` 与 `traffic-archive/` 下的 `manifest-*.json`、`part-*.parquet`）。`NETQMON_STORAGE_BACKEND=v2` 时由读写与维护路径共用。 |
+| `NETQMON_LEGACY_PROBE_DIR` | *(系统临时目录)* | 可选，用于存放 V1 升级守卫有界只读探测副本（< 1 MiB）的临时目录。亦可通过 `--legacy-probe-dir <DIR>` 启动参数覆盖。 |
 | `NETQMON_LICENSE_STATE_PATH` | `/data/license.json` | 持久化许可证身份与安装凭据。必须位于持久化的 `/data` 中，确保替换容器后安装实例 ID 不变。 |
 | `NETQMON_CLICKHOUSE_URL` | `http://clickhouse:8123` | ClickHouse HTTP 连接地址（当后端为 `clickhouse` 时生效）。 |
 | `NETQMON_CLICKHOUSE_DATABASE` | `default` | ClickHouse 数据库名称。 |
 | `NETQMON_CLICKHOUSE_USER` | `default` | ClickHouse 认证用户名（可选）。 |
 | `NETQMON_CLICKHOUSE_PASSWORD` | *(空)* | ClickHouse 认证密码（可选）。 |
+| `NETQMON_QUERY_TIMEOUT_MS` | `5000` | 流量查询的单请求截止时间。只有能接受更长交互延迟的主机才需要调大。 |
+| `NETQMON_QUERY_HOT_SCAN_ROWS` | `2000000` | 单个请求最多遍历的内存会话条数。繁忙网关每连接一个会话，该值必须高于保留期内的会话总数，否则全量索引端点（`/internal/settings/diagnostics`、`/internal/insights`）会返回 `query_budget_exceeded`。 |
+| `NETQMON_QUERY_SCAN_ROWS` | `4000000` | 单个请求最多扫描的归档行数。 |
+| `NETQMON_QUERY_SCAN_BYTES` | `1073741824` | 单次扫描计入的最大字节数。 |
 
-SQLite 升级会自动将 scope/时间索引替换为覆盖索引，用于目的地址去重计数，不索引持续更新的流量计数器。索引构建会增加首次启动耗时和磁盘占用，具体取决于保留的分钟数据量；现有流量记录会保留。
+V2 流量 journal 记录默认使用 Zstd（level 1）逐帧压缩。读取端兼容未压缩记录，也支持在同一日志段中回放两种格式。
+
+#### V2 首次启动目录布局与隔离说明
+
+`v2` 是存储引擎代号，不是版本兼容开关。
+
+当以默认后端 `NETQMON_STORAGE_BACKEND=v2` 在干净的数据根目录（例如 `/data/v2/`）首次启动时，会初始化独立的 V2 目录布局，不与任何既有 V1 目录混用：
+
+```text
+<v2-data-root>/
+├── netqmon.db                 # 仅含 SQLite 控制面表（sites、gateways、users、auth_sessions、devices、settings、dns_observations、ingest_batches、control_plane_schema_migrations；不含 flow_sessions/traffic_* 表）
+├── netqmon.db-wal             # 控制面 WAL
+├── netqmon.db-shm             # 控制面 SHM
+├── netqmon.db.v2/             # 独立 V2 流量数据目录（可通过 NETQMON_STORAGE_V2_QUERY_DIR 显式指定）
+│   ├── .v2-writer.lock        # 单写入者排他锁
+│   ├── ingest-seal.json       # Journal 与批次耐久提交边界
+│   ├── ingest-checkpoint.json # 耐久去重检查点
+│   ├── ingest-batches.log     # 已提交批次元数据日志
+│   ├── journal-0.log          # 追加写流量 Journal
+│   └── traffic-archive/       # Parquet 归档与 Manifest 发布目录
+│       ├── manifest-*.json    # 原子发布的快照 Manifest
+│       └── part-*.parquet     # 不可变 ZSTD Parquet 分片
+├── netqmon-policies.db        # 独立策略 SQLite 库（NETQMON_COLLECTOR_POLICY_DB_PATH）
+└── license.json               # 许可证状态（NETQMON_LICENSE_STATE_PATH）
+```
+
+#### 从 V1 SQLite 切换
+
+1. 停止 Collector 和其他 SQLite 写入端。将 V1 主库及现有的 `-wal`、`-shm`、`-journal` 文件一并冷备份，并逐个校验 SHA-256。保存策略、许可配置与原镜像摘要。
+2. 为 V2 选择独立的干净数据目录。配置新的 `NETQMON_COLLECTOR_DATABASE_PATH` 和独立的策略、许可路径。默认流量目录为新数据库路径加 `.v2` 后缀。保留原 V1 文件组和既有 V2 目录。
+3. 启动 V2 后重新创建管理员、注册网关、恢复设备别名与策略，并验证采集和查询。
+
+V2 探测遇到 V1 schema、非空 WAL 或无法验证的库时拒绝启动，不会修改、删除旧 V1 数据库。探测临时空间小于 1 MiB。若需对已确认的控制面库重新探测，请先停用写入端，由 SQLite 执行 `PRAGMA wal_checkpoint(TRUNCATE)` 后再重试。空间不足时可通过 `NETQMON_LEGACY_PROBE_DIR`、`TMPDIR` 或 `--legacy-probe-dir` 指定具备至少 1 MiB 可用空间的目录。
+
+#### 可选的控制面导入（V1 → V2）
+
+V2 启动时不会自动迁移数据，但镜像内置的 `netqmon-migrate` 可以把 V1 控制面数据写入全新的 V2 数据库：
+
+```sh
+# 先停止所有 SQLite 写入端，再由 SQLite 对源库执行 checkpoint。
+sqlite3 /data/netqmon.db "PRAGMA wal_checkpoint(TRUNCATE);"
+
+# 导入到新路径（源库以只读方式打开）。
+netqmon-migrate --from /data/netqmon.db --to /data/netqmon-v2.db
+
+# 只预览各表行数，不写入任何数据。
+netqmon-migrate --from /data/netqmon.db --to /data/netqmon-v2.db --dry-run
+```
+
+迁移的表：`sites`、`gateways`、`users`、`devices`（含 `display_name` 与 `device_type_override`）、`device_addresses`、`device_evidence` 和 `settings`。流量表（`traffic_*`、`flow_*`、`flow_rollup_*`）、DNS 观测、ingest 批次、登录会话以及自托管端点证据均不迁移。默认要求目标是新路径；`--merge` 可追加写入已有 V2 库，`--skip-orphans` 会跳过源库中缺失外键父行的记录，`--without-evidence` 会跳过 `device_evidence`。源库若存在非空 `-wal` 会被拒绝，请先执行 checkpoint；目标必须与源库为不同路径。`--merge` 仅用于同一次导入的重复执行/续导；不要把 V1 数据合并进已经接收过遥测的目标库——`devices` 会保留 V1 的整数 id，id 冲突时该行会被当作「已存在」跳过。
+
+#### 回滚到 V1
+
+V1 SQLite 与 V2 Journal/Parquet 数据不可互转。V2 从切换时起采集，旧历史保留在 V1 文件组中。
+
+1. 停止 V2 Collector，保留 V2 数据目录。
+2. 部署切换前的 V1 镜像或二进制，恢复切换前的环境配置和 V1 原卷，或使用经校验的完整冷备份。
+3. 验证健康检查、登录、旧历史、网关和新批次 ACK。
+
+V2 保存 `flow_sessions_days` 配置并实际生效：维护任务会把超出保留期且已结束的会话从投影中淘汰，并同步清理派生索引。仍在归因窗口内或保留期内的会话不受影响；已归档的 Parquet 分片按正常保留策略处理，不因本次淘汰而变化。
 
 读取接口在限流的阻塞任务中执行，普通页面查询可并发 2～4 个、洞察和完整诊断并发 1 个、概览和状态及许可证查询并发 2 个，三类请求分别保留容量。低核数机器上的慢诊断或洞察不会占满其他页面的执行位置。洞察结果按完整请求 URI 缓存 10 秒，相同请求并发到达时共享一次计算，失败响应不会缓存。
 
 查询处理超过 1 秒时，Collector 会记录 `slow query handler`，包含接口路径、排队耗时和处理总耗时；不记录查询参数。这是服务端处理时间，不包括浏览器渲染和网络传输。遥测批次处理超过 2 秒时记录 `slow telemetry batch processing`，包含批次大小、流数量和处理耗时，可与 Agent 超时日志按时间对照。
-
-SQLite 流量图读取 `traffic_scope_total_minute`，按分钟、网关、流量范围和方向维护精确总量。迁移 11 回填已有分钟记录，触发器在同一事务中同步新增、计数更新、晚到分类、维度迁移、删除和回滚。明细与总量均遵循 `minute_days`，其中 scope 明细原先遗漏的过期清理已补齐。回填增加的启动耗时取决于已有明细量。分组明细仍读取原表，流量图和总量不再扫描细维度记录。
-
-SQLite 目的地列表、地图和地理汇总共用同一精确时间范围的聚合快照，最多缓存 2 秒，所有缓存时间范围合计保留最多 100,000 条目的地记录，失败结果不缓存。分页和元数据查询复用该快照，页面收到目的地结果即可展示，无需等待地理汇总。SQLite 概览使用 `applications?summary=true` 直接读取应用分钟排行，不计算页面用不到的客户端和组织统计。连接流从 `overview/status` 获取拓扑模式，不再加载完整诊断。页面使用包含连接计数的轻量实时摘要，原有全量快照接口继续保留。
 
 ### 2.3 网络监听与服务地址
 
@@ -100,8 +161,8 @@ services:
   controller:
     environment:
       # 请务必生成独立的随机令牌
-      - NETQMON_COLLECTOR_ENROLLMENT_TOKEN=my-super-secure-token-982173
-      - NETQMON_SESSION_SECRET=c29tZS1zZWN1cmUtcmFuZG9tLXN0cmluZy0zMi1ieXRlcw==
+      - NETQMON_COLLECTOR_ENROLLMENT_TOKEN=replace-with-at-least-32-random-characters-secret
+      - NETQMON_SESSION_SECRET=replace-with-at-least-32-random-characters-secret
       - RUST_LOG=info
     ports:
       # 如仅允许本地通过反代访问，可绑定 127.0.0.1

@@ -7,16 +7,39 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+storage-v2 = ["dep:arrow-array", "dep:duckdb", "dep:fs2", "dep:hashlink", "dep:parquet", "dep:sha2", "dep:zstd"]
+storage-v2-test-support = []
+
+[[test]]
+name = "oracle_equivalence"
+required-features = ["storage-v2"]
+
 [dependencies]
+arrow-array = { version = "60.2.0", optional = true }
+duckdb = { version = "=1.20001.0", features = ["download-lib", "appender-arrow"], optional = true }
+fs2 = { version = "0.4.3", optional = true }
+hashlink = { version = "0.12.1", optional = true }
 netqmon-protocol = { path = "../protocol" }
+parquet = { version = "60.2.0", default-features = false, features = ["arrow", "zstd"], optional = true }
 rusqlite = { version = "0.40.2", features = ["bundled", "hooks"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
+sha2 = { version = "0.11.0", optional = true }
+zstd = { version = "0.13.3", default-features = false, optional = true }
+tempfile = "3.27.0"
 tracing = "0.1.44"
 
 [dev-dependencies]
-tempfile = "3.27.0"
+arrow-array = "60.2.0"
+arrow-schema = "60.2.0"
+duckdb = { version = "=1.20001.0", features = ["download-lib", "appender-arrow"] }
+fs2 = "0.4.3"
+hashlink = "0.12.1"
+parquet = { version = "60.2.0", default-features = false, features = ["arrow", "zstd"] }
+sha2 = "0.11.0"
 zstd = { version = "0.13.3", default-features = false }
+tracing-subscriber = "0.3.22"
 
 [lints]
 workspace = true

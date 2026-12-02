@@ -284,6 +284,13 @@
     "aggregatedSamples": "汇总样本",
     "groupedBy": "按{group}分组",
     "historyUnavailable": "流量历史数据不可用",
+    "precision": "存储粒度为{tiers}。速率按实际覆盖区间取平均值。",
+    "precisionUnavailable": "选定时间范围的流量已超出保留期限。",
+    "precisionTier": {
+      "minute": "1 分钟",
+      "hour": "1 小时",
+      "day": "1 天"
+    },
     "trafficBreakdown": "流量细分",
     "breakdownDesc": "选定时间范围内的总量，按流量大小排序。",
     "groupsCount": "{count} 个分组",

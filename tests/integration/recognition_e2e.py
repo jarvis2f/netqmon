@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real Linux bridge/TC capture -> Agent -> native nDPI -> SQLite assertions.
+"""Real Linux bridge/TC capture -> Agent -> native nDPI -> V2 query and control-plane assertions.
 
 Run as root in a disposable privileged Linux container with the repository at cwd.
 Only constructed test traffic is transmitted; packet payloads are never saved or printed.
@@ -103,7 +103,7 @@ def main():
         for cmd in [['link','set','lo','up'],['link','set','nqm-peer','up'],['addr','add','192.0.2.2/24','dev','nqm-peer'],['-6','addr','add','fd42:6e71::2/64','dev','nqm-peer','nodad'],['route','add','default','via','192.0.2.1']]:
             run(ns+['ip']+cmd)
         run(['ip','addr','add','198.51.100.1/32','dev','lo'])
-        env = dict(os.environ, NETQMON_COLLECTOR_PUBLIC_ADDR='0.0.0.0:18090', NETQMON_COLLECTOR_INTERNAL_ADDR='127.0.0.1:18091', NETQMON_COLLECTOR_ENROLLMENT_TOKEN='recognition-test', NETQMON_COLLECTOR_DATABASE_PATH=str(work/'test.db'), NETQMON_COLLECTOR_POLICY_DB_PATH=str(work/'policies.db'), NETQMON_COLLECTOR_GEO_DIR=str(work/'geo'), NETQMON_DPI_ENABLED='true')
+        env = dict(os.environ, NETQMON_COLLECTOR_PUBLIC_ADDR='0.0.0.0:18090', NETQMON_COLLECTOR_INTERNAL_ADDR='127.0.0.1:18091', NETQMON_COLLECTOR_ENROLLMENT_TOKEN='recognition-test', NETQMON_COLLECTOR_DATABASE_PATH=str(work/'test.db'), NETQMON_COLLECTOR_POLICY_DB_PATH=str(work/'policies.db'), NETQMON_COLLECTOR_GEO_DIR=str(work/'geo'), NETQMON_DPI_ENABLED='true', NETQMON_STORAGE_BACKEND='v2')
         collector = spawn([str(root/'target/debug/netqmon-collector')], 'collector.log', env)
         import urllib.request
         for _ in range(100):
@@ -143,9 +143,15 @@ def main():
 
         metadata=[json.loads(row[0]) for row in con.execute("SELECT metadata_json FROM device_evidence WHERE source='mdns' AND field='observation'")]
         assert any(int(m['attributes']['captured_length'])>576 and m['attributes']['truncated']=='false' for m in metadata)
-        tls=con.execute("SELECT protocol_id,application_id,category_id,domain FROM flow_sessions WHERE remote_port=18443").fetchall()
+        def flows_for_port(port):
+            with urllib.request.urlopen(f'http://127.0.0.1:18091/internal/flows?port={port}') as response:
+                rows = json.load(response)['data']
+            return [(row['protocol_id'], row['application'], row['category'], row['domain'])
+                    for row in rows if row['remote_port'] == port]
+
+        tls = flows_for_port(18443)
         assert any(row[:3]==('tls','youtube','streaming') and row[3]=='www.youtube.com' for row in tls),tls
-        http=con.execute("SELECT protocol_id,application_id,category_id,domain FROM flow_sessions WHERE remote_port=18080").fetchall()
+        http = flows_for_port(18080)
         assert any(row[:3]==('http','youtube','streaming') for row in http),http
         assert con.execute('SELECT count(*) FROM dns_observations').fetchone()[0]==0
         assert diagnostics['sampling']['packet_count']>0

@@ -10,7 +10,7 @@ use std::thread;
 use netqmon_protocol::v1::{DnsObservation, FlowDelta, FlowLifecycle, TelemetryBatch};
 use netqmon_storage::{
     ClickHouseConfig, ClickHouseStorage, FlowAttribution, PersistDisposition, RecentDomainLookup,
-    RetentionPolicy, SqliteStorage, StorageBackend,
+    RetentionPolicy, SqliteStorage, Storage, StorageBackend,
 };
 use serde_json::{Value, json};
 
@@ -26,6 +26,7 @@ struct MockClickHouseDb {
     ingest_batches: Vec<Value>,
     settings: HashMap<String, String>,
     traffic_total_minute: Vec<Value>,
+    used_v2_tables: bool,
 }
 
 fn start_mock_clickhouse() -> Option<(String, Arc<Mutex<MockClickHouseDb>>, Arc<AtomicBool>)> {
@@ -47,6 +48,7 @@ fn start_mock_clickhouse() -> Option<(String, Arc<Mutex<MockClickHouseDb>>, Arc<
         while running_clone.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).expect("blocking HTTP stream");
                     handle_client(&mut stream, &db_clone);
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -84,6 +86,9 @@ fn handle_client(stream: &mut TcpStream, db: &Arc<Mutex<MockClickHouseDb>>) {
 
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     let uri = parts.get(1).copied().unwrap_or("/");
+    if uri.contains("netqmon_v2_") || body_str.contains("netqmon_v2_") {
+        db.lock().unwrap().used_v2_tables = true;
+    }
 
     let response_body = if uri.contains("INSERT%20INTO") || uri.contains("INSERT INTO") {
         let mut mock = db.lock().unwrap();
@@ -429,9 +434,10 @@ fn sql_string_filter<'a>(query: &'a str, column: &str) -> Option<&'a str> {
 
 #[test]
 fn backend_compatibility_identical_fixtures_and_semantic_parity() {
-    let mut sqlite = SqliteStorage::open_in_memory().expect("sqlite in-memory opened");
+    let mut sqlite =
+        SqliteStorage::open_control_plane_in_memory().expect("sqlite control-plane opened");
 
-    let Some((mock_url, _mock_db, running)) = start_mock_clickhouse() else {
+    let Some((mock_url, mock_db, running)) = start_mock_clickhouse() else {
         return;
     };
     let ch_config = ClickHouseConfig {
@@ -442,7 +448,7 @@ fn backend_compatibility_identical_fixtures_and_semantic_parity() {
         timeout_ms: 3000,
     };
     let mut clickhouse = match ClickHouseStorage::open(ch_config) {
-        Ok(ch) => ch,
+        Ok(ch) => Storage::clickhouse(ch),
         Err(e) => {
             let msg = e.to_string();
             if msg.contains("Operation not permitted") || msg.contains("Permission denied") {
@@ -451,6 +457,13 @@ fn backend_compatibility_identical_fixtures_and_semantic_parity() {
             panic!("clickhouse storage opened: {e:?}");
         }
     };
+    assert_eq!(clickhouse.backend_name(), "clickhouse");
+    let reader = clickhouse
+        .query_reader()
+        .unwrap()
+        .expect("ClickHouse reader");
+    assert_eq!(reader.backend_name(), "clickhouse");
+    assert!(reader.clickhouse_storage().is_some());
 
     // 1. Gateway registration
     let token_hash = [42u8; 32];
@@ -468,6 +481,9 @@ fn backend_compatibility_identical_fixtures_and_semantic_parity() {
     let sqlite_gw = sqlite.gateway().unwrap().expect("sqlite gateway");
     let ch_gw = clickhouse.gateway().unwrap().expect("clickhouse gateway");
 
+    assert_eq!(sqlite_gw.id, "gw-100");
+    assert_eq!(sqlite_gw.agent_token_hash, token_hash);
+    assert_eq!(sqlite_gw.last_seen_ms, 1_000);
     assert_eq!(sqlite_gw.id, ch_gw.id);
     assert_eq!(sqlite_gw.agent_token_hash, ch_gw.agent_token_hash);
     assert_eq!(sqlite_gw.last_seen_ms, ch_gw.last_seen_ms);
@@ -528,6 +544,9 @@ fn backend_compatibility_identical_fixtures_and_semantic_parity() {
         .unwrap()
         .expect("ch user");
 
+    assert_eq!(sqlite_user.id, "u-1");
+    assert_eq!(sqlite_user.username, "admin");
+    assert_eq!(sqlite_user.password_hash, "hash123");
     assert_eq!(sqlite_user.id, ch_user.id);
     assert_eq!(sqlite_user.username, ch_user.username);
     assert_eq!(sqlite_user.password_hash, ch_user.password_hash);
@@ -550,6 +569,8 @@ fn backend_compatibility_identical_fixtures_and_semantic_parity() {
         .unwrap()
         .expect("ch session");
 
+    assert_eq!(s_session.user_id, "u-1");
+    assert_eq!(s_session.username, "admin");
     assert_eq!(s_session.user_id, ch_session.user_id);
     assert_eq!(s_session.username, ch_session.username);
 
@@ -559,7 +580,7 @@ fn backend_compatibility_identical_fixtures_and_semantic_parity() {
     assert!(sqlite.session(&session_token, 2_000).unwrap().is_none());
     assert!(clickhouse.session(&session_token, 2_000).unwrap().is_none());
 
-    // 4. Batch persistence & deduplication
+    // 4. Batch persistence & deduplication (ClickHouse verified against independent input expectations)
     let batch = TelemetryBatch {
         gateway_id: "gw-100".to_owned(),
         boot_id: "boot-xyz".to_owned(),
@@ -602,48 +623,25 @@ fn backend_compatibility_identical_fixtures_and_semantic_parity() {
         ..FlowAttribution::default()
     }];
 
-    let s_disp = sqlite
-        .persist_classified_batch(&batch, &attributions, &[], 60_000)
-        .unwrap();
     let ch_disp = clickhouse
         .persist_classified_batch(&batch, &attributions, &[], 60_000)
         .unwrap();
-
-    assert_eq!(s_disp, PersistDisposition::Accepted);
     assert_eq!(ch_disp, PersistDisposition::Accepted);
     let gateway_after_batch = clickhouse.gateway().unwrap().expect("gateway after batch");
     assert_eq!(gateway_after_batch.agent_token_hash, [9; 32]);
 
     // Duplicate batch check
-    let s_dup = sqlite
-        .persist_classified_batch(&batch, &attributions, &[], 60_000)
-        .unwrap();
     let ch_dup = clickhouse
         .persist_classified_batch(&batch, &attributions, &[], 60_000)
         .unwrap();
-
-    assert_eq!(s_dup, PersistDisposition::Duplicate);
     assert_eq!(ch_dup, PersistDisposition::Duplicate);
 
-    // 5. DNS Resolution
-    let s_dom = sqlite
-        .resolve_domain("gw-100", &[192, 168, 1, 100], &[93, 184, 216, 34], 60_001)
-        .unwrap();
+    // 5. DNS Resolution (ClickHouse verified against independent input expectations)
     let ch_dom = clickhouse
         .resolve_domain("gw-100", &[192, 168, 1, 100], &[93, 184, 216, 34], 60_001)
         .unwrap();
-
-    assert_eq!(s_dom, Some("example.com".to_owned()));
     assert_eq!(ch_dom, Some("example.com".to_owned()));
-    let s_recent_dom = sqlite
-        .resolve_recent_domain(
-            "gw-100",
-            &[192, 168, 1, 100],
-            &[93, 184, 216, 34],
-            360_001,
-            60_000,
-        )
-        .unwrap();
+
     let ch_recent_dom = clickhouse
         .resolve_recent_domain(
             "gw-100",
@@ -653,33 +651,27 @@ fn backend_compatibility_identical_fixtures_and_semantic_parity() {
             60_000,
         )
         .unwrap();
-    assert_eq!(s_recent_dom, Some(("example.com".to_owned(), 60_000)));
-    assert_eq!(ch_recent_dom, s_recent_dom);
+    assert_eq!(ch_recent_dom, Some(("example.com".to_owned(), 60_000)));
     let recent_lookup = [RecentDomainLookup {
         client_ip: &[192, 168, 1, 100],
         answer_ip: &[93, 184, 216, 34],
         at_ms: 360_001,
         not_before_ms: 60_000,
     }];
-    let s_recent_batch = sqlite
-        .resolve_recent_domains("gw-100", &recent_lookup)
-        .unwrap();
     let ch_recent_batch =
         StorageBackend::resolve_recent_domains(&clickhouse, "gw-100", &recent_lookup).unwrap();
-    assert_eq!(s_recent_batch, vec![s_recent_dom.clone()]);
-    assert_eq!(ch_recent_batch, s_recent_batch);
+    assert_eq!(ch_recent_batch, vec![ch_recent_dom]);
 
-    // 6. Traffic Totals
-    let s_traffic = sqlite.query_total_traffic(0, 120_000).unwrap();
-    let ch_traffic = clickhouse.query_total_traffic(0, 120_000).unwrap();
-
-    assert_eq!(s_traffic.len(), ch_traffic.len());
-    if !s_traffic.is_empty() {
-        assert_eq!(s_traffic[0].upload_bytes, ch_traffic[0].upload_bytes);
-        assert_eq!(s_traffic[0].download_bytes, ch_traffic[0].download_bytes);
-        assert_eq!(s_traffic[0].packets, ch_traffic[0].packets);
-        assert_eq!(s_traffic[0].flow_count, ch_traffic[0].flow_count);
-    }
+    // 6. Traffic Totals (verified against independent fixture byte/packet/flow totals)
+    let ch_traffic = reader.query_total_traffic(0, 120_000).unwrap();
+    let [clickhouse_bucket] = ch_traffic.as_slice() else {
+        panic!("expected one traffic bucket from ClickHouse");
+    };
+    assert_eq!(clickhouse_bucket.timestamp, 60_000);
+    assert_eq!(clickhouse_bucket.upload_bytes, 1500);
+    assert_eq!(clickhouse_bucket.download_bytes, 4500);
+    assert_eq!(clickhouse_bucket.packets, 20);
+    assert_eq!(clickhouse_bucket.flow_count, 1);
 
     // 7. Retention Policy Roundtrip
     let policy = RetentionPolicy {
@@ -695,6 +687,11 @@ fn backend_compatibility_identical_fixtures_and_semantic_parity() {
     let s_pol = sqlite.load_retention_policy().unwrap();
     let ch_pol = clickhouse.load_retention_policy().unwrap();
 
+    assert_eq!(s_pol.flow_sessions_days, 14);
+    assert_eq!(s_pol.dns_days, 7);
+    assert_eq!(s_pol.minute_days, 2);
+    assert_eq!(s_pol.hour_days, 30);
+    assert_eq!(s_pol.day_days, 365);
     assert_eq!(s_pol.flow_sessions_days, ch_pol.flow_sessions_days);
     assert_eq!(s_pol.dns_days, ch_pol.dns_days);
     assert_eq!(s_pol.minute_days, ch_pol.minute_days);
@@ -702,4 +699,5 @@ fn backend_compatibility_identical_fixtures_and_semantic_parity() {
     assert_eq!(s_pol.day_days, ch_pol.day_days);
 
     running.store(false, Ordering::Relaxed);
+    assert!(!mock_db.lock().unwrap().used_v2_tables);
 }

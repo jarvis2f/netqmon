@@ -11,7 +11,9 @@ use netqmon_storage::FlowAttribution;
 use serde::Serialize;
 use tokio::sync::broadcast;
 
-const DEFAULT_INTERVAL_MS: u64 = 1_000;
+use crate::query_api::effective_application_id;
+
+pub(crate) const DEFAULT_INTERVAL_MS: u64 = 1_000;
 const MAX_HISTORY_POINTS: usize = 900;
 const MAX_ACTIVE_FLOWS: usize = 10_000;
 const EVENT_CHANNEL_CAPACITY: usize = 128;
@@ -131,18 +133,21 @@ pub(crate) struct RealtimeSnapshot {
     pub(crate) applications: HashMap<String, Throughput>,
     pub(crate) active_flows: Vec<Arc<ActiveFlowSnapshot>>,
     pub(crate) history: Vec<ThroughputPoint>,
+    #[serde(skip)]
+    publication_history_points: usize,
     pub(crate) gateway_health: Option<GatewayHealthSnapshot>,
 }
 
 impl RealtimeSnapshot {
-    pub(crate) fn client_summary(&self, include_history: bool) -> serde_json::Value {
+    fn client_summary(&self, include_history: bool) -> serde_json::Value {
         let mut counts: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
         for flow in &self.active_flows {
             let scopes = counts.entry(&flow.client_ip).or_default();
             *scopes.entry(&flow.scope).or_default() += 1;
             *scopes.entry("all").or_default() += 1;
         }
-        let mut summary = self.summary(include_history);
+        let mut summary =
+            self.summary_with_points(include_history, self.publication_history_points);
         summary["clients"] = serde_json::json!(self.clients);
         summary["client_scopes"] = serde_json::json!(self.client_scopes);
         summary["active_flow_counts"] = serde_json::json!(counts);
@@ -150,12 +155,16 @@ impl RealtimeSnapshot {
     }
 
     /// Overview metrics do not need the full flow list or per-application maps.
-    /// Reconnects receive history; subsequent events carry just the newest point.
+    /// Overview queries can request the complete history or the newest point.
     pub(crate) fn summary(&self, include_history: bool) -> serde_json::Value {
+        self.summary_with_points(include_history, 1)
+    }
+
+    fn summary_with_points(&self, include_history: bool, points: usize) -> serde_json::Value {
         let history = if include_history {
             self.history.as_slice()
         } else {
-            &self.history[self.history.len().saturating_sub(1)..]
+            &self.history[self.history.len().saturating_sub(points)..]
         };
         serde_json::json!({
             "generated_at": self.generated_at,
@@ -216,7 +225,9 @@ impl RealtimeEvent {
             Self::Snapshot(value) if clients => {
                 serde_json::to_string(&value.client_summary(include_history))
             }
-            Self::Snapshot(value) => serde_json::to_string(&value.summary(include_history)),
+            Self::Snapshot(value) => serde_json::to_string(
+                &value.summary_with_points(include_history, value.publication_history_points),
+            ),
             _ => self.json(),
         }
     }
@@ -255,9 +266,17 @@ impl RealtimeEvent {
 
 pub(crate) struct RealtimeEngine {
     snapshot: Arc<RealtimeSnapshot>,
+    pending: Option<RealtimeSnapshot>,
+    history: VecDeque<ThroughputPoint>,
+    unpublished_history_points: usize,
+    gateway_health: Option<GatewayHealthSnapshot>,
+    last_publication: Option<tokio::time::Instant>,
+    #[cfg(test)]
+    snapshot_rebuilds: usize,
     active_flows: HashMap<String, Arc<ActiveFlowSnapshot>>,
     flow_order: BTreeSet<(std::cmp::Reverse<u64>, String)>,
     recent_clients: HashMap<String, (Throughput, u64)>,
+    client_order: BTreeSet<(u64, String)>,
     last_update_at: Option<u64>,
     sender: broadcast::Sender<RealtimeEvent>,
 }
@@ -267,9 +286,17 @@ impl Default for RealtimeEngine {
         let (sender, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
             snapshot: Arc::new(RealtimeSnapshot::default()),
+            pending: None,
+            history: VecDeque::new(),
+            unpublished_history_points: 0,
+            gateway_health: None,
+            last_publication: None,
+            #[cfg(test)]
+            snapshot_rebuilds: 0,
             active_flows: HashMap::new(),
             flow_order: BTreeSet::new(),
             recent_clients: HashMap::new(),
+            client_order: BTreeSet::new(),
             last_update_at: None,
             sender,
         }
@@ -314,110 +341,100 @@ impl RealtimeEngine {
         ) = self.apply_flow_deltas(batch, attributions, observed_at);
 
         for (client_id, rate) in batch_clients {
-            self.recent_clients.insert(client_id, (rate, received_at));
+            if let Some((_, previous)) = self
+                .recent_clients
+                .insert(client_id.clone(), (rate, received_at))
+            {
+                self.client_order.remove(&(previous, client_id.clone()));
+            }
+            self.client_order.insert((received_at, client_id));
         }
-        self.recent_clients.retain(|_, (_, last_seen)| {
-            received_at.saturating_sub(*last_seen) <= ACTIVE_CLIENT_WINDOW_MS
-        });
-        let clients = self
-            .recent_clients
-            .iter()
-            .map(|(client_id, (rate, last_seen))| {
-                let rate = if received_at.saturating_sub(*last_seen) <= CLIENT_RATE_WINDOW_MS {
-                    rate.clone()
-                } else {
-                    Throughput::default()
-                };
-                (client_id.clone(), rate)
-            })
-            .collect();
+        while self.client_order.first().is_some_and(|(last_seen, _)| {
+            received_at.saturating_sub(*last_seen) > ACTIVE_CLIENT_WINDOW_MS
+        }) {
+            if let Some((_, id)) = self.client_order.pop_first() {
+                self.recent_clients.remove(&id);
+            }
+        }
 
-        let mut history = VecDeque::from(self.snapshot.history.clone());
-        history.push_back(ThroughputPoint {
+        if self.history.len() == MAX_HISTORY_POINTS {
+            self.history.pop_front();
+        }
+        self.unpublished_history_points =
+            (self.unpublished_history_points + 1).min(MAX_HISTORY_POINTS);
+        self.history.push_back(ThroughputPoint {
             timestamp: received_at,
             upload_bytes_per_second: internet.upload_bytes_per_second,
             download_bytes_per_second: internet.download_bytes_per_second,
         });
-        while history.len() > MAX_HISTORY_POINTS {
-            history.pop_front();
-        }
-        let active_flows = self
-            .flow_order
-            .iter()
-            .filter_map(|(_, id)| self.active_flows.get(id).cloned())
-            .collect();
-        let gateway_health = batch.health.as_ref().map_or_else(
-            || self.snapshot.gateway_health.clone(),
-            |health| {
-                Some(GatewayHealthSnapshot {
-                    observed_at: health.observed_at_unix_ms,
-                    uptime_seconds: health.uptime_seconds,
-                    dropped_batches: health.dropped_batches,
-                    dns_dropped_events: health.dns_dropped_events,
-                    protocol_probe_dropped_events: health.protocol_probe_dropped_events,
-                    tracked_flows: health.tracked_flows,
-                    agent_version: batch.agent_version.clone(),
-                    kernel_version: health.kernel_version.clone(),
-                    openwrt_version: health.openwrt_version.clone(),
-                    hardware_flow_offload: match OffloadStatus::try_from(
-                        health.hardware_flow_offload,
-                    ) {
+        if let Some(health) = &batch.health {
+            self.gateway_health = Some(GatewayHealthSnapshot {
+                observed_at: health.observed_at_unix_ms,
+                uptime_seconds: health.uptime_seconds,
+                dropped_batches: health.dropped_batches,
+                dns_dropped_events: health.dns_dropped_events,
+                protocol_probe_dropped_events: health.protocol_probe_dropped_events,
+                tracked_flows: health.tracked_flows,
+                agent_version: batch.agent_version.clone(),
+                kernel_version: health.kernel_version.clone(),
+                openwrt_version: health.openwrt_version.clone(),
+                hardware_flow_offload:
+                    match OffloadStatus::try_from(health.hardware_flow_offload) {
                         Ok(OffloadStatus::Enabled) => "enabled",
                         Ok(OffloadStatus::Disabled) => "disabled",
                         _ => "unknown",
                     }
                     .to_owned(),
-                    capture_interface: health.capture_interface.clone(),
-                    capture_interfaces: if health.capture_interfaces.is_empty() {
-                        vec![health.capture_interface.clone()]
-                    } else {
-                        health.capture_interfaces.clone()
-                    },
-                    interface_rx_bytes: health.interface_rx_bytes,
-                    interface_tx_bytes: health.interface_tx_bytes,
-                    interface_rx_packets: health.interface_rx_packets,
-                    interface_tx_packets: health.interface_tx_packets,
-                    interface_delta_bytes: health.interface_delta_bytes,
-                    interface_delta_packets: health.interface_delta_packets,
-                    flow_delta_bytes: health.flow_delta_bytes,
-                    flow_delta_packets: health.flow_delta_packets,
-                    interface_counter_sanity: counter_sanity_name(health.interface_counter_sanity)
-                        .to_owned(),
-                    topology: health
-                        .topology
-                        .as_ref()
-                        .map(|topology| TopologySummarySnapshot {
-                            topology_mode: topology.topology_mode.clone(),
-                            agent_addresses: topology.agent_addresses.clone(),
-                            upstream_gateway: topology.upstream_gateway.clone(),
-                            segments: topology
-                                .segments
-                                .iter()
-                                .map(|segment| TopologySegmentSnapshot {
-                                    subnet: segment.subnet.clone(),
-                                    interface: segment.interface.clone(),
-                                    role: segment.role.clone(),
-                                    confidence: segment.confidence,
-                                })
-                                .collect(),
-                            nat_status: topology.nat_status.clone(),
-                            attach_backend: topology.attach_backend.clone(),
-                            attach_order: topology.attach_order.clone(),
-                            ipv4_coverage: topology.ipv4_coverage.clone(),
-                            ipv6_coverage: topology.ipv6_coverage.clone(),
-                            icmp_redirect: topology.icmp_redirect.clone(),
-                            software_flow_offload: offload_name(topology.software_flow_offload)
-                                .to_owned(),
-                            hardware_flow_offload: offload_name(topology.hardware_flow_offload)
-                                .to_owned(),
-                            topology_warnings: topology.topology_warnings.clone(),
-                            confidence: topology.confidence,
-                            capture_interface: health.capture_interface.clone(),
-                        }),
-                })
-            },
-        );
-        self.snapshot = Arc::new(RealtimeSnapshot {
+                capture_interface: health.capture_interface.clone(),
+                capture_interfaces: if health.capture_interfaces.is_empty() {
+                    vec![health.capture_interface.clone()]
+                } else {
+                    health.capture_interfaces.clone()
+                },
+                interface_rx_bytes: health.interface_rx_bytes,
+                interface_tx_bytes: health.interface_tx_bytes,
+                interface_rx_packets: health.interface_rx_packets,
+                interface_tx_packets: health.interface_tx_packets,
+                interface_delta_bytes: health.interface_delta_bytes,
+                interface_delta_packets: health.interface_delta_packets,
+                flow_delta_bytes: health.flow_delta_bytes,
+                flow_delta_packets: health.flow_delta_packets,
+                interface_counter_sanity: counter_sanity_name(health.interface_counter_sanity)
+                    .to_owned(),
+                topology: health
+                    .topology
+                    .as_ref()
+                    .map(|topology| TopologySummarySnapshot {
+                        topology_mode: topology.topology_mode.clone(),
+                        agent_addresses: topology.agent_addresses.clone(),
+                        upstream_gateway: topology.upstream_gateway.clone(),
+                        segments: topology
+                            .segments
+                            .iter()
+                            .map(|segment| TopologySegmentSnapshot {
+                                subnet: segment.subnet.clone(),
+                                interface: segment.interface.clone(),
+                                role: segment.role.clone(),
+                                confidence: segment.confidence,
+                            })
+                            .collect(),
+                        nat_status: topology.nat_status.clone(),
+                        attach_backend: topology.attach_backend.clone(),
+                        attach_order: topology.attach_order.clone(),
+                        ipv4_coverage: topology.ipv4_coverage.clone(),
+                        ipv6_coverage: topology.ipv6_coverage.clone(),
+                        icmp_redirect: topology.icmp_redirect.clone(),
+                        software_flow_offload: offload_name(topology.software_flow_offload)
+                            .to_owned(),
+                        hardware_flow_offload: offload_name(topology.hardware_flow_offload)
+                            .to_owned(),
+                        topology_warnings: topology.topology_warnings.clone(),
+                        confidence: topology.confidence,
+                        capture_interface: health.capture_interface.clone(),
+                    }),
+            });
+        }
+        self.pending = Some(RealtimeSnapshot {
             generated_at: received_at,
             agent_batch_time: observed_at,
             total,
@@ -425,15 +442,59 @@ impl RealtimeEngine {
             internal,
             tunnel,
             unknown,
-            clients,
             client_scopes,
             applications,
-            active_flows,
-            history: history.into(),
-            gateway_health,
+            ..RealtimeSnapshot::default()
         });
-
         self.publish_batch_events(batch, attributions, received_at);
+    }
+
+    // Only the publisher assembles the complete snapshot. Readers may see data
+    // up to one publication interval (1 s) behind ingest under normal scheduling.
+    pub(crate) fn publish_if_due(&mut self, now: tokio::time::Instant) {
+        if self.last_publication.is_some_and(|previous| {
+            now.saturating_duration_since(previous)
+                < std::time::Duration::from_millis(DEFAULT_INTERVAL_MS)
+        }) {
+            return;
+        }
+        self.publish_pending(now);
+    }
+
+    pub(super) fn publish_pending(&mut self, now: tokio::time::Instant) {
+        let Some(mut snapshot) = self.pending.take() else {
+            return;
+        };
+        snapshot.clients = self
+            .recent_clients
+            .iter()
+            .map(|(id, (rate, last_seen))| {
+                let rate =
+                    if snapshot.generated_at.saturating_sub(*last_seen) <= CLIENT_RATE_WINDOW_MS {
+                        rate.clone()
+                    } else {
+                        Throughput::default()
+                    };
+                (id.clone(), rate)
+            })
+            .collect();
+        snapshot.active_flows = self
+            .flow_order
+            .iter()
+            .filter_map(|(_, id)| self.active_flows.get(id).cloned())
+            .collect();
+        snapshot.history = self.history.iter().cloned().collect();
+        snapshot.publication_history_points = std::mem::take(&mut self.unpublished_history_points);
+        snapshot.gateway_health = self.gateway_health.clone();
+        self.snapshot = Arc::new(snapshot);
+        self.last_publication = Some(now);
+        #[cfg(test)]
+        {
+            self.snapshot_rebuilds += 1;
+        }
+        let _ = self
+            .sender
+            .send(RealtimeEvent::Snapshot(self.snapshot.clone()));
     }
 
     fn apply_flow_deltas(
@@ -502,10 +563,10 @@ impl RealtimeEngine {
                 upload_rate,
                 download_rate,
             );
+            let (application, _) =
+                effective_application_id(&attribution.application_id, &attribution.protocol_id);
             add_rate(
-                applications
-                    .entry(attribution.application_id.clone())
-                    .or_default(),
+                applications.entry(application.into_owned()).or_default(),
                 upload_rate,
                 download_rate,
             );
@@ -623,9 +684,6 @@ impl RealtimeEngine {
                 observed_at,
             }));
         }
-        let _ = self
-            .sender
-            .send(RealtimeEvent::Snapshot(self.snapshot.clone()));
     }
 
     fn evict_oldest_flows(&mut self) {

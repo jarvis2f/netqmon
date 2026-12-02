@@ -1,5 +1,7 @@
 use std::error::Error;
+use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use netqmon_protocol::v1::{
@@ -13,6 +15,7 @@ use tokio::net::TcpStream;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scenario {
+    Replay,
     Basic,
     Pipeline,
     Ipv6,
@@ -28,6 +31,7 @@ impl Scenario {
             "ipv6" => Ok(Self::Ipv6),
             "dns" => Ok(Self::Dns),
             "all" => Ok(Self::All),
+            "replay" => Ok(Self::Replay),
             _ => Err(format!(
                 "unknown scenario '{value}', expected basic, pipeline, ipv6, dns, or all"
             )),
@@ -55,6 +59,14 @@ struct Config {
     boot_id: String,
     gateway_name: String,
     start_ms: u64,
+    input: Option<PathBuf>,
+    rate: Option<f64>,
+    flow_batch: usize,
+    concurrency: usize,
+    saturate: bool,
+    out: Option<PathBuf>,
+    dry_run: bool,
+    verify_replay: bool,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -66,20 +78,14 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 async fn run(config: Config) -> Result<(), Box<dyn Error>> {
+    if config.scenario == Scenario::Replay {
+        return replay(config).await;
+    }
     let enrollment = enroll(&config).await?;
     for sequence in 1..=config.batches {
         let batch = batch(&config, &enrollment.gateway_id, sequence);
         let encoded = encode_telemetry_batch(&batch, 1)?;
-        let mut headers = vec![
-            ("Content-Type", "application/x-protobuf".to_owned()),
-            (
-                "Authorization",
-                format!("Bearer {}", enrollment.agent_token),
-            ),
-        ];
-        if let Some(encoding) = encoded.encoding.http_value() {
-            headers.push(("Content-Encoding", encoding.to_owned()));
-        }
+        let headers = telemetry_headers(&enrollment.agent_token, encoded.encoding.http_value());
         let (status, _) = post(
             &config.address,
             "/v1/ingest/telemetry",
@@ -89,6 +95,18 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         .await?;
         if status != 204 && status != 200 {
             return Err(format!("batch {sequence} returned HTTP {status}").into());
+        }
+        if config.verify_replay {
+            let (status, _) = post(
+                &config.address,
+                "/v1/ingest/telemetry",
+                &headers,
+                &encoded.body,
+            )
+            .await?;
+            if status != 200 {
+                return Err(format!("duplicate batch {sequence} returned HTTP {status}").into());
+            }
         }
         if config.scenario.includes_pipeline() {
             let samples = bittorrent_sample(&batch);
@@ -182,6 +200,14 @@ impl Config {
         let mut boot_id = format!("loadgen-boot-{}", now_ms());
         let mut gateway_name = "netqmon-loadgen".to_owned();
         let mut start_ms = now_ms();
+        let mut input = None;
+        let mut rate = None;
+        let mut flow_batch = 1;
+        let mut concurrency = 1;
+        let mut saturate = false;
+        let mut out = None;
+        let mut dry_run = false;
+        let mut verify_replay = false;
         let mut positional = Vec::new();
         let mut arguments = arguments.peekable();
         while let Some(argument) = arguments.next() {
@@ -190,6 +216,45 @@ impl Config {
                     let value = arguments.next().ok_or("--scenario requires a value")?;
                     scenario = Scenario::parse(&value)?;
                 }
+                "--input" => {
+                    input = Some(PathBuf::from(
+                        arguments.next().ok_or("--input requires a value")?,
+                    ))
+                }
+                "--flow-batch" => {
+                    flow_batch = arguments
+                        .next()
+                        .ok_or("--flow-batch requires a value")?
+                        .parse()?;
+                    if flow_batch == 0 {
+                        return Err("--flow-batch must be positive".into());
+                    }
+                }
+                "--concurrency" => {
+                    concurrency = arguments
+                        .next()
+                        .ok_or("--concurrency requires a value")?
+                        .parse()?;
+                    if concurrency == 0 {
+                        return Err("--concurrency must be positive".into());
+                    }
+                }
+                "--rate" => {
+                    rate = Some(
+                        arguments
+                            .next()
+                            .ok_or("--rate requires a value")?
+                            .parse::<f64>()?,
+                    )
+                }
+                "--saturate" => saturate = true,
+                "--out" => {
+                    out = Some(PathBuf::from(
+                        arguments.next().ok_or("--out requires a value")?,
+                    ))
+                }
+                "--dry-run" => dry_run = true,
+                "--verify-replay" => verify_replay = true,
                 "--boot-id" => {
                     boot_id = arguments.next().ok_or("--boot-id requires a value")?;
                 }
@@ -219,14 +284,30 @@ impl Config {
         if let Some(value) = positional.get(2) {
             batches = value.parse()?;
         }
+        if !(scenario == Scenario::Replay && dry_run)
+            && (address.is_none() || enrollment_token.is_none())
+        {
+            return Err("missing Collector address or enrollment token".into());
+        }
+        if verify_replay && scenario == Scenario::Replay {
+            return Err("--verify-replay is only available for synthetic scenarios".into());
+        }
         Ok(Self {
-            address: address.ok_or("missing Collector address")?,
-            enrollment_token: enrollment_token.ok_or("missing enrollment token")?,
+            address: address.unwrap_or_else(|| "127.0.0.1:0".to_owned()),
+            enrollment_token: enrollment_token.unwrap_or_default(),
             batches,
             scenario,
             boot_id,
             gateway_name,
             start_ms,
+            input,
+            rate,
+            flow_batch,
+            concurrency,
+            saturate,
+            out,
+            dry_run,
+            verify_replay,
         })
     }
 }
@@ -234,9 +315,326 @@ impl Config {
 fn print_usage() {
     println!(
         "usage: netqmon-loadgen <collector-address> <enrollment-token> [batches] \
-         [--scenario basic|pipeline|ipv6|dns|all] [--boot-id ID] [--gateway-name NAME] \
-         [--start-ms UNIX_MS]"
+         [--scenario basic|pipeline|ipv6|dns|all|replay] [--input CSV] [--flow-batch N] [--concurrency N] [--rate FLOWS_PER_SEC|--saturate] \
+         [--out JSON] [--dry-run] [--verify-replay] [--boot-id ID] [--gateway-name NAME] [--start-ms UNIX_MS]"
     );
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReplayRow {
+    session: String,
+    domain: Option<String>,
+    device: String,
+    ip_version: u8,
+    protocol: u8,
+    first: u64,
+    last: u64,
+    packets: u64,
+    bytes: u64,
+}
+fn parse_row(line: &str, has_domain: bool) -> Result<ReplayRow, String> {
+    let c: Vec<_> = line.split(',').collect();
+    if c.len() != 12 + usize::from(has_domain) || c[0].is_empty() || c[1].is_empty() {
+        return Err("unexpected CSV field count or missing session/device".into());
+    }
+    let number = |i: usize| {
+        c[i].parse::<u64>()
+            .map_err(|_| format!("invalid integer field {}", i))
+    };
+    let ip = number(2)? as u8;
+    let proto = number(3)? as u8;
+    if ![4, 6].contains(&ip) || ![6, 17].contains(&proto) {
+        return Err("unsupported IP version or protocol".into());
+    }
+    let first = number(5)?;
+    let last = number(6)?;
+    let packets = number(7)?;
+    let bytes = number(8)?;
+    if last < first || packets == 0 {
+        return Err("invalid timestamp range or packet count".into());
+    }
+    Ok(ReplayRow {
+        session: c[0].into(),
+        domain: c
+            .get(12)
+            .filter(|domain| !domain.is_empty())
+            .map(|domain| (*domain).into()),
+        device: c[1].into(),
+        ip_version: ip,
+        protocol: proto,
+        first,
+        last,
+        packets,
+        bytes,
+    })
+}
+fn csv_rows(path: &PathBuf) -> Result<(Vec<ReplayRow>, u64), Box<dyn Error>> {
+    let text = fs::read_to_string(path)?;
+    let mut lines = text.lines();
+    let header = lines.next().ok_or("CSV is empty")?;
+    const HEADER: &str = "session_id,device,ip_version,protocol,shape,first_ms,last_ms,packets,bytes,late_evidence,duplicate_batch,out_of_order";
+    let has_domain = match header.strip_prefix(HEADER) {
+        Some("") => false,
+        Some(",domain") => true,
+        _ => return Err("unexpected CSV header".into()),
+    };
+    let mut rows = Vec::new();
+    let mut rejected = 0;
+    for line in lines {
+        match parse_row(line, has_domain) {
+            Ok(row) => rows.push(row),
+            Err(_) => rejected += 1,
+        }
+    }
+    Ok((rows, rejected))
+}
+fn rate_deadline(flows_through_batch: usize, rate: f64) -> Duration {
+    Duration::from_secs_f64((flows_through_batch - 1) as f64 / rate)
+}
+
+fn replay_batches(
+    rows: &[ReplayRow],
+    flow_batch: usize,
+) -> impl Iterator<Item = (u64, usize, &[ReplayRow])> {
+    rows.chunks(flow_batch)
+        .enumerate()
+        .map(move |(index, rows)| (index as u64 + 1, index * flow_batch, rows))
+}
+
+fn replay_buckets(rows: Vec<ReplayRow>, concurrency: usize) -> Vec<Vec<ReplayRow>> {
+    if concurrency == 1 {
+        return vec![rows];
+    }
+    let mut buckets = vec![Vec::new(); concurrency];
+    for (index, row) in rows.into_iter().enumerate() {
+        buckets[index % concurrency].push(row);
+    }
+    buckets
+}
+
+fn replay_batch(
+    boot_id: &str,
+    gateway_id: &str,
+    sequence: u64,
+    flow_offset: usize,
+    stride: usize,
+    rows: &[ReplayRow],
+) -> TelemetryBatch {
+    let mut batch = TelemetryBatch {
+        gateway_id: gateway_id.into(),
+        boot_id: boot_id.into(),
+        sequence,
+        sent_at: rows.iter().map(|row| row.last).max().unwrap(),
+        agent_version: env!("CARGO_PKG_VERSION").into(),
+        protocol_version: PROTOCOL_VERSION,
+        flows: Vec::with_capacity(rows.len()),
+        device_observations: Vec::with_capacity(rows.len()),
+        ..TelemetryBatch::default()
+    };
+    for (index, row) in rows.iter().enumerate() {
+        let flow_number = (flow_offset + index * stride) as u64 + 1;
+        let client = replay_client_ip(flow_number, row.ip_version);
+        let remote = replay_remote_ip(flow_number, row.ip_version);
+        if let Some(domain) = &row.domain {
+            let mut observation = dns_a(client.clone(), domain, remote.clone(), row.first);
+            if row.ip_version == 6 {
+                observation.record_type = DnsRecordType::Aaaa as i32;
+            }
+            batch.dns_observations.push(observation);
+        }
+        let mut delta = flow(
+            client.clone(),
+            40000 + (flow_number % 20000) as u32,
+            remote,
+            443,
+            Direction::Upload,
+            row.bytes,
+            0,
+            row.last,
+            FlowLifecycle::Active,
+            None,
+            "",
+        );
+        delta.protocol = row.protocol as u32;
+        delta.packets = row.packets;
+        delta.first_seen_unix_ms = row.first;
+        batch.flows.push(delta);
+        batch.device_observations.push(device(
+            [2, 0, 0, 0, 0, (flow_number % 254 + 1) as u8],
+            client,
+            &row.device,
+            row.last,
+        ));
+    }
+    batch
+}
+async fn replay(config: Config) -> Result<(), Box<dyn Error>> {
+    if config.rate.is_some_and(|r| !r.is_finite() || r <= 0.0) {
+        return Err("--rate must be positive".into());
+    }
+    if config.saturate && config.rate.is_some() {
+        return Err("--rate and --saturate are mutually exclusive".into());
+    }
+    let input = config
+        .input
+        .as_ref()
+        .ok_or("--scenario replay requires --input")?;
+    let (mut rows, rejected) = csv_rows(input)?;
+    rows.dedup_by(|row, prior| row.session == prior.session);
+    let begin = tokio::time::Instant::now();
+    let enrollment = if config.dry_run {
+        None
+    } else {
+        Some(enroll(&config).await?)
+    };
+    let buckets = replay_buckets(rows, config.concurrency);
+    let workers = buckets
+        .iter()
+        .enumerate()
+        .map(|(index, rows)| run_replay_worker(&config, enrollment.as_ref(), begin, index, rows));
+    let mut totals = ReplayStats {
+        errors: rejected,
+        ..ReplayStats::default()
+    };
+    for stats in futures_util::future::try_join_all(workers).await? {
+        totals.lat.extend(stats.lat);
+        for (status, count) in stats.statuses {
+            *totals.statuses.entry(status).or_default() += count;
+        }
+        totals.errors += stats.errors;
+        totals.packets += stats.packets;
+        totals.sent += stats.sent;
+        totals.last_sequence = totals.last_sequence.max(stats.last_sequence);
+    }
+    let ReplayStats {
+        mut lat,
+        statuses,
+        errors,
+        packets,
+        sent,
+        last_sequence,
+    } = totals;
+    let elapsed = begin.elapsed().as_secs_f64();
+    lat.sort_by(f64::total_cmp);
+    let percentile = |p: f64| {
+        if lat.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(lat[((lat.len() - 1) as f64 * p).floor() as usize])
+        }
+    };
+    let mut record = serde_json::json!({"sessions_sent":sent,"deltas_sent":sent,"packets":packets,"elapsed_sec":elapsed,"achieved_rate":if !config.dry_run && elapsed>0.0{serde_json::json!(sent as f64/elapsed)}else{serde_json::Value::Null},"requested_rate":config.rate,"mode":if config.saturate{"saturate"}else if config.rate.is_some(){"rate"}else{"unlimited"},"latency_p50_ms":percentile(0.50),"latency_p95_ms":percentile(0.95),"latency_p99_ms":percentile(0.99),"errors":errors,"rejected_rows":rejected,"status_counts":statuses,"label":"non-official: macOS arm64, no cgroup limit","backlog":if config.saturate{serde_json::json!(0)}else{serde_json::Value::Null}});
+    if config.concurrency > 1 {
+        record["concurrency"] = serde_json::json!(config.concurrency);
+    }
+    if config.dry_run {
+        record["sequence_first"] = serde_json::json!(last_sequence.map(|_| 1));
+        record["sequence_last"] = serde_json::json!(last_sequence);
+    }
+    let output = serde_json::to_string_pretty(&record)?;
+    if let Some(path) = config.out {
+        fs::write(path, &output)?;
+    }
+    println!("{output}");
+    Ok(())
+}
+
+#[derive(Default)]
+struct ReplayStats {
+    lat: Vec<f64>,
+    statuses: std::collections::BTreeMap<String, u64>,
+    errors: u64,
+    packets: u64,
+    sent: u64,
+    last_sequence: Option<u64>,
+}
+
+async fn run_replay_worker(
+    config: &Config,
+    enrollment: Option<&EnrollResponse>,
+    begin: tokio::time::Instant,
+    worker_index: usize,
+    rows: &[ReplayRow],
+) -> Result<ReplayStats, Box<dyn Error>> {
+    let boot_id = if config.concurrency == 1 {
+        config.boot_id.clone()
+    } else {
+        format!("{}-w{worker_index}", config.boot_id)
+    };
+    let mut lat = Vec::<f64>::new();
+    let mut statuses = std::collections::BTreeMap::<String, u64>::new();
+    let mut errors = 0;
+    let mut packets = 0u64;
+    let mut sent = 0u64;
+    let mut last_sequence = None;
+    for (sequence, flow_offset, rows) in replay_batches(rows, config.flow_batch) {
+        last_sequence = Some(sequence);
+        let flow_count = rows.len() as u64;
+        packets += rows.iter().map(|row| row.packets).sum::<u64>();
+        if let Some(rate) = config.rate.filter(|_| !config.dry_run) {
+            // A batch becomes eligible at the last row's global flow slot.
+            let last_index = worker_index + (flow_offset + rows.len() - 1) * config.concurrency;
+            let deadline = rate_deadline(last_index + 1, rate);
+            tokio::time::sleep_until(begin + deadline).await;
+        }
+        if let Some(auth) = enrollment {
+            let b = replay_batch(
+                &boot_id,
+                &auth.gateway_id,
+                sequence,
+                worker_index + flow_offset * config.concurrency,
+                config.concurrency,
+                rows,
+            );
+            let encoded = encode_telemetry_batch(&b, 1)?;
+            let headers = telemetry_headers(&auth.agent_token, encoded.encoding.http_value());
+            let started = tokio::time::Instant::now();
+            let result = post(
+                &config.address,
+                "/v1/ingest/telemetry",
+                &headers,
+                &encoded.body,
+            )
+            .await;
+            lat.push(started.elapsed().as_secs_f64() * 1000.0);
+            match result {
+                Ok((status, _)) => {
+                    *statuses.entry(status.to_string()).or_default() += 1;
+                    if status == 200 || status == 204 {
+                        sent += flow_count
+                    } else {
+                        errors += flow_count
+                    }
+                }
+                Err(_) => errors += flow_count,
+            }
+        } else {
+            sent += flow_count;
+            *statuses.entry("dry_run".into()).or_default() += 1;
+        }
+    }
+    Ok(ReplayStats {
+        lat,
+        statuses,
+        errors,
+        packets,
+        sent,
+        last_sequence,
+    })
+}
+
+fn telemetry_headers(
+    agent_token: &str,
+    content_encoding: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let mut headers = vec![
+        ("Content-Type", "application/x-protobuf".to_owned()),
+        ("Authorization", format!("Bearer {agent_token}")),
+    ];
+    if let Some(encoding) = content_encoding {
+        headers.push(("Content-Encoding", encoding.to_owned()));
+    }
+    headers
 }
 
 async fn enroll(config: &Config) -> Result<EnrollResponse, Box<dyn Error>> {
@@ -312,6 +710,11 @@ fn batch(config: &Config, gateway_id: &str, sequence: u64) -> TelemetryBatch {
             timestamp,
             lifecycle,
         );
+    }
+
+    // Each synthetic tuple spans the batch sequence until its final Ended delta.
+    for flow in &mut flows {
+        flow.first_seen_unix_ms = config.start_ms + 800;
     }
 
     TelemetryBatch {
@@ -493,7 +896,6 @@ fn flow(
         upload_bytes,
         download_bytes,
         packets: 6,
-        first_seen_unix_ms: timestamp.saturating_sub(200),
         last_seen_unix_ms: timestamp,
         lifecycle: lifecycle as i32,
         client_mac: client_mac.map_or_else(Vec::new, |mac| mac.to_vec()),
@@ -512,6 +914,26 @@ fn ipv6(value: &str) -> Vec<u8> {
         .expect("hard-coded IPv6 address must be valid")
         .octets()
         .to_vec()
+}
+
+fn replay_client_ip(seq: u64, ip_version: u8) -> Vec<u8> {
+    if ip_version == 6 {
+        ipv6(&format!(
+            "2001:db8::{:x}:{:x}",
+            (seq >> 16) & 0xffff,
+            seq & 0xffff
+        ))
+    } else {
+        ipv4(10, 0, ((seq / 250) % 250) as u8, ((seq % 250) + 1) as u8)
+    }
+}
+
+fn replay_remote_ip(seq: u64, ip_version: u8) -> Vec<u8> {
+    if ip_version == 6 {
+        ipv6("2001:db8:ffff::1")
+    } else {
+        ipv4(198, 51, 100, ((seq % 250) + 1) as u8)
+    }
 }
 
 async fn post(
@@ -561,4 +983,211 @@ fn now_ms() -> u64 {
         .map_or(0, |duration| {
             u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
         })
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+    #[test]
+    fn fixed_input_partitions_sessions_stably() {
+        let row = "s00000001,device-01,6,17,quic,10,20,3,42,0,0,0";
+        let a = parse_row(row, false).unwrap();
+        let b = parse_row(row, false).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.session, "s00000001");
+    }
+    #[test]
+    fn rate_deadlines_do_not_exceed_configured_window_budget() {
+        let rate = 200.0;
+        let deadlines: Vec<_> = (1..=1000).map(|i| rate_deadline(i, rate)).collect();
+        for pair in deadlines.windows(2) {
+            assert!(pair[1] >= pair[0]);
+        }
+        assert_eq!(deadlines[999], Duration::from_millis(4995));
+    }
+    #[test]
+    fn replay_splits_batches_and_keeps_the_remainder() {
+        let row = parse_row("s1,d1,4,6,tls,1,2,3,4,0,0,0", false).unwrap();
+        let rows = vec![row; 5];
+        let batches: Vec<_> = replay_batches(&rows, 2)
+            .map(|(sequence, offset, rows)| (sequence, offset, rows.len()))
+            .collect();
+        assert_eq!(batches, [(1, 0, 2), (2, 2, 2), (3, 4, 1)]);
+    }
+
+    fn numbered_replay_rows(count: usize) -> Vec<ReplayRow> {
+        (0..count)
+            .map(|index| parse_row(&format!("s{index},d1,4,6,tls,1,2,3,4,0,0,0"), false).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn replay_buckets_distribute_remainder_in_input_order() {
+        let buckets = replay_buckets(numbered_replay_rows(8), 3);
+        let sessions: Vec<Vec<_>> = buckets
+            .iter()
+            .map(|bucket| bucket.iter().map(|row| row.session.as_str()).collect())
+            .collect();
+        assert_eq!(
+            sessions,
+            [
+                vec!["s0", "s3", "s6"],
+                vec!["s1", "s4", "s7"],
+                vec!["s2", "s5"]
+            ]
+        );
+    }
+
+    #[test]
+    fn replay_concurrency_one_matches_default() {
+        let parse =
+            |args: &[&str]| Config::parse(args.iter().map(|arg| (*arg).to_owned())).unwrap();
+        assert_eq!(parse(&["--scenario", "replay", "--dry-run"]).concurrency, 1);
+        let explicit = parse(&["--scenario", "replay", "--dry-run", "--concurrency", "1"]);
+        let rows = numbered_replay_rows(5);
+        assert_eq!(replay_buckets(rows.clone(), explicit.concurrency), [rows]);
+    }
+
+    #[test]
+    fn replay_concurrent_batches_keep_worker_sequence_and_partial_batches() {
+        let buckets = replay_buckets(numbered_replay_rows(11), 2);
+        for (worker, rows) in buckets.iter().enumerate() {
+            let boot_id = format!("boot-w{worker}");
+            let batches: Vec<_> = replay_batches(rows, 2)
+                .map(|(sequence, offset, rows)| {
+                    replay_batch(&boot_id, "gateway", sequence, worker + offset * 2, 2, rows)
+                })
+                .collect();
+            assert_eq!(
+                batches.iter().map(|b| b.sequence).collect::<Vec<_>>(),
+                [1, 2, 3]
+            );
+            assert_eq!(
+                batches.iter().map(|b| b.flows.len()).collect::<Vec<_>>(),
+                [2, 2, 2 - worker]
+            );
+            assert!(batches.iter().all(|b| b.boot_id == boot_id));
+            for (index, flow) in batches.iter().flat_map(|b| &b.flows).enumerate() {
+                assert_eq!(flow.client_port, 40001 + (worker + 2 * index) as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn replay_rate_counts_flows_including_the_partial_batch() {
+        let row = parse_row("s1,d1,4,6,tls,1,2,3,4,0,0,0", false).unwrap();
+        let rows = vec![row; 5];
+        let deadlines: Vec<_> = replay_batches(&rows, 2)
+            .map(|(_, offset, rows)| rate_deadline(offset + rows.len(), 10.0))
+            .collect();
+        assert_eq!(deadlines, [100, 300, 400].map(Duration::from_millis));
+    }
+
+    #[test]
+    fn replay_default_batch_matches_legacy_wire_bytes_without_domain() {
+        let config = Config::parse(
+            ["--scenario", "replay", "--dry-run"]
+                .map(str::to_owned)
+                .into_iter(),
+        )
+        .unwrap();
+        assert_eq!(config.flow_batch, 1);
+        let row = parse_row("s1,d1,4,6,tls,1,2,3,4,0,0,0", false).unwrap();
+        let client = replay_client_ip(2, 4);
+        let remote = replay_remote_ip(2, 4);
+        let mut delta = flow(
+            client.clone(),
+            40002,
+            remote,
+            443,
+            Direction::Upload,
+            4,
+            0,
+            2,
+            FlowLifecycle::Active,
+            None,
+            "",
+        );
+        delta.protocol = 6;
+        delta.packets = 3;
+        delta.first_seen_unix_ms = 1;
+        let legacy = TelemetryBatch {
+            gateway_id: "gateway".into(),
+            boot_id: config.boot_id.clone(),
+            sequence: 2,
+            sent_at: 2,
+            agent_version: env!("CARGO_PKG_VERSION").into(),
+            protocol_version: PROTOCOL_VERSION,
+            flows: vec![delta],
+            device_observations: vec![device([2, 0, 0, 0, 0, 3], client, "d1", 2)],
+            ..TelemetryBatch::default()
+        };
+        let actual = replay_batch(&config.boot_id, "gateway", 2, 1, 1, &[row]);
+        assert!(actual.dns_observations.is_empty());
+        assert_eq!(
+            encode_telemetry_batch(&actual, 1).unwrap().body,
+            encode_telemetry_batch(&legacy, 1).unwrap().body
+        );
+    }
+
+    #[test]
+    fn replay_dns_stays_with_its_flow_in_each_batch() {
+        let config = Config::parse(
+            ["--scenario", "replay", "--dry-run"]
+                .map(str::to_owned)
+                .into_iter(),
+        )
+        .unwrap();
+        let rows = [
+            parse_row("s1,d1,4,6,tls,1,2,3,4,0,0,0,example.net", true).unwrap(),
+            parse_row("s2,d1,4,6,tls,1,2,3,4,0,0,0,", true).unwrap(),
+            parse_row("s3,d1,6,6,tls,1,2,3,4,0,0,0,example.org", true).unwrap(),
+        ];
+        for (sequence, offset, rows) in replay_batches(&rows, 2) {
+            let batch = replay_batch(&config.boot_id, "gateway", sequence, offset, 1, rows);
+            assert_eq!(batch.flows.len(), rows.len());
+            assert_eq!(batch.dns_observations.len(), 1);
+            let dns = &batch.dns_observations[0];
+            let number = offset as u64 + 1;
+            assert_eq!(dns.client_ip, replay_client_ip(number, rows[0].ip_version));
+            assert_eq!(dns.answer_ip, replay_remote_ip(number, rows[0].ip_version));
+            assert_eq!(dns.domain, rows[0].domain.as_deref().unwrap());
+            assert_eq!(dns.observed_at_unix_ms, rows[0].first);
+        }
+    }
+
+    #[test]
+    fn malformed_csv_row_is_rejected_and_countable() {
+        let lines = ["s1,d1,4,6,tls,1,2,3,4,0,0,0", "broken"];
+        let parsed: Vec<_> = lines.iter().map(|line| parse_row(line, false)).collect();
+        assert_eq!(parsed.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(parsed.iter().filter(|r| r.is_err()).count(), 1);
+    }
+
+    #[test]
+    fn telemetry_headers_include_content_encoding_when_present() {
+        let compressed = telemetry_headers("tok-1", Some("zstd"));
+        assert!(compressed.contains(&("Content-Encoding", "zstd".to_owned())));
+        let plain = telemetry_headers("tok-1", None);
+        assert!(!plain.iter().any(|(k, _)| *k == "Content-Encoding"));
+    }
+
+    #[test]
+    fn replay_addresses_are_valid_at_boundary_sequences() {
+        for seq in [0, 1, 65_535, 65_536, 100_000, u32::MAX as u64, 70_000] {
+            for address in [replay_client_ip(seq, 4), replay_remote_ip(seq, 4)] {
+                assert_eq!(address.len(), 4);
+                let _ = Ipv4Addr::from(<[u8; 4]>::try_from(address.as_slice()).unwrap());
+            }
+            for address in [replay_client_ip(seq, 6), replay_remote_ip(seq, 6)] {
+                assert_eq!(address.len(), 16);
+                let _ = Ipv6Addr::from(<[u8; 16]>::try_from(address.as_slice()).unwrap());
+            }
+        }
+        assert_eq!(
+            Ipv6Addr::from(<[u8; 16]>::try_from(replay_client_ip(65_536, 6).as_slice()).unwrap()),
+            "2001:db8::1:0".parse::<Ipv6Addr>().unwrap()
+        );
+        assert_eq!(replay_client_ip(70_000, 6).len(), 16);
+    }
 }

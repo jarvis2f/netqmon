@@ -445,6 +445,190 @@ fn signature_matches_complete_without_a_dpi_result() {
     assert!(service.diagnostics().to_string().contains("fixture"));
 }
 
+#[test]
+fn cross_batch_steps_signature_is_detected() {
+    struct StepsMatcher;
+    impl SignatureMatcher for StepsMatcher {
+        fn match_sample(
+            &self,
+            _: &FlowSampleKey,
+            packets: &[SamplePacket],
+        ) -> Vec<SignatureApplicationMatch> {
+            let steps_match = packets.windows(2).any(|steps| {
+                steps[0].timestamp_unix_ms == 1_000
+                    && steps[0].direction == 1
+                    && steps[1].timestamp_unix_ms == 1_001
+                    && steps[1].direction == 2
+            });
+            if !steps_match {
+                return Vec::new();
+            }
+            let second_rule_matches = packets
+                .iter()
+                .any(|packet| packet.timestamp_unix_ms == 1_002);
+            vec![SignatureApplicationMatch {
+                application_id: "steps".into(),
+                confidence: 0.95,
+                signature_hits: 1 + u32::from(second_rule_matches),
+            }]
+        }
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let service = SamplingService::new(
+        true,
+        Arc::new(SilentEngine),
+        Arc::new(StepsMatcher),
+        move |result| {
+            let _ = tx.send(result);
+        },
+    );
+    assert!(service.submit(batch(1)));
+    let mut second = batch_for_window(2, "flow", 1_000, 1_001);
+    second.samples[0].packets[0].direction = 2;
+    assert!(service.submit(second));
+    let first_match = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(first_match.last_packet_ms, 1_001);
+    assert_eq!(first_match.signatures[0].application_id, "steps");
+    assert_eq!(first_match.signatures[0].signature_hits, 1);
+
+    assert!(service.submit(batch_for_window(3, "flow", 1_000, 1_002)));
+    let updated = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(updated.signatures.len(), 1);
+    assert_eq!(updated.signatures[0].signature_hits, 2);
+    let mut flow = wire_flow();
+    flow.last_seen_unix_ms = 1_002;
+    assert_eq!(
+        service.lookup("a", "boot", &flow).unwrap().signatures,
+        updated.signatures,
+    );
+}
+
+#[test]
+fn accumulated_sample_buffer_is_bounded() {
+    use super::accumulation::{
+        ACCUMULATION_TTL, MAX_ACCUMULATED_SAMPLE_BYTES, MAX_ACCUMULATED_SAMPLE_PACKETS,
+        MAX_RETAINED_SAMPLE_BYTES, MAX_RETAINED_SAMPLE_FLOWS,
+    };
+
+    let now = Instant::now();
+    let full_sample = |now| {
+        let mut sample = AccumulatedSample::new(now);
+        for timestamp in 0..80 {
+            sample.append(vec![SamplePacket {
+                timestamp_unix_ms: timestamp,
+                payload: vec![0x45; 4096],
+                captured_length: 4096,
+                original_length: 4096,
+                ..Default::default()
+            }]);
+            assert!(sample.packets.len() <= MAX_ACCUMULATED_SAMPLE_PACKETS);
+            assert!(sample.bytes <= MAX_ACCUMULATED_SAMPLE_BYTES);
+        }
+        assert_eq!(sample.packets.len(), 64);
+        assert_eq!(sample.bytes, 256 * 1024);
+        assert_eq!(sample.packets[0].timestamp_unix_ms, 16);
+        assert_eq!(sample.packets.last().unwrap().timestamp_unix_ms, 79);
+        sample
+    };
+
+    let mut accumulations = SignatureAccumulations::default();
+    for index in 0..33u8 {
+        accumulations.store(
+            [index; 32],
+            full_sample(now + Duration::from_millis(u64::from(index))),
+        );
+        assert!(accumulations.usage().1 <= MAX_RETAINED_SAMPLE_BYTES);
+    }
+    assert_eq!(accumulations.usage(), (32, MAX_RETAINED_SAMPLE_BYTES));
+    assert!(accumulations.take(&[0; 32]).is_none());
+    accumulations.expire(now + ACCUMULATION_TTL + Duration::from_millis(32));
+    assert_eq!(accumulations.usage(), (0, 0));
+
+    for index in 0..=MAX_RETAINED_SAMPLE_FLOWS {
+        let mut key = [0; 32];
+        key[..8].copy_from_slice(&(index as u64).to_le_bytes());
+        let mut sample = AccumulatedSample::new(now);
+        sample.append(batch(1).samples.remove(0).packets);
+        accumulations.store(key, sample);
+    }
+    assert_eq!(accumulations.usage(), (MAX_RETAINED_SAMPLE_FLOWS, 512 * 64));
+}
+
+#[test]
+fn flow_end_releases_accumulation() {
+    struct PacketCountMatcher(mpsc::Sender<usize>);
+    impl SignatureMatcher for PacketCountMatcher {
+        fn match_sample(
+            &self,
+            _: &FlowSampleKey,
+            packets: &[SamplePacket],
+        ) -> Vec<SignatureApplicationMatch> {
+            self.0.send(packets.len()).unwrap();
+            Vec::new()
+        }
+    }
+
+    let (matched, requests) = mpsc::channel();
+    let (completed, results) = mpsc::channel();
+    let service = SamplingService::new(
+        true,
+        Arc::new(FinishEngine),
+        Arc::new(PacketCountMatcher(matched)),
+        move |result| {
+            let _ = completed.send(result);
+        },
+    );
+    assert!(service.submit(batch(1)));
+    assert!(service.submit(batch_for_window(2, "flow", 1_000, 1_001)));
+    assert_eq!(requests.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+    assert_eq!(requests.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+    service.observe_telemetry(&ending_batch("a", "boot", 4, 1_000, 1_100));
+    loop {
+        let result = results.recv_timeout(Duration::from_secs(4)).unwrap();
+        if result.result.unwrap().source == "finalized" {
+            break;
+        }
+    }
+
+    // Late samples are still matched, but cannot reuse or recreate the buffer.
+    for sequence in 3..=4 {
+        assert!(service.submit(batch_for_window(sequence, "flow", 1_000, 1_002)));
+        assert_eq!(requests.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+    }
+}
+
+#[test]
+fn repeated_batch_does_not_double_count() {
+    let matcher = Arc::new(FixtureMatcher::default());
+    let (tx, rx) = mpsc::channel();
+    let service = SamplingService::new(
+        true,
+        Arc::new(FinishEngine),
+        matcher.clone(),
+        move |result| {
+            let _ = tx.send(result);
+        },
+    );
+    let first = batch(1);
+    assert!(service.submit(first.clone()));
+    assert!(service.submit(first));
+    let mut marker = batch_for_window(2, "marker", 2_000, 2_001);
+    marker.samples[0].key.as_mut().unwrap().client_port = 60_000;
+    assert!(service.submit(marker));
+    for expected_port in [50_000, 60_000] {
+        let result = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(result.key.client_port, expected_port);
+    }
+
+    let diagnostics = service.diagnostics();
+    assert_eq!(diagnostics["sample_count"], 2);
+    assert_eq!(diagnostics["packet_count"], 2);
+    assert_eq!(diagnostics["sample_bytes"], 128);
+    assert_eq!(diagnostics["sample_drops"], 0);
+    assert_eq!(matcher.calls.load(Ordering::SeqCst), 2);
+}
+
 fn payload_with_signature(packet: &mut SamplePacket) {
     let mut raw = vec![0x45, 0x00];
     let total = 20 + 20 + 8;
@@ -1048,6 +1232,139 @@ fn worker_flow_cache_stays_at_capacity_and_drops_the_next_flow() {
         Some(CACHE_CAPACITY as u64)
     );
     assert_eq!(matcher_calls.load(Ordering::SeqCst), CACHE_CAPACITY);
+}
+
+#[test]
+fn microbatch_submits_32_ready_samples_in_one_ipc_batch_and_isolates_invalid_entry() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::net::UnixListener,
+    };
+
+    const INVALID_PORT: u16 = 50_015;
+    let temp = tempfile::tempdir().unwrap();
+    let socket_path = temp.path().join("dpi-microbatch.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut observed_batch_sizes = Vec::new();
+        if let Ok((stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let req: netqmon_classifier_client::ClientRequest =
+                    serde_json::from_str(&line).unwrap();
+                let (request_id, request) = match req {
+                    netqmon_classifier_client::ClientRequest::Handshake {
+                        request_id,
+                        handshake,
+                    } => {
+                        let resp = netqmon_classifier_client::ServerResponse::Handshake {
+                            request_id,
+                            handshake: netqmon_classifier_client::Handshake {
+                                min_protocol_version: 2,
+                                max_protocol_version: 2,
+                                capabilities: handshake.capabilities,
+                                max_frame_bytes: 4 * 1024 * 1024,
+                            },
+                            accepted: true,
+                            error: None,
+                        };
+                        writeln!(writer, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
+                        writer.flush().unwrap();
+                        continue;
+                    }
+                    netqmon_classifier_client::ClientRequest::MatchFlowSamplesBatch {
+                        request_id,
+                        request,
+                    } => (request_id, request),
+                    other => panic!("unexpected request in DPI microbatch test: {other:?}"),
+                };
+                observed_batch_sizes.push(request.entries.len());
+                let mut entries = Vec::with_capacity(request.entries.len());
+                let mut errors = Vec::with_capacity(request.entries.len());
+                for entry in &request.entries {
+                    if entry.flow.client_port == INVALID_PORT {
+                        entries.push(netqmon_classifier_client::FlowSampleMatchResult::default());
+                        errors.push(Some(netqmon_classifier_client::ClassificationError {
+                            code: "invalid_request".to_owned(),
+                            message: "simulated invalid packet sample".to_owned(),
+                        }));
+                    } else {
+                        entries.push(netqmon_classifier_client::FlowSampleMatchResult {
+                            matches: vec![netqmon_classifier_client::FlowSampleApplicationMatch {
+                                application_id: "honor_of_kings".to_owned(),
+                                confidence: 0.95,
+                                signature_hits: 1,
+                            }],
+                        });
+                        errors.push(None);
+                    }
+                }
+                let resp = netqmon_classifier_client::ServerResponse::MatchFlowSamplesBatch {
+                    request_id,
+                    result: netqmon_classifier_client::FlowSampleMatchBatchResult {
+                        entries,
+                        errors,
+                        rule_context: None,
+                    },
+                };
+                writeln!(writer, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
+                writer.flush().unwrap();
+            }
+        }
+        observed_batch_sizes
+    });
+
+    let handle = crate::classifier::ClassifierHandle::connect(socket_path).unwrap();
+    let matcher = Arc::new(crate::classifier::ClassifierdSignatureMatcher::new(
+        handle.clone(),
+    ));
+    let (tx, rx) = mpsc::channel();
+    let service = SamplingService::new(true, Arc::new(SilentEngine), matcher, move |result| {
+        let _ = tx.send(result);
+    });
+
+    let mut ready_batch = batch(1);
+    let template = ready_batch.samples.pop().unwrap();
+    for i in 0..32u16 {
+        let mut sample = template.clone();
+        sample.flow_id = format!("flow-{i}");
+        sample.key.as_mut().unwrap().client_port = 50_000 + u32::from(i);
+        ready_batch.samples.push(sample);
+    }
+    assert!(service.submit(ready_batch));
+
+    let mut completed_ports = Vec::new();
+    for _ in 0..31 {
+        let completed = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(completed.signatures.len(), 1);
+        assert_eq!(completed.signatures[0].application_id, "honor_of_kings");
+        completed_ports.push(u16::try_from(completed.key.client_port).unwrap());
+    }
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_millis(100)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+
+    completed_ports.sort_unstable();
+    let expected_ports: Vec<u16> = (50_000..50_032u16)
+        .filter(|port| *port != INVALID_PORT)
+        .collect();
+    assert_eq!(completed_ports, expected_ports);
+    assert_eq!(handle.match_samples_batch_call_count(), 1);
+
+    let mut invalid_flow = wire_flow();
+    invalid_flow.client_port = u32::from(INVALID_PORT);
+    assert!(service.lookup("a", "boot", &invalid_flow).is_none());
+
+    drop(service);
+    drop(handle);
+    assert_eq!(server.join().unwrap(), vec![32]);
 }
 
 #[test]

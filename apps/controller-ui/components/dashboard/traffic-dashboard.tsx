@@ -75,8 +75,18 @@ interface TrafficResponse {
   breakdown: BreakdownRow[];
 }
 
+interface TrafficPrecision {
+  tier: "minute" | "hour" | "day" | "mixed" | "unavailable";
+  slices: {
+    tier: "minute" | "hour" | "day";
+    from: number;
+    to: number | null;
+  }[];
+}
+
 interface ApiEnvelope<T> {
   data: T;
+  precision?: TrafficPrecision;
   error?: { message?: string };
 }
 
@@ -109,6 +119,21 @@ function rangeBounds(range: TimeRangeValue, from?: string, to?: string) {
   return { from: start, to: end };
 }
 
+function pointDuration(
+  timestamp: number,
+  width: number,
+  precision?: TrafficPrecision,
+) {
+  const gridEnd = (Math.floor(timestamp / width) + 1) * width;
+  const slice = precision?.slices.find(
+    ({ from, to }) => timestamp < (to ?? Infinity) && from < gridEnd,
+  );
+  if (!slice) return width;
+  return (
+    Math.min(gridEnd, slice.to ?? gridEnd) - Math.max(timestamp, slice.from)
+  );
+}
+
 export function TrafficDashboard({
   username,
   initialRange,
@@ -124,7 +149,11 @@ export function TrafficDashboard({
   const tStatus = useTranslations("common.status");
   const router = useRouter();
 
-  const [data, setData] = useState<TrafficResponse | null>(null);
+  const [payload, setPayload] = useState<ApiEnvelope<TrafficResponse> | null>(
+    null,
+  );
+  const data = payload?.data;
+  const precision = payload?.precision;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
@@ -169,7 +198,7 @@ export function TrafficDashboard({
           setError(payload?.error?.message ?? t("loadError"));
           return;
         }
-        setData(payload.data);
+        setPayload(payload);
       } catch (err) {
         if (!controller.signal.aborted) {
           setError((err as Error).message || t("loadError"));
@@ -193,14 +222,19 @@ export function TrafficDashboard({
 
   const chartData = useMemo<TrafficDataPoint[]>(
     () =>
-      (data?.points ?? []).map((point) => ({
-        timestamp: point.timestamp,
-        downloadBps:
-          point.download_bytes * 8 * (1_000 / (data?.bucket_ms ?? 60_000)),
-        uploadBps:
-          point.upload_bytes * 8 * (1_000 / (data?.bucket_ms ?? 60_000)),
-      })),
-    [data],
+      (data?.points ?? []).map((point) => {
+        const duration = pointDuration(
+          point.timestamp,
+          data?.bucket_ms ?? 60_000,
+          precision,
+        );
+        return {
+          timestamp: point.timestamp,
+          downloadBps: point.download_bytes * 8 * (1_000 / duration),
+          uploadBps: point.upload_bytes * 8 * (1_000 / duration),
+        };
+      }),
+    [data, precision],
   );
   const totals = useMemo(
     () =>
@@ -454,6 +488,17 @@ export function TrafficDashboard({
         />
       ) : (
         <>
+          {!loading && precision && (
+            <p className="text-sm text-muted-foreground">
+              {precision.tier === "unavailable"
+                ? t("precisionUnavailable")
+                : t("precision", {
+                    tiers: precision.slices
+                      .map(({ tier }) => t(`precisionTier.${tier}`))
+                      .join(" / "),
+                  })}
+            </p>
+          )}
           <TrafficChart
             data={chartData}
             title={`${tNav("traffic")} — ${formatRangeLabel(initialRange)}`}
