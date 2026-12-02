@@ -211,7 +211,7 @@ jobs:
       - name: Check and test storage with storage-v2
         run: |
           cargo check --locked -p netqmon-storage --features storage-v2
-          cargo test --locked -p netqmon-storage --features storage-v2 --lib --test clickhouse_coexistence --test compatibility --test oracle_v2
+          cargo test --locked -p netqmon-storage --features storage-v2 --lib --test clickhouse_coexistence --test compatibility --test oracle_equivalence
 
       - name: Test classifier IPC integration and DNS attribution
         run: cargo test --package netqmon-classifier-client --package netqmon-collector
