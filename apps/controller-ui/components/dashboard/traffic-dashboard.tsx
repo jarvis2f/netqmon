@@ -1,9 +1,9 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
+import { useRouter } from "@/lib/navigation";
 import { Activity, ArrowDown, ArrowUp, Layers3 } from "lucide-react";
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
 import { ApplicationIcon } from "@/components/icons/application-icon";
 import { ClientDeviceIcon } from "@/components/icons/client-device-icon";

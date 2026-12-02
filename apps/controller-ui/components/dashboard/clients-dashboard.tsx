@@ -1,11 +1,10 @@
 "use client";
 
-import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
+import { Link, useRouter } from "@/lib/navigation";
 import { subscribeVisibleEventSource } from "@/lib/visible-event-source";
 import { Network, Search, Pencil } from "lucide-react";
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
 import { ClientDeviceIcon } from "@/components/icons/client-device-icon";
 import {

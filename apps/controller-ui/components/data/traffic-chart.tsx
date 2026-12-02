@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useMemo, useId } from "react";
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import { formatBitrate, formatTimestamp } from "@/lib/formatters";
 import { cn } from "@/lib/utils";
 

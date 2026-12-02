@@ -1,9 +1,8 @@
 # NetQmon Controller Configuration & Port Reference
 
-The NetQmon Controller is the central server component of the NetQmon observability stack, packaged and deployed as a multi-process Docker container. It coordinates three core services:
-* **`netqmon-collector`**: High-performance telemetry ingestion and query engine (supporting SQLite and ClickHouse backends, bounded nDPI deep packet analysis, GeoIP, and MAC OUI vendor resolution).
+The NetQmon Controller is the central server component of the NetQmon observability stack, packaged and deployed as a Docker container. It coordinates two core runtime processes:
+* **`netqmon-collector`**: High-performance telemetry ingestion and query engine (supporting SQLite and ClickHouse backends, bounded nDPI deep packet analysis, GeoIP, and MAC OUI vendor resolution), which also hosts the static `controller-ui` web console, cookie session authentication, and `/api/*` endpoints directly on the UI listener.
 * **`netqmon-classifier-manager`**: Classification daemon supervisor and signed component update coordinator.
-* **`controller-ui`**: Modern Next.js web console and authenticated API gateway.
 
 ---
 
@@ -13,9 +12,9 @@ In a standard deployment (such as via `docker-compose.yml`), the Controller cont
 
 | Port | Protocol | Scope | Description |
 | :--- | :--- | :--- | :--- |
-| **`3000`** | TCP (HTTP) | Public / LAN | **Web Console Port**. Network administrators access this port in a web browser to view the NetQmon dashboard. |
+| **`3000`** | TCP (HTTP) | Public / LAN | **Web Console & API Port**. Served directly by `netqmon-collector` (configurable via `NETQMON_UI_ADDR`). Network administrators access this port in a web browser to view the NetQmon dashboard. |
 | **`8090`** | TCP (HTTP/Protobuf) | LAN / Routable | **Agent Telemetry Ingestion Port**. OpenWrt routers running `netqmon-agent` connect to this port for initial gateway enrollment and ongoing telemetry batch streaming. |
-| **`8091`** | TCP (HTTP/JSON) | Container Internal (`127.0.0.1`) | **Internal Collector Query API**. Used solely by `controller-ui` server-side proxy handlers. **Must not be exposed directly to untrusted networks**. |
+| **`8091`** | TCP (HTTP/JSON) | Container Internal (`127.0.0.1`) | **Internal Collector Query API**. Used by internal healthchecks, diagnostics, and test tooling. **Must not be exposed directly to untrusted networks**. |
 | **`8123`** | TCP (HTTP) | Optional (ClickHouse Profile) | ClickHouse HTTP query port (only utilized when running with the ClickHouse storage backend). |
 | **`9000`** | TCP (Native) | Optional (ClickHouse Profile) | ClickHouse native TCP port (only utilized when running with the ClickHouse storage backend). |
 
@@ -32,7 +31,7 @@ In a standard deployment (such as via `docker-compose.yml`), the Controller cont
 | Variable | Default | Required | Description |
 | :--- | :--- | :---: | :--- |
 | `NETQMON_COLLECTOR_ENROLLMENT_TOKEN` | `netqmon-dev-enrollment-token` | **Yes** | **Agent Enrollment Token**. OpenWrt gateways present this shared secret token on first startup to enroll and receive persistent credentials. Must be changed in production! |
-| `NETQMON_SESSION_SECRET` | `netqmon-dev-session-secret-change-me-32` | **Yes** | **Web Session Secret**. Used to sign and encrypt web console authentication cookies. Must be a secure random string of at least 32 characters (generate with `openssl rand -base64 32`). |
+| `NETQMON_SESSION_SECRET` | *(none in image; `docker-compose.yml` provides dev fallback)* | **Yes (when UI listener enabled)** | **Web Session Secret**. Used by `netqmon-collector` to sign and verify `netqmon_session` cookies. Required whenever `NETQMON_UI_ADDR` is enabled and must be at least 32 bytes (generate with `openssl rand -base64 32`). Collector fails closed on startup if missing or shorter than 32 bytes. |
 
 ### 2.2 Storage & Database Configuration
 
@@ -119,9 +118,10 @@ Read APIs execute on bounded blocking workers: two to four interactive reads, on
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
+| `NETQMON_UI_ADDR` | `0.0.0.0:3000` | Listen address and port for the built-in static web console, cookie authentication, and `/api/*` gateway. Set to an empty value (`""`), `off`, `disabled`, or `false` (case-insensitive) to disable the port `3000` UI listener (e.g., for backend-only deployments/tests; `NETQMON_SESSION_SECRET` is not required when disabled). |
+| `NETQMON_UI_DIST_DIR` | `/app/ui` | Directory containing the built static `controller-ui` SPA assets (`index.html` and `/assets/*`) served by the UI listener. |
 | `NETQMON_COLLECTOR_PUBLIC_ADDR` | `0.0.0.0:8090` | Listen address and port for incoming agent telemetry ingestion. |
-| `NETQMON_COLLECTOR_INTERNAL_ADDR`| `127.0.0.1:8091` | Listen address and port for the internal collector query service. |
-| `NETQMON_COLLECTOR_INTERNAL_URL` | `http://127.0.0.1:8091` | Upstream base URL used by `controller-ui` to reach the internal collector query API. |
+| `NETQMON_COLLECTOR_INTERNAL_ADDR`| `127.0.0.1:8091` | Listen address and port for the internal collector query service (loopback only). |
 
 ### 2.4 Analytics & Parsing Engines
 
@@ -136,6 +136,14 @@ When an ASN database is available, the collector enriches each valid remote IP d
 telemetry ingestion and supplies the ASN to the local classifier. Lookups are deduplicated
 within an ingestion or late-DPI reclassification batch only; a missing record or lookup error
 leaves ASN unset and never blocks traffic persistence or classification.
+
+#### GeoIP Database Operational Contract
+
+* **On-demand `mmap` loading & reclaimable memory**. The Collector always loads `*.mmdb` databases in `NETQMON_COLLECTOR_GEO_DIR` (default `/data/geo`) using read-only `mmap`. Pages are loaded on demand, and the OS can reclaim the file-backed memory.
+* **Mapping failures**. If the filesystem does not support `mmap` or mapping fails for another reason, the Collector skips the affected database and logs a warning. There is no `readfile` fallback mode.
+* **Manual replacement must use `mv` (never in-place `cp`)**: When replacing `/data/geo/*.mmdb` manually, stage the new file on the same filesystem (e.g. a temporary file in `/data/geo`) and replace the target atomically with `mv` (atomic `rename`). **Never** overwrite a live `.mmdb` file in place with `cp` or shell redirection, as modifying a mapped file in place can trigger `SIGBUS`.
+* **Built-in updater & zero-restart updates**: The container's built-in GeoIP updater streams downloads in chunks (and decompresses gzip streams directly to disk), flushes and `sync_all`s the temporary file, validates the MMDB via `mmap`, atomically `rename`s it into place, `fsync`s the directory, cleans up temporary files on failure, and reloads the active provider in memory—no restart is required during updates.
+* **Concurrent updates** are rejected by the built-in updater while another Geo database update is in progress in the same Collector process.
 
 ### 2.5 Classifier Manager & Component Updates
 

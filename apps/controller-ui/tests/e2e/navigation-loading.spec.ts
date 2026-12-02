@@ -18,9 +18,7 @@ test("navigation stays responsive while a destination verifies the session", asy
       .getByRole("link", { name: "Traffic", exact: true })
       .click();
     await expect(page).toHaveURL(/\/traffic$/, { timeout: 3000 });
-    await expect(
-      page.getByRole("status").filter({ hasText: "Loading" }),
-    ).toBeVisible();
+    await expect(page.getByText("Loading chart data...")).toBeVisible();
     await navigation
       .getByRole("link", { name: "Applications", exact: true })
       .click();

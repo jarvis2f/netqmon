@@ -12,6 +12,7 @@ mod policy;
 mod query_api;
 mod realtime;
 mod recognition_diagnostics;
+mod ui;
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
@@ -76,6 +77,7 @@ pub(crate) mod geo_updater;
 
 const DEFAULT_PUBLIC_ADDR: &str = "0.0.0.0:8090";
 const DEFAULT_INTERNAL_ADDR: &str = "127.0.0.1:8091";
+const DEFAULT_UI_ADDR: &str = "0.0.0.0:3000";
 const DEFAULT_CLASSIFIER_SOCKET: &str = "/run/netqmon/classifierd.sock";
 const STORAGE_BACKEND_ENV: &str = "NETQMON_STORAGE_BACKEND";
 const STORAGE_BACKEND_V2: &str = "v2";
@@ -146,6 +148,8 @@ fn sqlite_wal_truncate_threshold_bytes() -> u64 {
     }
 }
 
+const GEO_DATABASE_WARNING: &str = "Geo database warning";
+
 /// Starts both Collector listeners using `NETQMON_COLLECTOR_*` environment
 /// variables.
 ///
@@ -172,11 +176,12 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
         "classifier IPC configured; telemetry ingest will retry while it reconnects"
     );
     let geo_load = LocalDbProvider::load(&config.geo_directory);
+    let geo_enabled = geo_load.provider.is_enabled();
     for warning in &geo_load.warnings {
-        tracing::warn!(warning, "optional Geo database skipped");
+        tracing::warn!(enabled = geo_enabled, warning, "{GEO_DATABASE_WARNING}");
     }
     tracing::info!(
-        enabled = geo_load.provider.is_enabled(),
+        enabled = geo_enabled,
         directory = %config.geo_directory.display(),
         "Geo enrichment configured"
     );
@@ -197,6 +202,18 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
     state.license.ensure_identity().map_err(ConfigError)?;
 
     let (public_listener, internal_listener) = bind_listeners(&config).await?;
+    let ui_listener = match &config.ui_listener {
+        Some((addr, secret)) => {
+            let listener = TcpListener::bind(addr).await.map_err(|error| {
+                ConfigError(format!("failed to bind UI listener at {addr}: {error}"))
+            })?;
+            Some((listener, Arc::clone(secret)))
+        }
+        None => None,
+    };
+    if let Some((listener, _)) = &ui_listener {
+        tracing::info!(address = %listener.local_addr()?, directory = %config.ui_dist_dir.display(), "UI listener started");
+    }
 
     spawn_realtime_publisher(&state);
     #[cfg(feature = "storage-v2")]
@@ -237,9 +254,19 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
     let serving = async {
         let public = axum::serve(public_listener, public_router(state.clone()))
             .with_graceful_shutdown(shutdown.clone());
-        let internal = axum::serve(internal_listener, internal_router(state))
+        let internal_app = internal_router(state.clone());
+        let internal = axum::serve(internal_listener, internal_app.clone())
             .with_graceful_shutdown(shutdown.clone());
-        tokio::try_join!(public, internal).map(|_| ())
+        if let Some((listener, secret)) = ui_listener {
+            let ui = axum::serve(
+                listener,
+                ui::listener::router(&config.ui_dist_dir, state, secret, internal_app),
+            )
+            .with_graceful_shutdown(shutdown.clone());
+            tokio::try_join!(public, internal, ui).map(|_| ())
+        } else {
+            tokio::try_join!(public, internal).map(|_| ())
+        }
     };
     tokio::pin!(serving);
     tokio::select! {
@@ -272,10 +299,12 @@ impl StorageBackendMode {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct CollectorConfig {
     public_addr: SocketAddr,
     internal_addr: SocketAddr,
+    ui_listener: Option<(SocketAddr, Arc<str>)>,
+    ui_dist_dir: PathBuf,
     enrollment_token: String,
     database_path: PathBuf,
     storage_backend: StorageBackendMode,
@@ -339,6 +368,39 @@ impl CollectorConfig {
             "NETQMON_COLLECTOR_INTERNAL_ADDR",
             DEFAULT_INTERNAL_ADDR,
         )?;
+        let ui_raw = get_var_string(&mut get_var, "NETQMON_UI_ADDR")
+            .unwrap_or_else(|| DEFAULT_UI_ADDR.to_owned());
+        let ui_addr = if ui_raw.trim().is_empty()
+            || ["off", "disabled", "false"]
+                .iter()
+                .any(|v| ui_raw.trim().eq_ignore_ascii_case(v))
+        {
+            None
+        } else {
+            Some(ui_raw.parse::<SocketAddr>().map_err(|error| {
+                ConfigError(format!("invalid NETQMON_UI_ADDR={ui_raw:?}: {error}"))
+            })?)
+        };
+        let ui_dist_dir = get_var("NETQMON_UI_DIST_DIR")
+            .filter(|value| !value.is_empty())
+            .map_or_else(|| PathBuf::from("/app/ui"), PathBuf::from);
+        let ui_listener = if let Some(addr) = ui_addr {
+            let secret = get_var_string(&mut get_var, "NETQMON_SESSION_SECRET").ok_or_else(|| {
+                ConfigError(
+                    "NETQMON_SESSION_SECRET is required when UI listener is enabled (minimum 32 bytes)"
+                        .to_owned(),
+                )
+            })?;
+            if secret.len() < 32 {
+                return Err(ConfigError(
+                    "NETQMON_SESSION_SECRET must be at least 32 bytes when UI listener is enabled"
+                        .to_owned(),
+                ));
+            }
+            Some((addr, Arc::from(secret)))
+        } else {
+            None
+        };
         if !internal_addr.ip().is_loopback() {
             return Err(ConfigError(
                 "NETQMON_COLLECTOR_INTERNAL_ADDR must use a loopback address".to_owned(),
@@ -396,6 +458,8 @@ impl CollectorConfig {
         Ok(Self {
             public_addr,
             internal_addr,
+            ui_listener,
+            ui_dist_dir,
             enrollment_token,
             database_path,
             storage_backend,

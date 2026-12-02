@@ -45,7 +45,6 @@ export function LazyRemoteIcon({
   return (
     <span ref={rootRef} className={iconContainerClass(size)} aria-hidden="true">
       {visible ? (
-        // eslint-disable-next-line @next/next/no-img-element
         <img
           src={src}
           alt=""

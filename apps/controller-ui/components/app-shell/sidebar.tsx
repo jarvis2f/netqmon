@@ -1,9 +1,9 @@
 "use client";
 
 import React, { useEffect, useRef, useSyncExternalStore } from "react";
-import Link, { useLinkStatus } from "next/link";
-import { usePathname } from "next/navigation";
-import { useTranslations } from "next-intl";
+import { useNavigation } from "react-router";
+import { Link, usePathname } from "@/lib/navigation";
+import { useTranslations } from "use-intl";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   LayoutDashboard,
@@ -67,8 +67,10 @@ interface SidebarProps {
 const SIDEBAR_COLLAPSED_KEY = "netqmon_sidebar_collapsed";
 const SIDEBAR_CHANGE_EVENT = "netqmon-sidebar-change";
 
-function NavigationPending() {
-  const { pending } = useLinkStatus();
+function NavigationPending({ href }: { href: string }) {
+  const navigation = useNavigation();
+  const pending =
+    navigation.state !== "idle" && navigation.location?.pathname === href;
   return pending ? (
     <LoaderCircle
       aria-hidden="true"
@@ -219,7 +221,7 @@ export function Sidebar({
             {item.badge}
           </span>
         )}
-        <NavigationPending />
+        <NavigationPending href={item.href} />
       </Link>
     );
   };

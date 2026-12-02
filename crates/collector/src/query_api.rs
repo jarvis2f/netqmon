@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::path::Path as FsPath;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,7 +24,7 @@ use serde_json::{Value, json};
 use netqmon_geo::GeoProvider;
 
 use crate::CollectorState;
-use crate::geo_updater;
+use crate::geo_updater::{self, GeoUpdateError, GeoUpdateGuard};
 use crate::realtime::format_ip;
 
 const SCHEMA_VERSION: u8 = 1;
@@ -2573,14 +2574,15 @@ fn metadata_name(metadata: Option<&crate::classifier::EntityMetadata>, fallback:
 }
 
 fn api_error(status: StatusCode, code: &str, message: &str) -> Response {
+    api_error_response(status, &json!({ "code": code, "message": message }))
+}
+
+fn api_error_response(status: StatusCode, error: &Value) -> Response {
     (
         status,
         Json(json!({
             "schema_version": SCHEMA_VERSION,
-            "error": {
-                "code": code,
-                "message": message,
-            },
+            "error": error,
             "pagination": null,
         })),
     )
@@ -2698,70 +2700,91 @@ async fn post_geo_update(
     State(state): State<CollectorState>,
     body: Option<Json<GeoUpdateRequest>>,
 ) -> Response {
-    let geo_directory = {
-        let inner = state.lock();
-        inner.geo_directory.clone()
-    };
     let payload = body.map(|b| b.0).unwrap_or_default();
+    // A client disconnect must allow publication and provider reload to finish together.
+    match tokio::task::spawn_blocking(move || update_and_reload_geo(&state, payload)).await {
+        Ok(response) => response,
+        Err(error) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "geo_update_error",
+            &error.to_string(),
+        ),
+    }
+}
 
-    let update_res = tokio::task::spawn_blocking(move || {
-        let city = payload
-            .city_url
-            .or(payload.country_url)
-            .unwrap_or_else(|| geo_updater::DEFAULT_CITY_SOURCE.to_owned());
-        let asn = payload
-            .asn_url
-            .unwrap_or_else(|| geo_updater::DEFAULT_ASN_SOURCE.to_owned());
-        geo_updater::update_geo_databases_with_urls(&geo_directory, &city, &asn)
-    })
-    .await;
-
-    let (actual_directory, updated_files) = match update_res {
-        Ok(Ok((dir, files))) => (dir, files),
-        Ok(Err(error)) => {
+fn update_and_reload_geo(state: &CollectorState, payload: GeoUpdateRequest) -> Response {
+    let guard = match GeoUpdateGuard::try_acquire() {
+        Ok(guard) => guard,
+        Err(error) => {
             return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "geo_update_error",
-                &error,
-            );
-        }
-        Err(join_err) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "geo_update_error",
-                &join_err.to_string(),
+                StatusCode::CONFLICT,
+                "geo_update_in_progress",
+                &error.to_string(),
             );
         }
     };
+    let geo_directory = state.lock().geo_directory.clone();
+    let city = payload
+        .city_url
+        .or(payload.country_url)
+        .unwrap_or_else(|| geo_updater::DEFAULT_CITY_SOURCE.to_owned());
+    let asn = payload
+        .asn_url
+        .unwrap_or_else(|| geo_updater::DEFAULT_ASN_SOURCE.to_owned());
 
-    let (geo_directory, enabled) = {
-        let mut inner = state.lock();
-        inner.geo_directory = actual_directory;
-        let load = netqmon_geo::LocalDbProvider::load(&inner.geo_directory);
-        for warning in &load.warnings {
-            tracing::warn!(warning, "geo reload warning");
+    match geo_updater::update_geo_databases_with_urls(&geo_directory, &city, &asn, &guard) {
+        Ok((directory, updated_files)) => {
+            let enabled = reload_geo_provider(state, &directory);
+            let status = geo_updater::get_geo_status(&directory, enabled);
+            api_ok(json!({
+                "success": true,
+                "message": "Geo databases updated and reloaded successfully",
+                "updated_files": updated_files,
+                "status": status,
+            }))
         }
-        let enabled = load.provider.is_enabled();
-        inner.geo_provider = Arc::new(load.provider);
-        *state
-            .query_geo
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&inner.geo_provider);
-        tracing::info!(
-            enabled,
-            directory = %inner.geo_directory.display(),
-            "geo provider reloaded successfully"
-        );
-        (inner.geo_directory.clone(), enabled)
-    };
+        Err(
+            ref error @ GeoUpdateError::Partial {
+                ref directory,
+                ref updated,
+                ref failed,
+                ..
+            },
+        ) => {
+            reload_geo_provider(state, directory);
+            api_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({
+                    "code": "geo_update_error",
+                    "message": error.to_string(),
+                    "updated": updated,
+                    "failed": failed,
+                }),
+            )
+        }
+        Err(error) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "geo_update_error",
+            &error.to_string(),
+        ),
+    }
+}
 
-    let status = geo_updater::get_geo_status(&geo_directory, enabled);
-    api_ok(json!({
-        "success": true,
-        "message": "Geo databases updated and reloaded successfully",
-        "updated_files": updated_files,
-        "status": status,
-    }))
+fn reload_geo_provider(state: &CollectorState, directory: &FsPath) -> bool {
+    let mut inner = state.lock();
+    let load = netqmon_geo::LocalDbProvider::load(directory);
+    for warning in &load.warnings {
+        tracing::warn!(warning, "geo reload warning");
+    }
+    let enabled = load.provider.is_enabled();
+    inner.geo_directory = directory.to_path_buf();
+    inner.geo_provider = Arc::new(load.provider);
+    *state
+        .query_geo
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&inner.geo_provider);
+    tracing::info!(enabled, directory = %directory.display(), "geo provider reloaded successfully");
+    enabled
 }
 
 #[cfg(test)]

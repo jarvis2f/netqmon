@@ -18,7 +18,7 @@ import {
   Smartphone,
   Tv,
 } from "lucide-react";
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import { ClientDeviceIcon } from "@/components/icons/client-device-icon";
 import { useTheme } from "@/components/theme-provider";
 import { formatBitrate } from "@/lib/formatters";

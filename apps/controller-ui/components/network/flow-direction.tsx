@@ -2,7 +2,7 @@
 
 import React from "react";
 import { ArrowDown, ArrowUp, ArrowUpDown, CornerDownRight } from "lucide-react";
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import { cn } from "@/lib/utils";
 
 export type FlowDirectionType =

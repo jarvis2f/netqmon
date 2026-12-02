@@ -106,6 +106,21 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
 
+      - name: Guard controller runtime image against Node.js regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          final_stage="$(awk '/^[[:space:]]*[Ff][Rr][Oo][Mm][[:space:]]/{buf=""} {buf=buf $0 ORS} END{printf "%s", buf}' deploy/docker/Dockerfile.controller)"
+          test -n "${final_stage}"
+          if printf '%s' "${final_stage}" | grep -En '(^|[^[:alnum:]])(node|nodejs)([^[:alnum:]]|$)|server\.js|\.next|NODE_ENV'; then
+            echo "Final stage of deploy/docker/Dockerfile.controller must not reference node, server.js, .next, or NODE_ENV" >&2
+            exit 1
+          fi
+          if grep -En '(^|[^[:alnum:]])(node|nodejs)([^[:alnum:]]|$)|server\.js|\.next|NODE_ENV' deploy/docker/controller-entrypoint.sh; then
+            echo "deploy/docker/controller-entrypoint.sh must not reference node, server.js, .next, or NODE_ENV" >&2
+            exit 1
+          fi
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -197,6 +212,9 @@ jobs:
 
       - name: Test workspace
         run: cargo test --workspace
+
+      - name: Test Collector UI listener, auth, and API
+        run: cargo test --package netqmon-collector ui_
 
       - name: Check and test Collector without the local traffic backend
         run: |

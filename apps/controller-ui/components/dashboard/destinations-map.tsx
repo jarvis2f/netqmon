@@ -3,7 +3,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import { formatBytes, formatIdentifier, formatPackets } from "@/lib/formatters";
 import type { DestinationSummary } from "@/lib/network-types";
 import { CountryFlag } from "@/components/icons/country-flag";

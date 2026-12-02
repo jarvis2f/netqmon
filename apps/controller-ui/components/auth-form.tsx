@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect, useState, type FormEvent } from "react";
-import { useRouter } from "next/navigation";
-import { useTranslations } from "next-intl";
+import { useRouter, useSearchParams } from "@/lib/navigation";
+import { useTranslations } from "use-intl";
 import { motion, AnimatePresence } from "motion/react";
 import {
   ArrowRight,
@@ -20,9 +20,17 @@ import { NetworkTrafficIllustration } from "@/components/auth/network-traffic-il
 
 type AuthFormProps = { mode: "setup" | "login" };
 
+function resolveNextPath(rawNext: string | null): string {
+  if (!rawNext || !rawNext.startsWith("/") || rawNext.startsWith("//")) {
+    return "/netqmon";
+  }
+  return rawNext;
+}
+
 export function AuthForm({ mode }: AuthFormProps) {
   const t = useTranslations("auth");
   const router = useRouter();
+  const searchParams = useSearchParams();
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
@@ -57,8 +65,11 @@ export function AuthForm({ mode }: AuthFormProps) {
         setError(payload?.error?.message ?? t("errors.failed"));
         return;
       }
-      router.replace("/netqmon");
-      router.refresh();
+      const nextTarget =
+        mode === "login"
+          ? resolveNextPath(searchParams.get("next"))
+          : "/netqmon";
+      router.replace(nextTarget);
     } catch {
       setError(t("errors.serviceUnavailable"));
     } finally {

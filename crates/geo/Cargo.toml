@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-maxminddb = "0.30.3"
+maxminddb = { version = "0.30.3", features = ["mmap"] }
 serde = { version = "1.0", features = ["derive"] }
 
 [dev-dependencies]

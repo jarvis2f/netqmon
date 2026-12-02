@@ -737,7 +737,7 @@ test.describe("traffic policies", () => {
         data: { spec: { gateway_id: gatewayId } },
       });
     expect(response.status()).toBe(403);
-    expect((await response.json()).error).toBe("forbidden");
+    expect((await response.json()).error).toBe("invalid origin");
   });
 
   test("previews an application decision without changing policy state", async ({

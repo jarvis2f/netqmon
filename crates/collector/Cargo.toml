@@ -16,12 +16,16 @@ storage-v2 = ["netqmon-storage/storage-v2"]
 [dependencies]
 argon2 = "0.5.3"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
+form_urlencoded = "1.2.2"
 getrandom = "0.3.4"
+httpdate = "1.0.3"
 netqmon-classifier-client = { path = "../classifier-client" }
 netqmon-geo = { path = "../geo" }
 netqmon-protocol = { path = "../protocol" }
 netqmon-storage = { path = "../storage" }
+percent-encoding = "2.3.2"
 prost = "0.14.4"
+regex = "1.13.1"
 reqwest = { version = "0.12.24", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rusqlite = { version = "0.40.2", features = ["functions"] }
 serde = { version = "1.0.228", features = ["derive", "rc"] }
@@ -30,11 +34,14 @@ chrono = { version = "0.4.42", default-features = false, features = ["clock", "s
 chrono-tz = { version = "0.10.4", features = ["serde"] }
 uuid = { version = "1.19.0", features = ["serde", "v4"] }
 sha2 = "0.11.0"
+hmac = "0.13"
+base64 = "0.22"
 subtle = "2.6.1"
 futures-util = "0.3.34"
 moka = { version = "0.12.16", features = ["future", "sync"] }
 tokio = { version = "1.53.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-tower-http = { version = "0.7.0", features = ["limit", "timeout"] }
+tower = { version = "0.5.2", features = ["util"] }
+tower-http = { version = "0.7.0", features = ["limit", "timeout", "fs"] }
 tracing = "0.1.44"
 tracing-subscriber = "0.3.22"
 
@@ -44,7 +51,6 @@ netqmon-storage = { path = "../storage", features = ["storage-v2-test-support"] 
 serde_yaml_ng = "0.10.0"
 tempfile = "3.27.0"
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect"] }
-tower = { version = "0.5.2", features = ["util"] }
 
 [lints]
 workspace = true

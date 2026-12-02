@@ -1,7 +1,7 @@
 "use client";
 
 import { LoaderCircle } from "lucide-react";
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
 
 export default function NavigationLoading() {

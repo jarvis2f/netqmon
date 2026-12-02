@@ -1,9 +1,8 @@
 # NetQmon Controller 配置与端口说明
 
-NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 Docker 容器部署。它整合了以下三个核心进程：
-* **`netqmon-collector`**：高性能遥测数据接收引擎（支持 SQLite 与 ClickHouse 存储、nDPI 深度报文解析、GeoIP 与 MAC 厂商解析）。
+NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 Docker 容器部署。它整合了以下两个核心运行时进程：
+* **`netqmon-collector`**：高性能遥测数据接收与查询引擎（支持 SQLite 与 ClickHouse 存储、nDPI 深度报文解析、GeoIP 与 MAC 厂商解析），并内置 UI 监听器直接托管静态 `controller-ui` Web 控制台、Cookie 会话鉴权与 `/api/*` 接口。
 * **`netqmon-classifier-manager`**：分类守护进程与组件热更新管理器。
-* **`controller-ui`**：基于 Next.js 的现代化 Web 控制台与 API 网关。
 
 ---
 
@@ -13,9 +12,9 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 
 | 端口号 | 协议 | 暴露范围 | 用途说明 |
 | :--- | :--- | :--- | :--- |
-| **`3000`** | TCP (HTTP) | 公开 / 局域网 | **Web 控制台访问端口**。管理员通过浏览器访问此端口进入 NetQmon 管理界面。 |
+| **`3000`** | TCP (HTTP) | 公开 / 局域网 | **Web 控制台与鉴权 API 端口**。由 `netqmon-collector` 内置 UI 监听器直接提供（可通过 `NETQMON_UI_ADDR` 配置），管理员通过浏览器访问此端口进入 NetQmon 管理界面。 |
 | **`8090`** | TCP (HTTP/Protobuf) | 局域网 / 路由可达 | **Agent 遥测数据上报端口**。部署在 OpenWrt 路由器上的 `netqmon-agent` 通过此端口完成初始注册并持续推送流遥测 Batch。 |
-| **`8091`** | TCP (HTTP/JSON) | 仅容器内部 (`127.0.0.1`) | **内部 Collector 查询 API**。由 `controller-ui` 的 Node.js 服务端发起反向代理调用，**禁止直接暴露给公网**。 |
+| **`8091`** | TCP (HTTP/JSON) | 仅容器内部 (`127.0.0.1`) | **内部 Collector 查询 API**。供容器健康检查、内部诊断与测试脚本调用，**禁止直接暴露给公网**。 |
 | **`8123`** | TCP (HTTP) | 可选（ClickHouse Profile） | ClickHouse HTTP 查询端口（仅在使用 ClickHouse 存储模式时启用）。 |
 | **`9000`** | TCP (Native) | 可选（ClickHouse Profile） | ClickHouse TCP 原生协议端口（仅在使用 ClickHouse 存储模式时启用）。 |
 
@@ -32,7 +31,7 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 | 环境变量 | 默认值 | 必填 | 作用说明 |
 | :--- | :--- | :---: | :--- |
 | `NETQMON_COLLECTOR_ENROLLMENT_TOKEN` | `netqmon-dev-enrollment-token` | **是** | **Agent 注册令牌**。OpenWrt 路由器首次加入时需携带此令牌以换取网关密钥。生产环境必须修改为高强度随机字符串。 |
-| `NETQMON_SESSION_SECRET` | `netqmon-dev-session-secret-change-me-32` | **是** | **Web 会话加密密钥**。用于签名与加密控制台 Session Cookie，必须为至少 32 位的随机字符串（推荐 `openssl rand -base64 32` 生成）。 |
+| `NETQMON_SESSION_SECRET` | *(镜像无默认值；`docker-compose.yml` 含开发占位值)* | **是（启用 UI 监听时）** | **Web 会话签名密钥**。由 `netqmon-collector` 用于签名与校验 `netqmon_session` Cookie。启用 `NETQMON_UI_ADDR` 时必须配置且长度至少为 32 字节（推荐 `openssl rand -base64 32` 生成）；缺失或不足 32 字节时 Collector 启动阶段将 fail-closed 拒绝启动。 |
 
 ### 2.2 存储与数据库配置
 
@@ -121,9 +120,10 @@ V2 保存 `flow_sessions_days` 配置并实际生效：维护任务会把超出�
 
 | 环境变量 | 默认值 | 作用说明 |
 | :--- | :--- | :--- |
+| `NETQMON_UI_ADDR` | `0.0.0.0:3000` | 内置静态 Web 控制台、Cookie 会话鉴权与 `/api/*` 网关的监听地址与端口。设为空值（`""`）、`off`、`disabled` 或 `false`（不区分大小写）可禁用 `3000` 端口 UI 监听器（例如纯后端测试模式；禁用时不要求 `NETQMON_SESSION_SECRET`）。 |
+| `NETQMON_UI_DIST_DIR` | `/app/ui` | UI 监听器托管的静态 `controller-ui` SPA 构建产物目录（包含 `index.html` 与 `/assets/*`）。 |
 | `NETQMON_COLLECTOR_PUBLIC_ADDR` | `0.0.0.0:8090` | Collector 面向 Agent 遥测上报的监听地址与端口。 |
-| `NETQMON_COLLECTOR_INTERNAL_ADDR`| `127.0.0.1:8091` | Collector 面向内部 Web 控制台的查询服务监听地址。 |
-| `NETQMON_COLLECTOR_INTERNAL_URL` | `http://127.0.0.1:8091` | `controller-ui` 服务端反向代理访问 Collector 的目标基地址。 |
+| `NETQMON_COLLECTOR_INTERNAL_ADDR`| `127.0.0.1:8091` | Collector 内部查询服务监听地址（仅限回环地址）。 |
 
 ### 2.4 分析与解析引擎配置
 
@@ -135,6 +135,14 @@ V2 保存 `flow_sessions_days` 配置并实际生效：维护任务会把超出�
 | `NETQMON_SERVICE_BINDING_TTL_SECONDS` | `86400` | 局域网设备服务发现与端口绑定关系的缓存有效期（秒）。 |
 
 当 ASN 数据库可用时，Collector 会在遥测写入期间查询每个有效的远端 IP，并将 ASN 传给本地分类器。查询结果仅在单个遥测批次或延迟 DPI 重分类批次内去重；未命中或查询失败会保持 ASN 为空，且不会阻塞流量写入或分类。
+
+#### GeoIP 数据库运维契约
+
+* **按需 `mmap` 读取与可回收内存**。`NETQMON_COLLECTOR_GEO_DIR`（默认 `/data/geo`）中的 `*.mmdb` 离线库始终以只读 `mmap` 加载。Collector 按需读取文件页，操作系统可以回收这些页面。
+* **映射失败**。如果文件系统不支持 `mmap` 或数据库无法映射，Collector 会跳过该库并记录告警。没有 `readfile` 回退模式。
+* **手动替换必须使用 `mv`（严禁原地 `cp` 覆写）**：手动替换 `/data/geo/*.mmdb` 时，必须先将新文件写入同一文件系统（例如 `/data/geo` 同目录下的临时文件），再使用 `mv` 执行原子 `rename` 替换。**严禁**使用 `cp` 或输出重定向原地覆写正在被映射的文件，否则可能破坏已建立的映射并引发 `SIGBUS`。
+* **内置更新器与免重启更新**：容器内置的 GeoIP 更新器采用「分块下载 → 流式解压（若为 gzip）→ 临时文件 `sync_all` → `mmap` 校验 MMDB → 同目录 `rename` 原子替换 → 目录 `fsync`」流程，失败时自动清理临时文件，并在替换后直接在内存中重载数据库，更新期间不需要重启服务或容器。
+* **并发更新**：同一 Collector 进程已有 Geo 数据库更新在执行时，内置更新器会拒绝后续并发请求。
 
 ### 2.5 分类管理器与组件升级（Classifier Manager）
 

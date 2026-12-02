@@ -1,7 +1,7 @@
 "use client";
 
 import { createContext, useContext, useEffect, useState } from "react";
-import { usePathname } from "next/navigation";
+import { usePathname } from "@/lib/navigation";
 import type { ReactNode } from "react";
 import { subscribeVisibleEventSource } from "@/lib/visible-event-source";
 import type { Release } from "@/lib/releases";

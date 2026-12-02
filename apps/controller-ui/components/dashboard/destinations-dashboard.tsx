@@ -1,10 +1,8 @@
 "use client";
 
-import Link from "next/link";
-import dynamic from "next/dynamic";
-import { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
-import { useLocale, useTranslations } from "next-intl";
+import { Suspense, lazy, useEffect, useState } from "react";
+import { Link, useRouter } from "@/lib/navigation";
+import { useLocale, useTranslations } from "use-intl";
 import {
   Table as TableIcon,
   Map as MapIcon,
@@ -44,19 +42,10 @@ import type {
 const PAGE_SIZE = 50;
 const MAP_FETCH_LIMIT = 200;
 
-const DestinationsMap = dynamic(
-  () => import("./destinations-map").then((mod) => mod.DestinationsMap),
-  {
-    ssr: false,
-    loading: () => (
-      <div
-        className="flex w-full items-center justify-center rounded-xl border border-border bg-[#07131f]"
-        style={{ height: "560px", minHeight: "480px" }}
-      >
-        <Loader2 className="size-6 animate-spin text-primary" />
-      </div>
-    ),
-  },
+const DestinationsMap = lazy(() =>
+  import("./destinations-map").then((mod) => ({
+    default: mod.DestinationsMap,
+  })),
 );
 
 const RANGE_MS: Record<Exclude<TimeRangeValue, "custom" | "15m">, number> = {
@@ -455,11 +444,22 @@ export function DestinationsDashboard({
           )}
 
           {initialView === "map" ? (
-            <DestinationsMap
-              items={mapItems}
-              onSelectDestination={(ip) => updateUrl({ ip })}
-              loading={loading}
-            />
+            <Suspense
+              fallback={
+                <div
+                  className="flex w-full items-center justify-center rounded-xl border border-border bg-[#07131f]"
+                  style={{ height: "560px", minHeight: "480px" }}
+                >
+                  <Loader2 className="size-6 animate-spin text-primary" />
+                </div>
+              }
+            >
+              <DestinationsMap
+                items={mapItems}
+                onSelectDestination={(ip) => updateUrl({ ip })}
+                loading={loading}
+              />
+            </Suspense>
           ) : (
             <DataTable
               columns={columns}

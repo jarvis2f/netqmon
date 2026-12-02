@@ -11,8 +11,8 @@ import {
   Server,
   Loader2,
 } from "lucide-react";
-import { useRouter } from "next/navigation";
-import { useTranslations } from "next-intl";
+import { useRouter } from "@/lib/navigation";
+import { useTranslations } from "use-intl";
 import { useTheme } from "@/components/theme-provider";
 import { StatusBadge } from "@/components/network/status-badge";
 import { LanguageSwitcher } from "@/components/app-shell/language-switcher";

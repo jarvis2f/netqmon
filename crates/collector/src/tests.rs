@@ -22,6 +22,7 @@ use tower::ServiceExt;
 use super::*;
 
 const ENROLLMENT_TOKEN: &str = "test-enrollment-token";
+const UI_TEST_SESSION_SECRET: &str = "netqmon-collector-test-secret-32";
 
 #[test]
 fn rollup_maintenance_retries_only_transient_sqlite_lock_errors() {
@@ -139,6 +140,7 @@ mod concurrency;
 mod geo_bounded;
 #[cfg(feature = "storage-v2")]
 mod store_write;
+mod ui_listener_e2e;
 
 // Original expiration behavior, used as a differential oracle.
 fn legacy_dns_observe(cache: &mut DnsDomainCache, batch: &TelemetryBatch) {
@@ -4325,6 +4327,8 @@ async fn both_listeners_bind_and_internal_listener_is_loopback() {
     let config = CollectorConfig {
         public_addr: "127.0.0.1:0".parse().unwrap(),
         internal_addr: "127.0.0.1:0".parse().unwrap(),
+        ui_listener: None,
+        ui_dist_dir: PathBuf::from("/app/ui"),
         enrollment_token: ENROLLMENT_TOKEN.to_owned(),
         database_path: PathBuf::from(":memory:"),
         storage_backend: StorageBackendMode::V2,
@@ -4345,6 +4349,608 @@ async fn both_listeners_bind_and_internal_listener_is_loopback() {
     assert_ne!(public.local_addr().unwrap().port(), 0);
     assert!(internal.local_addr().unwrap().ip().is_loopback());
     assert_ne!(internal.local_addr().unwrap().port(), 0);
+}
+
+fn test_ui_router(dir: &Path, state: CollectorState) -> Router {
+    let internal = internal_router(state.clone());
+    ui::listener::router(dir, state, Arc::from(UI_TEST_SESSION_SECRET), internal)
+}
+
+async fn setup_ui_cookie(app: &Router) -> String {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/setup")
+                .header("host", "netqmon.test")
+                .header("origin", "http://netqmon.test")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"username":"admin","password":"test-password-123"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.headers()[axum::http::header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split_once(';')
+        .unwrap()
+        .0
+        .to_owned()
+}
+
+#[tokio::test]
+async fn ui_listener_serves_assets_and_spa_with_expected_cache_headers() {
+    use axum::http::header::CACHE_CONTROL;
+    use std::fs;
+
+    let dir = tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("assets")).unwrap();
+    fs::write(dir.path().join("index.html"), "<main>app</main>").unwrap();
+    fs::write(dir.path().join("assets/x.js"), "console.log('x')").unwrap();
+    let app = test_ui_router(dir.path(), test_state());
+
+    for uri in [
+        "/assets/x.js",
+        "/clients/123",
+        "/applications/protocol%3Atls",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let cache = response
+            .headers()
+            .get(CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        if uri == "/assets/x.js" {
+            assert_eq!(cache, "public, max-age=31536000, immutable");
+        } else {
+            assert_eq!(cache, "no-cache");
+            assert_eq!(
+                to_bytes(response.into_body(), 1024).await.unwrap(),
+                "<main>app</main>"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn ui_listener_rejects_api_and_internal_paths_as_json() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("index.html"), "index").unwrap();
+    let app = test_ui_router(dir.path(), test_state());
+    for (uri, expected) in [
+        ("/api/auth/unknown", "unknown API resource"),
+        ("/internal/health", "not_found"),
+        ("/internal/auth/status", "not_found"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            response.headers().get(CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"],
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn ui_realtime_and_releases_require_a_live_cookie() {
+    let dir = tempdir().unwrap();
+    let app = test_ui_router(dir.path(), test_state());
+    for uri in ["/api/realtime", "/api/system/releases"] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            parse_json(response).await,
+            serde_json::json!({"error": "unauthorized"})
+        );
+    }
+}
+
+#[tokio::test]
+async fn ui_realtime_forwards_sse_query_headers_and_stream_lifetime() {
+    use axum::extract::{RawQuery, State};
+    use axum::http::header::{CACHE_CONTROL, COOKIE};
+    use futures_util::StreamExt;
+
+    let (sender, _) = tokio::sync::broadcast::channel::<()>(1);
+    let internal = Router::new()
+        .route(
+            "/internal/realtime/stream",
+            get(
+                |State(sender): State<tokio::sync::broadcast::Sender<()>>,
+                 RawQuery(query): RawQuery| async move {
+                    let receiver = sender.subscribe();
+                    Sse::new(stream::unfold(
+                        (query, receiver),
+                        |(query, mut receiver)| async move {
+                            let data = if let Some(query) = query {
+                                query
+                            } else {
+                                receiver.recv().await.ok()?;
+                                "next".to_owned()
+                            };
+                            let event = Event::default().data(data);
+                            Some((Ok::<_, Infallible>(event), (None, receiver)))
+                        },
+                    ))
+                },
+            ),
+        )
+        .with_state(sender.clone());
+    let dir = tempdir().unwrap();
+    let app = ui::listener::router(
+        dir.path(),
+        test_state(),
+        Arc::from(UI_TEST_SESSION_SECRET),
+        internal,
+    );
+    let cookie = setup_ui_cookie(&app).await;
+
+    for (query, expected) in [
+        (
+            "status_only=true&summary=true&clients=true",
+            "status_only=true&summary=true&clients=true",
+        ),
+        (
+            "status_only=false&status_only=true&%73ummary=%74rue&summary=false&clients=True&extra=true",
+            "summary=true",
+        ),
+    ] {
+        let response = tokio::time::timeout(
+            Duration::from_secs(1),
+            app.clone().oneshot(
+                Request::get(format!("/api/realtime?{query}"))
+                    .header(COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("the response must not wait for the SSE stream to end")
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], "text/event-stream");
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-cache, no-transform");
+        assert_eq!(response.headers()["x-accel-buffering"], "no");
+        assert_eq!(sender.receiver_count(), 1);
+        let mut stream = response.into_body().into_data_stream();
+        assert_eq!(
+            stream.next().await.unwrap().unwrap(),
+            format!("data: {expected}\n\n")
+        );
+        assert!(stream.next().now_or_never().is_none());
+        drop(stream);
+        assert_eq!(sender.receiver_count(), 0);
+    }
+}
+
+#[tokio::test]
+#[cfg(feature = "storage-v2")]
+async fn ui_api_overview_matches_the_internal_response() {
+    use axum::http::header::{ACCEPT_LANGUAGE, CACHE_CONTROL, COOKIE};
+
+    let dir = tempdir().unwrap();
+    let state = CollectorState::open(ENROLLMENT_TOKEN, &dir.path().join("netqmon.db")).unwrap();
+    let internal = internal_router(state.clone());
+    let app = ui::listener::router(
+        dir.path(),
+        state,
+        Arc::from(UI_TEST_SESSION_SECRET),
+        internal.clone(),
+    );
+    let cookie = setup_ui_cookie(&app).await;
+    let ui = app
+        .oneshot(
+            Request::get("/api/overview?summary=true")
+                .header(COOKIE, &cookie)
+                .header(ACCEPT_LANGUAGE, "zh-CN")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let direct = internal
+        .oneshot(
+            Request::get("/internal/overview?summary=true")
+                .header(ACCEPT_LANGUAGE, "zh-CN")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ui.status(), StatusCode::OK);
+    assert_eq!(ui.status(), direct.status());
+    for name in [CONTENT_TYPE, CACHE_CONTROL] {
+        assert_eq!(ui.headers().get(&name), direct.headers().get(&name));
+    }
+    assert_eq!(parse_json(ui).await, parse_json(direct).await);
+}
+
+#[tokio::test]
+async fn ui_api_requires_a_live_cookie_and_validates_paths_and_methods() {
+    use axum::http::header::COOKIE;
+    use serde_json::json;
+
+    let dir = tempdir().unwrap();
+    let app = test_ui_router(dir.path(), test_state());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get("/api/overview")
+                .header(AUTHORIZATION, "Bearer ignored")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(parse_json(response).await, json!({"error": "unauthorized"}));
+
+    let cookie = setup_ui_cookie(&app).await;
+    for (method, uri, status, error) in [
+        (
+            "GET",
+            "/api/foo",
+            StatusCode::NOT_FOUND,
+            "unknown API resource",
+        ),
+        (
+            "GET",
+            "/api/clients/x%2Fy",
+            StatusCode::NOT_FOUND,
+            "unknown API resource",
+        ),
+        (
+            "GET",
+            "/api/applications/protocol:",
+            StatusCode::NOT_FOUND,
+            "unknown API resource",
+        ),
+        (
+            "GET",
+            "/api/clients/protocol:tls",
+            StatusCode::NOT_FOUND,
+            "unknown API resource",
+        ),
+        (
+            "PATCH",
+            "/api/clients/x",
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method not allowed",
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{method} {uri}");
+        assert_eq!(parse_json(response).await, json!({"error": error}));
+    }
+
+    for uri in [
+        "/api/applications/protocol:tls",
+        "/api/applications/protocol%3Atls",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("{uri}?limit=0"))
+                    .header(COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // Only the internal query handler checks the page size.
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+    }
+}
+
+async fn ui_policy_spec(state: &CollectorState) -> serde_json::Value {
+    let gateway = enroll_agent(&public_router(state.clone())).await;
+    state
+        .lock()
+        .storage
+        .sqlite_connection()
+        .unwrap()
+        .execute(
+            "INSERT INTO devices(gateway_id, mac, display_name, hostname, first_seen, last_seen)
+             VALUES (?1, X'AABBCCDDEEFF', 'Laptop', 'laptop', 0, 0)",
+            [&gateway.gateway_id],
+        )
+        .unwrap();
+    serde_json::json!({
+        "schema_version": 1,
+        "gateway_id": gateway.gateway_id,
+        "name": "Test policy",
+        "description": "",
+        "enabled": false,
+        "priority": 500,
+        "selectors": {
+            "clients": ["aa:bb:cc:dd:ee:ff"],
+            "applications": [],
+            "categories": [],
+            "min_application_confidence": 0.85
+        },
+        "network": { "scope": "internet", "direction": "both" },
+        "action": { "type": "block", "download_bps": null, "upload_bps": null },
+        "schedule": null
+    })
+}
+
+#[tokio::test]
+async fn ui_api_policy_writes_check_origin_and_forward_preconditions() {
+    use axum::http::header::{COOKIE, IF_MATCH};
+    use serde_json::json;
+
+    let dir = tempdir().unwrap();
+    let state = test_state();
+    let spec = ui_policy_spec(&state).await;
+    let app = test_ui_router(dir.path(), state);
+    let cookie = setup_ui_cookie(&app).await;
+    let write = |method, uri: &str, origin: &str| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "netqmon.test")
+            .header("origin", origin)
+            .header(COOKIE, &cookie)
+            .header(AUTHORIZATION, "Bearer browser-supplied-token")
+    };
+    let response = app
+        .clone()
+        .oneshot(
+            write("POST", "/api/policies", "http://other.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        parse_json(response).await,
+        json!({"error": "invalid origin"})
+    );
+
+    let create = || write("POST", "/api/policies", "http://netqmon.test");
+    let response = app
+        .clone()
+        .oneshot(create().body(Body::from(spec.to_string())).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
+
+    let response = app
+        .clone()
+        .oneshot(
+            create()
+                .header(IF_MATCH, r#""rev:0""#)
+                .body(Body::from(spec.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let created = parse_json(response).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["data"]["policy"]["id"].as_str().unwrap();
+    let path = format!("/api/policies/{id}");
+    let response = app
+        .clone()
+        .oneshot(
+            write("PUT", &path, "http://netqmon.test")
+                .header(IF_MATCH, r#""rev:1""#)
+                .header("x-expected-policy-version", "1")
+                .body(Body::from(spec.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = app
+        .oneshot(
+            write("DELETE", &path, "http://netqmon.test")
+                .header(IF_MATCH, r#""rev:1""#)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(
+        to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn ui_auth_session_lifecycle() {
+    use axum::http::header::{COOKIE, SET_COOKIE};
+    use serde_json::json;
+
+    let dir = tempdir().unwrap();
+    let app = test_ui_router(dir.path(), test_state());
+    let status = Request::get("/api/auth/status")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(status).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        parse_json(response).await,
+        json!({"schema_version": 1, "data": {"setup_required": true}})
+    );
+
+    let me = Request::get("/api/auth/me").body(Body::empty()).unwrap();
+    let response = app.clone().oneshot(me).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(parse_json(response).await, json!({"error": "unauthorized"}));
+
+    let mut user = None;
+    let mut login_cookie = String::new();
+    for (path, protocol) in [("setup", "http"), ("login", "https")] {
+        let request = Request::post(format!("/api/auth/{path}"))
+            .header("host", "netqmon.test")
+            .header("origin", format!("{protocol}://netqmon.test"))
+            .header("x-forwarded-proto", protocol)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"username":"admin","password":"test-password-123"}"#,
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let set_cookie = response.headers()[SET_COOKIE].to_str().unwrap().to_owned();
+        println!("{path} Set-Cookie: {set_cookie}");
+        let (cookie, attributes) = set_cookie.split_once("; ").unwrap();
+        let signed = cookie.strip_prefix("netqmon_session=").unwrap();
+        let payload = ui::session::open(signed, UI_TEST_SESSION_SECRET, unix_time_ms()).unwrap();
+        let expires = httpdate::fmt_http_date(
+            std::time::UNIX_EPOCH + Duration::from_millis(payload.expires_at_ms),
+        );
+        assert_eq!(
+            attributes,
+            format!(
+                "HttpOnly; SameSite=Lax; Path=/; Expires={expires}; Priority=High{}",
+                if protocol == "https" { "; Secure" } else { "" }
+            )
+        );
+        let expected_user = json!({"id": payload.user_id, "username": "admin"});
+        assert_eq!(
+            parse_json(response).await,
+            json!({"schema_version": 1, "data": {"user": expected_user}})
+        );
+        if let Some(setup_user) = &user {
+            assert_eq!(&expected_user, setup_user);
+            login_cookie = cookie.to_owned();
+        }
+        user = Some(expected_user);
+    }
+
+    let authenticated_get = |uri| {
+        Request::get(uri)
+            .header(COOKIE, format!("other=ignored; {login_cookie}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = app
+        .clone()
+        .oneshot(authenticated_get("/api/auth/me"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[axum::http::header::CACHE_CONTROL],
+        "no-store"
+    );
+    assert_eq!(parse_json(response).await, json!({"user": user.unwrap()}));
+
+    let logout = Request::post("/api/auth/logout")
+        .header("host", "netqmon.test")
+        .header("origin", "http://netqmon.test")
+        .header(COOKIE, &login_cookie)
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(logout).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let clear_cookie = response.headers()[SET_COOKIE].to_str().unwrap();
+    assert_eq!(clear_cookie, ui::auth::CLEAR_SESSION_COOKIE);
+    println!("logout Set-Cookie: {clear_cookie}");
+    assert!(
+        to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for uri in ["/api/auth/me", "/api/overview"] {
+        let response = app.clone().oneshot(authenticated_get(uri)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(parse_json(response).await, json!({"error": "unauthorized"}));
+    }
+}
+
+#[tokio::test]
+async fn ui_auth_rejects_cross_origin_before_reading_credentials() {
+    let dir = tempdir().unwrap();
+    let app = test_ui_router(dir.path(), test_state());
+    for path in ["setup", "login", "logout"] {
+        let request = Request::post(format!("/api/auth/{path}"))
+            .header("host", "netqmon.test")
+            .header("origin", "https://other.test")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(
+            parse_json(response).await,
+            serde_json::json!({"error": "invalid origin"})
+        );
+    }
+}
+
+#[test]
+fn ui_configuration_parses_defaults_disable_and_fail_closed() {
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+
+    fn config(pairs: &[(&str, &str)]) -> Result<CollectorConfig, ConfigError> {
+        let mut values = HashMap::from([(
+            "NETQMON_COLLECTOR_ENROLLMENT_TOKEN".to_owned(),
+            OsString::from(ENROLLMENT_TOKEN),
+        )]);
+        for (key, value) in pairs {
+            values.insert((*key).to_owned(), OsString::from(value));
+        }
+        CollectorConfig::from_env_with(|key| values.get(key).cloned())
+    }
+
+    let defaults = config(&[("NETQMON_SESSION_SECRET", UI_TEST_SESSION_SECRET)]).unwrap();
+    let (addr, secret) = defaults.ui_listener.unwrap();
+    assert_eq!(addr, "0.0.0.0:3000".parse().unwrap());
+    assert_eq!(&*secret, UI_TEST_SESSION_SECRET);
+    assert_eq!(defaults.ui_dist_dir, PathBuf::from("/app/ui"));
+
+    for disabled in ["off", "disabled", "false", ""] {
+        let parsed = config(&[("NETQMON_UI_ADDR", disabled)]).unwrap();
+        assert!(parsed.ui_listener.is_none(), "{disabled:?}");
+    }
+    assert!(config(&[("NETQMON_UI_ADDR", "not-an-address")]).is_err());
+    assert!(matches!(config(&[]), Err(error) if error.0.contains("NETQMON_SESSION_SECRET")));
+    assert!(matches!(
+        config(&[("NETQMON_SESSION_SECRET", "short")]),
+        Err(error) if error.0.contains("at least 32 bytes")
+    ));
 }
 
 #[test]
@@ -4841,6 +5447,69 @@ async fn auth_status_reports_setup_required_initially() {
     let json = parse_json(response).await;
     assert_eq!(json["schema_version"], 1);
     assert_eq!(json["data"]["setup_required"], true);
+}
+
+#[tokio::test]
+async fn auth_http_rejections_keep_status_and_body_bytes() {
+    let router = internal_router(test_state());
+    for path in ["/internal/auth/setup", "/internal/auth/login"] {
+        for (content_type, body, expected_status, expected_body) in [
+            (
+                None,
+                "{}",
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Expected request with `Content-Type: application/json`",
+            ),
+            (
+                Some("application/json"),
+                "{",
+                StatusCode::BAD_REQUEST,
+                "Failed to parse the request body as JSON: EOF while parsing an object at line 1 column 1",
+            ),
+            (
+                Some("application/json"),
+                "{}",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Failed to deserialize the JSON body into the target type: missing field `username` at line 1 column 2",
+            ),
+        ] {
+            let mut request = Request::builder().method("POST").uri(path);
+            if let Some(content_type) = content_type {
+                request = request.header(CONTENT_TYPE, content_type);
+            }
+            let response = router
+                .clone()
+                .oneshot(request.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected_status, "{path}");
+            let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+            assert_eq!(body.as_ref(), expected_body.as_bytes(), "{path}");
+        }
+    }
+
+    for (request, expected_status, expected_body) in [
+        (
+            auth_login_request("", ""),
+            StatusCode::UNAUTHORIZED,
+            r#"{"error":{"code":"invalid_login","message":"invalid username or password"},"schema_version":1}"#,
+        ),
+        (
+            auth_verify_request("invalid-token"),
+            StatusCode::UNAUTHORIZED,
+            r#"{"error":{"code":"unauthorized","message":"a valid session is required"},"schema_version":1}"#,
+        ),
+        (
+            auth_logout_request("invalid-token"),
+            StatusCode::NO_CONTENT,
+            "",
+        ),
+    ] {
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected_status);
+        let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+        assert_eq!(body.as_ref(), expected_body.as_bytes());
+    }
 }
 
 #[tokio::test]
@@ -5370,17 +6039,18 @@ async fn settings_geo_endpoints() {
     );
 }
 
-#[tokio::test]
-async fn settings_geo_update_endpoint_handles_error() {
-    let state = test_state();
-    let router = internal_router(state);
-
-    let body = serde_json::json!({
+fn invalid_geo_update_sources() -> serde_json::Value {
+    serde_json::json!({
         "city_url": "ftp://example.invalid/invalid-city.mmdb",
         "asn_url": "ftp://example.invalid/invalid-asn.mmdb",
-    });
+    })
+}
 
-    let response = router
+async fn post_geo_update_for_test(
+    state: CollectorState,
+    body: serde_json::Value,
+) -> axum::response::Response {
+    internal_router(state)
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -5390,10 +6060,122 @@ async fn settings_geo_update_endpoint_handles_error() {
                 .unwrap(),
         )
         .await
-        .unwrap();
+        .unwrap()
+}
+
+#[tokio::test]
+async fn settings_geo_update_endpoint_handles_error() {
+    let _test_guard = geo_updater::tests::GEO_UPDATE_TEST_LOCK.lock().await;
+    let directory = tempdir().unwrap();
+    let state = test_state();
+    state.lock().geo_directory = directory.path().to_path_buf();
+    let original_provider = Arc::clone(&state.lock().geo_provider);
+    let response = post_geo_update_for_test(state.clone(), invalid_geo_update_sources()).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let json = parse_json(response).await;
     assert_eq!(json["error"]["code"], "geo_update_error");
+    assert!(json["error"].get("updated").is_none());
+    assert!(json["error"].get("failed").is_none());
+    assert!(
+        std::fs::read_dir(directory.path())
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    assert!(Arc::ptr_eq(&original_provider, &state.lock().geo_provider));
+}
+
+#[tokio::test]
+async fn settings_geo_update_endpoint_returns_conflict_while_update_is_running() {
+    let _test_guard = geo_updater::tests::GEO_UPDATE_TEST_LOCK.lock().await;
+    let (entered, locked) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let running_update = tokio::task::spawn_blocking(move || {
+        let _guard = geo_updater::GeoUpdateGuard::try_acquire().unwrap();
+        entered.send(()).unwrap();
+        let _ = wait.recv();
+    });
+    locked.await.unwrap();
+
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        post_geo_update_for_test(test_state(), invalid_geo_update_sources()),
+    )
+    .await;
+    drop(release);
+    running_update.await.unwrap();
+
+    let response = response.expect("concurrent request must finish while the lock is held");
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let json = parse_json(response).await;
+    assert_eq!(
+        json["error"],
+        serde_json::json!({
+            "code": "geo_update_in_progress",
+            "message": "Geo database update already in progress",
+        })
+    );
+}
+
+#[tokio::test]
+async fn settings_geo_update_endpoint_reloads_city_when_asn_fails() {
+    use geo_updater::{ASN_FILENAME, CITY_FILENAME, tests::build_minimal_valid_mmdb};
+
+    let _test_guard = geo_updater::tests::GEO_UPDATE_TEST_LOCK.lock().await;
+    let directory = tempdir().unwrap();
+    let city_path = directory.path().join(CITY_FILENAME);
+    std::fs::write(&city_path, build_minimal_valid_mmdb("Seattle")).unwrap();
+    let state = test_state();
+    let original: Arc<dyn GeoProvider> =
+        Arc::new(netqmon_geo::LocalDbProvider::load(directory.path()).provider);
+    {
+        let mut inner = state.lock();
+        inner.geo_directory = directory.path().to_path_buf();
+        inner.geo_provider = Arc::clone(&original);
+        *state.query_geo.write().unwrap() = Arc::clone(&original);
+    }
+    let lookup_city = |provider: &dyn GeoProvider| {
+        provider
+            .lookup("8.8.8.8".parse().unwrap())
+            .unwrap()
+            .unwrap()
+            .city
+            .unwrap()
+    };
+    assert_eq!(lookup_city(original.as_ref()), "Seattle");
+
+    let new_city = build_minimal_valid_mmdb("New York");
+    let served_city = new_city.clone();
+    let fixture = Router::new()
+        .route("/city.mmdb", get(move || async move { served_city }))
+        .route("/asn.mmdb", get(|| async { StatusCode::NOT_FOUND }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+    let response = post_geo_update_for_test(
+        state.clone(),
+        serde_json::json!({
+            "city_url": format!("http://{address}/city.mmdb"),
+            "asn_url": format!("http://{address}/asn.mmdb"),
+        }),
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let json = parse_json(response).await;
+    assert_eq!(json["error"]["code"], "geo_update_error");
+    assert_eq!(json["error"]["updated"], serde_json::json!([CITY_FILENAME]));
+    assert_eq!(json["error"]["failed"], ASN_FILENAME);
+    assert!(json["error"]["message"].as_str().unwrap().contains("404"));
+    assert_eq!(std::fs::read(&city_path).unwrap(), new_city);
+    assert!(!directory.path().join(ASN_FILENAME).exists());
+    assert_eq!(lookup_city(original.as_ref()), "Seattle");
+    assert_eq!(lookup_city(state.lock().geo_provider.as_ref()), "New York");
+    assert_eq!(
+        lookup_city(state.query_geo.read().unwrap().as_ref()),
+        "New York"
+    );
 }
 
 #[tokio::test]

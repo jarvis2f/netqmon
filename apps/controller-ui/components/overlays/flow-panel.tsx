@@ -1,6 +1,6 @@
 "use client";
 
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import { PropertyRow, SidePanel } from "@/components/overlays/side-panel";
 import { StatusBadge } from "@/components/network/status-badge";
 import {

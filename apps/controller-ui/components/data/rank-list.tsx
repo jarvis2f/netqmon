@@ -1,9 +1,9 @@
 "use client";
 
 import React from "react";
-import Link from "next/link";
+import { Link } from "@/lib/navigation";
 import { ChevronRight } from "lucide-react";
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import { formatBytes, formatBitrate, formatPercent } from "@/lib/formatters";
 import { Card } from "@/components/ui/card";
 import { cn } from "@/lib/utils";

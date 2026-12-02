@@ -1,7 +1,7 @@
 "use client";
 
 import { ArrowUpRight, Check } from "lucide-react";
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import { useGatewayStatus } from "@/components/app-shell/gateway-status-provider";
 import { compareVersions, latestRelease } from "@/lib/releases";
 

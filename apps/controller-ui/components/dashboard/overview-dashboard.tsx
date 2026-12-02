@@ -1,10 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
+import { useRouter } from "@/lib/navigation";
 import { subscribeVisibleEventSource } from "@/lib/visible-event-source";
 import { Activity, ArrowDown, ArrowUp, CircleAlert, Users } from "lucide-react";
-import { useLocale, useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
 import { MetricCard } from "@/components/data/metric-card";
 import { RankList, type RankItem } from "@/components/data/rank-list";

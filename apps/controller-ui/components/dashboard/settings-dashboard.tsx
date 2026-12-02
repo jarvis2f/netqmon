@@ -27,7 +27,7 @@ import {
   Network,
   KeyRound,
 } from "lucide-react";
-import { useTranslations, useFormatter } from "next-intl";
+import { useTranslations, useFormatter } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
 import { LanguageSwitcher } from "@/components/app-shell/language-switcher";
 import {

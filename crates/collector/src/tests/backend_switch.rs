@@ -20,10 +20,16 @@ const START_MS: u64 = 1_700_000_000_000;
 const DAY_MS: u64 = 86_400_000;
 
 fn config_from_pairs(pairs: &[(&str, &str)]) -> Result<CollectorConfig, ConfigError> {
-    let mut map: HashMap<String, OsString> = HashMap::from([(
-        "NETQMON_COLLECTOR_ENROLLMENT_TOKEN".to_owned(),
-        OsString::from(ENROLLMENT_TOKEN),
-    )]);
+    let mut map: HashMap<String, OsString> = HashMap::from([
+        (
+            "NETQMON_COLLECTOR_ENROLLMENT_TOKEN".to_owned(),
+            OsString::from(ENROLLMENT_TOKEN),
+        ),
+        (
+            "NETQMON_SESSION_SECRET".to_owned(),
+            OsString::from(UI_TEST_SESSION_SECRET),
+        ),
+    ]);
     for (key, value) in pairs {
         map.insert((*key).to_owned(), OsString::from(value));
     }
