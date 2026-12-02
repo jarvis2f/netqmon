@@ -272,8 +272,12 @@ jobs:
           readelf -A dist/netqmon-agent_mipsel32r2
           readelf -d dist/netqmon-agent_mipsel32r2 || true
 
-          # Check static linkage and architecture
-          file dist/netqmon-agent_mipsel32r2 | grep -q "statically linked"
+          # Check static linkage and architecture. mipsel links as static-pie,
+          # so prove it has no dynamic loader (INTERP) and no shared-library
+          # dependencies (NEEDED) instead of matching `file` wording.
+          file dist/netqmon-agent_mipsel32r2
+          ! readelf -l dist/netqmon-agent_mipsel32r2 | grep -q INTERP
+          ! readelf -d dist/netqmon-agent_mipsel32r2 | grep -q NEEDED
           readelf -h dist/netqmon-agent_mipsel32r2 | grep -q "MIPS"
           readelf -A dist/netqmon-agent_mipsel32r2 | grep -i "soft float"
 
