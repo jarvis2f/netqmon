@@ -23,7 +23,16 @@ use tokio::process::{Child, Command};
 const DEFAULT_COMPONENT_ROOT: &str = "/data/components/classifierd";
 const DEFAULT_SOCKET: &str = "/run/netqmon/classifierd.sock";
 const DEFAULT_COMPONENT_API_URL: &str = "https://netqmon.com";
-const DEFAULT_UPDATE_CHANNEL: &str = "stable";
+/// Pre-release builds (version contains `-`, e.g. `1.2.0-beta.1`) default to the
+/// beta component channel so they can obtain a matching classifierd; stable
+/// builds stay on stable. An explicit `NETQMON_CLASSIFIER_UPDATE_CHANNEL` wins.
+fn default_update_channel() -> &'static str {
+    if env!("CARGO_PKG_VERSION").contains('-') {
+        "beta"
+    } else {
+        "stable"
+    }
+}
 const DEFAULT_UPDATE_SECONDS: u64 = 5 * 60;
 const DEFAULT_TRUSTED_KEY_ID: &str = "production-classifier-component";
 const DEFAULT_TRUSTED_KEY_VERSION: u32 = 1;
@@ -284,7 +293,7 @@ impl Config {
         Ok(Self {
             api_url,
             channel: env::var("NETQMON_CLASSIFIER_UPDATE_CHANNEL")
-                .unwrap_or_else(|_| DEFAULT_UPDATE_CHANNEL.into()),
+                .unwrap_or_else(|_| default_update_channel().into()),
             root: env::var_os("NETQMON_CLASSIFIER_COMPONENT_DIR")
                 .map_or_else(|| PathBuf::from(DEFAULT_COMPONENT_ROOT), PathBuf::from),
             socket: env::var_os("NETQMON_CLASSIFIER_SOCKET")

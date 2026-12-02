@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// The version understood by both ends of this IPC protocol.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 1;
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const LEGACY_FRAME_BYTES: usize = 1024 * 1024;
 
@@ -1051,8 +1051,8 @@ impl ClassifierClient {
             let request = ClientRequest::Handshake {
                 request_id: handshake_id.clone(),
                 handshake: Handshake {
-                    min_protocol_version: 2,
-                    max_protocol_version: 2,
+                    min_protocol_version: PROTOCOL_VERSION,
+                    max_protocol_version: PROTOCOL_VERSION,
                     capabilities: vec![
                         "classify_batch_v2".into(),
                         "match_flow_samples_batch_v1".into(),
@@ -1462,13 +1462,13 @@ mod tests {
     }
 
     #[test]
-    fn v2_protocol_version_and_handshake_round_trip() {
-        assert_eq!(PROTOCOL_VERSION, 2);
+    fn protocol_version_and_handshake_round_trip() {
+        assert_eq!(PROTOCOL_VERSION, 1);
         let request = ClientRequest::Handshake {
             request_id: "handshake-1".into(),
             handshake: Handshake {
-                min_protocol_version: 2,
-                max_protocol_version: 2,
+                min_protocol_version: PROTOCOL_VERSION,
+                max_protocol_version: PROTOCOL_VERSION,
                 capabilities: vec!["classify_batch_v2".into()],
                 max_frame_bytes: 4 * 1024 * 1024,
             },
@@ -1641,7 +1641,7 @@ mod tests {
     }
 
     #[test]
-    fn handshake_negotiates_v2_and_frame_limit() {
+    fn handshake_negotiates_frame_limit() {
         let tempdir = tempfile::tempdir().unwrap();
         let socket_path = tempdir.path().join("classifier.sock");
         let listener = UnixListener::bind(&socket_path).unwrap();
@@ -1657,8 +1657,8 @@ mod tests {
                 panic!("expected handshake");
             };
             let handshake = Handshake {
-                min_protocol_version: 2,
-                max_protocol_version: 2,
+                min_protocol_version: PROTOCOL_VERSION,
+                max_protocol_version: PROTOCOL_VERSION,
                 capabilities: vec!["classify_batch_v2".into()],
                 max_frame_bytes: MAX_FRAME_BYTES,
             };
@@ -1693,7 +1693,7 @@ mod tests {
                 })
                 .is_ok()
         );
-        assert_eq!(client.negotiated_protocol_version(), 2);
+        assert_eq!(client.negotiated_protocol_version(), PROTOCOL_VERSION);
         assert_eq!(client.negotiated_max_frame_bytes(), MAX_FRAME_BYTES);
         server.join().unwrap();
     }
@@ -1714,8 +1714,8 @@ mod tests {
                 panic!("expected handshake");
             };
             let handshake = Handshake {
-                min_protocol_version: 2,
-                max_protocol_version: 2,
+                min_protocol_version: PROTOCOL_VERSION,
+                max_protocol_version: PROTOCOL_VERSION,
                 capabilities: vec![],
                 max_frame_bytes: MAX_FRAME_BYTES,
             };
@@ -1902,8 +1902,8 @@ mod tests {
             ClientRequest::Handshake { request_id, .. } => ServerResponse::Handshake {
                 request_id,
                 handshake: Handshake {
-                    min_protocol_version: 2,
-                    max_protocol_version: 2,
+                    min_protocol_version: PROTOCOL_VERSION,
+                    max_protocol_version: PROTOCOL_VERSION,
                     capabilities: vec!["classify_batch_v2".into()],
                     max_frame_bytes: MAX_FRAME_BYTES,
                 },
