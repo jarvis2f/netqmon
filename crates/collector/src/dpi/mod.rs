@@ -1324,7 +1324,6 @@ pub fn native_available() -> bool {
 
 #[cfg(test)]
 impl SamplingService {
-    #[cfg(feature = "storage-v2")]
     pub(crate) fn seed_for_test(
         &self,
         batch: &TelemetryBatch,

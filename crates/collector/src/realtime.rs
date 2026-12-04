@@ -96,13 +96,13 @@ pub(crate) struct TopologySummarySnapshot {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct ActiveFlowSnapshot {
-    pub(crate) id: String,
+    pub(crate) id: Arc<str>,
     pub(crate) client_ip: String,
     pub(crate) client_port: u32,
     pub(crate) remote_ip: String,
     pub(crate) remote_port: u32,
     pub(crate) protocol: u32,
-    pub(crate) lifecycle: String,
+    pub(crate) lifecycle: &'static str,
     pub(crate) application: String,
     pub(crate) category: String,
     pub(crate) domain: Option<String>,
@@ -111,9 +111,9 @@ pub(crate) struct ActiveFlowSnapshot {
     pub(crate) download_bytes: u64,
     pub(crate) packets: u64,
     pub(crate) last_seen: u64,
-    pub(crate) scope: String,
-    pub(crate) path_type: String,
-    pub(crate) nat: String,
+    pub(crate) scope: &'static str,
+    pub(crate) path_type: &'static str,
+    pub(crate) nat: &'static str,
     pub(crate) source_segment: String,
     pub(crate) destination_segment: String,
 }
@@ -143,7 +143,7 @@ impl RealtimeSnapshot {
         let mut counts: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
         for flow in &self.active_flows {
             let scopes = counts.entry(&flow.client_ip).or_default();
-            *scopes.entry(&flow.scope).or_default() += 1;
+            *scopes.entry(flow.scope).or_default() += 1;
             *scopes.entry("all").or_default() += 1;
         }
         let mut summary =
@@ -273,10 +273,10 @@ pub(crate) struct RealtimeEngine {
     last_publication: Option<tokio::time::Instant>,
     #[cfg(test)]
     snapshot_rebuilds: usize,
-    active_flows: HashMap<String, Arc<ActiveFlowSnapshot>>,
-    flow_order: BTreeSet<(std::cmp::Reverse<u64>, String)>,
-    recent_clients: HashMap<String, (Throughput, u64)>,
-    client_order: BTreeSet<(u64, String)>,
+    active_flows: HashMap<Arc<str>, Arc<ActiveFlowSnapshot>>,
+    flow_order: BTreeSet<(std::cmp::Reverse<u64>, Arc<str>)>,
+    recent_clients: HashMap<Arc<str>, (Throughput, u64)>,
+    client_order: BTreeSet<(u64, Arc<str>)>,
     last_update_at: Option<u64>,
     sender: broadcast::Sender<RealtimeEvent>,
 }
@@ -341,13 +341,21 @@ impl RealtimeEngine {
         ) = self.apply_flow_deltas(batch, attributions, observed_at);
 
         for (client_id, rate) in batch_clients {
+            let client_key = if let Some((existing_key, _)) =
+                self.recent_clients.get_key_value(client_id.as_str())
+            {
+                Arc::clone(existing_key)
+            } else {
+                Arc::from(client_id)
+            };
             if let Some((_, previous)) = self
                 .recent_clients
-                .insert(client_id.clone(), (rate, received_at))
+                .insert(Arc::clone(&client_key), (rate, received_at))
             {
-                self.client_order.remove(&(previous, client_id.clone()));
+                self.client_order
+                    .remove(&(previous, Arc::clone(&client_key)));
             }
-            self.client_order.insert((received_at, client_id));
+            self.client_order.insert((received_at, client_key));
         }
         while self.client_order.first().is_some_and(|(last_seen, _)| {
             received_at.saturating_sub(*last_seen) > ACTIVE_CLIENT_WINDOW_MS
@@ -475,7 +483,7 @@ impl RealtimeEngine {
                     } else {
                         Throughput::default()
                     };
-                (id.clone(), rate)
+                (id.as_ref().to_owned(), rate)
             })
             .collect();
         snapshot.active_flows = self
@@ -591,70 +599,82 @@ impl RealtimeEngine {
         attribution: &FlowAttribution,
         client_ip: String,
     ) {
-        let id = flow_id(flow);
-        if let Some(previous) = self.active_flows.get(&id) {
-            self.flow_order
-                .remove(&(std::cmp::Reverse(previous.last_seen), id.clone()));
+        let id_raw = flow_id(flow);
+        if let Some(previous) = self.active_flows.get(id_raw.as_str()) {
+            self.flow_order.remove(&(
+                std::cmp::Reverse(previous.last_seen),
+                Arc::clone(&previous.id),
+            ));
         }
         match FlowLifecycle::try_from(flow.lifecycle) {
             Ok(FlowLifecycle::Ended) => {
-                self.active_flows.remove(&id);
+                self.active_flows.remove(id_raw.as_str());
                 return;
             }
             Ok(FlowLifecycle::Active | FlowLifecycle::Idle) => {}
             _ => {
-                if let Some(previous) = self.active_flows.get(&id) {
-                    self.flow_order
-                        .insert((std::cmp::Reverse(previous.last_seen), id));
+                if let Some(previous) = self.active_flows.get(id_raw.as_str()) {
+                    self.flow_order.insert((
+                        std::cmp::Reverse(previous.last_seen),
+                        Arc::clone(&previous.id),
+                    ));
                 }
                 return;
             }
         }
-        let current = self.active_flows.entry(id.clone()).or_insert_with(|| {
-            Arc::new(ActiveFlowSnapshot {
-                id: id.clone(),
+        let key_for_order = if let Some(current) = self.active_flows.get_mut(id_raw.as_str()) {
+            let current = Arc::make_mut(current);
+            current.lifecycle = lifecycle_name(flow.lifecycle);
+            current.upload_bytes = current.upload_bytes.saturating_add(flow.upload_bytes);
+            current.download_bytes = current.download_bytes.saturating_add(flow.download_bytes);
+            current.packets = current.packets.saturating_add(flow.packets);
+            current.last_seen = current.last_seen.max(flow.last_seen_unix_ms);
+            current.scope = scope_name(flow.scope);
+            current.path_type = path_name(flow.path_type);
+            current.nat = nat_name(flow.nat);
+            current.source_segment.clone_from(&flow.source_segment);
+            current
+                .destination_segment
+                .clone_from(&flow.destination_segment);
+            if attribution.confidence.total_cmp(&current.confidence) != Ordering::Less {
+                current.application.clone_from(&attribution.application_id);
+                current.category.clone_from(&attribution.category_id);
+                current.domain.clone_from(&attribution.domain);
+                current.confidence = attribution.confidence;
+            }
+            (
+                std::cmp::Reverse(current.last_seen),
+                Arc::clone(&current.id),
+            )
+        } else {
+            let id: Arc<str> = Arc::from(id_raw);
+            let last_seen = flow.last_seen_unix_ms;
+            let snapshot = Arc::new(ActiveFlowSnapshot {
+                id: Arc::clone(&id),
                 client_ip,
                 client_port: flow.client_port,
                 remote_ip: format_ip(&flow.remote_ip),
                 remote_port: flow.remote_port,
                 protocol: flow.protocol,
-                lifecycle: lifecycle_name(flow.lifecycle).to_owned(),
+                lifecycle: lifecycle_name(flow.lifecycle),
                 application: attribution.application_id.clone(),
                 category: attribution.category_id.clone(),
                 domain: attribution.domain.clone(),
                 confidence: attribution.confidence,
-                upload_bytes: 0,
-                download_bytes: 0,
-                packets: 0,
-                last_seen: flow.last_seen_unix_ms,
-                scope: scope_name(flow.scope).to_owned(),
-                path_type: path_name(flow.path_type).to_owned(),
-                nat: nat_name(flow.nat).to_owned(),
+                upload_bytes: flow.upload_bytes,
+                download_bytes: flow.download_bytes,
+                packets: flow.packets,
+                last_seen,
+                scope: scope_name(flow.scope),
+                path_type: path_name(flow.path_type),
+                nat: nat_name(flow.nat),
                 source_segment: flow.source_segment.clone(),
                 destination_segment: flow.destination_segment.clone(),
-            })
-        });
-        let current = Arc::make_mut(current);
-        lifecycle_name(flow.lifecycle).clone_into(&mut current.lifecycle);
-        current.upload_bytes = current.upload_bytes.saturating_add(flow.upload_bytes);
-        current.download_bytes = current.download_bytes.saturating_add(flow.download_bytes);
-        current.packets = current.packets.saturating_add(flow.packets);
-        current.last_seen = current.last_seen.max(flow.last_seen_unix_ms);
-        scope_name(flow.scope).clone_into(&mut current.scope);
-        path_name(flow.path_type).clone_into(&mut current.path_type);
-        nat_name(flow.nat).clone_into(&mut current.nat);
-        current.source_segment.clone_from(&flow.source_segment);
-        current
-            .destination_segment
-            .clone_from(&flow.destination_segment);
-        if attribution.confidence.total_cmp(&current.confidence) != Ordering::Less {
-            current.application.clone_from(&attribution.application_id);
-            current.category.clone_from(&attribution.category_id);
-            current.domain.clone_from(&attribution.domain);
-            current.confidence = attribution.confidence;
-        }
-        self.flow_order
-            .insert((std::cmp::Reverse(current.last_seen), id));
+            });
+            self.active_flows.insert(Arc::clone(&id), snapshot);
+            (std::cmp::Reverse(last_seen), id)
+        };
+        self.flow_order.insert(key_for_order);
     }
 
     fn publish_batch_events(

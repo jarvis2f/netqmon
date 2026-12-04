@@ -1,20 +1,31 @@
-//! Adapt the V2 journal and its retained tiers to the oracle's observations.
+//! Adapt the traffic journal and its retained tiers to the oracle's observations.
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::net::IpAddr;
 
-use netqmon_protocol::v1::{DeviceObservation, DnsObservation, FlowDelta, TelemetryBatch};
+use netqmon_protocol::v1::{
+    DeviceObservation, DnsObservation, FlowDelta, FlowScope, TelemetryBatch,
+};
 use netqmon_storage::engine::{
     DeviceId, DictionaryKind, Tier, TimeWindow, TrafficEngine, TrafficFact, TrafficRetention,
+};
+use netqmon_storage::query::{
+    Dimension, MAX_PAGE_END, MAX_PAGE_ROWS, QueryEngine, QueryError, QueryLimits, QueryPlan,
+    RollupProjection, chart_bucket_ms as resolve_chart_bucket_ms,
 };
 use netqmon_storage::{FlowAttribution, PersistDisposition};
 use tempfile::TempDir;
 
-use crate::harness::{Counters, FlowSessionRow, OracleHarness};
+use crate::harness::{
+    ChartPointObservation, Counters, EndpointWindowObservation, FlowSessionRow, OracleHarness,
+    RoutingQueryObservation, TierSliceObservation,
+};
 use crate::model::{CanonicalBatch, CanonicalFlowDelta, EvidenceAttribution, OracleEvent};
 
 pub struct EquivalenceHarness {
     backend: Option<TrafficEngine>,
+    query_engine: QueryEngine,
     dir: TempDir,
     dispositions: Vec<(String, u64, PersistDisposition)>,
 }
@@ -25,12 +36,18 @@ const ALL: TimeWindow = TimeWindow {
 };
 
 impl EquivalenceHarness {
-    fn backend(&self) -> &TrafficEngine {
-        self.backend.as_ref().expect("V2 backend is open")
+    pub(super) fn backend(&self) -> &TrafficEngine {
+        self.backend.as_ref().expect("traffic engine is open")
+    }
+
+    pub(super) fn query_engine(&self) -> &QueryEngine {
+        &self.query_engine
     }
 
     fn facts(&self, window: TimeWindow) -> Vec<TrafficFact> {
-        self.backend().query_window(window).expect("query V2 facts")
+        self.backend()
+            .query_window(window)
+            .expect("query traffic facts")
     }
 
     fn tier_facts(&self, tier: Tier, window: TimeWindow) -> impl Iterator<Item = TrafficFact> {
@@ -42,7 +59,7 @@ impl EquivalenceHarness {
     fn label(&self, kind: DictionaryKind, id: u64) -> &str {
         self.backend()
             .resolve(kind, id)
-            .expect("resolve V2 dictionary ID")
+            .expect("resolve traffic dictionary ID")
     }
 }
 
@@ -50,10 +67,12 @@ impl OracleHarness for EquivalenceHarness {
     const EXCLUSIVE_TIERS: bool = true;
 
     fn new(_use_disk: bool) -> Self {
-        // Every V2 append uses a journal, including fixtures that run SQLite in memory.
-        let dir = tempfile::tempdir().expect("create V2 tempdir");
+        // Every traffic append uses a journal, including fixtures that run SQLite in memory.
+        let dir = tempfile::tempdir().expect("create traffic tempdir");
         Self {
-            backend: Some(TrafficEngine::open(dir.path()).expect("open V2 backend")),
+            backend: Some(TrafficEngine::open(dir.path()).expect("open traffic engine")),
+            query_engine: QueryEngine::new(QueryLimits::default())
+                .expect("open traffic query engine"),
             dir,
             dispositions: Vec::new(),
         }
@@ -63,10 +82,10 @@ impl OracleHarness for EquivalenceHarness {
         match event {
             OracleEvent::IngestBatch(batch) => {
                 let (wire, attrs) = to_wire_batch(batch);
-                let backend = self.backend.as_mut().expect("V2 backend is open");
+                let backend = self.backend.as_mut().expect("traffic engine is open");
                 let disposition = backend
                     .append_batch(&wire, &attrs, batch.received_at)
-                    .expect("append V2 batch");
+                    .expect("append traffic batch");
                 self.dispositions
                     .push((batch.boot_id.clone(), batch.sequence, disposition));
             }
@@ -78,27 +97,29 @@ impl OracleHarness for EquivalenceHarness {
             } => {
                 self.backend
                     .as_mut()
-                    .expect("V2 backend is open")
+                    .expect("traffic engine is open")
                     .reclassify_flow(
                         gateway_id,
                         &to_wire_flow(flow),
                         &to_wire_attr(attribution),
                         *received_at,
                     )
-                    .expect("reclassify V2 flow");
+                    .expect("reclassify traffic flow");
             }
             OracleEvent::SimulateCrashRestart => {
                 drop(self.backend.take());
                 self.backend =
-                    Some(TrafficEngine::open(self.dir.path()).expect("replay V2 journal"));
+                    Some(TrafficEngine::open(self.dir.path()).expect("replay traffic journal"));
             }
-            // SQLite maintains materialized copies on this event. V2 advances
+            // SQLite maintains materialized copies on this event. The traffic engine advances
             // exclusive ownership when the fixture supplies a retention policy.
-            OracleEvent::RollUpHourAndDay { .. } => self.backend().flush().expect("flush V2"),
+            OracleEvent::RollUpHourAndDay { .. } => {
+                self.backend().flush().expect("flush the traffic journal")
+            }
             OracleEvent::RunRetention { now_ms, policy } => self
                 .backend
                 .as_mut()
-                .expect("V2 backend is open")
+                .expect("traffic engine is open")
                 .maintain_traffic(
                     *now_ms,
                     TrafficRetention {
@@ -107,7 +128,7 @@ impl OracleHarness for EquivalenceHarness {
                         day_days: policy.day_days,
                     },
                 )
-                .expect("publish V2 retention"),
+                .expect("publish traffic retention"),
         }
     }
 
@@ -132,7 +153,7 @@ impl OracleHarness for EquivalenceHarness {
 
     fn sum_flow_sessions(&self) -> Counters {
         let mut totals = Counters::default();
-        for fact in self.backend().sessions().expect("read V2 sessions") {
+        for fact in self.backend().sessions().expect("read traffic sessions") {
             totals.upload_bytes += i128::from(fact.upload_bytes);
             totals.download_bytes += i128::from(fact.download_bytes);
             totals.packets += i128::from(fact.packets);
@@ -146,7 +167,7 @@ impl OracleHarness for EquivalenceHarness {
         i128::from(
             self.backend()
                 .unique_session_count(ALL)
-                .expect("count V2 sessions"),
+                .expect("count traffic sessions"),
         )
     }
 
@@ -154,7 +175,7 @@ impl OracleHarness for EquivalenceHarness {
         let mut rows = self
             .backend()
             .sessions()
-            .expect("read V2 sessions")
+            .expect("read traffic sessions")
             .map(|fact| FlowSessionRow {
                 id: format!("{:?}", fact.key),
                 started_at: i64::try_from(fact.key.started_at_ms).unwrap(),
@@ -258,7 +279,7 @@ impl OracleHarness for EquivalenceHarness {
     fn session_bytes_by_last_seen(&self, from: u64, to: u64) -> i128 {
         self.backend()
             .sessions()
-            .expect("read V2 sessions")
+            .expect("read traffic sessions")
             .filter(|fact| (from..to).contains(&fact.last_seen_at_ms))
             .map(|fact| i128::from(fact.upload_bytes) + i128::from(fact.download_bytes))
             .sum()
@@ -286,6 +307,256 @@ impl OracleHarness for EquivalenceHarness {
             unknown as f64 / total as f64
         }
     }
+
+    fn observe_endpoint_windows(
+        &self,
+        from: u64,
+        to: u64,
+        internet_only: bool,
+    ) -> EndpointWindowObservation {
+        let win = window(from, to);
+        let scope = internet_only.then_some(FlowScope::Internet);
+        let dest_page = self
+            .query_engine
+            .execute_rollup_page(
+                self.backend(),
+                QueryPlan {
+                    window: win,
+                    tier: None,
+                    dimension: Dimension::Destination,
+                    limit: MAX_PAGE_ROWS,
+                    offset: 0,
+                },
+                RollupProjection {
+                    scope,
+                    ..RollupProjection::default()
+                },
+            )
+            .expect("query destination rollup page");
+        assert!(
+            dest_page.total <= u64::from(MAX_PAGE_ROWS),
+            "test fixture exceeded single page"
+        );
+        let destination_bytes = dest_page
+            .rows
+            .iter()
+            .map(|row| {
+                i128::from(row.traffic.upload_bytes) + i128::from(row.traffic.download_bytes)
+            })
+            .sum();
+
+        let geo_rollup = self
+            .query_engine
+            .execute_rollup(
+                self.backend(),
+                QueryPlan {
+                    window: win,
+                    tier: None,
+                    dimension: Dimension::Destination,
+                    limit: MAX_PAGE_END,
+                    offset: 0,
+                },
+                RollupProjection {
+                    scope,
+                    ..RollupProjection::default()
+                },
+            )
+            .expect("query geo destination rollup");
+        let geo_bytes = geo_rollup
+            .rows
+            .iter()
+            .map(|row| {
+                i128::from(row.traffic.upload_bytes) + i128::from(row.traffic.download_bytes)
+            })
+            .sum();
+
+        let traffic_rollup = self
+            .query_engine
+            .execute_rollup(
+                self.backend(),
+                QueryPlan {
+                    window: win,
+                    tier: None,
+                    dimension: Dimension::Total,
+                    limit: MAX_PAGE_END,
+                    offset: 0,
+                },
+                RollupProjection {
+                    scope,
+                    chart_bucket_ms: Some(i64::from(Tier::Minute.bucket_ms())),
+                    ..RollupProjection::default()
+                },
+            )
+            .expect("query traffic rollup");
+        let traffic_bytes = traffic_rollup
+            .rows
+            .iter()
+            .map(|row| {
+                i128::from(row.traffic.upload_bytes) + i128::from(row.traffic.download_bytes)
+            })
+            .sum();
+
+        let (insight_minute_bytes, insight_minute_rows, insight_rejected_reversed) =
+            match self.backend().insight_window(win.from_ms, win.to_ms) {
+                Ok(insight) => {
+                    let bytes = insight
+                        .rows
+                        .iter()
+                        .map(|row| i128::from(row.counts.upload) + i128::from(row.counts.download))
+                        .sum();
+                    (bytes, insight.rows.len(), false)
+                }
+                Err(error)
+                    if error.kind() == ErrorKind::InvalidData
+                        && error.to_string().contains("invalid insight window") =>
+                {
+                    (0, 0, true)
+                }
+                Err(error) => panic!("query insight window: {error}"),
+            };
+
+        let budget = self.query_engine.session_scan_budget();
+        let mut insight_session_bytes = 0_i128;
+        let mut insight_session_rows = 0_usize;
+        for record in self
+            .backend()
+            .window_session_records(&budget, from, to)
+            .expect("query insight window sessions")
+        {
+            let record = record.expect("read insight session record");
+            if internet_only && record.fact.scope != FlowScope::Internet {
+                continue;
+            }
+            insight_session_bytes +=
+                i128::from(record.fact.upload_bytes) + i128::from(record.fact.download_bytes);
+            insight_session_rows += 1;
+        }
+
+        EndpointWindowObservation {
+            destination_bytes,
+            destination_total_groups: dest_page.total,
+            geo_bytes,
+            traffic_bytes,
+            traffic_point_count: traffic_rollup.rows.len(),
+            insight_minute_bytes,
+            insight_minute_rows,
+            insight_session_bytes,
+            insight_session_rows,
+            insight_rejected_reversed,
+        }
+    }
+
+    fn observe_tier_routing(
+        &self,
+        from: u64,
+        to: u64,
+        chart_bucket_ms: i64,
+        max_strict_tier: Option<i32>,
+    ) -> RoutingQueryObservation {
+        let win = window(from, to);
+        let rollup = self
+            .query_engine
+            .execute_rollup(
+                self.backend(),
+                QueryPlan {
+                    window: win,
+                    tier: None,
+                    dimension: Dimension::Total,
+                    limit: MAX_PAGE_END,
+                    offset: 0,
+                },
+                RollupProjection {
+                    chart_bucket_ms: Some(chart_bucket_ms),
+                    ..RollupProjection::default()
+                },
+            )
+            .expect("query routed rollup");
+
+        let effective_chart_bucket_ms =
+            resolve_chart_bucket_ms(chart_bucket_ms, &rollup.pruning.tiers);
+        let tiers = rollup
+            .pruning
+            .tiers
+            .iter()
+            .map(|slice| TierSliceObservation {
+                bucket_ms: slice.tier.bucket_ms(),
+                from_ms: slice.window.from_ms,
+                to_ms: slice.window.to_ms,
+            })
+            .collect();
+
+        let mut points = rollup
+            .rows
+            .into_iter()
+            .map(|row| ChartPointObservation {
+                chart_start_ms: row.chart_start_ms,
+                upload_bytes: row.traffic.upload_bytes,
+                download_bytes: row.traffic.download_bytes,
+            })
+            .collect::<Vec<_>>();
+        points.sort_unstable_by_key(|point| point.chart_start_ms);
+
+        let strict_unaligned_rejected = win.from_ms < win.to_ms
+            && matches!(
+                self.query_engine.execute(
+                    self.backend(),
+                    QueryPlan {
+                        window: TimeWindow {
+                            from_ms: win.from_ms + 1,
+                            to_ms: win.to_ms,
+                        },
+                        tier: None,
+                        dimension: Dimension::Total,
+                        limit: 100,
+                        offset: 0,
+                    },
+                ),
+                Err(QueryError::InvalidPlan(_))
+            );
+
+        let strict_finer_tier_rejected = max_strict_tier.is_some_and(|max_ms| {
+            let max_tier = match max_ms {
+                60_000 => Tier::Minute,
+                3_600_000 => Tier::Hour,
+                86_400_000 => Tier::Day,
+                other => panic!("unsupported tier bucket_ms {other}"),
+            };
+            matches!(
+                self.query_engine.execute(
+                    self.backend(),
+                    QueryPlan {
+                        window: win,
+                        tier: Some(max_tier),
+                        dimension: Dimension::Total,
+                        limit: 100,
+                        offset: 0,
+                    },
+                ),
+                Err(QueryError::InvalidPlan(_))
+            )
+        });
+
+        let routed_slice_tiers = match self.backend().query_routed(win, Tier::Day) {
+            Ok(slices) => slices
+                .into_iter()
+                .map(|slice| {
+                    let sum = slice.facts.iter().map(bytes).sum();
+                    (slice.tier.bucket_ms(), sum)
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+
+        RoutingQueryObservation {
+            tiers,
+            selected_parts: rollup.pruning.selected_parts,
+            effective_chart_bucket_ms,
+            points,
+            strict_unaligned_rejected,
+            strict_finer_tier_rejected,
+            routed_slice_tiers,
+        }
+    }
 }
 
 fn table_tier(table: &str) -> Tier {
@@ -293,7 +564,7 @@ fn table_tier(table: &str) -> Tier {
         Some("minute") => Tier::Minute,
         Some("hour") => Tier::Hour,
         Some("day") => Tier::Day,
-        _ => panic!("unavailable V2 projection for {table}"),
+        _ => panic!("unavailable traffic projection for {table}"),
     }
 }
 
@@ -410,7 +681,7 @@ fn to_wire_attr(a: &EvidenceAttribution) -> FlowAttribution {
 }
 
 #[test]
-fn v2_counts_unique_sessions_across_buckets_and_tuple_reuse() {
+fn traffic_counts_unique_sessions_across_buckets_and_tuple_reuse() {
     use crate::fixtures::{
         f1_short_flows_and_zero_byte_lifecycle, f2_long_flow_across_correction_window,
         f3_high_rate_five_tuple_port_reuse,
@@ -453,7 +724,7 @@ fn v2_counts_unique_sessions_across_buckets_and_tuple_reuse() {
             let actual = harness
                 .backend()
                 .unique_session_count(window)
-                .expect("count V2 sessions");
+                .expect("count traffic sessions");
             println!(
                 "{} {window:?} unique sessions: expected={expected}, actual={actual}",
                 scenario.id
@@ -464,7 +735,7 @@ fn v2_counts_unique_sessions_across_buckets_and_tuple_reuse() {
 }
 
 #[test]
-fn v2_rebuild_preserves_corrected_facts_and_sessions() {
+fn traffic_rebuild_preserves_corrected_facts_and_sessions() {
     use crate::fixtures::{
         f2_long_flow_across_correction_window, f9_late_evidence_and_cross_retention_transfer,
     };
@@ -499,7 +770,7 @@ fn v2_rebuild_preserves_corrected_facts_and_sessions() {
             let mut sessions = harness
                 .backend()
                 .sessions()
-                .expect("read V2 sessions")
+                .expect("read traffic sessions")
                 .cloned()
                 .collect::<Vec<_>>();
             sessions.sort_unstable_by_key(|session| session.key.started_at_ms);

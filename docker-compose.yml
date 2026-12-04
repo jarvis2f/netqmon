@@ -6,7 +6,7 @@ services:
       dockerfile: deploy/docker/Dockerfile.controller
     image: ${NETQMON_CONTROLLER_IMAGE:-ghcr.io/jarvis2f/netqmon:latest}
     environment:
-      - NETQMON_STORAGE_BACKEND=${NETQMON_STORAGE_BACKEND:-v2}
+      - NETQMON_STORAGE_BACKEND=${NETQMON_STORAGE_BACKEND:-local}
       - NETQMON_COLLECTOR_DATABASE_PATH=/data/netqmon.db
       - NETQMON_COLLECTOR_MAC_DATASET_PATH=/data/mac-prefixes.json
       - NETQMON_COLLECTOR_ENROLLMENT_TOKEN=${NETQMON_COLLECTOR_ENROLLMENT_TOKEN:-netqmon-dev-enrollment-token}

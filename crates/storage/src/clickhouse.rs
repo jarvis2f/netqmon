@@ -12,7 +12,6 @@
     clippy::unreadable_literal
 )]
 
-#[cfg(any(test, feature = "storage-v2"))]
 pub mod traffic_store;
 
 use std::collections::{HashMap, HashSet};

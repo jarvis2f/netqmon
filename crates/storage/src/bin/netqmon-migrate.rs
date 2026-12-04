@@ -1,8 +1,8 @@
-//! `netqmon-migrate`: import V1 control-plane metadata into a fresh V2 SQLite database.
+//! `netqmon-migrate`: import legacy control-plane metadata into a fresh SQLite database.
 //!
 //! Usage:
 //! ```text
-//! netqmon-migrate --from <v1.db> --to <v2.db> [--dry-run] [--merge] [--skip-orphans]
+//! netqmon-migrate --from <legacy.db> --to <control.db> [--dry-run] [--merge] [--skip-orphans]
 //!                 [--without-evidence] [--json] [--help]
 //! ```
 
@@ -15,14 +15,14 @@ use netqmon_storage::control_plane_import::{
 };
 
 const USAGE: &str = "\
-netqmon-migrate - import V1 control-plane metadata into a V2 database
+netqmon-migrate - import legacy control-plane metadata into a new SQLite database
 
 Usage:
-  netqmon-migrate --from <v1.db> --to <v2.db> [OPTIONS]
+  netqmon-migrate --from <legacy.db> --to <control.db> [OPTIONS]
 
 Options:
-  --from <v1.db>       Legacy V1 SQLite database to read (opened read-only).
-  --to <v2.db>         Target V2 SQLite database; must be a new path unless --merge.
+  --from <legacy.db>  Legacy SQLite database to read (opened read-only).
+  --to <control.db>   Target control-plane SQLite database; must be a new path unless --merge.
   --dry-run            Copy and report statistics, then roll back; writes nothing.
   --merge              Append into a target that already contains rows.
   --skip-orphans       Skip rows whose foreign-key parent is missing in the source.
@@ -31,8 +31,8 @@ Options:
   --help, -h           Show this help.
 
 The source must be checkpointed: stop all writers and run
-  sqlite3 <v1.db> \"PRAGMA wal_checkpoint(TRUNCATE);\"
-before importing. Nothing is migrated automatically at V2 startup.
+  sqlite3 <legacy.db> \"PRAGMA wal_checkpoint(TRUNCATE);\"
+before importing. Run this import before starting the upgraded Collector.
 ";
 
 const NOT_MIGRATED: &str = "Not migrated: traffic_* / flow_* / flow_rollup_* tables, dns_observations, ingest_batches, auth_sessions.";
@@ -115,8 +115,8 @@ fn parse_args(arguments: &[String]) -> Result<Parsed, String> {
         index += 1;
     }
 
-    let from = from.ok_or_else(|| "missing required --from <v1.db>".to_owned())?;
-    let to = to.ok_or_else(|| "missing required --to <v2.db>".to_owned())?;
+    let from = from.ok_or_else(|| "missing required --from <legacy.db>".to_owned())?;
+    let to = to.ok_or_else(|| "missing required --to <control.db>".to_owned())?;
 
     Ok(Parsed::Run(Cli {
         from,

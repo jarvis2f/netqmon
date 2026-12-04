@@ -1,14 +1,11 @@
-#[cfg(feature = "storage-v2")]
 use rusqlite::Connection;
 use serde_json::json;
 
 use crate::realtime::{GatewayHealthSnapshot, RealtimeSnapshot};
 
-#[cfg(feature = "storage-v2")]
 use super::model::to_u64;
 use super::model::{Insight, InsightSeverity, InsightWindow, to_i64};
 
-#[cfg(feature = "storage-v2")]
 pub(crate) fn query_capture_insights(
     connection: &Connection,
     snapshot: &RealtimeSnapshot,

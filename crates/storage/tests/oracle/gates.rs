@@ -15,8 +15,9 @@ use crate::fixtures::{
 };
 use crate::harness::OracleHarness;
 use crate::model::{
-    BASE_ALIGNED_MS, DAY_MS, HOUR_MS, MINUTE_MS, OracleEvent, OracleMismatch, OracleModel,
-    OracleRetentionPolicy, OracleScenario, ScopeKind,
+    BASE_ALIGNED_MS, CanonicalBatch, CanonicalFlowDelta, DAY_MS, DirectionKind,
+    EvidenceAttribution, HOUR_MS, LifecycleKind, MINUTE_MS, OracleEvent, OracleMismatch,
+    OracleModel, OracleRetentionPolicy, OracleScenario, ScopeKind,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -416,7 +417,7 @@ pub fn check_hg3_post_retention_replay_dedup<H: OracleHarness>() -> GateCheckRep
                 "post_retention_replay_dedup",
                 format!("minute=0B, retained={expected}B, Duplicate, +0B"),
                 summary.clone(),
-                "V2 traffic retention and journal-backed dedup",
+                "traffic retention and journal-backed dedup",
             )]
         };
         return GateCheckReport {
@@ -704,7 +705,7 @@ pub fn check_hg6_sqlite_tier_rollup_conservation<H: OracleHarness>() -> GateChec
                     tables[owner],
                     format!("{expected:?}"),
                     format!("{bytes:?}"),
-                    "V2 exclusive tier conservation",
+                    "Exclusive tier conservation",
                 ));
             }
             observed.push(bytes);
@@ -798,7 +799,7 @@ pub fn check_hg6_historical_read_after_minute_retention<H: OracleHarness>() -> G
         {
             mismatches.push(mismatch("HG-6", f9.name, "query_total_traffic.historical_hour_routing",
                 format!("retained hour={expected}B, routed={expected}B, recent minute={expected_minute}B"),
-                summary.clone(), "V2 hour routing after minute retention"));
+                summary.clone(), "Hour routing after minute retention"));
         }
     } else if hour_table_bytes > 0 && queried_bytes != hour_table_bytes {
         mismatches.push(mismatch(
@@ -822,6 +823,378 @@ pub fn check_hg6_historical_read_after_minute_retention<H: OracleHarness>() -> G
         fixture: f9.name,
         status,
         summary,
+        mismatches,
+    }
+}
+
+/// HG-6 (Part C): Rust columnar routing across HotMinute, ColdMinute, Hour, and Day
+/// tiers plus 5-minute `chart_bucket_ms` alignment and transition clipping (F2+F9+4-tier).
+#[must_use]
+pub fn check_hg6_rust_parquet_1m_5m_1h_1d_routing<H: OracleHarness>() -> GateCheckReport {
+    let mut mismatches = Vec::new();
+    let five_min = i64::try_from(5 * MINUTE_MS).unwrap();
+    let minute_ms = i32::try_from(MINUTE_MS).unwrap();
+    let hour_ms = i32::try_from(HOUR_MS).unwrap();
+    let day_ms = i32::try_from(DAY_MS).unwrap();
+
+    // 1) F2: 95m flow routes through 19x 5m buckets -> 2x 1h buckets -> 1x 1d bucket.
+    let f2 = f2_long_flow_across_correction_window();
+    let (oracle_f2, mut harness_f2) = run_scenario::<H>(&f2);
+    let exp_f2 = oracle_f2.total_counters().total_bytes() as i128;
+    let f2_end = BASE_ALIGNED_MS + 95 * MINUTE_MS;
+
+    let f2_min = harness_f2.observe_tier_routing(BASE_ALIGNED_MS, f2_end, five_min, None);
+    let f2_min_bytes: i128 = f2_min.points.iter().map(|p| p.total_bytes()).sum();
+    if f2_min.tiers.iter().map(|t| t.bucket_ms).collect::<Vec<_>>() != vec![minute_ms]
+        || f2_min.effective_chart_bucket_ms != five_min
+        || f2_min.points.len() != 19
+        || f2_min
+            .points
+            .iter()
+            .any(|p| p.chart_start_ms % five_min != 0 || p.total_bytes() != 50_000)
+        || f2_min_bytes != exp_f2
+    {
+        mismatches.push(mismatch(
+            "HG-6",
+            f2.name,
+            "f2_minute_5m_chart_buckets",
+            format!("tiers=[1m], chart_bucket=5m, 19x50000B={exp_f2}B"),
+            format!("{f2_min:?}"),
+            "5m chart_bucket_ms alignment in Minute tier",
+        ));
+    }
+
+    let f2_policy = OracleRetentionPolicy {
+        minute_days: 1,
+        hour_days: 2,
+        ..OracleRetentionPolicy::default()
+    };
+    harness_f2.apply_event(&OracleEvent::RunRetention {
+        now_ms: BASE_ALIGNED_MS + DAY_MS + 2 * HOUR_MS,
+        policy: f2_policy,
+    });
+    let f2_hour =
+        harness_f2.observe_tier_routing(BASE_ALIGNED_MS, f2_end, five_min, Some(minute_ms));
+    let f2_hour_bytes: i128 = f2_hour.points.iter().map(|p| p.total_bytes()).sum();
+    if f2_hour
+        .tiers
+        .iter()
+        .map(|t| t.bucket_ms)
+        .collect::<Vec<_>>()
+        != vec![hour_ms]
+        || f2_hour.selected_parts == 0
+        || f2_hour.effective_chart_bucket_ms != i64::from(hour_ms)
+        || f2_hour.points.len() != 2
+        || f2_hour.points[0].total_bytes() != 600_000
+        || f2_hour.points[1].total_bytes() != 350_000
+        || f2_hour_bytes != exp_f2
+        || !f2_hour.strict_unaligned_rejected
+        || !f2_hour.strict_finer_tier_rejected
+    {
+        mismatches.push(mismatch(
+            "HG-6",
+            f2.name,
+            "f2_hour_5m_snap_and_alignment",
+            format!("tiers=[1h], selected_parts>0, chart_bucket=1h, 600k+350k={exp_f2}B"),
+            format!("{f2_hour:?}"),
+            "Hour tier routing, 5m->1h chart snap, and strict unaligned rejection",
+        ));
+    }
+
+    harness_f2.apply_event(&OracleEvent::RunRetention {
+        now_ms: BASE_ALIGNED_MS + 3 * DAY_MS,
+        policy: f2_policy,
+    });
+    let f2_day = harness_f2.observe_tier_routing(BASE_ALIGNED_MS, f2_end, five_min, Some(hour_ms));
+    let f2_day_bytes: i128 = f2_day.points.iter().map(|p| p.total_bytes()).sum();
+    if f2_day.tiers.iter().map(|t| t.bucket_ms).collect::<Vec<_>>() != vec![day_ms]
+        || f2_day.selected_parts == 0
+        || f2_day.effective_chart_bucket_ms != i64::from(day_ms)
+        || f2_day.points.len() != 1
+        || f2_day_bytes != exp_f2
+        || !f2_day.strict_unaligned_rejected
+        || !f2_day.strict_finer_tier_rejected
+    {
+        mismatches.push(mismatch(
+            "HG-6",
+            f2.name,
+            "f2_day_5m_snap_and_alignment",
+            format!("tiers=[1d], selected_parts>0, chart_bucket=1d, total={exp_f2}B"),
+            format!("{f2_day:?}"),
+            "Day tier routing and 5m->1d chart snap",
+        ));
+    }
+
+    // 2) F9: mixed Hour + Minute routing across 2-day-old and recent buckets.
+    let f9 = f9_late_evidence_and_cross_retention_transfer();
+    let (oracle_f9, harness_f9) = run_scenario::<H>(&f9);
+    let exp_f9 = oracle_f9.total_counters().total_bytes() as i128;
+    let f9_from = BASE_ALIGNED_MS + 8 * DAY_MS;
+    let f9_to = BASE_ALIGNED_MS + 10 * DAY_MS + 5 * MINUTE_MS;
+    let f9_mixed = harness_f9.observe_tier_routing(f9_from, f9_to, five_min, None);
+    let f9_bytes: i128 = f9_mixed.points.iter().map(|p| p.total_bytes()).sum();
+    if f9_mixed
+        .tiers
+        .iter()
+        .map(|t| t.bucket_ms)
+        .collect::<Vec<_>>()
+        != vec![hour_ms, minute_ms]
+        || f9_mixed.effective_chart_bucket_ms != i64::from(hour_ms)
+        || f9_mixed.selected_parts == 0
+        || f9_bytes != exp_f9
+    {
+        mismatches.push(mismatch(
+            "HG-6",
+            f9.name,
+            "f9_mixed_hour_minute_routing",
+            format!("tiers=[1h, 1m], chart_bucket=1h, total={exp_f9}B"),
+            format!("{f9_mixed:?}"),
+            "Mixed Hour + Minute routing and chart_bucket coarsening",
+        ));
+    }
+
+    // 3) 4-tier scenario: Day + Hour + ColdMinute (Parquet) + HotMinute (HotAggregator)
+    // with 5m chart alignment and Hour->Minute transition clipping.
+    let t0 = BASE_ALIGNED_MS;
+    let hot_from = t0 + 3 * DAY_MS - 2 * HOUR_MS;
+    let four_tier_points = [
+        (t0 + HOUR_MS, 10_000_u64),
+        (t0 + DAY_MS + 2 * HOUR_MS, 20_000),
+        (t0 + 2 * DAY_MS + MINUTE_MS, 15_000),
+        (hot_from - 10 * MINUTE_MS, 30_000),
+        (hot_from - 7 * MINUTE_MS, 31_000),
+        (hot_from - 3 * MINUTE_MS, 32_000),
+        (hot_from, 40_000),
+        (hot_from + 4 * MINUTE_MS, 41_000),
+        (hot_from + 6 * MINUTE_MS, 42_000),
+    ];
+    let mut events: Vec<OracleEvent> = four_tier_points
+        .iter()
+        .enumerate()
+        .map(|(idx, &(ts, bytes))| {
+            let seq = u64::try_from(idx + 1).unwrap();
+            OracleEvent::IngestBatch(CanonicalBatch {
+                gateway_id: "gw-1".to_owned(),
+                boot_id: "boot-4tier".to_owned(),
+                sequence: seq,
+                sent_at: ts,
+                received_at: ts + 10,
+                flows: vec![CanonicalFlowDelta {
+                    ip_version: 4,
+                    protocol: 6,
+                    client_ip: vec![10, 0, 10, 2],
+                    client_port: 45_000 + u32::try_from(idx).unwrap(),
+                    remote_ip: vec![198, 51, 100, 10],
+                    remote_port: 443,
+                    direction: DirectionKind::Upload,
+                    scope: ScopeKind::Internet,
+                    upload_bytes: bytes,
+                    download_bytes: 0,
+                    packets: 2,
+                    first_seen_unix_ms: ts,
+                    last_seen_unix_ms: ts + 1_000,
+                    lifecycle: LifecycleKind::Ended,
+                    client_mac: vec![0x02, 0x11, 0x22, 0x33, 0x44, 0x91],
+                    policy_flow_id: format!("pf-4t-{seq}"),
+                    attribution: EvidenceAttribution::default(),
+                }],
+                devices: Vec::new(),
+                dns: Vec::new(),
+            })
+        })
+        .collect();
+    events.push(OracleEvent::RunRetention {
+        now_ms: t0 + 3 * DAY_MS,
+        policy: OracleRetentionPolicy {
+            minute_days: 1,
+            hour_days: 2,
+            day_days: 0,
+            ..OracleRetentionPolicy::default()
+        },
+    });
+    let four_tier_scenario = OracleScenario {
+        id: "HG6-4T",
+        name: "four_tier_day_hour_coldmin_hotmin",
+        description: "Day + Hour + ColdMinute + HotMinute routing with 5m chart alignment",
+        use_disk_storage: true,
+        events,
+    };
+    let (oracle_4t, harness_4t) = run_scenario::<H>(&four_tier_scenario);
+    let exp_4t = oracle_4t.total_counters().total_bytes() as i128;
+
+    // ColdMinute only: [hot_from - 10m, hot_from) -> selected_parts > 0, 2x 5m buckets.
+    let cold_min =
+        harness_4t.observe_tier_routing(hot_from - 10 * MINUTE_MS, hot_from, five_min, None);
+    let cold_pairs: Vec<(i64, i128)> = cold_min
+        .points
+        .iter()
+        .map(|p| (p.chart_start_ms, p.total_bytes()))
+        .collect();
+    let exp_cold_pairs = vec![
+        (
+            i64::try_from(hot_from - 10 * MINUTE_MS).unwrap(),
+            61_000_i128,
+        ),
+        (
+            i64::try_from(hot_from - 5 * MINUTE_MS).unwrap(),
+            32_000_i128,
+        ),
+    ];
+    if cold_min
+        .tiers
+        .iter()
+        .map(|t| t.bucket_ms)
+        .collect::<Vec<_>>()
+        != vec![minute_ms]
+        || cold_min.selected_parts == 0
+        || cold_min.effective_chart_bucket_ms != five_min
+        || cold_pairs != exp_cold_pairs
+    {
+        mismatches.push(mismatch(
+            "HG-6",
+            four_tier_scenario.name,
+            "cold_minute_5m_routing",
+            format!("tiers=[1m], selected_parts>0, pairs={exp_cold_pairs:?}"),
+            format!("{cold_min:?}"),
+            "ColdMinute Parquet routing and 5m alignment",
+        ));
+    }
+
+    // HotMinute only: [hot_from, hot_from + 10m) -> selected_parts == 0, 2x 5m buckets.
+    let hot_min =
+        harness_4t.observe_tier_routing(hot_from, hot_from + 10 * MINUTE_MS, five_min, None);
+    let hot_pairs: Vec<(i64, i128)> = hot_min
+        .points
+        .iter()
+        .map(|p| (p.chart_start_ms, p.total_bytes()))
+        .collect();
+    let exp_hot_pairs = vec![
+        (i64::try_from(hot_from).unwrap(), 81_000_i128),
+        (
+            i64::try_from(hot_from + 5 * MINUTE_MS).unwrap(),
+            42_000_i128,
+        ),
+    ];
+    if hot_min
+        .tiers
+        .iter()
+        .map(|t| t.bucket_ms)
+        .collect::<Vec<_>>()
+        != vec![minute_ms]
+        || hot_min.selected_parts != 0
+        || hot_min.effective_chart_bucket_ms != five_min
+        || hot_pairs != exp_hot_pairs
+    {
+        mismatches.push(mismatch(
+            "HG-6",
+            four_tier_scenario.name,
+            "hot_minute_5m_routing",
+            format!("tiers=[1m], selected_parts==0, pairs={exp_hot_pairs:?}"),
+            format!("{hot_min:?}"),
+            "HotMinute HotAggregator routing and 5m alignment",
+        ));
+    }
+
+    // ColdMinute + HotMinute seam: [hot_from - 5m, hot_from + 5m).
+    let seam = harness_4t.observe_tier_routing(
+        hot_from - 5 * MINUTE_MS,
+        hot_from + 5 * MINUTE_MS,
+        five_min,
+        None,
+    );
+    let seam_pairs: Vec<(i64, i128)> = seam
+        .points
+        .iter()
+        .map(|p| (p.chart_start_ms, p.total_bytes()))
+        .collect();
+    let exp_seam_pairs = vec![
+        (
+            i64::try_from(hot_from - 5 * MINUTE_MS).unwrap(),
+            32_000_i128,
+        ),
+        (i64::try_from(hot_from).unwrap(), 81_000_i128),
+    ];
+    if seam.tiers.iter().map(|t| t.bucket_ms).collect::<Vec<_>>() != vec![minute_ms]
+        || seam.selected_parts == 0
+        || seam.effective_chart_bucket_ms != five_min
+        || seam_pairs != exp_seam_pairs
+    {
+        mismatches.push(mismatch(
+            "HG-6",
+            four_tier_scenario.name,
+            "cold_plus_hot_minute_seam",
+            format!("tiers=[1m], selected_parts>0, pairs={exp_seam_pairs:?}"),
+            format!("{seam:?}"),
+            "ColdMinute + HotMinute merge without double counting",
+        ));
+    }
+
+    // Hour -> ColdMinute transition clip: Minute point cannot cross backward below minute_from.
+    let minute_from = i64::try_from(t0 + 2 * DAY_MS).unwrap();
+    let clip = harness_4t.observe_tier_routing(
+        t0 + 2 * DAY_MS - HOUR_MS,
+        t0 + 2 * DAY_MS + 10 * MINUTE_MS,
+        five_min,
+        None,
+    );
+    if clip.tiers.iter().map(|t| t.bucket_ms).collect::<Vec<_>>() != vec![hour_ms, minute_ms]
+        || clip.effective_chart_bucket_ms != i64::from(hour_ms)
+        || clip.points.len() != 1
+        || clip.points[0].chart_start_ms != minute_from
+        || clip.points[0].total_bytes() != 15_000
+    {
+        mismatches.push(mismatch(
+            "HG-6",
+            four_tier_scenario.name,
+            "hour_to_minute_transition_clip",
+            format!("tiers=[1h, 1m], chart_bucket=1h, point=({minute_from}, 15000)"),
+            format!("{clip:?}"),
+            "Minute chart point must clip at Hour->Minute transition boundary",
+        ));
+    }
+
+    // Full 4-zone span across Day + Hour + ColdMinute + HotMinute.
+    let full_4t = harness_4t.observe_tier_routing(t0, hot_from + 10 * MINUTE_MS, five_min, None);
+    let full_4t_bytes: i128 = full_4t.points.iter().map(|p| p.total_bytes()).sum();
+    let exp_routed = vec![
+        (day_ms, 10_000_i128),
+        (hour_ms, 20_000_i128),
+        (minute_ms, 231_000_i128),
+    ];
+    if full_4t
+        .tiers
+        .iter()
+        .map(|t| t.bucket_ms)
+        .collect::<Vec<_>>()
+        != vec![day_ms, hour_ms, minute_ms]
+        || full_4t.selected_parts == 0
+        || full_4t.effective_chart_bucket_ms != i64::from(day_ms)
+        || full_4t_bytes != exp_4t
+        || full_4t.routed_slice_tiers != exp_routed
+    {
+        mismatches.push(mismatch(
+            "HG-6",
+            four_tier_scenario.name,
+            "full_four_tier_conservation",
+            format!("tiers=[1d,1h,1m], total={exp_4t}B, routed={exp_routed:?}"),
+            format!("{full_4t:?}"),
+            "Day + Hour + ColdMinute + HotMinute exclusive tier routing",
+        ));
+    }
+
+    let status = if mismatches.is_empty() {
+        GateStatus::Pass
+    } else {
+        GateStatus::Fail
+    };
+    GateCheckReport {
+        gate: "HG-6",
+        subcheck: "rust_parquet_1m_5m_1h_1d_routing",
+        fixture: "F2+F9+4T",
+        status,
+        summary: format!(
+            "Rust columnar routing across Day/Hour/ColdMinute/HotMinute + 5m chart alignment: F2 (19x5m->2x1h->1x1d={exp_f2}B), F9 (1h+1m={exp_f9}B), 4T ({exp_4t}B)"
+        ),
         mismatches,
     }
 }
@@ -876,6 +1249,238 @@ pub fn check_hg7_storage_half_open_boundaries<H: OracleHarness>() -> GateCheckRe
         fixture: scenario.name,
         status,
         summary: "Storage [from, to) half-open boundary inclusion/exclusion & empty range (Collector HTTP zip() tracked separately)".to_owned(),
+        mismatches,
+    }
+}
+
+/// HG-7 (Part B): Half-open `[from, to)` uniformity across the Destination, Geo,
+/// Traffic, and Insight query entry points (F1 + F8).
+#[must_use]
+pub fn check_hg7_collector_http_query_window_uniformity<H: OracleHarness>() -> GateCheckReport {
+    let f1 = f1_short_flows_and_zero_byte_lifecycle();
+    let (oracle_f1, harness_f1) = run_scenario::<H>(&f1);
+    let mut mismatches = Vec::new();
+
+    let t0 = BASE_ALIGNED_MS;
+    let split = t0 + 2 * MINUTE_MS;
+    let end = t0 + 5 * MINUTE_MS;
+
+    let left_exp = oracle_f1.event_time_bytes_in_window(t0, split) as i128;
+    let right_exp = oracle_f1.event_time_bytes_in_window(split, end) as i128;
+    let all_exp = oracle_f1.total_counters().total_bytes() as i128;
+    assert!(left_exp > 0 && right_exp > 0);
+    assert_eq!(left_exp + right_exp, all_exp);
+
+    let left = harness_f1.observe_endpoint_windows(t0, split, true);
+    let right = harness_f1.observe_endpoint_windows(split, end, true);
+    let all = harness_f1.observe_endpoint_windows(t0, end, true);
+
+    for (label, obs, exp_bytes, exp_points) in [
+        ("[T0,T0+2m)", &left, left_exp, 2usize),
+        ("[T0+2m,T0+5m)", &right, right_exp, 3usize),
+        ("[T0,T0+5m)", &all, all_exp, 5usize),
+    ] {
+        for (endpoint, actual) in [
+            ("destination", obs.destination_bytes),
+            ("geo", obs.geo_bytes),
+            ("traffic", obs.traffic_bytes),
+            ("insight_minute", obs.insight_minute_bytes),
+            ("insight_session", obs.insight_session_bytes),
+        ] {
+            if actual != exp_bytes {
+                mismatches.push(mismatch(
+                    "HG-7",
+                    f1.name,
+                    format!("{endpoint}.{label}"),
+                    exp_bytes.to_string(),
+                    actual.to_string(),
+                    "Destination/Geo/Traffic/Insight [from, to) half-open boundary mismatch",
+                ));
+            }
+        }
+        if obs.traffic_point_count != exp_points {
+            mismatches.push(mismatch(
+                "HG-7",
+                f1.name,
+                format!("traffic.point_count.{label}"),
+                exp_points.to_string(),
+                obs.traffic_point_count.to_string(),
+                "Traffic chart point count across minute buckets",
+            ));
+        }
+    }
+
+    for (endpoint, sum_lr, total) in [
+        (
+            "destination",
+            left.destination_bytes + right.destination_bytes,
+            all.destination_bytes,
+        ),
+        ("geo", left.geo_bytes + right.geo_bytes, all.geo_bytes),
+        (
+            "traffic",
+            left.traffic_bytes + right.traffic_bytes,
+            all.traffic_bytes,
+        ),
+        (
+            "insight_minute",
+            left.insight_minute_bytes + right.insight_minute_bytes,
+            all.insight_minute_bytes,
+        ),
+        (
+            "insight_session",
+            left.insight_session_bytes + right.insight_session_bytes,
+            all.insight_session_bytes,
+        ),
+    ] {
+        if sum_lr != total {
+            mismatches.push(mismatch(
+                "HG-7",
+                f1.name,
+                format!("{endpoint}.partition_additivity"),
+                total.to_string(),
+                sum_lr.to_string(),
+                "Adjacent half-open windows [T0, T0+2m) + [T0+2m, T0+5m) must sum to [T0, T0+5m)",
+            ));
+        }
+    }
+
+    // Sub-minute overlapping window [T0+30s, T0+90s): minute rollups/insights expand
+    // uniformly to overlapping minute buckets [T0, T0+2m), while session scan respects [from, to).
+    let sub_from = t0 + 30_000;
+    let sub_to = t0 + 90_000;
+    let sub = harness_f1.observe_endpoint_windows(sub_from, sub_to, true);
+    let exp_sub_sessions = harness_f1.session_bytes_by_last_seen(sub_from, sub_to);
+    for (endpoint, actual) in [
+        ("destination", sub.destination_bytes),
+        ("geo", sub.geo_bytes),
+        ("traffic", sub.traffic_bytes),
+        ("insight_minute", sub.insight_minute_bytes),
+    ] {
+        if actual != left_exp {
+            mismatches.push(mismatch(
+                "HG-7",
+                f1.name,
+                format!("{endpoint}.overlapping_[T0+30s,T0+90s)"),
+                left_exp.to_string(),
+                actual.to_string(),
+                "Overlapping minute-bucket queries must agree across Destination/Geo/Traffic/Insight",
+            ));
+        }
+    }
+    if sub.insight_session_bytes != exp_sub_sessions {
+        mismatches.push(mismatch(
+            "HG-7",
+            f1.name,
+            "insight_session.overlapping_[T0+30s,T0+90s)",
+            exp_sub_sessions.to_string(),
+            sub.insight_session_bytes.to_string(),
+            "Insight window_session_records must obey exact [from, to) last_seen_at_ms",
+        ));
+    }
+
+    // Empty [T0, T0) and reversed [T0+2m, T0) must return empty / rejected cleanly.
+    let empty = harness_f1.observe_endpoint_windows(t0, t0, true);
+    if empty.destination_bytes != 0
+        || empty.destination_total_groups != 0
+        || empty.geo_bytes != 0
+        || empty.traffic_bytes != 0
+        || empty.traffic_point_count != 0
+        || empty.insight_minute_bytes != 0
+        || empty.insight_minute_rows != 0
+        || empty.insight_session_bytes != 0
+        || empty.insight_session_rows != 0
+    {
+        mismatches.push(mismatch(
+            "HG-7",
+            f1.name,
+            "empty_window_[T0,T0)",
+            "all 0 bytes and 0 rows".to_owned(),
+            format!("{empty:?}"),
+            "Degenerate [T0, T0) must return empty across Destination/Geo/Traffic/Insight",
+        ));
+    }
+    let reversed = harness_f1.observe_endpoint_windows(split, t0, true);
+    if reversed.destination_bytes != 0
+        || reversed.destination_total_groups != 0
+        || reversed.geo_bytes != 0
+        || reversed.traffic_bytes != 0
+        || reversed.traffic_point_count != 0
+        || reversed.insight_minute_bytes != 0
+        || reversed.insight_minute_rows != 0
+        || !reversed.insight_rejected_reversed
+        || reversed.insight_session_bytes != 0
+        || reversed.insight_session_rows != 0
+    {
+        mismatches.push(mismatch(
+            "HG-7",
+            f1.name,
+            "reversed_window_[T0+2m,T0)",
+            "all 0 bytes/rows and insight_rejected_reversed=true".to_owned(),
+            format!("{reversed:?}"),
+            "Reversed [T0+2m, T0) must yield empty or invalid-window rejection across Destination/Geo/Traffic/Insight",
+        ));
+    }
+
+    // Scope isolation uniformity on F8 (Internet vs All).
+    let f8 = f8_ipv6_multi_addr_and_internal_scope();
+    let (oracle_f8, harness_f8) = run_scenario::<H>(&f8);
+    let exp_inet = *oracle_f8
+        .bytes_by_scope()
+        .get(&ScopeKind::Internet)
+        .unwrap_or(&0) as i128;
+    let exp_all_f8 = oracle_f8.total_counters().total_bytes() as i128;
+    let f8_inet = harness_f8.observe_endpoint_windows(t0, t0 + MINUTE_MS, true);
+    let f8_all = harness_f8.observe_endpoint_windows(t0, t0 + MINUTE_MS, false);
+    for (endpoint, actual) in [
+        ("destination.internet", f8_inet.destination_bytes),
+        ("geo.internet", f8_inet.geo_bytes),
+        ("traffic.internet", f8_inet.traffic_bytes),
+        ("insight_session.internet", f8_inet.insight_session_bytes),
+    ] {
+        if actual != exp_inet {
+            mismatches.push(mismatch(
+                "HG-7",
+                f8.name,
+                endpoint,
+                exp_inet.to_string(),
+                actual.to_string(),
+                "Internet-scoped Destination/Geo/Traffic/Insight must exclude Internal scope",
+            ));
+        }
+    }
+    for (endpoint, actual) in [
+        ("destination.all", f8_all.destination_bytes),
+        ("geo.all", f8_all.geo_bytes),
+        ("traffic.all", f8_all.traffic_bytes),
+        ("insight_minute.all", f8_all.insight_minute_bytes),
+        ("insight_session.all", f8_all.insight_session_bytes),
+    ] {
+        if actual != exp_all_f8 {
+            mismatches.push(mismatch(
+                "HG-7",
+                f8.name,
+                endpoint,
+                exp_all_f8.to_string(),
+                actual.to_string(),
+                "Unscoped Destination/Geo/Traffic/Insight must include Internet + Internal",
+            ));
+        }
+    }
+
+    let status = if mismatches.is_empty() {
+        GateStatus::Pass
+    } else {
+        GateStatus::Fail
+    };
+    GateCheckReport {
+        gate: "HG-7",
+        subcheck: "collector_http_query_window_uniformity",
+        fixture: "F1+F8",
+        status,
+        summary: format!(
+            "Destination/Geo/Traffic/Insight half-open [from,to) parity: F1 split {left_exp}+{right_exp}={all_exp}B, overlapping={left_exp}B, empty/reversed=0B; F8 internet={exp_inet}B, all={exp_all_f8}B"
+        ),
         mismatches,
     }
 }
@@ -1065,9 +1670,9 @@ pub fn judge_gate_report(report: &GateCheckReport) -> Result<(), String> {
     Ok(())
 }
 
-/// Evaluate all runnable backend gates plus PENDING-P05 placeholders for the summary table.
+/// Evaluate all backend gates for the summary table.
 #[must_use]
-pub fn evaluate_all_gates<H: OracleHarness>() -> Vec<GateCheckReport> {
+pub fn evaluate_all_gates<H: OracleHarness>(parity: GateCheckReport) -> Vec<GateCheckReport> {
     vec![
         check_hg1_short_flow_conservation::<H>(),
         check_hg1_late_window_and_crash_checkpoint::<H>(),
@@ -1079,32 +1684,11 @@ pub fn evaluate_all_gates<H: OracleHarness>() -> Vec<GateCheckReport> {
         check_hg5_long_flow_and_cross_retention_transfer::<H>(),
         check_hg6_sqlite_tier_rollup_conservation::<H>(),
         check_hg6_historical_read_after_minute_retention::<H>(),
-        GateCheckReport {
-            gate: "HG-6",
-            subcheck: "parquet_duckdb_1m_5m_1h_1d_routing",
-            fixture: "F2+F9",
-            status: GateStatus::PendingP05,
-            summary: "PENDING-P05: DuckDB queries and the 5-minute tier still await verification".to_owned(),
-            mismatches: Vec::new(),
-        },
+        check_hg6_rust_parquet_1m_5m_1h_1d_routing::<H>(),
         check_hg7_storage_half_open_boundaries::<H>(),
-        GateCheckReport {
-            gate: "HG-7",
-            subcheck: "collector_http_query_window_uniformity",
-            fixture: "API",
-            status: GateStatus::PendingP05,
-            summary: "PENDING-P05/Collector: DestinationQuery/GeoQuery from.zip(to) lives in crates/collector/src/query_api.rs:2585,2730".to_owned(),
-            mismatches: Vec::new(),
-        },
+        check_hg7_collector_http_query_window_uniformity::<H>(),
         check_hg8_device_ipv6_and_scope_closure::<H>(),
         check_hg8_unknown_vs_protocol_orthogonality::<H>(),
-        GateCheckReport {
-            gate: "HG-9",
-            subcheck: "duckdb_parquet_vs_sqlite_parity",
-            fixture: "F1..F9",
-            status: GateStatus::PendingP05,
-            summary: "PENDING-P05: Parquet/DuckDB backend parity awaits P05 storage engine integration".to_owned(),
-            mismatches: Vec::new(),
-        },
+        parity,
     ]
 }

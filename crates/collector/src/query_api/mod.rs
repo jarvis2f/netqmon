@@ -12,11 +12,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusqlite::OptionalExtension;
-#[cfg(feature = "storage-v2")]
 use rusqlite::params;
-#[cfg(feature = "storage-v2")]
 use rusqlite::types::Value as SqlValue;
-#[cfg(feature = "storage-v2")]
 use rusqlite::{Connection, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -56,10 +53,15 @@ pub(crate) fn effective_application_id<'a>(
 
 mod execution;
 mod geo_accumulator;
-#[cfg(feature = "storage-v2")]
 pub(crate) mod store;
 pub(crate) mod summary_cache;
 
+mod flows;
+mod settings;
+use flows::*;
+#[cfg(test)]
+pub(crate) use settings::classifier_manager_status_from_path;
+use settings::*;
 pub(crate) fn router() -> Router<CollectorState> {
     let router = Router::new()
         .route("/internal/overview", get(overview))
@@ -84,6 +86,7 @@ pub(crate) fn router() -> Router<CollectorState> {
         .route("/internal/geo", get(geo_summary))
         .route("/internal/insights", get(insights))
         .route("/internal/flows", get(flows))
+        .route("/internal/flows/{id}", get(flow_detail))
         .route(
             "/internal/settings/retention",
             get(get_retention).put(put_retention),
@@ -173,7 +176,6 @@ struct PageQuery {
 struct OverviewQuery {
     limit: Option<u32>,
     offset: Option<u64>,
-    #[cfg_attr(not(feature = "storage-v2"), allow(dead_code))]
     #[serde(default)]
     summary: bool,
 }
@@ -194,7 +196,6 @@ struct ApplicationListQuery {
     offset: Option<u64>,
     from: Option<u64>,
     to: Option<u64>,
-    #[cfg_attr(not(feature = "storage-v2"), allow(dead_code))]
     #[serde(default)]
     summary: bool,
 }
@@ -466,9 +467,8 @@ async fn overview(
     }
     let snapshot = state.realtime_snapshot();
     let inner = state.query();
-    #[cfg(feature = "storage-v2")]
-    if let Some(v2) = &state.v2_queries {
-        return store::serve(v2, |queries| {
+    if let Some(traffic_queries) = &state.traffic_queries {
+        return store::serve(traffic_queries, |queries| {
             queries.overview(&inner, &snapshot, query.summary)
         });
     }
@@ -655,9 +655,8 @@ fn traffic_breakdown(
     direction: Option<i64>,
 ) -> Response {
     let inner = state.query();
-    #[cfg(feature = "storage-v2")]
-    if let Some(v2) = &state.v2_queries {
-        return store::serve(v2, |queries| {
+    if let Some(traffic_queries) = &state.traffic_queries {
+        return store::serve(traffic_queries, |queries| {
             queries.traffic(&inner, (from, to), group_by, page, scope, direction)
         });
     }
@@ -717,7 +716,6 @@ fn traffic_direction(value: &str) -> Result<Option<i64>, &'static str> {
     }
 }
 
-#[cfg(feature = "storage-v2")]
 fn query_scope_name(value: Option<i64>) -> &'static str {
     match value {
         Some(value) if value == netqmon_protocol::v1::FlowScope::Internet as i64 => "internet",
@@ -727,7 +725,6 @@ fn query_scope_name(value: Option<i64>) -> &'static str {
     }
 }
 
-#[cfg(feature = "storage-v2")]
 fn query_direction_name(value: Option<i64>) -> &'static str {
     match value {
         Some(value) if value == netqmon_protocol::v1::Direction::Upload as i64 => "upload",
@@ -758,9 +755,10 @@ async fn clients(
         Err(message) => return api_error(StatusCode::BAD_REQUEST, "invalid_time_range", message),
     };
     let inner = state.query();
-    #[cfg(feature = "storage-v2")]
-    if let Some(v2) = &state.v2_queries {
-        return store::serve(v2, |queries| queries.clients(&inner, page, window));
+    if let Some(traffic_queries) = &state.traffic_queries {
+        return store::serve(traffic_queries, |queries| {
+            queries.clients(&inner, page, window)
+        });
     }
     if let Some(clickhouse) = inner.storage.clickhouse_storage() {
         let query = match window {
@@ -797,9 +795,8 @@ async fn client_detail(
         );
     }
     let inner = state.query();
-    #[cfg(feature = "storage-v2")]
-    if let Some(v2) = &state.v2_queries {
-        return store::serve(v2, |queries| queries.client_detail(&inner, id));
+    if let Some(traffic_queries) = &state.traffic_queries {
+        return store::serve(traffic_queries, |queries| queries.client_detail(&inner, id));
     }
     if let Some(clickhouse) = inner.storage.clickhouse_storage() {
         return match clickhouse.query_client_detail(id) {
@@ -857,10 +854,11 @@ async fn update_client_info(
     };
     match updated {
         Ok(true) => {
-            #[cfg(feature = "storage-v2")]
-            if let Some(v2) = &state.v2_queries {
+            if let Some(traffic_queries) = &state.traffic_queries {
                 let inner = state.query();
-                return store::serve(v2, |queries| queries.client_detail_after_update(&inner, id));
+                return store::serve(traffic_queries, |queries| {
+                    queries.client_detail_after_update(&inner, id)
+                });
             }
             let inner = state.lock();
             if let Some(clickhouse) = inner.storage.clickhouse_storage() {
@@ -924,9 +922,8 @@ async fn client_related(
         Err(message) => return api_error(StatusCode::BAD_REQUEST, "invalid_scope", message),
     };
     let inner = state.query();
-    #[cfg(feature = "storage-v2")]
-    if let Some(v2) = &state.v2_queries {
-        return store::serve(v2, |queries| {
+    if let Some(traffic_queries) = &state.traffic_queries {
+        return store::serve(traffic_queries, |queries| {
             queries.client_related(&inner, id, &relation, page, (from, to), scope)
         });
     }
@@ -999,9 +996,8 @@ async fn applications(
         Err(message) => return api_error(StatusCode::BAD_REQUEST, "invalid_time_range", message),
     };
     let inner = state.query();
-    #[cfg(feature = "storage-v2")]
-    if let Some(v2) = &state.v2_queries {
-        return store::serve(v2, |queries| {
+    if let Some(traffic_queries) = &state.traffic_queries {
+        return store::serve(traffic_queries, |queries| {
             queries.applications(&inner, page, window, query.summary)
         });
     }
@@ -1041,7 +1037,6 @@ async fn applications(
     storage_error(TRAFFIC_BACKEND_UNAVAILABLE)
 }
 
-#[cfg(feature = "storage-v2")]
 fn enrich_application_row(item: &mut Value, inner: &crate::QueryContext<'_>) {
     let Some(object) = item.as_object_mut() else {
         return;
@@ -1110,9 +1105,10 @@ async fn organizations(
         Err(response) => return *response,
     };
     let inner = state.query();
-    #[cfg(feature = "storage-v2")]
-    if let Some(v2) = &state.v2_queries {
-        return store::serve(v2, |queries| queries.flow_groups(&inner, page, true));
+    if let Some(traffic_queries) = &state.traffic_queries {
+        return store::serve(traffic_queries, |queries| {
+            queries.flow_groups(&inner, page, true)
+        });
     }
     if let Some(clickhouse) = inner.storage.clickhouse_storage() {
         return clickhouse
@@ -1145,9 +1141,10 @@ async fn protocols(
         Err(response) => return *response,
     };
     let inner = state.query();
-    #[cfg(feature = "storage-v2")]
-    if let Some(v2) = &state.v2_queries {
-        return store::serve(v2, |queries| queries.flow_groups(&inner, page, false));
+    if let Some(traffic_queries) = &state.traffic_queries {
+        return store::serve(traffic_queries, |queries| {
+            queries.flow_groups(&inner, page, false)
+        });
     }
     if let Some(clickhouse) = inner.storage.clickhouse_storage() {
         return clickhouse
@@ -1199,9 +1196,8 @@ async fn application_detail(
     }
     let category = query.category.as_deref();
     let inner = state.query();
-    #[cfg(feature = "storage-v2")]
-    if let Some(v2) = &state.v2_queries {
-        return store::serve(v2, |queries| {
+    if let Some(traffic_queries) = &state.traffic_queries {
+        return store::serve(traffic_queries, |queries| {
             queries.application_detail(&inner, &id, category, window)
         });
     }
@@ -1298,9 +1294,8 @@ async fn application_related(
     let category = query.category.as_deref();
     let include_all =
         query.all.unwrap_or(false) && matches!(relation.as_str(), "domains" | "destinations");
-    #[cfg(feature = "storage-v2")]
-    if let Some(v2) = &state.v2_queries {
-        return store::serve(v2, |queries| {
+    if let Some(traffic_queries) = &state.traffic_queries {
+        return store::serve(traffic_queries, |queries| {
             queries.application_related(
                 &inner,
                 &id,
@@ -1364,9 +1359,8 @@ async fn domains(
         Ok(page) => page,
         Err(response) => return *response,
     };
-    #[cfg(feature = "storage-v2")]
-    if let Some(v2) = &state.v2_queries {
-        return store::serve(v2, |queries| queries.domains(page));
+    if let Some(traffic_queries) = &state.traffic_queries {
+        return store::serve(traffic_queries, |queries| queries.domains(page));
     }
     let inner = state.query();
     if let Some(clickhouse) = inner.storage.clickhouse_storage() {
@@ -1408,10 +1402,9 @@ async fn destinations(
         }
     }
     let inner = state.query();
-    #[cfg(feature = "storage-v2")]
-    if let Some(v2) = &state.v2_queries {
+    if let Some(traffic_queries) = &state.traffic_queries {
         return match query_window(query.from, query.to) {
-            Ok(window) => store::serve(v2, |queries| {
+            Ok(window) => store::serve(traffic_queries, |queries| {
                 queries.destinations(&inner, page, window, query.lang.as_deref())
             }),
             Err(message) => api_error(StatusCode::BAD_REQUEST, "invalid_time_range", message),
@@ -1472,7 +1465,6 @@ async fn destinations(
     storage_error(TRAFFIC_BACKEND_UNAVAILABLE)
 }
 
-#[cfg(feature = "storage-v2")]
 #[allow(clippy::too_many_arguments)]
 fn build_destination_row(
     address: &[u8],
@@ -1558,10 +1550,9 @@ async fn geo_summary(
             "country_distribution": [],
         }));
     }
-    #[cfg(feature = "storage-v2")]
-    if let Some(v2) = &state.v2_queries {
+    if let Some(traffic_queries) = &state.traffic_queries {
         return match query_window(query.from, query.to) {
-            Ok(window) => store::serve(v2, |queries| {
+            Ok(window) => store::serve(traffic_queries, |queries| {
                 queries.geo(&inner, window, query.lang.as_deref())
             }),
             Err(message) => api_error(StatusCode::BAD_REQUEST, "invalid_time_range", message),
@@ -1604,9 +1595,8 @@ async fn insights(
     };
     let snapshot = state.realtime_snapshot();
     let inner = state.query();
-    #[cfg(feature = "storage-v2")]
-    if let Some(v2) = &state.v2_queries {
-        return store::serve(v2, |queries| {
+    if let Some(traffic_queries) = &state.traffic_queries {
+        return store::serve(traffic_queries, |queries| {
             queries.insights(
                 &inner,
                 &snapshot,
@@ -1740,524 +1730,16 @@ fn geo_summary_value(
     })
 }
 
-async fn flows(
-    State(state): State<CollectorState>,
-    query: Result<Query<FlowQuery>, QueryRejection>,
-) -> Response {
-    let Query(query) = match query {
-        Ok(query) => query,
-        Err(error) => {
-            return api_error(StatusCode::BAD_REQUEST, "invalid_query", &error.body_text());
-        }
-    };
-    let options = match parse_flow_page_options(&query) {
-        Ok(options) => options,
-        Err(response) => return *response,
-    };
-    let inner = state.query();
-    #[cfg(feature = "storage-v2")]
-    if let Some(v2) = &state.v2_queries {
-        return store::serve(v2, |queries| queries.flows(&inner, &query, &options));
-    }
-    if let Some(clickhouse) = inner.storage.clickhouse_storage() {
-        if let Err(name) = validate_flow_filters(&query) {
-            return flow_query_error(name);
-        }
-        return query_flow_page_clickhouse(clickhouse, &inner.classifier, &query, &options)
-            .map(|(items, next_cursor)| {
-                Json(json!({
-                    "schema_version": SCHEMA_VERSION,
-                    "data": items,
-                    "pagination": {
-                        "limit": options.limit,
-                        "next_cursor": next_cursor,
-                        "sort": options.sort_name,
-                        "order": if options.descending { "desc" } else { "asc" },
-                    }
-                }))
-                .into_response()
-            })
-            .unwrap_or_else(storage_error);
-    }
-    storage_error(TRAFFIC_BACKEND_UNAVAILABLE)
-}
-
-fn parse_flow_page_options(query: &FlowQuery) -> Result<FlowPageOptions, Box<Response>> {
-    let limit = query.limit.unwrap_or(DEFAULT_PAGE_SIZE);
-    if limit == 0 || limit > MAX_PAGE_SIZE {
-        return Err(Box::new(api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_pagination",
-            "limit must be between 1 and 200",
-        )));
-    }
-    let (sort_column, sort_name) = match query.sort.as_deref().unwrap_or("last_seen") {
-        "last_seen" => ("f.last_seen_at", "last_seen"),
-        "started" => ("f.started_at", "started"),
-        "download" => ("f.download_bytes", "download"),
-        "upload" => ("f.upload_bytes", "upload"),
-        "duration" => (
-            "(COALESCE(f.ended_at, f.last_seen_at) - f.started_at)",
-            "duration",
-        ),
-        _ => {
-            return Err(Box::new(api_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_sort",
-                "sort must be one of last_seen, started, download, upload, or duration",
-            )));
-        }
-    };
-    let descending = match query.order.as_deref().unwrap_or("desc") {
-        "desc" => true,
-        "asc" => false,
-        _ => {
-            return Err(Box::new(api_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_sort",
-                "order must be asc or desc",
-            )));
-        }
-    };
-    let cursor = query
-        .cursor
-        .as_deref()
-        .map(parse_flow_cursor)
-        .transpose()
-        .map_err(|message| {
-            Box::new(api_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_cursor",
-                message,
-            ))
-        })?;
-    Ok(FlowPageOptions {
-        limit,
-        sort_column,
-        sort_name,
-        descending,
-        cursor,
-    })
-}
-
-fn query_flow_page_clickhouse(
-    clickhouse: &netqmon_storage::ClickHouseStorage,
-    classifier: &crate::classifier::ClassifierHandle,
-    query: &FlowQuery,
-    options: &FlowPageOptions,
-) -> netqmon_storage::StorageResult<(Vec<Value>, Option<String>)> {
-    let mut clauses = Vec::new();
-    if let Some(search) = non_empty(query.search.as_deref()) {
-        if let Ok(ip) = search.parse::<IpAddr>() {
-            let ip_hex = netqmon_storage::to_hex(&ip_bytes(ip));
-            let ip_hex = clickhouse_quote(&ip_hex);
-            clauses.push(format!(
-                "(f.client_ip = '{ip_hex}' OR f.remote_ip = '{ip_hex}')"
-            ));
-        } else {
-            let pattern = clickhouse_quote(&format!("%{}%", search.to_lowercase()));
-            clauses.push(format!(
-                "(lower(coalesce(f.domain, '')) LIKE '{pattern}' OR lower(coalesce(f.application_id, '')) LIKE '{pattern}' OR lower(coalesce(d.display_name, d.hostname, '')) LIKE '{pattern}' OR lower(coalesce(d.mac, '')) LIKE '{pattern}')"
-            ));
-        }
-    }
-    if let Some(client) = non_empty(query.client.as_deref()) {
-        if let Ok(id) = client.parse::<i64>() {
-            clauses.push(format!("f.device_id = {id}"));
-        } else if let Ok(ip) = client.parse::<IpAddr>() {
-            let ip_hex = clickhouse_quote(&netqmon_storage::to_hex(&ip_bytes(ip)));
-            clauses.push(format!("f.client_ip = '{ip_hex}'"));
-        } else {
-            let pattern = clickhouse_quote(&format!(
-                "%{}%",
-                client.to_lowercase().replace([':', '-'], "")
-            ));
-            clauses.push(format!(
-                "(lower(coalesce(d.display_name, d.hostname, '')) LIKE '{pattern}' OR lower(coalesce(d.mac, '')) LIKE '{pattern}')"
-            ));
-        }
-    }
-    for (value, column) in [
-        (query.application.as_deref(), "f.application_id"),
-        (query.organization.as_deref(), "f.organization_id"),
-        (query.detected_protocol.as_deref(), "f.protocol_id"),
-    ] {
-        if let Some(value) = non_empty(value) {
-            clauses.push(format!(
-                "lower(coalesce({column}, 'unknown')) = '{}'",
-                clickhouse_quote(&value.to_lowercase())
-            ));
-        }
-    }
-    if let Some(domain) = non_empty(query.domain.as_deref()) {
-        clauses.push(format!(
-            "lower(coalesce(f.domain, '')) LIKE '{}'",
-            clickhouse_quote(&format!("%{}%", domain.to_lowercase()))
-        ));
-    }
-    if let Some(ip) = non_empty(query.ip.as_deref()) {
-        let ip = ip
-            .parse::<IpAddr>()
-            .expect("flow_filters validates IP filters");
-        let ip_hex = clickhouse_quote(&netqmon_storage::to_hex(&ip_bytes(ip)));
-        clauses.push(format!("f.remote_ip = '{ip_hex}'"));
-    }
-    if let Some(protocol) = non_empty(query.protocol.as_deref()) {
-        let protocol = match protocol.to_ascii_lowercase().as_str() {
-            "tcp" => 6,
-            "udp" => 17,
-            value => value
-                .parse::<u8>()
-                .expect("flow_filters validates protocols"),
-        };
-        clauses.push(format!("f.protocol = {protocol}"));
-    }
-    if let Some(port) = query.port {
-        clauses.push(format!(
-            "(f.client_port = {port} OR f.remote_port = {port})"
-        ));
-    }
-    if let Some(direction) = non_empty(query.direction.as_deref()) {
-        let direction = match direction.to_ascii_lowercase().as_str() {
-            "unknown" => 0,
-            "upload" => 1,
-            "download" => 2,
-            _ => unreachable!("flow_filters validates directions"),
-        };
-        clauses.push(format!("f.direction = {direction}"));
-    }
-    if let Some(scope) = non_empty(query.scope.as_deref()) {
-        let scope = match scope.to_ascii_lowercase().as_str() {
-            "internet" => netqmon_protocol::v1::FlowScope::Internet as i64,
-            "internal" => netqmon_protocol::v1::FlowScope::Internal as i64,
-            "tunnel" => netqmon_protocol::v1::FlowScope::Tunnel as i64,
-            "unknown" => netqmon_protocol::v1::FlowScope::Unknown as i64,
-            _ => unreachable!("flow_filters validates scopes"),
-        };
-        clauses.push(format!("f.scope = {scope}"));
-    }
-    if let Some(path_type) = non_empty(query.path_type.as_deref()) {
-        let path_type = match path_type.to_ascii_lowercase().as_str() {
-            "forwarded" => netqmon_protocol::v1::PathType::Forwarded as i64,
-            "internal" => netqmon_protocol::v1::PathType::Internal as i64,
-            "tunnel" => netqmon_protocol::v1::PathType::Tunnel as i64,
-            "unknown" => netqmon_protocol::v1::PathType::Unknown as i64,
-            _ => unreachable!("flow_filters validates path types"),
-        };
-        clauses.push(format!("f.path_type = {path_type}"));
-    }
-    if let Some(nat) = non_empty(query.nat.as_deref()) {
-        let nat = match nat.to_ascii_lowercase().as_str() {
-            "none" => netqmon_protocol::v1::NatType::None as i64,
-            "snat" => netqmon_protocol::v1::NatType::Snat as i64,
-            "dnat" => netqmon_protocol::v1::NatType::Dnat as i64,
-            "both" => netqmon_protocol::v1::NatType::Both as i64,
-            "unknown" => netqmon_protocol::v1::NatType::Unknown as i64,
-            _ => unreachable!("flow_filters validates NAT types"),
-        };
-        clauses.push(format!("f.nat = {nat}"));
-    }
-    if query.from.is_some() || query.to.is_some() {
-        let from = to_i64(query.from.unwrap_or(0));
-        let to = to_i64(query.to.unwrap_or_else(now_ms));
-        clauses.push(format!(
-            "f.last_seen_at >= {from} AND f.last_seen_at < {to}"
-        ));
-    }
-    if let Some(cursor) = options.cursor.as_ref() {
-        let comparison = if options.descending { "<" } else { ">" };
-        clauses.push(format!(
-            "({column} {comparison} {value} OR ({column} = {value} AND f.id > '{id}'))",
-            column = options.sort_column,
-            value = cursor.sort_value,
-            id = clickhouse_quote(&cursor.id),
-        ));
-    }
-    let where_clause = if clauses.is_empty() {
-        String::new()
-    } else {
-        format!(" WHERE {}", clauses.join(" AND "))
-    };
-    let order = if options.descending { "DESC" } else { "ASC" };
-    let limit = u64::from(options.limit) + 1;
-    let sql = format!(
-        "SELECT f.id, f.client_ip, f.client_port, f.remote_ip, f.remote_port, f.protocol,
-                f.direction, f.domain, f.organization_id, f.application_id, f.category_id,
-                f.traffic_role, f.protocol_id, f.organization_confidence, f.application_confidence,
-                f.protocol_confidence, f.classification_confidence,
-                f.classification_reason, f.classification_evidence_json, f.upload_bytes,
-                f.download_bytes, f.packets, f.started_at, f.last_seen_at, f.ended_at,
-                f.device_id, coalesce(d.display_name, d.hostname, '') AS client_name, d.mac,
-                COALESCE(d.device_type_override, d.device_type) AS device_type, d.model, d.vendor, d.os_family,
-                f.scope, f.path_type, f.nat, f.source_segment, f.destination_segment,
-                {sort_column} AS cursor_value
-         FROM flow_sessions AS f FINAL LEFT JOIN devices AS d FINAL ON d.id = f.device_id{where_clause}
-         ORDER BY {sort_column} {order}, f.id ASC LIMIT {limit} FORMAT JSON",
-        sort_column = options.sort_column,
-    );
-    let result = clickhouse.client().query_json(&sql)?;
-    let mut items = result["data"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|row| {
-            let client_ip =
-                netqmon_storage::from_hex(row["client_ip"].as_str().unwrap_or_default())
-                    .unwrap_or_default();
-            let remote_ip =
-                netqmon_storage::from_hex(row["remote_ip"].as_str().unwrap_or_default())
-                    .unwrap_or_default();
-            let application = row["application_id"].as_str().unwrap_or("unknown");
-            let organization = row["organization_id"].as_str().unwrap_or("unknown");
-            let category = row["category_id"].as_str().unwrap_or("unknown");
-            let traffic_role = row["traffic_role"].as_str().unwrap_or("unknown");
-            let protocol_id = row["protocol_id"].as_str().unwrap_or("unknown");
-            let application_metadata = classifier.application_metadata(application);
-            let organization_metadata = classifier.organization_metadata(organization);
-            let client_mac = netqmon_storage::from_hex(row["mac"].as_str().unwrap_or_default())
-                .ok()
-                .filter(|value| !value.is_empty())
-                .map(|value| format_mac(&value));
-            let number = |name: &str| {
-                row[name]
-                    .as_i64()
-                    .or_else(|| row[name].as_str().and_then(|value| value.parse().ok()))
-                    .unwrap_or(0)
-            };
-            let optional_number = |name: &str| {
-                row.get(name).filter(|value| !value.is_null()).map(|value| {
-                    value
-                        .as_i64()
-                        .or_else(|| value.as_str().and_then(|number| number.parse().ok()))
-                        .unwrap_or(0)
-                })
-            };
-            let decimal = |name: &str| {
-                row[name]
-                    .as_f64()
-                    .or_else(|| row[name].as_str().and_then(|value| value.parse().ok()))
-                    .unwrap_or(0.0)
-            };
-            json!({
-                "id": row["id"].as_str().unwrap_or_default(),
-                "client_ip": format_ip(&client_ip),
-                "client_port": number("client_port"),
-                "remote_ip": format_ip(&remote_ip),
-                "remote_port": number("remote_port"),
-                "protocol": number("protocol"),
-                "direction": number("direction"),
-                "domain": row["domain"].as_str(),
-                "organization": organization,
-                "organization_name": organization_metadata.as_ref().map(|value| value.name.clone()),
-                "application": application,
-                "application_name": application_metadata.as_ref().map(|value| value.name.clone()),
-                "icon": icon_json(application_metadata),
-                "category": category,
-                "traffic_role": traffic_role,
-                "protocol_id": protocol_id,
-                "organization_confidence": decimal("organization_confidence"),
-                "application_confidence": decimal("application_confidence"),
-                "protocol_confidence": decimal("protocol_confidence"),
-                "confidence": decimal("classification_confidence"),
-                "reason": row["classification_reason"].as_str().unwrap_or("no matching rule"),
-                "evidence": row["classification_evidence_json"].as_str().filter(|value| !value.is_empty()).unwrap_or("[]"),
-                "upload_bytes": number("upload_bytes"),
-                "download_bytes": number("download_bytes"),
-                "packets": number("packets"),
-                "started_at": number("started_at"),
-                "last_seen": number("last_seen_at"),
-                "ended_at": optional_number("ended_at"),
-                "client_id": optional_number("device_id"),
-                "client_name": row["client_name"].as_str().unwrap_or_default(),
-                "client_mac": client_mac,
-                "client_identity": {
-                    "device_type": row["device_type"].as_str(),
-                    "model": row["model"].as_str(),
-                    "vendor": row["vendor"].as_str(),
-                    "os_family": row["os_family"].as_str(),
-                },
-                "scope": flow_scope_name(number("scope") as i32),
-                "path_type": flow_path_name(number("path_type") as i32),
-                "nat": flow_nat_name(number("nat") as i32),
-                "source_segment": row["source_segment"].as_str().unwrap_or_default(),
-                "destination_segment": row["destination_segment"].as_str().unwrap_or_default(),
-                "cursor_value": number("cursor_value"),
-            })
-        })
-        .collect::<Vec<_>>();
-    let has_more = items.len() > options.limit as usize;
-    items.truncate(options.limit as usize);
-    let next_cursor = has_more
-        .then(|| flow_cursor_for(items.last().expect("extra row implies a non-empty page")));
-    for item in &mut items {
-        item.as_object_mut()
-            .expect("flow result is an object")
-            .remove("cursor_value");
-    }
-    Ok((items, next_cursor))
-}
-
-fn clickhouse_quote(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('\'', "\\'")
-}
-
-fn validate_flow_filters(query: &FlowQuery) -> Result<(), &'static str> {
-    if let Some(ip) = non_empty(query.ip.as_deref()) {
-        ip.parse::<IpAddr>().map_err(|_| "invalid_ip")?;
-    }
-    if let Some(protocol) = non_empty(query.protocol.as_deref()) {
-        match protocol.to_ascii_lowercase().as_str() {
-            "tcp" | "udp" => {}
-            value => {
-                value.parse::<u8>().map_err(|_| "invalid_protocol")?;
-            }
-        }
-    }
-    if let Some(direction) = non_empty(query.direction.as_deref())
-        && !matches!(
-            direction.to_ascii_lowercase().as_str(),
-            "unknown" | "upload" | "download"
-        )
-    {
-        return Err("invalid_direction");
-    }
-    if let Some(scope) = non_empty(query.scope.as_deref())
-        && !matches!(
-            scope.to_ascii_lowercase().as_str(),
-            "internet" | "internal" | "tunnel" | "unknown"
-        )
-    {
-        return Err("invalid_scope");
-    }
-    if let Some(path_type) = non_empty(query.path_type.as_deref())
-        && !matches!(
-            path_type.to_ascii_lowercase().as_str(),
-            "forwarded" | "internal" | "tunnel" | "unknown"
-        )
-    {
-        return Err("invalid_path_type");
-    }
-    if let Some(nat) = non_empty(query.nat.as_deref())
-        && !matches!(
-            nat.to_ascii_lowercase().as_str(),
-            "none" | "snat" | "dnat" | "both" | "unknown"
-        )
-    {
-        return Err("invalid_nat");
-    }
-    if query.from.is_some() || query.to.is_some() {
-        let from = query.from.unwrap_or(0);
-        let to = query.to.unwrap_or_else(now_ms);
-        if from >= to || to > i64::MAX as u64 {
-            return Err("invalid_time_range");
-        }
-    }
-    Ok(())
-}
-
-fn flow_cursor_for(item: &Value) -> String {
-    format!(
-        "{}|{}",
-        item["cursor_value"].as_i64().unwrap_or_default(),
-        item["id"].as_str().unwrap_or_default()
-    )
-}
-
-fn flow_scope_name(value: i32) -> &'static str {
-    match netqmon_protocol::v1::FlowScope::try_from(value) {
-        Ok(netqmon_protocol::v1::FlowScope::Internet) => "internet",
-        Ok(netqmon_protocol::v1::FlowScope::Internal) => "internal",
-        Ok(netqmon_protocol::v1::FlowScope::Tunnel) => "tunnel",
-        _ => "unknown",
-    }
-}
-
-fn flow_path_name(value: i32) -> &'static str {
-    match netqmon_protocol::v1::PathType::try_from(value) {
-        Ok(netqmon_protocol::v1::PathType::Forwarded) => "forwarded",
-        Ok(netqmon_protocol::v1::PathType::Internal) => "internal",
-        Ok(netqmon_protocol::v1::PathType::Tunnel) => "tunnel",
-        _ => "unknown",
-    }
-}
-
-fn flow_nat_name(value: i32) -> &'static str {
-    match netqmon_protocol::v1::NatType::try_from(value) {
-        Ok(netqmon_protocol::v1::NatType::None) => "none",
-        Ok(netqmon_protocol::v1::NatType::Snat) => "snat",
-        Ok(netqmon_protocol::v1::NatType::Dnat) => "dnat",
-        Ok(netqmon_protocol::v1::NatType::Both) => "both",
-        _ => "unknown",
-    }
-}
-
-fn flow_query_error(name: &str) -> Response {
-    let (code, message) = match name {
-        "invalid_ip" => ("invalid_ip", "ip must be a valid IPv4 or IPv6 address"),
-        "invalid_protocol" => (
-            "invalid_protocol",
-            "protocol must be tcp, udp, or an IP protocol number",
-        ),
-        "invalid_direction" => (
-            "invalid_direction",
-            "direction must be upload, download, or unknown",
-        ),
-        "invalid_scope" => (
-            "invalid_scope",
-            "scope must be internet, internal, tunnel, or unknown",
-        ),
-        "invalid_path_type" => (
-            "invalid_path_type",
-            "path_type must be forwarded, internal, tunnel, or unknown",
-        ),
-        "invalid_nat" => (
-            "invalid_nat",
-            "nat must be none, snat, dnat, both, or unknown",
-        ),
-        "invalid_time_range" => ("invalid_time_range", "from must be less than to"),
-        _ => ("invalid_query", "Flow query is invalid"),
-    };
-    api_error(StatusCode::BAD_REQUEST, code, message)
-}
-
-fn non_empty(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|value| !value.is_empty())
-}
-
-fn ip_bytes(ip: IpAddr) -> Vec<u8> {
-    match ip {
-        IpAddr::V4(ip) => ip.octets().to_vec(),
-        IpAddr::V6(ip) => ip.octets().to_vec(),
-    }
-}
-
-fn parse_flow_cursor(value: &str) -> Result<FlowCursor, &'static str> {
-    let Some((sort_value, id)) = value.split_once('|') else {
-        return Err("cursor is malformed");
-    };
-    let sort_value = sort_value
-        .parse::<i64>()
-        .map_err(|_| "cursor is malformed")?;
-    if id.is_empty() {
-        return Err("cursor is malformed");
-    }
-    Ok(FlowCursor {
-        sort_value,
-        id: id.to_owned(),
-    })
-}
-
-#[cfg(feature = "storage-v2")]
 fn query_clients(
     connection: &Connection,
     page: Page,
     _window: Option<(i64, i64)>,
     projected_traffic: Option<&str>,
-    v2_last_traffic_seen: Option<&HashMap<i64, i64>>,
+    traffic_last_seen: Option<&HashMap<i64, i64>>,
 ) -> rusqlite::Result<(Vec<Value>, u64)> {
     let total: i64 = scalar(connection, "SELECT COUNT(*) FROM devices", [])?;
     let traffic_json = projected_traffic.ok_or(rusqlite::Error::InvalidQuery)?;
-    let last_traffic_seen_map = v2_last_traffic_seen.ok_or(rusqlite::Error::InvalidQuery)?;
+    let last_traffic_seen_map = traffic_last_seen.ok_or(rusqlite::Error::InvalidQuery)?;
     let sql = "WITH client_page AS (
              SELECT d.id AS device_id,
                     COALESCE(SUM(t.upload_bytes), 0) AS upload_bytes,
@@ -2336,202 +1818,6 @@ fn query_clients(
     Ok((items, to_u64(total)))
 }
 
-async fn get_retention(State(state): State<CollectorState>) -> Response {
-    let inner = state.query();
-    let result = inner.storage.load_retention_policy();
-    match result {
-        Ok(policy) => api_ok(json!({
-            "flow_sessions_days": policy.flow_sessions_days,
-            "dns_days": policy.dns_days,
-            "minute_days": policy.minute_days,
-            "hour_days": policy.hour_days,
-            "day_days": policy.day_days,
-        })),
-        Err(error) => storage_error(error),
-    }
-}
-
-#[derive(Deserialize)]
-#[allow(clippy::struct_field_names)]
-struct RetentionUpdate {
-    flow_sessions_days: u32,
-    dns_days: u32,
-    minute_days: u32,
-    hour_days: u32,
-    day_days: u32,
-}
-
-async fn put_retention(State(state): State<CollectorState>, body: Bytes) -> Response {
-    let update: RetentionUpdate = match serde_json::from_slice(&body) {
-        Ok(update) => update,
-        Err(_) => {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_body",
-                "request body must be valid JSON with flow_sessions_days, dns_days, minute_days, hour_days, day_days",
-            );
-        }
-    };
-    if update.minute_days == 0 {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_retention",
-            "minute_days must be at least 1",
-        );
-    }
-    if update.hour_days != 0 && update.hour_days < update.minute_days {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_retention",
-            "hour_days must be 0 (forever) or >= minute_days",
-        );
-    }
-    if update.day_days != 0 && update.hour_days != 0 && update.day_days < update.hour_days {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_retention",
-            "day_days must be 0 (forever) or >= hour_days",
-        );
-    }
-    let policy = netqmon_storage::RetentionPolicy {
-        flow_sessions_days: update.flow_sessions_days,
-        dns_days: update.dns_days,
-        minute_days: update.minute_days,
-        hour_days: update.hour_days,
-        day_days: update.day_days,
-    };
-    let mut inner = state.lock();
-    match inner.storage.save_retention_policy(&policy, now_ms()) {
-        Ok(()) => api_ok(json!({
-            "flow_sessions_days": policy.flow_sessions_days,
-            "dns_days": policy.dns_days,
-            "minute_days": policy.minute_days,
-            "hour_days": policy.hour_days,
-            "day_days": policy.day_days,
-        })),
-        Err(error) => storage_error(error),
-    }
-}
-
-async fn run_retention(State(state): State<CollectorState>) -> Response {
-    let result = state.run_maintenance(true);
-    match result {
-        Ok(complete) => {
-            if !complete {
-                crate::schedule_retention_continuation(state);
-            }
-            api_ok(json!({ "status": if complete { "completed" } else { "in_progress" } }))
-        }
-        Err(error) => storage_error(error),
-    }
-}
-
-async fn reload_rules(State(state): State<CollectorState>) -> Response {
-    let classifier = state.lock().classifier.clone();
-    match classifier.reload_rules() {
-        Ok(stats) => {
-            let mut payload =
-                serde_json::to_value(&stats).expect("rule statistics serialize as JSON object");
-            payload["reloaded_at"] = json!(now_ms());
-            api_ok(payload)
-        }
-        Err(error) => api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "classifier_unavailable",
-            &error,
-        ),
-    }
-}
-
-async fn diagnostics(State(state): State<CollectorState>) -> Response {
-    let topology = state
-        .realtime_snapshot()
-        .gateway_health
-        .as_ref()
-        .and_then(|health| health.topology.clone());
-    let inner = state.query();
-    #[cfg(feature = "storage-v2")]
-    if let Some(v2) = &state.v2_queries {
-        return store::serve(v2, |queries| {
-            queries.diagnostics(&inner, topology, state.sampling.diagnostics())
-        });
-    }
-    let result = (|| -> Result<Value, String> {
-        let ch = inner
-            .storage
-            .clickhouse_storage()
-            .ok_or_else(|| TRAFFIC_BACKEND_UNAVAILABLE.to_owned())?;
-        let now = now_ms();
-        let db_size = inner
-            .storage
-            .database_size_bytes()
-            .map_err(|e| e.to_string())?;
-        let active_flows = inner
-            .storage
-            .active_flow_count()
-            .map_err(|e| e.to_string())?;
-        let unknown_ratio = inner
-            .storage
-            .unknown_ratio(now.saturating_sub(DAY_MS))
-            .map_err(|e| e.to_string())?;
-        let retention = inner
-            .storage
-            .load_retention_policy()
-            .map_err(|e| e.to_string())?;
-        let gw_sql = "SELECT id, name, agent_version, kernel_version, openwrt_version, last_seen FROM gateways FINAL ORDER BY created_at LIMIT 1 FORMAT JSON";
-        let res = ch.client().query_json(gw_sql).map_err(|e| e.to_string())?;
-        let gateway = res["data"].as_array().and_then(|a| a.first()).map(|r| {
-            json!({
-                "id": r["id"].as_str().unwrap_or(""),
-                "name": r["name"].as_str().unwrap_or(""),
-                "agent_version": r["agent_version"].as_str().unwrap_or(""),
-                "kernel_version": r["kernel_version"].as_str().unwrap_or(""),
-                "openwrt_version": r["openwrt_version"].as_str().unwrap_or(""),
-                "last_seen": r["last_seen"].as_i64().or_else(|| r["last_seen"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-            })
-        });
-
-        Ok(json!({
-            "collector_version": env!("CARGO_PKG_VERSION"),
-            "db_backend": inner.storage.backend_name(),
-            "db_size_bytes": db_size,
-            "sqlite": Value::Null,
-            "gateway": gateway,
-            "active_flows": active_flows,
-            "unknown_ratio": unknown_ratio,
-            "retention": {
-                "flow_sessions_days": retention.flow_sessions_days,
-                "dns_days": retention.dns_days,
-                "minute_days": retention.minute_days,
-                "hour_days": retention.hour_days,
-                "day_days": retention.day_days,
-            },
-            "geo_enabled": inner.geo_provider.is_enabled(),
-            "classification": inner.classifier.diagnostics(),
-            "classifier_manager": classifier_manager_status(),
-            "sampling": state.sampling.diagnostics(),
-            "recognition": crate::recognition_diagnostics::diagnostics(&inner.storage, now.saturating_sub(DAY_MS))?,
-            "topology": topology,
-        }))
-    })();
-    result.map_or_else(storage_error, api_ok)
-}
-
-pub(crate) fn classifier_manager_status_from_path(path: &std::path::Path) -> Option<Value> {
-    if !path.exists() {
-        return None;
-    }
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|content| serde_json::from_str::<Value>(&content).ok())
-}
-
-fn classifier_manager_status() -> Option<Value> {
-    classifier_manager_status_from_path(std::path::Path::new(
-        "/run/netqmon/classifier-manager-status.json",
-    ))
-}
-
 fn api_ok(data: Value) -> Response {
     success(data, None, None)
 }
@@ -2597,7 +1883,6 @@ fn storage_error<E: std::fmt::Display>(_error: E) -> Response {
     )
 }
 
-#[cfg(feature = "storage-v2")]
 fn scalar<P>(connection: &Connection, sql: &str, parameters: P) -> rusqlite::Result<i64>
 where
     P: rusqlite::Params,
@@ -2616,7 +1901,6 @@ pub(crate) fn format_mac(bytes: &[u8]) -> String {
         .join(":")
 }
 
-#[cfg(feature = "storage-v2")]
 fn device_identity_json(row: &Row<'_>, vendor_index: usize) -> rusqlite::Result<Value> {
     let device_type_override: Option<String> = row.get("device_type_override")?;
     let evidence_text: String = row
@@ -2678,113 +1962,6 @@ fn gateway_offline_after_ms() -> u64 {
 
 fn to_u64(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
-}
-
-async fn get_geo_settings(State(state): State<CollectorState>) -> Response {
-    let (geo_directory, enabled) = {
-        let inner = state.lock();
-        (inner.geo_directory.clone(), inner.geo_provider.is_enabled())
-    };
-    let status = geo_updater::get_geo_status(&geo_directory, enabled);
-    api_ok(json!(status))
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-struct GeoUpdateRequest {
-    city_url: Option<String>,
-    country_url: Option<String>,
-    asn_url: Option<String>,
-}
-
-async fn post_geo_update(
-    State(state): State<CollectorState>,
-    body: Option<Json<GeoUpdateRequest>>,
-) -> Response {
-    let payload = body.map(|b| b.0).unwrap_or_default();
-    // A client disconnect must allow publication and provider reload to finish together.
-    match tokio::task::spawn_blocking(move || update_and_reload_geo(&state, payload)).await {
-        Ok(response) => response,
-        Err(error) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "geo_update_error",
-            &error.to_string(),
-        ),
-    }
-}
-
-fn update_and_reload_geo(state: &CollectorState, payload: GeoUpdateRequest) -> Response {
-    let guard = match GeoUpdateGuard::try_acquire() {
-        Ok(guard) => guard,
-        Err(error) => {
-            return api_error(
-                StatusCode::CONFLICT,
-                "geo_update_in_progress",
-                &error.to_string(),
-            );
-        }
-    };
-    let geo_directory = state.lock().geo_directory.clone();
-    let city = payload
-        .city_url
-        .or(payload.country_url)
-        .unwrap_or_else(|| geo_updater::DEFAULT_CITY_SOURCE.to_owned());
-    let asn = payload
-        .asn_url
-        .unwrap_or_else(|| geo_updater::DEFAULT_ASN_SOURCE.to_owned());
-
-    match geo_updater::update_geo_databases_with_urls(&geo_directory, &city, &asn, &guard) {
-        Ok((directory, updated_files)) => {
-            let enabled = reload_geo_provider(state, &directory);
-            let status = geo_updater::get_geo_status(&directory, enabled);
-            api_ok(json!({
-                "success": true,
-                "message": "Geo databases updated and reloaded successfully",
-                "updated_files": updated_files,
-                "status": status,
-            }))
-        }
-        Err(
-            ref error @ GeoUpdateError::Partial {
-                ref directory,
-                ref updated,
-                ref failed,
-                ..
-            },
-        ) => {
-            reload_geo_provider(state, directory);
-            api_error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &json!({
-                    "code": "geo_update_error",
-                    "message": error.to_string(),
-                    "updated": updated,
-                    "failed": failed,
-                }),
-            )
-        }
-        Err(error) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "geo_update_error",
-            &error.to_string(),
-        ),
-    }
-}
-
-fn reload_geo_provider(state: &CollectorState, directory: &FsPath) -> bool {
-    let mut inner = state.lock();
-    let load = netqmon_geo::LocalDbProvider::load(directory);
-    for warning in &load.warnings {
-        tracing::warn!(warning, "geo reload warning");
-    }
-    let enabled = load.provider.is_enabled();
-    inner.geo_directory = directory.to_path_buf();
-    inner.geo_provider = Arc::new(load.provider);
-    *state
-        .query_geo
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&inner.geo_provider);
-    tracing::info!(enabled, directory = %directory.display(), "geo provider reloaded successfully");
-    enabled
 }
 
 #[cfg(test)]

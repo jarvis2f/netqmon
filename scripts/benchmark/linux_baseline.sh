@@ -182,8 +182,8 @@ fi
   echo "git_sha=$(git -C "${REPO_ROOT}" rev-parse HEAD 2>/dev/null || echo unknown)"
   echo "collector_bin=${COLLECTOR_BIN}"
   echo "loadgen_bin=${LOADGEN_BIN}"
-  echo "storage_backend=v2"
-  echo "traffic_storage_root=${DATA_DIR}/netqmon.db.v2"
+  echo "storage_backend=local"
+  echo "traffic_storage_root=${DATA_DIR}/netqmon.db.traffic"
   echo "use_mock_classifier=${USE_MOCK_CLASSIFIER}"
   echo "ui_server_js=${UI_SERVER_JS:-none}"
   free -m || true
@@ -282,8 +282,8 @@ else
   p=$!; child_pids+=("$p"); echo "$p" >> "${PIDS_FILE}"
 fi
 
-NETQMON_STORAGE_BACKEND=v2 \
-NETQMON_STORAGE_V2_QUERY_DIR="${DATA_DIR}/netqmon.db.v2" \
+NETQMON_STORAGE_BACKEND=local \
+NETQMON_TRAFFIC_DATA_DIR="${DATA_DIR}/netqmon.db.traffic" \
 NETQMON_COLLECTOR_PUBLIC_ADDR="${PUBLIC_ADDR}" \
 NETQMON_COLLECTOR_INTERNAL_ADDR="${INTERNAL_ADDR}" \
 NETQMON_COLLECTOR_ENROLLMENT_TOKEN="${ENROLLMENT_TOKEN}" \
@@ -341,12 +341,12 @@ curl --fail --silent "http://${PUBLIC_ADDR}/health" >/dev/null
 curl --fail --silent "http://${INTERNAL_ADDR}/internal/health" >/dev/null
 CGROUP_DIR=$(cat "${CGROUP_FILE}")
 
-# 5. Sample controller PIDs, cgroup, the full data root, and the V2 traffic directory.
+# 5. Sample controller PIDs, cgroup, the full data root, and the traffic directory.
 # SQLite metrics describe control-plane and policy databases.
 python3 "${SCRIPT_DIR}/collect_metrics.py" \
   --output "${OUTPUT_DIR}/metrics.json" \
   --storage-root "${DATA_DIR}" \
-  --storage-root "${DATA_DIR}/netqmon.db.v2" \
+  --storage-root "${DATA_DIR}/netqmon.db.traffic" \
   --sqlite-db "${DATA_DIR}/netqmon.db" \
   --pid-file "${PIDS_FILE}" \
   --cgroup-path "${CGROUP_DIR}" \
@@ -412,7 +412,7 @@ wait "${SCOPE_PID}" || true
 SCOPE_PID=""
 
 # 8. Assert zero null required Linux metrics
-python3 - "${OUTPUT_DIR}/metrics.json" "${DATA_DIR}/netqmon.db.v2" <<'PY'
+python3 - "${OUTPUT_DIR}/metrics.json" "${DATA_DIR}/netqmon.db.traffic" <<'PY'
 import json
 import sys
 
@@ -439,7 +439,7 @@ traffic_root = next(
     None,
 )
 if not traffic_root or traffic_root["total_logical_bytes"] <= 0:
-    sys.exit("ERROR: missing V2 traffic filesystem metrics")
+    sys.exit("ERROR: missing traffic filesystem metrics")
 missing = [name for name, val in required_paths if val is None]
 if missing:
     print(f"ERROR: Linux baseline metrics contain null values: {missing}", file=sys.stderr)

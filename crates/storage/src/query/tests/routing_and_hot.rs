@@ -1,103 +1,4 @@
-use netqmon_protocol::v1::{Direction, FlowDelta, FlowLifecycle, FlowScope, TelemetryBatch};
-
 use super::*;
-use crate::engine::TrafficRetention;
-use crate::fact::TrafficFact;
-use crate::manifest::Manifest;
-use crate::seal::seal;
-use crate::{FlowAttribution, PersistDisposition};
-
-const HOUR: i64 = 3_600_000;
-const DAY: i64 = 24 * HOUR;
-const POLICY: TrafficRetention = TrafficRetention {
-    minute_days: 1,
-    hour_days: 2,
-    day_days: 0,
-};
-
-fn setup() -> (TempDir, TrafficEngine) {
-    let dir = tempfile::Builder::new()
-        .prefix("netqmon's [data]-")
-        .tempdir()
-        .unwrap();
-    let backend = TrafficEngine::open(dir.path()).unwrap();
-    (dir, backend)
-}
-
-fn plan(from_ms: i64, to_ms: i64) -> QueryPlan {
-    QueryPlan {
-        window: TimeWindow { from_ms, to_ms },
-        tier: None,
-        dimension: Dimension::Total,
-        limit: 100,
-        offset: 0,
-    }
-}
-
-fn batch(seq: u64, ms: i64, bytes: u64) -> TelemetryBatch {
-    let at = u64::try_from(ms).unwrap();
-    TelemetryBatch {
-        gateway_id: "gateway".into(),
-        boot_id: "boot".into(),
-        sequence: seq,
-        sent_at: at,
-        flows: vec![FlowDelta {
-            ip_version: 4,
-            protocol: 6,
-            client_ip: vec![10, 0, 0, 2],
-            client_port: 12_345,
-            remote_ip: vec![192, 0, 2, 1],
-            remote_port: 443,
-            scope: FlowScope::Internet as i32,
-            direction: Direction::Upload as i32,
-            lifecycle: FlowLifecycle::Ended as i32,
-            first_seen_unix_ms: at,
-            last_seen_unix_ms: at + 1,
-            upload_bytes: bytes,
-            download_bytes: bytes / 2,
-            packets: 1,
-            ..FlowDelta::default()
-        }],
-        ..TelemetryBatch::default()
-    }
-}
-
-fn append(backend: &mut TrafficEngine, seq: u64, ms: i64, bytes: u64) {
-    let batch = batch(seq, ms, bytes);
-    assert_eq!(
-        backend.append_batch(&batch, &[], batch.sent_at).unwrap(),
-        PersistDisposition::Accepted
-    );
-}
-
-fn maintain(backend: &mut TrafficEngine) {
-    backend
-        .maintain_traffic(u64::try_from(3 * DAY).unwrap(), POLICY)
-        .unwrap();
-}
-
-fn fact(bucket_start_ms: i64) -> TrafficFact {
-    TrafficFact {
-        gateway_id: GatewayId(1),
-        scope: FlowScope::Internet,
-        direction: Direction::Upload,
-        protocol: 6,
-        ip_version: IpVersion::V4,
-        device_id: DeviceId(2),
-        application_id: ApplicationId(3),
-        category_id: CategoryId(4),
-        organization_id: OrganizationId(5),
-        protocol_id: ProtocolId(6),
-        domain_id: DomainId(7),
-        remote_ip_id: RemoteIpId(8),
-        upload_bytes: 19,
-        download_bytes: 11,
-        packets: 2,
-        flow_count: 1,
-        bucket_ms: Tier::Hour.bucket_ms(),
-        bucket_start_ms,
-    }
-}
 
 #[test]
 fn plan_prunes_row_groups_by_window() {
@@ -129,7 +30,9 @@ fn plan_prunes_row_groups_by_window() {
         manifest::FINGERPRINT_READS.set(0);
         PRUNING_READS.set(0);
     }
+    rust_exec::RUST_DECODED_ROW_GROUPS.set(0);
     let result = engine.execute(&backend, request).unwrap();
+    assert_eq!(rust_exec::RUST_DECODED_ROW_GROUPS.get(), 1);
     assert_eq!(result.pruning.selected_parts, 1);
     assert_eq!(result.pruning.pruned_parts, 1);
     assert_eq!(result.pruning.pruned_row_groups, 1);
@@ -152,26 +55,7 @@ fn plan_prunes_row_groups_by_window() {
         assert_eq!(PRUNING_READS.get(), 2);
     }
 
-    // DuckDB's physical plan carries the range filter in the Parquet operator.
-    let db = engine.connect().unwrap();
-    db.execute_batch(CREATE_HOT_TABLE).unwrap();
-    let path = archive.join(&selected.filename);
-    let physical: String = db
-        .query_row(
-            &format!("EXPLAIN {}", query_sql(request.dimension, true, None, "")),
-            params![
-                request.limit,
-                request.offset,
-                Value::List(vec![parquet_file(&path).unwrap()]),
-                request.window.from_ms,
-                request.window.to_ms
-            ],
-            |row| row.get(1),
-        )
-        .unwrap();
-    assert!(physical.contains("READ_PARQUET"));
-    assert!(physical.contains("Filters:") && physical.contains("bucket_start_ms"));
-    fs::remove_file(path).unwrap();
+    fs::remove_file(archive.join(&selected.filename)).unwrap();
     assert!(matches!(
         engine.execute(&backend, request),
         Err(QueryError::Io(_))
@@ -257,6 +141,9 @@ fn cached_part_checks_the_current_manifest_digest() {
 #[test]
 fn query_merges_hot_and_sealed_without_double_count() {
     let (_dir, mut backend) = setup();
+    // Keep the sealed DAY session hot after maintain(3 * DAY) so the late
+    // `reclassify_flow` on `&sealed.flows[0]` still hits the hot projection.
+    backend.set_test_hot_session_evict_enabled(false);
     let sealed = batch(8, DAY, 40);
     append(&mut backend, 8, DAY, 40);
     maintain(&mut backend);
@@ -320,13 +207,71 @@ fn query_merges_hot_and_sealed_without_double_count() {
 }
 
 #[test]
+fn query_merges_hot_and_sealed_after_reclassifying_a_cold_session() {
+    let (_dir, mut backend) = setup();
+    backend.set_test_hot_session_evict_enabled(true);
+    let sealed = batch(8, DAY, 40);
+    append(&mut backend, 8, DAY, 40);
+    maintain(&mut backend);
+    append(&mut backend, 9, DAY + 60_000, 8);
+    append(&mut backend, 10, 2 * DAY, 60);
+    assert_eq!(
+        backend.append_batch(&sealed, &[], sealed.sent_at).unwrap(),
+        PersistDisposition::Duplicate
+    );
+    // Since P2B-9d, late evidence recalls the evicted session and advances the journal.
+    backend
+        .reclassify_flow(
+            "gateway",
+            &sealed.flows[0],
+            &FlowAttribution {
+                application_id: "youtube".into(),
+                application_confidence: 1.0,
+                confidence: 1.0,
+                ..FlowAttribution::default()
+            },
+            u64::try_from(2 * DAY).unwrap(),
+        )
+        .unwrap();
+    append(&mut backend, 11, 2 * DAY + 60_000, 20);
+
+    let engine = QueryEngine::new(QueryLimits::default()).unwrap();
+    let result = engine.execute(&backend, plan(DAY, 3 * DAY)).unwrap();
+    assert_eq!(result.pruning.sealed_through, Some(0));
+    assert_eq!(result.pruning.hot_through, Some(4));
+    assert_eq!(
+        result.rows,
+        vec![FactRow {
+            key: FactKey::Total,
+            upload_bytes: 128,
+            download_bytes: 64,
+            packets: 4,
+            flow_count: 4,
+        }]
+    );
+    let by_application = engine
+        .execute(
+            &backend,
+            QueryPlan {
+                dimension: Dimension::Application,
+                ..plan(DAY, 3 * DAY)
+            },
+        )
+        .unwrap();
+    let youtube = backend
+        .dictionary_id(crate::engine::DictionaryKind::Application, "youtube")
+        .unwrap();
+    assert!(by_application.rows.iter().any(|row| {
+        row.key == FactKey::Application(ApplicationId(youtube)) && row.upload_bytes == 40
+    }));
+}
+
+#[test]
 fn query_respects_memory_limit_and_reports_error() {
     let (_dir, mut backend) = setup();
     append(&mut backend, 1, DAY, 40);
-    maintain(&mut backend);
     let engine = QueryEngine::new(QueryLimits {
-        memory_limit_bytes: MIB / 2,
-        temp_limit_bytes: 0,
+        memory_limit_bytes: 1,
         ..QueryLimits::default()
     })
     .unwrap();
@@ -336,33 +281,28 @@ fn query_respects_memory_limit_and_reports_error() {
     };
     let error = engine.execute(&backend, request).unwrap_err();
     assert!(matches!(error, QueryError::ResourceLimit(_)), "{error:?}");
-    assert_eq!(fs::read_dir(engine.temp.path()).unwrap().count(), 0);
+    assert!(
+        engine
+            .execute(&backend, plan(DAY + HOUR, 2 * DAY))
+            .unwrap()
+            .rows
+            .is_empty()
+    );
 }
 
 #[test]
-fn query_timeout_cancels_and_returns_error() {
+fn query_timeout_returns_error_and_executor_can_be_reused() {
+    let (_dir, mut backend) = setup();
+    append(&mut backend, 1, DAY, 40);
     let engine = QueryEngine::new(QueryLimits::default()).unwrap();
-    let mut db = engine.connect().unwrap();
-    let start = Instant::now();
-    let mut interrupted = false;
-    let result = with_timeout(&mut db, start + Duration::from_millis(100), |db| {
-        let error = db
-            .query_row(
-                "SELECT sum(hash(a.i, b.i)) FROM range(100000) a(i), range(100000) b(i)",
-                [],
-                |row| row.get::<_, i128>(0),
-            )
-            .unwrap_err();
-        interrupted = error.to_string().contains("Interrupt");
-        Err::<(), _>(error.into())
+    let request = plan(DAY, DAY + HOUR);
+    let result = engine.prepare_and_run(&backend, request, false, |parts, _, input, _| {
+        rust_exec::execute_query(parts, request, input, Instant::now())
     });
     assert!(matches!(result, Err(QueryError::TimedOut)));
-    assert!(interrupted, "the engine must stop the running query");
-    assert!(start.elapsed() < Duration::from_secs(5));
     assert_eq!(
-        db.query_row("SELECT 1", [], |row| row.get::<_, i32>(0))
-            .unwrap(),
-        1
+        engine.execute(&backend, request).unwrap().rows[0].upload_bytes,
+        40
     );
 }
 
@@ -409,7 +349,60 @@ fn tier_routing_selects_hour_after_minute_expiry() {
 }
 
 #[test]
-fn sql_planner_rejects_unbounded_scan_on_huge_window() {
+fn query_routes_across_day_hour_cold_minute_and_hot_minute_boundaries() {
+    let (_dir, mut backend) = setup();
+    let minute = i64::from(Tier::Minute.bucket_ms());
+    let hot_from = 3 * DAY - 2 * HOUR;
+    for (index, (at, bytes)) in [
+        (0, 10),
+        (DAY, 20),
+        (2 * DAY, 30),
+        (hot_from - minute, 40),
+        (hot_from, 50),
+        (hot_from + minute, 60),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        append(&mut backend, index as u64 + 1, at, bytes);
+    }
+    maintain(&mut backend);
+    let engine = QueryEngine::new(QueryLimits::default()).unwrap();
+    let all = engine
+        .execute(&backend, plan(0, hot_from + minute))
+        .unwrap();
+    assert_eq!(all.rows[0].upload_bytes, 150);
+    assert_eq!(
+        all.pruning
+            .tiers
+            .iter()
+            .map(|slice| slice.tier)
+            .collect::<Vec<_>>(),
+        [Tier::Day, Tier::Hour, Tier::Minute]
+    );
+    assert_eq!(chart_bucket_ms(minute, &all.pruning.tiers), DAY);
+
+    let cold = engine
+        .execute(&backend, plan(hot_from - minute, hot_from))
+        .unwrap();
+    assert_eq!(cold.rows[0].upload_bytes, 40);
+    assert!(cold.pruning.selected_parts > 0);
+    let hot = engine
+        .execute(&backend, plan(hot_from, hot_from + minute))
+        .unwrap();
+    assert_eq!(hot.rows[0].upload_bytes, 50);
+    assert_eq!(hot.pruning.selected_parts, 0);
+    let overlap = engine
+        .execute(&backend, plan(hot_from - minute, hot_from + minute))
+        .unwrap();
+    assert_eq!(overlap.rows[0].upload_bytes, 90);
+    assert_eq!(overlap.pruning.tiers.len(), 1);
+    assert_eq!(overlap.pruning.tiers[0].tier, Tier::Minute);
+    assert_eq!(chart_bucket_ms(minute, &overlap.pruning.tiers), minute);
+}
+
+#[test]
+fn query_planner_rejects_unbounded_scan_on_huge_window() {
     let (_dir, mut backend) = setup();
     append(&mut backend, 1, DAY, 40);
     append(&mut backend, 2, DAY + HOUR, 60);
@@ -546,7 +539,7 @@ fn distinct_application_clients_deduplicates_across_hot_and_archive() {
 }
 
 #[test]
-fn hot_table_reuses_batches_across_queries_windows_and_dimensions() {
+fn repeated_hot_queries_respect_windows_dimensions_and_filters() {
     let (_dir, mut backend) = setup();
     append(&mut backend, 1, DAY, 40);
     append(&mut backend, 2, DAY + HOUR, 60);
@@ -559,7 +552,6 @@ fn hot_table_reuses_batches_across_queries_windows_and_dimensions() {
             .execute_rollup(&backend, request, projection)
             .unwrap();
         assert_eq!(result.rows[0].traffic.upload_bytes, 40);
-        assert_eq!(engine.state.lock().unwrap().hot_append_batches, 1);
     }
 
     let request = QueryPlan {
@@ -569,7 +561,6 @@ fn hot_table_reuses_batches_across_queries_windows_and_dimensions() {
     let result = engine.execute(&backend, request).unwrap();
     assert_eq!(result.rows[0].key, FactKey::TransportProtocol(6));
     assert_eq!(result.rows[0].upload_bytes, 60);
-    assert_eq!(engine.state.lock().unwrap().hot_append_batches, 1);
     let filtered = RollupProjection {
         scope: Some(FlowScope::Unspecified),
         ..projection
@@ -581,11 +572,10 @@ fn hot_table_reuses_batches_across_queries_windows_and_dimensions() {
             .rows
             .is_empty()
     );
-    assert_eq!(engine.state.lock().unwrap().hot_append_batches, 1);
 }
 
 #[test]
-fn hot_table_rebuilds_after_append_evidence_and_maintenance() {
+fn hot_query_reflects_append_evidence_and_maintenance() {
     let (_dir, mut backend) = setup();
     let original = batch(1, DAY, 40);
     append(&mut backend, 1, DAY, 40);
@@ -594,28 +584,13 @@ fn hot_table_rebuilds_after_append_evidence_and_maintenance() {
         dimension: Dimension::Application,
         ..plan(DAY, 3 * DAY)
     };
-    let query = |backend: &TrafficEngine, expected_batches| {
-        let (rows, _, _) = engine
-            .execute_with(
-                backend,
-                request,
-                false,
-                None,
-                |db, sources, paths, deadline, _| run_query(db, request, sources, paths, deadline),
-            )
-            .unwrap();
-        assert_eq!(
-            engine.state.lock().unwrap().hot_append_batches,
-            expected_batches
-        );
-        rows
-    };
-    let first = query(&backend, 1);
+    let query = |backend: &TrafficEngine| engine.execute(backend, request).unwrap().rows;
+    let first = query(&backend);
     assert_eq!(first[0].upload_bytes, 40);
     let revision = backend.query_state().unwrap().2.revision();
 
     append(&mut backend, 2, 2 * DAY + HOUR, 60);
-    let appended = query(&backend, 2);
+    let appended = query(&backend);
     assert_eq!(appended[0].upload_bytes, 100);
     let appended_revision = backend.query_state().unwrap().2.revision();
     assert_ne!(appended_revision, revision);
@@ -637,7 +612,7 @@ fn hot_table_rebuilds_after_append_evidence_and_maintenance() {
         backend.query_state().unwrap().2.revision(),
         appended_revision
     );
-    let revised = query(&backend, 3);
+    let revised = query(&backend);
     assert_eq!(revised.len(), 2);
     assert_eq!(revised[1].upload_bytes, 40);
     let FactKey::Application(video) = revised[1].key else {
@@ -648,39 +623,38 @@ fn hot_table_rebuilds_after_append_evidence_and_maintenance() {
         Some("video")
     );
 
+    // Sealing moves the older bucket to Parquet while preserving the query result.
     let before_maintenance = backend.query_state().unwrap().2.revision();
     maintain(&mut backend);
     assert_ne!(
         backend.query_state().unwrap().2.revision(),
         before_maintenance
     );
-    assert_eq!(query(&backend, 4), revised);
+    assert_eq!(query(&backend), revised);
 }
 
 #[test]
-fn hot_table_appends_one_batch_per_chunk_and_skips_batches_on_hit() {
+fn repeated_hot_queries_count_every_fact_in_large_windows() {
     let mut hot = HotAggregator::default();
-    for id in 0..=HOT_BATCH_ROWS as u64 {
+    let fact_count = 2_049;
+    for id in 0..fact_count {
         let mut fact = fact(DAY);
         fact.bucket_ms = Tier::Minute.bucket_ms();
         fact.remote_ip_id = RemoteIpId(id);
         hot.apply_fact(&fact).unwrap();
     }
-    let mut db = Connection::open_in_memory().unwrap();
-    let mut table = HotTable::default();
-    let window = Some(plan(DAY, 2 * DAY).window);
-    let deadline = Instant::now() + Duration::from_secs(5);
-
-    assert_eq!(table.prepare(&mut db, &hot, window, deadline).unwrap(), 2);
-    let rows: usize = db
-        .query_row("SELECT COUNT(*) FROM hot_traffic", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(rows, HOT_BATCH_ROWS + 1);
-    assert_eq!(table.prepare(&mut db, &hot, window, deadline).unwrap(), 0);
+    let mut cache = PartCache::default();
+    let request = plan(DAY, 2 * DAY);
+    for _ in 0..2 {
+        let rows = query_hot(&mut cache, &hot, request).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].upload_bytes, 19 * fact_count);
+        assert_eq!(rows[0].flow_count, fact_count);
+    }
 }
 
 #[test]
-fn hot_table_distinguishes_backends_with_the_same_local_revision() {
+fn hot_query_distinguishes_backends_with_the_same_local_revision() {
     let (_first_dir, mut first) = setup();
     let (_second_dir, mut second) = setup();
     append(&mut first, 1, DAY, 40);
@@ -700,11 +674,10 @@ fn hot_table_distinguishes_backends_with_the_same_local_revision() {
         engine.execute(&second, request).unwrap().rows[0].upload_bytes,
         60
     );
-    assert_eq!(engine.state.lock().unwrap().hot_append_batches, 2);
 }
 
 #[test]
-fn hot_table_reports_counter_overflow_only_in_the_requested_window() {
+fn hot_query_reports_counter_overflow_only_in_the_requested_window() {
     let mut hot = HotAggregator::default();
     let mut overflowing = fact(DAY);
     overflowing.bucket_ms = Tier::Minute.bucket_ms();
@@ -716,65 +689,117 @@ fn hot_table_reports_counter_overflow_only_in_the_requested_window() {
     valid.bucket_ms = Tier::Minute.bucket_ms();
     hot.apply_fact(&valid).unwrap();
 
-    let mut db = Connection::open_in_memory().unwrap();
-    let mut table = HotTable::default();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let valid_window = Some(plan(DAY + HOUR, 2 * DAY).window);
+    let mut cache = PartCache::default();
+    let valid_window = plan(DAY + HOUR, 2 * DAY);
     assert_eq!(
-        table
-            .prepare(&mut db, &hot, valid_window, deadline)
-            .unwrap(),
-        1
+        query_hot(&mut cache, &hot, valid_window).unwrap()[0].upload_bytes,
+        19
     );
 
-    let overflowing_window = Some(plan(DAY, DAY + HOUR).window);
-    let error = table
-        .prepare(&mut db, &hot, overflowing_window, deadline)
-        .unwrap_err();
+    let overflowing_window = plan(DAY, DAY + HOUR);
+    let error = query_hot(&mut cache, &hot, overflowing_window).unwrap_err();
     assert!(error.to_string().contains("CounterOverflow"));
 }
 
-fn assert_rollup_matches_detail(
-    backend: &TrafficEngine,
-    engine: &QueryEngine,
-    request: QueryPlan,
-    projection: RollupProjection,
-) {
-    let mut grouped = engine
-        .execute_rollup(backend, request, projection)
-        .unwrap()
-        .rows;
-    let ((mut detail, _), _, _) = engine
-        .execute_with(
-            backend,
-            request,
-            true,
-            None,
-            |db, sources, paths, deadline, _| {
-                run_rollup(
-                    db,
-                    RollupQuery {
-                        plan: request,
-                        projection,
-                        page_backend: None,
-                    },
-                    sources,
-                    paths,
-                    deadline,
-                    sources.hot,
-                )
-            },
-        )
-        .unwrap();
-    // Rollups have no SQL ordering contract. Compare every field in key order.
-    let key = |row: &RollupRow| (row.traffic.key, row.category, row.chart_start_ms);
-    grouped.sort_unstable_by_key(key);
-    detail.sort_unstable_by_key(key);
-    assert_eq!(grouped, detail);
+#[test]
+fn hot_query_observes_updates_and_unloads_without_double_counting() {
+    let mut hot = HotAggregator::default();
+    for b in 0..10 {
+        for id in 1..=600 {
+            let mut f = fact(DAY + b * 60_000);
+            f.bucket_ms = Tier::Minute.bucket_ms();
+            f.remote_ip_id = RemoteIpId(id);
+            f.upload_bytes = 10;
+            hot.apply_fact(&f).unwrap();
+        }
+    }
+
+    let mut cache = PartCache::default();
+    let window_a = plan(DAY, DAY + 300_000);
+    let window_b = plan(DAY + 300_000, DAY + 600_000);
+    for request in [window_a, window_b, window_a] {
+        let rows = query_hot(&mut cache, &hot, request).unwrap();
+        assert_eq!(rows[0].upload_bytes, 30_000);
+        assert_eq!(rows[0].flow_count, 3_000);
+    }
+
+    let mut update = fact(DAY);
+    update.bucket_ms = Tier::Minute.bucket_ms();
+    update.remote_ip_id = RemoteIpId(1);
+    update.upload_bytes = 25;
+    hot.apply_fact(&update).unwrap();
+
+    let rows = query_hot(&mut cache, &hot, window_a).unwrap();
+    assert_eq!(rows[0].upload_bytes, 30_025);
+    assert_eq!(rows[0].flow_count, 3_001);
+    assert_eq!(
+        query_hot(&mut cache, &hot, window_b).unwrap()[0].upload_bytes,
+        30_000
+    );
+
+    hot.unload_before(DAY + 300_000);
+    assert!(query_hot(&mut cache, &hot, window_a).unwrap().is_empty());
+    assert_eq!(
+        query_hot(&mut cache, &hot, window_b).unwrap()[0].upload_bytes,
+        30_000
+    );
 }
 
 #[test]
-fn preaggregated_applications_match_detail_before_and_after_correction() {
+fn hot_queries_observe_mutations_and_unloaded_overflow_across_caches() {
+    let mut hot = HotAggregator::default();
+    let mut overflowing = fact(DAY);
+    overflowing.bucket_ms = Tier::Minute.bucket_ms();
+    overflowing.upload_bytes = u64::MAX;
+    hot.apply_fact(&overflowing).unwrap();
+    hot.apply_fact(&overflowing).unwrap();
+
+    let mut valid = fact(DAY + HOUR);
+    valid.bucket_ms = Tier::Minute.bucket_ms();
+    valid.upload_bytes = 42;
+    hot.apply_fact(&valid).unwrap();
+
+    let mut caches = [PartCache::default(), PartCache::default()];
+    let valid_window = plan(DAY + HOUR, 2 * DAY);
+    let overflow_window = plan(DAY, DAY + HOUR);
+    for cache in &mut caches {
+        assert_eq!(
+            query_hot(cache, &hot, valid_window).unwrap()[0].upload_bytes,
+            42
+        );
+    }
+
+    let stale_rev = hot.revision().1;
+    let mut extra = fact(DAY + 2 * HOUR);
+    extra.bucket_ms = Tier::Minute.bucket_ms();
+    extra.upload_bytes = 77;
+    hot.apply_fact(&extra).unwrap();
+    assert!(!hot.clear_dirty_if_revision(stale_rev));
+    assert!(hot.dirty_buckets().contains(&(DAY + 2 * HOUR)));
+    let current_rev = hot.revision().1;
+    assert!(hot.clear_dirty_if_revision(current_rev));
+    assert_eq!(hot.dirty_since_revision(), current_rev);
+
+    for cache in &mut caches {
+        assert_eq!(
+            query_hot(cache, &hot, valid_window).unwrap()[0].upload_bytes,
+            119
+        );
+        assert!(
+            query_hot(cache, &hot, overflow_window)
+                .unwrap_err()
+                .to_string()
+                .contains("CounterOverflow")
+        );
+    }
+    hot.unload_before(DAY + HOUR);
+    for cache in &mut caches {
+        assert!(query_hot(cache, &hot, overflow_window).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn application_rollup_reflects_correction_before_and_after_sealing() {
     let (_dir, mut backend) = setup();
     let original = batch(1, DAY, 40);
     append(&mut backend, 1, DAY, 40);
@@ -791,28 +816,35 @@ fn preaggregated_applications_match_detail_before_and_after_correction() {
         dimension: Dimension::ApplicationProtocol,
         ..plan(DAY + 1, 3 * DAY)
     };
-    let first = engine
-        .execute_rollup(&backend, request, projection)
-        .unwrap();
-    assert_eq!(engine.state.lock().unwrap().hot_append_batches, 0);
-    assert_eq!(first.rows.len(), 1);
-    let FactKey::ApplicationProtocol(app, _) = first.rows[0].traffic.key else {
+    let query = |backend: &TrafficEngine| {
+        engine
+            .execute_rollup(backend, request, projection)
+            .unwrap()
+            .rows
+    };
+    let first = query(&backend);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].traffic.upload_bytes, 180);
+    assert!(first[0].category.is_some());
+    let FactKey::ApplicationProtocol(app, _) = first[0].traffic.key else {
         panic!("expected application/protocol key");
     };
     assert_eq!(
         backend.resolve(DictionaryKind::Application, app.0),
         Some("unknown")
     );
-    assert_rollup_matches_detail(&backend, &engine, request, projection);
-    assert_rollup_matches_detail(
-        &backend,
-        &engine,
-        request,
-        RollupProjection {
-            scope: Some(FlowScope::Unspecified),
-            ..projection
-        },
-    );
+    let excluded = engine
+        .execute_rollup(
+            &backend,
+            request,
+            RollupProjection {
+                scope: Some(FlowScope::Unspecified),
+                ..projection
+            },
+        )
+        .unwrap();
+    assert!(excluded.rows.is_empty());
+
     backend
         .reclassify_flow(
             "gateway",
@@ -826,29 +858,42 @@ fn preaggregated_applications_match_detail_before_and_after_correction() {
             original.sent_at + 1,
         )
         .unwrap();
-    assert_rollup_matches_detail(&backend, &engine, request, projection);
-    maintain(&mut backend);
-    assert_rollup_matches_detail(&backend, &engine, request, projection);
-    let page = QueryPlan {
-        dimension: Dimension::Application,
-        limit: 1,
-        offset: 1,
-        ..plan(DAY, 3 * DAY)
+    let mut revised = query(&backend);
+    revised.sort_unstable_by_key(|row| row.traffic.key);
+    assert_eq!(revised.len(), 2);
+    assert_eq!(revised[0].traffic.key, first[0].traffic.key);
+    assert_eq!(revised[0].traffic.upload_bytes, 140);
+    let FactKey::ApplicationProtocol(video, _) = revised[1].traffic.key else {
+        panic!("expected application/protocol key");
     };
-    let (detail, _, _) = engine
-        .execute_with(
+    assert_eq!(
+        backend.resolve(DictionaryKind::Application, video.0),
+        Some("video")
+    );
+    assert_eq!(revised[1].traffic.upload_bytes, 40);
+    maintain(&mut backend);
+    let mut sealed = query(&backend);
+    sealed.sort_unstable_by_key(|row| row.traffic.key);
+    assert_eq!(sealed, revised);
+
+    let page = engine
+        .execute(
             &backend,
-            page,
-            false,
-            None,
-            |db, sources, paths, deadline, _| run_query(db, page, sources, paths, deadline),
+            QueryPlan {
+                dimension: Dimension::Application,
+                limit: 1,
+                offset: 1,
+                ..plan(DAY, 3 * DAY)
+            },
         )
         .unwrap();
-    assert_eq!(engine.execute(&backend, page).unwrap().rows, detail);
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].key, FactKey::Application(video));
+    assert_eq!(page.rows[0].upload_bytes, 40);
 }
 
 #[test]
-fn preaggregated_chart_matches_detail_across_tiers_and_empty_windows() {
+fn rollup_chart_counts_overlapping_buckets_across_tiers() {
     let (_dir, mut backend) = setup();
     append(&mut backend, 1, DAY, 40);
     append(&mut backend, 2, 2 * DAY, 60);
@@ -866,35 +911,44 @@ fn preaggregated_chart_matches_detail_across_tiers_and_empty_windows() {
         Dimension::ApplicationProtocol,
         Dimension::Destination,
     ] {
-        for (from, to) in [
-            (DAY + 1, 2 * DAY + 1),
-            (2 * DAY, 2 * DAY + 60_000),
-            (3 * DAY, 4 * DAY),
+        for (from, to, expected) in [
+            (DAY + 1, 2 * DAY + 1, vec![(20 * HOUR, 40), (2 * DAY, 60)]),
+            (2 * DAY, 2 * DAY + 60_000, vec![(45 * HOUR, 60)]),
+            (3 * DAY, 4 * DAY, vec![]),
         ] {
-            assert_rollup_matches_detail(
-                &backend,
-                &engine,
-                QueryPlan {
-                    dimension,
-                    ..plan(from, to)
-                },
-                projection,
-            );
+            let mut rows: Vec<_> = engine
+                .execute_rollup(
+                    &backend,
+                    QueryPlan {
+                        dimension,
+                        ..plan(from, to)
+                    },
+                    projection,
+                )
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| (row.chart_start_ms, row.traffic.upload_bytes))
+                .collect();
+            rows.sort_unstable();
+            assert_eq!(rows, expected);
         }
     }
-    assert_rollup_matches_detail(
-        &backend,
-        &engine,
-        plan(DAY, 3 * DAY),
-        RollupProjection {
-            direction: Some(Direction::Download),
-            ..projection
-        },
-    );
+    let excluded = engine
+        .execute_rollup(
+            &backend,
+            plan(DAY, 3 * DAY),
+            RollupProjection {
+                direction: Some(Direction::Download),
+                ..projection
+            },
+        )
+        .unwrap();
+    assert!(excluded.rows.is_empty());
 }
 
 #[test]
-fn preaggregation_reduces_100000_hot_rows_and_caps_high_cardinality() {
+fn rust_rollup_groups_100000_hot_rows_and_groups() {
     let mut hot = HotAggregator::default();
     for id in 0..100_000 {
         let mut fact = fact(DAY + (id % 100) as i64 * 60_000);
@@ -903,38 +957,38 @@ fn preaggregation_reduces_100000_hot_rows_and_caps_high_cardinality() {
         fact.application_id = ApplicationId(id % 50);
         hot.apply_fact(&fact).unwrap();
     }
-    let window = plan(DAY, 2 * DAY).window;
-    let deadline = Instant::now() + Duration::from_secs(10);
     assert_eq!(hot.fact_count(), 100_000);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut cache = PartCache::default();
     for (dimension, width, expected) in [
         (Dimension::Application, None, 50),
         (Dimension::Total, Some(60_000), 100),
+        (Dimension::Destination, Some(60_000), 100_000),
     ] {
+        let plan = QueryPlan {
+            dimension,
+            limit: 4096,
+            ..plan(DAY, 2 * DAY)
+        };
         let projection = RollupProjection {
             chart_bucket_ms: width,
             ..RollupProjection::default()
         };
-        let (groups, scanned) = group_hot(&hot, window, dimension, projection, &[], deadline)
-            .unwrap()
-            .unwrap();
-        assert_eq!((scanned, groups.len()), (100_000, expected));
-    }
-    let projection = RollupProjection {
-        chart_bucket_ms: Some(60_000),
-        ..RollupProjection::default()
-    };
-    assert!(
-        group_hot(
-            &hot,
-            window,
-            Dimension::Destination,
+        let result = rust_exec::execute_rollup(
+            &mut cache,
+            plan,
             projection,
             &[],
-            deadline
-        )
-        .unwrap()
-        .is_none()
-    );
+            hot_query_input(&hot, plan.window),
+            deadline,
+        );
+        let rows = result.unwrap();
+        assert_eq!(rows.len(), expected);
+        assert_eq!(
+            rows.iter().map(|row| row.traffic.flow_count).sum::<u64>(),
+            100_000
+        );
+    }
 }
 
 #[test]
@@ -965,4 +1019,41 @@ fn query_limits_ignore_invalid_environment_values() {
     assert_eq!(limits.scan_rows, defaults.scan_rows);
     assert_eq!(limits.hot_scan_rows, defaults.hot_scan_rows);
     assert_eq!(limits.scan_bytes, defaults.scan_bytes);
+}
+
+#[test]
+fn query_entry_points_agree_on_hot_and_archived_traffic() {
+    let (_dir, mut backend) = setup();
+    let minute = i64::from(Tier::Minute.bucket_ms());
+    let hot_from = 3 * DAY - 2 * HOUR;
+    append(&mut backend, 1, DAY, 40);
+    append(&mut backend, 2, hot_from, 60);
+    append(&mut backend, 3, hot_from + minute, 80);
+    maintain(&mut backend);
+
+    let engine = QueryEngine::new(QueryLimits::default()).unwrap();
+    let res = engine
+        .execute(&backend, plan(DAY, hot_from + 2 * minute))
+        .unwrap();
+    assert_eq!(res.rows[0].upload_bytes, 180);
+    let rollup = engine
+        .execute_rollup(
+            &backend,
+            plan(DAY, hot_from + 2 * minute),
+            RollupProjection::default(),
+        )
+        .unwrap();
+    assert_eq!(rollup.rows[0].traffic.upload_bytes, 180);
+    let page = engine
+        .execute_rollup_page(
+            &backend,
+            QueryPlan {
+                dimension: Dimension::Destination,
+                ..plan(DAY, hot_from + 2 * minute)
+            },
+            RollupProjection::default(),
+        )
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.rows[0].traffic.upload_bytes, 180);
 }

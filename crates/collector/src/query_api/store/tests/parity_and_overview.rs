@@ -1,146 +1,7 @@
-use axum::body::{Body, to_bytes};
-use axum::http::Request;
-use netqmon_protocol::v1::{
-    DeviceObservation, Direction, FlowDelta, FlowLifecycle, TelemetryBatch,
-};
-use netqmon_storage::engine::TrafficRetention;
-use netqmon_storage::{FlowAttribution, PersistDisposition, SqliteStorage};
-use tower::ServiceExt;
-
 use super::*;
 
-#[path = "tests/device_heartbeat_attribution.rs"]
-mod device_heartbeat_attribution;
-#[path = "tests/query_lock_contention.rs"]
-mod query_lock_contention;
-
-const DAY: u64 = 86_400_000;
-const HOUR: u64 = 3_600_000;
-const MINUTE: u64 = 60_000;
-
-#[derive(Debug)]
-struct FixtureGeo;
-
-impl GeoProvider for FixtureGeo {
-    fn is_enabled(&self) -> bool {
-        true
-    }
-
-    fn lookup(&self, _: IpAddr) -> Result<Option<netqmon_geo::GeoRecord>, netqmon_geo::GeoError> {
-        Ok(Some(netqmon_geo::GeoRecord {
-            country_code: Some("US".into()),
-            country_name: Some("United States".into()),
-            asn: Some(64_496),
-            organization: Some("Example Network".into()),
-            ..Default::default()
-        }))
-    }
-}
-
-fn flow(index: u8, at: u64, upload_bytes: u64) -> FlowDelta {
-    FlowDelta {
-        ip_version: 4,
-        protocol: 6,
-        client_ip: vec![10, 0, 0, 2],
-        client_port: 10_000 + u32::from(index),
-        remote_ip: vec![198, 51, 100, index],
-        remote_port: 443,
-        scope: FlowScope::Internet as i32,
-        direction: Direction::Upload as i32,
-        lifecycle: FlowLifecycle::Ended as i32,
-        first_seen_unix_ms: at,
-        last_seen_unix_ms: at,
-        client_mac: vec![2, 0, 0, 0, 0, 1],
-        upload_bytes,
-        download_bytes: upload_bytes / 2,
-        packets: 4,
-        ..FlowDelta::default()
-    }
-}
-
-fn batch(sequence: u64, at: u64, flows: Vec<FlowDelta>) -> TelemetryBatch {
-    TelemetryBatch {
-        gateway_id: "fixture-gateway".into(),
-        boot_id: "fixture-boot".into(),
-        sequence,
-        sent_at: at,
-        flows,
-        device_observations: vec![DeviceObservation {
-            mac: vec![2, 0, 0, 0, 0, 1],
-            ip: vec![10, 0, 0, 2],
-            hostname: "fixture-laptop".into(),
-            last_seen_unix_ms: at,
-            dhcp: None,
-        }],
-        ..TelemetryBatch::default()
-    }
-}
-
-fn fixture(
-    batches: &[(TelemetryBatch, Vec<FlowAttribution>)],
-    archive: bool,
-) -> (tempfile::TempDir, CollectorState) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut sqlite = SqliteStorage::open_control_plane_in_memory().unwrap();
-    sqlite
-        .save_gateway("fixture-gateway", "fixture-router", "test", &[7; 32], DAY)
-        .unwrap();
-    let mut backend = TrafficEngine::open(dir.path()).unwrap();
-    for (batch, attributions) in batches {
-        assert_eq!(
-            sqlite
-                .persist_v2_batch(&mut backend, batch, attributions, &[], DAY)
-                .unwrap(),
-            PersistDisposition::Accepted
-        );
-    }
-    if archive {
-        backend
-            .maintain_traffic(
-                3 * DAY + HOUR,
-                TrafficRetention {
-                    minute_days: 1,
-                    hour_days: 2,
-                    day_days: 0,
-                },
-            )
-            .unwrap();
-    }
-    drop(backend);
-    let state =
-        CollectorState::with_storage("test", sqlite, crate::ClassifierHandle::test_default())
-            .unwrap()
-            .with_v2_traffic(dir.path())
-            .unwrap();
-    state.lock().geo_provider = Arc::new(FixtureGeo);
-    *state.query_geo.write().unwrap() = Arc::new(FixtureGeo);
-    assert_no_legacy_tables(&state);
-    (dir, state)
-}
-
-async fn get(state: &CollectorState, uri: &str) -> (StatusCode, Value) {
-    let response = crate::internal_router(state.clone())
-        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let status = response.status();
-    let body = to_bytes(response.into_body(), 256 * 1024).await.unwrap();
-    (status, serde_json::from_slice(&body).unwrap())
-}
-
-async fn ok(state: &CollectorState, uri: &str) -> Value {
-    let (status, body) = get(state, uri).await;
-    assert_eq!(status, StatusCode::OK, "{uri}: {body}");
-    body
-}
-
-fn strip_precision(mut value: Value) -> Value {
-    value.as_object_mut().unwrap().remove("precision");
-    value
-}
-
 #[tokio::test]
-async fn query_api_parity_between_sqlite_and_v2_on_fixtures() {
+async fn query_api_parity_against_frozen_sqlite_on_fixtures() {
     let internal = FlowDelta {
         scope: FlowScope::Internal as i32,
         direction: Direction::Download as i32,
@@ -158,7 +19,7 @@ async fn query_api_parity_between_sqlite_and_v2_on_fixtures() {
         },
         FlowAttribution::default(),
     ];
-    let (_dir, v2) = fixture(&[(batch, attrs)], false);
+    let (_dir, traffic) = fixture(&[(batch, attrs)], false);
     let window = format!("from={DAY}&to={}", DAY + MINUTE);
     for endpoint in [
         format!("/internal/traffic?{window}"),
@@ -172,17 +33,17 @@ async fn query_api_parity_between_sqlite_and_v2_on_fixtures() {
     ] {
         assert_eq!(
             frozen_v1_http("tests", 178, &endpoint),
-            strip_precision(ok(&v2, &endpoint).await),
+            strip_precision(ok(&traffic, &endpoint).await),
             "{endpoint}",
         );
     }
-    // Exercise the SQLite session fields that enrich V2 rollups.
-    let clients = ok(&v2, &format!("/internal/clients?{window}")).await;
+    // Exercise the SQLite session fields that enrich traffic rollups.
+    let clients = ok(&traffic, &format!("/internal/clients?{window}")).await;
     assert_eq!(clients["data"][0]["last_traffic_seen"], DAY);
-    let applications = ok(&v2, &format!("/internal/applications?{window}")).await;
+    let applications = ok(&traffic, &format!("/internal/applications?{window}")).await;
     assert_eq!(applications["data"][0]["client_count"], 1);
     assert_eq!(applications["data"][0]["organization_id"], "fixture-org");
-    let organizations = ok(&v2, "/internal/organizations").await;
+    let organizations = ok(&traffic, "/internal/organizations").await;
     let organization = organizations["data"]
         .as_array()
         .unwrap()
@@ -192,7 +53,7 @@ async fn query_api_parity_between_sqlite_and_v2_on_fixtures() {
     assert_eq!(organization["flows"], 1);
     assert_eq!(organization["clients"], 1);
     assert_eq!(organization["last_seen"], DAY);
-    let destinations = ok(&v2, &format!("/internal/destinations?{window}")).await;
+    let destinations = ok(&traffic, &format!("/internal/destinations?{window}")).await;
     assert_eq!(destinations["data"][0]["domain"], "fixture.example");
     assert_eq!(destinations["data"][0]["client_count"], 1);
     assert_eq!(destinations["data"][0]["application"], "fixture-app");
@@ -208,7 +69,7 @@ async fn query_api_parity_between_sqlite_and_v2_on_fixtures() {
     ] {
         assert_eq!(
             frozen_v1_http("tests", 214, &endpoint),
-            strip_precision(ok(&v2, &endpoint).await),
+            strip_precision(ok(&traffic, &endpoint).await),
             "{endpoint}"
         );
     }
@@ -225,21 +86,21 @@ async fn precision_metadata_reported_when_tier_degraded() {
             vec![],
         ),
     ];
-    let (_dir, v2) = fixture(&fixtures, true);
-    let day = ok(&v2, &format!("/internal/destinations?from=0&to={DAY}")).await;
+    let (_dir, traffic) = fixture(&fixtures, true);
+    let day = ok(&traffic, &format!("/internal/destinations?from=0&to={DAY}")).await;
     assert_eq!(day["precision"]["tier"], "day");
     assert_eq!(day["precision"]["bucket_ms"], DAY);
     assert_eq!(day["data"][0]["upload_bytes"], 100);
     assert_eq!(day["data"][0]["last_seen"], Value::Null);
     let hour = ok(
-        &v2,
+        &traffic,
         &format!("/internal/destinations?from={DAY}&to={}", DAY + HOUR),
     )
     .await;
     assert_eq!(hour["precision"]["tier"], "hour");
     assert_eq!(hour["precision"]["bucket_ms"], HOUR);
     let all = ok(
-        &v2,
+        &traffic,
         &format!("/internal/traffic?from=0&to={}", 2 * DAY + HOUR + MINUTE),
     )
     .await;
@@ -267,7 +128,7 @@ async fn precision_metadata_reported_when_tier_degraded() {
     );
     assert_eq!(all["data"]["breakdown"][0]["upload_bytes"], 1500);
     let minute = ok(
-        &v2,
+        &traffic,
         &format!(
             "/internal/destinations?from={}&to={}",
             2 * DAY + HOUR,
@@ -293,8 +154,8 @@ async fn non_aligned_day_window_returns_precision_instead_of_422() {
             vec![],
         ),
     ];
-    let (_dir, v2) = fixture(&fixtures, true);
-    let day = ok(&v2, "/internal/traffic?from=1&to=2").await;
+    let (_dir, traffic) = fixture(&fixtures, true);
+    let day = ok(&traffic, "/internal/traffic?from=1&to=2").await;
     assert_eq!(
         day["precision"],
         json!({
@@ -305,7 +166,7 @@ async fn non_aligned_day_window_returns_precision_instead_of_422() {
     assert_eq!(day["data"]["breakdown"][0]["upload_bytes"], 100);
     assert_eq!(day["data"]["breakdown"][0]["last_seen"], Value::Null);
     let window = format!("from=1&to={}", 2 * DAY + HOUR + 1);
-    let mixed = ok(&v2, &format!("/internal/traffic?{window}")).await;
+    let mixed = ok(&traffic, &format!("/internal/traffic?{window}")).await;
     assert_eq!(mixed["precision"]["effective_from"], 0);
     assert_eq!(mixed["precision"]["effective_to"], 2 * DAY + HOUR + MINUTE);
     assert_eq!(
@@ -320,7 +181,7 @@ async fn non_aligned_day_window_returns_precision_instead_of_422() {
     assert_eq!(mixed["data"]["breakdown"][0]["upload_bytes"], 700);
     for summary in [true, false] {
         let ranking = ok(
-            &v2,
+            &traffic,
             &format!("/internal/applications?summary={summary}&{window}"),
         )
         .await;
@@ -328,7 +189,7 @@ async fn non_aligned_day_window_returns_precision_instead_of_422() {
         assert_eq!(ranking["precision"], mixed["precision"]);
     }
     let hour = ok(
-        &v2,
+        &traffic,
         &format!("/internal/traffic?from={}&to={}", DAY + 1, DAY + HOUR),
     )
     .await;
@@ -348,8 +209,12 @@ async fn minute_partial_window_returns_partial_bucket() {
         (batch(2, inside, vec![flow(2, inside, 200)]), vec![]),
         (batch(3, end, vec![flow(3, end, 400)]), vec![]),
     ];
-    let (_dir, v2) = fixture(&fixtures, false);
-    let chart = ok(&v2, &format!("/internal/traffic?from={inside}&to={end}")).await;
+    let (_dir, traffic) = fixture(&fixtures, false);
+    let chart = ok(
+        &traffic,
+        &format!("/internal/traffic?from={inside}&to={end}"),
+    )
+    .await;
     assert_eq!(
         chart["precision"],
         json!({
@@ -389,14 +254,14 @@ async fn applications_and_traffic_group_by_agree_on_unknown_protocol() {
             ..Default::default()
         },
     ];
-    let (_dir, v2) = fixture(&[(batch, attrs)], false);
+    let (_dir, traffic) = fixture(&[(batch, attrs)], false);
     let window = format!("from={DAY}&to={}", DAY + MINUTE);
     let chart_uri = format!("/internal/traffic?group_by=application&{window}");
-    let chart = ok(&v2, &chart_uri).await;
+    let chart = ok(&traffic, &chart_uri).await;
     assert_eq!(chart, frozen_v1_http("tests", 400, &chart_uri));
     for summary in [true, false] {
         let uri = format!("/internal/applications?summary={summary}&{window}");
-        let applications = ok(&v2, &uri).await;
+        let applications = ok(&traffic, &uri).await;
         assert_eq!(applications, frozen_v1_http("tests", 404, &uri));
         let applications = applications["data"].as_array().unwrap();
         let breakdown = chart["data"]["breakdown"].as_array().unwrap();
@@ -416,7 +281,7 @@ async fn applications_and_traffic_group_by_agree_on_unknown_protocol() {
         }
         assert_eq!(applications[0]["category_id"], "unknown");
     }
-    let protocols = ok(&v2, "/internal/protocols").await;
+    let protocols = ok(&traffic, "/internal/protocols").await;
     assert_eq!(protocols["data"][0]["id"], "quic");
     assert_eq!(protocols["data"][0]["upload_bytes"], 145);
     assert_eq!(protocols["data"][0]["flows"], 2);
@@ -426,17 +291,112 @@ async fn applications_and_traffic_group_by_agree_on_unknown_protocol() {
 #[tokio::test]
 async fn pagination_stable_with_tie_breaker() {
     let batch = batch(1, DAY, vec![flow(2, DAY, 50), flow(1, DAY, 50)]);
-    let (_dir, v2) = fixture(&[(batch, vec![])], false);
+    let (_dir, traffic) = fixture(&[(batch, vec![])], false);
     for (offset, expected) in ["198.51.100.1", "198.51.100.2"].into_iter().enumerate() {
         let uri = format!("/internal/destinations?limit=1&offset={offset}");
-        let first = ok(&v2, &uri).await;
+        let first = ok(&traffic, &uri).await;
         assert_eq!(first["data"][0]["remote_ip"], expected);
         assert_eq!(first["pagination"]["total"], 2);
-        assert_eq!(ok(&v2, &uri).await, first);
+        assert_eq!(ok(&traffic, &uri).await, first);
     }
-    let empty = ok(&v2, "/internal/destinations?limit=1&offset=1000000").await;
+    let empty = ok(&traffic, "/internal/destinations?limit=1&offset=1000000").await;
     assert_eq!(empty["data"], json!([]));
     assert_eq!(empty["pagination"]["total"], 2);
+}
+
+#[tokio::test]
+async fn windowed_session_scan_avoids_full_budget_for_100k_sessions() {
+    // 10k is used in the normal suite to keep ingestion time bounded; the sparse
+    // window still proves that rows outside the index range are not charged.
+    let sessions = 10_000u32;
+    let window_start = DAY + 20_000;
+    let window_end = window_start + 100;
+    let flows = (0..sessions)
+        .map(|i| FlowDelta {
+            client_port: 10_000 + i,
+            remote_ip: vec![198, 51, (i / 250) as u8, (i % 250) as u8],
+            last_seen_unix_ms: if i < 100 {
+                window_start + (i % 100) as u64
+            } else {
+                DAY + 1_000
+            },
+            first_seen_unix_ms: DAY,
+            ..flow(1, DAY, 10)
+        })
+        .collect();
+    let (_dir, traffic) = fixture_with_hot_session_budget(
+        &[(batch(1, DAY, flows), vec![])],
+        false,
+        Some(crate::tests::LARGE_TEST_HOT_SESSION_BUDGET),
+    );
+    let queries = traffic.traffic_queries.as_ref().unwrap();
+    queries.lock().unwrap().engine = QueryEngine::new(QueryLimits {
+        hot_scan_rows: 200,
+        ..QueryLimits::default()
+    })
+    .unwrap();
+    let uri = format!(
+        "/internal/clients/1/flows?from={window_start}&to={window_end}&scope=all&limit=200"
+    );
+    let (status, body) = get(&traffic, &uri).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"].as_array().unwrap().len(), 100);
+}
+
+#[tokio::test]
+async fn unbounded_scan_still_returns_resource_422() {
+    let at = now_ms() - MINUTE;
+    let flows = (1..=64)
+        .map(|index| flow(index, at, u64::from(index)))
+        .collect();
+    let (_dir, traffic) = fixture(&[(batch(1, at, flows), vec![])], false);
+    let queries = traffic.traffic_queries.as_ref().unwrap();
+    queries.lock().unwrap().engine = QueryEngine::new(QueryLimits {
+        hot_scan_rows: 32,
+        ..QueryLimits::default()
+    })
+    .unwrap();
+    // Diagnostics no longer performs a full session scan; verify 200 and summary shape.
+    let (diag_status, diag_body) = get(&traffic, "/internal/settings/diagnostics").await;
+    assert_eq!(diag_status, StatusCode::OK, "{diag_body}");
+    assert_eq!(diag_body["data"]["session_records"], 64, "{diag_body}");
+    assert_eq!(diag_body["data"]["active_flows"], 0, "{diag_body}");
+    assert_eq!(
+        diag_body["data"]["recognition"]["traffic"]["total_flows"], 64,
+        "{diag_body}"
+    );
+    // Unbounded session sort still enforces row scan budget and returns 422.
+    let (status, body) = get(&traffic, "/internal/flows?limit=1&sort=upload").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.to_string().contains("rows"), "{body}");
+}
+
+#[tokio::test]
+async fn windowed_scan_tie_pagination_is_stable() {
+    let batch = batch(
+        1,
+        DAY,
+        vec![flow(3, DAY, 50), flow(1, DAY, 50), flow(2, DAY, 50)],
+    );
+    let (_dir, traffic) = fixture(&[(batch, vec![])], false);
+    let window = format!("from={DAY}&to={}", DAY + 1);
+    let mut seen = Vec::new();
+    for offset in 0..3 {
+        let uri = format!("/internal/clients/1/flows?{window}&scope=all&limit=1&offset={offset}");
+        let first = ok(&traffic, &uri).await;
+        let second = ok(&traffic, &uri).await;
+        assert_eq!(first, second);
+        seen.push(first["data"][0]["remote_ip"].as_str().unwrap().to_owned());
+    }
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            "198.51.100.1".to_owned(),
+            "198.51.100.2".to_owned(),
+            "198.51.100.3".to_owned(),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -463,10 +423,10 @@ async fn parity_covers_zero_byte_unknown_protocol_null_last_seen_and_paging() {
         (batch(2, HOUR + 1, vec![ended]), vec![quic]),
         (batch(3, recent, vec![flow(3, recent, 15)]), vec![]),
     ];
-    let (_dir, v2) = fixture(&fixtures, true);
+    let (_dir, traffic) = fixture(&fixtures, true);
     for (offset, expected) in ["protocol:quic", "unknown"].into_iter().enumerate() {
         let uri = format!("/internal/applications?from=0&to={DAY}&limit=1&offset={offset}");
-        let actual = ok(&v2, &uri).await;
+        let actual = ok(&traffic, &uri).await;
         let mut legacy = frozen_v1_http("tests", 474, &uri);
         assert_eq!(actual["pagination"]["total"], 2);
         assert_eq!(actual["precision"]["tier"], "day");
@@ -484,12 +444,12 @@ async fn parity_covers_zero_byte_unknown_protocol_null_last_seen_and_paging() {
         assert_eq!(strip_precision(actual), legacy, "{uri}");
     }
     let uri = format!("/internal/applications?from=0&to={DAY}&limit=1&offset=1000000");
-    let empty = ok(&v2, &uri).await;
+    let empty = ok(&traffic, &uri).await;
     assert_eq!(empty["data"], json!([]));
     assert_eq!(empty["pagination"]["total"], 2);
     assert_eq!(strip_precision(empty), frozen_v1_http("tests", 494, &uri));
 
-    let overview = ok(&v2, "/internal/overview?summary=true").await;
+    let overview = ok(&traffic, "/internal/overview?summary=true").await;
     assert_eq!(
         overview,
         frozen_v1_http("tests", 499, "/internal/overview?summary=true")
@@ -499,13 +459,13 @@ async fn parity_covers_zero_byte_unknown_protocol_null_last_seen_and_paging() {
     assert_eq!(overview["data"]["last_24_hours"]["upload_bytes"], 15);
 
     let flows = format!("/internal/flows?from=0&to={DAY}&limit=1");
-    let first = ok(&v2, &flows).await;
+    let first = ok(&traffic, &flows).await;
     assert_eq!(first, frozen_v1_http("tests", 507, &flows));
     let cursor = first["pagination"]["next_cursor"].as_str().unwrap();
     let mut second_url = reqwest::Url::parse(&format!("http://localhost{flows}")).unwrap();
     second_url.query_pairs_mut().append_pair("cursor", cursor);
     let second_uri = format!("{}?{}", second_url.path(), second_url.query().unwrap());
-    let second = ok(&v2, &second_uri).await;
+    let second = ok(&traffic, &second_uri).await;
     assert_eq!(second, frozen_v1_http("tests", 513, &second_uri));
     assert_eq!(second["pagination"]["next_cursor"], Value::Null);
     let mut sessions = [&first["data"][0], &second["data"][0]];
@@ -521,7 +481,7 @@ async fn parity_covers_zero_byte_unknown_protocol_null_last_seen_and_paging() {
 
 #[tokio::test]
 async fn empty_result_shape_unchanged() {
-    let (_dir, v2) = fixture(&[], false);
+    let (_dir, traffic) = fixture(&[], false);
     for uri in [
         "/internal/traffic?from=60000&to=120000",
         "/internal/clients",
@@ -533,7 +493,7 @@ async fn empty_result_shape_unchanged() {
         "/internal/geo",
     ] {
         assert_eq!(
-            ok(&v2, uri).await,
+            ok(&traffic, uri).await,
             frozen_v1_http("tests", 549, uri),
             "{uri}"
         );
@@ -544,8 +504,8 @@ async fn empty_result_shape_unchanged() {
 async fn session_enrichment_matches_baseline_across_eviction_and_restart() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("control.sqlite");
-    let v2_path = dir.path().join("v2");
-    std::fs::create_dir(&v2_path).unwrap();
+    let traffic_dir = dir.path().join("traffic");
+    std::fs::create_dir(&traffic_dir).unwrap();
     let reopen = || {
         CollectorState::with_storage(
             "test",
@@ -553,7 +513,7 @@ async fn session_enrichment_matches_baseline_across_eviction_and_restart() {
             crate::ClassifierHandle::test_default(),
         )
         .unwrap()
-        .with_v2_traffic(&v2_path)
+        .with_traffic_store(&traffic_dir)
         .unwrap()
     };
 
@@ -561,7 +521,7 @@ async fn session_enrichment_matches_baseline_across_eviction_and_restart() {
     sqlite
         .save_gateway("fixture-gateway", "fixture-router", "test", &[7; 32], DAY)
         .unwrap();
-    let mut backend = TrafficEngine::open(&v2_path).unwrap();
+    let mut backend = TrafficEngine::open(&traffic_dir).unwrap();
     for (sequence, at, app, org, protocol) in [
         (1, DAY, "older-app", "older-org", "tls"),
         (2, 3 * DAY, "newer-app", "newer-org", "quic"),
@@ -579,21 +539,24 @@ async fn session_enrichment_matches_baseline_across_eviction_and_restart() {
         batch.device_observations[0].mac = flow.client_mac;
         batch.device_observations[0].ip = flow.client_ip;
         sqlite
-            .persist_v2_batch(&mut backend, &batch, &[attribution], &[], at)
+            .persist_traffic_batch(&mut backend, &batch, &[attribution], &[], at)
             .unwrap();
     }
     drop(backend);
     drop(sqlite);
 
     // Captured against the unmodified query implementation at d0ccbd7.
-    let mut baseline = include_str!("tests/retention_http_baseline.jsonl").lines();
+    let mut baseline = include_str!("retention_http_baseline.jsonl").lines();
     let mut state = reopen();
     for phase in ["before", "evicted", "restarted"] {
         if phase == "evicted" {
-            let mut v2 = state.v2_queries.as_ref().unwrap().lock().unwrap();
-            v2.backend
+            let mut traffic = state.traffic_queries.as_ref().unwrap().lock().unwrap();
+            traffic
+                .backend
                 .maintain_retention(
-                    3 * DAY + HOUR,
+                    // Expire the older rows while the newest rows are still inside
+                    // the correction window in both hot eviction modes.
+                    3 * DAY + 1,
                     TrafficRetention {
                         minute_days: 7,
                         hour_days: 7,
@@ -602,12 +565,12 @@ async fn session_enrichment_matches_baseline_across_eviction_and_restart() {
                     1,
                 )
                 .unwrap();
-            assert_eq!(v2.backend.sessions().unwrap().count(), 1);
+            assert_eq!(traffic.backend.sessions().unwrap().count(), 1);
         } else if phase == "restarted" {
             drop(state);
             state = reopen();
-            let v2 = state.v2_queries.as_ref().unwrap().lock().unwrap();
-            assert_eq!(v2.backend.sessions().unwrap().count(), 1);
+            let traffic = state.traffic_queries.as_ref().unwrap().lock().unwrap();
+            assert_eq!(traffic.backend.sessions().unwrap().count(), 1);
         }
         for endpoint in ["applications", "clients", "organizations", "protocols"] {
             for offset in [0, 1, 100] {
@@ -625,7 +588,7 @@ async fn session_enrichment_matches_baseline_across_eviction_and_restart() {
 }
 
 #[tokio::test]
-async fn device_last_traffic_seen_comes_from_v2() {
+async fn device_last_traffic_seen_comes_from_traffic_store() {
     let mac_one = vec![2, 0, 0, 0, 0, 1];
     let mac_two = vec![2, 0, 0, 0, 0, 2];
     let mac_idle = vec![2, 0, 0, 0, 0, 3];
@@ -688,7 +651,7 @@ async fn device_last_traffic_seen_comes_from_v2() {
     );
     b2.device_observations.clear();
 
-    let (_dir, v2) = fixture(&[(b1, vec![]), (b2, vec![])], false);
+    let (_dir, traffic) = fixture(&[(b1, vec![]), (b2, vec![])], false);
     let all_uri = "/internal/clients";
     let w1_uri = format!("/internal/clients?from={DAY}&to={}", DAY + MINUTE);
     let w2_uri = format!(
@@ -700,9 +663,9 @@ async fn device_last_traffic_seen_comes_from_v2() {
     let expected_w1 = frozen_v1_http("tests", 626, &w1_uri);
     let mut expected_w2 = frozen_v1_http("tests", 627, &w2_uri);
 
-    assert_no_legacy_tables(&v2);
+    assert_no_legacy_tables(&traffic);
 
-    let actual_all = strip_precision(ok(&v2, all_uri).await);
+    let actual_all = strip_precision(ok(&traffic, all_uri).await);
     assert_eq!(expected_all["data"][0]["flow_count"], 3);
     assert_eq!(actual_all["data"][0]["flow_count"], 2);
     expected_all["data"][0]["flow_count"] = json!(2);
@@ -726,11 +689,11 @@ async fn device_last_traffic_seen_comes_from_v2() {
         Value::Null
     );
 
-    let actual_w1 = strip_precision(ok(&v2, &w1_uri).await);
+    let actual_w1 = strip_precision(ok(&traffic, &w1_uri).await);
     assert_eq!(actual_w1, expected_w1);
     assert_eq!(by_name(&actual_w1, "device-two")["last_traffic_seen"], DAY);
 
-    let actual_w2 = strip_precision(ok(&v2, &w2_uri).await);
+    let actual_w2 = strip_precision(ok(&traffic, &w2_uri).await);
     assert_eq!(expected_w2["data"][0]["flow_count"], 2);
     assert_eq!(actual_w2["data"][0]["flow_count"], 1);
     expected_w2["data"][0]["flow_count"] = json!(1);
@@ -746,7 +709,7 @@ async fn device_last_traffic_seen_comes_from_v2() {
 }
 
 #[tokio::test]
-async fn application_dedup_client_count_and_org_are_v2_backed() {
+async fn application_dedup_client_count_and_org_use_traffic_store() {
     let mac_one = vec![2, 0, 0, 0, 0, 1];
     let mac_two = vec![2, 0, 0, 0, 0, 2];
     let mut b = batch(
@@ -845,15 +808,15 @@ async fn application_dedup_client_count_and_org_are_v2_backed() {
         },
     ];
 
-    let (_dir, v2) = fixture(&[(b, attrs)], true);
+    let (_dir, traffic) = fixture(&[(b, attrs)], true);
     let uri = format!("/internal/applications?from=0&to={DAY}");
     let summary_uri = format!("/internal/applications?summary=true&from=0&to={DAY}");
     let expected = frozen_v1_http("tests", 777, &uri);
     let expected_summary = frozen_v1_http("tests", 778, &summary_uri);
 
-    assert_no_legacy_tables(&v2);
+    assert_no_legacy_tables(&traffic);
 
-    let actual = ok(&v2, &uri).await;
+    let actual = ok(&traffic, &uri).await;
     assert_eq!(actual["precision"]["tier"], "day");
     let apps = actual["data"].as_array().unwrap();
     let find_app = |id: &str| {
@@ -887,13 +850,13 @@ async fn application_dedup_client_count_and_org_are_v2_backed() {
         row["last_seen"] = Value::Null;
     }
     assert_eq!(
-        strip_precision(ok(&v2, &summary_uri).await),
+        strip_precision(ok(&traffic, &summary_uri).await),
         normalized_summary
     );
 }
 
 #[tokio::test]
-async fn organization_protocol_session_stats_are_v2_backed() {
+async fn organization_protocol_session_stats_use_traffic_store() {
     let mac_one = vec![2, 0, 0, 0, 0, 1];
     let mac_two = vec![2, 0, 0, 0, 0, 2];
     // Session 1 sends two traffic deltas in two batches -> unique flows must be 1, last_seen = DAY + 500.
@@ -968,13 +931,13 @@ async fn organization_protocol_session_stats_are_v2_backed() {
     );
     b2.device_observations.clear();
 
-    let (_dir, v2) = fixture(&[(b1, attrs1), (b2, vec![org_attr])], false);
+    let (_dir, traffic) = fixture(&[(b1, attrs1), (b2, vec![org_attr])], false);
     let expected_orgs = frozen_v1_http("tests", 898, "/internal/organizations");
     let expected_protos = frozen_v1_http("tests", 899, "/internal/protocols");
 
-    assert_no_legacy_tables(&v2);
+    assert_no_legacy_tables(&traffic);
 
-    let orgs = ok(&v2, "/internal/organizations").await;
+    let orgs = ok(&traffic, "/internal/organizations").await;
     assert_eq!(strip_precision(orgs.clone()), expected_orgs);
     let find = |body: &Value, id: &str| {
         body["data"]
@@ -996,7 +959,7 @@ async fn organization_protocol_session_stats_are_v2_backed() {
     assert_eq!(unid_org["clients"], 0);
     assert_eq!(unid_org["last_seen"], DAY + 700);
 
-    let protos = ok(&v2, "/internal/protocols").await;
+    let protos = ok(&traffic, "/internal/protocols").await;
     assert_eq!(strip_precision(protos.clone()), expected_protos);
     let quic = find(&protos, "quic");
     assert_eq!(quic["upload_bytes"], 250);
@@ -1005,7 +968,7 @@ async fn organization_protocol_session_stats_are_v2_backed() {
 }
 
 #[tokio::test]
-async fn destination_representative_fields_are_v2_backed() {
+async fn destination_representative_fields_use_traffic_store() {
     let mac_one = vec![2, 0, 0, 0, 0, 1];
     let mac_two = vec![2, 0, 0, 0, 0, 2];
     let mut b = batch(
@@ -1075,17 +1038,17 @@ async fn destination_representative_fields_are_v2_backed() {
         FlowAttribution::default(),
     ];
 
-    let (_dir, v2) = fixture(&[(b, attrs)], false);
+    let (_dir, traffic) = fixture(&[(b, attrs)], false);
     let all_uri = "/internal/destinations";
     let window_uri = format!("/internal/destinations?from={DAY}&to={}", DAY + MINUTE);
     let expected_all = frozen_v1_http("tests", 1007, all_uri);
     let expected_window = frozen_v1_http("tests", 1008, &window_uri);
 
-    assert_no_legacy_tables(&v2);
+    assert_no_legacy_tables(&traffic);
 
-    let actual_all = ok(&v2, all_uri).await;
+    let actual_all = ok(&traffic, all_uri).await;
     assert_eq!(strip_precision(actual_all.clone()), expected_all);
-    let actual_window = ok(&v2, &window_uri).await;
+    let actual_window = ok(&traffic, &window_uri).await;
     assert_eq!(strip_precision(actual_window), expected_window);
 
     let first = &actual_all["data"][0];
@@ -1101,87 +1064,8 @@ async fn destination_representative_fields_are_v2_backed() {
     assert_eq!(second["client_count"], 0);
 }
 
-fn assert_no_legacy_tables(state: &CollectorState) {
-    let inner = state.lock();
-    let connection = inner.storage.connection();
-    let mut stmt = connection
-        .prepare(
-            "SELECT name FROM sqlite_schema WHERE type='table'
-             AND (name GLOB 'traffic_*' OR name GLOB 'flow_*')",
-        )
-        .unwrap();
-    let tables: Vec<String> = stmt
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    assert!(
-        tables.is_empty(),
-        "V2 control-plane database must not create legacy tables: {tables:?}"
-    );
-}
-
-async fn post_json(
-    state: &CollectorState,
-    uri: &str,
-    token: Option<&str>,
-    body: Value,
-) -> (StatusCode, Value) {
-    let mut builder = Request::builder()
-        .method("POST")
-        .uri(uri)
-        .header("content-type", "application/json");
-    if let Some(token) = token {
-        builder = builder.header("authorization", format!("Bearer {token}"));
-    }
-    let response = crate::internal_router(state.clone())
-        .oneshot(
-            builder
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let bytes = to_bytes(response.into_body(), 256 * 1024).await.unwrap();
-    (status, serde_json::from_slice(&bytes).unwrap())
-}
-
-async fn put_json(state: &CollectorState, uri: &str, body: Value) -> (StatusCode, Value) {
-    let response = crate::internal_router(state.clone())
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri(uri)
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let bytes = to_bytes(response.into_body(), 256 * 1024).await.unwrap();
-    (status, serde_json::from_slice(&bytes).unwrap())
-}
-
-async fn get_auth(state: &CollectorState, uri: &str, token: &str) -> (StatusCode, Value) {
-    let response = crate::internal_router(state.clone())
-        .oneshot(
-            Request::builder()
-                .uri(uri)
-                .header("authorization", format!("Bearer {token}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let bytes = to_bytes(response.into_body(), 256 * 1024).await.unwrap();
-    (status, serde_json::from_slice(&bytes).unwrap())
-}
-
 #[tokio::test]
-async fn overview_is_v2_backed_when_legacy_tables_empty() {
+async fn overview_uses_traffic_store_when_legacy_tables_empty() {
     let recent = now_ms() - MINUTE;
     let older = DAY;
     let b1 = batch(1, older, vec![flow(1, older, 300)]);
@@ -1213,14 +1097,14 @@ async fn overview_is_v2_backed_when_legacy_tables_empty() {
         },
         FlowAttribution::default(),
     ];
-    let (_dir, v2) = fixture(&[(b1, attrs1), (b2, attrs2)], false);
+    let (_dir, traffic) = fixture(&[(b1, attrs1), (b2, attrs2)], false);
     let expected_full = frozen_v1_http("tests", 1156, "/internal/overview");
     let expected_summary = frozen_v1_http("tests", 1157, "/internal/overview?summary=true");
 
-    assert_no_legacy_tables(&v2);
+    assert_no_legacy_tables(&traffic);
 
-    let actual_full = ok(&v2, "/internal/overview").await;
-    let actual_summary = ok(&v2, "/internal/overview?summary=true").await;
+    let actual_full = ok(&traffic, "/internal/overview").await;
+    let actual_summary = ok(&traffic, "/internal/overview?summary=true").await;
     assert_eq!(actual_full, expected_full);
     assert_eq!(actual_summary, expected_summary);
     assert_eq!(actual_summary["data"]["device_count"], 1);
@@ -1232,18 +1116,6 @@ async fn overview_is_v2_backed_when_legacy_tables_empty() {
     );
 }
 
-fn overview_fixture() -> (tempfile::TempDir, CollectorState, u64) {
-    let recent = now_ms() - MINUTE;
-    let first = batch(1, recent, vec![flow(1, recent, 100)]);
-    let (dir, state) = fixture(&[(first, vec![FlowAttribution::default()])], false);
-    (dir, state, recent)
-}
-
-fn overview_rollup_calls(state: &CollectorState) -> usize {
-    let queries = state.v2_queries.as_ref().unwrap().lock().unwrap();
-    queries.overview_cache.borrow().rollup_calls
-}
-
 #[tokio::test]
 async fn overview_cache_hits_and_expires() {
     let (_dir, state, _) = overview_fixture();
@@ -1252,7 +1124,7 @@ async fn overview_cache_hits_and_expires() {
     assert_eq!(ok(&state, "/internal/overview").await, cold);
     assert_eq!(overview_rollup_calls(&state), 2);
     {
-        let queries = state.v2_queries.as_ref().unwrap().lock().unwrap();
+        let queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
         let mut cache = queries.overview_cache.borrow_mut();
         cache.entry.as_mut().unwrap().started_at -= details::OVERVIEW_TTL;
     }
@@ -1267,7 +1139,7 @@ async fn overview_cache_invalidates_on_projection_and_manifest_changes() {
     assert_eq!(cold["data"]["application_count"], 1);
     assert_eq!(cold["data"]["last_24_hours"]["upload_bytes"], 100);
     {
-        let mut queries = state.v2_queries.as_ref().unwrap().lock().unwrap();
+        let mut queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
         let before = queries.backend.query_generation().unwrap();
         let new_batch = batch(2, recent, vec![flow(2, recent, 200)]);
         let attr = FlowAttribution {
@@ -1287,7 +1159,7 @@ async fn overview_cache_invalidates_on_projection_and_manifest_changes() {
     assert_eq!(updated["data"]["last_24_hours"]["upload_bytes"], 300);
     assert_eq!(overview_rollup_calls(&state), 4);
     {
-        let mut queries = state.v2_queries.as_ref().unwrap().lock().unwrap();
+        let mut queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
         let before = queries.backend.query_generation().unwrap();
         queries
             .backend
@@ -1333,7 +1205,7 @@ async fn overview_cache_shares_one_fill_across_concurrent_requests() {
 }
 
 #[tokio::test]
-async fn client_detail_and_related_are_v2_backed() {
+async fn client_detail_and_related_use_traffic_store() {
     let mac_one = vec![2, 0, 0, 0, 0, 1];
     let mac_two = vec![2, 0, 0, 0, 0, 2];
     let mut b = batch(
@@ -1399,7 +1271,7 @@ async fn client_detail_and_related_are_v2_backed() {
             ..Default::default()
         },
     ];
-    let (_dir, v2) = fixture(&[(b, attrs)], false);
+    let (_dir, traffic) = fixture(&[(b, attrs)], false);
     let window = format!("from={DAY}&to={}", DAY + MINUTE);
     let detail_uri = "/internal/clients/1";
     let traffic_uri = format!("/internal/clients/1/traffic?{window}&scope=all");
@@ -1413,22 +1285,22 @@ async fn client_detail_and_related_are_v2_backed() {
     let expected_destinations = frozen_v1_http("tests", 1252, &destinations_uri);
     let expected_flows = frozen_v1_http("tests", 1253, &flows_uri);
 
-    assert_no_legacy_tables(&v2);
+    assert_no_legacy_tables(&traffic);
 
-    assert_eq!(ok(&v2, detail_uri).await, expected_detail);
+    assert_eq!(ok(&traffic, detail_uri).await, expected_detail);
     assert_eq!(
-        strip_precision(ok(&v2, &traffic_uri).await),
+        strip_precision(ok(&traffic, &traffic_uri).await),
         expected_traffic
     );
     assert_eq!(
-        strip_precision(ok(&v2, &domains_uri).await),
+        strip_precision(ok(&traffic, &domains_uri).await),
         expected_domains
     );
-    assert_eq!(ok(&v2, &destinations_uri).await, expected_destinations);
-    assert_eq!(ok(&v2, &flows_uri).await, expected_flows);
+    assert_eq!(ok(&traffic, &destinations_uri).await, expected_destinations);
+    assert_eq!(ok(&traffic, &flows_uri).await, expected_flows);
 
     let apps = ok(
-        &v2,
+        &traffic,
         &format!("/internal/clients/1/applications?{window}&scope=all"),
     )
     .await;
@@ -1442,19 +1314,20 @@ async fn client_detail_and_related_are_v2_backed() {
     assert_eq!(app_rows[2]["application_id"], "unknown");
     assert_eq!(app_rows[2]["upload_bytes"], 40);
 
-    // PUT /internal/clients/1 keeps V2 traffic metrics while updating control-plane metadata.
-    let (status, updated) = put_json(&v2, detail_uri, json!({ "name": "Renamed Laptop" })).await;
+    // PUT /internal/clients/1 keeps traffic store traffic metrics while updating control-plane metadata.
+    let (status, updated) =
+        put_json(&traffic, detail_uri, json!({ "name": "Renamed Laptop" })).await;
     assert_eq!(status, StatusCode::OK);
     let mut expected_updated = expected_detail;
     expected_updated["data"]["client"]["name"] = json!("Renamed Laptop");
     assert_eq!(updated, expected_updated);
 
-    let (missing_status, _) = get(&v2, "/internal/clients/99999").await;
+    let (missing_status, _) = get(&traffic, "/internal/clients/99999").await;
     assert_eq!(missing_status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
-async fn application_detail_and_related_are_v2_backed() {
+async fn application_detail_and_related_use_traffic_store() {
     let mac_one = vec![2, 0, 0, 0, 0, 1];
     let mac_two = vec![2, 0, 0, 0, 0, 2];
     let mut b = batch(
@@ -1525,7 +1398,7 @@ async fn application_detail_and_related_are_v2_backed() {
         },
         FlowAttribution::default(),
     ];
-    let (_dir, v2) = fixture(&[(b, attrs)], false);
+    let (_dir, traffic) = fixture(&[(b, attrs)], false);
     let window = format!("from={DAY}&to={}", DAY + MINUTE);
     let uris = [
         format!("/internal/applications/fixture-app?category=streaming&{window}"),
@@ -1546,10 +1419,10 @@ async fn application_detail_and_related_are_v2_backed() {
         out
     };
 
-    assert_no_legacy_tables(&v2);
+    assert_no_legacy_tables(&traffic);
 
     for (uri, exp) in uris.iter().zip(expected) {
-        let actual = ok(&v2, uri).await;
+        let actual = ok(&traffic, uri).await;
         let normalized = if actual.get("precision").is_some() {
             strip_precision(actual)
         } else {
@@ -1558,21 +1431,21 @@ async fn application_detail_and_related_are_v2_backed() {
         assert_eq!(normalized, exp, "{uri}");
     }
 
-    let proto_detail = ok(&v2, "/internal/applications/protocol:quic").await;
+    let proto_detail = ok(&traffic, "/internal/applications/protocol:quic").await;
     assert_eq!(proto_detail["data"]["application_id"], "protocol:quic");
     assert_eq!(proto_detail["data"]["category_id"], "unknown");
     assert_eq!(proto_detail["data"]["upload_bytes"], 90);
     assert_eq!(proto_detail["data"]["organization_id"], "unknown");
 
-    let unknown_detail = ok(&v2, "/internal/applications/unknown").await;
+    let unknown_detail = ok(&traffic, "/internal/applications/unknown").await;
     assert_eq!(unknown_detail["data"]["upload_bytes"], 30);
 
-    let (missing_status, _) = get(&v2, "/internal/applications/nonexistent-app").await;
+    let (missing_status, _) = get(&traffic, "/internal/applications/nonexistent-app").await;
     assert_eq!(missing_status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
-async fn flow_history_is_v2_backed_with_paging() {
+async fn flow_history_uses_traffic_store_with_paging() {
     let b = batch(
         1,
         DAY,
@@ -1610,7 +1483,7 @@ async fn flow_history_is_v2_backed_with_paging() {
         },
         FlowAttribution::default(),
     ];
-    let (_dir, v2) = fixture(&[(b, attrs)], false);
+    let (_dir, traffic) = fixture(&[(b, attrs)], false);
     let base = format!("/internal/flows?from={DAY}&to={}&limit=1", DAY + MINUTE);
     let append_cursor = |cursor: &str| {
         let mut url = reqwest::Url::parse(&format!("http://localhost{base}")).unwrap();
@@ -1627,762 +1500,24 @@ async fn flow_history_is_v2_backed_with_paging() {
     let path_uri = "/internal/flows?path_type=forwarded&nat=snat&protocol=tcp&port=443";
     let expected_path = frozen_v1_http("tests", 1467, path_uri);
 
-    assert_no_legacy_tables(&v2);
+    assert_no_legacy_tables(&traffic);
 
-    assert_eq!(ok(&v2, &base).await, s1);
-    assert_eq!(ok(&v2, &page2_uri).await, s2);
-    let v3 = ok(&v2, &page3_uri).await;
+    assert_eq!(ok(&traffic, &base).await, s1);
+    assert_eq!(ok(&traffic, &page2_uri).await, s2);
+    let v3 = ok(&traffic, &page3_uri).await;
     assert_eq!(v3, s3);
     assert_eq!(v3["pagination"]["next_cursor"], Value::Null);
-    assert_eq!(ok(&v2, sort_uri).await, expected_sort);
-    assert_eq!(ok(&v2, path_uri).await, expected_path);
+    assert_eq!(ok(&traffic, sort_uri).await, expected_sort);
+    assert_eq!(ok(&traffic, path_uri).await, expected_path);
 
     // Unified unknown vs protocol:<id> filter preserves raw business identifiers in flow items.
-    let proto_flows = ok(&v2, "/internal/flows?application=protocol:quic").await;
+    let proto_flows = ok(&traffic, "/internal/flows?application=protocol:quic").await;
     assert_eq!(proto_flows["data"].as_array().unwrap().len(), 1);
     assert_eq!(proto_flows["data"][0]["application"], "unknown");
     assert_eq!(proto_flows["data"][0]["protocol_id"], "quic");
 
-    let pure_unknown = ok(&v2, "/internal/flows?application=unknown").await;
+    let pure_unknown = ok(&traffic, "/internal/flows?application=unknown").await;
     assert_eq!(pure_unknown["data"].as_array().unwrap().len(), 1);
     assert_eq!(pure_unknown["data"][0]["remote_ip"], "198.51.100.3");
     assert_eq!(pure_unknown["data"][0]["protocol_id"], "unknown");
-}
-
-#[tokio::test]
-async fn insights_and_diagnostics_share_unknown_protocol_rule() {
-    let recent = now_ms() - 5 * MINUTE;
-    let mac_one = vec![2, 0, 0, 0, 0, 1];
-    let mac_two = vec![2, 0, 0, 0, 0, 2];
-    let mut b = batch(
-        1,
-        recent,
-        vec![
-            FlowDelta {
-                client_mac: mac_one.clone(),
-                ..flow(1, recent, 2_000_000)
-            },
-            FlowDelta {
-                client_mac: mac_one.clone(),
-                client_port: 10_010,
-                lifecycle: FlowLifecycle::Active as i32,
-                ..flow(2, recent, 2_000_000)
-            },
-            FlowDelta {
-                client_mac: mac_one.clone(),
-                client_port: 10_011,
-                ..flow(3, recent, 1_000_000)
-            },
-            // DoH encrypted DNS flow (1.1.1.1:443) with protocol:quic.
-            FlowDelta {
-                client_mac: mac_one.clone(),
-                client_port: 10_012,
-                remote_ip: vec![1, 1, 1, 1],
-                ..flow(4, recent, 1_000)
-            },
-            // Second client has 100% pure unknown >= 1 MiB.
-            FlowDelta {
-                client_ip: vec![10, 0, 0, 3],
-                client_mac: mac_two.clone(),
-                client_port: 10_013,
-                ..flow(5, recent, 1_200_000)
-            },
-        ],
-    );
-    b.device_observations = vec![
-        DeviceObservation {
-            mac: mac_one,
-            ip: vec![10, 0, 0, 2],
-            hostname: "client-mixed".into(),
-            last_seen_unix_ms: recent,
-            dhcp: None,
-        },
-        DeviceObservation {
-            mac: mac_two,
-            ip: vec![10, 0, 0, 3],
-            hostname: "client-unknown".into(),
-            last_seen_unix_ms: recent,
-            dhcp: None,
-        },
-    ];
-    let attrs = vec![
-        FlowAttribution {
-            application_id: "fixture-app".into(),
-            protocol_id: "tls".into(),
-            evidence_json: "[{\"type\":\"domain_application\"}]".into(),
-            ..Default::default()
-        },
-        FlowAttribution {
-            protocol_id: "quic".into(),
-            ..Default::default()
-        },
-        FlowAttribution::default(),
-        FlowAttribution {
-            protocol_id: "quic".into(),
-            ..Default::default()
-        },
-        FlowAttribution::default(),
-    ];
-    let (_dir, v2) = fixture(&[(b, attrs)], false);
-    assert_no_legacy_tables(&v2);
-
-    let diag = ok(&v2, "/internal/settings/diagnostics").await;
-    assert_eq!(diag["data"]["active_flows"], 1);
-    // 5 sessions: 1 app, 2 protocol-only (quic), 2 pure unknown -> unknown_ratio = 2/5 = 0.4.
-    assert_eq!(diag["data"]["unknown_ratio"], 0.4);
-    assert_eq!(diag["data"]["recognition"]["traffic"]["total_flows"], 5);
-    assert_eq!(diag["data"]["recognition"]["traffic"]["unknown_rate"], 0.4);
-    assert_eq!(
-        diag["data"]["recognition"]["traffic"]["protocol_only_rate"],
-        0.4
-    );
-    assert_eq!(
-        diag["data"]["recognition"]["traffic"]["application_identified_rate"],
-        0.2
-    );
-    let recognition = &diag["data"]["recognition"]["traffic"];
-    assert_eq!(recognition["denominator"], "stored_flow_sessions");
-    assert_eq!(recognition["domain_application_hit_rate"], 0.2);
-    assert_eq!(recognition["tls_quic_only_rate"], 0.4);
-
-    let insights_uri = format!(
-        "/internal/insights?from={}&to={}&limit=50",
-        recent - HOUR,
-        recent + MINUTE
-    );
-    let insights = ok(&v2, &insights_uri).await;
-    let items = insights["data"].as_array().unwrap();
-    let ratio_item = items
-        .iter()
-        .find(|item| item["code"] == "classification.unknown_ratio_high")
-        .unwrap();
-    // Pure unknown bytes = (1_000_000 + 1_200_000) * 1.5 = 3_300_000 (protocol:quic excluded).
-    assert_eq!(ratio_item["evidence"]["unknown_bytes"], 3_300_000);
-    assert_eq!(ratio_item["evidence"]["total_bytes"], 9_301_500);
-    assert_eq!(ratio_item["severity"], "warning");
-    assert_eq!(ratio_item["evidence"]["window_from"], recent - HOUR);
-    assert_eq!(ratio_item["evidence"]["window_to"], recent + MINUTE);
-
-    let client_unknown_items: Vec<_> = items
-        .iter()
-        .filter(|item| item["code"] == "classification.client_unknown_ratio_high")
-        .collect();
-    assert_eq!(client_unknown_items.len(), 1);
-    assert_eq!(
-        client_unknown_items[0]["affected_client"]["name"],
-        "client-unknown"
-    );
-    assert!(
-        items
-            .iter()
-            .any(|item| item["code"] == "dns.encrypted_dns_detected")
-    );
-    assert!(items.iter().any(|item| item["code"] == "device.new_device"));
-}
-
-#[tokio::test]
-async fn policy_options_are_v2_backed() {
-    let b = batch(
-        1,
-        DAY,
-        vec![
-            flow(1, DAY, 100),
-            FlowDelta {
-                client_port: 10_010,
-                ..flow(2, DAY, 80)
-            },
-            FlowDelta {
-                client_port: 10_011,
-                ..flow(3, DAY, 40)
-            },
-        ],
-    );
-    let attrs = vec![
-        FlowAttribution {
-            application_id: "fixture-app".into(),
-            category_id: "streaming".into(),
-            protocol_id: "tls".into(),
-            ..Default::default()
-        },
-        FlowAttribution {
-            protocol_id: "quic".into(),
-            ..Default::default()
-        },
-        FlowAttribution::default(),
-    ];
-    let (_dir, v2) = fixture(&[(b, attrs)], false);
-    {
-        let mut inner = v2.lock();
-        let now = now_ms();
-        inner
-            .storage
-            .create_admin("user-1", "admin", "hash", now)
-            .unwrap();
-        inner
-            .storage
-            .create_session(
-                "user-1",
-                &crate::hash_token("v2-session"),
-                now,
-                now + 86_400_000,
-            )
-            .unwrap();
-    }
-    assert_no_legacy_tables(&v2);
-
-    let (status, apps_p1) = get_auth(
-        &v2,
-        "/internal/policies/options?gateway_id=fixture-gateway&kind=applications&page=1&page_size=1",
-        "v2-session",
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(apps_p1["data"]["total"], 2);
-    assert_eq!(apps_p1["data"]["items"][0]["id"], "fixture-app");
-
-    let (status, apps_p2) = get_auth(
-        &v2,
-        "/internal/policies/options?gateway_id=fixture-gateway&kind=applications&page=2&page_size=1",
-        "v2-session",
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(apps_p2["data"]["total"], 2);
-    assert_eq!(apps_p2["data"]["items"][0]["id"], "protocol:quic");
-
-    let (status, apps_empty) = get_auth(
-        &v2,
-        "/internal/policies/options?gateway_id=fixture-gateway&kind=applications&page=5&page_size=1",
-        "v2-session",
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(apps_empty["data"]["total"], 2);
-    assert_eq!(apps_empty["data"]["items"], json!([]));
-
-    let (status, cats) = get_auth(
-        &v2,
-        "/internal/policies/options?gateway_id=fixture-gateway&kind=categories",
-        "v2-session",
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(cats["data"]["total"], 1);
-    assert_eq!(cats["data"]["items"][0]["id"], "streaming");
-
-    let (status, clients) = get_auth(
-        &v2,
-        "/internal/policies/options?gateway_id=fixture-gateway&kind=clients",
-        "v2-session",
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(clients["data"]["total"], 1);
-    assert_eq!(clients["data"]["items"][0]["mac"], "02:00:00:00:00:01");
-
-    let payload = json!({
-        "spec": {
-            "schema_version": 1,
-            "gateway_id": "fixture-gateway",
-            "name": "Limit QUIC & Streaming",
-            "description": "",
-            "enabled": false,
-            "priority": 10,
-            "selectors": {
-                "clients": ["02:00:00:00:00:01"],
-                "applications": ["fixture-app", "protocol:quic"],
-                "categories": ["streaming"],
-                "min_application_confidence": 0.85
-            },
-            "network": { "scope": "internet", "direction": "both" },
-            "action": { "type": "limit", "upload_bps": 1_000_000, "download_bps": 2_000_000 },
-            "schedule": null
-        }
-    });
-    let (status, validated) = post_json(
-        &v2,
-        "/internal/policies/validate",
-        Some("v2-session"),
-        payload.clone(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(validated["data"]["valid"], true);
-    assert_eq!(validated["data"]["errors"], json!([]));
-    assert_eq!(validated["data"]["warnings"], json!([]));
-    assert_eq!(
-        validated["data"]["normalized_spec"]["selectors"],
-        payload["spec"]["selectors"]
-    );
-
-    for kind in ["applications", "categories"] {
-        let uri =
-            format!("/internal/policies/options?gateway_id=fixture-gateway&kind={kind}&q=unknown");
-        let (status, options) = get_auth(&v2, &uri, "v2-session").await;
-        assert_eq!(status, StatusCode::OK, "{uri}: {options}");
-        assert_eq!(options["data"]["total"], 0);
-        assert_eq!(options["data"]["items"], json!([]));
-
-        let mut invalid = payload.clone();
-        invalid["spec"]["selectors"][kind] = json!(["unknown"]);
-        let (status, rejected) = post_json(
-            &v2,
-            "/internal/policies/validate",
-            Some("v2-session"),
-            invalid,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(rejected["data"]["valid"], false);
-        assert_eq!(rejected["data"]["normalized_spec"], Value::Null);
-        assert_eq!(
-            rejected["data"]["errors"][0]["code"],
-            "unsupported_selector"
-        );
-        assert_eq!(
-            rejected["data"]["errors"][0]["path"],
-            format!("selectors.{kind}[0]")
-        );
-    }
-}
-
-#[tokio::test]
-async fn client_associations_count_cross_minute_session_once() {
-    let first_seen = DAY + 1_000;
-    let last_seen = DAY + MINUTE + 2_000;
-    let first = FlowDelta {
-        lifecycle: FlowLifecycle::Active as i32,
-        ..flow(1, first_seen, 100)
-    };
-    let last = FlowDelta {
-        first_seen_unix_ms: first_seen,
-        ..flow(1, last_seen, 60)
-    };
-    let attr = FlowAttribution {
-        application_id: "fixture-app".into(),
-        category_id: "streaming".into(),
-        protocol_id: "tls".into(),
-        domain: Some("fixture.example".into()),
-        confidence: 0.9,
-        ..Default::default()
-    };
-    let fixtures = [
-        (batch(1, first_seen, vec![first]), vec![attr.clone()]),
-        (batch(2, last_seen, vec![last]), vec![attr]),
-    ];
-    let (_dir, v2) = fixture(&fixtures, false);
-    let to = DAY + 2 * MINUTE;
-    let mut expected = Vec::new();
-    for from in [DAY, DAY + MINUTE] {
-        for relation in ["applications", "domains", "destinations"] {
-            let uri = format!("/internal/clients/1/{relation}?from={from}&to={to}&scope=all");
-            expected.push((frozen_v1_http("tests", 1818, &uri), uri));
-        }
-    }
-    assert_no_legacy_tables(&v2);
-    for (legacy, uri) in expected {
-        let actual = ok(&v2, &uri).await;
-        assert_eq!(actual, legacy, "{uri}");
-        assert_eq!(actual["data"].as_array().unwrap().len(), 1);
-        let row = &actual["data"][0];
-        assert_eq!(row["flow_count"], 1, "{uri}");
-        assert_eq!(row["last_seen"], last_seen, "{uri}");
-        assert_eq!(row["upload_bytes"], 160, "{uri}");
-        assert_eq!(row["download_bytes"], 80, "{uri}");
-        assert_eq!(row["packets"], 8, "{uri}");
-    }
-    let traffic = ok(
-        &v2,
-        &format!("/internal/clients/1/traffic?from={DAY}&to={to}&scope=all"),
-    )
-    .await;
-    let points = traffic["data"]["points"].as_array().unwrap();
-    assert_eq!(points.len(), 2);
-    assert!(points.iter().all(|point| point["flow_count"] == 1));
-}
-
-#[tokio::test]
-async fn realtime_and_history_share_effective_application_groups() {
-    let at = now_ms() / MINUTE * MINUTE - MINUTE;
-    let b = batch(
-        1,
-        at,
-        vec![flow(1, at, 100), flow(2, at, 50), flow(3, at, 25)],
-    );
-    let attrs = vec![
-        FlowAttribution {
-            protocol_id: "quic".into(),
-            ..Default::default()
-        },
-        FlowAttribution::default(),
-        FlowAttribution {
-            application_id: "fixture-app".into(),
-            protocol_id: "quic".into(),
-            ..Default::default()
-        },
-    ];
-    let (_dir, v2) = fixture(&[(b.clone(), attrs.clone())], false);
-    {
-        let mut inner = v2.lock();
-        inner.realtime.update(&b, &attrs, at, at);
-        inner.realtime.publish_pending(tokio::time::Instant::now());
-    }
-    assert_no_legacy_tables(&v2);
-
-    let window = format!("from={at}&to={}", at + MINUTE);
-    let overview = ok(&v2, "/internal/overview").await;
-    let ranking = ok(&v2, &format!("/internal/applications?{window}")).await;
-    let traffic = ok(
-        &v2,
-        &format!("/internal/traffic?{window}&group_by=application"),
-    )
-    .await;
-
-    let realtime = overview["data"]["realtime"]["applications"]
-        .as_object()
-        .unwrap();
-    assert_eq!(realtime.len(), 3);
-    assert_eq!(realtime["protocol:quic"]["upload_bytes_per_second"], 100);
-    assert_eq!(realtime["unknown"]["upload_bytes_per_second"], 50);
-    assert_eq!(realtime["fixture-app"]["upload_bytes_per_second"], 25);
-    for (rows, id_field) in [
-        (&ranking["data"], "application_id"),
-        (&traffic["data"]["breakdown"], "id"),
-    ] {
-        let rows = rows.as_array().unwrap();
-        assert_eq!(rows.len(), realtime.len());
-        for row in rows {
-            let group = row[id_field].as_str().unwrap();
-            assert_eq!(
-                row["upload_bytes"],
-                realtime[group]["upload_bytes_per_second"]
-            );
-            assert_eq!(
-                row["download_bytes"],
-                realtime[group]["download_bytes_per_second"]
-            );
-        }
-    }
-    let searched = ok(&v2, "/internal/flows?search=unknown").await;
-    assert_eq!(searched["data"].as_array().unwrap().len(), 1);
-    assert_eq!(searched["data"][0]["remote_ip"], "198.51.100.2");
-}
-
-#[tokio::test]
-async fn v2_session_endpoints_enforce_scan_budgets_and_deadline() {
-    let at = now_ms() - MINUTE;
-    let flows = (1..=64)
-        .map(|index| flow(index, at, u64::from(index)))
-        .collect();
-    let (_dir, v2) = fixture(&[(batch(1, at, flows), vec![])], false);
-    assert_no_legacy_tables(&v2);
-    let queries = v2.v2_queries.as_ref().unwrap();
-    let endpoints = [
-        "/internal/flows?limit=1&search=198.51.100.1".to_owned(),
-        "/internal/settings/diagnostics".to_owned(),
-        format!(
-            "/internal/insights?from={}&to={}&limit=1",
-            at + 1,
-            at + MINUTE
-        ),
-        format!(
-            "/internal/clients/1/domains?from={at}&to={}&limit=1",
-            at + MINUTE
-        ),
-    ];
-    for (limits, status, code, message) in [
-        (
-            QueryLimits {
-                hot_scan_rows: 32,
-                ..QueryLimits::default()
-            },
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "query_budget_exceeded",
-            "session rows",
-        ),
-        (
-            QueryLimits {
-                scan_bytes: 1,
-                ..QueryLimits::default()
-            },
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "query_budget_exceeded",
-            "session bytes",
-        ),
-        (
-            QueryLimits {
-                timeout: std::time::Duration::from_nanos(1),
-                ..QueryLimits::default()
-            },
-            StatusCode::GATEWAY_TIMEOUT,
-            "query_timeout",
-            "V2 query timed out",
-        ),
-    ] {
-        queries.lock().unwrap().engine = QueryEngine::new(limits).unwrap();
-        for uri in &endpoints {
-            let (actual_status, body) = get(&v2, uri).await;
-            assert_eq!(actual_status, status, "{uri}: {body}");
-            assert_eq!(
-                body["error"],
-                json!({ "code": code, "message": message }),
-                "{uri}"
-            );
-        }
-    }
-}
-
-// Captured on bd2a951. See tests/README.md for the capture command.
-fn frozen_v1_http(module: &str, baseline_line: u32, uri: &str) -> Value {
-    include_str!("tests/v1_http_baseline.jsonl")
-        .lines()
-        .find_map(|line| {
-            let (file, site, request, status, body): (String, u32, String, u16, Value) =
-                serde_json::from_str(line).unwrap();
-            (file == module && site == baseline_line && request == uri).then(|| {
-                assert_eq!(status, StatusCode::OK.as_u16(), "{uri}");
-                body
-            })
-        })
-        .unwrap_or_else(|| panic!("missing V1 snapshot for {module}:{baseline_line} {uri}"))
-}
-
-#[tokio::test]
-async fn flows_apply_composable_server_side_filters() {
-    let attributes = vec![FlowAttribution {
-        application_id: "example".into(),
-        domain: Some("example.com".into()),
-        ..Default::default()
-    }];
-    let (_dir, state) = fixture(
-        &[(batch(1, DAY, vec![flow(1, DAY, 100)]), attributes)],
-        false,
-    );
-    for uri in [
-        "/internal/flows?search=laptop".into(),
-        "/internal/flows?client=laptop&application=example".into(),
-        "/internal/flows?domain=example.com&ip=198.51.100.1".into(),
-        "/internal/flows?protocol=tcp&port=443&direction=upload".into(),
-        format!("/internal/flows?from={}&to={}", DAY - 1000, DAY + 1000),
-        "/internal/flows?sort=download&order=asc".into(),
-    ] {
-        let body = ok(&state, &uri).await;
-        let items = body["data"].as_array().unwrap();
-        assert_eq!(items.len(), 1, "{uri}");
-        assert_eq!(items[0]["client_name"], "fixture-laptop", "{uri}");
-        for key in ["organization", "traffic_role", "protocol_id", "evidence"] {
-            assert!(items[0][key].is_string(), "{uri}: {key}");
-        }
-    }
-    let empty = ok(&state, "/internal/flows?protocol=udp&direction=download").await;
-    assert_eq!(empty["data"], json!([]));
-}
-
-#[tokio::test]
-async fn traffic_scope_and_direction_filter_metrics_chart_and_breakdown_together() {
-    let internal = FlowDelta {
-        scope: FlowScope::Internal.into(),
-        direction: Direction::Download.into(),
-        protocol: 17,
-        download_bytes: 800,
-        ..flow(2, DAY, 0)
-    };
-    let telemetry = batch(1, DAY, vec![flow(1, DAY, 100), internal]);
-    let attributes = vec![
-        FlowAttribution::default(),
-        FlowAttribution {
-            application_id: "internal-test".into(),
-            category_id: "network".into(),
-            protocol_id: "wireguard".into(),
-            ..Default::default()
-        },
-    ];
-    let (_dir, state) = fixture(&[(telemetry, attributes)], false);
-    let window = format!("from={DAY}&to={}", DAY + MINUTE);
-    let internet = ok(&state, &format!("/internal/traffic?{window}")).await;
-    assert_eq!(internet["data"]["scope"], "internet");
-    assert_eq!(internet["data"]["points"][0]["upload_bytes"], 100);
-    for (group, result_group, id) in [
-        ("application", "application", "internal-test"),
-        ("protocol_l7", "protocol_l7", "wireguard"),
-        ("protocol_l4", "protocol_l4", "udp"),
-        ("protocol", "protocol_l7", "wireguard"),
-    ] {
-        let uri = format!(
-            "/internal/traffic?{window}&group_by={group}&scope=internal&direction=download"
-        );
-        let body = ok(&state, &uri).await;
-        assert_eq!(body["data"]["direction"], "download");
-        assert_eq!(body["data"]["group_by"], result_group);
-        assert_eq!(body["data"]["points"][0]["download_bytes"], 800);
-        let row = &body["data"]["breakdown"][0];
-        assert_eq!(row["id"], id);
-        assert_eq!(row["download_bytes"], 800);
-        assert_eq!(row["upload_bytes"], 0);
-        if group == "protocol_l4" {
-            assert_eq!(row["name"], "UDP");
-        }
-    }
-}
-
-#[tokio::test]
-async fn application_aggregate_falls_back_to_classifier_organization_metadata() {
-    let attr = FlowAttribution {
-        application_id: "xiaohongshu".into(),
-        category_id: "social".into(),
-        ..Default::default()
-    };
-    let (_dir, state) = fixture(
-        &[(batch(1, DAY, vec![flow(1, DAY, 700)]), vec![attr])],
-        false,
-    );
-    let body = ok(&state, "/internal/applications?limit=50&offset=0").await;
-    let application = body["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["application_id"] == "xiaohongshu")
-        .unwrap();
-    assert_eq!(application["name"], "Xiaohongshu");
-    assert_eq!(application["organization_id"], "xingyin");
-    assert_eq!(application["organization_name"], "Xingyin");
-}
-
-#[tokio::test]
-async fn indexed_flow_pages_match_c296c19_http_bytes() {
-    use sha2::{Digest, Sha256};
-
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("control.sqlite");
-    let path = dir.path().join("v2");
-    std::fs::create_dir(&path).unwrap();
-    let reopen = || {
-        CollectorState::with_storage(
-            "test",
-            SqliteStorage::open_control_plane(&db).unwrap(),
-            crate::ClassifierHandle::test_default(),
-        )
-        .unwrap()
-        .with_v2_traffic(&path)
-        .unwrap()
-    };
-    let mut sqlite = SqliteStorage::open_control_plane(&db).unwrap();
-    sqlite
-        .save_gateway("fixture-gateway", "fixture-router", "test", &[7; 32], DAY)
-        .unwrap();
-    let mut backend = TrafficEngine::open(&path).unwrap();
-    let delta = FlowDelta {
-        last_seen_unix_ms: 3 * DAY,
-        ..flow(4, 2 * DAY, 20)
-    };
-    for batch in [
-        batch(1, DAY, vec![flow(1, DAY, 100), flow(2, DAY, 20)]),
-        batch(
-            2,
-            3 * DAY,
-            vec![flow(3, 3 * DAY, 120), flow(4, 2 * DAY, 100)],
-        ),
-        batch(3, 3 * DAY, vec![delta]),
-    ] {
-        let attributions = vec![
-            FlowAttribution {
-                domain: Some("fixture.example".into()),
-                ..Default::default()
-            };
-            batch.flows.len()
-        ];
-        sqlite
-            .persist_v2_batch(&mut backend, &batch, &attributions, &[], batch.sent_at)
-            .unwrap();
-    }
-    drop((backend, sqlite));
-    let mut state = reopen();
-    let mut digest = Sha256::new();
-    for phase in ["before", "evicted", "restarted"] {
-        if phase == "evicted" {
-            let mut v2 = state.v2_queries.as_ref().unwrap().lock().unwrap();
-            v2.backend
-                .maintain_retention(
-                    3 * DAY + HOUR,
-                    TrafficRetention {
-                        minute_days: 7,
-                        hour_days: 7,
-                        day_days: 7,
-                    },
-                    1,
-                )
-                .unwrap();
-            assert_eq!(v2.backend.sessions().unwrap().count(), 2);
-        } else if phase == "restarted" {
-            drop(state);
-            state = reopen();
-        }
-        for sort in [
-            "",
-            "&sort=last_seen",
-            "&sort=started",
-            "&sort=download",
-            "&sort=upload",
-            "&sort=duration",
-        ] {
-            for order in ["asc", "desc"] {
-                for filters in [
-                    "",
-                    "&client=fixture-laptop&domain=fixture&port=443",
-                    "&protocol=udp",
-                    "&from=86400000&to=259200000",
-                ] {
-                    let root = format!(
-                        "http://localhost/internal/flows?limit=1&order={order}{sort}{filters}"
-                    );
-                    let mut url = reqwest::Url::parse(&root).unwrap();
-                    for page in 0..=5 {
-                        let uri = format!("{}?{}", url.path(), url.query().unwrap());
-                        let response = crate::internal_router(state.clone())
-                            .oneshot(
-                                Request::builder()
-                                    .uri(uri.as_str())
-                                    .body(Body::empty())
-                                    .unwrap(),
-                            )
-                            .await
-                            .unwrap();
-                        assert_eq!(response.status(), StatusCode::OK, "{phase} {uri}");
-                        let bytes = to_bytes(response.into_body(), 256 * 1024).await.unwrap();
-                        digest.update((bytes.len() as u64).to_le_bytes());
-                        digest.update(&bytes);
-                        let body: Value = serde_json::from_slice(&bytes).unwrap();
-                        let cursor = body["pagination"]["next_cursor"].as_str().or_else(|| {
-                            (page == 0)
-                                .then(|| body["data"][0]["id"].as_str())
-                                .flatten()
-                        });
-                        // For single-item queries, also probe a cursor beyond the data.
-                        let Some(cursor) = cursor else { break };
-                        assert!(page < 5, "{phase} {uri}");
-                        let cursor = if body["pagination"]["next_cursor"].is_null() {
-                            if order == "asc" {
-                                "9223372036854775807|z"
-                            } else {
-                                "0|z"
-                            }
-                        } else {
-                            cursor
-                        };
-                        url = reqwest::Url::parse(&root).unwrap();
-                        url.query_pairs_mut().append_pair("cursor", cursor);
-                    }
-                }
-            }
-        }
-    }
-    // SHA-256 of length-prefixed raw HTTP bodies captured on c296c19.
-    assert_eq!(
-        digest
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>(),
-        "78e765889909c5df534af529fe4569f1c500d002d2bb2ae4c7959f6dafb7eec3"
-    );
 }

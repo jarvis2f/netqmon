@@ -37,10 +37,9 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 
 | 环境变量 | 默认值 | 作用说明 |
 | :--- | :--- | :--- |
-| `NETQMON_STORAGE_BACKEND` | `v2` | 支持 `v2`（SQLite 控制面 + V2 Journal/Parquet/DuckDB 流量引擎）、`sqlite`（`v2` 的兼容别名）和 `clickhouse`。使用 `--no-default-features` 构建的 Collector 仅支持 `clickhouse`。 |
-| `NETQMON_COLLECTOR_DATABASE_PATH` | `/data/netqmon.db` | 本地 V2 控制面 SQLite 数据库路径。 |
-| `NETQMON_STORAGE_V2_QUERY_DIR` | `<NETQMON_COLLECTOR_DATABASE_PATH>.v2` | V2 独立流量数据目录（存放 `journal-*.log`、`ingest-seal.json`、`ingest-checkpoint.json`、`ingest-batches.log`、`.v2-writer.lock` 与 `traffic-archive/` 下的 `manifest-*.json`、`part-*.parquet`）。`NETQMON_STORAGE_BACKEND=v2` 时由读写与维护路径共用。 |
-| `NETQMON_LEGACY_PROBE_DIR` | *(系统临时目录)* | 可选，用于存放 V1 升级守卫有界只读探测副本（< 1 MiB）的临时目录。亦可通过 `--legacy-probe-dir <DIR>` 启动参数覆盖。 |
+| `NETQMON_STORAGE_BACKEND` | `local` | 支持 `local`（SQLite 控制面 + Journal/Parquet 流量存储与 Rust 列式直查）和 `clickhouse`。 |
+| `NETQMON_COLLECTOR_DATABASE_PATH` | `/data/netqmon.db` | 本地控制面 SQLite 数据库路径。 |
+| `NETQMON_TRAFFIC_DATA_DIR` | `<NETQMON_COLLECTOR_DATABASE_PATH>.traffic` | 独立流量数据目录（存放 `journal-*.log`、`ingest-seal.json`、`ingest-checkpoint.json`、`ingest-batches.log`、`.traffic-writer.lock` 与 `traffic-archive/` 下的 `manifest-*.json`、`part-*.parquet`）。`NETQMON_STORAGE_BACKEND=local` 时由读写与维护路径共用。 |
 | `NETQMON_LICENSE_STATE_PATH` | `/data/license.json` | 持久化许可证身份与安装凭据。必须位于持久化的 `/data` 中，确保替换容器后安装实例 ID 不变。 |
 | `NETQMON_CLICKHOUSE_URL` | `http://clickhouse:8123` | ClickHouse HTTP 连接地址（当后端为 `clickhouse` 时生效）。 |
 | `NETQMON_CLICKHOUSE_DATABASE` | `default` | ClickHouse 数据库名称。 |
@@ -51,21 +50,21 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 | `NETQMON_QUERY_SCAN_ROWS` | `4000000` | 单个请求最多扫描的归档行数。 |
 | `NETQMON_QUERY_SCAN_BYTES` | `1073741824` | 单次扫描计入的最大字节数。 |
 
-V2 流量 journal 记录默认使用 Zstd（level 1）逐帧压缩。读取端兼容未压缩记录，也支持在同一日志段中回放两种格式。
+本地流量存储通过 Rust 直接查询内存流量投影和 Parquet 列。归档扫描按请求时间窗口筛选分片和行组，只读取查询所需的列。
 
-#### V2 首次启动目录布局与隔离说明
+流量 journal 记录默认使用 Zstd（level 1）逐帧压缩。读取端兼容未压缩记录，也支持在同一日志段中回放两种格式。
 
-`v2` 是存储引擎代号，不是版本兼容开关。
+#### 首次启动目录布局
 
-当以默认后端 `NETQMON_STORAGE_BACKEND=v2` 在干净的数据根目录（例如 `/data/v2/`）首次启动时，会初始化独立的 V2 目录布局，不与任何既有 V1 目录混用：
+当以默认后端 `NETQMON_STORAGE_BACKEND=local` 在干净的数据根目录（例如 `/data/`）首次启动时，会初始化如下目录布局：
 
 ```text
-<v2-data-root>/
+<data-root>/
 ├── netqmon.db                 # 仅含 SQLite 控制面表（sites、gateways、users、auth_sessions、devices、settings、dns_observations、ingest_batches、control_plane_schema_migrations；不含 flow_sessions/traffic_* 表）
 ├── netqmon.db-wal             # 控制面 WAL
 ├── netqmon.db-shm             # 控制面 SHM
-├── netqmon.db.v2/             # 独立 V2 流量数据目录（可通过 NETQMON_STORAGE_V2_QUERY_DIR 显式指定）
-│   ├── .v2-writer.lock        # 单写入者排他锁
+├── netqmon.db.traffic/        # 独立流量数据目录（可通过 NETQMON_TRAFFIC_DATA_DIR 显式指定）
+│   ├── .traffic-writer.lock   # 单写入者排他锁
 │   ├── ingest-seal.json       # Journal 与批次耐久提交边界
 │   ├── ingest-checkpoint.json # 耐久去重检查点
 │   ├── ingest-batches.log     # 已提交批次元数据日志
@@ -77,40 +76,24 @@ V2 流量 journal 记录默认使用 Zstd（level 1）逐帧压缩。读取端�
 └── license.json               # 许可证状态（NETQMON_LICENSE_STATE_PATH）
 ```
 
-#### 从 V1 SQLite 切换
+#### 从 1.1.x 升级（控制面导入）
 
-1. 停止 Collector 和其他 SQLite 写入端。将 V1 主库及现有的 `-wal`、`-shm`、`-journal` 文件一并冷备份，并逐个校验 SHA-256。保存策略、许可配置与原镜像摘要。
-2. 为 V2 选择独立的干净数据目录。配置新的 `NETQMON_COLLECTOR_DATABASE_PATH` 和独立的策略、许可路径。默认流量目录为新数据库路径加 `.v2` 后缀。保留原 V1 文件组和既有 V2 目录。
-3. 启动 V2 后重新创建管理员、注册网关、恢复设备别名与策略，并验证采集和查询。
-
-V2 探测遇到 V1 schema、非空 WAL 或无法验证的库时拒绝启动，不会修改、删除旧 V1 数据库。探测临时空间小于 1 MiB。若需对已确认的控制面库重新探测，请先停用写入端，由 SQLite 执行 `PRAGMA wal_checkpoint(TRUNCATE)` 后再重试。空间不足时可通过 `NETQMON_LEGACY_PROBE_DIR`、`TMPDIR` 或 `--legacy-probe-dir` 指定具备至少 1 MiB 可用空间的目录。
-
-#### 可选的控制面导入（V1 → V2）
-
-V2 启动时不会自动迁移数据，但镜像内置的 `netqmon-migrate` 可以把 V1 控制面数据写入全新的 V2 数据库：
+1.2.0 为破坏性存储格式变更，启动时不会自动迁移 1.1.x 数据库。请使用内置的 `netqmon-migrate` 工具将 1.1.x 控制面数据导入新的 1.2.0 数据库：
 
 ```sh
 # 先停止所有 SQLite 写入端，再由 SQLite 对源库执行 checkpoint。
 sqlite3 /data/netqmon.db "PRAGMA wal_checkpoint(TRUNCATE);"
 
-# 导入到新路径（源库以只读方式打开）。
-netqmon-migrate --from /data/netqmon.db --to /data/netqmon-v2.db
-
 # 只预览各表行数，不写入任何数据。
-netqmon-migrate --from /data/netqmon.db --to /data/netqmon-v2.db --dry-run
+netqmon-migrate --from /data/netqmon.db --to /data/netqmon-1.2.db --dry-run
+
+# 导入到新路径（源库以只读方式打开）。
+netqmon-migrate --from /data/netqmon.db --to /data/netqmon-1.2.db
 ```
 
-迁移的表：`sites`、`gateways`、`users`、`devices`（含 `display_name` 与 `device_type_override`）、`device_addresses`、`device_evidence` 和 `settings`。流量表（`traffic_*`、`flow_*`、`flow_rollup_*`）、DNS 观测、ingest 批次、登录会话以及自托管端点证据均不迁移。默认要求目标是新路径；`--merge` 可追加写入已有 V2 库，`--skip-orphans` 会跳过源库中缺失外键父行的记录，`--without-evidence` 会跳过 `device_evidence`。源库若存在非空 `-wal` 会被拒绝，请先执行 checkpoint；目标必须与源库为不同路径。`--merge` 仅用于同一次导入的重复执行/续导；不要把 V1 数据合并进已经接收过遥测的目标库——`devices` 会保留 V1 的整数 id，id 冲突时该行会被当作「已存在」跳过。
+迁移的表：`sites`、`gateways`、`users`、`devices`（含 `display_name` 与 `device_type_override`）、`device_addresses`、`device_evidence` 和 `settings`。流量表（`traffic_*`、`flow_*`、`flow_rollup_*`）、DNS 观测、ingest 批次、登录会话以及自托管端点证据均不迁移。导入后，在启动 1.2.0 Collector 前设置 `NETQMON_STORAGE_BACKEND=local` 和 `NETQMON_COLLECTOR_DATABASE_PATH=/data/netqmon-1.2.db`。默认要求目标是新路径；`--merge` 可追加写入已有目标库，`--skip-orphans` 会跳过源库中缺失外键父行的记录，`--without-evidence` 会跳过 `device_evidence`。源库若存在非空 `-wal` 会被拒绝，请先执行 checkpoint。
 
-#### 回滚到 V1
-
-V1 SQLite 与 V2 Journal/Parquet 数据不可互转。V2 从切换时起采集，旧历史保留在 V1 文件组中。
-
-1. 停止 V2 Collector，保留 V2 数据目录。
-2. 部署切换前的 V1 镜像或二进制，恢复切换前的环境配置和 V1 原卷，或使用经校验的完整冷备份。
-3. 验证健康检查、登录、旧历史、网关和新批次 ACK。
-
-V2 保存 `flow_sessions_days` 配置并实际生效：维护任务会把超出保留期且已结束的会话从投影中淘汰，并同步清理派生索引。仍在归因窗口内或保留期内的会话不受影响；已归档的 Parquet 分片按正常保留策略处理，不因本次淘汰而变化。
+`flow_sessions_days` 配置控制会话保留期：维护任务会把超出保留期且已结束的会话从投影和冷归档中淘汰，仍在归因窗口内或保留期内的会话不受影响。
 
 读取接口在限流的阻塞任务中执行，普通页面查询可并发 2～4 个、洞察和完整诊断并发 1 个、概览和状态及许可证查询并发 2 个，三类请求分别保留容量。低核数机器上的慢诊断或洞察不会占满其他页面的执行位置。洞察结果按完整请求 URI 缓存 10 秒，相同请求并发到达时共享一次计算，失败响应不会缓存。
 

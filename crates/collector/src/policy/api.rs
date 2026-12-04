@@ -595,31 +595,16 @@ fn policy_options(
     }
 
     let classifier = inner.classifier.clone();
-    #[cfg(feature = "storage-v2")]
-    let mut result = if let Some(v2) = &state.v2_queries
+    let mut result = if let Some(traffic) = &state.traffic_queries
         && matches!(kind, "applications" | "categories")
     {
         drop(inner);
-        crate::query_api::store::serve_result(v2, |queries| {
+        crate::query_api::store::serve_result(traffic, |queries| {
             queries
                 .policy_named_options(&gateway_id, kind, search, page, page_size)
                 .map_err(PolicyLookupError::from)
         })?
     } else {
-        let result = options_result(&PolicyOptionsQuery {
-            storage: &inner.storage,
-            gateway_id: &gateway_id,
-            kind,
-            search,
-            page,
-            page_size,
-            offset,
-        })?;
-        drop(inner);
-        result
-    };
-    #[cfg(not(feature = "storage-v2"))]
-    let mut result = {
         let result = options_result(&PolicyOptionsQuery {
             storage: &inner.storage,
             gateway_id: &gateway_id,
@@ -664,11 +649,7 @@ mod options_concurrency_tests {
         let worker_state = state.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let kinds: &[&str] = if cfg!(feature = "storage-v2") {
-                &["clients", "applications", "categories"]
-            } else {
-                &["clients"]
-            };
+            let kinds: &[&str] = &["clients", "applications", "categories"];
             for kind in kinds {
                 let result = policy_options(&worker_state, Some("gw-1"), kind, "", 1, 100);
                 if tx.send(result).is_err() {
@@ -676,8 +657,7 @@ mod options_concurrency_tests {
                 }
             }
         });
-        let expected_count = if cfg!(feature = "storage-v2") { 3 } else { 1 };
-        let results: Vec<_> = (0..expected_count)
+        let results: Vec<_> = (0..3)
             .map(|_| rx.recv_timeout(Duration::from_secs(2)))
             .collect();
         drop(guard);
@@ -801,7 +781,7 @@ fn option_applications(
 ) -> Result<Vec<Value>, String> {
     let clickhouse = storage
         .clickhouse_storage()
-        .ok_or_else(|| "V2 query engine required for SQLite policy options".to_owned())?;
+        .ok_or_else(|| "traffic query engine required for SQLite policy options".to_owned())?;
     let filter = clickhouse_search("application_id", search);
     let ids: Vec<String> = clickhouse_rows(clickhouse, &format!(
         "SELECT application_id FROM (
@@ -829,7 +809,7 @@ fn option_categories(
 ) -> Result<Vec<Value>, String> {
     let clickhouse = storage
         .clickhouse_storage()
-        .ok_or_else(|| "V2 query engine required for SQLite policy options".to_owned())?;
+        .ok_or_else(|| "traffic query engine required for SQLite policy options".to_owned())?;
     let filter = clickhouse_search("category_id", search);
     let ids: Vec<String> = clickhouse_rows(clickhouse, &format!(
         "SELECT category_id FROM (
@@ -861,7 +841,7 @@ fn items_total(
                 params![gateway_id, search], |row| row.get(0),
             ).map_err(|error| error.to_string())?,
             "applications" | "categories" => {
-                return Err("V2 query engine required for SQLite policy options".to_owned());
+                return Err("traffic query engine required for SQLite policy options".to_owned());
             }
             _ => return Err("unsupported option kind".to_owned()),
         };
@@ -929,13 +909,12 @@ fn policy_catalog(
         return Ok(known);
     }
     let classifier = inner.classifier.clone();
-    #[cfg(feature = "storage-v2")]
-    if let Some(v2) = &state.v2_queries
+    if let Some(traffic_queries) = &state.traffic_queries
         && let Some(connection) = inner.storage.sqlite_connection()
     {
         known = sqlite_client_only_selector_catalog(connection, spec)?;
         drop(inner);
-        let (apps, cats) = crate::query_api::store::serve_result(v2, |queries| {
+        let (apps, cats) = crate::query_api::store::serve_result(traffic_queries, |queries| {
             queries
                 .policy_known_selectors(
                     &spec.gateway_id,
@@ -951,7 +930,7 @@ fn policy_catalog(
     }
     if inner.storage.sqlite_connection().is_some() {
         return Err(
-            "V2 query engine required for SQLite policy selector catalog"
+            "traffic query engine required for SQLite policy selector catalog"
                 .to_owned()
                 .into(),
         );
@@ -968,7 +947,6 @@ fn policy_catalog(
     Ok(known)
 }
 
-#[cfg(feature = "storage-v2")]
 fn sqlite_client_only_selector_catalog(
     connection: &rusqlite::Connection,
     spec: &PolicySpecV1,
@@ -1484,7 +1462,6 @@ fn store_unavailable() -> Response {
 #[derive(Debug)]
 enum PolicyLookupError {
     Storage(String),
-    #[cfg(feature = "storage-v2")]
     Busy,
 }
 
@@ -1494,7 +1471,6 @@ impl From<String> for PolicyLookupError {
     }
 }
 
-#[cfg(feature = "storage-v2")]
 impl From<netqmon_storage::query::QueryError> for PolicyLookupError {
     fn from(error: netqmon_storage::query::QueryError) -> Self {
         match error {
@@ -1510,11 +1486,10 @@ fn policy_lookup_failure(error: PolicyLookupError) -> Response {
             tracing::error!(%error, "policy lookup failed");
             store_unavailable()
         }
-        #[cfg(feature = "storage-v2")]
         PolicyLookupError::Busy => crate::query_api::store::with_retry_after(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "query_busy",
-            "V2 query executor is busy",
+            "traffic query executor is busy",
             None,
         )),
     }

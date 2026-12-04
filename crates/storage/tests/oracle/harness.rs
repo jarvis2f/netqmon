@@ -37,6 +37,52 @@ pub struct FlowSessionRow {
     pub scope: i64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EndpointWindowObservation {
+    pub destination_bytes: i128,
+    pub destination_total_groups: u64,
+    pub geo_bytes: i128,
+    pub traffic_bytes: i128,
+    pub traffic_point_count: usize,
+    pub insight_minute_bytes: i128,
+    pub insight_minute_rows: usize,
+    pub insight_session_bytes: i128,
+    pub insight_session_rows: usize,
+    pub insight_rejected_reversed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TierSliceObservation {
+    pub bucket_ms: i32,
+    pub from_ms: i64,
+    pub to_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChartPointObservation {
+    pub chart_start_ms: i64,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+}
+
+impl ChartPointObservation {
+    #[must_use]
+    pub fn total_bytes(&self) -> i128 {
+        i128::from(self.upload_bytes) + i128::from(self.download_bytes)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoutingQueryObservation {
+    pub tiers: Vec<TierSliceObservation>,
+    pub selected_parts: usize,
+    pub effective_chart_bucket_ms: i64,
+    pub points: Vec<ChartPointObservation>,
+    pub strict_unaligned_rejected: bool,
+    pub strict_finer_tier_rejected: bool,
+    pub routed_slice_tiers: Vec<(i32, i128)>,
+}
+
 pub trait OracleHarness: Sized {
     const EXCLUSIVE_TIERS: bool = false;
 
@@ -72,4 +118,17 @@ pub trait OracleHarness: Sized {
     fn session_bytes_by_last_seen(&self, from: u64, to: u64) -> i128;
     fn hour_table_bytes(&self, from: u64, to: u64) -> i128;
     fn unknown_ratio(&self, since: u64) -> f64;
+    fn observe_endpoint_windows(
+        &self,
+        from: u64,
+        to: u64,
+        internet_only: bool,
+    ) -> EndpointWindowObservation;
+    fn observe_tier_routing(
+        &self,
+        from: u64,
+        to: u64,
+        chart_bucket_ms: i64,
+        max_strict_tier: Option<i32>,
+    ) -> RoutingQueryObservation;
 }

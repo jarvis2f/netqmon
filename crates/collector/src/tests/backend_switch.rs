@@ -2,21 +2,15 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::Path;
 
-#[cfg(feature = "storage-v2")]
 use netqmon_protocol::PROTOCOL_VERSION;
-#[cfg(feature = "storage-v2")]
 use netqmon_protocol::v1::{
     Direction, EnrollRequest, FlowDelta, FlowLifecycle, FlowScope, TelemetryBatch,
 };
-#[cfg(feature = "storage-v2")]
-use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 
 use super::*;
 
-#[cfg(feature = "storage-v2")]
 const START_MS: u64 = 1_700_000_000_000;
-#[cfg(feature = "storage-v2")]
 const DAY_MS: u64 = 86_400_000;
 
 fn config_from_pairs(pairs: &[(&str, &str)]) -> Result<CollectorConfig, ConfigError> {
@@ -52,37 +46,7 @@ fn initialize_for_test(config: &CollectorConfig) -> Result<CollectorState, Box<d
     )
 }
 
-#[cfg(feature = "storage-v2")]
-fn create_legacy_v1_fixture(path: &Path) {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    let conn = rusqlite::Connection::open(path).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE gateways(id TEXT PRIMARY KEY, name TEXT NOT NULL);
-         CREATE TABLE flow_sessions(
-             id TEXT PRIMARY KEY,
-             gateway_id TEXT NOT NULL,
-             upload_bytes INTEGER NOT NULL,
-             download_bytes INTEGER NOT NULL
-         );
-         CREATE TABLE traffic_total_minute(
-             timestamp INTEGER NOT NULL,
-             gateway_id TEXT NOT NULL,
-             upload_bytes INTEGER NOT NULL,
-             download_bytes INTEGER NOT NULL
-         );
-         INSERT INTO gateways(id, name) VALUES ('gw-1', 'legacy-router');
-         INSERT INTO flow_sessions(id, gateway_id, upload_bytes, download_bytes)
-             VALUES ('flow-1', 'gw-1', 256, 0);
-         INSERT INTO traffic_total_minute(timestamp, gateway_id, upload_bytes, download_bytes)
-             VALUES (1700000000000, 'gw-1', 256, 0);",
-    )
-    .unwrap();
-}
-
-#[cfg(feature = "storage-v2")]
-fn v2_batch(gateway: &str, sequence: u64, time_ms: u64) -> TelemetryBatch {
+fn telemetry_batch(gateway: &str, sequence: u64, time_ms: u64) -> TelemetryBatch {
     let mut batch = sample_batch(gateway, sequence);
     batch.sent_at = time_ms;
     batch.flows[0] = FlowDelta {
@@ -104,7 +68,6 @@ fn v2_batch(gateway: &str, sequence: u64, time_ms: u64) -> TelemetryBatch {
     batch
 }
 
-#[cfg(feature = "storage-v2")]
 fn sqlite_table_names(connection: &rusqlite::Connection) -> Vec<String> {
     let mut stmt = connection
         .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
@@ -115,26 +78,20 @@ fn sqlite_table_names(connection: &rusqlite::Connection) -> Vec<String> {
         .unwrap()
 }
 
-#[cfg(feature = "storage-v2")]
-fn file_sha256(path: &Path) -> [u8; 32] {
-    Sha256::digest(std::fs::read(path).unwrap()).into()
-}
-
 #[test]
-fn default_backend_is_v2() {
+fn default_backend_is_local() {
     let default_config = config_from_pairs(&[]).unwrap();
-    assert_eq!(default_config.storage_backend, StorageBackendMode::V2);
+    assert_eq!(default_config.storage_backend, StorageBackendMode::Local);
 
     let empty_override = config_from_pairs(&[(STORAGE_BACKEND_ENV, "   ")]).unwrap();
-    assert_eq!(empty_override.storage_backend, StorageBackendMode::V2);
+    assert_eq!(empty_override.storage_backend, StorageBackendMode::Local);
 
-    let explicit_v2 = config_from_pairs(&[(STORAGE_BACKEND_ENV, "V2")]).unwrap();
-    assert_eq!(explicit_v2.storage_backend, StorageBackendMode::V2);
+    let explicit_local = config_from_pairs(&[(STORAGE_BACKEND_ENV, "LOCAL")]).unwrap();
+    assert_eq!(explicit_local.storage_backend, StorageBackendMode::Local);
 
-    let alias_sqlite = config_from_pairs(&[(STORAGE_BACKEND_ENV, "sqlite")]).unwrap();
-    assert_eq!(alias_sqlite.storage_backend, StorageBackendMode::V2);
-
-    assert!(config_from_pairs(&[(STORAGE_BACKEND_ENV, "LEGACY")]).is_err());
+    for obsolete_backend in ["sqlite", "v2", "legacy"] {
+        assert!(config_from_pairs(&[(STORAGE_BACKEND_ENV, obsolete_backend)]).is_err());
+    }
 
     let clickhouse = config_from_pairs(&[(STORAGE_BACKEND_ENV, "ClickHouse")]).unwrap();
     assert_eq!(clickhouse.storage_backend, StorageBackendMode::ClickHouse);
@@ -146,62 +103,38 @@ fn default_backend_is_v2() {
     let db_arg = db_path.to_str().unwrap();
     let runtime_config = config_from_pairs(&[("NETQMON_COLLECTOR_DATABASE_PATH", db_arg)]).unwrap();
 
-    #[cfg(feature = "storage-v2")]
-    {
-        let state = initialize_for_test(&runtime_config).unwrap();
-        assert!(state.v2_queries.is_some());
-        assert!(state.lock().v2_traffic.is_some());
-        let tables = sqlite_table_names(state.lock().storage.connection());
-        assert!(
-            tables
-                .iter()
-                .any(|name| name == "control_plane_schema_migrations")
-        );
-        assert!(!tables.iter().any(|name| name == "flow_sessions"));
-    }
-
-    #[cfg(not(feature = "storage-v2"))]
-    {
-        let err = initialize_for_test(&runtime_config)
-            .err()
-            .expect("default V2 backend without storage-v2 feature must fail closed");
-        let msg = err.to_string();
-        assert!(msg.contains("storage-v2"), "{msg}");
-        assert!(msg.contains(STORAGE_BACKEND_CLICKHOUSE), "{msg}");
-        assert!(!msg.contains("legacy"), "{msg}");
-        assert!(!db_path.exists());
-    }
+    let state = initialize_for_test(&runtime_config).unwrap();
+    assert!(state.traffic_queries.is_some());
+    assert!(state.lock().traffic_store.is_some());
+    let tables = sqlite_table_names(state.lock().storage.connection());
+    assert!(
+        tables
+            .iter()
+            .any(|name| name == "control_plane_schema_migrations")
+    );
+    assert!(!tables.iter().any(|name| name == "flow_sessions"));
 }
 
-#[cfg(feature = "storage-v2")]
 #[test]
-fn v2_first_start_creates_separate_data_dir() {
+fn first_start_creates_separate_traffic_data_dir() {
     let dir = tempdir().unwrap();
-    let v1_dir = dir.path().join("v1-root");
-    std::fs::create_dir_all(&v1_dir).unwrap();
-    let v1_db = v1_dir.join("netqmon.db");
-    create_legacy_v1_fixture(&v1_db);
-    let v1_hash = file_sha256(&v1_db);
-    let v1_entries_before = std::fs::read_dir(&v1_dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect::<Vec<_>>();
-
-    // Initialize V2 in its own clean directory without touching the V1 directory.
-    let v2_root = dir.path().join("v2-root");
-    let v2_control_db = v2_root.join("netqmon.db");
-    let default_v2_dir = v2_root.join("netqmon.db.v2");
-    let v2_config = config_from_pairs(&[(
+    let local_root = dir.path().join("local-root");
+    let control_db = local_root.join("netqmon.db");
+    let default_traffic_dir = local_root.join("netqmon.db.traffic");
+    let local_config = config_from_pairs(&[(
         "NETQMON_COLLECTOR_DATABASE_PATH",
-        v2_control_db.to_str().unwrap(),
+        control_db.to_str().unwrap(),
     )])
     .unwrap();
-    assert_eq!(v2_config.storage_backend, StorageBackendMode::V2);
-    assert_eq!(v2_config.resolved_v2_data_dir(), default_v2_dir);
+    assert_eq!(local_config.storage_backend, StorageBackendMode::Local);
+    assert_eq!(
+        local_config.resolved_traffic_data_dir(),
+        default_traffic_dir
+    );
 
-    let state = initialize_for_test(&v2_config).unwrap();
-    assert!(v2_control_db.is_file());
-    assert!(default_v2_dir.is_dir());
+    let state = initialize_for_test(&local_config).unwrap();
+    assert!(control_db.is_file());
+    assert!(default_traffic_dir.is_dir());
 
     let tables = sqlite_table_names(state.lock().storage.connection());
     assert!(
@@ -214,11 +147,11 @@ fn v2_first_start_creates_separate_data_dir() {
         !tables
             .iter()
             .any(|name| name == "flow_sessions" || name.starts_with("traffic_")),
-        "V2 control-plane DB must not contain V1 traffic tables: {tables:?}"
+        "control-plane DB must not contain traffic tables: {tables:?}"
     );
 
     for expected in [
-        ".v2-writer.lock",
+        ".traffic-writer.lock",
         "ingest-seal.json",
         "ingest-checkpoint.json",
         "ingest-batches.log",
@@ -226,23 +159,23 @@ fn v2_first_start_creates_separate_data_dir() {
         "traffic-archive",
     ] {
         assert!(
-            default_v2_dir.join(expected).exists(),
-            "missing initialized V2 entry: {expected}"
+            default_traffic_dir.join(expected).exists(),
+            "missing initialized traffic entry: {expected}"
         );
     }
 
     let enrolled = state
         .enroll(&EnrollRequest {
             enrollment_token: ENROLLMENT_TOKEN.into(),
-            boot_id: "boot-v2".into(),
-            agent_version: "2.0.0".into(),
-            gateway_name: "v2-router".into(),
+            boot_id: "boot-local".into(),
+            agent_version: "1.2.0".into(),
+            gateway_name: "local-router".into(),
             protocol_version: PROTOCOL_VERSION,
         })
         .unwrap();
     assert_eq!(
         state
-            .accept_batch(&v2_batch(&enrolled.gateway_id, 1, START_MS))
+            .accept_batch(&telemetry_batch(&enrolled.gateway_id, 1, START_MS))
             .unwrap(),
         BatchDisposition::Accepted
     );
@@ -252,10 +185,11 @@ fn v2_first_start_creates_separate_data_dir() {
             .unwrap()
     );
 
-    let archive_entries: Vec<String> = std::fs::read_dir(default_v2_dir.join("traffic-archive"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
+    let archive_entries: Vec<String> =
+        std::fs::read_dir(default_traffic_dir.join("traffic-archive"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
     assert!(
         archive_entries
             .iter()
@@ -269,123 +203,26 @@ fn v2_first_start_creates_separate_data_dir() {
         "expected part-*.parquet in traffic-archive: {archive_entries:?}"
     );
 
-    // Also verify explicit NETQMON_STORAGE_V2_QUERY_DIR creates a separate nested data dir.
-    let explicit_v2_root = dir.path().join("v2-explicit");
-    let explicit_db = explicit_v2_root.join("control.db");
-    let explicit_traffic_dir = explicit_v2_root.join("nested").join("traffic-v2");
+    // Also verify explicit NETQMON_TRAFFIC_DATA_DIR creates a separate nested data dir.
+    let explicit_root = dir.path().join("local-explicit");
+    let explicit_db = explicit_root.join("control.db");
+    let explicit_traffic_dir = explicit_root.join("nested").join("traffic");
     let explicit_config = config_from_pairs(&[
         (
             "NETQMON_COLLECTOR_DATABASE_PATH",
             explicit_db.to_str().unwrap(),
         ),
-        (STORAGE_V2_DIR_ENV, explicit_traffic_dir.to_str().unwrap()),
+        (TRAFFIC_DATA_DIR_ENV, explicit_traffic_dir.to_str().unwrap()),
     ])
     .unwrap();
     let explicit_state = initialize_for_test(&explicit_config).unwrap();
     assert!(explicit_traffic_dir.join("ingest-seal.json").is_file());
     assert!(explicit_traffic_dir.join("traffic-archive").is_dir());
     drop(explicit_state);
-
-    // V1 directory and file remained completely untouched.
-    assert_eq!(file_sha256(&v1_db), v1_hash);
-    let v1_entries_after = std::fs::read_dir(&v1_dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect::<Vec<_>>();
-    assert_eq!(v1_entries_after, v1_entries_before);
-}
-
-#[cfg(feature = "storage-v2")]
-#[test]
-fn v1_traffic_db_blocks_default_startup_with_guidance() {
-    // 1. Existing V1 traffic DB blocks default V2 startup without modifying or deleting it,
-    //    and explains previous-release rollback.
-    {
-        let dir = tempdir().unwrap();
-        let legacy_db = dir.path().join("netqmon.db");
-        let v2_dir = dir.path().join("netqmon.db.v2");
-
-        create_legacy_v1_fixture(&legacy_db);
-        let before_hash = file_sha256(&legacy_db);
-        let before_mtime = std::fs::metadata(&legacy_db).unwrap().modified().unwrap();
-
-        let default_cfg = config_from_pairs(&[(
-            "NETQMON_COLLECTOR_DATABASE_PATH",
-            legacy_db.to_str().unwrap(),
-        )])
-        .unwrap();
-        assert_eq!(default_cfg.storage_backend, StorageBackendMode::V2);
-        let err = initialize_for_test(&default_cfg)
-            .err()
-            .expect("default V2 startup must fail closed on V1 traffic DB");
-        let msg = err.to_string();
-        assert!(msg.contains(".v1.bak"), "{msg}");
-        assert!(msg.contains("Reset"), "{msg}");
-        assert!(msg.contains("Impact"), "{msg}");
-        assert!(
-            msg.contains("previous V1 release"),
-            "error guidance must explain deploying the previous V1 release for rollback: {msg}"
-        );
-        assert!(
-            !v2_dir.exists(),
-            "V2 dir must not be created on fail-closed"
-        );
-        assert_eq!(file_sha256(&legacy_db), before_hash);
-        assert_eq!(
-            std::fs::metadata(&legacy_db).unwrap().modified().unwrap(),
-            before_mtime
-        );
-
-        let raw_v1 = rusqlite::Connection::open(&legacy_db).unwrap();
-        let sessions: i64 = raw_v1
-            .query_row("SELECT COUNT(*) FROM flow_sessions", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(sessions, 1);
-    }
-
-    // 2. Non-empty WAL sidecar blocks default V2 startup with RequiresManualConfirmation
-    //    guidance without modifying or checkpointing source files.
-    {
-        let writer_dir = tempdir().unwrap();
-        let writer_db = writer_dir.path().join("netqmon.db");
-        let writer = rusqlite::Connection::open(&writer_db).unwrap();
-        writer
-            .execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 PRAGMA wal_checkpoint(TRUNCATE);
-                 CREATE TABLE flow_sessions(id INTEGER);
-                 INSERT INTO flow_sessions VALUES (1);",
-            )
-            .unwrap();
-
-        let dir = tempdir().unwrap();
-        let db = dir.path().join("netqmon.db");
-        let wal = dir.path().join("netqmon.db-wal");
-        let v2_dir = dir.path().join("netqmon.db.v2");
-        std::fs::copy(&writer_db, &db).unwrap();
-        assert!(std::fs::copy(writer_dir.path().join("netqmon.db-wal"), &wal).unwrap() > 0);
-
-        let db_hash = file_sha256(&db);
-        let wal_hash = file_sha256(&wal);
-
-        let default_cfg =
-            config_from_pairs(&[("NETQMON_COLLECTOR_DATABASE_PATH", db.to_str().unwrap())])
-                .unwrap();
-        let err = initialize_for_test(&default_cfg)
-            .err()
-            .expect("default V2 startup must fail closed on non-empty WAL");
-        let msg = err.to_string();
-        assert!(msg.contains("manual confirmation"), "{msg}");
-        assert!(msg.contains("wal_checkpoint"), "{msg}");
-        assert!(msg.contains("previous V1 release"), "{msg}");
-        assert!(!v2_dir.exists());
-        assert_eq!(file_sha256(&db), db_hash);
-        assert_eq!(file_sha256(&wal), wal_hash);
-    }
 }
 
 #[test]
-fn rollback_doc_matches_actual_switch() {
+fn config_doc_matches_actual_switch() {
     let en_doc = include_str!("../../../../docs/controller-configuration.md");
     let zh_doc = include_str!("../../../../docs/controller-configuration.zh-CN.md");
 
@@ -396,16 +233,12 @@ fn rollback_doc_matches_actual_switch() {
         for token in [
             STORAGE_BACKEND_ENV,
             DEFAULT_STORAGE_BACKEND,
-            "sqlite",
             STORAGE_BACKEND_CLICKHOUSE,
-            STORAGE_V2_DIR_ENV,
-            netqmon_storage::LEGACY_PROBE_DIR_ENV,
-            "NETQMON_STORAGE_BACKEND=v2",
-            ".v2",
+            TRAFFIC_DATA_DIR_ENV,
+            ".traffic",
             "traffic-archive",
             "journal-",
             "manifest-",
-            "PRAGMA wal_checkpoint(TRUNCATE)",
         ] {
             assert!(
                 doc.contains(token),
@@ -413,9 +246,4 @@ fn rollback_doc_matches_actual_switch() {
             );
         }
     }
-
-    assert!(en_doc.contains("not interchangeable"));
-    assert!(en_doc.contains("never modified or deleted"));
-    assert!(zh_doc.contains("数据不可互转"));
-    assert!(zh_doc.contains("不会修改、删除旧 V1 数据库"));
 }

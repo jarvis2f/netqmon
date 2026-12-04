@@ -15,7 +15,6 @@ pub(crate) use evaluator::{
 pub(crate) use flow_context::{FlowContextCache, PendingFlowSamples};
 pub(crate) use push::PolicyHub;
 pub(crate) use service::PolicyService;
-#[cfg(feature = "storage-v2")]
 pub(crate) use validation::is_named_selector;
 
 #[cfg(test)]

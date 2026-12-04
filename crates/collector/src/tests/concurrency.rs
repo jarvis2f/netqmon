@@ -1,13 +1,11 @@
 use super::*;
 use std::sync::mpsc;
 
-#[cfg(feature = "storage-v2")]
 struct PausedGeo {
     entered: mpsc::Sender<()>,
     resume: Mutex<mpsc::Receiver<()>>,
 }
 
-#[cfg(feature = "storage-v2")]
 impl GeoProvider for PausedGeo {
     fn lookup(&self, _: IpAddr) -> Result<Option<netqmon_geo::GeoRecord>, netqmon_geo::GeoError> {
         self.entered.send(()).unwrap();
@@ -23,7 +21,6 @@ impl GeoProvider for PausedGeo {
     }
 }
 
-#[cfg(feature = "storage-v2")]
 #[test]
 fn slow_classification_does_not_hold_the_state_mutex() {
     let state = test_state();

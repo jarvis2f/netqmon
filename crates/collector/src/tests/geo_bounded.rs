@@ -60,10 +60,10 @@ fn geo_flow(
 #[tokio::test]
 async fn file_geo_preserves_totals_above_signed_integer_range() {
     let directory = tempfile::tempdir().unwrap();
-    let state = CollectorState::open_v2(
+    let state = CollectorState::open_with_traffic_dir(
         ENROLLMENT_TOKEN,
         &directory.path().join("geo-large.db"),
-        &directory.path().join("geo-large.v2"),
+        &directory.path().join("geo-large.traffic"),
     )
     .unwrap();
     state
@@ -73,8 +73,8 @@ async fn file_geo_preserves_totals_above_signed_integer_range() {
         .unwrap();
     {
         let inner = state.lock();
-        let v2_arc = inner.v2_traffic.as_ref().unwrap().clone();
-        let mut v2 = v2_arc.lock().unwrap();
+        let traffic_queries = inner.traffic_store.as_ref().unwrap().clone();
+        let mut traffic = traffic_queries.lock().unwrap();
         let max_i64 = u64::try_from(i64::MAX).unwrap();
         let flows = vec![
             geo_flow([0, 0, 0, 1], 10001, 1000, max_i64, max_i64),
@@ -96,7 +96,7 @@ async fn file_geo_preserves_totals_above_signed_integer_range() {
             }],
             ..TelemetryBatch::default()
         };
-        v2.backend.append_batch(&batch, &attrs, 61000).unwrap();
+        traffic.backend.append_batch(&batch, &attrs, 61000).unwrap();
     }
     state.lock().geo_provider = Arc::new(DistinctAsnGeo);
     *state.query_geo.write().unwrap() = Arc::new(DistinctAsnGeo);
@@ -120,10 +120,10 @@ async fn file_geo_preserves_totals_above_signed_integer_range() {
 #[tokio::test]
 async fn file_geo_summary_preserves_top_results_at_high_cardinality() {
     let directory = tempfile::tempdir().unwrap();
-    let state = CollectorState::open_v2(
+    let state = CollectorState::open_with_traffic_dir(
         ENROLLMENT_TOKEN,
         &directory.path().join("geo-spill.db"),
-        &directory.path().join("geo-spill.v2"),
+        &directory.path().join("geo-spill.traffic"),
     )
     .unwrap();
     state
@@ -133,8 +133,11 @@ async fn file_geo_summary_preserves_top_results_at_high_cardinality() {
         .unwrap();
     {
         let inner = state.lock();
-        let v2_arc = inner.v2_traffic.as_ref().unwrap().clone();
-        let mut v2 = v2_arc.lock().unwrap();
+        let traffic_queries = inner.traffic_store.as_ref().unwrap().clone();
+        let mut traffic = traffic_queries.lock().unwrap();
+        traffic
+            .backend
+            .set_test_hot_session_max_bytes(LARGE_TEST_HOT_SESSION_BUDGET);
         let flows: Vec<FlowDelta> = (1_u32..=5000)
             .map(|i| {
                 geo_flow(
@@ -162,7 +165,8 @@ async fn file_geo_summary_preserves_top_results_at_high_cardinality() {
             }],
             ..TelemetryBatch::default()
         };
-        v2.backend
+        traffic
+            .backend
             .append_batch(&batch, &attrs, 1_700_000_000_000)
             .unwrap();
     }

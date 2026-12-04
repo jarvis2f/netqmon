@@ -26,7 +26,7 @@ struct MockClickHouseDb {
     ingest_batches: Vec<Value>,
     settings: HashMap<String, String>,
     traffic_total_minute: Vec<Value>,
-    used_v2_tables: bool,
+    used_traffic_adapter_tables: bool,
 }
 
 fn start_mock_clickhouse() -> Option<(String, Arc<Mutex<MockClickHouseDb>>, Arc<AtomicBool>)> {
@@ -86,8 +86,11 @@ fn handle_client(stream: &mut TcpStream, db: &Arc<Mutex<MockClickHouseDb>>) {
 
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     let uri = parts.get(1).copied().unwrap_or("/");
-    if uri.contains("netqmon_v2_") || body_str.contains("netqmon_v2_") {
-        db.lock().unwrap().used_v2_tables = true;
+    if ["netqmon_traffic_facts", "netqmon_flow_sessions"]
+        .iter()
+        .any(|table| uri.contains(table) || body_str.contains(table))
+    {
+        db.lock().unwrap().used_traffic_adapter_tables = true;
     }
 
     let response_body = if uri.contains("INSERT%20INTO") || uri.contains("INSERT INTO") {
@@ -699,5 +702,5 @@ fn backend_compatibility_identical_fixtures_and_semantic_parity() {
     assert_eq!(s_pol.day_days, ch_pol.day_days);
 
     running.store(false, Ordering::Relaxed);
-    assert!(!mock_db.lock().unwrap().used_v2_tables);
+    assert!(!mock_db.lock().unwrap().used_traffic_adapter_tables);
 }

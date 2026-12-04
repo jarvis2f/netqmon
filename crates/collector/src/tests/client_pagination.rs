@@ -8,10 +8,10 @@ use super::*;
 #[tokio::test]
 async fn clients_file_pagination_preserves_metadata_and_window_semantics() {
     let directory = tempfile::tempdir().unwrap();
-    let state = CollectorState::open_v2(
+    let state = CollectorState::open_with_traffic_dir(
         ENROLLMENT_TOKEN,
         &directory.path().join("clients.db"),
-        &directory.path().join("clients.v2"),
+        &directory.path().join("clients.traffic"),
     )
     .unwrap();
     {
@@ -37,8 +37,8 @@ async fn clients_file_pagination_preserves_metadata_and_window_semantics() {
                     ('gateway-1',X'020000000001','test','model','model-one',0.8,60000,120000);",
             )
             .unwrap();
-        let v2_arc = inner.v2_traffic.as_ref().unwrap().clone();
-        let mut v2 = v2_arc.lock().unwrap();
+        let traffic_queries = inner.traffic_store.as_ref().unwrap().clone();
+        let mut traffic = traffic_queries.lock().unwrap();
         for (seq, at, mac_last, ip_last, remote_last, upload_bytes, download_bytes, packets) in [
             (1_u64, 1000_u64, 1_u8, 1_u8, 1_u8, 100_u64, 20_u64, 2_u64),
             (2, 120000, 1, 1, 2, 0, 0, 0),
@@ -78,7 +78,8 @@ async fn clients_file_pagination_preserves_metadata_and_window_semantics() {
                 }],
                 ..TelemetryBatch::default()
             };
-            v2.backend
+            traffic
+                .backend
                 .append_batch(&batch, &[FlowAttribution::default()], at)
                 .unwrap();
         }

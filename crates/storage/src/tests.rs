@@ -1137,12 +1137,7 @@ fn endpoint_cleanup_throttles_sweeps_and_expires_idle_gateway_rows() {
     assert_eq!(count(&storage), 1);
     assert_eq!(attributed_addresses(&storage), 1);
     storage.endpoint_cleanup_last_run = Some(Instant::now() - Duration::from_secs(30));
-    #[cfg(feature = "storage-v2")]
     storage.maintain_endpoint_evidence(NOW + 30_000).unwrap();
-    #[cfg(not(feature = "storage-v2"))]
-    storage
-        .persist_control_plane_batch(&metadata_only_batch(3), &[], &[], NOW + 30_000)
-        .unwrap();
     assert_eq!(count(&storage), 0);
     assert_eq!(attributed_addresses(&storage), 0);
 }
@@ -1219,5 +1214,205 @@ fn gateway_platform_versions_bypass_heartbeat_throttle() {
     assert_eq!(
         versions_and_seen,
         ("6.6".into(), "24.10".into(), to_i64(NOW + 2))
+    );
+}
+
+#[test]
+fn query_engine_incremental_hot_sync_handles_windows_writes_and_unload() {
+    use crate::engine::{TrafficEngine, TrafficRetention};
+    use crate::query::{Dimension, FactKey, QueryEngine, QueryLimits, QueryPlan, TimeWindow};
+
+    const HOUR_MS_I64: i64 = 3_600_000;
+    const DAY_MS_I64: i64 = 24 * HOUR_MS_I64;
+
+    let dir = tempdir().unwrap();
+    let mut backend = TrafficEngine::open(dir.path()).unwrap();
+    let make_batch = |seq: u64, ts: i64, up: u64| TelemetryBatch {
+        gateway_id: "gateway-1".to_owned(),
+        boot_id: "boot-1".to_owned(),
+        sequence: seq,
+        sent_at: u64::try_from(ts).unwrap(),
+        flows: vec![FlowDelta {
+            ip_version: 4,
+            protocol: 6,
+            client_ip: vec![10, 0, 0, 2],
+            client_port: 40_000 + u32::try_from(seq).unwrap(),
+            remote_ip: vec![198, 51, 100, 1],
+            remote_port: 443,
+            scope: FlowScope::Internet as i32,
+            direction: Direction::Upload as i32,
+            lifecycle: FlowLifecycle::Ended as i32,
+            first_seen_unix_ms: u64::try_from(ts).unwrap(),
+            last_seen_unix_ms: u64::try_from(ts + 1).unwrap(),
+            upload_bytes: up,
+            download_bytes: up / 2,
+            packets: 1,
+            ..FlowDelta::default()
+        }],
+        ..TelemetryBatch::default()
+    };
+
+    backend
+        .append_batch(&make_batch(1, DAY_MS_I64, 100), &[], DAY_MS_I64 as u64)
+        .unwrap();
+    backend
+        .append_batch(
+            &make_batch(2, 2 * DAY_MS_I64 + HOUR_MS_I64, 200),
+            &[],
+            (2 * DAY_MS_I64 + HOUR_MS_I64) as u64,
+        )
+        .unwrap();
+
+    let engine = QueryEngine::new(QueryLimits::default()).unwrap();
+    let w1 = QueryPlan {
+        window: TimeWindow {
+            from_ms: DAY_MS_I64,
+            to_ms: DAY_MS_I64 + HOUR_MS_I64,
+        },
+        tier: None,
+        dimension: Dimension::Total,
+        limit: 10,
+        offset: 0,
+    };
+    let w2 = QueryPlan {
+        window: TimeWindow {
+            from_ms: 2 * DAY_MS_I64,
+            to_ms: 3 * DAY_MS_I64,
+        },
+        ..w1
+    };
+
+    assert_eq!(
+        engine.execute(&backend, w1).unwrap().rows[0].upload_bytes,
+        100
+    );
+    assert_eq!(
+        engine.execute(&backend, w2).unwrap().rows[0].upload_bytes,
+        200
+    );
+
+    // Append a second flow into the second bucket and confirm no double-counting.
+    backend
+        .append_batch(
+            &make_batch(3, 2 * DAY_MS_I64 + HOUR_MS_I64, 50),
+            &[],
+            (2 * DAY_MS_I64 + HOUR_MS_I64) as u64,
+        )
+        .unwrap();
+    assert_eq!(
+        engine.execute(&backend, w2).unwrap().rows[0].upload_bytes,
+        250
+    );
+    assert_eq!(
+        engine.execute(&backend, w1).unwrap().rows[0].upload_bytes,
+        100
+    );
+
+    // Unload DAY_MS_I64 via retention maintenance; w1 now routes to sealed Hour tier cleanly
+    // and hot bucket 2*DAY + HOUR stays accurate.
+    backend
+        .maintain_traffic(
+            u64::try_from(3 * DAY_MS_I64).unwrap(),
+            TrafficRetention {
+                minute_days: 1,
+                hour_days: 2,
+                day_days: 0,
+            },
+        )
+        .unwrap();
+    let after_unload = engine.execute(&backend, w2).unwrap();
+    assert_eq!(after_unload.rows[0].key, FactKey::Total);
+    assert_eq!(after_unload.rows[0].upload_bytes, 250);
+}
+
+#[test]
+fn insight_minutes_late_reclassify_updates_protocol_first_seen_across_reopen() {
+    use crate::FlowAttribution;
+    use crate::engine::{TrafficEngine, TrafficRetention};
+
+    const DAY_MS_I64: i64 = 24 * 3_600_000;
+    let dir = tempdir().unwrap();
+    let mut backend = TrafficEngine::open(dir.path()).unwrap();
+    let flow = FlowDelta {
+        ip_version: 4,
+        protocol: 17,
+        client_ip: vec![10, 0, 0, 2],
+        client_port: 51_000,
+        remote_ip: vec![198, 51, 100, 1],
+        remote_port: 443,
+        scope: FlowScope::Internet as i32,
+        direction: Direction::Upload as i32,
+        lifecycle: FlowLifecycle::Active as i32,
+        first_seen_unix_ms: u64::try_from(DAY_MS_I64).unwrap(),
+        last_seen_unix_ms: u64::try_from(DAY_MS_I64 + 1_000).unwrap(),
+        upload_bytes: 120,
+        download_bytes: 240,
+        packets: 4,
+        ..FlowDelta::default()
+    };
+    let input = TelemetryBatch {
+        gateway_id: "gateway-1".to_owned(),
+        boot_id: "boot-1".to_owned(),
+        sequence: 1,
+        sent_at: u64::try_from(DAY_MS_I64 + 1_000).unwrap(),
+        flows: vec![flow.clone()],
+        ..TelemetryBatch::default()
+    };
+    backend
+        .append_batch(
+            &input,
+            &[FlowAttribution::default()],
+            u64::try_from(DAY_MS_I64).unwrap(),
+        )
+        .unwrap();
+
+    let late = FlowAttribution {
+        application_id: "youtube".to_owned(),
+        protocol_id: "quic".to_owned(),
+        confidence: 0.9,
+        ..FlowAttribution::default()
+    };
+    backend
+        .reclassify_flow(
+            "gateway-1",
+            &flow,
+            &late,
+            u64::try_from(DAY_MS_I64 + 5_000).unwrap(),
+        )
+        .unwrap();
+
+    let mut quic_id = None;
+    for row in backend
+        .insight_window(DAY_MS_I64, DAY_MS_I64 + 60_000)
+        .unwrap()
+        .rows
+    {
+        if row.key.protocol != 0 {
+            quic_id = Some(row.key.protocol);
+        }
+    }
+    let quic_id = quic_id.expect("reclassified protocol ID");
+    let expected_event_at = u64::try_from(DAY_MS_I64 + 1_000).unwrap();
+    assert_eq!(
+        backend.insight_protocol_first_seen(quic_id),
+        Some(expected_event_at)
+    );
+
+    backend
+        .maintain_traffic(
+            u64::try_from(DAY_MS_I64 + 3_600_000).unwrap(),
+            TrafficRetention {
+                minute_days: 1,
+                hour_days: 2,
+                day_days: 0,
+            },
+        )
+        .unwrap();
+    drop(backend);
+
+    let reopened = TrafficEngine::open(dir.path()).unwrap();
+    assert_eq!(
+        reopened.insight_protocol_first_seen(quic_id),
+        Some(expected_event_at)
     );
 }

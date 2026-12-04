@@ -25,12 +25,11 @@ pub(crate) fn diagnostics(storage: &Storage, since: u64) -> Result<Value, String
             flows["data"].as_array().cloned().unwrap_or_default(),
         )
     } else {
-        return Err("SQLite V1 traffic recognition diagnostics removed; use V2".to_owned());
+        return Err("ClickHouse storage is required for this diagnostics query".to_owned());
     };
     Ok(summarize(&devices, &flows, since))
 }
 
-#[cfg_attr(not(feature = "storage-v2"), allow(dead_code))]
 pub(crate) fn query_device_rows(connection: &rusqlite::Connection) -> Result<Vec<Value>, String> {
     let device_sql = "SELECT device_type, vendor, private_mac, identity_evidence_json FROM devices";
     let mut statement = connection.prepare(device_sql).map_err(|e| e.to_string())?;

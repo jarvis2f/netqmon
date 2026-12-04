@@ -8,7 +8,6 @@ use std::time::Duration;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use futures_util::{SinkExt as _, StreamExt as _};
-#[cfg(feature = "storage-v2")]
 use netqmon_protocol::policy::{
     PolicyAckStatus, PolicyCapability, PolicyResult, PolicyResultStatus,
 };
@@ -304,7 +303,6 @@ async fn failed_policy_upgrade_does_not_register_a_session() {
     );
 }
 
-#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn policy_mutation_pushes_the_latest_snapshot_and_ack_updates_deployment() {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
@@ -590,7 +588,6 @@ async fn policy_mutation_pushes_the_latest_snapshot_and_ack_updates_deployment()
     server.abort();
 }
 
-#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn policy_stream_drops_old_boot_frames_without_closing() {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
@@ -868,7 +865,6 @@ async fn policy_api_checks_gateway_pagination_and_preconditions() {
     assert_eq!(missing_revision.status(), StatusCode::PRECONDITION_REQUIRED);
 }
 
-#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn sqlite_client_options_and_validation_use_canonical_mac_addresses() {
     let state = state_with_gateway();
@@ -989,7 +985,6 @@ fn serve_clickhouse_request(mut stream: TcpStream) -> std::io::Result<()> {
     stream.write_all(response)
 }
 
-#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn client_total_validation_warns_when_agent_capability_is_unknown() {
     let state = state_with_gateway();
@@ -1021,7 +1016,6 @@ async fn client_total_validation_warns_when_agent_capability_is_unknown() {
     );
 }
 
-#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn internet_client_limit_validation_warns_when_priority_backend_is_active() {
     use crate::policy::service::SessionIdentity;
@@ -1072,7 +1066,6 @@ async fn internet_client_limit_validation_warns_when_priority_backend_is_active(
     );
 }
 
-#[cfg(feature = "storage-v2")]
 #[tokio::test]
 async fn validate_reports_unsupported_scope_without_writing() {
     let state = state_with_gateway();

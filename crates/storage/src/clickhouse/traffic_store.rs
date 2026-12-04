@@ -1,4 +1,4 @@
-//! ClickHouse adapter for accepted V2 facts and cumulative session snapshots.
+//! ClickHouse adapter for accepted traffic facts and cumulative session snapshots.
 
 use std::collections::HashMap;
 use std::io;
@@ -18,7 +18,7 @@ pub use crate::store::{FactDimension, FactKey, FactRow, StoreError, TimeWindow, 
 
 /// Apply these statements in order to provision the adapter's tables in a ClickHouse database.
 pub const SCHEMA: [&str; 2] = [
-    "CREATE TABLE IF NOT EXISTS netqmon_v2_traffic_facts (
+    "CREATE TABLE IF NOT EXISTS netqmon_traffic_facts (
         bucket_start_ms Int64, bucket_ms Int32, gateway_id UInt64,
         scope UInt8, direction UInt8, protocol UInt8, ip_version UInt8,
         device_id UInt64, application_id UInt64, category_id UInt64,
@@ -26,7 +26,7 @@ pub const SCHEMA: [&str; 2] = [
         upload_bytes UInt64, download_bytes UInt64, packets UInt64, flow_count UInt64
     ) ENGINE = MergeTree ORDER BY (bucket_start_ms, gateway_id)
     SETTINGS fsync_after_insert = 1, fsync_part_directory = 1",
-    "CREATE TABLE IF NOT EXISTS netqmon_v2_flow_sessions (
+    "CREATE TABLE IF NOT EXISTS netqmon_flow_sessions (
         session_key String, started_at_ms UInt64, gateway_id UInt64,
         ip_version UInt8, protocol UInt8, client_ip String, client_port UInt16,
         remote_ip String, remote_port UInt16, direction UInt8,
@@ -39,23 +39,23 @@ pub const SCHEMA: [&str; 2] = [
     SETTINGS fsync_after_insert = 1, fsync_part_directory = 1",
 ];
 
-const INSERT_FACTS: &str = "INSERT INTO netqmon_v2_traffic_facts
+const INSERT_FACTS: &str = "INSERT INTO netqmon_traffic_facts
     SETTINGS async_insert = 0, insert_deduplicate = 0 FORMAT JSONEachRow";
-const INSERT_SESSIONS: &str = "INSERT INTO netqmon_v2_flow_sessions
+const INSERT_SESSIONS: &str = "INSERT INTO netqmon_flow_sessions
     SETTINGS async_insert = 0 FORMAT JSONEachRow";
 const READ_REVISIONS: &str = "SELECT session_key, max(revision) AS latest_revision
-    FROM netqmon_v2_flow_sessions
+    FROM netqmon_flow_sessions
     WHERE session_key IN (SELECT arrayJoin({keys:Array(String)}))
     GROUP BY session_key FORMAT JSONEachRow";
 const COUNT_SESSIONS: &str = "SELECT count() AS session_count FROM (
     SELECT argMax(tuple(last_seen_at_ms, upload_bytes, download_bytes, packets), revision) AS snapshot
-    FROM netqmon_v2_flow_sessions
+    FROM netqmon_flow_sessions
     WHERE started_at_ms < {to_ms:UInt64}
     GROUP BY session_key
     HAVING snapshot.1 >= {from_ms:UInt64}
        AND (snapshot.2 > 0 OR snapshot.3 > 0 OR snapshot.4 > 0)
 ) FORMAT JSONEachRow";
-const CHECK_TIER: &str = "SELECT count() AS incompatible FROM netqmon_v2_traffic_facts
+const CHECK_TIER: &str = "SELECT count() AS incompatible FROM netqmon_traffic_facts
     WHERE bucket_start_ms < {to_ms:Int64}
       AND bucket_start_ms >= {earliest_start_ms:Int64}
       AND toInt128(bucket_start_ms) + bucket_ms > {from_ms:Int64}
@@ -154,7 +154,7 @@ impl<E: ClickHouseExecutor> ClickHouseStore<E> {
                 SELECT {key} AS key_id, {sub} AS sub_id,
                 sum(toUInt128(upload_bytes)) AS up, sum(toUInt128(download_bytes)) AS down,
                 sum(toUInt128(packets)) AS packet_count, sum(toUInt128(flow_count)) AS delta_count
-                FROM netqmon_v2_traffic_facts
+                FROM netqmon_traffic_facts
                 WHERE bucket_start_ms >= {{from_ms:Int64}} AND bucket_start_ms < {{to_ms:Int64}}
                 GROUP BY key_id, sub_id HAVING count() > 0
              ) ORDER BY up + down DESC, key_id, sub_id"

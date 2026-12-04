@@ -442,6 +442,15 @@ fn replay_batch(
             }
             batch.dns_observations.push(observation);
         }
+        // Replayed sessions that ended before the stale-open grace are reported
+        // as Ended, so a multi-day replay exercises cold session archival and
+        // the flow_sessions_days retention path instead of leaving every flow
+        // permanently active.
+        let lifecycle = if row.last.saturating_add(5 * 60_000) < now_ms() {
+            FlowLifecycle::Ended
+        } else {
+            FlowLifecycle::Active
+        };
         let mut delta = flow(
             client.clone(),
             40000 + (flow_number % 20000) as u32,
@@ -451,7 +460,7 @@ fn replay_batch(
             row.bytes,
             0,
             row.last,
-            FlowLifecycle::Active,
+            lifecycle,
             None,
             "",
         );
@@ -1104,7 +1113,7 @@ mod replay_tests {
             4,
             0,
             2,
-            FlowLifecycle::Active,
+            FlowLifecycle::Ended,
             None,
             "",
         );
@@ -1190,4 +1199,32 @@ mod replay_tests {
         );
         assert_eq!(replay_client_ip(70_000, 6).len(), 16);
     }
+}
+
+#[test]
+fn replay_reports_historical_rows_ended_and_fresh_rows_active() {
+    let config = Config::parse(
+        ["--scenario", "replay", "--dry-run"]
+            .map(str::to_owned)
+            .into_iter(),
+    )
+    .unwrap();
+    let now = now_ms();
+    let old = parse_row(
+        &format!(
+            "s1,d1,4,6,tls,{},{},3,4,0,0,0",
+            now - 3_600_000,
+            now - 3_500_000
+        ),
+        false,
+    )
+    .unwrap();
+    let fresh = parse_row(
+        &format!("s2,d1,4,6,tls,{},{},3,4,0,0,0", now - 1_000, now),
+        false,
+    )
+    .unwrap();
+    let batch = replay_batch(&config.boot_id, "gateway", 1, 0, 1, &[old, fresh]);
+    assert_eq!(batch.flows[0].lifecycle, FlowLifecycle::Ended as i32);
+    assert_eq!(batch.flows[1].lifecycle, FlowLifecycle::Active as i32);
 }

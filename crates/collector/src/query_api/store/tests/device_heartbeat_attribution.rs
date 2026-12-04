@@ -27,8 +27,8 @@ async fn heartbeat_with_another_mac_preserves_device_traffic_time() {
         }],
     );
     heartbeat.device_observations.clear();
-    let (_dir, v2) = fixture(&[(first, vec![]), (heartbeat, vec![])], true);
-    assert_no_legacy_tables(&v2);
+    let (_dir, traffic) = fixture(&[(first, vec![]), (heartbeat, vec![])], true);
+    assert_no_legacy_tables(&traffic);
 
     let activity = |response: Value| {
         response["data"]
@@ -43,9 +43,9 @@ async fn heartbeat_with_another_mac_preserves_device_traffic_time() {
             })
             .collect::<HashMap<_, _>>()
     };
-    let all = activity(ok(&v2, "/internal/clients").await);
+    let all = activity(ok(&traffic, "/internal/clients").await);
     let through_traffic = format!("/internal/clients?from={DAY}&to={}", DAY + 200);
-    assert_eq!(activity(ok(&v2, &through_traffic).await), all);
+    assert_eq!(activity(ok(&traffic, &through_traffic).await), all);
     assert_eq!(all["fixture-laptop"], traffic_at);
     assert_eq!(all["fixture-other"], Value::Null);
     let through_heartbeat = format!(
@@ -53,7 +53,7 @@ async fn heartbeat_with_another_mac_preserves_device_traffic_time() {
         heartbeat_at + 1
     );
     assert!(
-        activity(ok(&v2, &through_heartbeat).await)
+        activity(ok(&traffic, &through_heartbeat).await)
             .values()
             .all(Value::is_null)
     );
@@ -80,7 +80,7 @@ async fn application_client_count_uses_session_last_seen_in_exact_window() {
         (batch(2, last_at, vec![last]), vec![attribution]),
     ];
     for archive in [false, true] {
-        let (_dir, v2) = fixture(&fixtures, archive);
+        let (_dir, traffic) = fixture(&fixtures, archive);
         let mut expected_counts = Vec::new();
         for (from, to, count) in [
             (HOUR, HOUR + MINUTE, 0),
@@ -94,9 +94,9 @@ async fn application_client_count_uses_session_last_seen_in_exact_window() {
             assert_eq!(row["client_count"], count);
             expected_counts.push((uri, row["client_count"].clone()));
         }
-        assert_no_legacy_tables(&v2);
+        assert_no_legacy_tables(&traffic);
         for (uri, count) in expected_counts {
-            let actual = ok(&v2, &uri).await;
+            let actual = ok(&traffic, &uri).await;
             let row = &actual["data"][0];
             assert_eq!(row["application_id"], "long-flow-app");
             assert_eq!(row["client_count"], count, "{uri}, archive={archive}");
@@ -117,14 +117,14 @@ async fn application_organization_follows_current_session_attribution() {
         organization_id: "unknown".into(),
         ..old_app.clone()
     };
-    let (_dir, v2) = fixture(
+    let (_dir, traffic) = fixture(
         &[(
             batch(1, DAY + 1, vec![first.clone(), other]),
             vec![old_app, unknown_org],
         )],
         false,
     );
-    assert_no_legacy_tables(&v2);
+    assert_no_legacy_tables(&traffic);
     let uri = "/internal/applications";
     let organization = |response: &Value, app: &str| {
         response["data"]
@@ -136,11 +136,12 @@ async fn application_organization_follows_current_session_attribution() {
             .clone()
     };
     assert_eq!(
-        organization(&ok(&v2, uri).await, "before-app"),
+        organization(&ok(&traffic, uri).await, "before-app"),
         "before-org"
     );
 
-    v2.v2_queries
+    traffic
+        .traffic_queries
         .as_ref()
         .unwrap()
         .lock()
@@ -160,7 +161,7 @@ async fn application_organization_follows_current_session_attribution() {
         )
         .unwrap();
 
-    let after = ok(&v2, uri).await;
+    let after = ok(&traffic, uri).await;
     assert_eq!(organization(&after, "after-app"), "after-org");
     assert_eq!(organization(&after, "before-app"), Value::Null);
 }

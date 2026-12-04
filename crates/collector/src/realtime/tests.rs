@@ -513,3 +513,205 @@ fn summary_publication_caps_unpublished_history_to_the_retained_window() {
     assert_eq!(history.len(), MAX_HISTORY_POINTS);
     assert_eq!(history[0]["timestamp"], 2);
 }
+
+#[test]
+fn overview_and_rates_include_all_clients_in_the_activity_window() {
+    let mut engine = RealtimeEngine::default();
+    let mut input = batch(1, FlowLifecycle::Active);
+    let prototype = input.flows[0].clone();
+    let total_clients = 15_000u16;
+    input.flows = (0..total_clients)
+        .map(|index| {
+            let mut flow = prototype.clone();
+            let [high, low] = index.to_be_bytes();
+            flow.client_mac = vec![2, 0, 0, 0, high, low];
+            flow.remote_port = 1_000 + u32::from(index);
+            flow
+        })
+        .collect();
+    let mut second_flow = input.flows[0].clone();
+    second_flow.remote_port = 443;
+    input.flows.push(second_flow);
+
+    engine.update(&input, &[], 2_000, 2_000);
+    engine.publish_pending(tokio::time::Instant::now());
+    let snapshot = engine.snapshot();
+    assert_eq!(
+        snapshot.summary(false)["active_client_count"],
+        total_clients
+    );
+    assert_eq!(snapshot.active_flows.len(), MAX_ACTIVE_FLOWS);
+    let summary = snapshot.client_summary(false);
+    let clients = summary["clients"].as_object().unwrap();
+    assert_eq!(clients.len(), usize::from(total_clients));
+    for (index, flow) in input.flows[..usize::from(total_clients)].iter().enumerate() {
+        let flow_count = if index == 0 { 2 } else { 1 };
+        let rate = &clients[&client_id(flow)];
+        assert_eq!(
+            rate["upload_bytes_per_second"],
+            flow.upload_bytes * flow_count
+        );
+        assert_eq!(
+            rate["download_bytes_per_second"],
+            flow.download_bytes * flow_count
+        );
+    }
+
+    let ttl_boundary = 2_000 + ACTIVE_CLIENT_WINDOW_MS;
+    engine.update(&TelemetryBatch::default(), &[], ttl_boundary, ttl_boundary);
+    engine.publish_pending(tokio::time::Instant::now());
+    let snapshot = engine.snapshot();
+    assert_eq!(
+        snapshot.summary(false)["active_client_count"],
+        total_clients
+    );
+    assert!(
+        snapshot
+            .clients
+            .values()
+            .all(|rate| *rate == Throughput::default())
+    );
+
+    let expired_at = ttl_boundary + 1;
+    engine.update(&TelemetryBatch::default(), &[], expired_at, expired_at);
+    engine.publish_pending(tokio::time::Instant::now());
+    assert_eq!(engine.snapshot().summary(false)["active_client_count"], 0);
+}
+
+#[test]
+#[ignore = "manual p2a-4 measurement"]
+fn p2a4_measure_realtime() {
+    use std::mem::size_of;
+    eprintln!(
+        "RT_SIZES active_flow={}B snapshot={}B engine={}B throughput={}B scoped_throughput={}B",
+        size_of::<ActiveFlowSnapshot>(),
+        size_of::<RealtimeSnapshot>(),
+        size_of::<RealtimeEngine>(),
+        size_of::<Throughput>(),
+        size_of::<ScopedThroughput>(),
+    );
+
+    fn flow_heap_bytes(f: &ActiveFlowSnapshot) -> usize {
+        size_of::<ActiveFlowSnapshot>()
+            + 16 // Arc<ActiveFlowSnapshot> strong+weak
+            + 16 // Arc<str> strong+weak (shared with active_flows & flow_order)
+            + f.id.len()
+            + f.client_ip.capacity()
+            + f.remote_ip.capacity()
+            + f.application.capacity()
+            + f.category.capacity()
+            + f.domain.as_ref().map_or(0, |d| d.capacity())
+            + f.source_segment.capacity()
+            + f.destination_segment.capacity()
+    }
+
+    fn estimate_engine_bytes(engine: &RealtimeEngine) -> usize {
+        let flows_table = engine.active_flows.capacity()
+            * (size_of::<Arc<str>>() + size_of::<Arc<ActiveFlowSnapshot>>() + 8);
+        let flows_heap: usize = engine
+            .active_flows
+            .values()
+            .map(|v| flow_heap_bytes(v))
+            .sum();
+        let flow_order_bytes =
+            engine.flow_order.len() * (size_of::<(std::cmp::Reverse<u64>, Arc<str>)>() + 24);
+        let recent_clients_bytes = engine.recent_clients.capacity()
+            * (size_of::<Arc<str>>() + size_of::<(Throughput, u64)>() + 8)
+            + engine
+                .recent_clients
+                .keys()
+                .map(|k| 16 + k.len())
+                .sum::<usize>();
+        let client_order_bytes = engine.client_order.len() * (size_of::<(u64, Arc<str>)>() + 24);
+        let snap = &engine.snapshot;
+        let snap_vec_bytes = snap.active_flows.capacity() * size_of::<Arc<ActiveFlowSnapshot>>();
+        let snap_clients_bytes = snap.clients.capacity()
+            * (size_of::<String>() + size_of::<Throughput>() + 8)
+            + snap.clients.keys().map(|k| k.capacity()).sum::<usize>();
+        let snap_scopes_bytes = snap.client_scopes.capacity()
+            * (size_of::<String>() + size_of::<ScopedThroughput>() + 8)
+            + snap
+                .client_scopes
+                .keys()
+                .map(|k| k.capacity())
+                .sum::<usize>();
+        let snap_apps_bytes = snap.applications.capacity()
+            * (size_of::<String>() + size_of::<Throughput>() + 8)
+            + snap
+                .applications
+                .keys()
+                .map(|k| k.capacity())
+                .sum::<usize>();
+        flows_table
+            + flows_heap
+            + flow_order_bytes
+            + recent_clients_bytes
+            + client_order_bytes
+            + snap_vec_bytes
+            + snap_clients_bytes
+            + snap_scopes_bytes
+            + snap_apps_bytes
+    }
+
+    for flow_count in [1_000usize, 5_000, 10_000, 15_000] {
+        let mut engine = RealtimeEngine::default();
+        let mut input = batch(1, FlowLifecycle::Active);
+        let prototype = input.flows[0].clone();
+        let attr = attribution();
+        input.flows = (0..flow_count)
+            .map(|index| {
+                let mut flow = prototype.clone();
+                flow.client_ip = vec![
+                    192,
+                    168,
+                    ((index / 250) % 250) as u8,
+                    (index % 250 + 1) as u8,
+                ];
+                flow.client_mac = vec![
+                    2,
+                    0,
+                    0,
+                    0,
+                    ((index >> 8) & 0xff) as u8,
+                    (index & 0xff) as u8,
+                ];
+                flow.remote_port = 1_000 + (index % 60_000) as u32;
+                flow.client_port = 20_000 + (index / 60_000) as u32;
+                flow.scope = if index % 5 == 0 {
+                    WireFlowScope::Internal as i32
+                } else {
+                    WireFlowScope::Internet as i32
+                };
+                flow
+            })
+            .collect();
+        let attrs = vec![attr; flow_count];
+
+        let t0 = std::time::Instant::now();
+        engine.update(&input, &attrs, 2_000, 2_000);
+        let update_us = t0.elapsed().as_micros();
+
+        let t1 = std::time::Instant::now();
+        engine.publish_pending(tokio::time::Instant::now());
+        let publish_us = t1.elapsed().as_micros();
+
+        let snap = engine.snapshot();
+        let est_bytes = estimate_engine_bytes(&engine);
+        let event = RealtimeEvent::Snapshot(snap.clone());
+        let full_json_len = event.json().unwrap().len();
+        let summary_json_len = event.summary_json(false, false).unwrap().len();
+        let clients_summary_len = event.summary_json(false, true).unwrap().len();
+        let summary_val = snap.summary(false);
+        let active_internet = summary_val["active_internet_flow_count"].as_u64().unwrap();
+
+        eprintln!(
+            "RT_BENCH input_flows={flow_count} stored_flows={} snap_flows={} clients={} internet_cnt={active_internet} est_bytes={est_bytes} update_us={update_us} publish_us={publish_us} full_json={}B summary_json={}B clients_summary={}B",
+            engine.active_flows.len(),
+            snap.active_flows.len(),
+            snap.clients.len(),
+            full_json_len,
+            summary_json_len,
+            clients_summary_len,
+        );
+    }
+}

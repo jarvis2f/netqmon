@@ -1,4 +1,4 @@
-//! Single-writer V2 commit protocol. The seal is the authority for replay.
+//! Single-writer journal commit protocol. The seal is the authority for replay.
 //! Bytes beyond it can survive a crash and must be discarded before writing.
 
 use std::collections::HashMap;
@@ -340,7 +340,7 @@ impl DurabilityPipeline {
         self.acknowledged.last_seq
     }
 
-    #[cfg(any(test, all(feature = "storage-v2", feature = "storage-v2-test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn pause_sync_for_test(
         &mut self,
         reached: std::sync::mpsc::Sender<(u64, u64)>,
@@ -371,6 +371,7 @@ impl DurabilityPipeline {
 
     pub(crate) fn rotate(
         &mut self,
+        checkpoint_through: Option<u64>,
         mut keep: impl FnMut(DictionaryKind, u64) -> bool,
     ) -> io::Result<()> {
         let Some(through) = self.acknowledged.last_seq else {
@@ -378,6 +379,11 @@ impl DurabilityPipeline {
         };
         if self.acknowledged.journal_len == 0 {
             return Ok(());
+        }
+        if checkpoint_through < Some(through) {
+            return Err(invalid_data(
+                "manifest checkpoint does not cover the acknowledged journal",
+            ));
         }
         let previous = self.acknowledged;
         let start = through
@@ -592,13 +598,13 @@ impl DurabilityPipeline {
     }
 }
 
-#[cfg(any(test, all(feature = "storage-v2", feature = "storage-v2-test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 struct PausedSyncer {
     reached: std::sync::mpsc::Sender<(u64, u64)>,
     proceed: std::sync::mpsc::Receiver<()>,
 }
 
-#[cfg(any(test, all(feature = "storage-v2", feature = "storage-v2-test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 impl Syncer for PausedSyncer {
     fn sync(
         &mut self,

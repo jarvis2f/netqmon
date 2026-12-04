@@ -6,28 +6,71 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::Request;
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{Method, StatusCode, header};
 use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
-use moka::future::Cache;
+use moka::sync::Cache;
 use tokio::sync::Semaphore;
 
 use crate::CollectorState;
 
-#[derive(Clone)]
-struct CachedResponse {
-    status: StatusCode,
-    headers: HeaderMap,
-    body: Bytes,
+const MAX_INSIGHTS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct InsightsCacheKey {
+    pub generation: (Option<u64>, Option<u64>),
+    pub from: u64,
+    pub to: u64,
+    pub limit: u32,
+    pub lag_threshold_ms: u64,
+    pub high_upload_threshold_bytes: u64,
 }
 
-impl IntoResponse for CachedResponse {
-    fn into_response(self) -> Response {
-        let mut response = Response::new(Body::from(self.body));
-        *response.status_mut() = self.status;
-        *response.headers_mut() = self.headers;
-        response
-    }
+tokio::task_local! {
+    // Each router owns its cache. The handler supplies a key while holding
+    // the same backend lock used to read the projection.
+    static INSIGHTS_CACHE: Cache<InsightsCacheKey, Bytes>;
+}
+
+pub(super) fn cached_insights<T: serde::Serialize>(
+    key: InsightsCacheKey,
+    build: impl FnOnce() -> Result<T, Response>,
+) -> Response {
+    let cached = INSIGHTS_CACHE
+        .try_with(|cache| cache.get(&key))
+        .ok()
+        .flatten();
+    let body = match cached {
+        Some(body) => body,
+        None => {
+            let data = match build() {
+                Ok(data) => data,
+                Err(response) => return response,
+            };
+            let envelope = super::SuccessEnvelope {
+                schema_version: super::SCHEMA_VERSION,
+                data,
+                pagination: None,
+                precision: None,
+            };
+            let encoded = match serde_json::to_vec(&envelope) {
+                Ok(encoded) if encoded.len() <= MAX_INSIGHTS_RESPONSE_BYTES => encoded,
+                _ => return insights_response_unavailable(),
+            };
+            let body = Bytes::from(encoded);
+            let _ = INSIGHTS_CACHE.try_with(|cache| cache.insert(key, body.clone()));
+            body
+        }
+    };
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+fn insights_response_unavailable() -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "insights response unavailable",
+    )
+        .into_response()
 }
 
 pub(super) fn wrap(router: Router<CollectorState>) -> Router<CollectorState> {
@@ -45,9 +88,9 @@ fn wrap_with_parallelism(
     let interactive_permits = Arc::new(Semaphore::new(parallelism.clamp(2, 4)));
     let analysis_permits = Arc::new(Semaphore::new(1));
     let status_permits = Arc::new(Semaphore::new(2));
-    let insights = Cache::<String, CachedResponse>::builder()
+    let insights = Cache::builder()
         .max_capacity(32)
-        .time_to_live(Duration::from_secs(10))
+        .time_to_live(Duration::from_secs(30))
         .build();
     router.route_layer(from_fn(move |request: Request, next: Next| {
         let permits = Arc::clone(match request.uri().path() {
@@ -63,44 +106,31 @@ fn wrap_with_parallelism(
                 return next.run(request).await;
             }
             if request.uri().path() != "/internal/insights" {
-                return read(permits, request, next).await;
+                return read(permits, request, next, None).await;
             }
-            // Exact URIs preserve explicit time bounds and pagination. Moka
-            // coalesces concurrent misses, and failed reads are never cached.
-            let key = request.uri().to_string();
-            let result = insights
-                .try_get_with(key, async move {
-                    let response = read(permits, request, next).await;
-                    let (parts, body) = response.into_parts();
-                    let body = to_bytes(body, 2 * 1024 * 1024).await.map_err(|error| {
-                        tracing::error!(%error, "could not buffer insights response");
-                        CachedResponse {
-                            status: StatusCode::INTERNAL_SERVER_ERROR,
-                            headers: HeaderMap::new(),
-                            body: Bytes::from_static(b"insights response unavailable"),
-                        }
-                    })?;
-                    let response = CachedResponse {
-                        status: parts.status,
-                        headers: parts.headers,
-                        body,
-                    };
-                    if response.status.is_success() {
-                        Ok(response)
-                    } else {
-                        Err(response)
-                    }
-                })
-                .await;
-            match result {
-                Ok(response) => response.into_response(),
-                Err(response) => response.as_ref().clone().into_response(),
-            }
+            // One analysis slot serializes misses. Read and insert under
+            // the backend lock so a response is always keyed to its own data.
+            read(
+                permits,
+                request,
+                next,
+                Some(InsightsRead { cache: insights }),
+            )
+            .await
         }
     }))
 }
 
-async fn read(permits: Arc<Semaphore>, request: Request, next: Next) -> Response {
+struct InsightsRead {
+    cache: Cache<InsightsCacheKey, Bytes>,
+}
+
+async fn read(
+    permits: Arc<Semaphore>,
+    request: Request,
+    next: Next,
+    insights: Option<InsightsRead>,
+) -> Response {
     let started = Instant::now();
     // Do not log query strings: they may contain search terms or addresses.
     let path = request.uri().path().to_owned();
@@ -112,7 +142,22 @@ async fn read(permits: Arc<Semaphore>, request: Request, next: Next) -> Response
     let response = match tokio::task::spawn_blocking(move || {
         // Retain the slot even if the client disconnects while SQLite is busy.
         let _permit = permit;
-        runtime.block_on(next.run(request))
+        runtime.block_on(async move {
+            let Some(insights) = insights else {
+                return next.run(request).await;
+            };
+            let response = INSIGHTS_CACHE
+                .scope(insights.cache, next.run(request))
+                .await;
+            let (parts, body) = response.into_parts();
+            match to_bytes(body, MAX_INSIGHTS_RESPONSE_BYTES).await {
+                Ok(body) => Response::from_parts(parts, Body::from(body)),
+                Err(error) => {
+                    tracing::error!(%error, "could not buffer insights response");
+                    insights_response_unavailable()
+                }
+            }
+        })
     })
     .await
     {
@@ -256,20 +301,39 @@ mod tests {
         assert_eq!(overview.unwrap().status(), StatusCode::OK);
     }
 
+    fn test_cache_key(from: u64) -> InsightsCacheKey {
+        InsightsCacheKey {
+            generation: (None, None),
+            from,
+            to: 3,
+            limit: 10,
+            lag_threshold_ms: 0,
+            high_upload_threshold_bytes: 0,
+        }
+    }
+
     #[tokio::test]
     async fn concurrent_insights_are_coalesced_and_time_bounds_are_part_of_the_key() {
         let calls = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&calls);
         let router = wrap(Router::new().route(
             "/internal/insights",
-            get(move || {
-                let count = Arc::clone(&count);
-                async move {
-                    count.fetch_add(1, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(20));
-                    axum::Json(serde_json::json!({ "data": [1] }))
-                }
-            }),
+            get(
+                move |axum::extract::Query(query): axum::extract::Query<
+                    std::collections::HashMap<String, u64>,
+                >| {
+                    let count = Arc::clone(&count);
+                    async move {
+                        let mut key = test_cache_key(query["from"]);
+                        key.to = query["to"];
+                        cached_insights(key, || {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(20));
+                            Ok(serde_json::json!([1]))
+                        })
+                    }
+                },
+            ),
         ))
         .with_state(CollectorState::new("test"));
         let (first, second) = tokio::join!(
@@ -299,11 +363,13 @@ mod tests {
             get(move || {
                 let count = Arc::clone(&count);
                 async move {
-                    if count.fetch_add(1, Ordering::SeqCst) == 0 {
-                        StatusCode::BAD_GATEWAY
-                    } else {
-                        StatusCode::OK
-                    }
+                    cached_insights(test_cache_key(0), || {
+                        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                            Err(StatusCode::BAD_GATEWAY.into_response())
+                        } else {
+                            Ok(serde_json::json!([]))
+                        }
+                    })
                 }
             }),
         ))

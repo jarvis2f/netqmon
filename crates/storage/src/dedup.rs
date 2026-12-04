@@ -1,4 +1,4 @@
-//! V2 batch identities, independent of traffic retention.
+//! Batch identities, independent of traffic retention.
 //!
 //! The caller must publish the checkpoint at the same durable boundary as the
 //! corresponding accepted batches and replay position. Only accepted batches
@@ -78,11 +78,6 @@ impl DedupState {
             .get_mut(id.gateway_id.as_str())
             .and_then(|boots| boots.get_mut(id.boot_id.as_str()))
         {
-            if id.one_based && boot.next_sequence == 0 {
-                // Older V2 snapshots can have Agent batches buffered behind
-                // a sequence zero that the wire protocol forbids.
-                boot.advance_watermark();
-            }
             return boot.observe(id.sequence);
         }
 

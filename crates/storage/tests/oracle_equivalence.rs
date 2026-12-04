@@ -1,7 +1,7 @@
-//! Frozen V1 baseline vs V2 hard-gate comparison and V2 regression tests.
+//! Frozen V1 baseline and current storage correctness gates.
 //!
 //! Run with:
-//! `DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib NETQMON_DPI_ENABLED=false cargo test -p netqmon-storage --features storage-v2 --test oracle_equivalence -- --nocapture --test-threads=1`
+//! `DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib NETQMON_DPI_ENABLED=false cargo test -p netqmon-storage --test oracle_equivalence -- --nocapture --test-threads=1`
 
 #![allow(
     clippy::cast_possible_wrap,
@@ -19,6 +19,21 @@ mod gates;
 mod harness;
 #[path = "oracle/model.rs"]
 mod model;
+#[path = "oracle/parquet_parity.rs"]
+mod parquet_parity;
+// Compile the private reference store without expanding the production API.
+#[path = "../src"]
+mod reference_source {
+    pub mod dictionary;
+    pub mod store;
+}
+use reference_source::{dictionary, store};
+mod fact {
+    pub use netqmon_storage::engine::{
+        ApplicationId, CategoryId, DeviceId, DomainId, FlowSessionFact, FlowSessionKey, GatewayId,
+        IpVersion, OrganizationId, ProtocolId, RemoteIpId, TrafficFact,
+    };
+}
 
 use equivalence_harness::EquivalenceHarness;
 use gates::{GateStatus, evaluate_all_gates, judge_gate_report};
@@ -27,7 +42,7 @@ use gates::{GateStatus, evaluate_all_gates, judge_gate_report};
 /// removing the legacy SQLite traffic backend.
 ///
 /// Generated at `bd2a951` using:
-/// `DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib NETQMON_DPI_ENABLED=false cargo test --locked -p netqmon-storage --features storage-v2 --test oracle_equivalence -- --nocapture --test-threads=1`
+/// `DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib NETQMON_DPI_ENABLED=false cargo test --locked -p netqmon-storage --test oracle_equivalence -- --nocapture --test-threads=1`
 /// (Totals: 6 PASS, 7 FAIL, 3 PENDING-P05 across 9 scenarios).
 const FROZEN_V1_BASELINE: &[(&str, &str, GateStatus)] = &[
     ("HG-1", "short_flow_conservation", GateStatus::Pass),
@@ -58,7 +73,7 @@ const FROZEN_V1_BASELINE: &[(&str, &str, GateStatus)] = &[
     ),
     (
         "HG-6",
-        "parquet_duckdb_1m_5m_1h_1d_routing",
+        "rust_parquet_1m_5m_1h_1d_routing",
         GateStatus::PendingP05,
     ),
     ("HG-7", "storage_half_open_boundaries", GateStatus::Pass),
@@ -75,18 +90,20 @@ const FROZEN_V1_BASELINE: &[(&str, &str, GateStatus)] = &[
     ),
     (
         "HG-9",
-        "duckdb_parquet_vs_sqlite_parity",
+        "rust_parquet_vs_in_memory_oracle_parity",
         GateStatus::PendingP05,
     ),
 ];
 
 #[test]
-fn v2_gate_table() {
-    let v2 = evaluate_all_gates::<EquivalenceHarness>();
+fn traffic_gate_table() {
+    let traffic_reports = evaluate_all_gates::<EquivalenceHarness>(parquet_parity::check());
 
-    assert_eq!(FROZEN_V1_BASELINE.len(), v2.len());
-    println!("Gate | Subcheck | Fixture | SQLite (frozen bd2a951) | V2");
-    for (&(base_gate, base_subcheck, base_status), report) in FROZEN_V1_BASELINE.iter().zip(&v2) {
+    assert_eq!(FROZEN_V1_BASELINE.len(), traffic_reports.len());
+    println!("Gate | Subcheck | Fixture | SQLite (frozen bd2a951) | Traffic store");
+    for (&(base_gate, base_subcheck, base_status), report) in
+        FROZEN_V1_BASELINE.iter().zip(&traffic_reports)
+    {
         assert_eq!((base_gate, base_subcheck), (report.gate, report.subcheck));
         println!(
             "{} | {} | {} | {} | {}",
@@ -114,26 +131,24 @@ fn v2_gate_table() {
         frozen_count(GateStatus::Fail),
         frozen_count(GateStatus::PendingP05),
     );
-    let v2_count = |status| v2.iter().filter(|report| report.status == status).count();
+    let traffic_count = |status| {
+        traffic_reports
+            .iter()
+            .filter(|report| report.status == status)
+            .count()
+    };
     println!(
-        "V2: {} PASS, {} FAIL, {} PENDING-P05",
-        v2_count(GateStatus::Pass),
-        v2_count(GateStatus::Fail),
-        v2_count(GateStatus::PendingP05),
+        "Traffic store: {} PASS, {} FAIL, {} PENDING-P05",
+        traffic_count(GateStatus::Pass),
+        traffic_count(GateStatus::Fail),
+        traffic_count(GateStatus::PendingP05),
     );
 
     assert_eq!(frozen_count(GateStatus::Pass), 6);
     assert_eq!(frozen_count(GateStatus::Fail), 7);
     assert_eq!(frozen_count(GateStatus::PendingP05), 3);
 
-    for report in &v2 {
-        match report.subcheck {
-            "parquet_duckdb_1m_5m_1h_1d_routing"
-            | "collector_http_query_window_uniformity"
-            | "duckdb_parquet_vs_sqlite_parity" => {
-                assert_eq!(report.status, GateStatus::PendingP05, "{report:?}");
-            }
-            _ => judge_gate_report(report).unwrap_or_else(|error| panic!("{error}")),
-        }
+    for report in &traffic_reports {
+        judge_gate_report(report).unwrap_or_else(|error| panic!("{error}"));
     }
 }

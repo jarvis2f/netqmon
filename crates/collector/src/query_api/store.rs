@@ -1,4 +1,4 @@
-//! V2 traffic snapshots with the existing SQLite metadata and API identifiers.
+//! Traffic snapshots with the existing SQLite metadata and API identifiers.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use netqmon_protocol::v1::FlowScope;
 use netqmon_storage::engine::{
     ApplicationId, DeviceId, DictionaryKind, FlowGroupSessionStats, OrganizationId, ProtocolId,
-    TrafficEngine,
+    TrafficEngine, TrafficRetention,
 };
 use netqmon_storage::query::{
     Dimension, FactKey, FactRow, MAX_PAGE_END, QueryEngine, QueryError, QueryLimits, QueryPlan,
@@ -30,7 +30,7 @@ pub(crate) use details::serve_result;
 pub(crate) struct StoreQueries {
     pub(crate) backend: TrafficEngine,
     engine: QueryEngine,
-    // Access is serialized by the existing V2 query mutex.
+    // Access is serialized by the traffic query mutex.
     overview_cache: RefCell<details::OverviewCache>,
 }
 
@@ -41,6 +41,28 @@ impl StoreQueries {
             engine: QueryEngine::new(QueryLimits::from_env())?,
             overview_cache: RefCell::default(),
         })
+    }
+
+    /// Apply flow session and traffic retention immediately on the traffic engine.
+    ///
+    /// Callers must drop any `CollectorInner` mutex guard before acquiring the traffic
+    /// query mutex so lock order stays consistent with `CollectorInner` -> `traffic_store`.
+    pub(crate) fn apply_flow_sessions_retention(
+        &mut self,
+        now_ms: u64,
+        policy: &netqmon_storage::RetentionPolicy,
+    ) -> io::Result<()> {
+        self.backend.maintain_retention(
+            now_ms,
+            TrafficRetention {
+                minute_days: policy.minute_days,
+                hour_days: policy.hour_days,
+                day_days: policy.day_days,
+            },
+            policy.flow_sessions_days,
+        )?;
+        self.overview_cache.borrow_mut().entry = None;
+        Ok(())
     }
 
     pub(super) fn rollup(
@@ -88,7 +110,7 @@ impl StoreQueries {
         self.backend.resolve(kind, id).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                "missing V2 query dictionary reference",
+                "missing traffic query dictionary reference",
             )
             .into()
         })
@@ -103,7 +125,10 @@ impl StoreQueries {
             return Ok(None);
         }
         let (gateway, mac) = self.backend.device_identity(id).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "invalid V2 device identity")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid traffic device identity",
+            )
         })?;
         let row = connection
             .query_row(
@@ -116,7 +141,7 @@ impl StoreQueries {
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "V2 device missing from SQLite metadata",
+                    "traffic device missing from SQLite metadata",
                 )
             })?;
         Ok(Some(row))
@@ -322,9 +347,9 @@ impl StoreQueries {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         if self.backend.device_identity(id).is_some() {
-                            "V2 device missing from SQLite metadata"
+                            "traffic device missing from SQLite metadata"
                         } else {
-                            "invalid V2 device identity"
+                            "invalid traffic device identity"
                         },
                     )
                 })
@@ -344,9 +369,9 @@ impl StoreQueries {
                 }
             }
             let mut last_traffic_seen = HashMap::new();
-            for (v2_id, ts) in device_timestamps {
+            for (traffic_device_id, ts) in device_timestamps {
                 last_traffic_seen
-                    .entry(lookup(v2_id)?)
+                    .entry(lookup(traffic_device_id)?)
                     .and_modify(|current: &mut i64| *current = (*current).max(ts))
                     .or_insert(ts);
             }
@@ -417,29 +442,32 @@ impl StoreQueries {
                     .map(|((app_id, _), _)| app_id.as_str())
                     .collect();
                 // Match SQLite's session window independently of the traffic rollup's buckets.
-                let session_window = window.map(|(from, to)| from as u64..to as u64);
-                let mut clients: HashMap<String, HashSet<DeviceId>> = HashMap::new();
-                let organizations = self.backend.application_organizations_with(|fact| {
-                    if fact.device_id == DeviceId::UNIDENTIFIED
-                        || session_window
-                            .as_ref()
-                            .is_some_and(|range| !range.contains(&fact.last_seen_at_ms))
-                    {
-                        return Ok::<_, ApiError>(());
-                    }
-                    let (resolved, _) = self.application_id(FactKey::ApplicationProtocol(
-                        fact.application_id,
-                        fact.protocol_id,
-                    ))?;
-                    if page_apps.contains(resolved.as_ref()) {
-                        clients
-                            .entry(resolved.into_owned())
-                            .or_default()
-                            .insert(fact.device_id);
-                    }
-                    Ok(())
-                })?;
-                (clients, organizations)
+                let session_window = window.map(|(from_ms, to_ms)| TimeWindow { from_ms, to_ms });
+                let mut clients: HashMap<&str, HashSet<DeviceId>> = HashMap::new();
+                let mut resolved_apps = HashMap::new();
+                self.backend.visit_application_clients(
+                    session_window,
+                    |application, protocol, device| {
+                        let app = match resolved_apps.entry((application, protocol)) {
+                            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                let (resolved, _) = self.application_id(
+                                    FactKey::ApplicationProtocol(application, protocol),
+                                )?;
+                                *entry.insert(page_apps.get(resolved.as_ref()).copied())
+                            }
+                        };
+                        if let Some(app) = app {
+                            clients.entry(app).or_default().insert(device);
+                        }
+                        Ok::<_, ApiError>(())
+                    },
+                )?;
+                let counts = clients
+                    .into_iter()
+                    .map(|(app, devices)| (app.to_owned(), devices.len() as u64))
+                    .collect::<HashMap<_, _>>();
+                (counts, self.backend.application_organizations()?)
             } else {
                 (HashMap::new(), HashMap::new())
             };
@@ -482,9 +510,8 @@ impl StoreQueries {
                                     .filter(|org| !org.is_empty() && *org != "unknown")
                                     .map(ToOwned::to_owned)
                             };
-                        let client_count = clients_by_app
-                            .get(&application_id)
-                            .map_or(0_u64, |devices| devices.len() as u64);
+                        let client_count =
+                            clients_by_app.get(&application_id).copied().unwrap_or(0);
                         let object = item.as_object_mut().unwrap();
                         object.insert(
                             "_persisted_organization_id".into(),
@@ -859,19 +886,19 @@ pub(super) fn respond(result: Result<Response, ApiError>) -> Response {
         Err(ApiError::Query(QueryError::Busy)) => with_retry_after(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "query_busy",
-            "V2 query executor is busy",
+            "traffic query executor is busy",
         )),
         Err(ApiError::Query(QueryError::TimedOut)) => api_error(
             StatusCode::GATEWAY_TIMEOUT,
             "query_timeout",
-            "V2 query timed out",
+            "traffic query timed out",
         ),
         Err(ApiError::Query(error)) => {
-            tracing::warn!(%error, "V2 rollup failed");
+            tracing::warn!(%error, "traffic rollup failed");
             storage_error(error)
         }
         Err(ApiError::Metadata(error)) => {
-            tracing::warn!(%error, "SQLite metadata query failed for V2 rollup");
+            tracing::warn!(%error, "SQLite metadata query failed for traffic rollup");
             storage_error(error)
         }
     }

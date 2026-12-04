@@ -283,7 +283,6 @@ async fn policy_creation_and_logout_require_same_origin() {
 }
 
 #[tokio::test]
-#[cfg(feature = "storage-v2")]
 async fn overview_matches_direct_internal_response() {
     let dir = tempdir().unwrap();
     let state =

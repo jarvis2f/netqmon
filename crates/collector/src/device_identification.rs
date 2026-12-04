@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -12,7 +12,9 @@ use netqmon_storage::{
 };
 use reqwest::Url;
 use reqwest::blocking::Client;
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::ser::{SerializeSeq, SerializeStruct};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::classifier::{ClassifierHandle, DeviceFingerprintInput};
@@ -517,46 +519,230 @@ pub(crate) fn refresh_mac_dataset(
     Ok(dataset)
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+/// Compact, deduplicated vendor string pool backing `MacPrefixDataset`.
+#[derive(Clone, Debug, Default)]
+struct VendorArena {
+    buf: String,
+    offsets: Vec<u32>,
+}
+
+impl VendorArena {
+    fn get(&self, idx: u32) -> &str {
+        let idx = idx as usize;
+        let start = self.offsets[idx] as usize;
+        let end = self.offsets[idx + 1] as usize;
+        &self.buf[start..end]
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.buf.shrink_to_fit();
+        self.offsets.shrink_to_fit();
+    }
+}
+
+/// Sorted prefix table for a single prefix bit-length (e.g. 24, 28, 36, 40).
+#[derive(Clone, Debug)]
+struct PrefixBucket {
+    bits: u8,
+    prefixes: Vec<u64>,
+    vendor_ids: Vec<u32>,
+}
+
+/// Compact in-memory MAC prefix dataset organized by descending bit length for
+/// O(log N) longest-prefix lookup without duplicating strings or prefix vectors.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct MacPrefixDataset {
     pub(crate) metadata: MacDatasetMetadata,
+    vendors: VendorArena,
+    buckets: Vec<PrefixBucket>,
+}
+
+#[derive(Deserialize)]
+struct MacPrefixDatasetWire {
+    metadata: MacDatasetMetadata,
     entries: Vec<MacPrefixEntry>,
-    #[serde(skip)]
-    by_length: HashMap<u8, Vec<MacPrefixEntry>>,
+}
+
+impl<'de> Deserialize<'de> for MacPrefixDataset {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = MacPrefixDatasetWire::deserialize(deserializer)?;
+        Self::from_wire_entries(wire.metadata, &wire.entries).map_err(D::Error::custom)
+    }
+}
+
+impl Serialize for MacPrefixDataset {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        struct Entries<'a>(&'a MacPrefixDataset);
+        impl Serialize for Entries<'_> {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: Serializer,
+            {
+                let total: usize = self.0.buckets.iter().map(|b| b.prefixes.len()).sum();
+                let mut seq = serializer.serialize_seq(Some(total))?;
+                for bucket in &self.0.buckets {
+                    let byte_len = usize::from(bucket.bits).div_ceil(8);
+                    let shift = 48 - u32::from(bucket.bits);
+                    for (&prefix_num, &vendor_id) in
+                        bucket.prefixes.iter().zip(bucket.vendor_ids.iter())
+                    {
+                        let full_u48 = prefix_num << shift;
+                        let bytes = [
+                            ((full_u48 >> 40) & 0xff) as u8,
+                            ((full_u48 >> 32) & 0xff) as u8,
+                            ((full_u48 >> 24) & 0xff) as u8,
+                            ((full_u48 >> 16) & 0xff) as u8,
+                            ((full_u48 >> 8) & 0xff) as u8,
+                            (full_u48 & 0xff) as u8,
+                        ];
+                        let entry = MacPrefixEntry {
+                            prefix: bytes[..byte_len].to_vec(),
+                            prefix_bits: bucket.bits,
+                            vendor: self.0.vendors.get(vendor_id).to_owned(),
+                        };
+                        seq.serialize_element(&entry)?;
+                    }
+                }
+                seq.end()
+            }
+        }
+
+        let mut state = serializer.serialize_struct("MacPrefixDataset", 2)?;
+        state.serialize_field("metadata", &self.metadata)?;
+        state.serialize_field("entries", &Entries(self))?;
+        state.end()
+    }
+}
+
+struct DatasetBuilder<'a> {
+    vendors: VendorArena,
+    vendor_map: HashMap<&'a str, u32>,
+    by_bits: BTreeMap<u8, Vec<(u64, u32, u32)>>,
+    count: u32,
+}
+
+impl<'a> DatasetBuilder<'a> {
+    fn new() -> Self {
+        Self {
+            vendors: VendorArena {
+                buf: String::new(),
+                offsets: vec![0],
+            },
+            vendor_map: HashMap::new(),
+            by_bits: BTreeMap::new(),
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, prefix_num: u64, bits: u8, vendor: &'a str) -> Result<(), &'static str> {
+        if !(1..=48).contains(&bits) {
+            return Ok(());
+        }
+        let next_count = self
+            .count
+            .checked_add(1)
+            .ok_or("too many MAC prefix entries")?;
+        let vendor_id = if let Some(&id) = self.vendor_map.get(vendor) {
+            id
+        } else {
+            let id = u32::try_from(self.vendors.offsets.len() - 1)
+                .map_err(|_| "too many MAC prefix vendors")?;
+            let end = u32::try_from(vendor.len())
+                .ok()
+                .and_then(|len| self.vendors.offsets.last().unwrap().checked_add(len))
+                .ok_or("MAC prefix vendor strings exceed the arena byte limit")?;
+            self.vendors.buf.push_str(vendor);
+            self.vendors.offsets.push(end);
+            self.vendor_map.insert(vendor, id);
+            id
+        };
+        let order = self.count;
+        self.count = next_count;
+        self.by_bits
+            .entry(bits)
+            .or_default()
+            .push((prefix_num, order, vendor_id));
+        Ok(())
+    }
+
+    fn finish(mut self, mut metadata: MacDatasetMetadata) -> MacPrefixDataset {
+        self.vendors.shrink_to_fit();
+        // Store longest bit-lengths first; within each bucket keep the earliest
+        // source entry on duplicate prefix keys to preserve legacy find() semantics.
+        let mut buckets = Vec::with_capacity(self.by_bits.len());
+        for (bits, mut entries) in self.by_bits.into_iter().rev() {
+            entries.sort_unstable_by_key(|&(prefix, order, _)| (prefix, order));
+            entries.dedup_by_key(|entry| entry.0);
+            let mut prefixes = Vec::with_capacity(entries.len());
+            let mut vendor_ids = Vec::with_capacity(entries.len());
+            for (prefix, _, vendor_id) in entries {
+                prefixes.push(prefix);
+                vendor_ids.push(vendor_id);
+            }
+            buckets.push(PrefixBucket {
+                bits,
+                prefixes,
+                vendor_ids,
+            });
+        }
+        metadata.entry_count = buckets.iter().map(|bucket| bucket.prefixes.len()).sum();
+        MacPrefixDataset {
+            metadata,
+            vendors: self.vendors,
+            buckets,
+        }
+    }
 }
 
 impl MacPrefixDataset {
     fn load(path: &Path) -> Result<Self, String> {
         let data = fs::read_to_string(path).map_err(|error| error.to_string())?;
-        let mut dataset: Self = serde_json::from_str(&data).map_err(|error| error.to_string())?;
-        dataset.rebuild_index();
-        Ok(dataset)
+        serde_json::from_str(&data).map_err(|error| error.to_string())
+    }
+
+    fn from_wire_entries(
+        metadata: MacDatasetMetadata,
+        entries: &[MacPrefixEntry],
+    ) -> Result<Self, &'static str> {
+        let mut builder = DatasetBuilder::new();
+        for entry in entries {
+            let bits = if entry.prefix_bits == 0 {
+                u8::try_from(entry.prefix.len().saturating_mul(8)).unwrap_or(0)
+            } else {
+                entry.prefix_bits
+            };
+            if let Some(prefix_num) = pack_prefix_bytes(&entry.prefix, bits) {
+                builder.push(prefix_num, bits, &entry.vendor)?;
+            }
+        }
+        Ok(builder.finish(metadata))
     }
 
     fn from_ieee_oui(raw: &str, source_url: &str) -> Result<Self, String> {
-        let entries = raw
-            .lines()
-            .filter_map(parse_ieee_oui_line)
-            .collect::<Vec<_>>();
-        if entries.is_empty() {
+        let mut builder = DatasetBuilder::new();
+        for (prefix_num, bits, vendor) in raw.lines().filter_map(parse_ieee_oui_line_compact) {
+            builder.push(prefix_num, bits, vendor)?;
+        }
+        if builder.count == 0 {
             return Err("IEEE OUI source did not contain any parseable entries".to_owned());
         }
         let checksum = hex_digest(raw.as_bytes());
-        let mut dataset = Self {
-            metadata: MacDatasetMetadata {
-                source: DEFAULT_SOURCE.to_owned(),
-                source_url: source_url.to_owned(),
-                source_version: checksum.chars().take(12).collect(),
-                updated_at: iso_time(SystemTime::now()),
-                license: DEFAULT_LICENSE.to_owned(),
-                checksum,
-                entry_count: entries.len(),
-            },
-            entries,
-            by_length: HashMap::new(),
+        let metadata = MacDatasetMetadata {
+            source: DEFAULT_SOURCE.to_owned(),
+            source_url: source_url.to_owned(),
+            source_version: checksum.chars().take(12).collect(),
+            updated_at: iso_time(SystemTime::now()),
+            license: DEFAULT_LICENSE.to_owned(),
+            checksum,
+            entry_count: 0,
         };
-        dataset.rebuild_index();
-        Ok(dataset)
+        Ok(builder.finish(metadata))
     }
 
     fn save_atomic(&self, path: &Path) -> Result<(), String> {
@@ -574,33 +760,15 @@ impl MacPrefixDataset {
     }
 
     fn lookup(&self, mac: &[u8]) -> Option<&str> {
-        if mac.len() != 6 {
-            return None;
-        }
-        for bits in (1..=48).rev() {
-            if let Some(entries) = self.by_length.get(&bits) {
-                if let Some(entry) = entries
-                    .iter()
-                    .find(|entry| prefix_matches(mac, &entry.prefix, bits))
-                {
-                    return Some(entry.vendor.as_str());
-                }
+        let mac_bytes: [u8; 6] = mac.try_into().ok()?;
+        let mac_u48 = mac_to_u48(mac_bytes);
+        for bucket in &self.buckets {
+            let key = mac_u48 >> (48 - u32::from(bucket.bits));
+            if let Ok(idx) = bucket.prefixes.binary_search(&key) {
+                return Some(self.vendors.get(bucket.vendor_ids[idx]));
             }
         }
         None
-    }
-
-    fn rebuild_index(&mut self) {
-        self.by_length.clear();
-        for entry in &mut self.entries {
-            if entry.prefix_bits == 0 {
-                entry.prefix_bits = u8::try_from(entry.prefix.len().saturating_mul(8)).unwrap_or(0);
-            }
-            self.by_length
-                .entry(entry.prefix_bits)
-                .or_default()
-                .push(entry.clone());
-        }
     }
 }
 
@@ -833,55 +1001,67 @@ fn overall_confidence(confidences: [f64; 4]) -> String {
     .to_owned()
 }
 
-fn parse_ieee_oui_line(line: &str) -> Option<MacPrefixEntry> {
+fn parse_ieee_oui_line_compact(line: &str) -> Option<(u64, u8, &str)> {
     let (prefix, vendor) = line
         .split_once("(hex)")
         .or_else(|| line.split_once("(base 16)"))?;
-    let (prefix, prefix_bits) = parse_prefix(prefix.trim())?;
+    let (prefix_num, prefix_bits) = parse_prefix_u64(prefix.trim())?;
     let vendor = vendor.trim();
     if vendor.is_empty() {
         return None;
     }
-    Some(MacPrefixEntry {
-        prefix,
-        prefix_bits,
-        vendor: vendor.to_owned(),
-    })
+    Some((prefix_num, prefix_bits, vendor))
 }
 
-fn parse_prefix(value: &str) -> Option<(Vec<u8>, u8)> {
-    let mut hex = value.replace(['-', ':', '.'], "");
-    if hex.is_empty()
-        || hex.len() > 12
-        || !hex.chars().all(|character| character.is_ascii_hexdigit())
-    {
+fn parse_prefix_u64(value: &str) -> Option<(u64, u8)> {
+    let mut prefix_num = 0_u64;
+    let mut nibbles = 0_u8;
+    for byte in value.bytes() {
+        if matches!(byte, b'-' | b':' | b'.') {
+            continue;
+        }
+        let digit = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            b'A'..=b'F' => byte - b'A' + 10,
+            _ => return None,
+        };
+        nibbles = nibbles.checked_add(1)?;
+        if nibbles > 12 {
+            return None;
+        }
+        prefix_num = (prefix_num << 4) | u64::from(digit);
+    }
+    if nibbles == 0 {
         return None;
     }
-    let prefix_bits = u8::try_from(hex.len().saturating_mul(4)).ok()?;
-    if hex.len() % 2 != 0 {
-        hex.push('0');
-    }
-    let prefix = (0..hex.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).ok())
-        .collect::<Option<Vec<_>>>()?;
-    Some((prefix, prefix_bits))
+    Some((prefix_num, nibbles * 4))
 }
 
-fn prefix_matches(mac: &[u8], prefix: &[u8], bits: u8) -> bool {
+fn pack_prefix_bytes(prefix: &[u8], bits: u8) -> Option<u64> {
+    if !(1..=48).contains(&bits) {
+        return None;
+    }
     let full_bytes = usize::from(bits / 8);
     let remaining_bits = bits % 8;
-    if mac.len() < full_bytes + usize::from(remaining_bits != 0) || prefix.len() <= full_bytes {
-        return remaining_bits == 0 && mac.get(..full_bytes) == prefix.get(..full_bytes);
+    let needed_bytes = full_bytes + usize::from(remaining_bits != 0);
+    if prefix.len() < needed_bytes {
+        return None;
     }
-    if mac[..full_bytes] != prefix[..full_bytes] {
-        return false;
-    }
-    if remaining_bits == 0 {
-        return true;
-    }
-    let mask = u8::MAX << (8 - remaining_bits);
-    mac[full_bytes] & mask == prefix[full_bytes] & mask
+    let mut padded = [0_u8; 6];
+    padded[..needed_bytes].copy_from_slice(&prefix[..needed_bytes]);
+    let u48 = mac_to_u48(padded);
+    Some(u48 >> (48 - u32::from(bits)))
+}
+
+#[inline]
+fn mac_to_u48(mac: [u8; 6]) -> u64 {
+    (u64::from(mac[0]) << 40)
+        | (u64::from(mac[1]) << 32)
+        | (u64::from(mac[2]) << 24)
+        | (u64::from(mac[3]) << 16)
+        | (u64::from(mac[4]) << 8)
+        | u64::from(mac[5])
 }
 
 fn is_locally_administered(mac: &[u8]) -> bool {
@@ -1084,6 +1264,43 @@ mod tests {
             dataset.lookup(&[0xa0, 0xb2, 0xc3, 0x01, 0x00, 0x01]),
             Some("MA-L Vendor")
         );
+    }
+
+    #[test]
+    fn mac_prefix_metadata_counts_distinct_entries_after_load_and_parse() {
+        let raw = "A0-B2-C3 (hex) First Vendor\na0:b2:c3 (hex) Duplicate Vendor\nA0B2C3D (base 16) Longer Prefix\n";
+        let dataset = MacPrefixDataset::from_ieee_oui(raw, "http://example.test/oui.txt").unwrap();
+        let mut wire = serde_json::to_value(dataset).unwrap();
+        assert_eq!(wire["metadata"]["entry_count"], 2);
+        let entries = wire["entries"].as_array_mut().unwrap();
+        assert_eq!(entries.len(), 2);
+
+        let mut duplicate = entries[1].clone();
+        duplicate["vendor"] = serde_json::json!("Duplicate Vendor");
+        entries.push(duplicate);
+        wire["metadata"]["entry_count"] = serde_json::json!(3);
+        let reloaded: MacPrefixDataset = serde_json::from_value(wire).unwrap();
+        assert_eq!(reloaded.metadata.entry_count, 2);
+        assert_eq!(
+            reloaded.lookup(&[0xa0, 0xb2, 0xc3, 0x00, 0x00, 0x01]),
+            Some("First Vendor")
+        );
+    }
+
+    #[test]
+    fn vendor_arena_rejects_offset_overflow_before_appending() {
+        let mut builder = DatasetBuilder::new();
+        // Model a full arena without allocating 4 GiB of vendor strings.
+        builder.vendors.offsets.push(u32::MAX);
+        assert_eq!(
+            builder.push(0xa0b2c3, 24, "Vendor"),
+            Err("MAC prefix vendor strings exceed the arena byte limit")
+        );
+        assert!(builder.vendors.buf.is_empty());
+        assert_eq!(builder.vendors.offsets, [0, u32::MAX]);
+        assert!(builder.vendor_map.is_empty());
+        assert!(builder.by_bits.is_empty());
+        assert_eq!(builder.count, 0);
     }
 
     #[test]
@@ -1293,5 +1510,299 @@ mod tests {
             }
         });
         Ok(format!("http://{address}/redirect"))
+    }
+
+    struct LegacyMacPrefixDataset {
+        by_length: HashMap<u8, Vec<MacPrefixEntry>>,
+    }
+
+    impl LegacyMacPrefixDataset {
+        fn parse_prefix(value: &str) -> Option<(Vec<u8>, u8)> {
+            let mut hex = value.replace(['-', ':', '.'], "");
+            if hex.is_empty()
+                || hex.len() > 12
+                || !hex.chars().all(|character| character.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            let prefix_bits = u8::try_from(hex.len().saturating_mul(4)).ok()?;
+            if hex.len() % 2 != 0 {
+                hex.push('0');
+            }
+            let prefix = (0..hex.len())
+                .step_by(2)
+                .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).ok())
+                .collect::<Option<Vec<_>>>()?;
+            Some((prefix, prefix_bits))
+        }
+
+        fn prefix_matches(mac: &[u8], prefix: &[u8], bits: u8) -> bool {
+            let full_bytes = usize::from(bits / 8);
+            let remaining_bits = bits % 8;
+            if mac.len() < full_bytes + usize::from(remaining_bits != 0)
+                || prefix.len() <= full_bytes
+            {
+                return remaining_bits == 0 && mac.get(..full_bytes) == prefix.get(..full_bytes);
+            }
+            if mac[..full_bytes] != prefix[..full_bytes] {
+                return false;
+            }
+            if remaining_bits == 0 {
+                return true;
+            }
+            let mask = u8::MAX << (8 - remaining_bits);
+            mac[full_bytes] & mask == prefix[full_bytes] & mask
+        }
+
+        fn from_ieee_oui(raw: &str) -> Self {
+            let mut by_length: HashMap<u8, Vec<MacPrefixEntry>> = HashMap::new();
+            for line in raw.lines() {
+                let Some((prefix, vendor)) = line
+                    .split_once("(hex)")
+                    .or_else(|| line.split_once("(base 16)"))
+                else {
+                    continue;
+                };
+                let Some((prefix, prefix_bits)) = Self::parse_prefix(prefix.trim()) else {
+                    continue;
+                };
+                let vendor = vendor.trim();
+                if vendor.is_empty() {
+                    continue;
+                }
+                by_length
+                    .entry(prefix_bits)
+                    .or_default()
+                    .push(MacPrefixEntry {
+                        prefix,
+                        prefix_bits,
+                        vendor: vendor.to_owned(),
+                    });
+            }
+            Self { by_length }
+        }
+
+        fn lookup(&self, mac: &[u8]) -> Option<&str> {
+            if mac.len() != 6 {
+                return None;
+            }
+            for bits in (1..=48).rev() {
+                if let Some(entries) = self.by_length.get(&bits) {
+                    if let Some(entry) = entries
+                        .iter()
+                        .find(|entry| Self::prefix_matches(mac, &entry.prefix, bits))
+                    {
+                        return Some(entry.vendor.as_str());
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    #[test]
+    fn compact_mac_prefix_dataset_matches_legacy_for_all_lengths_and_formats() {
+        let raw = "\
+            A0-B2-C3   (hex)\t\tVendor 24 Upper Dash\n\
+            a0:b2:c3   (hex)\t\tVendor 24 Duplicate Should Lose\n\
+            a0b2c3d    (base 16)\tVendor 28 Lower Compact\n\
+            A0B2.C3D4.E (base 16)\tVendor 36 Dotted\n\
+            a0-b2-c3-d4-e5 (base 16)\tVendor 40 Dash\n\
+            11:22:33   (hex)\t\tVendor Colon 24\n\
+            1122.334   (base 16)\tVendor Dot 28\n\
+            445566778  (base 16)\tVendor 36 Plain\n\
+            44:55:66:77:88 (base 16)\tVendor 40 Colon\n\
+            99:88:77:66:55:44 (base 16)\tVendor 48 Exact\n\
+            INVALID-ZZ (hex)\t\tShould Ignore\n\
+            AA-BB-CC   (hex)\t\t   \n";
+
+        let legacy = LegacyMacPrefixDataset::from_ieee_oui(raw);
+        let compact = MacPrefixDataset::from_ieee_oui(raw, "http://example.test/oui.txt").unwrap();
+
+        let test_macs: &[&[u8]] = &[
+            // Overlapping 24 / 28 / 36 / 40
+            &[0xa0, 0xb2, 0xc3, 0xd4, 0xe5, 0x99], // 40-bit
+            &[0xa0, 0xb2, 0xc3, 0xd4, 0xe0, 0x01], // 36-bit
+            &[0xa0, 0xb2, 0xc3, 0xd0, 0x00, 0x01], // 28-bit
+            &[0xa0, 0xb2, 0xc3, 0x00, 0x00, 0x01], // 24-bit (first wins!)
+            // Colon / dot / plain variants
+            &[0x11, 0x22, 0x33, 0x4f, 0x00, 0x01], // 28-bit
+            &[0x11, 0x22, 0x33, 0x00, 0x00, 0x01], // 24-bit
+            &[0x44, 0x55, 0x66, 0x77, 0x88, 0xaa], // 40-bit
+            &[0x44, 0x55, 0x66, 0x77, 0x80, 0xaa], // 36-bit
+            &[0x44, 0x55, 0x66, 0x77, 0x99, 0xaa], // no match
+            // 48-bit exact & near miss
+            &[0x99, 0x88, 0x77, 0x66, 0x55, 0x44],
+            &[0x99, 0x88, 0x77, 0x66, 0x55, 0x45],
+            // Non-matching & invalid lengths
+            &[0xaa, 0xbb, 0xcc, 0x01, 0x02, 0x03],
+            &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            &[0xa0, 0xb2, 0xc3],
+            &[],
+        ];
+
+        for mac in test_macs {
+            assert_eq!(
+                compact.lookup(mac),
+                legacy.lookup(mac),
+                "mismatch for mac {mac:02x?}"
+            );
+        }
+
+        // Verify save_atomic -> load round-trip preserves identical lookups and schema
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mac-prefixes.json");
+        compact.save_atomic(&path).unwrap();
+        let reloaded = MacPrefixDataset::load(&path).unwrap();
+        for mac in test_macs {
+            assert_eq!(
+                reloaded.lookup(mac),
+                legacy.lookup(mac),
+                "reloaded mismatch for mac {mac:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "manual p2a-4 measurement"]
+    fn p2a4_measure_mac_prefix_dataset() {
+        use std::fmt::Write as _;
+        use std::mem::size_of;
+        eprintln!(
+            "MAC_SIZES dataset={}B bucket={}B vendor_arena={}B metadata={}B",
+            size_of::<MacPrefixDataset>(),
+            size_of::<PrefixBucket>(),
+            size_of::<VendorArena>(),
+            size_of::<MacDatasetMetadata>(),
+        );
+
+        let mut raw = String::with_capacity(4 * 1024 * 1024);
+        for i in 0..37_000u32 {
+            let b0 = ((i >> 16) & 0xff) as u8 & 0xfc;
+            let b1 = ((i >> 8) & 0xff) as u8;
+            let b2 = (i & 0xff) as u8;
+            let vendor_id = i % 10_000;
+            let _ = writeln!(
+                raw,
+                "{b0:02X}-{b1:02X}-{b2:02X}   (hex)\t\tVendor Organization Number {vendor_id:05} Inc."
+            );
+        }
+        for i in 0..5_000u32 {
+            let val = (0x80_00000u32 + i) & 0x0fff_ffff;
+            let vendor_id = (i + 3000) % 10_000;
+            let _ = writeln!(
+                raw,
+                "{val:07X}   (base 16)\t\tVendor Organization Number {vendor_id:05} Inc."
+            );
+        }
+        for i in 0..13_000u32 {
+            let val = 0x8_4000_0000u64 + u64::from(i);
+            let vendor_id = (i + 6000) % 10_000;
+            let _ = writeln!(
+                raw,
+                "{val:09X}   (base 16)\t\tVendor Organization Number {vendor_id:05} Inc."
+            );
+        }
+        for i in 0..100u32 {
+            let val = 0x84_5000_0000u64 + u64::from(i);
+            let vendor_id = (i + 9000) % 10_000;
+            let _ = writeln!(
+                raw,
+                "{val:010X}   (base 16)\t\tVendor Organization Number {vendor_id:05} Inc."
+            );
+        }
+
+        let t_parse = std::time::Instant::now();
+        let dataset =
+            MacPrefixDataset::from_ieee_oui(&raw, "http://example.test/full-oui.txt").unwrap();
+        let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
+
+        let vendor_arena_bytes =
+            dataset.vendors.buf.capacity() + dataset.vendors.offsets.capacity() * size_of::<u32>();
+        let buckets_bytes: usize = dataset.buckets.capacity() * size_of::<PrefixBucket>()
+            + dataset
+                .buckets
+                .iter()
+                .map(|b| {
+                    b.prefixes.capacity() * size_of::<u64>()
+                        + b.vendor_ids.capacity() * size_of::<u32>()
+                })
+                .sum::<usize>();
+        let total_est_bytes = size_of::<MacPrefixDataset>() + vendor_arena_bytes + buckets_bytes;
+
+        let probes: Vec<[u8; 6]> = (0..10_000u32)
+            .map(|i| match i % 5 {
+                0 => {
+                    let idx = (i * 7) % 37_000;
+                    [
+                        ((idx >> 16) & 0xff) as u8 & 0xfc,
+                        ((idx >> 8) & 0xff) as u8,
+                        (idx & 0xff) as u8,
+                        0x11,
+                        0x22,
+                        0x33,
+                    ]
+                }
+                1 => {
+                    let idx = (i * 3) % 5_000;
+                    let val = (0x80_00000u32 + idx) & 0x0fff_ffff;
+                    [
+                        ((val >> 20) & 0xff) as u8,
+                        ((val >> 12) & 0xff) as u8,
+                        ((val >> 4) & 0xff) as u8,
+                        (((val & 0xf) << 4) | 0x5) as u8,
+                        0x66,
+                        0x77,
+                    ]
+                }
+                2 => {
+                    let idx = (i * 5) % 13_000;
+                    let val = 0x8_4000_0000u64 + u64::from(idx);
+                    [
+                        ((val >> 28) & 0xff) as u8,
+                        ((val >> 20) & 0xff) as u8,
+                        ((val >> 12) & 0xff) as u8,
+                        ((val >> 4) & 0xff) as u8,
+                        (((val & 0xf) << 4) | 0x9) as u8,
+                        0xaa,
+                    ]
+                }
+                3 => {
+                    let idx = i % 100;
+                    let val = 0x84_5000_0000u64 + u64::from(idx);
+                    [
+                        ((val >> 32) & 0xff) as u8,
+                        ((val >> 24) & 0xff) as u8,
+                        ((val >> 16) & 0xff) as u8,
+                        ((val >> 8) & 0xff) as u8,
+                        (val & 0xff) as u8,
+                        0xbb,
+                    ]
+                }
+                _ => [0xfc, 0xff, 0xee, 0xdd, 0xcc, (i & 0xff) as u8],
+            })
+            .collect();
+
+        let t_lookup = std::time::Instant::now();
+        let mut matched = 0usize;
+        for mac in &probes {
+            if std::hint::black_box(dataset.lookup(mac)).is_some() {
+                matched += 1;
+            }
+        }
+        let lookup_ms = t_lookup.elapsed().as_secs_f64() * 1000.0;
+        let ns_per_lookup = (lookup_ms * 1_000_000.0) / probes.len() as f64;
+
+        let legacy = LegacyMacPrefixDataset::from_ieee_oui(&raw);
+        for mac in &probes {
+            assert_eq!(dataset.lookup(mac), legacy.lookup(mac));
+        }
+
+        eprintln!(
+            "MAC_COMPACT_BENCH entries={} unique_vendors={} parse_ms={parse_ms:.2} vendor_arena_bytes={vendor_arena_bytes} buckets_bytes={buckets_bytes} total_est_bytes={total_est_bytes} lookups={} matched={matched} lookup_ms={lookup_ms:.3} ns_per_lookup={ns_per_lookup:.1}",
+            dataset.metadata.entry_count,
+            dataset.vendors.offsets.len().saturating_sub(1),
+            probes.len(),
+        );
     }
 }

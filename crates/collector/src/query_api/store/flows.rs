@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 
 pub(super) use netqmon_storage::engine::session_id_string;
-use netqmon_storage::engine::{DeviceId, DictionaryKind, FlowSessionRecord};
+use netqmon_storage::engine::{DeviceId, DictionaryKind, FlowSessionRecord, OwnedSessionRecord};
+use netqmon_storage::query::{QueryError, SessionScanBudget};
 use serde_json::{Value, json};
 
 use super::*;
@@ -19,6 +20,48 @@ struct ClientDeviceMeta {
     model: Option<String>,
     vendor: Option<String>,
     os_family: Option<String>,
+}
+
+impl ClientDeviceMeta {
+    fn from_parts(
+        sqlite_id: i64,
+        mac: Vec<u8>,
+        name: String,
+        device_type: Option<String>,
+        model: Option<String>,
+        vendor: Option<String>,
+        os_family: Option<String>,
+    ) -> Self {
+        let mac_compact_lower = mac
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        Self {
+            sqlite_id,
+            name,
+            mac_text: format_mac(&mac),
+            mac,
+            mac_compact_lower,
+            device_type,
+            model,
+            vendor,
+            os_family,
+        }
+    }
+}
+
+enum FlowRecord<'a> {
+    Borrowed(FlowSessionRecord<'a>),
+    Owned(OwnedSessionRecord),
+}
+
+impl FlowRecord<'_> {
+    fn as_record(&self) -> FlowSessionRecord<'_> {
+        match self {
+            Self::Borrowed(record) => *record,
+            Self::Owned(owned) => owned.as_record(),
+        }
+    }
 }
 
 struct ParsedFlowFilters {
@@ -271,9 +314,62 @@ impl ParsedFlowFilters {
         }
         true
     }
+
+    fn has_row_filters(&self) -> bool {
+        self.search_ip.is_some()
+            || self.search_lower.is_some()
+            || self.client_id.is_some()
+            || self.client_ip.is_some()
+            || self.client_text_lower.is_some()
+            || self.client_mac_lower.is_some()
+            || self.application_lower.is_some()
+            || self.organization_lower.is_some()
+            || self.detected_protocol_lower.is_some()
+            || self.domain_lower.is_some()
+            || self.ip.is_some()
+            || self.protocol.is_some()
+            || self.port.is_some()
+            || self.direction.is_some()
+            || self.scope.is_some()
+            || self.path_type.is_some()
+            || self.nat.is_some()
+    }
 }
 
 impl StoreQueries {
+    fn load_client_device_meta(
+        &self,
+        connection: &Connection,
+        device_id: DeviceId,
+    ) -> Result<Option<ClientDeviceMeta>, ApiError> {
+        if device_id == DeviceId::UNIDENTIFIED {
+            return Ok(None);
+        }
+        let Some((gateway_id, mac)) = self.backend.device_identity(device_id) else {
+            return Ok(None);
+        };
+        let mut stmt = connection.prepare_cached(
+            "SELECT d.id, COALESCE(d.display_name, d.hostname, ''),
+                    COALESCE(d.device_type_override, d.device_type), d.model, d.vendor, d.os_family
+             FROM devices d
+             WHERE d.gateway_id = ?1 AND d.mac = ?2",
+        )?;
+        let row = stmt
+            .query_row(params![gateway_id, mac.as_slice()], |row| {
+                Ok(ClientDeviceMeta::from_parts(
+                    row.get(0)?,
+                    mac.to_vec(),
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .optional()?;
+        Ok(row)
+    }
+
     fn load_client_device_map(
         &self,
         connection: &Connection,
@@ -306,28 +402,169 @@ impl StoreQueries {
         let mut map = HashMap::new();
         for row in rows {
             let (gateway_id, mac, sqlite_id, name, device_type, model, vendor, os_family) = row?;
-            if let Some(v2_id) = self.backend.device_id(&gateway_id, &mac) {
-                let mac_compact_lower = mac
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>();
+            if let Some(traffic_device_id) = self.backend.device_id(&gateway_id, &mac) {
                 map.insert(
-                    v2_id,
-                    ClientDeviceMeta {
+                    traffic_device_id,
+                    ClientDeviceMeta::from_parts(
                         sqlite_id,
-                        name,
-                        mac_text: format_mac(&mac),
                         mac,
-                        mac_compact_lower,
+                        name,
                         device_type,
                         model,
                         vendor,
                         os_family,
-                    },
+                    ),
                 );
             }
         }
         Ok(map)
+    }
+
+    pub(in crate::query_api) fn flow_detail(&self, inner: &QueryContext<'_>, id: &str) -> Response {
+        let result = (|| -> Result<Response, ApiError> {
+            let Some(owned) = self.backend.session_by_id(id)? else {
+                return Ok(api_error(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "flow was not found",
+                ));
+            };
+            let record = owned.as_record();
+            let gateway = self.resolve(DictionaryKind::Gateway, record.fact.key.gateway_id.0)?;
+            let canonical_id = session_id_string(&record.fact.key, gateway);
+            let client =
+                self.load_client_device_meta(inner.storage.connection(), record.fact.device_id)?;
+            Ok(api_ok(full_flow_json(
+                &canonical_id,
+                record,
+                client.as_ref(),
+                &inner.classifier,
+            )))
+        })();
+        respond(result)
+    }
+
+    fn flows_last_seen_page(
+        &self,
+        inner: &QueryContext<'_>,
+        budget: &SessionScanBudget,
+        filters: &ParsedFlowFilters,
+        clients: &HashMap<DeviceId, ClientDeviceMeta>,
+        options: &FlowPageOptions,
+        limit: usize,
+    ) -> Result<Response, ApiError> {
+        let has_row_filters = filters.has_row_filters();
+        let mut next_page_cursor = options
+            .cursor
+            .as_ref()
+            .map(|c| (c.sort_value, c.id.clone()));
+        let mut chunk_limit = if has_row_filters {
+            (limit + 1).max(64)
+        } else {
+            limit + 1
+        };
+        let mut matched: Vec<(String, OwnedSessionRecord)> = Vec::with_capacity(limit + 1);
+        loop {
+            let page = self.backend.session_page(
+                budget,
+                filters.window,
+                next_page_cursor
+                    .as_ref()
+                    .map(|(time, id)| (*time, id.as_str())),
+                options.descending,
+                chunk_limit,
+            )?;
+            let page_len = page.len();
+            let mut last_cursor_in_page: Option<(i64, String)> = None;
+            for owned in page {
+                let record = owned.as_record();
+                let fact = record.fact;
+                let gateway = self.resolve(DictionaryKind::Gateway, fact.key.gateway_id.0)?;
+                let id = session_id_string(&fact.key, gateway);
+                let sort_value = to_i64(fact.last_seen_at_ms);
+                last_cursor_in_page = Some((sort_value, id.clone()));
+                let client = (fact.device_id != DeviceId::UNIDENTIFIED)
+                    .then(|| clients.get(&fact.device_id))
+                    .flatten();
+                if filters.matches(&record, client) {
+                    matched.push((id, owned));
+                    if matched.len() > limit {
+                        break;
+                    }
+                }
+            }
+            if matched.len() > limit || page_len < chunk_limit {
+                break;
+            }
+            next_page_cursor = last_cursor_in_page;
+            if next_page_cursor.is_none() {
+                break;
+            }
+            chunk_limit = chunk_limit.saturating_mul(2);
+        }
+        let next_cursor = if matched.len() > limit {
+            matched.truncate(limit);
+            matched.last().map(|(id, owned)| {
+                let sort_value = to_i64(owned.fact.last_seen_at_ms);
+                format!("{sort_value}|{id}")
+            })
+        } else {
+            None
+        };
+        let items: Vec<_> = matched
+            .into_iter()
+            .map(|(id, owned)| {
+                let record = owned.as_record();
+                let client = (record.fact.device_id != DeviceId::UNIDENTIFIED)
+                    .then(|| clients.get(&record.fact.device_id))
+                    .flatten();
+                full_flow_json(&id, record, client, &inner.classifier)
+            })
+            .collect();
+        budget.check_deadline()?;
+        Ok(flows_page_response(items, options, next_cursor))
+    }
+
+    fn collect_sorted_flow_record<'a>(
+        &self,
+        entry: FlowRecord<'a>,
+        filters: &ParsedFlowFilters,
+        clients: &'a HashMap<DeviceId, ClientDeviceMeta>,
+        options: &FlowPageOptions,
+        limit: usize,
+        matched: &mut BTreeMap<(i64, String), (FlowRecord<'a>, Option<&'a ClientDeviceMeta>)>,
+    ) -> Result<(), ApiError> {
+        let record = entry.as_record();
+        let fact = record.fact;
+        let client = (fact.device_id != DeviceId::UNIDENTIFIED)
+            .then(|| clients.get(&fact.device_id))
+            .flatten();
+        if !filters.matches(&record, client) {
+            return Ok(());
+        }
+        let sort_value = sort_value_for(&record, options.sort_name);
+        let gateway = self.resolve(DictionaryKind::Gateway, fact.key.gateway_id.0)?;
+        let id = session_id_string(&fact.key, gateway);
+        if let Some(cursor) = options.cursor.as_ref() {
+            let after_cursor = if options.descending {
+                sort_value < cursor.sort_value
+                    || (sort_value == cursor.sort_value && id > cursor.id)
+            } else {
+                sort_value > cursor.sort_value
+                    || (sort_value == cursor.sort_value && id > cursor.id)
+            };
+            if !after_cursor {
+                return Ok(());
+            }
+        }
+        // Complementing the primary key reverses its order, including at i64::MIN.
+        let sort_key = if options.descending {
+            !sort_value
+        } else {
+            sort_value
+        };
+        keep_first(matched, limit + 1, (sort_key, id), (entry, client));
+        Ok(())
     }
 
     pub(in crate::query_api) fn flows(
@@ -342,74 +579,58 @@ impl StoreQueries {
         };
         let result = (|| -> Result<Response, ApiError> {
             let budget = self.engine.session_scan_budget();
-            let indexed = options.sort_name == "last_seen";
-            let records: Box<dyn Iterator<Item = _>> = if indexed {
-                Box::new(
-                    self.backend
-                        .last_seen_session_records(
-                            &budget,
-                            options
-                                .cursor
-                                .as_ref()
-                                .map(|cursor| (cursor.sort_value, cursor.id.as_str())),
-                            options.descending,
-                            filters.window,
-                        )?
-                        .map(|entry| entry.map(|(id, record)| (Some(id), record))),
-                )
-            } else {
-                Box::new(
-                    self.backend
-                        .bounded_session_records(&budget)?
-                        .map(|entry| entry.map(|record| (None, record))),
-                )
-            };
             let clients = self.load_client_device_map(inner.storage.connection())?;
             let limit = options.limit as usize;
+            if options.sort_name == "last_seen" {
+                return self
+                    .flows_last_seen_page(inner, &budget, &filters, &clients, options, limit);
+            }
+            let cold_total_rows = self.backend.session_counts_summary()?.cold_total_rows;
             let mut matched = BTreeMap::new();
-            for record in records {
-                let (indexed_id, record) = record?;
-                let fact = record.fact;
-                let client = (fact.device_id != DeviceId::UNIDENTIFIED)
-                    .then(|| clients.get(&fact.device_id))
-                    .flatten();
-                if !filters.matches(&record, client) {
-                    continue;
+            if cold_total_rows == 0 {
+                for entry in self.backend.bounded_session_records(&budget)? {
+                    self.collect_sorted_flow_record(
+                        FlowRecord::Borrowed(entry?),
+                        &filters,
+                        &clients,
+                        options,
+                        limit,
+                        &mut matched,
+                    )?;
                 }
-                let sort_value = sort_value_for(&record, options.sort_name);
-                let id = if let Some(id) = indexed_id {
-                    id.to_owned()
-                } else {
-                    let gateway = self.resolve(DictionaryKind::Gateway, fact.key.gateway_id.0)?;
-                    session_id_string(&fact.key, gateway)
-                };
-                if let Some(cursor) = options.cursor.as_ref() {
-                    let after_cursor = if options.descending {
-                        sort_value < cursor.sort_value
-                            || (sort_value == cursor.sort_value && id > cursor.id)
-                    } else {
-                        sort_value > cursor.sort_value
-                            || (sort_value == cursor.sort_value && id > cursor.id)
-                    };
-                    if !after_cursor {
-                        continue;
+            } else {
+                let rows = match self.backend.session_page(
+                    &budget,
+                    filters.window,
+                    None,
+                    false,
+                    usize::MAX,
+                ) {
+                    Ok(rows) => rows,
+                    Err(QueryError::ScanBudget(resource)) => {
+                        return Ok(cold_sort_budget_exceeded(
+                            options.sort_name,
+                            resource,
+                            filters.window,
+                        ));
                     }
-                }
-                // Complementing the primary key reverses its order, including at i64::MIN.
-                let sort_key = if options.descending {
-                    !sort_value
-                } else {
-                    sort_value
+                    Err(error) => return Err(error.into()),
                 };
-                keep_first(&mut matched, limit + 1, (sort_key, id), (record, client));
-                if indexed && matched.len() > limit {
-                    break;
+                for owned in rows {
+                    self.collect_sorted_flow_record(
+                        FlowRecord::Owned(owned),
+                        &filters,
+                        &clients,
+                        options,
+                        limit,
+                        &mut matched,
+                    )?;
                 }
             }
             let next_cursor = if matched.len() > limit {
                 matched.pop_last();
-                matched.last_key_value().map(|((_, id), (record, _))| {
-                    let sort_value = sort_value_for(record, options.sort_name);
+                matched.last_key_value().map(|((_, id), (entry, _))| {
+                    let sort_value = sort_value_for(&entry.as_record(), options.sort_name);
                     format!("{sort_value}|{id}")
                 })
             } else {
@@ -417,25 +638,56 @@ impl StoreQueries {
             };
             let items: Vec<_> = matched
                 .into_iter()
-                .map(|((_, id), (record, client))| {
-                    full_flow_json(&id, record, client, &inner.classifier)
+                .map(|((_, id), (entry, client))| {
+                    full_flow_json(&id, entry.as_record(), client, &inner.classifier)
                 })
                 .collect();
             budget.check_deadline()?;
-            Ok(Json(json!({
-                "schema_version": SCHEMA_VERSION,
-                "data": items,
-                "pagination": {
-                    "limit": options.limit,
-                    "next_cursor": next_cursor,
-                    "sort": options.sort_name,
-                    "order": if options.descending { "desc" } else { "asc" },
-                }
-            }))
-            .into_response())
+            Ok(flows_page_response(items, options, next_cursor))
         })();
         respond(result)
     }
+}
+
+fn flows_page_response(
+    items: Vec<Value>,
+    options: &FlowPageOptions,
+    next_cursor: Option<String>,
+) -> Response {
+    Json(json!({
+        "schema_version": SCHEMA_VERSION,
+        "data": items,
+        "pagination": {
+            "limit": options.limit,
+            "next_cursor": next_cursor,
+            "sort": options.sort_name,
+            "order": if options.descending { "desc" } else { "asc" },
+        }
+    }))
+    .into_response()
+}
+
+fn cold_sort_budget_exceeded(
+    sort_name: &str,
+    resource: &str,
+    window: Option<(u64, u64)>,
+) -> Response {
+    let window_value = window.map(|(from, to)| json!({ "from": from, "to": to }));
+    let window_desc = window.map_or_else(
+        || "unbounded".to_owned(),
+        |(from, to)| format!("{from}..{to}"),
+    );
+    crate::query_api::api_error_response(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        &json!({
+            "code": "query_budget_exceeded",
+            "message": format!(
+                "non-last_seen sort '{sort_name}' over cold sessions exceeded {resource} budget (window: {window_desc})"
+            ),
+            "resource": resource,
+            "window": window_value,
+        }),
+    )
 }
 
 pub(super) fn keep_first<K: Ord, V>(rows: &mut BTreeMap<K, V>, limit: usize, key: K, value: V) {

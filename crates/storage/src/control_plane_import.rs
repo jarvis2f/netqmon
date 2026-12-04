@@ -1,7 +1,7 @@
-//! One-shot import of V1 control-plane metadata into a fresh V2 SQLite database.
+//! One-shot import of legacy control-plane metadata into a fresh control-plane database.
 //!
-//! V2 never migrates data automatically at startup. This module provides the implementation
-//! behind the `netqmon-migrate` binary for operators who want to seed a V2 control plane with
+//! Collector startup does not run this import. This module provides the implementation
+//! behind the `netqmon-migrate` binary for operators who want to seed a new control plane with
 //! the non-traffic rows of a legacy V1 database.
 //!
 //! Only control-plane tables are copied. V1 traffic (`flow_sessions`, `traffic_*`,
@@ -22,7 +22,7 @@ use std::time::Duration;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 
-use crate::legacy::{self, LegacyV1Detection};
+use crate::control_plane_migrate;
 use crate::wal_sidecar_path;
 
 /// Busy timeout applied to both the read-only source connection and the target connection.
@@ -266,7 +266,7 @@ const WHITELIST: [&str; 7] = [
     "settings",
 ];
 
-/// Copies the V1 control-plane rows of `source` into `target`.
+/// Copies the legacy control-plane rows of `source` into `target`.
 ///
 /// The source is opened read-only and is never modified. With `dry_run` set, the rows are
 /// written inside a temporary workspace and the copy is rolled back, so the target is left
@@ -299,21 +299,18 @@ pub fn import_control_plane(
         return Err(ImportError::SourceEqualsTarget);
     }
     reject_non_empty_source_wal(source)?;
-    if !matches!(
-        legacy::detect_legacy_v1(source),
-        LegacyV1Detection::V1WithTraffic { .. }
-    ) {
+    if !database_has_v1_traffic_schema(&source_path)? {
         return Err(ImportError::SourceIsNotV1);
     }
-    match legacy::detect_legacy_v1(target) {
-        LegacyV1Detection::NotV1 => {}
-        LegacyV1Detection::V1WithTraffic { .. } => return Err(ImportError::TargetIsV1),
-        other => {
+    if target_path.exists() {
+        if target_path.is_dir() {
             return Err(ImportError::Integrity(format!(
-                "target '{}' cannot be used: {}",
-                target.display(),
-                legacy::format_legacy_v1_error(target, &other)
+                "target '{}' is a directory",
+                target.display()
             )));
+        }
+        if fs::metadata(&target_path)?.len() > 0 && database_has_v1_traffic_schema(&target_path)? {
+            return Err(ImportError::TargetIsV1);
         }
     }
 
@@ -335,7 +332,7 @@ pub fn import_control_plane(
         (connection, None)
     };
 
-    legacy::control_plane_migrate(&target_connection)?;
+    control_plane_migrate(&target_connection)?;
 
     let transaction = target_connection.unchecked_transaction()?;
     let mut tables = Vec::new();
@@ -414,6 +411,47 @@ fn reject_non_empty_target(target: &Path, merge: bool) -> Result<(), ImportError
         return Err(ImportError::TargetNotEmpty);
     }
     Ok(())
+}
+
+fn database_has_v1_traffic_schema(path: &Path) -> Result<bool, ImportError> {
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|err| ImportError::Integrity(format!("cannot open '{}': {err}", path.display())))?;
+    connection.busy_timeout(BUSY_TIMEOUT)?;
+    let has_v1_table: bool = connection
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_schema
+                WHERE type = 'table' AND (
+                    name = 'flow_sessions'
+                    OR name LIKE 'traffic_%'
+                    OR name LIKE 'flow_rollup_%'
+                )
+            )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| {
+            ImportError::Integrity(format!("cannot inspect '{}': {err}", path.display()))
+        })?;
+    if has_v1_table {
+        return Ok(true);
+    }
+    let has_control_plane_migrations: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'control_plane_schema_migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+    let has_legacy_migrations: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'schema_migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(!has_control_plane_migrations && has_legacy_migrations)
 }
 
 fn open_source(path: &Path) -> Result<Connection, ImportError> {
@@ -550,7 +588,7 @@ mod tests {
     use crate::SqliteStorage;
     use rusqlite::params;
 
-    #[allow(clippy::too_many_lines)] // The fixture mirrors the full V1 control-plane schema.
+    #[allow(clippy::too_many_lines)] // The fixture mirrors the full legacy control-plane schema.
     fn create_v1(path: &Path, orphan_address: bool) {
         let connection = Connection::open(path).unwrap();
         connection
@@ -726,7 +764,7 @@ mod tests {
     fn imports_control_plane_rows_into_fresh_target() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("v1.db");
-        let target = directory.path().join("v2.db");
+        let target = directory.path().join("control.db");
         create_v1(&source, false);
 
         let report =
@@ -787,14 +825,15 @@ mod tests {
         assert_eq!(evidence, "Acme");
         drop(connection);
 
-        SqliteStorage::open_control_plane(&target).expect("V2 guard must accept imported target");
+        SqliteStorage::open_control_plane(&target)
+            .expect("open the imported control-plane database");
     }
 
     #[test]
     fn rejects_non_empty_target_without_merge_and_is_idempotent_with_merge() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("v1.db");
-        let target = directory.path().join("v2.db");
+        let target = directory.path().join("control.db");
         create_v1(&source, false);
 
         let initial =
@@ -826,7 +865,7 @@ mod tests {
     fn dry_run_leaves_target_untouched() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("v1.db");
-        let target = directory.path().join("v2.db");
+        let target = directory.path().join("control.db");
         create_v1(&source, false);
         fs::write(&target, b"").unwrap();
 
@@ -878,7 +917,7 @@ mod tests {
         let source = directory.path().join("v1.db");
         create_v1(&source, false);
 
-        // V1 did not enforce this CHECK, so the source can hold a value V2 rejects.
+        // V1 did not enforce this CHECK, so the source can hold a value the target schema rejects.
         let source_connection = Connection::open(&source).unwrap();
         source_connection
             .execute("UPDATE devices SET private_mac = 2 WHERE id = 7", [])
@@ -907,7 +946,7 @@ mod tests {
     fn rejects_source_with_non_empty_wal() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("v1.db");
-        let target = directory.path().join("v2.db");
+        let target = directory.path().join("control.db");
         create_v1(&source, false);
         fs::write(wal_sidecar_path(&source), vec![0_u8; 32]).unwrap();
 
@@ -922,10 +961,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_v2_database_as_source() {
+    fn rejects_control_plane_only_database_as_source() {
         let directory = tempfile::tempdir().unwrap();
-        let source = directory.path().join("v2-source.db");
-        let target = directory.path().join("v2-target.db");
+        let source = directory.path().join("control-source.db");
+        let target = directory.path().join("control-target.db");
         {
             SqliteStorage::open_control_plane(&source).unwrap();
         }

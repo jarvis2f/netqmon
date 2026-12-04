@@ -25,7 +25,7 @@ original URI expression. Capture the responses with:
 
 ```sh
 DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib NETQMON_DPI_ENABLED=false \
-  cargo test --locked -p netqmon-collector --features storage-v2 --lib \
+  cargo test --locked -p netqmon-collector --lib \
   query_api::store::tests -- --nocapture --test-threads=1 > v1-http.log
 ```
 
@@ -40,7 +40,7 @@ Run the capture with:
 
 ```sh
 DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib NETQMON_DPI_ENABLED=false \
-  cargo test --locked -p netqmon-collector --features storage-v2 --lib \
+  cargo test --locked -p netqmon-collector --lib \
   grouped_pages_match_file_sqlite_and_clickhouse -- \
   --ignored --nocapture --test-threads=1
 ```

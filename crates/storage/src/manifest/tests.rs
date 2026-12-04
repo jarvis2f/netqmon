@@ -238,3 +238,423 @@ fn checksum_mismatch_marks_part_invalid() {
         io::ErrorKind::InvalidData
     );
 }
+
+#[test]
+fn seal_populates_sorted_dedup_dict_refs_and_validate_rejects_tampering() {
+    let dir = tempfile::tempdir().unwrap();
+    let facts = vec![
+        TrafficFact {
+            domain_id: DomainId(9),
+            remote_ip_id: RemoteIpId(12),
+            ..fact(0)
+        },
+        TrafficFact {
+            domain_id: DomainId(0),
+            remote_ip_id: RemoteIpId(8),
+            ..fact(0)
+        },
+        TrafficFact {
+            domain_id: DomainId(7),
+            remote_ip_id: RemoteIpId(12),
+            ..fact(0)
+        },
+        TrafficFact {
+            domain_id: DomainId(9),
+            remote_ip_id: RemoteIpId(8),
+            ..fact(0)
+        },
+    ];
+    let part = seal(dir.path(), 1, &facts).unwrap();
+    assert_eq!(
+        part.dict_refs,
+        Some(PartDictRefs {
+            domain_ids: vec![0, 7, 9],
+            remote_ip_ids: vec![8, 12],
+        })
+    );
+    Manifest::new(1, vec![part.clone()]).validate().unwrap();
+
+    for bad_refs in [
+        PartDictRefs {
+            domain_ids: vec![],
+            remote_ip_ids: vec![8],
+        },
+        PartDictRefs {
+            domain_ids: vec![0, 7],
+            remote_ip_ids: vec![],
+        },
+        PartDictRefs {
+            domain_ids: vec![9, 7],
+            remote_ip_ids: vec![8],
+        },
+        PartDictRefs {
+            domain_ids: vec![7, 7],
+            remote_ip_ids: vec![8],
+        },
+        PartDictRefs {
+            domain_ids: vec![7],
+            remote_ip_ids: vec![12, 8],
+        },
+        PartDictRefs {
+            domain_ids: vec![7],
+            remote_ip_ids: vec![8, 8],
+        },
+    ] {
+        let mut tampered = part.clone();
+        tampered.dict_refs = Some(bad_refs);
+        assert_eq!(
+            Manifest::new(1, vec![tampered])
+                .validate()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    // Sorted/deduped tampering that disagrees with actual Parquet rows is caught by read_part.
+    let mut wrong_ids = part.clone();
+    wrong_ids.dict_refs = Some(PartDictRefs {
+        domain_ids: vec![0, 7, 99],
+        remote_ip_ids: vec![8, 12],
+    });
+    assert_eq!(
+        crate::seal::read_part(dir.path(), &wrong_ids)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn archive_publish_incremental_compact_recomputes_dict_refs_and_falls_back() {
+    use std::collections::BTreeSet;
+
+    use crate::aggregate::HotAggregator;
+    use crate::archive::{Archive, ArchiveState, Tier, TierLayout, TrafficRetention};
+
+    const HOUR_MS: i64 = 3_600_000;
+    const DAY_MS: i64 = 24 * HOUR_MS;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _) = Archive::open(dir.path()).unwrap();
+    let policy = TrafficRetention {
+        minute_days: 1,
+        hour_days: 2,
+        day_days: 30,
+    };
+    let layout = TierLayout::default()
+        .advance(u64::try_from(4 * DAY_MS).unwrap(), policy)
+        .unwrap();
+    let state = ArchiveState {
+        layout,
+        through: Some(1),
+        contribution_limit: None,
+    };
+
+    let hour_a = 2 * DAY_MS;
+    let hour_b = 2 * DAY_MS + HOUR_MS;
+    let mut hot = HotAggregator::default();
+    hot.apply_fact(&TrafficFact {
+        bucket_start_ms: hour_a,
+        bucket_ms: Tier::Hour.bucket_ms(),
+        domain_id: DomainId(10),
+        remote_ip_id: RemoteIpId(100),
+        ..fact(hour_a)
+    })
+    .unwrap();
+    hot.apply_fact(&TrafficFact {
+        bucket_start_ms: hour_b,
+        bucket_ms: Tier::Hour.bucket_ms(),
+        domain_id: DomainId(20),
+        remote_ip_id: RemoteIpId(200),
+        ..fact(hour_b)
+    })
+    .unwrap();
+
+    let dirty = BTreeSet::from([hour_a, hour_b]);
+    archive
+        .publish_incremental(state, &hot, &dirty, |_| Ok(()))
+        .unwrap();
+
+    let snapshot = archive.snapshot().unwrap().unwrap();
+    let entries = snapshot.entries_for_query().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        entries[0].dict_refs,
+        Some(PartDictRefs {
+            domain_ids: vec![10],
+            remote_ip_ids: vec![100],
+        })
+    );
+    assert_eq!(
+        entries[1].dict_refs,
+        Some(PartDictRefs {
+            domain_ids: vec![20],
+            remote_ip_ids: vec![200],
+        })
+    );
+
+    let mut domains = BTreeSet::new();
+    let mut remote_ips = BTreeSet::new();
+    archive
+        .visit_dict_refs(
+            |id| {
+                domains.insert(id);
+            },
+            |id| {
+                remote_ips.insert(id);
+            },
+        )
+        .unwrap();
+    assert_eq!(domains, BTreeSet::from([10, 20]));
+    assert_eq!(remote_ips, BTreeSet::from([100, 200]));
+
+    drop(snapshot);
+    assert!(archive.compact().unwrap());
+    let compacted = archive.snapshot().unwrap().unwrap();
+    let compacted_entries = compacted.entries_for_query().unwrap();
+    assert_eq!(compacted_entries.len(), 1);
+    assert_eq!(
+        compacted_entries[0].dict_refs,
+        Some(PartDictRefs {
+            domain_ids: vec![10, 20],
+            remote_ip_ids: vec![100, 200],
+        })
+    );
+
+    // Missing dict_refs falls back to full Parquet row scan.
+    let mut missing_entry = compacted_entries[0].clone();
+    missing_entry.dict_refs = None;
+    let next_gen = compacted.generation() + 1;
+    drop(compacted);
+    let mut fallback_manifest = Manifest::new(next_gen, vec![missing_entry]);
+    fallback_manifest.archive = Some(state);
+    commit(archive.directory(), &fallback_manifest).unwrap();
+
+    domains.clear();
+    remote_ips.clear();
+    archive
+        .visit_dict_refs(
+            |id| {
+                domains.insert(id);
+            },
+            |id| {
+                remote_ips.insert(id);
+            },
+        )
+        .unwrap();
+    assert_eq!(domains, BTreeSet::from([10, 20]));
+    assert_eq!(remote_ips, BTreeSet::from([100, 200]));
+}
+
+#[cfg(unix)]
+#[test]
+fn verified_part_cache_hits_and_invalidates_on_ctime_open_tamper_and_decode_error() {
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::archive::{Archive, ArchiveState, Tier, TierLayout, TrafficRetention};
+
+    const HOUR_MS: i64 = 3_600_000;
+    const DAY_MS: i64 = 24 * HOUR_MS;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _) = Archive::open(dir.path()).unwrap();
+    let policy = TrafficRetention {
+        minute_days: 1,
+        hour_days: 2,
+        day_days: 30,
+    };
+    let layout = TierLayout::default()
+        .advance(u64::try_from(4 * DAY_MS).unwrap(), policy)
+        .unwrap();
+    let state = ArchiveState {
+        layout,
+        through: Some(1),
+        contribution_limit: None,
+    };
+    let hour = 2 * DAY_MS;
+    let row = TrafficFact {
+        bucket_start_ms: hour,
+        bucket_ms: Tier::Hour.bucket_ms(),
+        ..fact(hour)
+    };
+
+    FINGERPRINT_READS.set(0);
+    archive
+        .publish(state, [Ok(row)].into_iter(), &BTreeSet::from([hour]))
+        .unwrap();
+    // seal() computed the fingerprint once and seeded VerifiedPartCache, so commit_cached hit it.
+    assert_eq!(FINGERPRINT_READS.get(), 1);
+    assert_eq!(archive.verified_cache().lock().unwrap().len(), 1);
+
+    // Subsequent snapshot and load_for_write reuse the verified cache (0 SHA-256 reads).
+    assert!(archive.snapshot().unwrap().is_some());
+    assert!(archive.load_for_write().unwrap().is_some());
+    assert_eq!(FINGERPRINT_READS.get(), 1);
+
+    // Startup Archive::open MUST always run full SHA-256 verification.
+    drop(archive);
+    FINGERPRINT_READS.set(0);
+    let (reopened, snapshot) = Archive::open(dir.path()).unwrap();
+    let entry = snapshot.unwrap().entries_for_query().unwrap()[0].clone();
+    assert_eq!(FINGERPRINT_READS.get(), 1);
+    assert!(reopened.snapshot().unwrap().is_some());
+    assert_eq!(FINGERPRINT_READS.get(), 1);
+
+    // Changing permissions updates st_ctime without changing st_size or st_mtime.
+    let part_path = reopened.directory().join(&entry.filename);
+    let before_id = PartFileIdentity::read(&part_path).unwrap().unwrap();
+    let mut perms = fs::metadata(&part_path).unwrap().permissions();
+    perms.set_mode(0o640);
+    fs::set_permissions(&part_path, perms).unwrap();
+    let after_id = PartFileIdentity::read(&part_path).unwrap().unwrap();
+    assert_eq!(
+        (
+            before_id.dev,
+            before_id.ino,
+            before_id.size,
+            before_id.mtime_sec,
+            before_id.mtime_nsec
+        ),
+        (
+            after_id.dev,
+            after_id.ino,
+            after_id.size,
+            after_id.mtime_sec,
+            after_id.mtime_nsec
+        ),
+    );
+    assert_ne!(
+        (before_id.ctime_sec, before_id.ctime_nsec),
+        (after_id.ctime_sec, after_id.ctime_nsec),
+    );
+
+    // ctime change invalidates the cached identity and forces SHA-256 recomputation.
+    assert!(reopened.snapshot().unwrap().is_some());
+    assert_eq!(FINGERPRINT_READS.get(), 2);
+    assert!(reopened.snapshot().unwrap().is_some());
+    assert_eq!(FINGERPRINT_READS.get(), 2);
+
+    // Simulate silent bit-rot under a matching cached identity: Parquet decode failure
+    // must invalidate the cache entry, recompute SHA-256, and fail closed.
+    let mut corrupt = fs::read(&part_path).unwrap();
+    corrupt[0] ^= 1;
+    let last = corrupt.len() - 1;
+    corrupt[last] ^= 1;
+    fs::write(&part_path, corrupt).unwrap();
+    let tampered_id = PartFileIdentity::read(&part_path).unwrap().unwrap();
+    reopened
+        .verified_cache()
+        .lock()
+        .unwrap()
+        .insert_for_test(VerifiedPart {
+            filename: entry.filename.clone(),
+            expected_sha256: entry.sha256.clone(),
+            identity: tampered_id,
+        });
+    assert!(
+        reopened
+            .verified_cache()
+            .lock()
+            .unwrap()
+            .contains_filename(&entry.filename)
+    );
+
+    FINGERPRINT_READS.set(0);
+    let err = reopened.visit_facts(|_| {}).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("SHA-256 mismatch"));
+    assert_eq!(FINGERPRINT_READS.get(), 1);
+    assert!(
+        !reopened
+            .verified_cache()
+            .lock()
+            .unwrap()
+            .contains_filename(&entry.filename)
+    );
+
+    // LRU capacity bound (4,096).
+    let mut cache = VerifiedPartCache::default();
+    for i in 0..=VERIFIED_PART_CACHE_CAPACITY {
+        cache.insert_for_test(VerifiedPart {
+            filename: format!("part-0-0-{i}.parquet"),
+            expected_sha256: "a".repeat(64),
+            identity: PartFileIdentity {
+                dev: 1,
+                ino: u64::try_from(i).unwrap(),
+                size: 128,
+                mtime_sec: 1,
+                mtime_nsec: 0,
+                ctime_sec: 1,
+                ctime_nsec: 0,
+            },
+        });
+    }
+    assert_eq!(cache.len(), VERIFIED_PART_CACHE_CAPACITY);
+    assert!(!cache.contains_filename("part-0-0-0.parquet"));
+    assert!(cache.contains_filename(&format!("part-0-0-{VERIFIED_PART_CACHE_CAPACITY}.parquet")));
+}
+
+#[test]
+fn archive_compact_merges_sparse_minute_runs_within_the_window() {
+    use std::collections::BTreeSet;
+
+    use crate::aggregate::HotAggregator;
+    use crate::archive::{Archive, ArchiveState, Tier, TierLayout, TrafficRetention};
+    use crate::store::TimeWindow;
+
+    const MINUTE_MS: i64 = 60_000;
+    const HOUR_MS: i64 = 3_600_000;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _) = Archive::open(dir.path()).unwrap();
+    let now = 31 * 24 * HOUR_MS;
+    let policy = TrafficRetention {
+        minute_days: 30,
+        hour_days: 365,
+        day_days: 0,
+    };
+    let layout = TierLayout::default()
+        .advance(u64::try_from(now).unwrap(), policy)
+        .unwrap();
+    let state = ArchiveState {
+        layout,
+        through: Some(1),
+        contribution_limit: None,
+    };
+
+    // Sparse traffic: one minute bucket every three minutes across ten hours,
+    // Every part is a lone minute with two empty minutes between neighbours.
+    let start = now - 20 * HOUR_MS;
+    let mut hot = HotAggregator::default();
+    let mut dirty = BTreeSet::new();
+    for index in 0..200 {
+        let bucket = start + index * 3 * MINUTE_MS;
+        hot.apply_fact(&fact(bucket)).unwrap();
+        dirty.insert(bucket);
+    }
+    archive
+        .publish_incremental(state, &hot, &dirty, |_| Ok(()))
+        .unwrap();
+    let before = archive.snapshot().unwrap().unwrap();
+    assert_eq!(before.entries_for_query().unwrap().len(), 200);
+    drop(before);
+
+    assert!(archive.compact().unwrap());
+    let after = archive.snapshot().unwrap().unwrap();
+    let entries = after.entries_for_query().unwrap();
+    assert!(
+        entries.len() <= 4,
+        "compaction left {} parts instead of window-merged parts",
+        entries.len()
+    );
+
+    let window = TimeWindow {
+        from_ms: start,
+        to_ms: start + 200 * 3 * MINUTE_MS,
+    };
+    let facts = archive.query(&after, Tier::Minute, window).unwrap();
+    assert_eq!(facts.len(), 200);
+    assert_eq!(facts.iter().map(|fact| fact.flow_count).sum::<u64>(), 200);
+}

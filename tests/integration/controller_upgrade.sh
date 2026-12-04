@@ -1,13 +1,13 @@
 #!/bin/sh
 set -eu
 
-image_old="${NETQMON_UPGRADE_OLD_IMAGE:?set this to the previous V1 image digest or tag}"
+image_old="${NETQMON_UPGRADE_OLD_IMAGE:?set this to the 1.1.x image digest or tag}"
 image_new="${NETQMON_UPGRADE_NEW_IMAGE:-netqmon-controller:phase21}"
-old_backend="${NETQMON_UPGRADE_V1_BACKEND:-sqlite}"
+old_backend="${NETQMON_UPGRADE_OLD_BACKEND:-sqlite}"
 token="netqmon-upgrade-test-token"
 work=$(mktemp -d)
 container="netqmon-upgrade-$(basename "$work")"
-mkdir "$work/v1" "$work/v2"
+mkdir "$work/source" "$work/target"
 
 cleanup() {
   docker rm -f "$container" >/dev/null 2>&1 || true
@@ -21,6 +21,7 @@ start_controller() {
   backend=$3
   docker run -d --name "$container" \
     -e NETQMON_STORAGE_BACKEND="$backend" \
+    -e NETQMON_UI_ADDR=off \
     -e NETQMON_COLLECTOR_ENROLLMENT_TOKEN="$token" \
     -e NETQMON_COLLECTOR_DATABASE_PATH=/data/netqmon.db \
     -e NETQMON_COLLECTOR_POLICY_DB_PATH=/data/netqmon-policies.db \
@@ -39,43 +40,28 @@ wait_for_health() {
   return 1
 }
 
-snapshot() (
-  cd "$1"
-  find . -maxdepth 1 -type f -name 'netqmon.db*' -print0 | sort -z | xargs -0 -r sha256sum
-)
-
-start_controller "$image_old" "$work/v1" "$old_backend"
+start_controller "$image_old" "$work/source" "$old_backend"
 wait_for_health
 docker stop "$container" >/dev/null
 docker rm "$container" >/dev/null
-test -s "$work/v1/netqmon.db"
-cp -a "$work/v1" "$work/v1-backup"
-snapshot "$work/v1-backup" >"$work/before"
-snapshot "$work/v1" >"$work/current"
-cmp "$work/before" "$work/current"
+test -s "$work/source/netqmon.db"
+sqlite3 "$work/source/netqmon.db" "
+  INSERT INTO settings (key, value, updated_at) VALUES ('upgrade-test', 'migrated', 1);
+  PRAGMA wal_checkpoint(TRUNCATE);
+"
+test ! -s "$work/source/netqmon.db-wal"
+sha256sum "$work/source/netqmon.db" >"$work/before"
 
-start_controller "$image_new" "$work/v1" v2
-for _ in $(seq 1 30); do
-  [ "$(docker inspect -f '{{.State.Running}}' "$container")" = true ] || break
-  sleep 1
-done
-test "$(docker inspect -f '{{.State.Running}}' "$container")" = false
-test "$(docker inspect -f '{{.State.ExitCode}}' "$container")" -ne 0
-docker logs "$container" >"$work/refusal.log" 2>&1
-grep -E 'refusing to start storage-v2.*(legacy V1 SQLite database|WAL sidecar)' "$work/refusal.log"
-test ! -e "$work/v1/netqmon.db.v2"
-snapshot "$work/v1" >"$work/current"
-cmp "$work/before" "$work/current"
-docker rm "$container" >/dev/null
+# SQLite may create temporary WAL sidecars even when opening the database read-only.
+docker run --rm --entrypoint /usr/local/bin/netqmon-migrate \
+  -v "$work/source":/source -v "$work/target":/target "$image_new" \
+  --from /source/netqmon.db --to /target/netqmon.db
+sha256sum -c "$work/before"
+test ! -s "$work/source/netqmon.db-wal"
+test "$(sqlite3 "$work/target/netqmon.db" "SELECT value FROM settings WHERE key = 'upgrade-test';")" = migrated
 
-start_controller "$image_new" "$work/v2" v2
+start_controller "$image_new" "$work/target" local
 wait_for_health
-test -s "$work/v2/netqmon.db"
-test -f "$work/v2/netqmon.db.v2/ingest-seal.json"
-docker stop "$container" >/dev/null
-docker rm "$container" >/dev/null
-
-start_controller "$image_old" "$work/v1" "$old_backend"
-wait_for_health
-
-echo "Verified V1 refusal, original database and backup, V2 cold start, and V1 rollback"
+test -s "$work/target/netqmon.db"
+test -f "$work/target/netqmon.db.traffic/ingest-seal.json"
+echo "Verified control-plane import, source preservation, and local Collector startup"

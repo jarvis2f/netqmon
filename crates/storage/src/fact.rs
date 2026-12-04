@@ -1,4 +1,4 @@
-//! Logical facts for V2 traffic aggregation and session history.
+//! Logical facts for traffic aggregation and session history.
 
 use std::net::IpAddr;
 

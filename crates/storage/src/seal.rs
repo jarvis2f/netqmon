@@ -1,4 +1,4 @@
-//! Stage one boundary-aligned batch of V2 traffic facts as an immutable Parquet part.
+//! Stage one boundary-aligned batch of traffic facts as an immutable Parquet part.
 
 use std::fs::{self, File};
 use std::io;
@@ -15,7 +15,7 @@ use crate::fact::{
     ApplicationId, CategoryId, DeviceId, DomainId, GatewayId, IpVersion, OrganizationId,
     ProtocolId, RemoteIpId, TrafficFact,
 };
-use crate::manifest::{PartEntry, fingerprint, lock_exclusive};
+use crate::manifest::{PartDictRefs, PartEntry, fingerprint, lock_exclusive};
 
 const ROW_GROUP_ROWS: usize = 65_536;
 const BATCH_ROWS: usize = 8_192;
@@ -83,6 +83,7 @@ pub(crate) fn seal(dir: &Path, seq: u64, facts: &[TrafficFact]) -> io::Result<Pa
         }
         Err(error) => return Err(error),
     }
+    let dict_refs = compute_dict_refs(facts);
     directory.sync_all()?;
     Ok(PartEntry {
         filename,
@@ -91,7 +92,25 @@ pub(crate) fn seal(dir: &Path, seq: u64, facts: &[TrafficFact]) -> io::Result<Pa
         max_bucket_ms,
         size_bytes,
         sha256,
+        dict_refs: Some(dict_refs),
     })
+}
+
+pub(crate) fn compute_dict_refs(facts: &[TrafficFact]) -> PartDictRefs {
+    let mut domain_ids = Vec::with_capacity(facts.len().min(4_096));
+    let mut remote_ip_ids = Vec::with_capacity(facts.len().min(4_096));
+    for fact in facts {
+        domain_ids.push(fact.domain_id.0);
+        remote_ip_ids.push(fact.remote_ip_id.0);
+    }
+    domain_ids.sort_unstable();
+    domain_ids.dedup();
+    remote_ip_ids.sort_unstable();
+    remote_ip_ids.dedup();
+    PartDictRefs {
+        domain_ids,
+        remote_ip_ids,
+    }
 }
 
 pub(crate) fn fact_batch(facts: &[TrafficFact]) -> io::Result<RecordBatch> {
@@ -148,6 +167,14 @@ pub(crate) fn read_part(dir: &Path, part: &PartEntry) -> io::Result<Vec<TrafficF
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Parquet rows disagree with the manifest",
+        ));
+    }
+    if let Some(expected) = &part.dict_refs
+        && compute_dict_refs(&facts) != *expected
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Parquet dict_refs disagree with the manifest",
         ));
     }
     Ok(facts)

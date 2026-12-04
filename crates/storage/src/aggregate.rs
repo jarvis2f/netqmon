@@ -1,6 +1,7 @@
-//! In-memory V2 aggregation and signed corrections for explicitly addressed facts.
+//! In-memory aggregation and signed corrections for explicitly addressed facts.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -43,39 +44,41 @@ pub enum LateEvidencePolicy {
 /// owner before forming this key.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct FactAddress {
-    pub bucket_start_ms: i64,
-    pub bucket_ms: i32,
-    pub gateway_id: GatewayId,
-    pub scope: FlowScope,
-    pub direction: Direction,
-    pub protocol: u8,
-    pub ip_version: IpVersion,
-    pub device_id: DeviceId,
-    pub application_id: ApplicationId,
-    pub category_id: CategoryId,
-    pub organization_id: OrganizationId,
-    pub protocol_id: ProtocolId,
-    pub domain_id: DomainId,
-    pub remote_ip_id: RemoteIpId,
+    bucket_start_ms: i64,
+    gateway_id: u64,
+    device_id: u64,
+    domain_id: u64,
+    remote_ip_id: u64,
+    bucket_ms: i32,
+    application_id: u32,
+    category_id: u32,
+    organization_id: u32,
+    protocol_id: u32,
+    scope: u8,
+    direction: u8,
+    protocol: u8,
+    ip_version: u8,
 }
 
 impl From<&TrafficFact> for FactAddress {
     fn from(fact: &TrafficFact) -> Self {
         Self {
             bucket_start_ms: fact.bucket_start_ms,
+            gateway_id: fact.gateway_id.0,
+            device_id: fact.device_id.0,
+            domain_id: fact.domain_id.0,
+            remote_ip_id: fact.remote_ip_id.0,
             bucket_ms: fact.bucket_ms,
-            gateway_id: fact.gateway_id,
-            scope: fact.scope,
-            direction: fact.direction,
+            application_id: u32::try_from(fact.application_id.0)
+                .expect("application_id fits in u32"),
+            category_id: u32::try_from(fact.category_id.0).expect("category_id fits in u32"),
+            organization_id: u32::try_from(fact.organization_id.0)
+                .expect("organization_id fits in u32"),
+            protocol_id: u32::try_from(fact.protocol_id.0).expect("protocol_id fits in u32"),
+            scope: u8::try_from(fact.scope as i32).expect("FlowScope fits in u8"),
+            direction: u8::try_from(fact.direction as i32).expect("Direction fits in u8"),
             protocol: fact.protocol,
-            ip_version: fact.ip_version,
-            device_id: fact.device_id,
-            application_id: fact.application_id,
-            category_id: fact.category_id,
-            organization_id: fact.organization_id,
-            protocol_id: fact.protocol_id,
-            domain_id: fact.domain_id,
-            remote_ip_id: fact.remote_ip_id,
+            ip_version: fact.ip_version as u8,
         }
     }
 }
@@ -95,30 +98,36 @@ impl FactAddress {
         Ok(())
     }
 
-    fn with_counts(self, counts: Counters) -> Result<TrafficFact, AggregateError> {
-        let read = |counter: Counter| {
-            u64::try_from(counts[counter as usize]).map_err(|_| AggregateError::CounterOverflow)
-        };
-        Ok(TrafficFact {
+    fn with_u64_counts(self, counts: RegularCounters) -> TrafficFact {
+        TrafficFact {
             bucket_start_ms: self.bucket_start_ms,
             bucket_ms: self.bucket_ms,
-            gateway_id: self.gateway_id,
-            scope: self.scope,
-            direction: self.direction,
+            gateway_id: GatewayId(self.gateway_id),
+            scope: FlowScope::try_from(i32::from(self.scope)).expect("valid FlowScope"),
+            direction: Direction::try_from(i32::from(self.direction)).expect("valid Direction"),
             protocol: self.protocol,
-            ip_version: self.ip_version,
-            device_id: self.device_id,
-            application_id: self.application_id,
-            category_id: self.category_id,
-            organization_id: self.organization_id,
-            protocol_id: self.protocol_id,
-            domain_id: self.domain_id,
-            remote_ip_id: self.remote_ip_id,
-            upload_bytes: read(Counter::UploadBytes)?,
-            download_bytes: read(Counter::DownloadBytes)?,
-            packets: read(Counter::Packets)?,
-            flow_count: read(Counter::FlowCount)?,
-        })
+            ip_version: match self.ip_version {
+                4 => IpVersion::V4,
+                6 => IpVersion::V6,
+                _ => unreachable!("valid IpVersion"),
+            },
+            device_id: DeviceId(self.device_id),
+            application_id: ApplicationId(u64::from(self.application_id)),
+            category_id: CategoryId(u64::from(self.category_id)),
+            organization_id: OrganizationId(u64::from(self.organization_id)),
+            protocol_id: ProtocolId(u64::from(self.protocol_id)),
+            domain_id: DomainId(self.domain_id),
+            remote_ip_id: RemoteIpId(self.remote_ip_id),
+            upload_bytes: counts[Counter::UploadBytes as usize],
+            download_bytes: counts[Counter::DownloadBytes as usize],
+            packets: counts[Counter::Packets as usize],
+            flow_count: counts[Counter::FlowCount as usize],
+        }
+    }
+
+    fn with_counts(self, counts: Counters) -> Result<TrafficFact, AggregateError> {
+        let regular = try_u64_counts(counts).ok_or(AggregateError::CounterOverflow)?;
+        Ok(self.with_u64_counts(regular))
     }
 }
 
@@ -182,10 +191,12 @@ pub enum AggregateError {
     LateEvidence { age_ms: i128, window_ms: i64 },
 }
 
+type RegularCounters = [u64; 4];
 type Counters = [i128; 4];
 
 const MAX_CORRECTIONS: usize = 4_096;
-// Keep exact replay detection at a fixed allocation and at most 50% load.
+const INITIAL_CORRECTION_SLOTS: usize = 64;
+// Keep exact replay detection at most 50% load up to MAX_CORRECTIONS.
 const CORRECTION_SLOTS: usize = MAX_CORRECTIONS * 2;
 
 struct CorrectionLog {
@@ -197,7 +208,7 @@ struct CorrectionLog {
 impl CorrectionLog {
     fn new() -> Self {
         Self {
-            slots: vec![None; CORRECTION_SLOTS].into_boxed_slice(),
+            slots: vec![None; INITIAL_CORRECTION_SLOTS].into_boxed_slice(),
             hash: RandomState::new(),
             len: 0,
         }
@@ -234,14 +245,28 @@ impl CorrectionLog {
     }
 
     fn check_capacity(&self, additional: usize) -> Result<(), AggregateError> {
-        if self.len + additional > self.slots.len() / 2 {
+        if self.len + additional > MAX_CORRECTIONS {
             // Reclaim only after durable publication can identify all old IDs.
             return Err(AggregateError::CorrectionCapacity);
         }
         Ok(())
     }
 
+    fn grow(&mut self) {
+        let next_len = (self.slots.len() * 2).min(CORRECTION_SLOTS);
+        debug_assert!(next_len > self.slots.len());
+        let old_slots = std::mem::replace(&mut self.slots, vec![None; next_len].into_boxed_slice());
+        for record in old_slots.into_iter().flatten() {
+            let index = self.slot(record.correction.correction_id);
+            debug_assert!(self.slots[index].is_none());
+            self.slots[index] = Some(record);
+        }
+    }
+
     fn insert(&mut self, record: RecordedCorrection) {
+        if self.len + 1 > self.slots.len() / 2 && self.slots.len() < CORRECTION_SLOTS {
+            self.grow();
+        }
         let index = self.slot(record.correction.correction_id);
         debug_assert!(self.slots[index].is_none());
         self.slots[index] = Some(record);
@@ -255,9 +280,12 @@ pub struct HotAggregator {
     // Replays and separate backends can have the same local revision.
     projection_id: u64,
     revision: u64,
-    facts: BTreeMap<i64, HashMap<FactAddress, Counters>>,
+    facts: BTreeMap<i64, HashMap<FactAddress, RegularCounters>>,
+    overflow_facts: HashMap<FactAddress, Counters>,
     fact_count: usize,
-    corrections: CorrectionLog,
+    dirty_buckets: RefCell<BTreeSet<i64>>,
+    dirty_since_revision: Cell<u64>,
+    corrections: Option<Box<CorrectionLog>>,
     window: AttributionWindow,
     late_evidence_policy: LateEvidencePolicy,
 }
@@ -274,8 +302,11 @@ impl HotAggregator {
             projection_id: NEXT_PROJECTION_ID.fetch_add(1, Ordering::Relaxed),
             revision: 0,
             facts: BTreeMap::new(),
+            overflow_facts: HashMap::new(),
             fact_count: 0,
-            corrections: CorrectionLog::new(),
+            dirty_buckets: RefCell::new(BTreeSet::new()),
+            dirty_since_revision: Cell::new(0),
+            corrections: None,
             window,
             late_evidence_policy,
         }
@@ -287,22 +318,17 @@ impl HotAggregator {
         if fact.upload_bytes == 0 && fact.download_bytes == 0 && fact.packets == 0 {
             return Ok(());
         }
-        let counts = self
-            .facts
-            .entry(address.bucket_start_ms)
-            .or_default()
-            .entry(address)
-            .or_insert_with(|| {
-                self.fact_count += 1;
-                [0; 4]
-            });
-        let [upload, download, packets, flows] = *counts;
-        *counts = [
+        let [upload, download, packets, flows] = self.counts(&address);
+        let updated = [
             checked_count(upload, fact.upload_bytes.into(), Counter::UploadBytes)?,
             checked_count(download, fact.download_bytes.into(), Counter::DownloadBytes)?,
             checked_count(packets, fact.packets.into(), Counter::Packets)?,
             checked_count(flows, fact.flow_count.into(), Counter::FlowCount)?,
         ];
+        self.store_counts(address, updated);
+        self.dirty_buckets
+            .borrow_mut()
+            .insert(address.bucket_start_ms);
         self.revision += 1;
         Ok(())
     }
@@ -313,10 +339,12 @@ impl HotAggregator {
         &mut self,
         correction: &Correction,
     ) -> Result<ApplyOutcome, AggregateError> {
-        if self.corrections.check_replay(correction)?.is_some() {
-            return Ok(ApplyOutcome::Duplicate);
+        if let Some(log) = self.corrections.as_deref() {
+            if log.check_replay(correction)?.is_some() {
+                return Ok(ApplyOutcome::Duplicate);
+            }
+            log.check_capacity(1)?;
         }
-        self.corrections.check_capacity(1)?;
         let counts = self.corrected_counts(correction)?;
         self.commit_correction(*correction, counts, CorrectionOrigin::Standalone);
         Ok(ApplyOutcome::Applied)
@@ -355,11 +383,16 @@ impl HotAggregator {
     }
 
     pub fn read(&self, address: &FactAddress) -> Result<Option<TrafficFact>, AggregateError> {
-        self.facts
+        if !self.overflow_facts.is_empty()
+            && let Some(counts) = self.overflow_facts.get(address)
+        {
+            return address.with_counts(*counts).map(Some);
+        }
+        Ok(self
+            .facts
             .get(&address.bucket_start_ms)
             .and_then(|bucket| bucket.get(address))
-            .map(|counts| address.with_counts(*counts))
-            .transpose()
+            .map(|counts| address.with_u64_counts(*counts)))
     }
 
     pub(crate) fn revision(&self) -> (u64, u64) {
@@ -381,18 +414,105 @@ impl HotAggregator {
         &self,
         window: TimeWindow,
     ) -> impl Iterator<Item = (i64, Result<TrafficFact, AggregateError>)> + '_ {
-        self.facts
-            .range(window.from_ms..window.to_ms.max(window.from_ms))
+        let to_ms = window.to_ms.max(window.from_ms);
+        let regular = self
+            .facts
+            .range(window.from_ms..to_ms)
             .flat_map(|(_, bucket)| bucket)
             .filter(|(_, counts)| **counts != [0; 4])
-            .map(|(address, counts)| (address.bucket_start_ms, address.with_counts(*counts)))
+            .map(|(address, counts)| {
+                (
+                    address.bucket_start_ms,
+                    Ok(address.with_u64_counts(*counts)),
+                )
+            });
+        let overflow = (!self.overflow_facts.is_empty())
+            .then(move || {
+                self.overflow_facts
+                    .iter()
+                    .filter(move |(address, _)| {
+                        (window.from_ms..to_ms).contains(&address.bucket_start_ms)
+                    })
+                    .map(|(address, counts)| {
+                        (address.bucket_start_ms, address.with_counts(*counts))
+                    })
+            })
+            .into_iter()
+            .flatten();
+        regular.chain(overflow)
+    }
+
+    pub(crate) fn facts_for_buckets<'a, I>(
+        &'a self,
+        buckets: I,
+    ) -> impl Iterator<Item = (i64, Result<TrafficFact, AggregateError>)> + 'a
+    where
+        I: IntoIterator<Item = i64> + 'a,
+    {
+        buckets.into_iter().flat_map(move |bucket| {
+            let regular = self
+                .facts
+                .get(&bucket)
+                .into_iter()
+                .flat_map(|entries| entries.iter())
+                .filter(|(_, counts)| **counts != [0; 4])
+                .map(|(address, counts)| {
+                    (
+                        address.bucket_start_ms,
+                        Ok(address.with_u64_counts(*counts)),
+                    )
+                });
+            let overflow = (!self.overflow_facts.is_empty())
+                .then(move || {
+                    self.overflow_facts
+                        .iter()
+                        .filter(move |(address, _)| address.bucket_start_ms == bucket)
+                        .map(|(address, counts)| {
+                            (address.bucket_start_ms, address.with_counts(*counts))
+                        })
+                })
+                .into_iter()
+                .flatten();
+            regular.chain(overflow)
+        })
+    }
+
+    pub(crate) fn dirty_buckets(&self) -> Vec<i64> {
+        self.dirty_buckets.borrow().iter().copied().collect()
+    }
+
+    pub(crate) fn dirty_since_revision(&self) -> u64 {
+        self.dirty_since_revision.get()
+    }
+
+    pub(crate) fn clear_dirty_if_revision(&self, revision: u64) -> bool {
+        if self.revision == revision {
+            self.dirty_buckets.borrow_mut().clear();
+            self.dirty_since_revision.set(revision);
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn bucket_starts_before(&self, cutoff: i64) -> impl Iterator<Item = i64> + '_ {
-        self.facts.range(..cutoff).map(|(&start, _)| start)
+        let overflow_buckets = if self.overflow_facts.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.overflow_facts
+                .keys()
+                .map(|address| address.bucket_start_ms)
+                .filter(|&start| start < cutoff && !self.facts.contains_key(&start))
+                .collect()
+        };
+        self.facts
+            .range(..cutoff)
+            .map(|(&start, _)| start)
+            .chain(overflow_buckets)
     }
 
     pub(crate) fn unload_before(&mut self, cutoff: i64) {
+        let mut changed = false;
         if self
             .facts
             .first_key_value()
@@ -400,7 +520,33 @@ impl HotAggregator {
         {
             let remaining = self.facts.split_off(&cutoff);
             self.fact_count -= self.facts.values().map(HashMap::len).sum::<usize>();
+            self.dirty_buckets
+                .borrow_mut()
+                .extend(self.facts.keys().copied());
             self.facts = remaining;
+            changed = true;
+        }
+        if !self.overflow_facts.is_empty() {
+            let mut dirty = self.dirty_buckets.borrow_mut();
+            let before = self.overflow_facts.len();
+            self.overflow_facts.retain(|address, _| {
+                if address.bucket_start_ms < cutoff {
+                    dirty.insert(address.bucket_start_ms);
+                    false
+                } else {
+                    true
+                }
+            });
+            let removed = before - self.overflow_facts.len();
+            if removed > 0 {
+                self.fact_count -= removed;
+                if self.overflow_facts.is_empty() {
+                    self.overflow_facts = HashMap::new();
+                }
+                changed = true;
+            }
+        }
+        if changed {
             self.revision += 1;
         }
     }
@@ -408,12 +554,13 @@ impl HotAggregator {
     /// Safe when the caller rebuilds from a durable, ordered log and assigns
     /// fresh IDs during projection. Existing facts are left intact.
     pub(crate) fn reset_correction_log(&mut self) {
-        self.corrections.slots.fill(None);
-        self.corrections.len = 0;
+        self.corrections = None;
     }
 
     pub fn recorded_correction(&self, correction_id: u64) -> Option<RecordedCorrection> {
-        self.corrections.recorded(correction_id)
+        self.corrections
+            .as_deref()
+            .and_then(|log| log.recorded(correction_id))
     }
 
     fn apply_pair(
@@ -432,21 +579,20 @@ impl HotAggregator {
         {
             return Err(AggregateError::InvalidPair);
         }
-        match (
-            self.corrections.check_replay(debit)?,
-            self.corrections.check_replay(credit)?,
-        ) {
-            (
-                Some(RecordedCorrection {
-                    origin: CorrectionOrigin::Pair { counterpart_id, .. },
-                    ..
-                }),
-                Some(_),
-            ) if counterpart_id == credit.correction_id => return Ok(ApplyOutcome::Duplicate),
-            (None, None) => {}
-            _ => return Err(AggregateError::PartialReplay),
+        if let Some(log) = self.corrections.as_deref() {
+            match (log.check_replay(debit)?, log.check_replay(credit)?) {
+                (
+                    Some(RecordedCorrection {
+                        origin: CorrectionOrigin::Pair { counterpart_id, .. },
+                        ..
+                    }),
+                    Some(_),
+                ) if counterpart_id == credit.correction_id => return Ok(ApplyOutcome::Duplicate),
+                (None, None) => {}
+                _ => return Err(AggregateError::PartialReplay),
+            }
+            log.check_capacity(2)?;
         }
-        self.corrections.check_capacity(2)?;
         let debit_counts = self.corrected_counts(debit)?;
         let credit_counts = self.corrected_counts(credit)?;
         self.commit_correction(
@@ -478,11 +624,46 @@ impl HotAggregator {
     }
 
     fn counts(&self, fact: &FactAddress) -> Counters {
+        if !self.overflow_facts.is_empty()
+            && let Some(counts) = self.overflow_facts.get(fact)
+        {
+            return *counts;
+        }
         self.facts
             .get(&fact.bucket_start_ms)
             .and_then(|bucket| bucket.get(fact))
-            .copied()
+            .map(|counts| counts.map(i128::from))
             .unwrap_or_default()
+    }
+
+    fn store_counts(&mut self, address: FactAddress, counts: Counters) {
+        if let Some(regular) = try_u64_counts(counts) {
+            let was_overflow =
+                !self.overflow_facts.is_empty() && self.overflow_facts.remove(&address).is_some();
+            if was_overflow && self.overflow_facts.is_empty() {
+                self.overflow_facts = HashMap::new();
+            }
+            let previous = self
+                .facts
+                .entry(address.bucket_start_ms)
+                .or_default()
+                .insert(address, regular);
+            if previous.is_none() && !was_overflow {
+                self.fact_count += 1;
+            }
+        } else {
+            let mut was_regular = false;
+            if let Some(bucket) = self.facts.get_mut(&address.bucket_start_ms) {
+                was_regular = bucket.remove(&address).is_some();
+                if bucket.is_empty() {
+                    self.facts.remove(&address.bucket_start_ms);
+                }
+            }
+            let previous_overflow = self.overflow_facts.insert(address, counts);
+            if previous_overflow.is_none() && !was_regular {
+                self.fact_count += 1;
+            }
+        }
     }
 
     fn commit_correction(
@@ -492,16 +673,24 @@ impl HotAggregator {
         origin: CorrectionOrigin,
     ) {
         let address = correction.target.fact;
-        let previous = self
-            .facts
-            .entry(address.bucket_start_ms)
-            .or_default()
-            .insert(address, counts);
-        self.fact_count += usize::from(previous.is_none());
+        self.store_counts(address, counts);
+        self.dirty_buckets
+            .borrow_mut()
+            .insert(address.bucket_start_ms);
         self.revision += 1;
         self.corrections
+            .get_or_insert_with(|| Box::new(CorrectionLog::new()))
             .insert(RecordedCorrection { correction, origin });
     }
+}
+
+fn try_u64_counts(counts: Counters) -> Option<RegularCounters> {
+    Some([
+        u64::try_from(counts[0]).ok()?,
+        u64::try_from(counts[1]).ok()?,
+        u64::try_from(counts[2]).ok()?,
+        u64::try_from(counts[3]).ok()?,
+    ])
 }
 
 fn checked_count(count: i128, delta: i128, counter: Counter) -> Result<i128, AggregateError> {

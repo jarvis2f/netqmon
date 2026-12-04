@@ -203,13 +203,6 @@ jobs:
       - name: Build Collector, load generator, and mock classifierd
         run: cargo build --package netqmon-collector --bins --examples --package netqmon-classifier-client --example mock-classifierd
 
-      - name: Make DuckDB available to standalone integration binaries
-        run: |
-          duckdb=$(find target -name libduckdb.so -print -quit)
-          test -n "$duckdb"
-          sudo install -m 0755 "$duckdb" /usr/local/lib/libduckdb.so
-          sudo ldconfig
-
       - name: Test workspace
         run: cargo test --workspace
 
@@ -226,10 +219,10 @@ jobs:
           cargo check --locked -p netqmon-storage
           cargo test --locked -p netqmon-storage
 
-      - name: Check and test storage with storage-v2
+      - name: Check and test storage
         run: |
-          cargo check --locked -p netqmon-storage --features storage-v2
-          cargo test --locked -p netqmon-storage --features storage-v2 --lib --test clickhouse_coexistence --test compatibility --test oracle_equivalence
+          cargo check --locked -p netqmon-storage
+          cargo test --locked -p netqmon-storage --lib --test clickhouse_coexistence --test compatibility --test oracle_equivalence
 
       - name: Test classifier IPC integration and DNS attribution
         run: cargo test --package netqmon-classifier-client --package netqmon-collector

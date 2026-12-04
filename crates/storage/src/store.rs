@@ -1,4 +1,4 @@
-//! V2 traffic storage contract and in-memory reference implementation.
+//! Traffic storage contract and in-memory reference implementation.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;

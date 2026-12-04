@@ -182,7 +182,14 @@ fn duplicate_correction_id_is_idempotent() {
         upload(&aggregator, &target),
         u64::try_from(MAX_CORRECTIONS).unwrap() * 5
     );
-    let ledger_bytes = std::mem::size_of_val(aggregator.corrections.slots.as_ref());
+    let ledger_bytes = std::mem::size_of_val(
+        aggregator
+            .corrections
+            .as_ref()
+            .expect("correction log allocated")
+            .slots
+            .as_ref(),
+    );
     assert!(ledger_bytes <= CORRECTION_SLOTS * 160);
 }
 
@@ -401,4 +408,190 @@ fn totals_conserved_after_mixed_facts_and_corrections() {
     assert_eq!(a.download_bytes + b.download_bytes, 100);
     assert_eq!(a.packets + b.packets, 21);
     assert_eq!(a.flow_count + b.flow_count, 13);
+}
+
+#[test]
+fn fact_address_layout_and_memory_footprint() {
+    assert!(std::mem::size_of::<FactAddress>() <= 72);
+    assert_eq!(std::mem::size_of::<FactAddress>(), 64);
+    assert_eq!(std::mem::size_of::<RegularCounters>(), 32);
+
+    let mut empty = HotAggregator::default();
+    assert!(empty.corrections.is_none());
+    assert!(empty.overflow_facts.is_empty());
+    assert_eq!(empty.overflow_facts.capacity(), 0);
+    assert_eq!(empty.fact_count(), 0);
+
+    for id in 1..=10_000_u64 {
+        let mut entry = fact(
+            i64::try_from(id % 100).unwrap() * i64::from(MINUTE_MS),
+            MINUTE_MS,
+            id,
+        );
+        entry.remote_ip_id = RemoteIpId(id);
+        empty.apply_fact(&entry).unwrap();
+    }
+    assert_eq!(empty.fact_count(), 10_000);
+    assert!(empty.corrections.is_none());
+    assert!(empty.overflow_facts.is_empty());
+    assert_eq!(empty.overflow_facts.capacity(), 0);
+    let entry_bytes = empty.fact_count()
+        * (std::mem::size_of::<FactAddress>() + std::mem::size_of::<RegularCounters>());
+    assert_eq!(entry_bytes, 960_000);
+}
+
+#[test]
+fn transient_u64_max_plus_u64_max_overflow_demotes_and_isolates_windows() {
+    let overflow_fact = fact(0, MINUTE_MS, u64::MAX);
+    let valid_fact = fact(i64::from(HOUR_MS), MINUTE_MS, 42);
+    let mut aggregator = HotAggregator::default();
+
+    aggregator.apply_fact(&overflow_fact).unwrap();
+    assert!(aggregator.overflow_facts.is_empty());
+    assert_eq!(aggregator.fact_count(), 1);
+
+    // u64::MAX + u64::MAX promotes transiently to overflow_facts without losing fact_count.
+    aggregator.apply_fact(&overflow_fact).unwrap();
+    aggregator.apply_fact(&valid_fact).unwrap();
+    assert_eq!(aggregator.overflow_facts.len(), 1);
+    assert!(!aggregator.facts.contains_key(&0));
+    assert_eq!(aggregator.fact_count(), 2);
+    assert_eq!(
+        aggregator.read(&FactAddress::from(&overflow_fact)),
+        Err(AggregateError::CounterOverflow)
+    );
+    assert_eq!(upload(&aggregator, &valid_fact), 42);
+
+    // Window isolation: querying only the valid hour succeeds without CounterOverflow.
+    let valid_rows: Vec<_> = aggregator
+        .facts_by_bucket(TimeWindow {
+            from_ms: i64::from(HOUR_MS),
+            to_ms: 2 * i64::from(HOUR_MS),
+        })
+        .collect();
+    assert_eq!(valid_rows.len(), 1);
+    assert_eq!(valid_rows[0].1.as_ref().unwrap().upload_bytes, 42);
+
+    let overflow_rows: Vec<_> = aggregator
+        .facts_by_bucket(TimeWindow {
+            from_ms: 0,
+            to_ms: i64::from(HOUR_MS),
+        })
+        .collect();
+    assert_eq!(overflow_rows.len(), 1);
+    assert_eq!(overflow_rows[0].1, Err(AggregateError::CounterOverflow));
+
+    let dirty_valid: Vec<_> = aggregator.facts_for_buckets([i64::from(HOUR_MS)]).collect();
+    assert_eq!(dirty_valid.len(), 1);
+    assert!(dirty_valid[0].1.is_ok());
+
+    let dirty_overflow: Vec<_> = aggregator.facts_for_buckets([0]).collect();
+    assert_eq!(dirty_overflow.len(), 1);
+    assert_eq!(dirty_overflow[0].1, Err(AggregateError::CounterOverflow));
+
+    assert_eq!(
+        aggregator
+            .bucket_starts_before(i64::from(HOUR_MS))
+            .collect::<Vec<_>>(),
+        vec![0]
+    );
+
+    // Negative correction brings count back into u64 range and demotes to regular facts.
+    let pull_back = -i128::from(u64::MAX) - 10;
+    aggregator
+        .apply_correction(&correction(
+            1,
+            &overflow_fact,
+            Counter::UploadBytes,
+            pull_back,
+        ))
+        .unwrap();
+    assert!(aggregator.overflow_facts.is_empty());
+    assert_eq!(aggregator.overflow_facts.capacity(), 0);
+    assert_eq!(aggregator.fact_count(), 2);
+    assert_eq!(upload(&aggregator, &overflow_fact), u64::MAX - 10);
+
+    let all_rows: Vec<_> = aggregator
+        .facts(TimeWindow {
+            from_ms: 0,
+            to_ms: 2 * i64::from(HOUR_MS),
+        })
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(all_rows.len(), 2);
+    let total_upload: i128 = all_rows
+        .iter()
+        .map(|row| i128::from(row.upload_bytes))
+        .sum();
+    assert_eq!(
+        total_upload,
+        i128::from(u64::MAX) + i128::from(u64::MAX) + pull_back + 42
+    );
+}
+
+#[test]
+fn correction_log_grows_from_zero_to_64_to_8192_and_enforces_capacity() {
+    let base = fact(0, MINUTE_MS, 10);
+    let mut aggregator = HotAggregator::default();
+    aggregator.apply_fact(&base).unwrap();
+    assert!(aggregator.corrections.is_none());
+
+    // Failed correction must not eagerly allocate the log.
+    assert_eq!(
+        aggregator.apply_correction(&correction(1, &base, Counter::UploadBytes, -11)),
+        Err(AggregateError::NegativeCount {
+            counter: Counter::UploadBytes
+        })
+    );
+    assert!(aggregator.corrections.is_none());
+
+    aggregator
+        .apply_correction(&correction(1, &base, Counter::UploadBytes, 1))
+        .unwrap();
+    assert_eq!(aggregator.corrections.as_ref().unwrap().slots.len(), 64);
+
+    for id in 2..=32_u64 {
+        aggregator
+            .apply_correction(&correction(id, &base, Counter::UploadBytes, 1))
+            .unwrap();
+    }
+    assert_eq!(aggregator.corrections.as_ref().unwrap().slots.len(), 64);
+
+    aggregator
+        .apply_correction(&correction(33, &base, Counter::UploadBytes, 1))
+        .unwrap();
+    assert_eq!(aggregator.corrections.as_ref().unwrap().slots.len(), 128);
+
+    for id in 34..=u64::try_from(MAX_CORRECTIONS).unwrap() {
+        aggregator
+            .apply_correction(&correction(id, &base, Counter::UploadBytes, 1))
+            .unwrap();
+    }
+    assert_eq!(
+        aggregator.corrections.as_ref().unwrap().slots.len(),
+        CORRECTION_SLOTS
+    );
+    assert_eq!(
+        aggregator.apply_correction(&correction(
+            u64::try_from(MAX_CORRECTIONS + 1).unwrap(),
+            &base,
+            Counter::UploadBytes,
+            1
+        )),
+        Err(AggregateError::CorrectionCapacity)
+    );
+    assert_eq!(
+        aggregator.apply_correction(&correction(1, &base, Counter::UploadBytes, 1)),
+        Ok(ApplyOutcome::Duplicate)
+    );
+    assert_eq!(
+        aggregator.apply_correction(&Correction {
+            delta: 2,
+            ..correction(1, &base, Counter::UploadBytes, 1)
+        }),
+        Err(AggregateError::CorrectionIdConflict { correction_id: 1 })
+    );
+
+    aggregator.reset_correction_log();
+    assert!(aggregator.corrections.is_none());
 }

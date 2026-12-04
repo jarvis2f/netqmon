@@ -4,13 +4,193 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use fs2::FileExt;
+use hashlink::LinkedHashMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::archive::ArchiveState;
+
+const VERIFIED_PART_CACHE_CAPACITY: usize = 4_096;
+
+#[derive(Debug)]
+struct ManifestRenamed {
+    directory: PathBuf,
+    error: io::Error,
+}
+
+impl std::fmt::Display for ManifestRenamed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "manifest renamed but directory sync failed: {}",
+            self.error
+        )
+    }
+}
+
+impl std::error::Error for ManifestRenamed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+pub(crate) fn was_renamed(dir: &Path, error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<ManifestRenamed>())
+        .is_some_and(|failure| failure.directory == dir)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static FAIL_NEXT_MANIFEST_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct PartDictRefs {
+    pub domain_ids: Vec<u64>,
+    pub remote_ip_ids: Vec<u64>,
+}
+
+impl PartDictRefs {
+    pub(crate) fn validate(&self) -> io::Result<()> {
+        if self.domain_ids.is_empty()
+            || self.remote_ip_ids.is_empty()
+            || self.domain_ids.windows(2).any(|pair| pair[0] >= pair[1])
+            || self.remote_ip_ids.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(invalid_data("invalid part dict_refs"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct PartFileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+}
+
+impl PartFileIdentity {
+    #[cfg(unix)]
+    pub(crate) fn read(path: &Path) -> io::Result<Option<Self>> {
+        let metadata = path.metadata()?;
+        Ok(Some(Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            size: metadata.len(),
+            mtime_sec: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+            ctime_sec: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+        }))
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn read(_: &Path) -> io::Result<Option<Self>> {
+        Ok(None)
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct VerifiedPart {
+    pub filename: String,
+    pub expected_sha256: String,
+    pub identity: PartFileIdentity,
+}
+
+#[derive(Default)]
+pub(crate) struct VerifiedPartCache {
+    entries: LinkedHashMap<VerifiedPart, ()>,
+}
+
+impl VerifiedPartCache {
+    pub(crate) fn verify(&mut self, dir: &Path, entry: &PartEntry) -> io::Result<()> {
+        let path = dir.join(&entry.filename);
+        let Some(identity) = PartFileIdentity::read(&path)? else {
+            return entry.verify(dir);
+        };
+        if identity.size != entry.size_bytes {
+            return Err(invalid_data(format!(
+                "size mismatch for {}",
+                entry.filename
+            )));
+        }
+        let key = VerifiedPart {
+            filename: entry.filename.clone(),
+            expected_sha256: entry.sha256.clone(),
+            identity,
+        };
+        if self.entries.to_back(&key).is_some() {
+            return Ok(());
+        }
+        entry.verify(dir)?;
+        if PartFileIdentity::read(&path)? != Some(identity) {
+            return Err(invalid_data(format!(
+                "part identity changed while verifying {}",
+                entry.filename
+            )));
+        }
+        self.insert(key);
+        Ok(())
+    }
+
+    pub(crate) fn record_sealed(&mut self, dir: &Path, entry: &PartEntry) -> io::Result<()> {
+        let path = dir.join(&entry.filename);
+        if let Some(identity) = PartFileIdentity::read(&path)?
+            && identity.size == entry.size_bytes
+        {
+            self.insert(VerifiedPart {
+                filename: entry.filename.clone(),
+                expected_sha256: entry.sha256.clone(),
+                identity,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn invalidate_and_verify(
+        &mut self,
+        dir: &Path,
+        entry: &PartEntry,
+    ) -> io::Result<()> {
+        self.entries.retain(|key, _| key.filename != entry.filename);
+        entry.verify(dir)
+    }
+
+    fn insert(&mut self, key: VerifiedPart) {
+        self.entries.insert(key, ());
+        while self.entries.len() > VERIFIED_PART_CACHE_CAPACITY {
+            self.entries.pop_front();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_filename(&self, filename: &str) -> bool {
+        self.entries.keys().any(|key| key.filename == filename)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&mut self, key: VerifiedPart) {
+        self.insert(key);
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct PartEntry {
@@ -20,6 +200,8 @@ pub(crate) struct PartEntry {
     pub max_bucket_ms: i64,
     pub size_bytes: u64,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dict_refs: Option<PartDictRefs>,
 }
 
 impl PartEntry {
@@ -47,6 +229,9 @@ impl PartEntry {
                 "invalid part entry: {}",
                 self.filename
             )));
+        }
+        if let Some(dict_refs) = &self.dict_refs {
+            dict_refs.validate()?;
         }
         Ok(())
     }
@@ -198,7 +383,22 @@ pub(crate) struct LoadReport {
 }
 
 /// Pin the newest final manifest and report parts unreferenced by any retained generation.
+#[allow(dead_code)]
 pub(crate) fn load_current(dir: &Path) -> io::Result<LoadReport> {
+    load_current_inner(dir, None)
+}
+
+pub(crate) fn load_current_cached(
+    dir: &Path,
+    cache: &Mutex<VerifiedPartCache>,
+) -> io::Result<LoadReport> {
+    load_current_inner(dir, Some(cache))
+}
+
+fn load_current_inner(
+    dir: &Path,
+    cache: Option<&Mutex<VerifiedPartCache>>,
+) -> io::Result<LoadReport> {
     let lock = open_lock(&dir.join(".archive.lock"))?;
     FileExt::lock_shared(&lock)?;
     let inventory = Inventory::read(dir)?;
@@ -232,10 +432,14 @@ pub(crate) fn load_current(dir: &Path) -> io::Result<LoadReport> {
             .entries
             .iter()
             .filter_map(|entry| {
-                entry
-                    .verify(dir)
-                    .err()
-                    .map(|error| (entry.filename.clone(), error))
+                let result = match cache {
+                    Some(cache) => cache
+                        .lock()
+                        .expect("verified cache poisoned")
+                        .verify(dir, entry),
+                    None => entry.verify(dir),
+                };
+                result.err().map(|error| (entry.filename.clone(), error))
             })
             .collect();
         Snapshot {
@@ -255,15 +459,38 @@ pub(crate) fn load_current(dir: &Path) -> io::Result<LoadReport> {
 
 /// Use generation 1 for the initial snapshot and compare-and-swap subsequent generations.
 /// Retrying the identical current manifest is safe after an ambiguous commit.
+#[allow(dead_code)]
 pub(crate) fn commit(dir: &Path, manifest: &Manifest) -> io::Result<()> {
-    commit_inner(dir, manifest, false)
+    commit_inner(dir, manifest, false, None)
 }
 
+pub(crate) fn commit_cached(
+    dir: &Path,
+    manifest: &Manifest,
+    cache: &Mutex<VerifiedPartCache>,
+) -> io::Result<()> {
+    commit_inner(dir, manifest, false, Some(cache))
+}
+
+#[allow(dead_code)]
 pub(crate) fn commit_unpinned(dir: &Path, manifest: &Manifest) -> io::Result<()> {
-    commit_inner(dir, manifest, true)
+    commit_inner(dir, manifest, true, None)
 }
 
-fn commit_inner(dir: &Path, manifest: &Manifest, require_unpinned: bool) -> io::Result<()> {
+pub(crate) fn commit_unpinned_cached(
+    dir: &Path,
+    manifest: &Manifest,
+    cache: &Mutex<VerifiedPartCache>,
+) -> io::Result<()> {
+    commit_inner(dir, manifest, true, Some(cache))
+}
+
+fn commit_inner(
+    dir: &Path,
+    manifest: &Manifest,
+    require_unpinned: bool,
+    cache: Option<&Mutex<VerifiedPartCache>>,
+) -> io::Result<()> {
     let _lock = lock_exclusive(dir)?;
     manifest.validate()?;
     let inventory = Inventory::read(dir)?;
@@ -294,14 +521,21 @@ fn commit_inner(dir: &Path, manifest: &Manifest, require_unpinned: bool) -> io::
     } else {
         None
     };
-    for entry in &manifest.entries {
-        entry.verify(dir)?;
+    if let Some(cache) = cache {
+        let mut cache = cache.lock().expect("verified cache poisoned");
+        for entry in &manifest.entries {
+            cache.verify(dir, entry)?;
+        }
+    } else {
+        for entry in &manifest.entries {
+            entry.verify(dir)?;
+        }
+    }
+    if retry {
+        return sync_published_manifest(dir, &directory);
     }
     // Order the durable part names before the new manifest name.
     directory.sync_all()?;
-    if retry {
-        return Ok(());
-    }
     let final_name = format!("manifest-{}.json", manifest.generation);
     let temp_path = dir.join(format!("{final_name}.tmp"));
     let temp = File::create(&temp_path)?;
@@ -310,7 +544,27 @@ fn commit_inner(dir: &Path, manifest: &Manifest, require_unpinned: bool) -> io::
     writer.flush()?;
     temp.sync_all()?;
     fs::rename(temp_path, dir.join(final_name))?;
-    directory.sync_all()
+    sync_published_manifest(dir, &directory)
+}
+
+fn sync_published_manifest(dir: &Path, directory: &File) -> io::Result<()> {
+    #[cfg(test)]
+    let sync = if FAIL_NEXT_MANIFEST_SYNC.replace(false) {
+        Err(io::Error::other("injected post-rename sync failure"))
+    } else {
+        directory.sync_all()
+    };
+    #[cfg(not(test))]
+    let sync = directory.sync_all();
+    sync.map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            ManifestRenamed {
+                directory: dir.to_path_buf(),
+                error,
+            },
+        )
+    })
 }
 
 /// Run reclamation while query pin acquisition and manifest publication are excluded.
@@ -446,11 +700,11 @@ pub(crate) fn lock_exclusive(dir: &Path) -> io::Result<File> {
 }
 
 pub(crate) fn lock_writer(dir: &Path) -> io::Result<File> {
-    let lock = open_lock(&dir.join(".v2-writer.lock"))?;
+    let lock = open_lock(&dir.join(".traffic-writer.lock"))?;
     if !try_exclusive(&lock)? {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
-            "V2 writer is active",
+            "traffic writer is active",
         ));
     }
     Ok(lock)

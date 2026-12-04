@@ -37,10 +37,9 @@ In a standard deployment (such as via `docker-compose.yml`), the Controller cont
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `NETQMON_STORAGE_BACKEND` | `v2` | Supported values are `v2` (SQLite control plane and V2 journal/Parquet/DuckDB traffic), `sqlite` (alias for `v2`), and `clickhouse`. Collector builds with `--no-default-features` require `clickhouse`. |
-| `NETQMON_COLLECTOR_DATABASE_PATH` | `/data/netqmon.db` | Path to the local V2 SQLite control-plane database. |
-| `NETQMON_STORAGE_V2_QUERY_DIR` | `<NETQMON_COLLECTOR_DATABASE_PATH>.v2` | Dedicated directory for V2 traffic storage (`journal-*.log`, `ingest-seal.json`, `ingest-checkpoint.json`, `ingest-batches.log`, `.v2-writer.lock`, and `traffic-archive/` containing `manifest-*.json` and `part-*.parquet`). Used by read, write, and maintenance paths when `NETQMON_STORAGE_BACKEND=v2`. |
-| `NETQMON_LEGACY_PROBE_DIR` | *(system temp dir)* | Optional directory for the bounded (< 1 MiB) read-only legacy V1 startup probe copy (`probe.db`). Also configurable via the `--legacy-probe-dir <DIR>` collector flag (CLI overrides env var). |
+| `NETQMON_STORAGE_BACKEND` | `local` | Supported values are `local` (SQLite control plane and journal/Parquet traffic with Rust columnar queries) and `clickhouse`. |
+| `NETQMON_COLLECTOR_DATABASE_PATH` | `/data/netqmon.db` | Path to the local SQLite control-plane database. |
+| `NETQMON_TRAFFIC_DATA_DIR` | `<NETQMON_COLLECTOR_DATABASE_PATH>.traffic` | Dedicated directory for local traffic storage (`journal-*.log`, `ingest-seal.json`, `ingest-checkpoint.json`, `ingest-batches.log`, `.traffic-writer.lock`, and `traffic-archive/` containing `manifest-*.json` and `part-*.parquet`). Used by read, write, and maintenance paths when `NETQMON_STORAGE_BACKEND=local`. |
 | `NETQMON_LICENSE_STATE_PATH` | `/data/license.json` | Persistent license identity and installation credential state. Keep this path on the persistent `/data` volume so the installation ID survives container replacement. |
 | `NETQMON_CLICKHOUSE_URL` | `http://clickhouse:8123` | ClickHouse HTTP endpoint URL (applicable when `NETQMON_STORAGE_BACKEND=clickhouse`). |
 | `NETQMON_CLICKHOUSE_DATABASE` | `default` | ClickHouse database name. |
@@ -51,21 +50,21 @@ In a standard deployment (such as via `docker-compose.yml`), the Controller cont
 | `NETQMON_QUERY_SCAN_ROWS` | `4000000` | Maximum archived rows one request may scan. |
 | `NETQMON_QUERY_SCAN_BYTES` | `1073741824` | Maximum charged bytes for one scan. |
 
-V2 traffic journal records use per-frame Zstd compression (level 1) by default. The reader also supports uncompressed records, including segments with both formats.
+Local traffic queries read the in-memory traffic projection and Parquet columns directly. Archived scans select the parts and row groups that overlap the requested window and read the columns required by the query.
 
-#### V2 First-Start Directory Layout & Isolation
+Traffic journal records use per-frame Zstd compression (level 1) by default. The reader also supports uncompressed records, including segments with both formats.
 
-`v2` names the storage engine and does not act as a version compatibility switch.
+#### First-Start Directory Layout
 
-When `NETQMON_STORAGE_BACKEND=v2` (default) starts on a clean data root (for example `/data/v2/`), it initializes a dedicated V2 layout without mixing files into any existing V1 directory:
+When `NETQMON_STORAGE_BACKEND=local` (default) starts on a clean data root (for example `/data/`), it initializes the following layout:
 
 ```text
-<v2-data-root>/
+<data-root>/
 ├── netqmon.db                 # SQLite control-plane DB only (sites, gateways, users, auth_sessions, devices, settings, dns_observations, ingest_batches, control_plane_schema_migrations; no flow_sessions/traffic_* tables)
 ├── netqmon.db-wal             # SQLite control-plane WAL
 ├── netqmon.db-shm             # SQLite control-plane SHM
-├── netqmon.db.v2/             # Separate V2 traffic data dir (overridable via NETQMON_STORAGE_V2_QUERY_DIR)
-│   ├── .v2-writer.lock        # Single-writer exclusive lock
+├── netqmon.db.traffic/        # Separate traffic data dir (overridable via NETQMON_TRAFFIC_DATA_DIR)
+│   ├── .traffic-writer.lock   # Single-writer exclusive lock
 │   ├── ingest-seal.json       # Durable journal/batch commit seal
 │   ├── ingest-checkpoint.json # Durable deduplication checkpoint
 │   ├── ingest-batches.log     # Committed batch metadata log
@@ -77,40 +76,24 @@ When `NETQMON_STORAGE_BACKEND=v2` (default) starts on a clean data root (for exa
 └── license.json               # License identity state (NETQMON_LICENSE_STATE_PATH)
 ```
 
-#### Switching from V1 SQLite
+#### Upgrading from 1.1.x (Control-Plane Import)
 
-1. Stop the Collector and every SQLite writer. Back up the V1 database and its existing `-wal`, `-shm`, and `-journal` files together. Verify each SHA-256 checksum and retain the policy and license configuration and previous image digest.
-2. Point `NETQMON_COLLECTOR_DATABASE_PATH` and the policy and license paths at a separate, clean data root. The default V2 traffic path is the new database path with a `.v2` suffix. Keep the original V1 file group and any existing V2 traffic directory.
-3. Start V2, recreate the admin account, re-enroll gateways, and restore device settings and policies. Verify ingestion and queries.
-
-V2 refuses startup if it finds a V1 schema, a non-empty WAL, or a database it cannot verify. Existing V1 database files are never modified or deleted by V2. The read-only probe uses less than 1 MiB of temporary space. To re-probe a known control-plane database with a non-empty WAL, stop all writers and have SQLite run `PRAGMA wal_checkpoint(TRUNCATE)` before retrying. If the probe runs out of temporary space, set `NETQMON_LEGACY_PROBE_DIR`, `TMPDIR`, or `--legacy-probe-dir` to a directory with at least 1 MiB available.
-
-#### Optional control-plane import (V1 → V2)
-
-V2 never migrates data at startup, but the bundled `netqmon-migrate` binary can seed a fresh V2 database with the V1 control plane:
+1.2.0 is a breaking storage format change and does not migrate 1.1.x databases automatically at startup. Use the bundled `netqmon-migrate` binary to seed a fresh 1.2.0 control-plane database from a 1.1.x SQLite database:
 
 ```sh
 # Stop every SQLite writer, then let SQLite checkpoint the source.
 sqlite3 /data/netqmon.db "PRAGMA wal_checkpoint(TRUNCATE);"
 
-# Import into a new path (the source is opened read-only).
-netqmon-migrate --from /data/netqmon.db --to /data/netqmon-v2.db
-
 # Preview table counts without writing anything.
-netqmon-migrate --from /data/netqmon.db --to /data/netqmon-v2.db --dry-run
+netqmon-migrate --from /data/netqmon.db --to /data/netqmon-1.2.db --dry-run
+
+# Import into a new path (the source is opened read-only).
+netqmon-migrate --from /data/netqmon.db --to /data/netqmon-1.2.db
 ```
 
-Migrated tables: `sites`, `gateways`, `users`, `devices` (including `display_name` and `device_type_override`), `device_addresses`, `device_evidence`, and `settings`. Traffic (`traffic_*`, `flow_*`, `flow_rollup_*`), DNS observations, ingest batches, auth sessions, and self-host endpoint evidence are not migrated. The target must be a new path unless `--merge` is passed; `--skip-orphans` drops rows whose foreign keys are missing in the source, and `--without-evidence` skips `device_evidence`. A non-empty source `-wal` sidecar is rejected, so checkpoint the source first. The target must be a separate path from the source. `--merge` is meant for resuming or re-running the same import; do not merge a V1 export into a target that already received telemetry, because `devices` keeps its V1 integer ids and a colliding id would be skipped as an existing row.
+Migrated tables: `sites`, `gateways`, `users`, `devices` (including `display_name` and `device_type_override`), `device_addresses`, `device_evidence`, and `settings`. Traffic (`traffic_*`, `flow_*`, `flow_rollup_*`), DNS observations, ingest batches, auth sessions, and self-host endpoint evidence are not migrated. After the import, set `NETQMON_STORAGE_BACKEND=local` and `NETQMON_COLLECTOR_DATABASE_PATH=/data/netqmon-1.2.db` before starting the 1.2.0 Collector. The target must be a new path unless `--merge` is passed; `--skip-orphans` drops rows whose foreign keys are missing in the source, and `--without-evidence` skips `device_evidence`. A non-empty source `-wal` sidecar is rejected, so checkpoint the source first.
 
-#### Rolling back to V1
-
-V1 SQLite and V2 journal/Parquet data are not interchangeable. V2 starts collecting at cutover, and V1 history stays in the original file group.
-
-1. Stop the V2 Collector and keep its data directory.
-2. Deploy the previous V1 image or binary with its original configuration and V1 volume or a verified full-group backup.
-3. Verify health, login, historical traffic, gateway access, and new batch acknowledgments.
-
-V2 saves the `flow_sessions_days` setting and applies it: maintenance evicts finished sessions older than the retention window from the projection, together with their derived index entries. Sessions still inside the attribution window or inside the retention window are kept, and archived Parquet parts are unaffected until normal retention runs.
+The `flow_sessions_days` setting controls session retention: maintenance evicts finished sessions older than the retention window from the projection and cold archive. Sessions still inside the attribution window or inside the retention window are kept.
 
 Read APIs execute on bounded blocking workers: two to four interactive reads, one analysis/diagnostics read, and two overview/status/license reads have separate capacity. Slow diagnostics and insights cannot occupy interactive or overview slots, including on small hosts. Insights responses are cached for 10 seconds per exact request URI; concurrent identical requests share a computation, and failed responses are not cached.
 

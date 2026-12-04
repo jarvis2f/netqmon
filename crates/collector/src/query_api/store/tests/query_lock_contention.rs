@@ -9,9 +9,9 @@ const DOMAINS: &str = "/internal/domains";
 const DESTINATIONS: &str = "/internal/destinations";
 
 #[tokio::test]
-async fn concurrent_v2_queries_do_not_immediately_503() {
+async fn concurrent_traffic_queries_do_not_immediately_503() {
     let (_dir, state) = fixture(&[], false);
-    let queries = state.v2_queries.as_ref().unwrap().clone();
+    let queries = state.traffic_queries.as_ref().unwrap().clone();
     let (first_active, first_started) = mpsc::channel();
     let (release_first, first_release) = mpsc::channel();
     let first = std::thread::spawn(move || {
@@ -56,10 +56,10 @@ async fn query_busy_still_returns_503_with_retry_after_when_truly_exhausted() {
             .unwrap();
         inner
             .storage
-            .create_session("user-1", &crate::hash_token("v2-session"), now, now + DAY)
+            .create_session("user-1", &crate::hash_token("test-session"), now, now + DAY)
             .unwrap();
     }
-    let _active = state.v2_queries.as_ref().unwrap().lock().unwrap();
+    let _active = state.traffic_queries.as_ref().unwrap().lock().unwrap();
     for uri in [
         DOMAINS,
         "/internal/policies/options?gateway_id=fixture-gateway&kind=applications",
@@ -69,7 +69,7 @@ async fn query_busy_still_returns_503_with_retry_after_when_truly_exhausted() {
             .oneshot(
                 Request::builder()
                     .uri(uri)
-                    .header(axum::http::header::AUTHORIZATION, "Bearer v2-session")
+                    .header(axum::http::header::AUTHORIZATION, "Bearer test-session")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -100,12 +100,16 @@ async fn first_page_succeeds_with_10k_plus_groups() {
             ..Default::default()
         });
     }
-    let (_dir, v2) = fixture(&[(batch(1, DAY, flows), attrs)], false);
+    let (_dir, traffic) = fixture_with_hot_session_budget(
+        &[(batch(1, DAY, flows), attrs)],
+        false,
+        Some(crate::tests::LARGE_TEST_HOT_SESSION_BUDGET),
+    );
     for (endpoint, key, first) in [
         (DOMAINS, "domain", "host-10000.example"),
         (DESTINATIONS, "remote_ip", "198.51.39.16"),
     ] {
-        let page = ok(&v2, &format!("{endpoint}?limit=50&offset=0")).await;
+        let page = ok(&traffic, &format!("{endpoint}?limit=50&offset=0")).await;
         assert_eq!(page["pagination"]["total"], GROUPS);
         assert_eq!(page["data"].as_array().unwrap().len(), 50);
         assert_eq!(page["data"][0][key], first);
@@ -147,7 +151,7 @@ async fn paging_beyond_first_page_is_stable() {
             })
             .collect()
     };
-    let (_dir, v2) = fixture(
+    let (_dir, traffic) = fixture(
         &[
             (old_batch, domains(&[Some("alpha.example"), None])),
             (
@@ -178,7 +182,7 @@ async fn paging_beyond_first_page_is_stable() {
     ] {
         let mut groups = Vec::new();
         for offset in (0..expected.len()).step_by(2) {
-            let page = ok(&v2, &format!("{endpoint}?limit=2&offset={offset}")).await;
+            let page = ok(&traffic, &format!("{endpoint}?limit=2&offset={offset}")).await;
             assert_eq!(page["pagination"]["total"], expected.len());
             let items = page["data"].as_array().unwrap();
             assert_eq!(items.len(), 2.min(expected.len() - offset));
@@ -189,7 +193,7 @@ async fn paging_beyond_first_page_is_stable() {
         }
         assert_eq!(groups, expected);
 
-        let empty = ok(&v2, &format!("{endpoint}?limit=2&offset=1000000")).await;
+        let empty = ok(&traffic, &format!("{endpoint}?limit=2&offset=1000000")).await;
         assert_eq!(empty["pagination"]["total"], expected.len());
         assert_eq!(empty["data"], json!([]));
     }
