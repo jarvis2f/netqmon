@@ -796,6 +796,19 @@ impl SqliteStorage {
         }))
     }
 
+    pub fn load_setting(&self, key: &str) -> rusqlite::Result<Option<String>> {
+        self.connection
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()
+    }
+
+    pub fn save_setting(&mut self, key: &str, value: &str, now_ms: u64) -> rusqlite::Result<()> {
+        self.connection.execute("INSERT INTO settings(key, value, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at", params![key, value, to_i64(now_ms)])?;
+        Ok(())
+    }
+
     /// Loads the persisted retention policy or returns the default.
     ///
     /// # Errors
@@ -867,6 +880,13 @@ pub(crate) fn sqlite_traffic_removed_error(operation: &str) -> StorageError {
 }
 
 impl StorageBackend for SqliteStorage {
+    fn load_setting(&self, key: &str) -> StorageResult<Option<String>> {
+        Self::load_setting(self, key).map_err(Into::into)
+    }
+
+    fn save_setting(&mut self, key: &str, value: &str, now_ms: u64) -> StorageResult<()> {
+        Self::save_setting(self, key, value, now_ms).map_err(Into::into)
+    }
     fn gateway(&self) -> StorageResult<Option<GatewayRecord>> {
         Self::gateway(self).map_err(Into::into)
     }
@@ -1013,18 +1033,6 @@ impl StorageBackend for SqliteStorage {
 
     fn run_retention(&mut self, _now_ms: u64, _policy: RetentionPolicy) -> StorageResult<()> {
         Err(sqlite_traffic_removed_error("run_retention"))
-    }
-
-    fn load_retention_policy(&self) -> StorageResult<RetentionPolicy> {
-        Self::load_retention_policy(self).map_err(Into::into)
-    }
-
-    fn save_retention_policy(
-        &mut self,
-        policy: &RetentionPolicy,
-        now_ms: u64,
-    ) -> StorageResult<()> {
-        Self::save_retention_policy(self, policy, now_ms).map_err(Into::into)
     }
 
     fn active_flow_count(&self) -> StorageResult<i64> {

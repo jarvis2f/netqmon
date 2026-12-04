@@ -230,6 +230,17 @@ impl ClickHouseClient {
         Self { config }
     }
 
+    /// Returns a client with a different per-request timeout.
+    ///
+    /// Used by long-running bounded scans (for example daily recognition
+    /// aggregates) without widening the interactive query timeout.
+    #[must_use]
+    pub fn with_timeout_ms(&self, timeout_ms: u64) -> Self {
+        let mut config = self.config.clone();
+        config.timeout_ms = timeout_ms.max(1_000);
+        Self::new(config)
+    }
+
     /// Checks connectivity to the ClickHouse server.
     ///
     /// # Errors
@@ -3004,6 +3015,22 @@ impl ClickHouseStorage {
 }
 
 impl StorageBackend for ClickHouseStorage {
+    fn load_setting(&self, key: &str) -> StorageResult<Option<String>> {
+        let key = key.replace('\\', "\\\\").replace('\'', "\\'");
+        let result = self.client.query_json(&format!(
+            "SELECT value FROM settings FINAL WHERE key = '{key}' LIMIT 1 FORMAT JSON"
+        ))?;
+        Ok(result["data"]
+            .as_array()
+            .and_then(|rows| rows.first())
+            .and_then(|row| row["value"].as_str())
+            .map(str::to_owned))
+    }
+
+    fn save_setting(&mut self, key: &str, value: &str, now_ms: u64) -> StorageResult<()> {
+        let record = json!({"key": key, "value": value, "updated_at": to_i64(now_ms)});
+        self.client.insert_json_each_row("settings", &[record])
+    }
     fn gateway(&self) -> StorageResult<Option<GatewayRecord>> {
         let sql = "SELECT id, agent_token_hash, last_seen FROM gateways FINAL ORDER BY created_at LIMIT 1 FORMAT JSON";
         let result = self.client.query_json(sql)?;
@@ -4065,35 +4092,6 @@ impl StorageBackend for ClickHouseStorage {
             }
         }
         Ok(())
-    }
-
-    fn load_retention_policy(&self) -> StorageResult<RetentionPolicy> {
-        let sql = "SELECT value FROM settings FINAL WHERE key = 'retention' LIMIT 1 FORMAT JSON";
-        let result = self.client.query_json(sql)?;
-        if let Some(row) = result["data"].as_array().and_then(|rows| rows.first()) {
-            if let Some(val_str) = row["value"].as_str() {
-                if let Ok(policy) = serde_json::from_str::<RetentionPolicy>(val_str) {
-                    return Ok(policy);
-                }
-            }
-        }
-        Ok(RetentionPolicy::default())
-    }
-
-    fn save_retention_policy(
-        &mut self,
-        policy: &RetentionPolicy,
-        now_ms: u64,
-    ) -> StorageResult<()> {
-        let val_str = serde_json::to_string(policy).map_err(|err| {
-            StorageError::Serialization(format!("failed to serialize retention policy: {err}"))
-        })?;
-        let record = json!({
-            "key": "retention",
-            "value": val_str,
-            "updated_at": to_i64(now_ms),
-        });
-        self.client.insert_json_each_row("settings", &[record])
     }
 
     fn active_flow_count(&self) -> StorageResult<i64> {

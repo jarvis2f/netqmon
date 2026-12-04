@@ -531,3 +531,22 @@ export interface SamplingDiagnostics {
   theoretical_max_kbps: number;
   impact: "Low" | "Moderate" | "High" | null;
 }
+
+export interface RecognitionReportingStatus {
+  enabled: boolean;
+  last_attempt_at: number;
+  last_success_at: number;
+  last_result: "never" | "sent" | "empty" | "error" | "disabled";
+  last_error: string | null;
+  last_window_start: number;
+  last_window_end: number;
+  next_run_at: number;
+  running: boolean;
+  reported_domains: number;
+  reported_ndpi: number;
+}
+
+export interface RecognitionReportRunResponse {
+  status: "running" | "completed";
+  report_id?: string;
+}

@@ -402,6 +402,8 @@ impl From<rusqlite::Error> for StorageError {
 pub type StorageResult<T> = Result<T, StorageError>;
 
 pub trait StorageBackend {
+    fn load_setting(&self, key: &str) -> StorageResult<Option<String>>;
+    fn save_setting(&mut self, key: &str, value: &str, now_ms: u64) -> StorageResult<()>;
     /// Loads the enrolled Gateway, if present.
     ///
     /// # Errors
@@ -588,14 +590,26 @@ pub trait StorageBackend {
     /// # Errors
     ///
     /// Returns an error if policy cannot be read.
-    fn load_retention_policy(&self) -> StorageResult<RetentionPolicy>;
+    fn load_retention_policy(&self) -> StorageResult<RetentionPolicy> {
+        Ok(self
+            .load_setting("retention")?
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default())
+    }
     /// Saves the retention policy.
     ///
     /// # Errors
     ///
     /// Returns an error if policy cannot be saved.
-    fn save_retention_policy(&mut self, policy: &RetentionPolicy, now_ms: u64)
-    -> StorageResult<()>;
+    fn save_retention_policy(
+        &mut self,
+        policy: &RetentionPolicy,
+        now_ms: u64,
+    ) -> StorageResult<()> {
+        let value = serde_json::to_string(policy)
+            .map_err(|e| StorageError::Serialization(e.to_string()))?;
+        self.save_setting("retention", &value, now_ms)
+    }
     /// Counts currently active flows.
     ///
     /// # Errors
@@ -884,6 +898,14 @@ impl Storage {
 
     pub fn load_retention_policy(&self) -> StorageResult<RetentionPolicy> {
         StorageBackend::load_retention_policy(self)
+    }
+
+    pub fn load_setting(&self, key: &str) -> StorageResult<Option<String>> {
+        StorageBackend::load_setting(self, key)
+    }
+
+    pub fn save_setting(&mut self, key: &str, value: &str, now_ms: u64) -> StorageResult<()> {
+        StorageBackend::save_setting(self, key, value, now_ms)
     }
 
     pub fn save_retention_policy(
@@ -1182,6 +1204,20 @@ impl StorageBackend for Storage {
         match self {
             Self::Sqlite(s) => StorageBackend::run_retention(s, now_ms, policy),
             Self::ClickHouse(c) => StorageBackend::run_retention(c, now_ms, policy),
+        }
+    }
+
+    fn load_setting(&self, key: &str) -> StorageResult<Option<String>> {
+        match self {
+            Self::Sqlite(s) => StorageBackend::load_setting(s, key),
+            Self::ClickHouse(c) => StorageBackend::load_setting(c, key),
+        }
+    }
+
+    fn save_setting(&mut self, key: &str, value: &str, now_ms: u64) -> StorageResult<()> {
+        match self {
+            Self::Sqlite(s) => StorageBackend::save_setting(s, key, value, now_ms),
+            Self::ClickHouse(c) => StorageBackend::save_setting(c, key, value, now_ms),
         }
     }
 

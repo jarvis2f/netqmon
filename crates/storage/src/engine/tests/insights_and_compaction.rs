@@ -1,6 +1,52 @@
 use super::*;
 
 #[test]
+fn recognition_session_summary_with_budget_marks_truncated_when_deadline_expires() {
+    let (_dir, mut engine) = setup();
+    engine
+        .projection
+        .as_mut()
+        .unwrap()
+        .summaries
+        .recent_recognition
+        .add_cold(
+            "budget-entry",
+            ColdRecognitionData {
+                last_seen_at_ms: BASE + 1,
+                application_id: ApplicationId(0),
+                protocol_id: ProtocolId(0),
+                domain_id: DomainId(0),
+                has_domain_application_evidence: false,
+                has_ndpi_application_evidence: false,
+                unmatched_ndpi: Vec::new(),
+            },
+        );
+    let window = TimeWindow {
+        from_ms: BASE as i64,
+        to_ms: (BASE + DAY) as i64,
+    };
+    let budget_engine = crate::query::QueryEngine::new(crate::query::QueryLimits {
+        timeout: std::time::Duration::from_nanos(1),
+        ..crate::query::QueryLimits::default()
+    })
+    .unwrap();
+    let budget = budget_engine.session_scan_budget();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let summary = engine
+        .recognition_session_summary_with_budget(window, &budget)
+        .unwrap();
+    assert!(summary.recognition_truncated);
+    assert_eq!(
+        engine
+            .recognition_session_summary(window)
+            .unwrap()
+            .groups
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn insight_reassignment_moves_add_a_to_b_and_b_to_c_without_changing_totals() {
     let (_dir, mut backend) = setup();
     let mac = vec![2, 0, 0, 0, 0, 1];

@@ -1148,6 +1148,32 @@ impl TrafficEngine {
         &self,
         window: TimeWindow,
     ) -> io::Result<RecognitionSessionSummary> {
+        self.recognition_session_summary_inner(window, None)
+    }
+
+    /// Summarize the requested recognition window under an explicit scan
+    /// budget.
+    ///
+    /// Checks the budget deadline every 4096 sessions. When the budget is
+    /// exhausted the partially built summary is returned with
+    /// `recognition_truncated = true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if recovery is required.
+    pub fn recognition_session_summary_with_budget(
+        &self,
+        window: TimeWindow,
+        budget: &SessionScanBudget,
+    ) -> io::Result<RecognitionSessionSummary> {
+        self.recognition_session_summary_inner(window, Some(budget))
+    }
+
+    fn recognition_session_summary_inner(
+        &self,
+        window: TimeWindow,
+        budget: Option<&SessionScanBudget>,
+    ) -> io::Result<RecognitionSessionSummary> {
         let projection = self.projection()?;
         let requested_from = window.from_ms.max(self.sessions_retained_from_ms()?);
         let cold_coverage_from = projection
@@ -1171,7 +1197,14 @@ impl TrafficEngine {
             (ApplicationId, ProtocolId, DomainId, bool, bool, Vec<String>),
             u64,
         > = BTreeMap::new();
-        for session in projection.sessions.values() {
+        let mut truncated_by_budget = false;
+        for (index, session) in projection.sessions.values().enumerate() {
+            if let Some(budget) = budget {
+                if index % 4096 == 0 && budget.check_deadline().is_err() {
+                    truncated_by_budget = true;
+                    break;
+                }
+            }
             if !session.has_traffic() {
                 continue;
             }
@@ -1195,11 +1228,18 @@ impl TrafficEngine {
         let from_u64 = u64::try_from(effective_from.max(0)).unwrap_or(0);
         let to_u64 = u64::try_from(window.to_ms.max(0)).unwrap_or(0);
         if from_u64 < to_u64 {
-            for data in projection
+            for (index, data) in projection
                 .summaries
                 .recent_recognition
                 .range(from_u64, to_u64)
+                .enumerate()
             {
+                if let Some(budget) = budget {
+                    if index % 4096 == 0 && budget.check_deadline().is_err() {
+                        truncated_by_budget = true;
+                        break;
+                    }
+                }
                 *grouped
                     .entry((
                         data.application_id,
@@ -1211,6 +1251,9 @@ impl TrafficEngine {
                     ))
                     .or_default() += 1;
             }
+        }
+        if truncated_by_budget {
+            summary.recognition_truncated = true;
         }
         summary.groups = grouped
             .into_iter()

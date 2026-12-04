@@ -57,6 +57,7 @@ import type {
 import { cn } from "@/lib/utils";
 import { useTopologyLabels } from "@/hooks/use-topology-labels";
 import { Input as MotionInput } from "@/components/motion/input";
+import { RecognitionReportingPanel } from "@/components/dashboard/recognition-reporting-panel";
 import {
   StatefulButton,
   type ButtonState,
@@ -1958,6 +1959,7 @@ export function SettingsDashboard({ username }: { username: string }) {
           </div>
 
           <SamplingPanel sampling={diagnostics?.sampling} />
+          <RecognitionReportingPanel />
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {/* Gateway Hardware Details */}

@@ -140,6 +140,23 @@ netqmon-migrate --from /data/netqmon.db --to /data/netqmon-1.2.db
 | :--- | :--- | :--- |
 | `RUST_LOG` | `info` | Rust 后端日志级别，支持 `error`、`warn`、`info`、`debug`、`trace`，或精细模块过滤（如 `netqmon_collector=debug`）。 |
 
+### 2.7 未识别项上报
+
+可选：每日匿名向 NetQMon Cloud 上报未识别域名与 nDPI 应用，用于发现分类规则覆盖缺口。
+
+| 变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `NETQMON_CLOUD_API_URL` | `https://netqmon.com` | Cloud API 基础地址。上报请求发往 `{base}/api/v1/recognition/reports`。 |
+| `NETQMON_RECOGNITION_SCAN_TIMEOUT_MS` | `2000` | 本地未识别项扫描的最长耗时（毫秒）。超时后停止扫描并置 `coverage.truncated`，用于限制 traffic 查询锁的占用时间。 |
+
+隐私说明：
+
+- 默认关闭；可在 **设置 → 系统诊断 → 未识别项上报** 中开启。
+- 仅上报可注册域名（eTLD+1）与 nDPI 应用名，以及聚合流量计数和版本/窗口元数据。
+- 不上报 MAC、IP、主机名、完整 URL 或报文内容。
+- 自动上报会跳过最近 7 天已上报过的域名；手动上报可绕过该过滤。
+- 单次上报最多 20 个域名与 20 个应用。
+
 ---
 
 ## 3. 典型部署配置示例

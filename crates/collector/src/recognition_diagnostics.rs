@@ -3,6 +3,58 @@ use netqmon_storage::Storage;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::cloud_reporting::snapshot::RecognitionAggregate;
+use netqmon_storage::query::TimeWindow;
+
+pub(crate) fn recognition_aggregate_clickhouse(
+    storage: &Storage,
+    window: TimeWindow,
+) -> Result<RecognitionAggregate, String> {
+    let Some(ch) = storage.clickhouse_storage() else {
+        return Err("ClickHouse storage is required".to_owned());
+    };
+    let start = window.from_ms.max(0);
+    let end = window.to_ms.max(0);
+    let domain_sql = format!(
+        "SELECT domain, count() AS flows FROM flow_sessions FINAL WHERE last_seen_at >= {start} AND last_seen_at < {end} AND (application_id IS NULL OR application_id = '' OR application_id = 'unknown') AND domain IS NOT NULL AND domain NOT IN ('','unknown') GROUP BY domain ORDER BY flows DESC LIMIT 50000 SETTINGS max_execution_time=30, max_memory_usage=536870912, max_rows_to_group_by=200000, group_by_overflow_mode='break', max_result_rows=50000 FORMAT JSON"
+    );
+    let ndpi_sql = format!(
+        "SELECT JSONExtractString(evidence,'value') AS application, count() AS flows FROM flow_sessions FINAL ARRAY JOIN JSONExtractArrayRaw(classification_evidence_json) AS evidence WHERE last_seen_at >= {start} AND last_seen_at < {end} AND JSONExtractString(evidence,'type')='unmatched_ndpi_application' GROUP BY application ORDER BY flows DESC LIMIT 1000 SETTINGS max_execution_time=30, max_memory_usage=268435456, max_rows_to_group_by=50000, group_by_overflow_mode='break' FORMAT JSON"
+    );
+    let client = ch.client().with_timeout_ms(30_000);
+    let domains = client.query_json(&domain_sql).map_err(|e| e.to_string())?;
+    let ndpi = client.query_json(&ndpi_sql).map_err(|e| e.to_string())?;
+    let mut result = RecognitionAggregate::default();
+    for row in domains["data"].as_array().into_iter().flatten() {
+        if let Some(domain) = row["domain"]
+            .as_str()
+            .and_then(crate::cloud_reporting::etld::normalize_domain)
+        {
+            *result.domains.entry(domain).or_default() += number(&row["flows"]);
+        }
+    }
+    for row in ndpi["data"].as_array().into_iter().flatten() {
+        if let Some(name) = row["application"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+        {
+            *result.ndpi.entry(name.to_owned()).or_default() += number(&row["flows"]);
+        }
+    }
+    if domains["data"]
+        .as_array()
+        .is_some_and(|r| r.len() >= 50_000)
+    {
+        tracing::warn!("ClickHouse recognition domain aggregate reached LIMIT 50000");
+    }
+    if ndpi["data"].as_array().is_some_and(|r| r.len() >= 1000) {
+        tracing::warn!("ClickHouse recognition nDPI aggregate reached LIMIT 1000");
+    }
+    // ClickHouse's aggregate source does not provide a reliable total/unmatched total; Cloud accepts zero.
+    Ok(result)
+}
+
 pub(crate) fn diagnostics(storage: &Storage, since: u64) -> Result<Value, String> {
     let device_sql = "SELECT device_type, vendor, private_mac, identity_evidence_json FROM devices";
     let flow_sql = format!(

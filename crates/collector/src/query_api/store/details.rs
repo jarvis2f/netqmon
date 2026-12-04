@@ -124,6 +124,13 @@ pub(super) struct OverviewCache {
 }
 
 impl StoreQueries {
+    pub(crate) fn recognition_aggregate(
+        &self,
+        window: TimeWindow,
+    ) -> Result<crate::cloud_reporting::snapshot::RecognitionAggregate, String> {
+        crate::cloud_reporting::snapshot::local_aggregate(self, window)
+    }
+
     fn overview_totals(&self, now: u64, started_at: Instant) -> Result<OverviewTotals, ApiError> {
         let generation = self.backend.query_generation()?;
         let mut cache = self.overview_cache.borrow_mut();

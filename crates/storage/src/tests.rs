@@ -18,6 +18,51 @@ fn setup() -> SqliteStorage {
     storage
 }
 
+#[test]
+fn generic_settings_and_retention_round_trip() {
+    let mut backend = SqliteStorage::open_control_plane_in_memory().unwrap();
+    let mut storage = Storage::Sqlite(SqliteStorage::open_control_plane_in_memory().unwrap());
+
+    assert_eq!(backend.load_setting("missing").unwrap(), None);
+    backend.save_setting("custom", "first", NOW).unwrap();
+    assert_eq!(
+        backend.load_setting("custom").unwrap().as_deref(),
+        Some("first")
+    );
+    backend.save_setting("custom", "second", NOW + 1).unwrap();
+    assert_eq!(
+        backend.load_setting("custom").unwrap().as_deref(),
+        Some("second")
+    );
+
+    assert_eq!(
+        serde_json::to_value(storage.load_retention_policy().unwrap()).unwrap(),
+        serde_json::to_value(RetentionPolicy::default()).unwrap()
+    );
+    let policy = RetentionPolicy {
+        dns_days: 9,
+        ..RetentionPolicy::default()
+    };
+    storage.save_retention_policy(&policy, NOW).unwrap();
+    assert_eq!(
+        serde_json::to_value(storage.load_retention_policy().unwrap()).unwrap(),
+        serde_json::to_value(policy).unwrap()
+    );
+    storage
+        .save_setting(
+            "retention",
+            r#"{"flow_sessions_days":2,"dns_days":11,"minute_days":15,"hour_days":100,"day_days":5}"#,
+            NOW + 2,
+        )
+        .unwrap();
+    let legacy = storage.load_retention_policy().unwrap();
+    assert_eq!(legacy.flow_sessions_days, 2);
+    assert_eq!(legacy.dns_days, 11);
+    assert_eq!(legacy.minute_days, 15);
+    assert_eq!(legacy.hour_days, 100);
+    assert_eq!(legacy.day_days, 5);
+}
+
 fn batch(sequence: u64, lifecycle: FlowLifecycle) -> TelemetryBatch {
     TelemetryBatch {
         gateway_id: "gateway-1".to_owned(),

@@ -414,3 +414,61 @@ pub(crate) fn reload_geo_provider(state: &CollectorState, directory: &FsPath) ->
     tracing::info!(enabled, directory = %directory.display(), "geo provider reloaded successfully");
     enabled
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReportingUpdate {
+    pub(crate) enabled: bool,
+}
+
+fn reporting_coordinator(
+    state: &CollectorState,
+) -> std::sync::Arc<crate::cloud_reporting::scheduler::ReportingCoordinator> {
+    crate::cloud_reporting::scheduler::coordinator()
+        .unwrap_or_else(|| crate::cloud_reporting::scheduler::install(state))
+}
+
+pub(crate) async fn get_reporting(State(state): State<CollectorState>) -> Response {
+    match reporting_coordinator(&state).status(&state) {
+        Ok(status) => api_ok(status),
+        Err(error) => storage_error(error),
+    }
+}
+
+pub(crate) async fn put_reporting(
+    State(state): State<CollectorState>,
+    Json(update): Json<ReportingUpdate>,
+) -> Response {
+    match reporting_coordinator(&state).set_enabled(&state, update.enabled) {
+        Ok(()) => api_ok(json!({ "enabled": update.enabled })),
+        Err(error) => storage_error(error),
+    }
+}
+
+pub(crate) async fn post_reporting_run(State(state): State<CollectorState>) -> Response {
+    let coordinator = reporting_coordinator(&state);
+    match coordinator.start_manual(&state).await {
+        Ok(report_id) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "schema_version": SCHEMA_VERSION,
+                "data": { "status": "running", "report_id": report_id },
+                "pagination": null,
+            })),
+        )
+            .into_response(),
+        Err(crate::cloud_reporting::scheduler::ManualStartError::Running) => api_error(
+            StatusCode::CONFLICT,
+            "reporting_running",
+            "a recognition report is already running",
+        ),
+        Err(crate::cloud_reporting::scheduler::ManualStartError::Cooldown) => api_error(
+            StatusCode::CONFLICT,
+            "reporting_cooldown",
+            "manual reporting is cooling down",
+        ),
+        Err(crate::cloud_reporting::scheduler::ManualStartError::Storage(error)) => {
+            storage_error(error)
+        }
+    }
+}

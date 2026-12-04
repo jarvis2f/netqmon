@@ -141,6 +141,23 @@ leaves ASN unset and never blocks traffic persistence or classification.
 | :--- | :--- | :--- |
 | `RUST_LOG` | `info` | Rust backend logging level: `error`, `warn`, `info`, `debug`, `trace`, or targeted module filters (e.g. `netqmon_collector=debug`). |
 
+### 2.7 Recognition Gap Reporting
+
+Optional anonymous daily reporting of unrecognized domains and nDPI applications to NetQMon Cloud, used to find classification-coverage gaps.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `NETQMON_CLOUD_API_URL` | `https://netqmon.com` | Base URL for Cloud API calls. Recognition reports are posted to `{base}/api/v1/recognition/reports`. |
+| `NETQMON_RECOGNITION_SCAN_TIMEOUT_MS` | `2000` | Deadline for a local recognition scan. The scan stops at the deadline and reports `coverage.truncated`, bounding how long the traffic query mutex is held. |
+
+Privacy:
+
+- Off by default; enable it under **Settings → Diagnostics → Recognition gap reporting**.
+- Only registrable domains (eTLD+1) and nDPI application names are sent, together with aggregate flow counts and version/window metadata.
+- No MAC addresses, IP addresses, hostnames, full URLs, or payload contents are collected or uploaded.
+- Domains reported within the last 7 days are skipped for automatic runs; manual runs can bypass this filter.
+- The report payload is capped at 20 domains and 20 applications per submission.
+
 ---
 
 ## 3. Production Deployment Example

@@ -4,6 +4,7 @@ mod auth;
 mod batch_classify;
 mod classification_cache;
 mod classifier;
+mod cloud_reporting;
 mod device_identification;
 mod dpi;
 mod endpoint_caches;
@@ -243,6 +244,7 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
         MAC_DATASET_UPDATE_INTERVAL,
     );
     license::spawn(Arc::clone(&state.license));
+    cloud_reporting::spawn(state.clone());
     spawn_classifier_probe(classifier, Arc::clone(&state.license));
     policy::push::spawn_schedule_refresh(
         Arc::clone(&state.policy_service),

@@ -1865,3 +1865,67 @@ async fn put_retention_cancellation_preserves_order_rollback_cache_and_periodic_
         );
     }
 }
+
+#[tokio::test]
+async fn reporting_settings_http_defaults_toggle_and_running_conflict() {
+    let state = test_state();
+    let router = internal_router(state.clone());
+
+    let (status, body) = get_internal_json(&router, "/internal/settings/reporting").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["enabled"], false);
+    assert_eq!(body["data"]["last_result"], "never");
+    assert_eq!(body["data"]["reported_domains"], 0);
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/internal/settings/reporting")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"enabled":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let (status, body) = get_internal_json(&router, "/internal/settings/reporting").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["enabled"], true);
+
+    // Seed a running state so the manual trigger takes the 409 path without
+    // starting a network report.
+    let seeded = serde_json::json!({
+        "enabled": true,
+        "running": true,
+        "last_result": "never",
+        "reported_domains": {"example.com": unix_time_ms()},
+        "reported_ndpi": {}
+    });
+    {
+        let mut inner = state.lock();
+        inner
+            .storage
+            .save_setting("recognition_reporting", &seeded.to_string(), unix_time_ms())
+            .unwrap();
+    }
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/internal/settings/reporting/run")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    let (status, body) = get_internal_json(&router, "/internal/settings/reporting").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["reported_domains"], 1);
+    assert_eq!(body["data"]["running"], true);
+}

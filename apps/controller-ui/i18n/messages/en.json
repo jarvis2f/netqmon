@@ -1105,7 +1105,25 @@
       "agentVersion": "Agent Version",
       "kernel": "Kernel Version",
       "notConnected": "Not connected",
-      "failed": "Failed to load diagnostics."
+      "failed": "Failed to load diagnostics.",
+      "recognitionReporting": {
+        "title": "Recognition gap reporting",
+        "description": "Only anonymous eTLD+1 domains and aggregate counts are reported. Off by default.",
+        "autoReport": "Automatic reporting",
+        "autoReportDescription": "Allow daily anonymous reports.",
+        "lastResult": "Last result",
+        "lastSuccess": "Last success",
+        "nextRun": "Next planned run",
+        "dedupEntries": "Deduplicated domains and applications",
+        "reportNow": "Report now",
+        "reporting": "Reporting…",
+        "reportError": "Reporting failed",
+        "never": "Never",
+        "sent": "Sent",
+        "empty": "Nothing to report",
+        "error": "Failed",
+        "disabled": "Disabled"
+      }
     },
     "networkDataplane": {
       "title": "Network & Dataplane",

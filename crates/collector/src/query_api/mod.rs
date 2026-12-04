@@ -92,6 +92,11 @@ pub(crate) fn router() -> Router<CollectorState> {
             get(get_retention).put(put_retention),
         )
         .route("/internal/settings/retention/run", post(run_retention))
+        .route(
+            "/internal/settings/reporting",
+            get(get_reporting).put(put_reporting),
+        )
+        .route("/internal/settings/reporting/run", post(post_reporting_run))
         .route("/internal/settings/rules/reload", post(reload_rules))
         .route("/internal/settings/diagnostics", get(diagnostics))
         .route("/internal/settings/geo", get(get_geo_settings))

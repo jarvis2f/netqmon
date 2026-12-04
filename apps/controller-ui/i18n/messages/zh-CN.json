@@ -1105,7 +1105,25 @@
       "agentVersion": "Agent 版本",
       "kernel": "内核版本",
       "notConnected": "未连接",
-      "failed": "加载系统诊断失败。"
+      "failed": "加载系统诊断失败。",
+      "recognitionReporting": {
+        "title": "未识别项上报",
+        "description": "仅匿名上报 eTLD+1 域名和汇总数量，默认关闭。",
+        "autoReport": "自动上报",
+        "autoReportDescription": "允许每日匿名上报。",
+        "lastResult": "上次结果",
+        "lastSuccess": "上次成功时间",
+        "nextRun": "下次计划时间",
+        "dedupEntries": "已去重的域名与应用",
+        "reportNow": "立即上报",
+        "reporting": "上报中…",
+        "reportError": "上报失败",
+        "never": "从未上报",
+        "sent": "已发送",
+        "empty": "无可上报内容",
+        "error": "失败",
+        "disabled": "已关闭"
+      }
     },
     "networkDataplane": {
       "title": "网络与数据面",
