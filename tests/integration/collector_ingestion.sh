@@ -43,6 +43,7 @@ for _ in $(seq 1 50); do
 done
 [[ -S "${classifier_socket}" ]] || { cat "${mock_log_file}"; exit 1; }
 
+NETQMON_UI_ADDR=off \
 NETQMON_STORAGE_BACKEND=local \
 NETQMON_FLOW_SAMPLE_MATCHING_ENABLED=true \
 NETQMON_COLLECTOR_MAC_DATASET_SOURCE_URL=http://127.0.0.1:1 \
@@ -131,6 +132,7 @@ gateway_count = connection.execute("SELECT COUNT(*) FROM gateways").fetchone()[0
 assert gateway_count == 1, gateway_count
 PY
 
+NETQMON_UI_ADDR=off \
 NETQMON_STORAGE_BACKEND=local \
 NETQMON_FLOW_SAMPLE_MATCHING_ENABLED=true \
 NETQMON_COLLECTOR_MAC_DATASET_SOURCE_URL=http://127.0.0.1:1 \
