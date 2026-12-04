@@ -284,7 +284,6 @@ pub(super) fn stage_session_part(
     }
     writer.close().map_err(parquet_write_error)?;
     file.sync_all()?;
-    drop(file);
 
     let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&temporary.parquet)?)
         .map_err(io::Error::other)?;
@@ -311,6 +310,10 @@ pub(super) fn stage_session_part(
 
     let (size_bytes, sha256) = fingerprint(&temporary.parquet)?;
     let (index_size_bytes, index_sha256) = fingerprint(&temporary.index)?;
+    // Both fingerprints have already streamed the staged files. Drop their
+    // page-cache residency only now, so hashing does not re-read from disk.
+    crate::page_cache::dontneed(&file);
+    drop(file);
 
     let dict_refs = compute_session_dict_refs(rows);
 

@@ -16,6 +16,7 @@ name = "oracle_equivalence"
 [dependencies]
 arrow-array = "60.2.0"
 fs2 = "0.4.3"
+libc = "0.2.189"
 hashlink = "0.12.1"
 netqmon-protocol = { path = "../protocol" }
 parquet = { version = "60.2.0", default-features = false, features = ["arrow", "zstd"] }

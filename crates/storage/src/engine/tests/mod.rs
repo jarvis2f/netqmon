@@ -254,3 +254,154 @@ mod crash_and_retention;
 mod insights_and_compaction;
 mod lifecycle_and_replay;
 mod session_pagination;
+
+fn comparable_record(engine: &TrafficEngine, record: &OwnedSessionRecord) -> serde_json::Value {
+    serde_json::json!({
+        "cursor": record_cursor(engine, record),
+        "fact": record.fact,
+        "attribution": record.attribution,
+        "path_type": record.path_type,
+        "nat": record.nat,
+        "source_segment": record.source_segment,
+        "destination_segment": record.destination_segment,
+    })
+}
+
+fn comparable_page(
+    engine: &TrafficEngine,
+    records: &[OwnedSessionRecord],
+) -> Vec<serde_json::Value> {
+    records
+        .iter()
+        .map(|record| comparable_record(engine, record))
+        .collect()
+}
+
+/// Cooled sessions must page identically to a hot-only reference: same
+/// records, same order, same cursor boundaries, same limit handling.
+#[test]
+fn cooled_session_pages_match_hot_reference_at_cursor_and_limit_boundaries() {
+    let (_hot_dir, mut hot) = setup();
+    let (_cold_dir, mut cold) = setup();
+    cold.set_test_hot_session_evict_enabled(true);
+
+    for n in 0..8u64 {
+        let at = BASE + (n / 2) * HOUR + n * 10;
+        let flow = FlowDelta {
+            client_port: 20_000 + u32::try_from(n).unwrap(),
+            upload_bytes: 100 + n,
+            ..traffic_flow(at, at + 100, FlowLifecycle::Ended)
+        };
+        let batch = TelemetryBatch {
+            gateway_id: "gateway".into(),
+            boot_id: "fixed".into(),
+            sequence: n + 1,
+            sent_at: at + 200,
+            flows: vec![flow],
+            ..TelemetryBatch::default()
+        };
+        hot.append_batch(&batch, &[], batch.sent_at).unwrap();
+        cold.append_batch(&batch, &[], batch.sent_at).unwrap();
+    }
+    cold.maintain_retention(BASE + 2 * HOUR, POLICY, 0).unwrap();
+    // Some sessions are still inside the cooling grace window; the page must
+    // merge hot and cold rows exactly like the reference engine.
+    assert!(cold.projection().unwrap().sessions.len() < 8);
+
+    let query_engine =
+        crate::query::QueryEngine::new(crate::query::QueryLimits::default()).unwrap();
+    let budget = query_engine.session_scan_budget();
+    let window = Some((0, u64::MAX));
+
+    let expected = hot.session_page(&budget, window, None, false, 100).unwrap();
+    assert_eq!(expected.len(), 8);
+    for limit in [0usize, 1, 3, 100] {
+        let hot_page = hot
+            .session_page(&budget, window, None, false, limit)
+            .unwrap();
+        let cold_page = cold
+            .session_page(&budget, window, None, false, limit)
+            .unwrap();
+        assert_eq!(
+            comparable_page(&cold, &cold_page),
+            comparable_page(&hot, &hot_page),
+            "limit={limit}"
+        );
+    }
+
+    let cursor = record_cursor(&hot, &expected[3]);
+    let hot_tail = hot
+        .session_page(&budget, window, Some((cursor.0, &cursor.1)), false, 100)
+        .unwrap();
+    let cold_tail = cold
+        .session_page(&budget, window, Some((cursor.0, &cursor.1)), false, 100)
+        .unwrap();
+    assert_eq!(
+        comparable_page(&cold, &cold_tail),
+        comparable_page(&hot, &hot_tail)
+    );
+    assert_eq!(hot_tail.len(), 4);
+
+    for limit in [1usize, 5] {
+        let hot_page = hot
+            .session_page(&budget, window, None, true, limit)
+            .unwrap();
+        let cold_page = cold
+            .session_page(&budget, window, None, true, limit)
+            .unwrap();
+        assert_eq!(
+            comparable_page(&cold, &cold_page),
+            comparable_page(&hot, &hot_page),
+            "descending limit={limit}"
+        );
+    }
+}
+
+/// A window that starts after cooling must return the same rows from both
+/// engines, including the boundary record at the window start.
+#[test]
+fn cooled_session_window_boundaries_match_hot_reference() {
+    let (_hot_dir, mut hot) = setup();
+    let (_cold_dir, mut cold) = setup();
+    cold.set_test_hot_session_evict_enabled(true);
+
+    for n in 0..6u64 {
+        let at = BASE + n * HOUR / 2;
+        let flow = FlowDelta {
+            client_port: 30_000 + u32::try_from(n).unwrap(),
+            ..traffic_flow(at, at + 100, FlowLifecycle::Ended)
+        };
+        let batch = TelemetryBatch {
+            gateway_id: "gateway".into(),
+            boot_id: "fixed".into(),
+            sequence: n + 1,
+            sent_at: at + 200,
+            flows: vec![flow],
+            ..TelemetryBatch::default()
+        };
+        hot.append_batch(&batch, &[], batch.sent_at).unwrap();
+        cold.append_batch(&batch, &[], batch.sent_at).unwrap();
+    }
+    cold.maintain_retention(BASE + 2 * HOUR, POLICY, 0).unwrap();
+
+    let query_engine =
+        crate::query::QueryEngine::new(crate::query::QueryLimits::default()).unwrap();
+    let budget = query_engine.session_scan_budget();
+    for (from, to) in [
+        (BASE, BASE + 2 * HOUR),
+        (BASE + HOUR / 2, BASE + 2 * HOUR),
+        (BASE + HOUR / 2 + 100, BASE + 3 * HOUR),
+    ] {
+        let hot_page = hot
+            .session_page(&budget, Some((from, to)), None, false, 100)
+            .unwrap();
+        let cold_page = cold
+            .session_page(&budget, Some((from, to)), None, false, 100)
+            .unwrap();
+        assert_eq!(
+            comparable_page(&cold, &cold_page),
+            comparable_page(&hot, &hot_page),
+            "window {from}..{to}"
+        );
+    }
+}

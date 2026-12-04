@@ -33,6 +33,7 @@ mod ingest;
 #[allow(dead_code)]
 mod journal;
 mod manifest;
+mod page_cache;
 pub mod query;
 mod seal;
 #[allow(dead_code)]

@@ -280,6 +280,324 @@ where
     }
 }
 
+/// Cold summary rows contributed by sessions that this checkpoint is evicting
+/// from the hot tier.
+///
+/// Overlaying them while serializing lets the checkpoint carry those rows
+/// without cloning the full cold indexes, which reach hundreds of thousands of
+/// entries in production. Overlay size is bounded by the number of excluded
+/// sessions, not by the size of the cold index.
+#[derive(Default)]
+pub(super) struct ColdOverlay {
+    pub(super) app: BTreeMap<SharedSessionId, AppClientLastSeen>,
+    pub(super) recognition: BTreeMap<SharedSessionId, ColdRecognitionData>,
+    pub(super) devices: BTreeMap<DeviceId, BTreeSet<u64>>,
+}
+
+impl ColdOverlay {
+    pub(super) fn from_sessions(
+        sessions: &HashMap<FlowSessionKey, Session>,
+        excluded: &HashSet<FlowSessionKey>,
+        day_from: i64,
+    ) -> Self {
+        let mut overlay = Self::default();
+        let day_from = day_from.max(0) as u64;
+        for key in excluded {
+            let Some(session) = sessions.get(key) else {
+                continue;
+            };
+            let Some(cursor_id) = session.cursor_id.as_ref() else {
+                continue;
+            };
+            let id = SharedSessionId::from_arc(Arc::clone(cursor_id));
+            if !session.has_traffic() {
+                continue;
+            }
+            if session.fact.device_id != DeviceId::UNIDENTIFIED {
+                overlay
+                    .devices
+                    .entry(session.fact.device_id)
+                    .or_default()
+                    .insert(session.fact.last_seen_at_ms);
+                if session.fact.last_seen_at_ms >= day_from {
+                    overlay.app.insert(
+                        id.clone(),
+                        SessionSummaryState::from_fact(&session.fact).into(),
+                    );
+                }
+            }
+            let (has_domain_application_evidence, has_ndpi_application_evidence, unmatched_ndpi) =
+                extract_recognition_evidence(&session.attribution.evidence_json);
+            overlay.recognition.insert(
+                id,
+                ColdRecognitionData {
+                    last_seen_at_ms: session.fact.last_seen_at_ms,
+                    application_id: session.fact.application_id,
+                    protocol_id: session.fact.protocol_id,
+                    domain_id: session.fact.domain_id,
+                    has_domain_application_evidence,
+                    has_ndpi_application_evidence,
+                    unmatched_ndpi,
+                },
+            );
+        }
+        overlay
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.app.is_empty() && self.recognition.is_empty() && self.devices.is_empty()
+    }
+}
+
+enum SummariesRef<'a> {
+    Plain(&'a SessionSummaries),
+    Overlay(SummariesView<'a>),
+}
+
+impl Serialize for SummariesRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Plain(summaries) => summaries.serialize(serializer),
+            Self::Overlay(view) => view.serialize(serializer),
+        }
+    }
+}
+
+/// Serializes `SessionSummaries` with `ColdOverlay` applied, without cloning
+/// the cold indexes. The emitted JSON has the same shape as the plain
+/// `Serialize` derive; arrays that back sets may be ordered differently and a
+/// checkpoint may retain up to `|excluded|` extra cold rows.
+pub(super) struct SummariesView<'a> {
+    base: &'a SessionSummaries,
+    overlay: &'a ColdOverlay,
+}
+
+impl Serialize for SummariesView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("SessionSummaries", 8)?;
+        state.serialize_field("app_org", &self.base.app_org)?;
+        state.serialize_field("dest_meta", &self.base.dest_meta)?;
+        state.serialize_field("org_stats", &self.base.org_stats)?;
+        state.serialize_field("proto_stats", &self.base.proto_stats)?;
+        state.serialize_field(
+            "device_last_traffic",
+            &DeviceLastTrafficView {
+                base: &self.base.device_last_traffic,
+                overlay: &self.overlay.devices,
+            },
+        )?;
+        state.serialize_field(
+            "app_clients",
+            &AppClientsView {
+                base: &self.base.app_clients,
+                overlay: &self.overlay.app,
+            },
+        )?;
+        state.serialize_field("app_classification", &self.base.app_classification)?;
+        state.serialize_field(
+            "recent_recognition",
+            &RecognitionView {
+                base: &self.base.recent_recognition,
+                overlay: &self.overlay.recognition,
+            },
+        )?;
+        state.end()
+    }
+}
+
+struct AppClientsView<'a> {
+    base: &'a AppClientSummary,
+    overlay: &'a BTreeMap<SharedSessionId, AppClientLastSeen>,
+}
+
+impl Serialize for AppClientsView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("AppClientSummary", 1)?;
+        if self.base.cold.is_none() && self.overlay.is_empty() {
+            state.serialize_field("cold", &Option::<ColdAppClientSummary>::None)?;
+        } else {
+            state.serialize_field(
+                "cold",
+                &ColdAppClientView {
+                    base: self.base.cold.as_ref(),
+                    overlay: self.overlay,
+                },
+            )?;
+        }
+        state.end()
+    }
+}
+
+struct ColdAppClientView<'a> {
+    base: Option<&'a ColdAppClientSummary>,
+    overlay: &'a BTreeMap<SharedSessionId, AppClientLastSeen>,
+}
+
+impl Serialize for ColdAppClientView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("ColdAppClientSummary", 1)?;
+        state.serialize_field(
+            "entries",
+            &AppEntriesView {
+                base: self.base,
+                overlay: self.overlay,
+            },
+        )?;
+        state.end()
+    }
+}
+
+enum AppEntry<'a> {
+    Base(&'a ColdAppClientLastSeen),
+    Overlay(ColdAppClientLastSeen),
+}
+
+impl Serialize for AppEntry<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Base(entry) => entry.serialize(serializer),
+            Self::Overlay(entry) => entry.serialize(serializer),
+        }
+    }
+}
+
+struct AppEntriesView<'a> {
+    base: Option<&'a ColdAppClientSummary>,
+    overlay: &'a BTreeMap<SharedSessionId, AppClientLastSeen>,
+}
+
+impl Serialize for AppEntriesView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let base = self
+            .base
+            .into_iter()
+            .flat_map(|cold| cold.entries.iter())
+            .filter(|entry| !self.overlay.contains_key(&entry.session_id))
+            .map(AppEntry::Base);
+        let overlay = self.overlay.iter().map(|(id, observation)| {
+            AppEntry::Overlay(ColdAppClientLastSeen {
+                observation: *observation,
+                session_id: id.clone(),
+            })
+        });
+        serializer.collect_seq(base.chain(overlay))
+    }
+}
+
+struct DeviceLastTrafficView<'a> {
+    base: &'a DeviceLastTrafficSummary,
+    overlay: &'a BTreeMap<DeviceId, BTreeSet<u64>>,
+}
+
+impl Serialize for DeviceLastTrafficView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("DeviceLastTrafficSummary", 1)?;
+        state.serialize_field(
+            "entries",
+            &DeviceEntriesView {
+                base: self.base,
+                overlay: self.overlay,
+            },
+        )?;
+        state.end()
+    }
+}
+
+struct DeviceEntriesView<'a> {
+    base: &'a DeviceLastTrafficSummary,
+    overlay: &'a BTreeMap<DeviceId, BTreeSet<u64>>,
+}
+
+impl Serialize for DeviceEntriesView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        for (device, timestamps) in &self.base.entries {
+            if let Some(extra) = self.overlay.get(device) {
+                let mut merged = timestamps.clone();
+                merged.extend(extra.iter().copied());
+                map.serialize_entry(device, &merged)?;
+            } else {
+                map.serialize_entry(device, timestamps)?;
+            }
+        }
+        for (device, timestamps) in self.overlay {
+            if !self.base.entries.contains_key(device) {
+                map.serialize_entry(device, timestamps)?;
+            }
+        }
+        map.end()
+    }
+}
+
+struct RecognitionView<'a> {
+    base: &'a RecentRecognitionSummary,
+    overlay: &'a BTreeMap<SharedSessionId, ColdRecognitionData>,
+}
+
+impl Serialize for RecognitionView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("RecentRecognitionSummary", 1)?;
+        if self.base.cold.is_none() && self.overlay.is_empty() {
+            state.serialize_field("cold", &Option::<ColdRecognitionSummary>::None)?;
+        } else {
+            state.serialize_field(
+                "cold",
+                &ColdRecognitionView {
+                    base: self.base.cold.as_ref(),
+                    overlay: self.overlay,
+                },
+            )?;
+        }
+        state.end()
+    }
+}
+
+struct ColdRecognitionView<'a> {
+    base: Option<&'a ColdRecognitionSummary>,
+    overlay: &'a BTreeMap<SharedSessionId, ColdRecognitionData>,
+}
+
+impl Serialize for ColdRecognitionView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("ColdRecognitionSummary", 2)?;
+        state.serialize_field(
+            "entries",
+            &RecognitionEntriesView {
+                base: self.base.map(|cold| &cold.entries),
+                overlay: self.overlay,
+            },
+        )?;
+        let coverage = self.base.map_or(Some(0), |cold| cold.coverage_from);
+        state.serialize_field("coverage_from", &coverage)?;
+        state.end()
+    }
+}
+
+struct RecognitionEntriesView<'a> {
+    base: Option<&'a HashMap<SharedSessionId, ColdRecognitionData>>,
+    overlay: &'a BTreeMap<SharedSessionId, ColdRecognitionData>,
+}
+
+impl Serialize for RecognitionEntriesView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let base = self
+            .base
+            .into_iter()
+            .flat_map(|entries| entries.iter())
+            .filter(|(id, _)| !self.overlay.contains_key(*id))
+            .map(|(id, data)| (id.as_str(), data));
+        let overlay = self.overlay.iter().map(|(id, data)| (id.as_str(), data));
+        serializer.collect_map(base.chain(overlay))
+    }
+}
+
 impl Projection {
     #[cfg(test)]
     pub(super) fn save(
@@ -348,19 +666,24 @@ impl Projection {
                     }),
                 )))?;
                 seq.serialize_element(&self.insights)?;
-                let mut evicted_summaries;
-                let summaries = if excluded_sessions.is_empty() {
-                    &self.summaries
+                let overlay = if excluded_sessions.is_empty() {
+                    ColdOverlay::default()
                 } else {
-                    evicted_summaries = self.summaries.clone();
-                    for key in excluded_sessions {
-                        if let Some(session) = self.sessions.get(key) {
-                            evicted_summaries.record_cold_session(session, min_minute_start_ms);
-                        }
-                    }
-                    &evicted_summaries
+                    ColdOverlay::from_sessions(
+                        &self.sessions,
+                        excluded_sessions,
+                        min_minute_start_ms,
+                    )
                 };
-                seq.serialize_element(summaries)?;
+                let summaries = if overlay.is_empty() {
+                    SummariesRef::Plain(&self.summaries)
+                } else {
+                    SummariesRef::Overlay(SummariesView {
+                        base: &self.summaries,
+                        overlay: &overlay,
+                    })
+                };
+                seq.serialize_element(&summaries)?;
                 seq.end()?;
                 buffered.flush()?;
                 buffered
@@ -1650,5 +1973,154 @@ impl<'de> serde::de::Visitor<'de> for ProjectionRestoreVisitor<'_> {
             return Err(A::Error::custom("unexpected trailing element"));
         }
         Ok(projection)
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    fn observation(last_seen_at_ms: u64, device_id: u64) -> AppClientLastSeen {
+        AppClientLastSeen {
+            last_seen_at_ms,
+            application_id: ApplicationId(7),
+            protocol_id: ProtocolId(6),
+            client_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            device_id: DeviceId(device_id),
+        }
+    }
+
+    fn recognition(last_seen_at_ms: u64) -> ColdRecognitionData {
+        ColdRecognitionData {
+            last_seen_at_ms,
+            application_id: ApplicationId(7),
+            protocol_id: ProtocolId(6),
+            domain_id: DomainId(3),
+            has_domain_application_evidence: true,
+            has_ndpi_application_evidence: false,
+            unmatched_ndpi: Vec::new(),
+        }
+    }
+
+    fn seeded_base() -> SessionSummaries {
+        let mut base = SessionSummaries::default();
+        base.app_clients.add_cold("s-old", observation(1_000, 1), 0);
+        base.app_clients
+            .add_cold("s-shared", observation(2_000, 1), 0);
+        base.recent_recognition
+            .add_cold("s-old", recognition(1_000));
+        base.recent_recognition
+            .add_cold("s-shared", recognition(2_000));
+        base.device_last_traffic.record(DeviceId(1), 1_000);
+        base.device_last_traffic.record(DeviceId(1), 2_000);
+        base
+    }
+
+    fn overlay_fixture() -> ColdOverlay {
+        let mut overlay = ColdOverlay::default();
+        overlay
+            .app
+            .insert(SharedSessionId::new("s-new"), observation(3_000, 2));
+        overlay
+            .app
+            .insert(SharedSessionId::new("s-shared"), observation(3_500, 2));
+        overlay
+            .recognition
+            .insert(SharedSessionId::new("s-new"), recognition(3_000));
+        overlay
+            .recognition
+            .insert(SharedSessionId::new("s-shared"), recognition(3_500));
+        overlay
+            .devices
+            .entry(DeviceId(1))
+            .or_default()
+            .insert(3_000);
+        overlay
+            .devices
+            .entry(DeviceId(2))
+            .or_default()
+            .insert(3_500);
+        overlay
+    }
+
+    #[test]
+    fn empty_overlay_serializes_like_plain_summaries() {
+        let base = seeded_base();
+        let empty = ColdOverlay::default();
+        let plain = serde_json::to_vec(&base).unwrap();
+        let view = serde_json::to_vec(&SummariesView {
+            base: &base,
+            overlay: &empty,
+        })
+        .unwrap();
+        assert_eq!(plain, view);
+    }
+
+    #[test]
+    fn overlay_serialization_matches_applied_clone() {
+        let base = seeded_base();
+        let overlay = overlay_fixture();
+
+        let mut expected = base.clone();
+        for (id, obs) in &overlay.app {
+            expected.app_clients.add_cold(id.as_str(), *obs, 0);
+        }
+        for (id, data) in &overlay.recognition {
+            expected
+                .recent_recognition
+                .add_cold(id.as_str(), data.clone());
+        }
+        for (device, timestamps) in &overlay.devices {
+            for ts in timestamps {
+                expected.device_last_traffic.record(*device, *ts);
+            }
+        }
+
+        let bytes = serde_json::to_vec(&SummariesView {
+            base: &base,
+            overlay: &overlay,
+        })
+        .unwrap();
+        let mut got: SessionSummaries = serde_json::from_slice(&bytes).unwrap();
+        got.rebuild_orders();
+
+        let got_app = got.app_clients.cold.as_ref().expect("cold app summary");
+        let want_app = expected.app_clients.cold.as_ref().unwrap();
+        assert_eq!(got_app.entries, want_app.entries);
+        assert_eq!(got_app.by_session, want_app.by_session);
+
+        let got_rec = got
+            .recent_recognition
+            .cold
+            .as_ref()
+            .expect("cold recognition summary");
+        let want_rec = expected.recent_recognition.cold.as_ref().unwrap();
+        assert_eq!(got_rec.entries, want_rec.entries);
+        assert_eq!(got_rec.coverage_from, want_rec.coverage_from);
+
+        assert_eq!(
+            got.device_last_traffic.entries,
+            expected.device_last_traffic.entries
+        );
+    }
+
+    #[test]
+    fn overlay_handles_absent_base_cold_indexes() {
+        let base = SessionSummaries::default();
+        let overlay = overlay_fixture();
+        let bytes = serde_json::to_vec(&SummariesView {
+            base: &base,
+            overlay: &overlay,
+        })
+        .unwrap();
+        let mut got: SessionSummaries = serde_json::from_slice(&bytes).unwrap();
+        got.rebuild_orders();
+
+        let app = got.app_clients.cold.expect("cold app summary");
+        assert_eq!(app.entries.len(), 2);
+        assert_eq!(app.by_session.len(), 2);
+        let recognition = got.recent_recognition.cold.expect("cold recognition");
+        assert_eq!(recognition.entries.len(), 2);
+        assert_eq!(recognition.coverage_from, Some(0));
     }
 }

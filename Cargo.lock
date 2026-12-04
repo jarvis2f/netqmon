@@ -1709,6 +1709,7 @@ dependencies = [
  "arrow-schema",
  "fs2",
  "hashlink",
+ "libc",
  "netqmon-protocol",
  "parquet",
  "rusqlite",

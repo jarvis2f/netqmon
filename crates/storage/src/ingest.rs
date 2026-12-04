@@ -649,6 +649,7 @@ pub(crate) fn publish_file(
     write(&mut writer)?;
     writer.flush()?;
     file.sync_all()?;
+    crate::page_cache::dontneed(&file);
     fs::rename(temp, dir.join(name))?;
     File::open(dir)?.sync_all()
 }
