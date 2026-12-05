@@ -366,8 +366,14 @@ async fn update(
     } else {
         format!("{}{}", config.api_url, manifest.download_url)
     };
+    let client_version = env!("CARGO_PKG_VERSION");
     let mut response = client
         .get(download_url)
+        .header(
+            reqwest::header::USER_AGENT,
+            format!("NetQmon-Classifier-Manager/{client_version}"),
+        )
+        .header("X-NetQmon-Version", client_version)
         .send()
         .await
         .map_err(display)?
