@@ -529,6 +529,7 @@ impl Archive {
         manifest::commit_cached(&self.dir, &manifest, &self.verified_cache)
     }
 
+    #[cfg(test)]
     pub(crate) fn compact(&self) -> io::Result<bool> {
         self.compact_with(|_| Ok(()))
     }

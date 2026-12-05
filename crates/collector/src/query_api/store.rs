@@ -14,8 +14,8 @@ use netqmon_storage::engine::{
 };
 use netqmon_storage::query::{
     Dimension, FactKey, FactRow, MAX_PAGE_END, QueryEngine, QueryError, QueryLimits, QueryPlan,
-    QueryPruning, RollupPage, RollupProjection, RollupResult, RollupRow, SessionScanBudget, Tier,
-    TimeWindow, chart_bucket_ms, lock_for_query,
+    QueryPruning, RollupPage, RollupProjection, RollupResult, RollupRow, Tier, TimeWindow,
+    chart_bucket_ms, lock_for_query,
 };
 
 use super::*;
@@ -35,10 +35,6 @@ pub(crate) struct StoreQueries {
 }
 
 impl StoreQueries {
-    pub(crate) fn session_scan_budget(&self) -> SessionScanBudget {
-        self.engine.session_scan_budget()
-    }
-
     pub(crate) fn open(dir: &Path) -> Result<Self, QueryError> {
         Ok(Self {
             backend: TrafficEngine::open(dir)?,
