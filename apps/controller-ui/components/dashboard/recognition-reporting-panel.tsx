@@ -1,5 +1,6 @@
 "use client";
 
+import { Send } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslations } from "use-intl";
 import { Button } from "@/components/ui/button";
@@ -7,6 +8,7 @@ import {
   Card,
   CardContent,
   CardDescription,
+  CardFooter,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
@@ -97,52 +99,92 @@ export function RecognitionReportingPanel() {
       setBusy(false);
     }
   };
+
+  const metrics = [
+    {
+      label: t("lastResult"),
+      value: status?.running
+        ? t("reporting")
+        : t(status?.last_result ?? "never"),
+    },
+    {
+      label: t("lastSuccess"),
+      value: status?.last_success_at
+        ? new Date(status.last_success_at).toLocaleString()
+        : "—",
+    },
+    {
+      label: t("nextRun"),
+      value: status?.next_run_at
+        ? new Date(status.next_run_at).toLocaleString()
+        : "—",
+    },
+    {
+      label: t("dedupEntries"),
+      value: (status?.reported_domains ?? 0) + (status?.reported_ndpi ?? 0),
+    },
+  ];
+
   return (
     <Card>
       <CardHeader>
-        <CardTitle>{t("title")}</CardTitle>
-        <CardDescription>{t("description")}</CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <span className="shrink-0 rounded-md bg-accent-soft p-1.5 text-accent">
+            <Send aria-hidden="true" className="size-4" />
+          </span>
           <div>
-            <div>{t("autoReport")}</div>
-            <div className="text-xs text-foreground-muted">
-              {t("autoReportDescription")}
+            <CardTitle>{t("title")}</CardTitle>
+            <CardDescription>{t("description")}</CardDescription>
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-2">
+        <dl className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+          {metrics.map(({ label, value }) => (
+            <div
+              key={label}
+              className="min-w-0 rounded-lg border border-border bg-surface-subtle px-3 py-2"
+            >
+              <dt className="text-xs text-foreground-muted">{label}</dt>
+              <dd className="mt-0.5 text-sm font-medium tabular-nums">
+                {value}
+              </dd>
             </div>
+          ))}
+        </dl>
+        {status?.last_error && (
+          <p className="wrap-anywhere text-xs text-destructive">
+            {status.last_error}
+          </p>
+        )}
+      </CardContent>
+      <CardFooter className="flex-col items-stretch gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <div className="text-sm font-medium">{t("autoReport")}</div>
+            <p className="text-xs text-foreground-muted">
+              {t("autoReportDescription")}
+            </p>
           </div>
           <Switch
             aria-label={t("autoReport")}
+            className="shrink-0"
             checked={status?.enabled ?? false}
             disabled={!status}
             onCheckedChange={toggle}
           />
         </div>
-        <div className="text-xs text-foreground-secondary">
-          {status?.running
-            ? t("reporting")
-            : `${t("lastResult")}: ${t(status?.last_result ?? "never")}`}
-          <br />
-          {t("lastSuccess")}:{" "}
-          {status?.last_success_at
-            ? new Date(status.last_success_at).toLocaleString()
-            : "—"}
-          <br />
-          {t("nextRun")}:{" "}
-          {status?.next_run_at
-            ? new Date(status.next_run_at).toLocaleString()
-            : "—"}
-          <br />
-          {t("dedupEntries")}:{" "}
-          {(status?.reported_domains ?? 0) + (status?.reported_ndpi ?? 0)}
-        </div>
-        {status?.last_error && (
-          <div className="text-destructive text-xs">{status.last_error}</div>
-        )}
-        <Button onClick={run} disabled={busy || !status || status.running}>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="shrink-0 self-start sm:self-auto"
+          onClick={run}
+          disabled={busy || !status || status.running}
+        >
           {busy ? t("reporting") : t("reportNow")}
         </Button>
-      </CardContent>
+      </CardFooter>
     </Card>
   );
 }
