@@ -154,6 +154,7 @@ Privacy:
 
 - Off by default; enable it under **Settings → Diagnostics → Recognition gap reporting**.
 - Only registrable domains (eTLD+1) and nDPI application names are sent, together with aggregate flow counts and version/window metadata.
+- Domain reporting excludes names with suffixes absent from the Public Suffix List, such as `.local`, `.lan`, and `.internal`, as well as names under `.arpa` such as `home.arpa`.
 - No MAC addresses, IP addresses, hostnames, full URLs, or payload contents are collected or uploaded.
 - Domains reported within the last 7 days are skipped for automatic runs; manual runs can bypass this filter.
 - The report payload is capped at 20 domains and 20 applications per submission.
