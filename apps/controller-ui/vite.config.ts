@@ -20,7 +20,8 @@ export default defineConfig({
     proxy: {
       "/api": {
         target: proxyTarget,
-        changeOrigin: true,
+        // The collector checks the browser's Origin against the original Host.
+        changeOrigin: false,
         ws: false,
       },
     },
