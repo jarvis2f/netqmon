@@ -276,9 +276,9 @@ impl TrafficEngine {
                 .is_some_and(|snap| layout.day_from() > snap.manifest.state.retained_from_ms);
             // Policy-flow removals are made durable by the dictionary tombstone
             // sidecar, so eviction alone no longer needs a full journal rotation.
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             let force_rotate = std::mem::take(&mut self.test_force_rotate_once);
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "test-support")))]
             let force_rotate = false;
             let rotate_needed =
                 self.pending_retention_rotate || self.ingest.needs_rotation() || force_rotate;

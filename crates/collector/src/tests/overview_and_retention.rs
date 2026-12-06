@@ -1455,7 +1455,7 @@ async fn put_retention_post_commit_faults_preserve_sqlite_and_retry_in_same_proc
         let cache_gen_before = state.summary_pages.generation();
 
         let blocker = {
-            let queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
+            let mut queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
             match kind {
                 FaultKind::TrafficCheckpoint => {
                     let next_gen = queries.backend.test_next_archive_generation().unwrap();
@@ -1466,6 +1466,9 @@ async fn put_retention_post_commit_faults_preserve_sqlite_and_retry_in_same_proc
                 }
                 FaultKind::Rotate => {
                     let next_seq = queries.backend.test_next_ingest_seq();
+                    // Eviction no longer rewrites the dictionary base, so ask the
+                    // engine to rotate explicitly before injecting the fault.
+                    queries.backend.test_force_rotate_once();
                     queries
                         .backend
                         .test_ingest_dir()

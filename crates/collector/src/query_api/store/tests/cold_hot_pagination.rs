@@ -1233,7 +1233,9 @@ async fn diagnostics_deduplicates_multi_delta_hot_cold_overlap_and_cow_shadowed_
     );
     let groups = reopened
         .recognition_session_groups(netqmon_storage::query::TimeWindow {
-            from_ms: (now - DAY) as i64,
+            // Shrinking to one day moved the retention watermark to `t_cross`;
+            // a window that starts earlier reports truncated coverage.
+            from_ms: i64::try_from(t_cross).unwrap(),
             to_ms: (now + 1) as i64,
         })
         .unwrap();

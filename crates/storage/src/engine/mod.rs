@@ -233,7 +233,7 @@ pub struct TrafficEngine {
     test_budgets: Option<(u64, u64, u64)>,
     #[cfg(test)]
     test_cold_contrib_enabled: Option<bool>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     test_force_rotate_once: bool,
     #[cfg(test)]
     test_hot_session_evict_enabled: Option<bool>,
@@ -573,7 +573,7 @@ impl TrafficEngine {
             test_budgets: None,
             #[cfg(test)]
             test_cold_contrib_enabled: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             test_force_rotate_once: false,
             #[cfg(test)]
             test_hot_session_evict_enabled: None,
@@ -1931,8 +1931,9 @@ impl TrafficEngine {
         self.test_cold_contrib_enabled = Some(enabled);
     }
 
-    #[cfg(test)]
-    fn test_force_rotate_once(&mut self) {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn test_force_rotate_once(&mut self) {
         self.test_force_rotate_once = true;
     }
 
