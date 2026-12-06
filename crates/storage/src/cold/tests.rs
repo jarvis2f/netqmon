@@ -96,6 +96,7 @@ fn manifest_cache_reuses_parsed_data_without_reusing_the_file_pin() {
         Default::default(),
     );
     store.commit_cas(None, &first, false).unwrap();
+    assert_eq!(store.generation_hint(), Some(1));
 
     let pin = store.pin_for_query().unwrap().unwrap();
     let same = store.pin_for_query().unwrap().unwrap();
@@ -113,8 +114,14 @@ fn manifest_cache_reuses_parsed_data_without_reusing_the_file_pin() {
         store.commit_cas(Some(1), &second, true).unwrap_err().kind(),
         ErrorKind::WouldBlock
     );
+    assert_eq!(
+        store.generation_hint(),
+        Some(1),
+        "a failed commit must not advance the hint"
+    );
     drop(pin);
     store.commit_cas(Some(1), &second, true).unwrap();
+    assert_eq!(store.generation_hint(), Some(2));
     assert_eq!(store.pin_for_query().unwrap().unwrap().generation(), 2);
     store.reclaim(1, &[]).unwrap();
     assert!(!store.directory().join("manifest-1.json").exists());
@@ -1126,4 +1133,39 @@ fn cidx_handles_session_spanning_row_group_boundary() {
 
     let pulled = archive.pull_session_contributions(sid, None).unwrap();
     assert_eq!(pulled.len(), 16_400);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_directory_sync_invalidates_the_generation_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = ColdManifestStore::<ContribArchiveState>::open(dir.path()).unwrap();
+    let first = ColdManifest::new(
+        1,
+        1,
+        vec![],
+        ContribArchiveState::default(),
+        Default::default(),
+    );
+    store.commit_cas(None, &first, false).unwrap();
+    assert_eq!(store.generation_hint(), Some(1));
+
+    store.set_fail_directory_sync(true);
+    let second = ColdManifest::new(
+        2,
+        1,
+        vec![],
+        ContribArchiveState::default(),
+        Default::default(),
+    );
+    assert!(store.commit_cas(Some(1), &second, false).is_err());
+    // The rename made generation 2 visible; the hint must stop serving the
+    // old generation to fast-path cache hits.
+    assert_eq!(store.generation_hint(), None);
+    let pin = store.pin_for_query().unwrap().unwrap();
+    assert_eq!(pin.generation(), 2);
+    drop(pin);
+    store.refresh_generation_hint(2);
+    assert_eq!(store.generation_hint(), Some(2));
+    store.set_fail_directory_sync(false);
 }

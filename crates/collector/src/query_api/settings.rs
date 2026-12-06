@@ -181,15 +181,22 @@ pub(crate) async fn run_retention(State(state): State<CollectorState>) -> Respon
     let task_state = state.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _retention_guard = retention_guard;
-        task_state.run_maintenance_locked(true, now_ms())
+        let now = now_ms();
+        task_state.run_maintenance_locked(true, now)?;
+        // The manual endpoint keeps its historical DNS behavior: run one
+        // bounded batch under the same lock and report the remaining backlog.
+        task_state.prune_expired_dns(now, crate::dns_prune_batch_rows())
     })
     .await;
     match result {
-        Ok(Ok(complete)) => {
+        Ok(Ok((deleted, complete))) => {
             if !complete {
                 crate::schedule_retention_continuation(state, true);
             }
-            api_ok(json!({ "status": if complete { "completed" } else { "in_progress" } }))
+            api_ok(json!({
+                "status": if complete { "completed" } else { "in_progress" },
+                "dns_deleted": deleted,
+            }))
         }
         Ok(Err(error)) => storage_error(error),
         Err(error) => {

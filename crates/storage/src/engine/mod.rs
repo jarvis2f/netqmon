@@ -79,6 +79,17 @@ pub use types::{
 
 const FIRST_SEQ: u64 = 0;
 const PROJECTION_VERSION: u32 = 5;
+
+/// Minimum interval between projection checkpoints. Zero keeps the historical
+/// every-maintenance checkpoint. Long intervals reduce serialization churn;
+/// the ingest journal still covers the uncheckpointed tail for recovery.
+fn projection_checkpoint_interval_ms() -> u64 {
+    std::env::var("NETQMON_PROJECTION_CHECKPOINT_INTERVAL_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
 const DEFAULT_CONTRIBUTION_LIMIT: usize = 4096;
 const CONTRIBUTION_COOLING_WINDOW_MS: i64 = crate::aggregate::ATTRIBUTION_WINDOW_MS;
 
@@ -212,6 +223,25 @@ fn contribution_limit(
     Ok(limit)
 }
 
+/// Bounded cold app-client cache derived from one session-archive generation.
+/// `entries` holds at most `MAX_COLD_APP_CLIENT_LAST_SEEN` fixed-size
+/// observations (~13 MiB), not a per-session heap index.
+#[derive(Clone, Copy, Debug)]
+struct CachedAppClient {
+    observation: AppClientLastSeen,
+    /// 64-bit hash of the session ID. Used only to shadow sessions that are
+    /// currently hot; collisions are astronomically unlikely and cannot affect
+    /// the observation fields.
+    id_hash: u64,
+}
+
+struct AppClientColdCache {
+    generation: u64,
+    day_from: i64,
+    retained_from: i64,
+    entries: std::sync::Arc<Vec<CachedAppClient>>,
+}
+
 pub struct TrafficEngine {
     ingest: DurabilityPipeline,
     archive: Archive,
@@ -228,6 +258,12 @@ pub struct TrafficEngine {
     pending_retention_session_recovery: bool,
     retention_continuation_policy: Option<[u32; 4]>,
     last_retention_post_commit_failure: bool,
+    app_client_cold: std::sync::Mutex<Option<AppClientColdCache>>,
+    app_client_build: std::sync::Mutex<()>,
+    pending_app_client_observations: Vec<CachedAppClient>,
+    last_projection_checkpoint_ms: Option<u64>,
+    #[cfg(test)]
+    app_client_rebuilds: std::sync::atomic::AtomicU64,
     _writer: File,
     #[cfg(any(test, feature = "test-support"))]
     test_budgets: Option<(u64, u64, u64)>,
@@ -242,6 +278,45 @@ pub struct TrafficEngine {
 }
 
 impl TrafficEngine {
+    /// Ingest dictionary and cold app-client cache composition for the
+    /// periodic memory log: `((entries, value_bytes, policy_flows, tombstones),
+    /// (cache_entries, cache_bytes))`.
+    pub fn memory_composition(&self) -> ((usize, u64, usize, usize), (usize, u64)) {
+        let dictionary = self.ingest.dictionary_stats();
+        let cache = self
+            .app_client_cold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or((0, 0), |cache| {
+                let entries = cache.entries.len();
+                (
+                    entries,
+                    (entries.saturating_mul(std::mem::size_of::<CachedAppClient>())) as u64,
+                )
+            });
+        (dictionary, cache)
+    }
+
+    /// In-memory minute aggregate composition: `(fact_count,
+    /// dirty_bucket_count, oldest_dirty_bucket_ms, newest_dirty_bucket_ms)`.
+    /// The aggregate holds every fact in the hot minute window, so this is the
+    /// dominant data-driven resident structure for a busy controller.
+    #[must_use]
+    pub fn aggregate_composition(&self) -> (usize, usize, Option<i64>, Option<i64>) {
+        let Ok(projection) = self.projection() else {
+            return (0, 0, None, None);
+        };
+        let aggregate = &projection.traffic.aggregate;
+        let dirty = aggregate.dirty_buckets();
+        (
+            aggregate.fact_count(),
+            dirty.len(),
+            dirty.first().copied(),
+            dirty.last().copied(),
+        )
+    }
+
     /// Return the earliest recorded event for a protocol dictionary ID.
     pub fn insight_protocol_first_seen(&self, protocol: u32) -> Option<u64> {
         self.projection()
@@ -568,6 +643,12 @@ impl TrafficEngine {
             pending_retention_session_recovery: false,
             retention_continuation_policy: None,
             last_retention_post_commit_failure: false,
+            app_client_cold: std::sync::Mutex::new(None),
+            app_client_build: std::sync::Mutex::new(()),
+            pending_app_client_observations: Vec::new(),
+            last_projection_checkpoint_ms: None,
+            #[cfg(test)]
+            app_client_rebuilds: std::sync::atomic::AtomicU64::new(0),
             _writer: writer,
             #[cfg(any(test, feature = "test-support"))]
             test_budgets: None,
@@ -1264,6 +1345,12 @@ impl TrafficEngine {
     /// Returns an error if recovery is required.
     pub fn flush(&self) -> io::Result<()> {
         self.projection().map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(super) fn app_client_rebuild_count(&self) -> u64 {
+        self.app_client_rebuilds
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn projection(&self) -> io::Result<&Projection> {

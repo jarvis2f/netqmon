@@ -330,7 +330,9 @@ fn parse_insight_window(
             &error.body_text(),
         ))
     })?;
-    let to = query.to.unwrap_or_else(now_ms);
+    // Default windows are minute-aligned so repeated dashboard polls can hit
+    // the 30-second insights cache instead of recomputing a new exact-now key.
+    let to = query.to.unwrap_or_else(|| now_ms() / 60_000 * 60_000);
     let from = query
         .from
         .unwrap_or_else(|| to.saturating_sub(DEFAULT_INSIGHT_WINDOW_MS));

@@ -100,6 +100,20 @@ pub(crate) struct ColdSessionRow {
     pub dropped_contributions: u64,
 }
 
+/// Minimal projection of a cold session used by app-client queries. Keeping
+/// this separate avoids decoding the full 40-column row for a distinct-client
+/// count.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ColdAppClientRow<'a> {
+    pub session_id: &'a str,
+    pub last_seen_at_ms: i64,
+    pub application_id: u64,
+    pub protocol_id: u64,
+    pub device_id: u64,
+    pub ip_version: u8,
+    pub client_ip: &'a [u8],
+}
+
 impl ColdSessionRow {
     pub(crate) fn from_record(
         session_id: String,
@@ -495,6 +509,15 @@ pub(crate) struct SessionArchive {
 }
 
 impl SessionArchive {
+    /// Newest published generation without scanning the archive directory.
+    pub(crate) fn generation_hint(&self) -> Option<u64> {
+        self.store.generation_hint()
+    }
+
+    pub(crate) fn refresh_generation_hint(&self, generation: u64) {
+        self.store.refresh_generation_hint(generation);
+    }
+
     pub(crate) fn open(
         root: &Path,
     ) -> io::Result<(Self, Option<ColdManifest<SessionArchiveState>>)> {
@@ -1453,6 +1476,52 @@ impl SessionArchive {
             return Ok(SessionScanStats::default());
         };
         Self::visit_window_in_snapshot(self.directory(), &self.store, &snapshot, query, visit)
+    }
+
+    /// Visit visible cold sessions in `[from_ms, to_ms)` with only the
+    /// app-client projection. Sessions currently live in the hot tier are
+    /// shadowed, matching the archive's visibility rules. Rows are delivered in
+    /// manifest order; the caller must not depend on ordering.
+    pub(crate) fn visit_app_clients(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        hot_ids: &HashSet<&str>,
+        visit: &mut impl FnMut(&ColdAppClientRow<'_>) -> io::Result<()>,
+    ) -> io::Result<(u64, i64)> {
+        let Some(snapshot) = self.store.pin_for_query()? else {
+            return Ok((0, 0));
+        };
+        let manifest = &snapshot.manifest;
+        let generation = manifest.generation;
+        let retained_from = manifest.state.sessions_retained_from_ms;
+        let from = from_ms.max(retained_from);
+        if from >= to_ms {
+            return Ok((generation, retained_from));
+        }
+        for entry in &manifest.entries {
+            let (min_ls, max_ls) = entry.time_bounds();
+            if max_ls < from || min_ls >= to_ms {
+                continue;
+            }
+            self.store.verify_entry_cached(entry)?;
+            let path = self.directory().join(&entry.filename);
+            read_pruned_app_client_rows(&path, from, to_ms, &mut |row| {
+                if hot_ids.contains(row.session_id)
+                    || manifest
+                        .superseded_sessions
+                        .get(row.session_id)
+                        .is_some_and(|&min_seq| entry.seq < min_seq)
+                {
+                    return Ok(());
+                }
+                visit(row)
+            })
+            .inspect_err(|_| {
+                let _ = self.store.invalidate_and_verify(entry);
+            })?;
+        }
+        Ok((generation, retained_from))
     }
 
     fn visit_window_in_snapshot(

@@ -369,7 +369,9 @@ fn dns_retention_slice_does_not_repeat_traffic_maintenance() {
             .unwrap();
     }
 
-    assert!(state.prune_expired_dns(START + 2_000).unwrap());
+    let (deleted, complete) = state.prune_expired_dns(START + 2_000, 500).unwrap();
+    assert_eq!(deleted, 1);
+    assert!(complete);
     assert_eq!(state.summary_pages.generation(), cache_generation);
     let count: i64 = state
         .lock()

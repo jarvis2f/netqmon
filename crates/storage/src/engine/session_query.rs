@@ -1321,8 +1321,9 @@ impl TrafficEngine {
     }
 
     /// Count distinct identified client IPs per application using current session
-    /// last-seen timestamps in the optional half-open window. The cold index
-    /// retains up to the most recent 262,144 session observations.
+    /// last-seen timestamps in the optional half-open window. Cold observations
+    /// are read from the session archive with a bounded, generation-keyed cache
+    /// that retains the most recent 262,144 observations.
     ///
     /// # Errors
     /// Returns an error if recovery is required.
@@ -1331,12 +1332,13 @@ impl TrafficEngine {
         window: Option<TimeWindow>,
     ) -> io::Result<HashMap<ApplicationId, u64>> {
         let mut clients = HashMap::<ApplicationId, HashSet<IpAddr>>::new();
-        for entry in self.app_client_last_seen(window)? {
+        self.visit_app_client_last_seen(window, &mut |entry| {
             clients
                 .entry(entry.application_id)
                 .or_default()
                 .insert(entry.client_ip);
-        }
+            Ok::<(), io::Error>(())
+        })?;
         Ok(clients
             .into_iter()
             .map(|(app, ips)| (app, ips.len() as u64))
@@ -1352,11 +1354,13 @@ impl TrafficEngine {
         application: ApplicationId,
         window: Option<TimeWindow>,
     ) -> io::Result<u64> {
-        let clients: HashSet<_> = self
-            .app_client_last_seen(window)?
-            .filter(|entry| entry.application_id == application)
-            .map(|entry| entry.client_ip)
-            .collect();
+        let mut clients = HashSet::new();
+        self.visit_app_client_last_seen(window, &mut |entry| {
+            if entry.application_id == application {
+                clients.insert(entry.client_ip);
+            }
+            Ok::<(), io::Error>(())
+        })?;
         Ok(clients.len() as u64)
     }
 
@@ -1371,21 +1375,244 @@ impl TrafficEngine {
         window: Option<TimeWindow>,
         mut visit: impl FnMut(ApplicationId, ProtocolId, DeviceId) -> Result<(), E>,
     ) -> Result<(), E> {
-        for entry in self.app_client_last_seen(window)? {
-            visit(entry.application_id, entry.protocol_id, entry.device_id)?;
+        self.visit_app_client_last_seen(window, &mut |entry| {
+            visit(entry.application_id, entry.protocol_id, entry.device_id)
+        })
+    }
+
+    fn visit_app_client_last_seen<E: From<io::Error>>(
+        &self,
+        window: Option<TimeWindow>,
+        visit: &mut impl FnMut(&AppClientLastSeen) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let projection = self.projection().map_err(E::from)?;
+        let day_from = projection.traffic.layout.day_from();
+        for entry in projection.summaries.app_clients.entries(window, day_from) {
+            visit(entry)?;
+        }
+        let cold = self.app_client_cold().map_err(E::from)?;
+        // The archive-derived cache includes observations that may since have
+        // been recalled into the hot tier. Shadow those by session-ID hash
+        // instead of rebuilding the whole cache on every visibility change.
+        let hot_hashes: HashSet<u64> = projection
+            .sessions
+            .values()
+            .filter(|session| session.has_traffic())
+            .filter_map(|session| session.cursor_id.as_deref())
+            .map(|id| crate::cold::xxh3::xxh3_64(id.as_bytes()))
+            .collect();
+        let from = window.map_or(0, |w| w.from_ms).max(day_from).max(0) as u64;
+        let to = window.map(|w| (w.to_ms.max(0) as u64).max(from));
+        let start = cold.partition_point(|entry| entry.observation.last_seen_at_ms < from);
+        let end = to.map_or(cold.len(), |to| {
+            cold.partition_point(|entry| entry.observation.last_seen_at_ms < to)
+        });
+        for entry in &cold[start..end.max(start)] {
+            if hot_hashes.contains(&entry.id_hash) {
+                continue;
+            }
+            visit(&entry.observation)?;
         }
         Ok(())
     }
 
-    fn app_client_last_seen(
-        &self,
-        window: Option<TimeWindow>,
-    ) -> io::Result<impl Iterator<Item = &AppClientLastSeen>> {
+    /// Merge observations from sessions that just became cold into an existing
+    /// cache. This avoids rescanning the archive (and reallocating Parquet
+    /// buffers) on every maintenance generation. A cache that does not exist
+    /// yet is built by the first query.
+    pub(super) fn merge_app_client_cache(&self, new: Vec<CachedAppClient>) {
+        let Some(archive) = self.session_archive.as_ref() else {
+            return;
+        };
+        let Ok(projection) = self.projection() else {
+            return;
+        };
+        let day_from = projection.traffic.layout.day_from();
+        let snapshot = match archive.pin_for_query() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::warn!(%error, "cold app-client cache merge could not pin the archive");
+                return;
+            }
+        };
+        let (generation, retained_from) = snapshot.as_ref().map_or((0, 0), |snapshot| {
+            (
+                snapshot.manifest.generation,
+                snapshot.manifest.state.sessions_retained_from_ms,
+            )
+        });
+        drop(snapshot);
+        let mut cache = self
+            .app_client_cold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(cache) = cache.as_mut() else {
+            return;
+        };
+        if cache.day_from != day_from {
+            // The day boundary moved; the next query rebuilds from scratch.
+            return;
+        }
+        if new.is_empty() && cache.generation == generation && cache.retained_from == retained_from
+        {
+            return;
+        }
+        let old = std::mem::replace(&mut cache.entries, std::sync::Arc::new(Vec::new()));
+        let entries = std::sync::Arc::try_unwrap(old).unwrap_or_else(|entries| (*entries).clone());
+        let cutoff = retained_from.max(day_from).max(0) as u64;
+        cache.entries = std::sync::Arc::new(merge_cached_app_clients(entries, new, cutoff));
+        cache.generation = generation;
+        cache.retained_from = retained_from;
+    }
+
+    /// Cold app-client observations for the current archive generation, capped
+    /// at the newest 262,144 qualifying rows.
+    ///
+    /// The cap is applied to the newest *currently visible* cold observations.
+    /// A recall can therefore admit the next-newest archived row; the former
+    /// incremental index did not backfill after a recall. This is the
+    /// documented query contract for the archive-derived implementation.
+    ///
+    /// The cache holds fixed-size entries; the build itself keeps only the
+    /// newest cap-sized set in a bounded heap, so transient memory is bounded
+    /// independently of the archive size.
+    fn app_client_cold(&self) -> io::Result<std::sync::Arc<Vec<CachedAppClient>>> {
         let projection = self.projection()?;
-        Ok(projection
-            .summaries
-            .app_clients
-            .entries(window, projection.traffic.layout.day_from()))
+        let day_from = projection.traffic.layout.day_from();
+        let Some(archive) = self.session_archive.as_ref() else {
+            return Ok(std::sync::Arc::new(Vec::new()));
+        };
+        // Cache hits must not scan the archive directory: the published
+        // generation hint is maintained in-process by the single writer.
+        if let Some(generation_hint) = archive.generation_hint() {
+            let cache = self
+                .app_client_cold
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cache) = cache.as_ref()
+                && cache.generation == generation_hint
+                && cache.day_from == day_from
+            {
+                return Ok(std::sync::Arc::clone(&cache.entries));
+            }
+        }
+        // Serialize misses: a concurrent first query must not scan the whole
+        // archive a second time. Re-read the generation after acquiring the
+        // build lock because it may have advanced while waiting.
+        let _build = self
+            .app_client_build
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let projection = self.projection()?;
+        let day_from = projection.traffic.layout.day_from();
+        // Cache hits must not scan the archive directory: the published
+        // generation hint is maintained in-process by the single writer.
+        if let Some(generation_hint) = archive.generation_hint() {
+            let cache = self
+                .app_client_cold
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cache) = cache.as_ref()
+                && cache.generation == generation_hint
+                && cache.day_from == day_from
+            {
+                return Ok(std::sync::Arc::clone(&cache.entries));
+            }
+        }
+        // A miss must pin the manifest for an exact generation and retained
+        // boundary; the cache key below uses this exact generation.
+        let snapshot = archive.pin_for_query()?;
+        let (generation, retained_from) = snapshot.as_ref().map_or((0, 0), |snapshot| {
+            (
+                snapshot.manifest.generation,
+                snapshot.manifest.state.sessions_retained_from_ms,
+            )
+        });
+        drop(snapshot);
+        archive.refresh_generation_hint(generation);
+        {
+            let cache = self
+                .app_client_cold
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cache) = cache.as_ref()
+                && cache.generation == generation
+                && cache.day_from == day_from
+                && cache.retained_from == retained_from
+            {
+                return Ok(std::sync::Arc::clone(&cache.entries));
+            }
+        }
+        let from = day_from.max(retained_from).max(0);
+        let hot_ids: HashSet<&str> = self
+            .projection()?
+            .sessions
+            .values()
+            .filter(|session| session.has_traffic())
+            .filter_map(|session| session.cursor_id.as_deref())
+            .collect();
+        let build_started = std::time::Instant::now();
+        // Keep only the newest cap-sized observations while scanning; this
+        // bounds transient memory even when the archive holds far more rows.
+        let mut collected = std::collections::BinaryHeap::new();
+        let (generation, retained_from) =
+            archive.visit_app_clients(from, i64::MAX, &hot_ids, &mut |row| {
+                if row.device_id == DeviceId::UNIDENTIFIED.0 || row.last_seen_at_ms < from {
+                    return Ok(());
+                }
+                let last_seen_at_ms = u64::try_from(row.last_seen_at_ms).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "negative session last_seen")
+                })?;
+                let item = (
+                    AppClientLastSeen {
+                        last_seen_at_ms,
+                        application_id: ApplicationId(row.application_id),
+                        protocol_id: ProtocolId(row.protocol_id),
+                        client_ip: crate::cold::bytes_to_ip(row.ip_version, row.client_ip)?,
+                        device_id: DeviceId(row.device_id),
+                    },
+                    crate::cold::xxh3::xxh3_64(row.session_id.as_bytes()),
+                );
+                if collected.len() < MAX_COLD_APP_CLIENT_LAST_SEEN {
+                    collected.push(std::cmp::Reverse(item));
+                } else if collected
+                    .peek()
+                    .is_some_and(|std::cmp::Reverse(top)| item > *top)
+                {
+                    // Replace the oldest kept observation without growing the
+                    // heap to twice the cap.
+                    collected.pop();
+                    collected.push(std::cmp::Reverse(item));
+                }
+                Ok(())
+            })?;
+        let collected = collected
+            .into_iter()
+            .map(|std::cmp::Reverse(value)| value)
+            .collect();
+        let mut entries = cap_cold_app_clients(collected);
+        entries.shrink_to_fit();
+        let entries = std::sync::Arc::new(entries);
+        let mut cache = self
+            .app_client_cold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *cache = Some(AppClientColdCache {
+            generation,
+            day_from,
+            retained_from,
+            entries: std::sync::Arc::clone(&entries),
+        });
+        tracing::info!(
+            generation,
+            entries = entries.len(),
+            elapsed_ms = build_started.elapsed().as_millis() as u64,
+            "cold app-client cache rebuilt"
+        );
+        #[cfg(test)]
+        self.app_client_rebuilds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(entries)
     }
 
     /// Aggregate application organizations while visiting hot traffic-bearing
@@ -1709,5 +1936,126 @@ impl Ord for SessionMergeEntry {
 impl PartialOrd for SessionMergeEntry {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+/// Keep the newest `MAX_COLD_APP_CLIENT_LAST_SEEN` observations. Sorting by
+/// the same `(observation, session_id)` tuple as the former `BTreeSet` keeps
+/// the boundary deterministic for equal timestamps.
+fn merge_cached_app_clients(
+    mut entries: Vec<CachedAppClient>,
+    new: Vec<CachedAppClient>,
+    cutoff: u64,
+) -> Vec<CachedAppClient> {
+    if !new.is_empty() {
+        let replaced: HashSet<u64> = new.iter().map(|entry| entry.id_hash).collect();
+        entries.retain(|entry| !replaced.contains(&entry.id_hash));
+        // Drop the oldest entries before extending so the Vec never grows past
+        // the cap (a doubling here would double the resident cache).
+        let overflow = entries
+            .len()
+            .saturating_add(new.len())
+            .saturating_sub(MAX_COLD_APP_CLIENT_LAST_SEEN);
+        if overflow > 0 {
+            entries.drain(0..overflow.min(entries.len()));
+        }
+        entries.extend(new);
+    }
+    let first_retained =
+        entries.partition_point(|entry| entry.observation.last_seen_at_ms < cutoff);
+    if first_retained > 0 {
+        entries.drain(0..first_retained);
+    }
+    entries.sort_unstable_by(|left, right| {
+        left.observation
+            .cmp(&right.observation)
+            .then_with(|| left.id_hash.cmp(&right.id_hash))
+    });
+    if entries.len() > MAX_COLD_APP_CLIENT_LAST_SEEN {
+        let drop = entries.len() - MAX_COLD_APP_CLIENT_LAST_SEEN;
+        entries.drain(0..drop);
+    }
+    entries
+}
+
+fn cap_cold_app_clients(mut collected: Vec<(AppClientLastSeen, u64)>) -> Vec<CachedAppClient> {
+    collected
+        .sort_unstable_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    if collected.len() > MAX_COLD_APP_CLIENT_LAST_SEEN {
+        let drop = collected.len() - MAX_COLD_APP_CLIENT_LAST_SEEN;
+        collected.drain(0..drop);
+    }
+    collected
+        .into_iter()
+        .map(|(observation, id_hash)| CachedAppClient {
+            observation,
+            id_hash,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn observation(last_seen_at_ms: u64, device: u64) -> AppClientLastSeen {
+        AppClientLastSeen {
+            last_seen_at_ms,
+            application_id: ApplicationId(1),
+            protocol_id: ProtocolId(1),
+            client_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            device_id: DeviceId(device),
+        }
+    }
+
+    #[test]
+    fn merge_replaces_by_hash_prunes_and_sorts() {
+        let entry = |last_seen, id_hash| CachedAppClient {
+            observation: observation(last_seen, 1),
+            id_hash,
+        };
+        let merged = merge_cached_app_clients(
+            vec![entry(100, 1), entry(200, 2), entry(300, 3)],
+            vec![entry(250, 2), entry(400, 4)],
+            150,
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .map(|entry| (entry.observation.last_seen_at_ms, entry.id_hash))
+                .collect::<Vec<_>>(),
+            vec![(250, 2), (300, 3), (400, 4)]
+        );
+    }
+
+    #[test]
+    fn cold_app_client_cap_keeps_newest_rows_with_deterministic_ties() {
+        let total = MAX_COLD_APP_CLIENT_LAST_SEEN + 5_000;
+        let mut collected = Vec::with_capacity(total);
+        for index in 0..total {
+            // Every 1,000 rows share a timestamp to exercise the tie-break.
+            collected.push((
+                observation((index / 1_000) as u64, (index % 7 + 1) as u64),
+                index as u64,
+            ));
+        }
+        // Reverse input order so the sort is actually required.
+        collected.reverse();
+        let capped = cap_cold_app_clients(collected);
+        assert_eq!(capped.len(), MAX_COLD_APP_CLIENT_LAST_SEEN);
+        // The oldest (total - cap) rows were dropped.
+        let first = capped.first().unwrap().observation.last_seen_at_ms;
+        let expected_first = (total - MAX_COLD_APP_CLIENT_LAST_SEEN) as u64 / 1_000;
+        assert!(first >= expected_first);
+        assert!(
+            capped
+                .windows(2)
+                .all(|pair| pair[0].observation <= pair[1].observation)
+        );
+        let resident = std::mem::size_of::<CachedAppClient>() * MAX_COLD_APP_CLIENT_LAST_SEEN;
+        assert!(
+            resident <= 16 * 1024 * 1024,
+            "cold app-client cache must stay within 20 MiB, got {resident} bytes"
+        );
     }
 }

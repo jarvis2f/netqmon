@@ -457,7 +457,6 @@ pub(crate) fn spawn_maintenance(
         loop {
             ticker.tick().await;
             let mut backoff = Duration::from_millis(250);
-            let mut dns_only = false;
             loop {
                 let retention_guard = state.retention_lock.clone().lock_owned().await;
                 let current = state.clone();
@@ -465,11 +464,7 @@ pub(crate) fn spawn_maintenance(
                 let result = tokio::task::spawn_blocking(move || {
                     let _retention_guard = retention_guard;
                     let now = unix_time_ms();
-                    let result = if dns_only {
-                        current.prune_expired_dns(now)
-                    } else {
-                        current.run_maintenance_locked(retention, now)
-                    };
+                    let result = current.run_maintenance_locked(retention, now);
                     if matches!(&result, Ok(true)) || retention {
                         current.maybe_checkpoint_sqlite_wal();
                     }
@@ -480,18 +475,11 @@ pub(crate) fn spawn_maintenance(
                     Ok(Ok(complete)) => {
                         tracing::info!(
                             retention,
-                            dns_only,
                             complete,
                             elapsed_ms = started.elapsed().as_millis(),
                             "storage maintenance completed"
                         );
-                        if !complete {
-                            // Only bounded SQLite DNS cleanup returns incomplete
-                            // after the traffic maintenance successfully commits.
-                            dns_only = true;
-                            backoff = (backoff * 2).min(Duration::from_secs(2));
-                        }
-                        !complete
+                        false
                     }
                     Ok(Err(error)) => {
                         let retry = should_retry_maintenance_after_error(retention, &error);
@@ -514,47 +502,134 @@ pub(crate) fn spawn_maintenance(
                 if !retry {
                     break;
                 }
-                // Yield between bounded slices without delaying every 500
-                // expired flows by a full maintenance interval.
-                tokio::time::sleep(if retention {
-                    Duration::from_secs(60)
-                } else {
-                    backoff
-                })
-                .await;
+                tokio::time::sleep(backoff).await;
             }
         }
     })
 }
 
-pub(crate) fn schedule_retention_continuation(state: CollectorState, mut dns_only: bool) {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            let retention_guard = state.retention_lock.clone().lock_owned().await;
-            let current = state.clone();
-            match tokio::task::spawn_blocking(move || {
-                let _retention_guard = retention_guard;
-                let now = unix_time_ms();
-                if dns_only {
-                    current.prune_expired_dns(now)
-                } else {
-                    current.run_maintenance_locked(true, now)
-                }
-            })
-            .await
-            {
-                Ok(Ok(false)) => dns_only = true,
-                Ok(Ok(true)) => break,
-                Ok(Err(error)) => {
-                    tracing::error!(%error, "retention continuation failed");
-                    break;
-                }
-                Err(error) => {
-                    tracing::error!(%error, "retention continuation task failed");
-                    break;
+/// Runs bounded DNS expiry batches. Returns `(deleted, complete)` where
+/// `complete` means a batch was not full and no known backlog remains.
+async fn run_dns_prune_round(
+    state: CollectorState,
+    budget: Duration,
+    batch_size: usize,
+) -> (usize, bool) {
+    let deadline = std::time::Instant::now() + budget;
+    let mut deleted = 0usize;
+    let mut attempted = 0usize;
+    loop {
+        // Waiting for the lock must not extend the round indefinitely. Use the
+        // same round deadline for every acquisition; a batch already running
+        // under the lock is allowed to finish naturally.
+        let retention_guard = match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            state.retention_lock.clone().lock_owned(),
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(_) => return (deleted, false),
+        };
+        if attempted > 0 && std::time::Instant::now() >= deadline {
+            return (deleted, false);
+        }
+        attempted += 1;
+        let current = state.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _retention_guard = retention_guard;
+            let now = unix_time_ms();
+            let result = current.prune_expired_dns(now, batch_size);
+            if matches!(&result, Ok((_, _))) {
+                current.maybe_checkpoint_sqlite_wal();
+            }
+            result
+        })
+        .await;
+        match result {
+            Ok(Ok((count, complete))) => {
+                deleted = deleted.saturating_add(count);
+                if complete {
+                    return (deleted, true);
                 }
             }
+            Ok(Err(error)) if should_retry_maintenance_after_error(false, &error) => {
+                // Let writers make progress instead of holding the retention
+                // lock in a tight retry loop.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "DNS expiry cleanup failed");
+                return (deleted, false);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "DNS expiry worker failed");
+                return (deleted, false);
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return (deleted, false);
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Independent DNS expiry task. Keeps the SQLite DNS table near its live TTL
+/// working set instead of letting expired rows accumulate until the daily
+/// retention pass, which cannot keep up with the write rate.
+pub(crate) fn spawn_dns_expiry_maintenance(state: CollectorState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let batch_size = crate::dns_prune_batch_rows();
+        let budget = std::env::var("NETQMON_DNS_PRUNE_BUDGET_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .map_or(Duration::from_secs(2), Duration::from_millis);
+        loop {
+            let started = std::time::Instant::now();
+            let (deleted, complete) = run_dns_prune_round(state.clone(), budget, batch_size).await;
+            tracing::info!(
+                deleted,
+                complete,
+                elapsed_ms = started.elapsed().as_millis(),
+                "DNS expiry round completed"
+            );
+            if deleted > 0 {
+                let checkpoint_state = state.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    checkpoint_state.force_checkpoint_sqlite_wal();
+                })
+                .await;
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    })
+}
+
+pub(crate) fn schedule_retention_continuation(state: CollectorState, dns_only: bool) {
+    tokio::spawn(async move {
+        // Any retention-policy update should be reflected promptly. The
+        // periodic DNS task also picks up a changed `dns_days` within a minute.
+        let _ = run_dns_prune_round(
+            state.clone(),
+            Duration::from_secs(5),
+            crate::dns_prune_batch_rows(),
+        )
+        .await;
+        if dns_only {
+            return;
+        }
+        let retention_guard = state.retention_lock.clone().lock_owned().await;
+        let current = state.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _retention_guard = retention_guard;
+            current.run_maintenance_locked(true, unix_time_ms())
+        })
+        .await;
+        match result {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::error!(%error, "retention continuation failed"),
+            Err(error) => tracing::error!(%error, "retention continuation task failed"),
         }
     });
 }

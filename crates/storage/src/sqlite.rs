@@ -555,7 +555,10 @@ impl SqliteStorage {
     }
 
     /// Reclaim a bounded batch of DNS observations used for classification.
-    /// Returns true when the delete did not fill the batch.
+    ///
+    /// TTL expiry and the optional `dns_days` age sweep share one batch budget
+    /// but keep separate index-backed queries so neither can starve the other.
+    /// Returns the number of deleted rows and whether the batch was not full.
     ///
     /// # Errors
     ///
@@ -565,21 +568,46 @@ impl SqliteStorage {
         now_ms: u64,
         dns_days: u32,
         max_rows: usize,
-    ) -> rusqlite::Result<bool> {
+    ) -> rusqlite::Result<(usize, bool)> {
         let now = to_i64(now_ms);
-        let cutoff = if dns_days == 0 {
-            i64::MIN
+        // With both paths enabled each needs at least one row of budget;
+        // otherwise a TTL-heavy workload could starve the age sweep forever.
+        let max_rows = max_rows.max(if dns_days == 0 { 1 } else { 2 });
+        let limit = i64::try_from(max_rows).unwrap_or(i64::MAX);
+        // Reserve half of a shared batch for the age sweep so a large TTL
+        // backlog can never block retention forever (and vice versa).
+        let ttl_limit = if dns_days == 0 {
+            limit
         } else {
-            now.saturating_sub(i64::from(dns_days) * DAY_MS)
+            i64::try_from((max_rows / 2).max(1)).unwrap_or(limit)
         };
-        let deleted = self.connection.execute(
+        let ttl_deleted = self.connection.execute(
             "DELETE FROM dns_observations WHERE rowid IN (
                 SELECT rowid FROM dns_observations
-                WHERE expires_at < ?1 OR observed_at < ?2 LIMIT ?3
+                WHERE expires_at < ?1 ORDER BY expires_at LIMIT ?2
             )",
-            params![now, cutoff, i64::try_from(max_rows).unwrap_or(i64::MAX)],
+            params![now, ttl_limit],
         )?;
-        Ok(deleted < max_rows)
+        let age_limit = limit - ttl_deleted as i64;
+        let age_deleted = if dns_days == 0 || age_limit <= 0 {
+            0
+        } else {
+            let cutoff = now.saturating_sub(i64::from(dns_days) * DAY_MS);
+            self.connection.execute(
+                "DELETE FROM dns_observations WHERE rowid IN (
+                    SELECT rowid FROM dns_observations
+                    WHERE observed_at < ?1 ORDER BY observed_at LIMIT ?2
+                )",
+                params![cutoff, age_limit],
+            )?
+        };
+        let total = ttl_deleted + age_deleted;
+        // A path is exhausted only when it deleted fewer rows than its own
+        // share. Comparing the total against `max_rows` would report a full
+        // TTL half-batch as complete and stall the backlog at half the budget.
+        let ttl_complete = (ttl_deleted as i64) < ttl_limit;
+        let age_complete = dns_days == 0 || (age_deleted as i64) < age_limit;
+        Ok((total, ttl_complete && age_complete))
     }
 
     /// Loads the accumulated identity evidence for one device.
@@ -792,6 +820,10 @@ impl SqliteStorage {
         let wal_bytes_after = std::fs::metadata(&wal_path)
             .map(|metadata| metadata.len())
             .unwrap_or(0);
+        // Do not open/close the main database file here: closing any descriptor
+        // for the same inode can release this process's POSIX advisory locks and
+        // let another process corrupt an active SQLite database. Reclaiming file
+        // pages is left to the kernel (memory.high/max) instead.
         Ok(Some(WalCheckpointStats {
             wal_bytes_before,
             wal_bytes_after,

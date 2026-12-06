@@ -67,6 +67,7 @@ struct Config {
     out: Option<PathBuf>,
     dry_run: bool,
     verify_replay: bool,
+    identified_devices: bool,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -208,6 +209,7 @@ impl Config {
         let mut out = None;
         let mut dry_run = false;
         let mut verify_replay = false;
+        let mut identified_devices = false;
         let mut positional = Vec::new();
         let mut arguments = arguments.peekable();
         while let Some(argument) = arguments.next() {
@@ -248,6 +250,7 @@ impl Config {
                     )
                 }
                 "--saturate" => saturate = true,
+                "--identified-devices" => identified_devices = true,
                 "--out" => {
                     out = Some(PathBuf::from(
                         arguments.next().ok_or("--out requires a value")?,
@@ -308,6 +311,7 @@ impl Config {
             out,
             dry_run,
             verify_replay,
+            identified_devices,
         })
     }
 }
@@ -419,6 +423,7 @@ fn replay_batch(
     flow_offset: usize,
     stride: usize,
     rows: &[ReplayRow],
+    identified_devices: bool,
 ) -> TelemetryBatch {
     let mut batch = TelemetryBatch {
         gateway_id: gateway_id.into(),
@@ -435,6 +440,10 @@ fn replay_batch(
         let flow_number = (flow_offset + index * stride) as u64 + 1;
         let client = replay_client_ip(flow_number, row.ip_version);
         let remote = replay_remote_ip(flow_number, row.ip_version);
+        // Keep the flow's client MAC in sync with its device observation so
+        // replayed sessions exercise the identified-device app-client paths.
+        let client_mac = [2, 0, 0, 0, 0, (flow_number % 254 + 1) as u8];
+        let client_mac = identified_devices.then_some(client_mac);
         if let Some(domain) = &row.domain {
             let mut observation = dns_a(client.clone(), domain, remote.clone(), row.first);
             if row.ip_version == 6 {
@@ -461,19 +470,17 @@ fn replay_batch(
             0,
             row.last,
             lifecycle,
-            None,
+            client_mac,
             "",
         );
         delta.protocol = row.protocol as u32;
         delta.packets = row.packets;
         delta.first_seen_unix_ms = row.first;
         batch.flows.push(delta);
-        batch.device_observations.push(device(
-            [2, 0, 0, 0, 0, (flow_number % 254 + 1) as u8],
-            client,
-            &row.device,
-            row.last,
-        ));
+        let device_mac = client_mac.unwrap_or([2, 0, 0, 0, 0, (flow_number % 254 + 1) as u8]);
+        batch
+            .device_observations
+            .push(device(device_mac, client, &row.device, row.last));
     }
     batch
 }
@@ -594,6 +601,7 @@ async fn run_replay_worker(
                 worker_index + flow_offset * config.concurrency,
                 config.concurrency,
                 rows,
+                config.identified_devices,
             );
             let encoded = encode_telemetry_batch(&b, 1)?;
             let headers = telemetry_headers(&auth.agent_token, encoded.encoding.http_value());
@@ -1064,7 +1072,15 @@ mod replay_tests {
             let boot_id = format!("boot-w{worker}");
             let batches: Vec<_> = replay_batches(rows, 2)
                 .map(|(sequence, offset, rows)| {
-                    replay_batch(&boot_id, "gateway", sequence, worker + offset * 2, 2, rows)
+                    replay_batch(
+                        &boot_id,
+                        "gateway",
+                        sequence,
+                        worker + offset * 2,
+                        2,
+                        rows,
+                        false,
+                    )
                 })
                 .collect();
             assert_eq!(
@@ -1131,7 +1147,7 @@ mod replay_tests {
             device_observations: vec![device([2, 0, 0, 0, 0, 3], client, "d1", 2)],
             ..TelemetryBatch::default()
         };
-        let actual = replay_batch(&config.boot_id, "gateway", 2, 1, 1, &[row]);
+        let actual = replay_batch(&config.boot_id, "gateway", 2, 1, 1, &[row], false);
         assert!(actual.dns_observations.is_empty());
         assert_eq!(
             encode_telemetry_batch(&actual, 1).unwrap().body,
@@ -1153,7 +1169,7 @@ mod replay_tests {
             parse_row("s3,d1,6,6,tls,1,2,3,4,0,0,0,example.org", true).unwrap(),
         ];
         for (sequence, offset, rows) in replay_batches(&rows, 2) {
-            let batch = replay_batch(&config.boot_id, "gateway", sequence, offset, 1, rows);
+            let batch = replay_batch(&config.boot_id, "gateway", sequence, offset, 1, rows, false);
             assert_eq!(batch.flows.len(), rows.len());
             assert_eq!(batch.dns_observations.len(), 1);
             let dns = &batch.dns_observations[0];
@@ -1224,7 +1240,7 @@ fn replay_reports_historical_rows_ended_and_fresh_rows_active() {
         false,
     )
     .unwrap();
-    let batch = replay_batch(&config.boot_id, "gateway", 1, 0, 1, &[old, fresh]);
+    let batch = replay_batch(&config.boot_id, "gateway", 1, 0, 1, &[old, fresh], false);
     assert_eq!(batch.flows[0].lifecycle, FlowLifecycle::Ended as i32);
     assert_eq!(batch.flows[1].lifecycle, FlowLifecycle::Active as i32);
 }

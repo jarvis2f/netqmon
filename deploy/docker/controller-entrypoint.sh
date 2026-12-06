@@ -3,6 +3,14 @@ set -eu
 
 mkdir -p /data/geo /data/backups /data/components/classifierd /run/netqmon
 
+# mimalloc (the Rust global allocator): purge freed pages promptly and keep
+# transparent huge pages from making the purge granularity 2 MiB, which would
+# retain most of the freed multi-megabyte checkpoint/Parquet buffers. Explicit
+# operator settings win.
+: "${MIMALLOC_ALLOW_THP:=0}"
+: "${MIMALLOC_PURGE_DELAY:=100}"
+export MIMALLOC_ALLOW_THP MIMALLOC_PURGE_DELAY
+
 start_classifier_manager() {
   netqmon-classifier-manager &
   classifier_manager_pid="$!"

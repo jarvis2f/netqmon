@@ -115,6 +115,111 @@ fn trim_allocator() {
     }
 }
 
+/// Fix the glibc thresholds that otherwise let RSS track the allocator
+/// high-water mark instead of live data.
+///
+/// The controller repeatedly allocates and frees multi-megabyte buffers
+/// (checkpoint JSON, Parquet row groups, archive compaction). glibc adapts by
+/// raising its mmap threshold up to 32 MiB and serving those sizes from
+/// per-thread arenas, so freed pages stay resident indefinitely. Pinning the
+/// mmap threshold to the default 128 KiB, lowering the trim threshold and
+/// capping arena count keeps transient buffers out of the arenas and returns
+/// them on free. Must run before the worker threads start allocating.
+///
+/// Set `NETQMON_DISABLE_ALLOCATOR_TUNING=1` to keep the platform defaults.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
+pub fn tune_allocator() {
+    unsafe extern "C" {
+        fn mallopt(param: i32, value: i32) -> i32;
+    }
+    const M_TRIM_THRESHOLD: i32 = -1;
+    const M_MMAP_THRESHOLD: i32 = -3;
+    const M_ARENA_MAX: i32 = -8;
+    const MMAP_THRESHOLD_BYTES: i32 = 128 * 1024;
+    const TRIM_THRESHOLD_BYTES: i32 = 4 * 1024 * 1024;
+    const ARENA_MAX: i32 = 2;
+    if std::env::var_os("NETQMON_DISABLE_ALLOCATOR_TUNING").is_some() {
+        return;
+    }
+    // SAFETY: mallopt only adjusts glibc allocator tuning for this process and
+    // is safe to call before the runtime starts.
+    unsafe {
+        let _ = mallopt(M_MMAP_THRESHOLD, MMAP_THRESHOLD_BYTES);
+        let _ = mallopt(M_TRIM_THRESHOLD, TRIM_THRESHOLD_BYTES);
+        let _ = mallopt(M_ARENA_MAX, ARENA_MAX);
+    }
+}
+
+/// Allocator tuning is a no-op outside glibc.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn tune_allocator() {}
+
+/// glibc heap composition, for the periodic memory log.
+#[derive(Clone, Copy, Debug)]
+pub struct HeapStats {
+    /// Bytes currently allocated by the application.
+    pub in_use: u64,
+    /// Bytes held in allocator free lists (not returned to the OS).
+    pub free: u64,
+    /// Total non-mmap'd arena bytes.
+    pub arena: u64,
+    /// Bytes in mmap'd segments.
+    pub mapped: u64,
+    /// Bytes the allocator considers trimmable.
+    pub keep: u64,
+}
+
+/// Read glibc heap statistics, if this build links glibc.
+#[must_use]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
+pub fn heap_stats() -> Option<HeapStats> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct MallInfo2 {
+        arena: usize,
+        ordblks: usize,
+        smblks: usize,
+        hblks: usize,
+        hblkhd: usize,
+        usmblks: usize,
+        fsmblks: usize,
+        uordblks: usize,
+        fordblks: usize,
+        keepcost: usize,
+    }
+    unsafe extern "C" {
+        fn mallinfo2() -> MallInfo2;
+    }
+    // SAFETY: mallinfo2 reads allocator bookkeeping under the allocator lock.
+    let info = unsafe { mallinfo2() };
+    Some(HeapStats {
+        in_use: info.uordblks as u64,
+        free: info.fordblks as u64,
+        arena: info.arena as u64,
+        mapped: info.hblkhd as u64,
+        keep: info.keepcost as u64,
+    })
+}
+
+/// Heap statistics are unavailable outside glibc.
+#[must_use]
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn heap_stats() -> Option<HeapStats> {
+    None
+}
+
+/// Resident set size of this process in bytes, or `None` where `/proc` is not
+/// available (non-Linux development hosts).
+#[must_use]
+pub fn process_rss_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb.saturating_mul(1024))
+}
+
 const ROLLUP_INTERVAL: Duration = Duration::from_secs(60);
 const COMPACTION_INTERVAL_MS: u64 = 5 * 60 * 1000;
 const RETENTION_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -125,33 +230,18 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(25);
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-fn sqlite_retention_budget() -> netqmon_storage::RetentionBudget {
-    let defaults = netqmon_storage::RetentionBudget::default();
-    let positive = |name: &str, default: u64| match std::env::var(name) {
-        Ok(value) => match value.parse::<u64>() {
-            Ok(n) if n > 0 => n,
-            _ => {
-                tracing::warn!(
-                    variable = name,
-                    "invalid SQLite retention budget; using default"
-                );
-                default
-            }
-        },
-        Err(_) => default,
+/// Batch size shared by the periodic DNS worker, manual retention runs, and
+/// retention continuations. Falls back to the pre-split retention variable.
+pub(crate) fn dns_prune_batch_rows() -> usize {
+    let parse = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|value| *value > 0)
     };
-    let rows = positive(
-        "NETQMON_SQLITE_RETENTION_BATCH_ROWS",
-        defaults.max_rows_per_batch as u64,
-    );
-    netqmon_storage::RetentionBudget {
-        max_rows_per_batch: usize::try_from(rows).unwrap_or(defaults.max_rows_per_batch),
-        transaction_target: Duration::from_millis(positive(
-            "NETQMON_SQLITE_RETENTION_TRANSACTION_MS",
-            100,
-        )),
-        total_budget: Duration::from_millis(positive("NETQMON_SQLITE_RETENTION_JOB_MS", 5_000)),
-    }
+    parse("NETQMON_DNS_PRUNE_BATCH_ROWS")
+        .or_else(|| parse("NETQMON_SQLITE_RETENTION_BATCH_ROWS"))
+        .unwrap_or(2_000)
 }
 
 fn sqlite_wal_truncate_threshold_bytes() -> u64 {
@@ -166,7 +256,7 @@ fn sqlite_wal_truncate_threshold_bytes() -> u64 {
                 0
             }
         },
-        Err(_) => 0,
+        Err(_) => 8 * 1024 * 1024,
     }
 }
 
@@ -237,6 +327,7 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
     spawn_endpoint_evidence_maintenance(&state);
     spawn_maintenance(state.clone(), ROLLUP_INTERVAL, false);
     spawn_maintenance(state.clone(), RETENTION_INTERVAL, true);
+    spawn_dns_expiry_maintenance(state.clone());
     spawn_mac_dataset_updates(
         state.clone(),
         config.mac_dataset_path.clone(),
@@ -1309,6 +1400,14 @@ impl CollectorState {
                 {
                     tracing::warn!(%error, "session archive compaction failed");
                 }
+                if let Err(error) = traffic
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .backend
+                    .compact_contrib()
+                {
+                    tracing::warn!(%error, "contribution archive compaction failed");
+                }
             }
             match traffic
                 .lock()
@@ -1355,11 +1454,49 @@ impl CollectorState {
                 }
                 Err(error) => tracing::warn!(%error, "session memory stats failed"),
             }
-            return if retention {
-                self.prune_expired_dns(now)
-            } else {
-                Ok(true)
-            };
+            let (
+                (dictionary_entries, dictionary_bytes, policy_flows, tombstones),
+                (cache_entries, cache_bytes),
+            ) = traffic
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .backend
+                .memory_composition();
+            tracing::info!(
+                dictionary_entries,
+                dictionary_bytes,
+                policy_flows,
+                tombstones,
+                cache_entries,
+                cache_bytes,
+                "traffic dictionary composition"
+            );
+            let (fact_count, dirty_buckets, dirty_from, dirty_to) = traffic
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .backend
+                .aggregate_composition();
+            tracing::info!(
+                fact_count,
+                dirty_buckets,
+                dirty_from,
+                dirty_to,
+                "traffic aggregate composition"
+            );
+            if let Some(rss) = process_rss_bytes() {
+                tracing::info!(rss, "process resident memory");
+            }
+            if let Some(heap) = heap_stats() {
+                tracing::info!(
+                    glibc_in_use = heap.in_use,
+                    glibc_free = heap.free,
+                    glibc_arena = heap.arena,
+                    glibc_mapped = heap.mapped,
+                    glibc_keep = heap.keep,
+                    "glibc heap composition"
+                );
+            }
+            return Ok(true);
         }
         let mut inner = self.lock();
         if retention {
@@ -1372,23 +1509,36 @@ impl CollectorState {
         Ok(true)
     }
 
-    fn prune_expired_dns(&self, now: u64) -> Result<bool, StorageError> {
+    fn prune_expired_dns(
+        &self,
+        now: u64,
+        batch_size: usize,
+    ) -> Result<(usize, bool), StorageError> {
         let mut inner = self.lock();
+        if !matches!(&inner.storage, Storage::Sqlite(_)) {
+            return Ok((0, true));
+        }
         let policy = inner.storage.load_retention_policy()?;
         match &mut inner.storage {
             Storage::Sqlite(sqlite) => sqlite
-                .prune_dns_observations(
-                    now,
-                    policy.dns_days,
-                    sqlite_retention_budget().max_rows_per_batch,
-                )
+                .prune_dns_observations(now, policy.dns_days, batch_size)
                 .map_err(Into::into),
-            Storage::ClickHouse(_) => Ok(true),
+            Storage::ClickHouse(_) => Ok((0, true)),
         }
     }
 
     fn maybe_checkpoint_sqlite_wal(&self) {
         self.checkpoint_sqlite_wal_if_larger_than(sqlite_wal_truncate_threshold_bytes());
+    }
+
+    /// Force a TRUNCATE checkpoint after a large bounded delete. Respects an
+    /// explicit `NETQMON_SQLITE_WAL_TRUNCATE_BYTES=0` (automatic checkpointing
+    /// disabled) and never touches the database file outside SQLite.
+    fn force_checkpoint_sqlite_wal(&self) {
+        if sqlite_wal_truncate_threshold_bytes() == 0 {
+            return;
+        }
+        self.checkpoint_sqlite_wal_if_larger_than(1);
     }
 
     fn checkpoint_sqlite_wal_if_larger_than(&self, threshold_bytes: u64) {

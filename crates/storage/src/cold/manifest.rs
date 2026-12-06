@@ -8,6 +8,9 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fs2::FileExt;
@@ -17,6 +20,7 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const HOUR_MS: i64 = 3_600_000;
 const VERIFIED_FILE_CACHE_CAPACITY: usize = 4_096;
+const UNKNOWN_GENERATION: u64 = u64::MAX;
 
 #[must_use]
 pub(crate) fn hour_floor(ts_ms: i64) -> i64 {
@@ -594,6 +598,12 @@ pub(crate) struct ColdManifestStore<S> {
     dir: PathBuf,
     verified_cache: Mutex<VerifiedFileCache>,
     manifest_cache: Mutex<Option<(FileIdentity, Arc<ColdManifest<S>>)>>,
+    // Cheap in-process check for the newest published generation. The traffic
+    // store has a single writer, so this cannot miss an external commit.
+    // `UNKNOWN_GENERATION` disables fast cache hits until a pin heals it.
+    generation_hint: AtomicU64,
+    #[cfg(test)]
+    fail_directory_sync: AtomicBool,
 }
 
 impl<S: ColdState> ColdManifestStore<S> {
@@ -608,9 +618,49 @@ impl<S: ColdState> ColdManifestStore<S> {
             dir,
             verified_cache: Mutex::new(VerifiedFileCache::default()),
             manifest_cache: Mutex::new(None),
+            generation_hint: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_directory_sync: AtomicBool::new(false),
         };
         let manifest = store.open_and_recover()?;
+        store.generation_hint.store(
+            manifest.as_ref().map_or(0, |manifest| manifest.generation),
+            Ordering::Release,
+        );
         Ok((store, manifest))
+    }
+
+    /// Newest published generation without touching the archive directory.
+    /// `None` means the hint is unknown (for example after a failed directory
+    /// sync) and callers must pin the manifest.
+    #[must_use]
+    pub(crate) fn generation_hint(&self) -> Option<u64> {
+        let value = self.generation_hint.load(Ordering::Acquire);
+        (value != UNKNOWN_GENERATION).then_some(value)
+    }
+
+    /// Heal an unknown hint after a successful manifest pin. A known or newer
+    /// hint is never regressed.
+    pub(crate) fn refresh_generation_hint(&self, generation: u64) {
+        let _ = self.generation_hint.compare_exchange(
+            UNKNOWN_GENERATION,
+            generation,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_directory_sync(&self, fail: bool) {
+        self.fail_directory_sync.store(fail, Ordering::Release);
+    }
+
+    fn sync_directory(&self, directory: &File) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_directory_sync.load(Ordering::Acquire) {
+            return Err(io::Error::other("injected directory sync failure"));
+        }
+        directory.sync_all()
     }
 
     #[must_use]
@@ -694,6 +744,25 @@ impl<S: ColdState> ColdManifestStore<S> {
     pub(crate) fn pin_for_query(&self) -> io::Result<Option<ColdQuerySnapshot<S>>> {
         let lock = open_lock(&self.dir.join(S::kind().lock_name()))?;
         FileExt::lock_shared(&lock)?;
+        // The single in-process writer publishes the newest generation hint.
+        // Opening that manifest directly avoids enumerating the archive
+        // directory on every query. Missing/unknown hints fall back to the
+        // authoritative inventory scan.
+        if let Some(generation) = self.generation_hint() {
+            let path = self.dir.join(format!("manifest-{generation}.json"));
+            if let Ok(pin) = File::open(&path)
+                && FileExt::try_lock_shared(&pin).is_ok()
+                && let Ok(metadata) = pin.metadata()
+                && let Ok(manifest) = self.load_manifest(generation, &pin, &metadata)
+                && manifest.generation == generation
+            {
+                return Ok(Some(ColdQuerySnapshot {
+                    manifest,
+                    manifest_bytes: metadata.len(),
+                    _pin: pin,
+                }));
+            }
+        }
         let inventory = Inventory::read(&self.dir, S::kind())?;
         let Some((&generation, path)) = inventory.manifests.last_key_value() else {
             *self.manifest_cache.lock().expect("manifest cache poisoned") = None;
@@ -703,6 +772,7 @@ impl<S: ColdState> ColdManifestStore<S> {
         FileExt::try_lock_shared(&pin)?;
         let metadata = pin.metadata()?;
         let manifest = self.load_manifest(generation, &pin, &metadata)?;
+        self.refresh_generation_hint(generation);
         Ok(Some(ColdQuerySnapshot {
             manifest,
             manifest_bytes: metadata.len(),
@@ -850,6 +920,8 @@ impl<S: ColdState> ColdManifestStore<S> {
 
         directory.sync_all()?;
         if retry {
+            self.generation_hint
+                .store(manifest.generation, Ordering::Release);
             return Ok(());
         }
 
@@ -861,7 +933,17 @@ impl<S: ColdState> ColdManifestStore<S> {
         writer.flush()?;
         temp.sync_all()?;
         fs::rename(temp_path, self.dir.join(final_name))?;
-        directory.sync_all()
+        // The rename already makes the generation visible to readers. If the
+        // directory sync fails, do not leave an older fast-hit hint behind;
+        // mark it unknown so queries pin the visible manifest instead.
+        if let Err(error) = self.sync_directory(&directory) {
+            self.generation_hint
+                .store(UNKNOWN_GENERATION, Ordering::Release);
+            return Err(error);
+        }
+        self.generation_hint
+            .store(manifest.generation, Ordering::Release);
+        Ok(())
     }
 
     /// Runs `action` only when no reader holds a shared pin on any retained manifest.

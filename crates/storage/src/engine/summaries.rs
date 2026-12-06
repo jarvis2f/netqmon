@@ -831,61 +831,16 @@ impl AppClientLastSeen {
     }
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-pub(super) struct ColdAppClientLastSeen {
-    pub(super) observation: AppClientLastSeen,
-    pub(super) session_id: SharedSessionId,
-}
-
-impl ColdAppClientLastSeen {
-    pub(super) fn lower_bound(last_seen_at_ms: u64) -> Self {
-        Self {
-            observation: AppClientLastSeen::lower_bound(last_seen_at_ms),
-            session_id: SharedSessionId::empty(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(super) struct ColdAppClientSummary {
-    pub(super) entries: BTreeSet<ColdAppClientLastSeen>,
-    #[serde(skip)]
-    pub(super) by_session: HashMap<SharedSessionId, AppClientLastSeen>,
-}
-
-impl ColdAppClientSummary {
-    pub(super) fn rebuild_index(&mut self) {
-        self.by_session.extend(
-            self.entries
-                .iter()
-                .map(|entry| (entry.session_id.clone(), entry.observation)),
-        );
-    }
-
-    pub(super) fn remove(&mut self, id: &str) {
-        if let Some((session_id, observation)) = self.by_session.remove_entry(id) {
-            self.entries.remove(&ColdAppClientLastSeen {
-                observation,
-                session_id,
-            });
-        }
-    }
-
-    pub(super) fn pop_oldest(&mut self) {
-        if let Some(entry) = self.entries.pop_first() {
-            self.by_session.remove(&entry.session_id);
-        }
-    }
-}
-
+// Cold app-client observations are not retained in memory. They are derived
+// from the session archive on demand (see `application_client_counts`). `hot`
+// is rebuilt from the checkpointed sessions, so this struct serializes as an
+// empty object.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct AppClientSummary {
     // Each hot lifetime contributes only its current attribution and timestamp.
     // Multiplicity keeps identical observations from distinct lifetimes intact.
     #[serde(skip)]
     pub(super) hot: BTreeMap<AppClientLastSeen, usize>,
-    // A missing field marks a checkpoint written before the cold index existed.
-    pub(super) cold: Option<ColdAppClientSummary>,
 }
 
 impl AppClientSummary {
@@ -904,43 +859,6 @@ impl AppClientSummary {
         }
     }
 
-    pub(super) fn remove_cold(&mut self, id: &str) {
-        if let Some(cold) = &mut self.cold {
-            cold.remove(id);
-        }
-    }
-
-    pub(super) fn add_cold(&mut self, id: &str, observation: AppClientLastSeen, day_from: i64) {
-        if observation.device_id == DeviceId::UNIDENTIFIED
-            || observation.last_seen_at_ms < day_from.max(0) as u64
-        {
-            return;
-        }
-        let cold = self.cold.get_or_insert_default();
-        cold.remove(id);
-        let session_id = SharedSessionId::new(id);
-        cold.by_session.insert(session_id.clone(), observation);
-        cold.entries.insert(ColdAppClientLastSeen {
-            observation,
-            session_id,
-        });
-        if cold.entries.len() > MAX_COLD_APP_CLIENT_LAST_SEEN {
-            cold.pop_oldest();
-        }
-    }
-
-    pub(super) fn prune_cold(&mut self, cutoff: u64) {
-        if let Some(cold) = &mut self.cold {
-            while cold
-                .entries
-                .first()
-                .is_some_and(|entry| entry.observation.last_seen_at_ms < cutoff)
-            {
-                cold.pop_oldest();
-            }
-        }
-    }
-
     pub(super) fn entries(
         &self,
         window: Option<TimeWindow>,
@@ -952,19 +870,7 @@ impl AppClientSummary {
             Included(AppClientLastSeen::lower_bound(from)),
             to.map_or(Unbounded, |to| Excluded(AppClientLastSeen::lower_bound(to))),
         );
-        self.hot
-            .range(bounds)
-            .map(|(entry, _)| entry)
-            .chain(self.cold.iter().flat_map(move |cold| {
-                cold.entries
-                    .range((
-                        Included(ColdAppClientLastSeen::lower_bound(from)),
-                        to.map_or(Unbounded, |to| {
-                            Excluded(ColdAppClientLastSeen::lower_bound(to))
-                        }),
-                    ))
-                    .map(|entry| &entry.observation)
-            }))
+        self.hot.range(bounds).map(|(entry, _)| entry)
     }
 }
 
@@ -1510,31 +1416,20 @@ impl SessionSummaries {
         self.org_stats.rebuild_order();
         self.proto_stats.rebuild_order();
         self.device_last_traffic.rebuild_order();
-        if let Some(cold) = &mut self.app_clients.cold {
-            cold.rebuild_index();
-        }
         self.app_classification.rebuild_order();
         if let Some(cold) = &mut self.recent_recognition.cold {
             cold.rebuild_index();
         }
     }
 
-    pub(super) fn record_cold_session(&mut self, session: &Session, day_from: i64) {
-        if let Some(id) = session.cursor_id.as_deref()
-            && session.has_traffic()
-        {
-            if session.fact.device_id != DeviceId::UNIDENTIFIED {
-                self.device_last_traffic
-                    .record(session.fact.device_id, session.fact.last_seen_at_ms);
-                self.app_clients.add_cold(
-                    id,
-                    SessionSummaryState::from_fact(&session.fact).into(),
-                    day_from,
-                );
-            }
-            // Cold recognition is queried from the session archive on demand;
-            // keeping a per-session heap index here grows with retained rows.
+    pub(super) fn record_cold_session(&mut self, session: &Session) {
+        if session.has_traffic() && session.fact.device_id != DeviceId::UNIDENTIFIED {
+            self.device_last_traffic
+                .record(session.fact.device_id, session.fact.last_seen_at_ms);
         }
+        // Cold app-client and recognition data are queried from the session
+        // archive on demand; a per-session heap index would grow with retained
+        // rows and inflate every checkpoint.
     }
 
     pub(super) fn normalize_org(ingest: &DurabilityPipeline, id: OrganizationId) -> u64 {
@@ -1846,16 +1741,6 @@ impl RetentionProjectionBackup {
 mod shared_session_id_tests {
     use super::*;
 
-    fn observation(last_seen_at_ms: u64) -> AppClientLastSeen {
-        AppClientLastSeen {
-            last_seen_at_ms,
-            application_id: ApplicationId(1),
-            protocol_id: ProtocolId(6),
-            client_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            device_id: DeviceId(2),
-        }
-    }
-
     fn recognition(last_seen_at_ms: u64) -> ColdRecognitionData {
         ColdRecognitionData {
             last_seen_at_ms,
@@ -1874,18 +1759,6 @@ mod shared_session_id_tests {
             &SharedSessionId::empty().0,
             &SharedSessionId::empty().0
         ));
-    }
-
-    #[test]
-    fn app_client_summary_shares_one_id_allocation() {
-        let mut summary = AppClientSummary::default();
-        summary.add_cold("session-a", observation(1_000), 0);
-        let cold = summary.cold.as_ref().unwrap();
-        let entry = cold.entries.iter().next().unwrap();
-        let key = cold.by_session.keys().next().unwrap();
-        assert!(Arc::ptr_eq(&entry.session_id.0, &key.0));
-        assert_eq!(cold.entries.len(), 1);
-        assert_eq!(cold.by_session.len(), 1);
     }
 
     #[test]
@@ -1915,22 +1788,17 @@ mod shared_session_id_tests {
     fn checkpoint_json_keeps_plain_string_session_ids() {
         let mut summary = SessionSummaries::default();
         summary
-            .app_clients
-            .add_cold("session-a", observation(1_000), 0);
-        summary
             .recent_recognition
             .add_cold("session-a", recognition(1_000));
         let value = serde_json::to_value(&summary).unwrap();
-        assert_eq!(
-            value["app_clients"]["cold"]["entries"][0]["session_id"].as_str(),
-            Some("session-a")
-        );
         assert!(
             value["recent_recognition"]["cold"]["entries"]
                 .as_object()
                 .unwrap()
                 .contains_key("session-a")
         );
+        // Cold app-client observations are archive-derived, not checkpointed.
+        assert!(value["app_clients"].get("cold").is_none());
     }
 
     #[test]
@@ -1939,20 +1807,12 @@ mod shared_session_id_tests {
         for index in 0..8u64 {
             let id = format!("session-{index}");
             original
-                .app_clients
-                .add_cold(&id, observation(1_000 + index), 0);
-            original
                 .recent_recognition
                 .add_cold(&id, recognition(1_000 + index));
         }
         let bytes = serde_json::to_vec(&original).unwrap();
         let mut restored: SessionSummaries = serde_json::from_slice(&bytes).unwrap();
         restored.rebuild_orders();
-
-        let original_app = original.app_clients.cold.as_ref().unwrap();
-        let restored_app = restored.app_clients.cold.as_ref().unwrap();
-        assert_eq!(restored_app.entries, original_app.entries);
-        assert_eq!(restored_app.by_session, original_app.by_session);
 
         let original_recognition = original.recent_recognition.cold.as_ref().unwrap();
         let restored_recognition = restored.recent_recognition.cold.as_ref().unwrap();

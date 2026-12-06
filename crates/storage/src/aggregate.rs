@@ -485,6 +485,12 @@ impl HotAggregator {
         self.dirty_since_revision.get()
     }
 
+    /// Forget dirty buckets after the archive publication that consumed them.
+    pub(crate) fn clear_dirty(&self) {
+        self.dirty_buckets.borrow_mut().clear();
+        self.dirty_since_revision.set(self.revision);
+    }
+
     pub(crate) fn clear_dirty_if_revision(&self, revision: u64) -> bool {
         if self.revision == revision {
             self.dirty_buckets.borrow_mut().clear();

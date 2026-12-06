@@ -1839,3 +1839,65 @@ fn insight_journal_replay_matches_live_projection() {
     let reopened = TrafficEngine::open(dir.path()).unwrap();
     assert_eq!(reopened.projection().unwrap().insights.total_counts(), live);
 }
+
+#[test]
+fn deferred_projection_checkpoint_does_not_rearchive_cooled_sessions() {
+    const CHILD_ENV: &str = "NETQMON_DEFERRED_CHECKPOINT_TEST_DIR";
+    if let Some(path) = std::env::var_os(CHILD_ENV) {
+        let mut backend = TrafficEngine::open(Path::new(&path)).unwrap();
+        let now = BASE + 2 * DAY;
+        // days = 0 keeps the retained boundary fixed, so the checkpoint is
+        // deferred purely by the interval instead of by `committed`.
+        backend.maintain_retention(now, POLICY, 0).unwrap();
+        let baseline = backend
+            .session_archive
+            .as_ref()
+            .unwrap()
+            .total_rows()
+            .unwrap();
+        append(&mut backend, 2, now - 3 * HOUR, 10);
+        backend.maintain_retention(now + 60_000, POLICY, 0).unwrap();
+        let after_first = backend
+            .session_archive
+            .as_ref()
+            .unwrap()
+            .total_rows()
+            .unwrap();
+        backend
+            .maintain_retention(now + 120_000, POLICY, 7)
+            .unwrap();
+        let after_second = backend
+            .session_archive
+            .as_ref()
+            .unwrap()
+            .total_rows()
+            .unwrap();
+        assert_eq!(
+            after_first,
+            baseline + 1,
+            "deferred tick must archive the cooled session once"
+        );
+        assert_eq!(
+            after_second, after_first,
+            "a later tick must not re-archive the same session"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let test = format!(
+        "{}::deferred_projection_checkpoint_does_not_rearchive_cooled_sessions",
+        module_path!().split_once("::").unwrap().1
+    );
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test])
+        .env(CHILD_ENV, dir.path())
+        .env("NETQMON_PROJECTION_CHECKPOINT_INTERVAL_MS", "300000")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

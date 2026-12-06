@@ -1313,6 +1313,7 @@ fn device_last_traffic_seen_survives_cold_eviction_windows_and_reopen_without_co
     );
     assert_device_timestamps(&reopened);
     assert_app_counts(&reopened);
+    let rebuilds_before_recall = reopened.app_client_rebuild_count();
 
     // A traffic delta for the same lifetime supersedes its old cold timestamp.
     let late_delta = TelemetryBatch {
@@ -1333,22 +1334,15 @@ fn device_last_traffic_seen_survives_cold_eviction_windows_and_reopen_without_co
             .unwrap(),
         0
     );
+    assert_eq!(
+        reopened.app_client_rebuild_count(),
+        rebuilds_before_recall,
+        "a recall must be shadowed by the hot filter without rebuilding the cold cache"
+    );
     reopened
         .maintain_traffic(far_future + 2_000, POLICY)
         .unwrap();
     assert_eq!(reopened.application_client_count(app, None).unwrap(), 1);
-    assert!(
-        reopened
-            .projection()
-            .unwrap()
-            .summaries
-            .app_clients
-            .cold
-            .as_ref()
-            .unwrap()
-            .entries
-            .is_empty()
-    );
 
     // Verify DeviceLastTrafficSummary bounding evicts oldest entries cleanly.
     let mut summary = DeviceLastTrafficSummary::default();

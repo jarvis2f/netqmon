@@ -63,6 +63,12 @@ impl TrafficEngine {
         } else if result.is_ok() {
             self.retention_continuation_policy = None;
         }
+        if result.is_ok() {
+            let pending = std::mem::take(&mut self.pending_app_client_observations);
+            self.merge_app_client_cache(pending);
+        } else {
+            self.pending_app_client_observations.clear();
+        }
         result
     }
 
@@ -197,7 +203,10 @@ impl TrafficEngine {
                 projection.has_archived_sessions = true;
             }
             let evicted = !doomed.is_empty();
-            projection.evict_sessions(&self.ingest, doomed, &archived_set, backup.as_mut());
+            let cold_app_clients =
+                projection.evict_sessions(&self.ingest, doomed, &archived_set, backup.as_mut());
+            self.pending_app_client_observations
+                .extend(cold_app_clients);
             if flow_sessions_days != 0 {
                 let cutoff = now_ms.saturating_sub(u64::from(flow_sessions_days) * 86_400_000);
                 projection.prune_summaries_before(&self.ingest, cutoff);
@@ -296,6 +305,30 @@ impl TrafficEngine {
                     && self.ingest.acknowledged_through()
                         > Self::checkpoint_through(&self.archive)
                             .map_err(|error| wrap_err(committed, error))?);
+            // Coalesce projection checkpoints when explicitly configured. The
+            // journal tail keeps the projection recoverable between checkpoints.
+            // A checkpoint forced by an already-committed retention step stays
+            // immediate: deferring it leaves freshly COW-written session rows
+            // invisible to `lookup_in_snapshot` until the archive state rolls,
+            // so each tick re-archives the same sessions.
+            let checkpoint_interval = projection_checkpoint_interval_ms();
+            let checkpoint_due = checkpoint_interval == 0
+                || self
+                    .last_projection_checkpoint_ms
+                    .is_none_or(|last| now_ms.saturating_sub(last) >= checkpoint_interval)
+                || committed
+                || layout != current
+                || rotate_needed
+                || self.pending_retention_checkpoint
+                || self.pending_retention_rotate;
+            if checkpoint_needed && !checkpoint_due {
+                tracing::debug!(
+                    target: "netqmon::maintenance",
+                    tick_id,
+                    "projection checkpoint deferred by interval"
+                );
+            }
+            let checkpoint_needed = checkpoint_needed && checkpoint_due;
 
             if checkpoint_needed {
                 let stage_started = Instant::now();
@@ -334,9 +367,15 @@ impl TrafficEngine {
                 self.pending_admission_checkpoint = None;
                 committed = true;
                 self.pending_retention_checkpoint = false;
+                self.last_projection_checkpoint_ms = Some(now_ms);
                 projection.traffic.layout = layout;
                 projection.traffic.unload_archive();
                 for key in &hot_evict_keys {
+                    if let Some(session) = projection.sessions.get(key)
+                        && let Some(entry) = Projection::cached_app_client_entry(session)
+                    {
+                        self.pending_app_client_observations.push(entry);
+                    }
                     projection.evict_hot_session_to_cold(*key);
                 }
                 self.pending_retention_rotate |= rotate_needed;
@@ -565,10 +604,28 @@ impl TrafficEngine {
     /// # Errors
     ///
     /// Returns `WouldBlock` while a generation is pinned, or an archive error.
+    /// Merge bounded contribution-archive partitions. This archive is read by
+    /// insight and rollup queries; leaving it at one part per ingest hour makes
+    /// every query reopen hundreds of Parquet files.
+    ///
+    /// # Errors
+    ///
+    /// Returns `WouldBlock` while a generation is pinned, or an archive error.
+    pub fn compact_contrib(&mut self) -> io::Result<bool> {
+        self.contrib_archive.compact()
+    }
+
     pub fn compact_sessions(&mut self) -> io::Result<bool> {
-        match &self.session_archive {
+        let changed = match &self.session_archive {
             Some(archive) => archive.compact(),
             None => Ok(false),
+        }?;
+        if changed {
+            // Compaction publishes a new generation without changing which
+            // observations are visible; advance the cache metadata instead of
+            // forcing the next query to rescan.
+            self.merge_app_client_cache(Vec::new());
         }
+        Ok(changed)
     }
 }

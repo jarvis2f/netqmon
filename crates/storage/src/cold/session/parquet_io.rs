@@ -486,6 +486,108 @@ pub(super) fn read_pruned_session_rows(
     Ok((rows, total_rgs, decoded_rgs))
 }
 
+/// Read only the app-client projection of rows whose `last_seen_at_ms` falls in
+/// the half-open window. Row groups are pruned using the existing statistics.
+pub(super) fn read_pruned_app_client_rows(
+    path: &Path,
+    from_ms: i64,
+    to_ms: i64,
+    visit: &mut impl FnMut(&ColdAppClientRow<'_>) -> io::Result<()>,
+) -> io::Result<()> {
+    let file_bytes = File::open(path)?.metadata()?.len();
+    let builder =
+        ParquetRecordBatchReaderBuilder::try_new(File::open(path)?).map_err(io::Error::other)?;
+    let last_seen_col = builder
+        .parquet_schema()
+        .columns()
+        .iter()
+        .position(|c| c.name() == "last_seen_at_ms")
+        .ok_or_else(|| invalid_data("missing last_seen_at_ms column in session Parquet"))?;
+    let selected_rgs: Vec<usize> = builder
+        .metadata()
+        .row_groups()
+        .iter()
+        .enumerate()
+        .filter(|(_, rg)| match rg.column(last_seen_col).statistics() {
+            Some(Statistics::Int64(stats)) => {
+                let min_ok = stats.max_opt().is_none_or(|&max| max >= from_ms);
+                let max_ok = stats.min_opt().is_none_or(|&min| min < to_ms);
+                min_ok && max_ok
+            }
+            _ => true,
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if selected_rgs.is_empty() {
+        crate::page_cache::completed_read(path, file_bytes);
+        return Ok(());
+    }
+    let columns = [
+        "session_id",
+        "last_seen_at_ms",
+        "application_id",
+        "protocol_id",
+        "device_id",
+        "ip_version",
+        "client_ip",
+    ];
+    let mask = ProjectionMask::columns(builder.parquet_schema(), columns.iter().copied());
+    let reader = builder
+        .with_projection(mask)
+        .with_row_groups(selected_rgs)
+        .with_batch_size(SESSION_BATCH_ROWS)
+        .build()
+        .map_err(io::Error::other)?;
+    for batch in reader {
+        let batch = batch.map_err(io::Error::other)?;
+        let ids = batch
+            .column_by_name("session_id")
+            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+            .ok_or_else(|| invalid_data("invalid session_id column in session Parquet"))?;
+        let last_seen = batch
+            .column_by_name("last_seen_at_ms")
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+            .ok_or_else(|| invalid_data("invalid last_seen_at_ms column in session Parquet"))?;
+        let application = batch
+            .column_by_name("application_id")
+            .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid_data("invalid application_id column in session Parquet"))?;
+        let protocol = batch
+            .column_by_name("protocol_id")
+            .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid_data("invalid protocol_id column in session Parquet"))?;
+        let device = batch
+            .column_by_name("device_id")
+            .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid_data("invalid device_id column in session Parquet"))?;
+        let ip_version = batch
+            .column_by_name("ip_version")
+            .and_then(|c| c.as_any().downcast_ref::<UInt8Array>())
+            .ok_or_else(|| invalid_data("invalid ip_version column in session Parquet"))?;
+        let client_ip = batch
+            .column_by_name("client_ip")
+            .and_then(|c| c.as_any().downcast_ref::<BinaryArray>())
+            .ok_or_else(|| invalid_data("invalid client_ip column in session Parquet"))?;
+        for row in 0..batch.num_rows() {
+            let ls = last_seen.value(row);
+            if ls < from_ms || ls >= to_ms {
+                continue;
+            }
+            visit(&ColdAppClientRow {
+                session_id: ids.value(row),
+                last_seen_at_ms: ls,
+                application_id: application.value(row),
+                protocol_id: protocol.value(row),
+                device_id: device.value(row),
+                ip_version: ip_version.value(row),
+                client_ip: client_ip.value(row),
+            })?;
+        }
+    }
+    crate::page_cache::completed_read(path, file_bytes);
+    Ok(())
+}
+
 pub(super) fn read_all_session_rows(path: &Path) -> io::Result<Vec<ColdSessionRow>> {
     let file_bytes = File::open(path)?.metadata()?.len();
     let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)

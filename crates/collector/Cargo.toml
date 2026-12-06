@@ -39,6 +39,7 @@ base64 = "0.22"
 subtle = "2.6.1"
 futures-util = "0.3.34"
 moka = { version = "0.12.16", features = ["future", "sync"] }
+mimalloc = "0.1.52"
 tokio = { version = "1.53.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tower = { version = "0.5.2", features = ["util"] }
 tower-http = { version = "0.7.0", features = ["limit", "timeout", "fs"] }

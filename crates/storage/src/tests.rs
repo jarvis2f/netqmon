@@ -560,6 +560,220 @@ fn dns_resolution_is_time_aware_and_client_scoped() {
 }
 
 #[test]
+fn dns_prune_splits_ttl_and_age_paths_with_indexes() {
+    let mut storage = setup();
+    let now = NOW as i64;
+    let cutoff = now - 7 * 86_400_000;
+    let insert = |storage: &SqliteStorage, kind: &str, observed_at: i64, expires_at: i64| {
+        storage
+            .connection()
+            .execute(
+                "INSERT INTO dns_observations
+                    (gateway_id, client_ip, domain, answer_ip, record_type, ttl, observed_at, expires_at)
+                 VALUES ('gateway-1', X'C0000201', ?1, X'C0000202', 1, 60, ?2, ?3)",
+                params![kind, observed_at, expires_at],
+            )
+            .unwrap();
+    };
+    for index in 0..4 {
+        insert(&storage, &format!("ttl-{index}"), now, now - 1);
+    }
+    for index in 0..3 {
+        insert(&storage, &format!("age-{index}"), cutoff - 1, now + 60_000);
+    }
+    for index in 0..3 {
+        insert(&storage, &format!("fresh-{index}"), now, now + 60_000);
+    }
+
+    let (deleted, complete) = storage.prune_dns_observations(now as u64, 7, 4).unwrap();
+    assert_eq!(deleted, 4, "shared budget must cap one invocation");
+    assert!(!complete);
+    // Both paths progressed in the same invocation (2 TTL + 2 age).
+    let ttl_left: i64 = storage
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM dns_observations WHERE domain LIKE 'ttl-%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let age_left: i64 = storage
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM dns_observations WHERE domain LIKE 'age-%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(ttl_left, 2);
+    assert_eq!(age_left, 1);
+
+    let mut complete = false;
+    for _ in 0..4 {
+        let (_, done) = storage.prune_dns_observations(now as u64, 7, 4).unwrap();
+        if done {
+            complete = true;
+            break;
+        }
+    }
+    assert!(complete);
+    let remaining: Vec<String> = storage
+        .connection()
+        .prepare("SELECT domain FROM dns_observations ORDER BY domain")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(remaining.len(), 3);
+    assert!(remaining.iter().all(|domain| domain.starts_with("fresh-")));
+
+    for (query, index) in [
+        (
+            "EXPLAIN QUERY PLAN SELECT rowid FROM dns_observations
+             WHERE expires_at < ?1 ORDER BY expires_at LIMIT ?2",
+            "dns_observations_expires_at",
+        ),
+        (
+            "EXPLAIN QUERY PLAN SELECT rowid FROM dns_observations
+             WHERE observed_at < ?1 ORDER BY observed_at LIMIT ?2",
+            "dns_observations_observed_at",
+        ),
+    ] {
+        let plan: Vec<String> = storage
+            .connection()
+            .prepare(query)
+            .unwrap()
+            .query_map(params![now as i64, 10], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|step| step.contains(index)),
+            "expected {index} in plan, got {plan:?}"
+        );
+    }
+}
+
+#[test]
+fn dns_prune_keeps_both_paths_progressing_with_a_tiny_batch() {
+    let mut storage = setup();
+    let now = NOW as i64;
+    let cutoff = now - 7 * 86_400_000;
+    for (domain, observed_at, expires_at) in
+        [("ttl", now, now - 1), ("age", cutoff - 1, now + 60_000)]
+    {
+        storage
+            .connection()
+            .execute(
+                "INSERT INTO dns_observations
+                    (gateway_id, client_ip, domain, answer_ip, record_type, ttl, observed_at, expires_at)
+                 VALUES ('gateway-1', X'C0000201', ?1, X'C0000202', 1, 60, ?2, ?3)",
+                params![domain, observed_at, expires_at],
+            )
+            .unwrap();
+    }
+    // A configured batch of one is raised to two when both paths are active,
+    // so neither the TTL nor the age sweep can starve the other.
+    let (deleted, complete) = storage.prune_dns_observations(now as u64, 7, 1).unwrap();
+    assert_eq!(deleted, 2);
+    assert!(!complete);
+    let (deleted, complete) = storage.prune_dns_observations(now as u64, 7, 1).unwrap();
+    assert_eq!(deleted, 0);
+    assert!(complete);
+}
+
+#[test]
+fn dns_prune_reports_incomplete_when_ttl_half_batch_fills() {
+    let mut storage = setup();
+    let now = NOW as i64;
+    for index in 0..5 {
+        storage
+            .connection()
+            .execute(
+                "INSERT INTO dns_observations
+                    (gateway_id, client_ip, domain, answer_ip, record_type, ttl, observed_at, expires_at)
+                 VALUES ('gateway-1', X'C0000201', ?1, X'C0000202', 1, 60, ?2, ?3)",
+                params![format!("ttl-only-{index}"), now, now - 1],
+            )
+            .unwrap();
+    }
+    // With dns_days > 0 half the budget is reserved for the age path, so a
+    // full TTL half-batch must report incomplete even though total < max_rows.
+    let (deleted, complete) = storage.prune_dns_observations(now as u64, 7, 4).unwrap();
+    assert_eq!(deleted, 2);
+    assert!(!complete);
+    let mut rounds = 0;
+    loop {
+        let (deleted, complete) = storage.prune_dns_observations(now as u64, 7, 4).unwrap();
+        rounds += 1;
+        if complete {
+            break;
+        }
+        assert!(rounds < 10);
+        assert!(deleted > 0);
+    }
+    assert_eq!(rounds, 2);
+    let left: i64 = storage
+        .connection()
+        .query_row("SELECT COUNT(*) FROM dns_observations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn dns_prune_uses_strict_boundaries_and_zero_days_keeps_age_rows() {
+    let mut storage = setup();
+    let now = NOW as i64;
+    let cutoff = now - 7 * 86_400_000;
+    for (domain, observed_at, expires_at) in [
+        ("boundary-ttl", now, now),
+        ("boundary-age", cutoff, now + 1),
+        ("old-age", cutoff - 1, now + 1),
+        ("expired", now, now - 1),
+    ] {
+        storage
+            .connection()
+            .execute(
+                "INSERT INTO dns_observations
+                    (gateway_id, client_ip, domain, answer_ip, record_type, ttl, observed_at, expires_at)
+                 VALUES ('gateway-1', X'C0000201', ?1, X'C0000202', 1, 60, ?2, ?3)",
+                params![domain, observed_at, expires_at],
+            )
+            .unwrap();
+    }
+    // dns_days = 0 disables the age path. Strict `<` keeps boundary rows.
+    let (deleted, complete) = storage.prune_dns_observations(now as u64, 0, 100).unwrap();
+    assert_eq!(deleted, 1);
+    assert!(complete);
+    let remaining: Vec<String> = storage
+        .connection()
+        .prepare("SELECT domain FROM dns_observations ORDER BY domain")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(remaining, vec!["boundary-age", "boundary-ttl", "old-age"]);
+
+    // The age path removes only observations strictly older than the cutoff.
+    let (deleted, complete) = storage.prune_dns_observations(now as u64, 7, 100).unwrap();
+    assert_eq!(deleted, 1);
+    assert!(complete);
+    let age_left: i64 = storage
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM dns_observations WHERE domain LIKE '%age'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(age_left, 1);
+}
+
+#[test]
 fn device_evidence_accumulates_and_survives_reopen() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("netqmon.db");
