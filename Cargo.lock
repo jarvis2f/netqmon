@@ -1576,7 +1576,7 @@ dependencies = [
 
 [[package]]
 name = "netqmon-agent"
-version = "1.2.0-beta.2"
+version = "1.2.0-beta.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -1607,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "netqmon-classifier-client"
-version = "1.2.0-beta.2"
+version = "1.2.0-beta.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -1617,7 +1617,7 @@ dependencies = [
 
 [[package]]
 name = "netqmon-classifier-manager"
-version = "1.2.0-beta.2"
+version = "1.2.0-beta.3"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -1637,7 +1637,7 @@ dependencies = [
 
 [[package]]
 name = "netqmon-collector"
-version = "1.2.0-beta.2"
+version = "1.2.0-beta.3"
 dependencies = [
  "argon2",
  "axum",
@@ -1680,7 +1680,7 @@ dependencies = [
 
 [[package]]
 name = "netqmon-geo"
-version = "1.2.0-beta.2"
+version = "1.2.0-beta.3"
 dependencies = [
  "maxminddb",
  "serde",
@@ -1689,7 +1689,7 @@ dependencies = [
 
 [[package]]
 name = "netqmon-protocol"
-version = "1.2.0-beta.2"
+version = "1.2.0-beta.3"
 dependencies = [
  "prost",
  "prost-build",
@@ -1703,7 +1703,7 @@ dependencies = [
 
 [[package]]
 name = "netqmon-storage"
-version = "1.2.0-beta.2"
+version = "1.2.0-beta.3"
 dependencies = [
  "arrow-array",
  "arrow-schema",
