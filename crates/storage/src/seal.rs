@@ -85,6 +85,9 @@ pub(crate) fn seal(dir: &Path, seq: u64, facts: &[TrafficFact]) -> io::Result<Pa
     }
     let dict_refs = compute_dict_refs(facts);
     directory.sync_all()?;
+    if let Ok(file) = File::open(dir.join(&filename)) {
+        crate::page_cache::dontneed(&file);
+    }
     Ok(PartEntry {
         filename,
         row_count,
@@ -150,7 +153,9 @@ pub(crate) fn fact_batch(facts: &[TrafficFact]) -> io::Result<RecordBatch> {
 }
 
 pub(crate) fn read_part(dir: &Path, part: &PartEntry) -> io::Result<Vec<TrafficFact>> {
-    let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(dir.join(&part.filename))?)
+    let path = dir.join(&part.filename);
+    let file_bytes = File::open(&path)?.metadata()?.len();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&path)?)
         .and_then(ParquetRecordBatchReaderBuilder::build)
         .map_err(io::Error::other)?;
     let mut facts = Vec::new();
@@ -177,6 +182,7 @@ pub(crate) fn read_part(dir: &Path, part: &PartEntry) -> io::Result<Vec<TrafficF
             "Parquet dict_refs disagree with the manifest",
         ));
     }
+    crate::page_cache::completed_read(&path, file_bytes);
     Ok(facts)
 }
 

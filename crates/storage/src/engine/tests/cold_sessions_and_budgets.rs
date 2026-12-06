@@ -1555,6 +1555,7 @@ fn maintain_retention_post_commit_faults_preserve_projection_and_retry_in_same_p
             .test_ingest_dir()
             .join(format!("ingest-base-{next_seq}.json.tmp"));
         fs::create_dir(&blocker).unwrap();
+        engine.test_force_rotate_once();
 
         let err = engine
             .maintain_retention_detailed(now, POLICY, 1)
@@ -1803,4 +1804,43 @@ fn retention_without_cold_sessions_preserves_visibility_until_manifest_rename() 
     let reopened = TrafficEngine::open(dir.path()).unwrap();
     assert!(reopened.session_by_id(&id).unwrap().is_none());
     assert_eq!(reopened.unique_session_count(ALL).unwrap(), 0);
+}
+
+#[test]
+fn dictionary_tombstones_survive_reopen() {
+    let (dir, mut engine) = setup();
+    let mut old = batch(1, BASE, 10);
+    old.flows[0].policy_flow_id = "expired-policy".to_owned();
+    engine.append_batch(&old, &[], BASE).unwrap();
+    let now = BASE + 2 * DAY;
+    let recent = batch(2, now - 1_000, 20);
+    engine.append_batch(&recent, &[], now - 1_000).unwrap();
+    engine.maintain_retention(now, POLICY, 1).unwrap();
+    let kind = crate::dictionary::DictionaryKind::PolicyFlow;
+    assert!(engine.dictionary_id(kind, "expired-policy").is_none());
+    drop(engine);
+    let reopened = TrafficEngine::open(dir.path()).unwrap();
+    assert!(reopened.dictionary_id(kind, "expired-policy").is_none());
+}
+
+#[test]
+fn dictionary_tombstones_allow_reinterning_after_reopen() {
+    let (dir, mut engine) = setup();
+    let mut old = batch(1, BASE, 10);
+    old.flows[0].policy_flow_id = "reused-policy".to_owned();
+    engine.append_batch(&old, &[], BASE).unwrap();
+    let now = BASE + 2 * DAY;
+    let recent = batch(2, now - 1_000, 20);
+    engine.append_batch(&recent, &[], now - 1_000).unwrap();
+    engine.maintain_retention(now, POLICY, 1).unwrap();
+    let kind = crate::dictionary::DictionaryKind::PolicyFlow;
+    assert!(engine.dictionary_id(kind, "reused-policy").is_none());
+
+    let mut reused = batch(3, now, 30);
+    reused.flows[0].policy_flow_id = "reused-policy".to_owned();
+    engine.append_batch(&reused, &[], now).unwrap();
+    drop(engine);
+
+    let reopened = TrafficEngine::open(dir.path()).unwrap();
+    assert!(reopened.dictionary_id(kind, "reused-policy").is_some());
 }

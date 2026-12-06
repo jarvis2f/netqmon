@@ -1,4 +1,5 @@
 use super::*;
+use crate::cold::session::SessionScanQuery;
 
 impl TrafficEngine {
     /// Read cumulative snapshots of traffic-bearing sessions (**hot-only**).
@@ -1176,19 +1177,12 @@ impl TrafficEngine {
     ) -> io::Result<RecognitionSessionSummary> {
         let projection = self.projection()?;
         let requested_from = window.from_ms.max(self.sessions_retained_from_ms()?);
-        let cold_coverage_from = projection
-            .summaries
-            .recent_recognition
-            .cold
-            .as_ref()
-            .and_then(|cold| cold.coverage_from)
-            .map_or(0, last_seen_sort_value);
-        let effective_from = requested_from.max(cold_coverage_from);
+        let retained_from = self.sessions_retained_from_ms()?;
+        let effective_from = requested_from;
         let mut summary = RecognitionSessionSummary {
             groups: Vec::new(),
             coverage_from: effective_from.min(window.to_ms).max(0) as u64,
-            recognition_truncated: requested_from < window.to_ms
-                && cold_coverage_from > requested_from,
+            recognition_truncated: window.from_ms < retained_from,
         };
         if effective_from >= window.to_ms {
             return Ok(summary);
@@ -1198,6 +1192,10 @@ impl TrafficEngine {
             u64,
         > = BTreeMap::new();
         let mut truncated_by_budget = false;
+        if budget.is_some_and(|b| b.check_deadline().is_err()) {
+            summary.recognition_truncated = true;
+            return Ok(summary);
+        }
         for (index, session) in projection.sessions.values().enumerate() {
             if let Some(budget) = budget {
                 if index % 4096 == 0 && budget.check_deadline().is_err() {
@@ -1225,31 +1223,50 @@ impl TrafficEngine {
                 ))
                 .or_default() += 1;
         }
-        let from_u64 = u64::try_from(effective_from.max(0)).unwrap_or(0);
-        let to_u64 = u64::try_from(window.to_ms.max(0)).unwrap_or(0);
-        if from_u64 < to_u64 {
-            for (index, data) in projection
-                .summaries
-                .recent_recognition
-                .range(from_u64, to_u64)
-                .enumerate()
-            {
-                if let Some(budget) = budget {
-                    if index % 4096 == 0 && budget.check_deadline().is_err() {
-                        truncated_by_budget = true;
-                        break;
-                    }
+        if let Some(archive) = &self.session_archive {
+            let mut visited = 0usize;
+            let hot_ids: HashSet<&str> = projection
+                .sessions
+                .values()
+                .filter_map(|session| session.cursor_id.as_deref())
+                .collect();
+            let query = SessionScanQuery {
+                from_ms: effective_from,
+                to_ms: window.to_ms,
+                gateway_id: None,
+                ascending: true,
+                offset: 0,
+                limit: usize::MAX,
+            };
+            match archive.visit_window(query, &mut |row| {
+                if hot_ids.contains(row.session_id.as_str()) {
+                    return Ok(());
                 }
-                *grouped
-                    .entry((
-                        data.application_id,
-                        data.protocol_id,
-                        data.domain_id,
-                        data.has_domain_application_evidence,
-                        data.has_ndpi_application_evidence,
-                        data.unmatched_ndpi.clone(),
-                    ))
-                    .or_default() += 1;
+                if visited % 4096 == 0 && budget.is_some_and(|b| b.check_deadline().is_err()) {
+                    truncated_by_budget = true;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "query deadline"));
+                }
+                visited += 1;
+                if has_traffic(row.upload_bytes, row.download_bytes, row.packets) {
+                    let (has_domain_app, has_ndpi_app, unmatched_ndpi) =
+                        extract_recognition_evidence(&row.evidence_json);
+                    *grouped
+                        .entry((
+                            ApplicationId(row.application_id),
+                            ProtocolId(row.protocol_id),
+                            DomainId(row.domain_id),
+                            has_domain_app,
+                            has_ndpi_app,
+                            unmatched_ndpi,
+                        ))
+                        .or_default() += 1;
+                }
+                Ok(())
+            }) {
+                Ok(_) => {}
+                Err(error) if truncated_by_budget && error.kind() == io::ErrorKind::Interrupted => {
+                }
+                Err(error) => return Err(error),
             }
         }
         if truncated_by_budget {

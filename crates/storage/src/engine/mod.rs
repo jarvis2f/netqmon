@@ -11,6 +11,8 @@ use std::num::NonZeroUsize;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use netqmon_protocol::v1::{Direction, FlowDelta, FlowLifecycle, FlowScope, TelemetryBatch};
 use serde::{
@@ -86,6 +88,7 @@ const DEFAULT_MAX_GROUP_SESSION_ENTRIES: usize = 4_096;
 const DEFAULT_MAX_SUMMARY_DEVICES_PER_KEY: usize = 4_096;
 const DEFAULT_MAX_DEVICE_TRAFFIC_TIMESTAMPS: usize = 65_536;
 const MAX_COLD_APP_CLIENT_LAST_SEEN: usize = 262_144;
+#[allow(dead_code)] // Legacy checkpoint summary decoding only.
 // A full day at 5.6 new flows/s is 483,840 sessions.
 const MAX_COLD_RECOGNITION_SESSIONS: usize = 524_288;
 const DEFAULT_MAX_TIMESTAMPS_PER_DEVICE: usize = 4_096;
@@ -230,6 +233,8 @@ pub struct TrafficEngine {
     test_budgets: Option<(u64, u64, u64)>,
     #[cfg(test)]
     test_cold_contrib_enabled: Option<bool>,
+    #[cfg(test)]
+    test_force_rotate_once: bool,
     #[cfg(test)]
     test_hot_session_evict_enabled: Option<bool>,
     #[cfg(any(test, feature = "test-support"))]
@@ -568,6 +573,8 @@ impl TrafficEngine {
             test_budgets: None,
             #[cfg(test)]
             test_cold_contrib_enabled: None,
+            #[cfg(test)]
+            test_force_rotate_once: false,
             #[cfg(test)]
             test_hot_session_evict_enabled: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -1922,6 +1929,11 @@ impl TrafficEngine {
     #[cfg(test)]
     fn set_test_cold_contrib_enabled(&mut self, enabled: bool) {
         self.test_cold_contrib_enabled = Some(enabled);
+    }
+
+    #[cfg(test)]
+    fn test_force_rotate_once(&mut self) {
+        self.test_force_rotate_once = true;
     }
 
     fn commit(

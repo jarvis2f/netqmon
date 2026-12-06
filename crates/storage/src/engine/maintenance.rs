@@ -1,5 +1,9 @@
 use super::*;
 
+// Correlate INFO phase records with external cgroup sampling. Example on pve-dev:
+// while :; do printf '%s ' "$(date +%s.%N)"; cat /sys/fs/cgroup/<controller>/memory.current; cat /sys/fs/cgroup/<controller>/memory.stat; sleep 0.05; done
+static MAINTENANCE_TICK_ID: AtomicU64 = AtomicU64::new(1);
+
 impl TrafficEngine {
     /// Advance traffic retention cutoffs and publish a single new snapshot.
     /// Late writes and evidence use the published cutoffs. Retention cutoffs
@@ -69,6 +73,7 @@ impl TrafficEngine {
         flow_sessions_days: u32,
         continuing: bool,
     ) -> Result<(), MaintainRetentionError> {
+        let tick_id = MAINTENANCE_TICK_ID.fetch_add(1, Ordering::Relaxed);
         let post_commit = |error| MaintainRetentionError {
             stage: RetentionCommitStage::PostCommit,
             error,
@@ -102,12 +107,14 @@ impl TrafficEngine {
         let mut reservation = self
             .disk_write_reservation(cold_limit, temp_limit)
             .map_err(before_publication)?;
-        reservation
-            .reserve(
-                self.checkpoint_disk_output(layout, Some(cool_before))
-                    .map_err(before_publication)?,
-            )
+        let stage_started = Instant::now();
+        let disk_estimate = self
+            .checkpoint_disk_output(layout, Some(cool_before))
             .map_err(before_publication)?;
+        reservation
+            .reserve(disk_estimate)
+            .map_err(before_publication)?;
+        tracing::info!(target: "netqmon::maintenance", tick_id, stage = "disk_estimate", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = 0u64, output_rows = 0u64, estimated_bytes = disk_estimate, executed = true, "maintenance stage complete");
 
         let pre_session_retained_from_ms = self
             .sessions_retained_from_ms()
@@ -122,6 +129,7 @@ impl TrafficEngine {
         // Commit point for session retention shrink: publish the sessions
         // manifest (and advance `sessions_retained_from_ms`) before evicting
         // projection sessions and publishing the traffic checkpoint.
+        let stage_started = Instant::now();
         let archived_candidates = match self.maintain_session_archive(
             now_ms,
             cool_before,
@@ -160,6 +168,7 @@ impl TrafficEngine {
                 return Err(before_publication(error));
             }
         };
+        tracing::info!(target: "netqmon::maintenance", tick_id, stage = "session_archive_cow", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = archived_candidates.len(), output_rows = archived_candidates.len(), estimated_bytes = 0u64, executed = true, "maintenance stage complete");
 
         let post_session_retained_from_ms = self.sessions_retained_from_ms().map_err(|error| {
             self.pending_retention_session_recovery = true;
@@ -193,20 +202,54 @@ impl TrafficEngine {
                 let cutoff = now_ms.saturating_sub(u64::from(flow_sessions_days) * 86_400_000);
                 projection.prune_summaries_before(&self.ingest, cutoff);
             }
+            let stage_started = Instant::now();
             projection
                 .refresh_app_classification(&self.ingest, self.session_archive.as_ref())
                 .map_err(|error| wrap_err(committed, error))?;
-            if projection
-                .summaries
-                .recent_recognition
-                .cold
-                .as_ref()
-                .is_some_and(|cold| cold.entries.len() > 4096)
-            {
-                projection
-                    .summaries
-                    .recent_recognition
-                    .prune_cold(now_ms.saturating_sub(48 * 3_600_000));
+            tracing::info!(target: "netqmon::maintenance", tick_id, stage = "app_classification_refresh", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = 0u64, output_rows = 0u64, estimated_bytes = 0u64, executed = true, "maintenance stage complete");
+            let mut referenced_policy_flows = HashSet::new();
+            for session in projection.sessions.values() {
+                if let Some(policy) = session.fact.policy_flow {
+                    referenced_policy_flows.insert(policy.flow_id.0);
+                }
+            }
+            // A pinned archive generation can still resolve dictionary IDs, so
+            // defer tombstoning until every generation is unpinned.
+            let mut contrib_unpinned = false;
+            self.contrib_archive
+                .store()
+                .with_unpinned_generations(|_| {
+                    contrib_unpinned = true;
+                    Ok(())
+                })
+                .map_err(|error| wrap_err(committed, error))?;
+            let mut session_unpinned = self.session_archive.is_none();
+            if let Some(archive) = self.session_archive.as_ref() {
+                archive
+                    .store()
+                    .with_unpinned_generations(|_| {
+                        session_unpinned = true;
+                        Ok(())
+                    })
+                    .map_err(|error| wrap_err(committed, error))?;
+            }
+            if contrib_unpinned && session_unpinned {
+                {
+                    let mut mark = |refs: &ColdDictRefs| {
+                        referenced_policy_flows.extend(refs.policy_flow_ids.iter().copied());
+                    };
+                    self.contrib_archive
+                        .visit_dict_refs(&mut mark)
+                        .map_err(|error| wrap_err(committed, error))?;
+                    if let Some(archive) = self.session_archive.as_ref() {
+                        archive
+                            .visit_dict_refs(&mut mark)
+                            .map_err(|error| wrap_err(committed, error))?;
+                    }
+                }
+                self.ingest
+                    .prune_policy_flows(|id| referenced_policy_flows.contains(&id))
+                    .map_err(|error| wrap_err(committed, error))?;
             }
             let hot_evict_keys: HashSet<FlowSessionKey> = if hot_evict_enabled {
                 archived_candidates
@@ -231,8 +274,14 @@ impl TrafficEngine {
                 .pin_for_query()
                 .map_err(|e| wrap_err(committed, e))?
                 .is_some_and(|snap| layout.day_from() > snap.manifest.state.retained_from_ms);
+            // Policy-flow removals are made durable by the dictionary tombstone
+            // sidecar, so eviction alone no longer needs a full journal rotation.
+            #[cfg(test)]
+            let force_rotate = std::mem::take(&mut self.test_force_rotate_once);
+            #[cfg(not(test))]
+            let force_rotate = false;
             let rotate_needed =
-                self.pending_retention_rotate || self.ingest.needs_rotation() || evicted;
+                self.pending_retention_rotate || self.ingest.needs_rotation() || force_rotate;
             // A failed rotation leaves the old segment writable. Checkpoint any
             // newly acknowledged tail before retrying with the current layout.
             let checkpoint_needed = self.pending_retention_checkpoint
@@ -249,6 +298,7 @@ impl TrafficEngine {
                             .map_err(|error| wrap_err(committed, error))?);
 
             if checkpoint_needed {
+                let stage_started = Instant::now();
                 let pre_checkpoint = self
                     .archive
                     .snapshot()
@@ -291,9 +341,11 @@ impl TrafficEngine {
                 }
                 self.pending_retention_rotate |= rotate_needed;
                 publication.map_err(post_commit)?;
+                tracing::info!(target: "netqmon::maintenance", tick_id, stage = "projection_checkpoint_write", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = 0u64, output_rows = 0u64, estimated_bytes = disk_estimate, executed = true, "maintenance stage complete");
             }
 
             if rotate_needed {
+                let stage_started = Instant::now();
                 self.pending_retention_rotate = true;
                 Self::rotate(
                     &self.archive,
@@ -303,7 +355,9 @@ impl TrafficEngine {
                     &projection,
                 )
                 .map_err(|e| wrap_err(committed, e))?;
+                tracing::info!(target: "netqmon::maintenance", tick_id, stage = "rotate_dictionary_build", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = 0u64, output_rows = 0u64, estimated_bytes = 0u64, executed = true, "maintenance stage complete");
             }
+            let stage_started = Instant::now();
             Self::reclaim(
                 &self.archive,
                 &self.contrib_archive,
@@ -311,6 +365,7 @@ impl TrafficEngine {
                 &self.ingest,
             )
             .map_err(|error| wrap_err(committed, error))?;
+            tracing::info!(target: "netqmon::maintenance", tick_id, stage = "reclaim", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = 0u64, output_rows = 0u64, estimated_bytes = 0u64, executed = true, "maintenance stage complete");
             self.pending_retention_rotate = false;
             Ok(())
         })();

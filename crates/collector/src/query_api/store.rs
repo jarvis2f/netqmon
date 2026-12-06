@@ -32,6 +32,15 @@ pub(crate) struct StoreQueries {
     engine: QueryEngine,
     // Access is serialized by the traffic query mutex.
     overview_cache: RefCell<details::OverviewCache>,
+    diagnostics_cache: RefCell<
+        Option<(
+            std::time::Instant,
+            u64,
+            Vec<netqmon_storage::engine::RecognitionSessionGroup>,
+            bool,
+            u64,
+        )>,
+    >,
 }
 
 impl StoreQueries {
@@ -40,6 +49,7 @@ impl StoreQueries {
             backend: TrafficEngine::open(dir)?,
             engine: QueryEngine::new(QueryLimits::from_env())?,
             overview_cache: RefCell::default(),
+            diagnostics_cache: RefCell::new(None),
         })
     }
 
@@ -62,6 +72,7 @@ impl StoreQueries {
             policy.flow_sessions_days,
         )?;
         self.overview_cache.borrow_mut().entry = None;
+        *self.diagnostics_cache.borrow_mut() = None;
         Ok(())
     }
 

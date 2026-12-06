@@ -2,25 +2,7 @@ use super::*;
 
 #[test]
 fn recognition_session_summary_with_budget_marks_truncated_when_deadline_expires() {
-    let (_dir, mut engine) = setup();
-    engine
-        .projection
-        .as_mut()
-        .unwrap()
-        .summaries
-        .recent_recognition
-        .add_cold(
-            "budget-entry",
-            ColdRecognitionData {
-                last_seen_at_ms: BASE + 1,
-                application_id: ApplicationId(0),
-                protocol_id: ProtocolId(0),
-                domain_id: DomainId(0),
-                has_domain_application_evidence: false,
-                has_ndpi_application_evidence: false,
-                unmatched_ndpi: Vec::new(),
-            },
-        );
+    let (_dir, engine) = setup();
     let window = TimeWindow {
         from_ms: BASE as i64,
         to_ms: (BASE + DAY) as i64,
@@ -36,13 +18,12 @@ fn recognition_session_summary_with_budget_marks_truncated_when_deadline_expires
         .recognition_session_summary_with_budget(window, &budget)
         .unwrap();
     assert!(summary.recognition_truncated);
-    assert_eq!(
+    assert!(
         engine
             .recognition_session_summary(window)
             .unwrap()
             .groups
-            .len(),
-        1
+            .is_empty()
     );
 }
 
@@ -542,6 +523,15 @@ fn old_v5_checkpoint_restores_classification_for_hot_and_cold_applications() {
             .sum::<u64>(),
         2
     );
+    assert!(
+        reopened
+            .projection()
+            .unwrap()
+            .summaries
+            .recent_recognition
+            .cold
+            .is_none()
+    );
 }
 
 #[test]
@@ -688,74 +678,28 @@ fn v5_classification_backfill_excludes_shadowed_cold_rows() {
 }
 
 #[test]
-fn recognition_covers_a_day_at_contract_rate_and_reports_capacity_evictions() {
-    let (_dir, mut engine) = setup();
-    let add_session = |engine: &mut TrafficEngine, index: usize| {
-        let last_seen_at_ms = BASE
-            + if index == 1 {
-                0
-            } else {
-                index as u64 * 5_000 / 28
-            };
+fn recognition_summary_does_not_use_or_populate_legacy_cold_index() {
+    let (_dir, engine) = setup();
+    assert!(
         engine
-            .projection
-            .as_mut()
+            .projection()
             .unwrap()
             .summaries
             .recent_recognition
-            .add_cold(
-                &index.to_string(),
-                ColdRecognitionData {
-                    last_seen_at_ms,
-                    application_id: ApplicationId(0),
-                    protocol_id: ProtocolId(0),
-                    domain_id: DomainId(0),
-                    has_domain_application_evidence: false,
-                    has_ndpi_application_evidence: false,
-                    unmatched_ndpi: Vec::new(),
-                },
-            );
-    };
-    let day_sessions = 483_840;
-    for index in 0..day_sessions {
-        add_session(&mut engine, index);
-    }
-    let day = TimeWindow {
-        from_ms: BASE as i64,
-        to_ms: (BASE + DAY) as i64,
-    };
-    let summary = engine.recognition_session_summary(day).unwrap();
-    assert!(!summary.recognition_truncated);
-    assert_eq!(summary.coverage_from, BASE);
-    assert_eq!(summary.groups[0].count, day_sessions as u64);
-
-    for index in day_sessions..MAX_COLD_RECOGNITION_SESSIONS {
-        add_session(&mut engine, index);
-    }
-    let summary = engine.recognition_session_summary(ALL).unwrap();
-    assert!(!summary.recognition_truncated);
-    assert_eq!(
-        summary.groups[0].count,
-        MAX_COLD_RECOGNITION_SESSIONS as u64
+            .cold
+            .is_none()
     );
-
-    add_session(&mut engine, MAX_COLD_RECOGNITION_SESSIONS);
     let summary = engine.recognition_session_summary(ALL).unwrap();
-    assert!(summary.recognition_truncated);
-    assert_eq!(summary.coverage_from, BASE + 1);
-    assert_eq!(
-        summary.groups[0].count,
-        MAX_COLD_RECOGNITION_SESSIONS as u64 - 1
+    assert!(summary.groups.is_empty());
+    assert!(
+        engine
+            .projection()
+            .unwrap()
+            .summaries
+            .recent_recognition
+            .cold
+            .is_none()
     );
-    assert!(engine.recognition_session_groups(ALL).is_err());
-    let covered = engine
-        .recognition_session_summary(TimeWindow {
-            from_ms: (BASE + 1) as i64,
-            ..ALL
-        })
-        .unwrap();
-    assert!(!covered.recognition_truncated);
-    assert_eq!(covered.groups, summary.groups);
 }
 
 #[test]

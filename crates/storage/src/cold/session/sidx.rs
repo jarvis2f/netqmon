@@ -173,6 +173,7 @@ pub(crate) fn validate_sidx_file(path: &Path, entry: &ColdPartEntry) -> io::Resu
         }
         prev = Some((hash, id_str));
     }
+    crate::page_cache::completed_read(path, len);
     Ok(())
 }
 
@@ -186,7 +187,9 @@ pub(crate) fn lookup_in_sidx(
     let len = file.metadata()?.len();
     let hdr = read_sidx_header(&mut file, len)?;
     let bloom = read_sidx_bloom(&mut file, &hdr)?;
-    lookup_sidx_entry(&mut file, &hdr, &bloom, target_hash, target_session_id)
+    let result = lookup_sidx_entry(&mut file, &hdr, &bloom, target_hash, target_session_id);
+    crate::page_cache::completed_read(path, len);
+    result
 }
 
 pub(super) struct IndexReader<'a> {

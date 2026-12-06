@@ -638,6 +638,7 @@ impl Projection {
         cool_before_ms: Option<i64>,
         excluded_sessions: &HashSet<FlowSessionKey>,
     ) -> io::Result<()> {
+        let checkpoint_started = std::time::Instant::now();
         crate::ingest::publish_file(
             ingest.directory(),
             &format!("projection-{generation}.json.zst"),
@@ -693,6 +694,21 @@ impl Projection {
                 Ok(())
             },
         )
+        .map(|()| {
+            let path = ingest
+                .directory()
+                .join(format!("projection-{generation}.json.zst"));
+            if let Ok(file) = File::open(&path) {
+                crate::page_cache::dontneed(&file);
+            }
+            tracing::info!(
+                target: "netqmon_storage::checkpoint",
+                generation,
+                total_ms = checkpoint_started.elapsed().as_millis() as u64,
+                serialize_compress_write_ms = checkpoint_started.elapsed().as_millis() as u64,
+                "projection checkpoint aggregate stage"
+            );
+        })
     }
 
     pub(super) fn hot_sessions_bytes(&self) -> u64 {
@@ -987,16 +1003,10 @@ impl Projection {
     ) -> io::Result<()> {
         let needs_clients_backfill = self.summaries.app_clients.cold.is_none();
         let needs_class_backfill = !self.summaries.app_classification.authority_backfilled;
-        let needs_recog_backfill = self
-            .summaries
-            .recent_recognition
-            .cold
-            .as_ref()
-            .is_none_or(|cold| cold.coverage_from.is_none());
+        // Drop legacy checkpoint data: cold recognition now comes from the
+        // archive, and rebuilding this map would make heap use row-proportional.
+        self.summaries.recent_recognition.cold = None;
         self.summaries.app_clients.cold.get_or_insert_default();
-        if needs_recog_backfill {
-            self.summaries.recent_recognition.cold = Some(ColdRecognitionSummary::default());
-        }
         let day_from = self.traffic.layout.day_from();
         let snapshot = archive
             .map(SessionArchive::pin_for_query)
@@ -1007,9 +1017,6 @@ impl Projection {
         });
         let cutoff = day_from.max(retained_from);
         self.summaries.app_clients.prune_cold(cutoff.max(0) as u64);
-        self.summaries
-            .recent_recognition
-            .prune_cold(retained_from.max(0) as u64);
         if needs_class_backfill {
             self.summaries.app_classification.entries.clear();
             self.summaries.app_classification.order.clear();
@@ -1033,10 +1040,10 @@ impl Projection {
         };
         let manifest = &snapshot.manifest;
         self.has_archived_sessions = manifest.total_rows > 0;
-        if !needs_clients_backfill && !needs_class_backfill && !needs_recog_backfill {
+        if !needs_clients_backfill && !needs_class_backfill {
             return Ok(());
         }
-        let scan_cutoff = if needs_class_backfill || needs_recog_backfill {
+        let scan_cutoff = if needs_class_backfill {
             retained_from
         } else {
             cutoff
@@ -1065,25 +1072,6 @@ impl Projection {
                 if needs_class_backfill {
                     let key = LatestAppClassification::cold_key(ingest, &row);
                     self.summaries.app_classification.observe_cold(key, &row)?;
-                }
-                if needs_recog_backfill && row.last_seen_at_ms >= retained_from {
-                    let (
-                        has_domain_application_evidence,
-                        has_ndpi_application_evidence,
-                        unmatched_ndpi,
-                    ) = extract_recognition_evidence(&row.evidence_json);
-                    self.summaries.recent_recognition.add_cold(
-                        &row.session_id,
-                        ColdRecognitionData {
-                            last_seen_at_ms: ls_u64,
-                            application_id: ApplicationId(row.application_id),
-                            protocol_id: ProtocolId(row.protocol_id),
-                            domain_id: DomainId(row.domain_id),
-                            has_domain_application_evidence,
-                            has_ndpi_application_evidence,
-                            unmatched_ndpi,
-                        },
-                    );
                 }
                 if needs_clients_backfill
                     && row.last_seen_at_ms >= cutoff

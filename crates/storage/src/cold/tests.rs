@@ -288,6 +288,81 @@ fn session_row_group_pruning_zstd1_and_sidx_point_lookup() {
 }
 
 #[test]
+fn visit_window_streams_pruned_rows_without_global_map() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, initial) = SessionArchive::open(dir.path()).unwrap();
+    assert!(initial.is_none());
+
+    let hour = 10 * HOUR_MS;
+    let total = 35_000usize;
+    let mut rows = Vec::with_capacity(total);
+    for i in 0..total {
+        let last_seen = hour + ((i as i64) * 100);
+        let started = hour + ((i as i64) * 50);
+        rows.push(make_session(1, started, last_seen, i as u64));
+    }
+    archive
+        .cow_replace(
+            None,
+            &rows,
+            &BTreeSet::new(),
+            SessionArchiveState {
+                sessions_retained_from_ms: 0,
+                through: Some(100),
+                checkpoint: Some(1),
+            },
+        )
+        .unwrap();
+
+    let from = hour + 33_000 * 100;
+    let to = hour + 35_000 * 100;
+    let mut seen = Vec::new();
+    let stats = archive
+        .visit_window(
+            SessionScanQuery {
+                from_ms: from,
+                to_ms: to,
+                gateway_id: None,
+                ascending: true,
+                offset: 0,
+                limit: usize::MAX,
+            },
+            &mut |row| {
+                seen.push(row.session_id.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(seen.len(), 2_000);
+    assert_eq!(stats.row_groups_total, 3);
+    assert_eq!(stats.row_groups_decoded, 1);
+    assert_eq!(stats.row_groups_skipped, 2);
+    assert_eq!(seen.first(), Some(&rows[33_000].session_id));
+    assert_eq!(seen.last(), Some(&rows[34_999].session_id));
+
+    // Gateway mismatch prunes the only part and yields no callbacks.
+    let mut mismatched = 0usize;
+    let stats = archive
+        .visit_window(
+            SessionScanQuery {
+                from_ms: from,
+                to_ms: to,
+                gateway_id: Some(9),
+                ascending: true,
+                offset: 0,
+                limit: usize::MAX,
+            },
+            &mut |_| {
+                mismatched += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(mismatched, 0);
+    assert_eq!(stats.parts_skipped, 1);
+}
+
+#[test]
 fn sidx_handles_explicit_hash_collisions_across_row_groups() {
     let dir = tempfile::tempdir().unwrap();
     let hour = 2 * HOUR_MS;
@@ -534,6 +609,50 @@ fn session_cow_small_and_large_pin_isolation_cas_and_two_phase_reclaim() {
         777_777
     );
     assert!(!scan_h2.rows.iter().any(|r| r.session_id == large_removed));
+
+    // `visit_window` must match the deduplicating scan on both the small-partition
+    // rewrite (hour) and the large-partition COW-delta (hour2) states.
+    let assert_visit_matches_scan = |from_ms: i64, to_ms: i64| {
+        let scan = archive
+            .scan_sessions(SessionScanQuery {
+                from_ms,
+                to_ms,
+                gateway_id: None,
+                ascending: true,
+                offset: 0,
+                limit: usize::MAX,
+            })
+            .unwrap();
+        let mut visited = Vec::new();
+        let stats = archive
+            .visit_window(
+                SessionScanQuery {
+                    from_ms,
+                    to_ms,
+                    gateway_id: None,
+                    ascending: true,
+                    offset: 0,
+                    limit: usize::MAX,
+                },
+                &mut |row| {
+                    visited.push((row.session_id.clone(), row.upload_bytes));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let mut expected: Vec<_> = scan
+            .rows
+            .iter()
+            .map(|r| (r.session_id.clone(), r.upload_bytes))
+            .collect();
+        expected.sort();
+        visited.sort();
+        assert_eq!(visited, expected);
+        assert_eq!(stats.rows_decoded, scan.stats.rows_decoded);
+        assert_eq!(stats.parts_examined, scan.stats.parts_examined);
+    };
+    assert_visit_matches_scan(hour, hour + HOUR_MS);
+    assert_visit_matches_scan(hour2, hour2 + HOUR_MS);
 
     // Compact fails with WouldBlock when current (Gen 4) is pinned;
     // when only old Gen 3 is pinned, compact publishes Gen 5 while reclaim preserves Gen 3!

@@ -27,7 +27,10 @@ use crate::cold::xxh3::xxh3_64;
 pub(crate) const CONTRIB_ROW_GROUP_ROWS: usize = 16_384;
 pub(crate) const CONTRIB_BATCH_ROWS: usize = 4_096;
 pub(crate) const DEFAULT_CONTRIB_COW_THRESHOLD: usize = 32_768;
-pub(crate) const MAX_COMPACTED_CONTRIB_ROWS: u64 = 131_072;
+// Compaction currently merges one partition in memory before sealing it. Keep
+// that temporary working set to one row group so maintenance cannot decode and
+// retain several large parts at once.
+pub(crate) const MAX_COMPACTED_CONTRIB_ROWS: u64 = CONTRIB_ROW_GROUP_ROWS as u64;
 
 const CIDX_MAGIC: [u8; 4] = *b"NQCX";
 const CIDX_VERSION: u32 = 1;

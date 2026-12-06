@@ -439,6 +439,7 @@ pub(super) fn read_pruned_session_rows(
     from_ms: i64,
     to_ms: i64,
 ) -> io::Result<(Vec<ColdSessionRow>, usize, usize)> {
+    let file_bytes = File::open(path)?.metadata()?.len();
     let builder =
         ParquetRecordBatchReaderBuilder::try_new(File::open(path)?).map_err(io::Error::other)?;
     let total_rgs = builder.metadata().num_row_groups();
@@ -466,6 +467,7 @@ pub(super) fn read_pruned_session_rows(
 
     let decoded_rgs = selected_rgs.len();
     if selected_rgs.is_empty() {
+        crate::page_cache::completed_read(path, file_bytes);
         return Ok((Vec::new(), total_rgs, 0));
     }
 
@@ -480,10 +482,12 @@ pub(super) fn read_pruned_session_rows(
             rows.push(decode_session_row(&batch, row)?);
         }
     }
+    crate::page_cache::completed_read(path, file_bytes);
     Ok((rows, total_rgs, decoded_rgs))
 }
 
 pub(super) fn read_all_session_rows(path: &Path) -> io::Result<Vec<ColdSessionRow>> {
+    let file_bytes = File::open(path)?.metadata()?.len();
     let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)
         .and_then(ParquetRecordBatchReaderBuilder::build)
         .map_err(io::Error::other)?;
@@ -494,6 +498,7 @@ pub(super) fn read_all_session_rows(path: &Path) -> io::Result<Vec<ColdSessionRo
             rows.push(decode_session_row(&batch, row)?);
         }
     }
+    crate::page_cache::completed_read(path, file_bytes);
     Ok(rows)
 }
 

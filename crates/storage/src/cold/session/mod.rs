@@ -37,7 +37,10 @@ use crate::query::{QueryError, SessionScanBudget};
 pub(crate) const SESSION_ROW_GROUP_ROWS: usize = 16_384;
 pub(crate) const SESSION_BATCH_ROWS: usize = 4_096;
 pub(crate) const DEFAULT_SESSION_COW_THRESHOLD: usize = 32_768;
-pub(crate) const MAX_COMPACTED_SESSION_ROWS: u64 = 131_072;
+// Session compaction retains decoded rows in a BTreeMap and then builds the
+// sealed output vector. Bound that working set to one Parquet row group; larger
+// partitions remain readable across parts and are compacted as they shrink.
+pub(crate) const MAX_COMPACTED_SESSION_ROWS: u64 = SESSION_ROW_GROUP_ROWS as u64;
 
 const SIDX_MAGIC: [u8; 4] = *b"NQSX";
 const SIDX_VERSION: u32 = 1;
@@ -1436,6 +1439,73 @@ impl SessionArchive {
             });
         };
         Self::scan_in_snapshot(self.directory(), &self.store, &snapshot, query)
+    }
+
+    /// Visit every visible row in a time window without retaining a global
+    /// session-id map or sorting/paging the result. Rows are delivered in
+    /// manifest/part order; callers that aggregate must be order independent.
+    pub(crate) fn visit_window(
+        &self,
+        query: SessionScanQuery,
+        visit: &mut impl FnMut(&ColdSessionRow) -> io::Result<()>,
+    ) -> io::Result<SessionScanStats> {
+        let Some(snapshot) = self.store.pin_for_query()? else {
+            return Ok(SessionScanStats::default());
+        };
+        Self::visit_window_in_snapshot(self.directory(), &self.store, &snapshot, query, visit)
+    }
+
+    fn visit_window_in_snapshot(
+        dir: &Path,
+        store: &ColdManifestStore<SessionArchiveState>,
+        snapshot: &ColdQuerySnapshot<SessionArchiveState>,
+        query: SessionScanQuery,
+        visit: &mut impl FnMut(&ColdSessionRow) -> io::Result<()>,
+    ) -> io::Result<SessionScanStats> {
+        let manifest = &snapshot.manifest;
+        let from = query.from_ms.max(manifest.state.sessions_retained_from_ms);
+        let mut stats = SessionScanStats {
+            parts_total: manifest.entries.len(),
+            ..Default::default()
+        };
+        if from >= query.to_ms {
+            stats.parts_skipped = stats.parts_total;
+            return Ok(stats);
+        }
+        for entry in &manifest.entries {
+            let (min_ls, max_ls) = entry.time_bounds();
+            if query.gateway_id.is_some_and(|gw| entry.gateway_id != gw)
+                || max_ls < from
+                || min_ls >= query.to_ms
+            {
+                stats.parts_skipped += 1;
+                continue;
+            }
+            stats.parts_examined += 1;
+            store.verify_entry_cached(entry)?;
+            let path = dir.join(&entry.filename);
+            let (rows, total, decoded) = read_pruned_session_rows(&path, from, query.to_ms)
+                .inspect_err(|_| {
+                    let _ = store.invalidate_and_verify(entry);
+                })?;
+            stats.row_groups_total += total;
+            stats.row_groups_decoded += decoded;
+            stats.row_groups_skipped += total.saturating_sub(decoded);
+            stats.rows_decoded += rows.len();
+            for row in &rows {
+                if row.last_seen_at_ms < from
+                    || row.last_seen_at_ms >= query.to_ms
+                    || manifest
+                        .superseded_sessions
+                        .get(&row.session_id)
+                        .is_some_and(|&min_seq| entry.seq < min_seq)
+                {
+                    continue;
+                }
+                visit(row)?;
+            }
+        }
+        Ok(stats)
     }
 
     pub(crate) fn scan_in_snapshot(

@@ -1375,6 +1375,7 @@ impl ColdRecognitionSummary {
         }
     }
 
+    #[allow(dead_code)] // Retained to deserialize/rebuild legacy checkpoint state.
     pub(super) fn add(&mut self, id: &str, data: ColdRecognitionData) {
         self.remove(id);
         let session_id = SharedSessionId::new(id);
@@ -1407,6 +1408,7 @@ impl ColdRecognitionSummary {
         }
     }
 
+    #[allow(dead_code)] // Legacy checkpoint tests; queries now scan the archive.
     pub(super) fn range(
         &self,
         from_ms: u64,
@@ -1433,6 +1435,7 @@ impl RecentRecognitionSummary {
         }
     }
 
+    #[allow(dead_code)] // Retained only for legacy checkpoint compatibility.
     pub(super) fn add_cold(&mut self, id: &str, data: ColdRecognitionData) {
         self.cold.get_or_insert_default().add(id, data);
     }
@@ -1443,6 +1446,7 @@ impl RecentRecognitionSummary {
         }
     }
 
+    #[allow(dead_code)] // Legacy checkpoint fixture support.
     pub(super) fn range(
         &self,
         from_ms: u64,
@@ -1528,20 +1532,8 @@ impl SessionSummaries {
                     day_from,
                 );
             }
-            let (has_domain_application_evidence, has_ndpi_application_evidence, unmatched_ndpi) =
-                extract_recognition_evidence(&session.attribution.evidence_json);
-            self.recent_recognition.add_cold(
-                id,
-                ColdRecognitionData {
-                    last_seen_at_ms: session.fact.last_seen_at_ms,
-                    application_id: session.fact.application_id,
-                    protocol_id: session.fact.protocol_id,
-                    domain_id: session.fact.domain_id,
-                    has_domain_application_evidence,
-                    has_ndpi_application_evidence,
-                    unmatched_ndpi,
-                },
-            );
+            // Cold recognition is queried from the session archive on demand;
+            // keeping a per-session heap index here grows with retained rows.
         }
     }
 

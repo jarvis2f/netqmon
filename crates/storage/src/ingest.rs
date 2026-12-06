@@ -19,12 +19,36 @@ const SEAL: &str = "ingest-seal.json";
 const CHECKPOINT: &str = "ingest-checkpoint.json";
 const BATCH_LOG: &str = "ingest-batches.log";
 const VERSION: u32 = 1;
+const TOMBSTONES: &str = "dict-tombstones.json";
+const TOMBSTONE_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct DictTombstone {
+    kind: DictionaryKind,
+    id: u64,
+    value: Arc<str>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct DictTombstones {
+    version: u32,
+    entries: Vec<DictTombstone>,
+}
+
+impl Default for DictTombstones {
+    fn default() -> Self {
+        Self {
+            version: TOMBSTONE_VERSION,
+            entries: Vec::new(),
+        }
+    }
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct DictRef {
     pub kind: DictionaryKind,
     pub id: u64,
-    pub value: String,
+    pub value: Arc<str>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -128,14 +152,14 @@ impl DictionaryRefs {
                 return Err(invalid_data("dictionary ID zero is reserved"));
             }
             if let Some(value) = self.by_id.get(&key).or_else(|| staged.by_id.get(&key)) {
-                if value.as_ref() != mapping.value {
+                if value.as_ref() != mapping.value.as_ref() {
                     return Err(invalid_data(
                         "dictionary ID already maps to a different value",
                     ));
                 }
                 continue;
             }
-            let value: Arc<str> = Arc::from(mapping.value.as_str());
+            let value = Arc::clone(&mapping.value);
             if self.id(mapping.kind, &value).is_some() || staged.id(mapping.kind, &value).is_some()
             {
                 return Err(invalid_data(
@@ -167,6 +191,14 @@ impl DictionaryRefs {
 
     fn id(&self, kind: DictionaryKind, value: &str) -> Option<u64> {
         self.by_value.get(&kind)?.get(value).copied()
+    }
+
+    fn remove(&mut self, kind: DictionaryKind, id: u64) {
+        if let Some(value) = self.by_id.remove(&(kind, id))
+            && let Some(values) = self.by_value.get_mut(&kind)
+        {
+            values.remove(&value);
+        }
     }
 }
 
@@ -206,6 +238,7 @@ pub struct DurabilityPipeline {
     acknowledged: Seal,
     syncer: Box<dyn Syncer>,
     recovery_required: bool,
+    tombstones: DictTombstones,
 }
 
 impl DurabilityPipeline {
@@ -268,6 +301,9 @@ impl DurabilityPipeline {
         let mut dedup = DedupState::default();
         let mut dictionary = DictionaryRefs::default();
         let mut base_through = None;
+        // Apply tombstones before staging each batch so a value that was
+        // re-interned after eviction does not collide with its removed id.
+        let tombstones = load_tombstones(dir)?;
         if let Some(start) = seal.segment_start {
             let base: SegmentBase = serde_json::from_reader(File::open(
                 dir.join(format!("ingest-base-{start}.json")),
@@ -282,6 +318,7 @@ impl DurabilityPipeline {
                 let id = dictionary.last_id.entry(kind).or_default();
                 *id = (*id).max(watermark);
             }
+            apply_tombstones(&mut dictionary, &tombstones);
         }
         while let Some(record) = batches.read_next()? {
             let batch: BatchMetadata<BatchIdentity, Vec<DictRef>> =
@@ -298,6 +335,7 @@ impl DurabilityPipeline {
             {
                 return Err(invalid_data("invalid committed batch metadata"));
             }
+            apply_tombstones(&mut dictionary, &tombstones);
             dictionary.extend(dictionary.stage(&batch.dict_refs)?);
         }
         if batches.valid_len() != seal.batch_log_len
@@ -323,6 +361,7 @@ impl DurabilityPipeline {
         // This publication also syncs the directory entries of both segments.
         publish(dir, CHECKPOINT, &(seal, dedup.checkpoint()))?;
 
+        apply_tombstones(&mut dictionary, &tombstones);
         Ok(Self {
             dir: dir.to_owned(),
             journal,
@@ -332,6 +371,7 @@ impl DurabilityPipeline {
             acknowledged: seal,
             syncer: Box::new(FileSyncer),
             recovery_required: false,
+            tombstones,
         })
     }
 
@@ -403,7 +443,7 @@ impl DurabilityPipeline {
                 keep(kind, id).then(|| DictRef {
                     kind,
                     id,
-                    value: value.to_string(),
+                    value: Arc::clone(value),
                 })
             })
             .collect();
@@ -433,6 +473,10 @@ impl DurabilityPipeline {
         self.batches = batches;
         self.dictionary = dictionary;
         self.recovery_required = false;
+        if !self.tombstones.entries.is_empty() {
+            self.tombstones = DictTombstones::default();
+            publish(&self.dir, TOMBSTONES, &self.tombstones)?;
+        }
         // Preserve the original link while a reader can still pin the generation.
         // Both names refer to the same bytes and are reclaimed together.
         let first = previous.segment_start.unwrap_or(previous.first_seq);
@@ -490,6 +534,43 @@ impl DurabilityPipeline {
         self.dictionary.id(kind, value)
     }
 
+    /// Remove policy-flow entries that are no longer referenced and persist a
+    /// durable tombstone so replay cannot resurrect them.
+    pub(crate) fn prune_policy_flows(&mut self, keep: impl Fn(u64) -> bool) -> io::Result<usize> {
+        let mut removed = Vec::new();
+        for (&(kind, id), value) in &self.dictionary.by_id {
+            if kind == DictionaryKind::PolicyFlow && !keep(id) {
+                removed.push(DictTombstone {
+                    kind,
+                    id,
+                    value: Arc::clone(value),
+                });
+            }
+        }
+        if removed.is_empty() {
+            return Ok(0);
+        }
+        let mut changed = false;
+        for entry in &removed {
+            if self.tombstones.entries.iter().any(|existing| {
+                existing.kind == entry.kind
+                    && existing.id == entry.id
+                    && existing.value.as_ref() == entry.value.as_ref()
+            }) {
+                continue;
+            }
+            self.tombstones.entries.push(entry.clone());
+            changed = true;
+        }
+        if changed {
+            publish(&self.dir, TOMBSTONES, &self.tombstones)?;
+        }
+        for entry in &removed {
+            self.dictionary.remove(entry.kind, entry.id);
+        }
+        Ok(removed.len())
+    }
+
     pub(crate) fn prepare_refs(
         &self,
         values: impl IntoIterator<Item = (DictionaryKind, String)>,
@@ -506,7 +587,7 @@ impl DurabilityPipeline {
                 Ok(DictRef {
                     kind,
                     id: *id,
-                    value,
+                    value: Arc::from(value),
                 })
             })
             .collect()
@@ -652,6 +733,32 @@ pub(crate) fn publish_file(
     crate::page_cache::dontneed(&file);
     fs::rename(temp, dir.join(name))?;
     File::open(dir)?.sync_all()
+}
+
+fn load_tombstones(dir: &Path) -> io::Result<DictTombstones> {
+    match File::open(dir.join(TOMBSTONES)) {
+        Ok(file) => {
+            let tombstones: DictTombstones = serde_json::from_reader(file)?;
+            if tombstones.version != TOMBSTONE_VERSION {
+                return Err(invalid_data("unsupported dictionary tombstone version"));
+            }
+            Ok(tombstones)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(DictTombstones::default()),
+        Err(err) => Err(err),
+    }
+}
+
+fn apply_tombstones(dictionary: &mut DictionaryRefs, tombstones: &DictTombstones) {
+    for entry in &tombstones.entries {
+        if dictionary
+            .by_id
+            .get(&(entry.kind, entry.id))
+            .is_some_and(|value| value.as_ref() == entry.value.as_ref())
+        {
+            dictionary.remove(entry.kind, entry.id);
+        }
+    }
 }
 
 fn invalid_data(message: &str) -> io::Error {

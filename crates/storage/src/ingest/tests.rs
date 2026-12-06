@@ -180,7 +180,7 @@ fn crash_between_append_and_sync_replays_without_double_count() {
     assert_eq!(replay(&recovered), input);
     assert_eq!(
         recovered.resolve(DictionaryKind::Device, 42),
-        Some(dict_ref().value.as_str())
+        Some(dict_ref().value.as_ref())
     );
 }
 
@@ -209,7 +209,7 @@ fn crash_after_sync_before_ack_replays_as_duplicate() {
     assert_eq!(recovered.acknowledged_through(), Some(FIRST_SEQ + 1));
     assert_eq!(
         recovered.resolve(DictionaryKind::Device, 42),
-        Some(dict_ref().value.as_str())
+        Some(dict_ref().value.as_ref())
     );
     let data_path = dir.path().join(format!("journal-{FIRST_SEQ}.log"));
     let batch_path = dir.path().join(BATCH_LOG);

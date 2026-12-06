@@ -1308,20 +1308,63 @@ impl StoreQueries {
         let result = (|| -> Result<Value, ApiError> {
             let budget = self.engine.session_scan_budget();
             let counts = self.backend.session_counts_summary_with_budget(&budget)?;
-            let session_records = self.backend.unique_session_count_with_budget(
-                TimeWindow {
-                    from_ms: 0,
-                    to_ms: i64::MAX,
-                },
-                &budget,
-            )?;
+            let cache_started = Instant::now();
+            let cached = self
+                .diagnostics_cache
+                .borrow()
+                .as_ref()
+                .filter(|(at, _, _, _, _)| at.elapsed() < Duration::from_secs(50))
+                .map(|(_, count, groups, truncated, coverage)| {
+                    (*count, groups.clone(), *truncated, *coverage)
+                });
+            let cache_hit = cached.is_some();
+            let (
+                session_records,
+                recognition_groups,
+                recognition_truncated,
+                coverage_from,
+                unique_ms,
+                recognition_ms,
+            ) = if let Some((count, groups, truncated, coverage)) = cached {
+                (count, groups, truncated, coverage, 0, 0)
+            } else {
+                let unique_started = Instant::now();
+                let count = self.backend.unique_session_count_with_budget(
+                    TimeWindow {
+                        from_ms: 0,
+                        to_ms: i64::MAX,
+                    },
+                    &budget,
+                )?;
+                let unique_ms = unique_started.elapsed().as_millis() as u64;
+                let recognition_started = Instant::now();
+                let summary = self.backend.recognition_session_summary_with_budget(
+                    TimeWindow {
+                        from_ms: to_i64(now_ms().saturating_sub(DAY_MS)),
+                        to_ms: to_i64(now_ms().saturating_add(1)),
+                    },
+                    &budget,
+                )?;
+                let recognition_ms = recognition_started.elapsed().as_millis() as u64;
+                (
+                    count,
+                    summary.groups,
+                    summary.recognition_truncated,
+                    summary.coverage_from,
+                    unique_ms,
+                    recognition_ms,
+                )
+            };
+            tracing::debug!(
+                phase = "diagnostics_scan",
+                cache_hit,
+                unique_ms,
+                recognition_ms,
+                lock_wait_ms = cache_started.elapsed().as_millis() as u64
+            );
             let active_flows = counts.hot_active;
             let now = now_ms();
             let since = now.saturating_sub(DAY_MS);
-            let recognition_summary = self.backend.recognition_session_summary(TimeWindow {
-                from_ms: to_i64(since),
-                to_ms: to_i64(now.saturating_add(1)),
-            })?;
             let db_size = inner
                 .storage
                 .database_size_bytes()
@@ -1334,8 +1377,10 @@ impl StoreQueries {
 
             let mut total_recent = 0_u64;
             let mut unknown_recent = 0_u64;
-            let mut flow_rows = Vec::with_capacity(recognition_summary.groups.len());
-            for group in recognition_summary.groups {
+            let groups_to_cache = recognition_groups.clone();
+            let assemble_started = Instant::now();
+            let mut flow_rows = Vec::with_capacity(recognition_groups.len());
+            for group in recognition_groups {
                 budget.check_deadline()?;
                 if group.count == 0 {
                     continue;
@@ -1391,9 +1436,21 @@ impl StoreQueries {
                 .map_err(io::Error::other)?;
             let mut recognition =
                 crate::recognition_diagnostics::summarize(&device_rows, &flow_rows, since);
-            recognition["traffic"]["recognition_truncated"] =
-                json!(recognition_summary.recognition_truncated);
-            recognition["traffic"]["coverage_from"] = json!(recognition_summary.coverage_from);
+            recognition["traffic"]["recognition_truncated"] = json!(recognition_truncated);
+            recognition["traffic"]["coverage_from"] = json!(coverage_from);
+            tracing::debug!(
+                phase = "diagnostics_assemble",
+                assemble_ms = assemble_started.elapsed().as_millis() as u64
+            );
+            if !recognition_truncated && !cache_hit {
+                *self.diagnostics_cache.borrow_mut() = Some((
+                    Instant::now(),
+                    session_records,
+                    groups_to_cache,
+                    false,
+                    coverage_from,
+                ));
+            }
 
             let sqlite = if inner.storage.backend_name() == "sqlite" {
                 let (page_size, free_pages): (i64, i64) = connection
