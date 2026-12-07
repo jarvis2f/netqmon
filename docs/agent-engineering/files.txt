@@ -22,6 +22,7 @@ A	.agents/skills/nqm-release/SKILL.md
 A	.agents/skills/nqm-storage-change/SKILL.md
 A	.agents/skills/nqm-task-planning/SKILL.md
 A	.agents/skills/nqm-ui-review/SKILL.md
+M	.githooks/pre-commit
 M	.github/ISSUE_TEMPLATE/bug_report.yml
 M	.github/ISSUE_TEMPLATE/feature_request.yml
 M	.github/pull_request_template.md
