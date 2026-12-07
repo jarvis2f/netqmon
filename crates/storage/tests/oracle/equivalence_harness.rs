@@ -108,7 +108,7 @@ impl OracleHarness for EquivalenceHarness {
                 self.backend =
                     Some(TrafficEngine::open(self.dir.path()).expect("replay traffic journal"));
             }
-            OracleEvent::RollUpHourAndDay { .. } => {
+            OracleEvent::RollUpHourAndDay => {
                 self.backend().flush().expect("flush the traffic journal")
             }
             OracleEvent::RunRetention { now_ms, policy } => self
@@ -711,6 +711,12 @@ fn traffic_counts_unique_sessions_across_buckets_and_tuple_reuse() {
                 .unique_flows,
         )
         .unwrap();
+        assert_eq!(
+            harness.unique_session_count_for_gate(),
+            i128::from(expected),
+            "{}",
+            scenario.id
+        );
         for (window, expected) in std::iter::once((ALL, expected)).chain(
             windows
                 .into_iter()

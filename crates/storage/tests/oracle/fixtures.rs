@@ -292,9 +292,7 @@ pub fn f2_long_flow_across_correction_window() -> OracleScenario {
             });
         }
     }
-    events.push(OracleEvent::RollUpHourAndDay {
-        now_ms: t0 + 2 * DAY_MS,
-    });
+    events.push(OracleEvent::RollUpHourAndDay);
 
     OracleScenario {
         id: "F2",
@@ -1185,9 +1183,7 @@ pub fn f9_late_evidence_and_cross_retention_transfer() -> OracleScenario {
                 devices: Vec::new(),
                 dns: Vec::new(),
             }),
-            OracleEvent::RollUpHourAndDay {
-                now_ms: t0 + DAY_MS,
-            },
+            OracleEvent::RollUpHourAndDay,
             OracleEvent::RunRetention {
                 now_ms: t0 + 1_000,
                 policy: OracleRetentionPolicy {
@@ -1234,9 +1230,7 @@ pub fn f9_late_evidence_and_cross_retention_transfer() -> OracleScenario {
                 attribution: step_manual,
                 received_at: t0 + 3_000,
             },
-            OracleEvent::RollUpHourAndDay {
-                now_ms: t0 + DAY_MS,
-            },
+            OracleEvent::RollUpHourAndDay,
         ],
     }
 }

@@ -175,6 +175,7 @@ impl TrafficEngine {
             self.pending_retention_session_recovery = true;
             post_commit(error)
         })?;
+        debug_assert!(post_session_retained_from_ms >= pre_session_retained_from_ms);
         let mut committed = post_session_retained_from_ms > pre_session_retained_from_ms;
         let archived_set: HashSet<FlowSessionKey> = archived_candidates.iter().copied().collect();
         let hot_evict_enabled = self.hot_session_evict_enabled();
@@ -211,48 +212,8 @@ impl TrafficEngine {
                 .refresh_app_classification(&self.ingest, self.session_archive.as_ref())
                 .map_err(|error| wrap_err(committed, error))?;
             tracing::info!(target: "netqmon::maintenance", tick_id, stage = "app_classification_refresh", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = 0u64, output_rows = 0u64, estimated_bytes = 0u64, executed = true, "maintenance stage complete");
-            let mut referenced_policy_flows = HashSet::new();
-            for session in projection.sessions.values() {
-                if let Some(policy) = session.fact.policy_flow {
-                    referenced_policy_flows.insert(policy.flow_id.0);
-                }
-            }
-            let mut contrib_unpinned = false;
-            self.contrib_archive
-                .store()
-                .with_unpinned_generations(|_| {
-                    contrib_unpinned = true;
-                    Ok(())
-                })
+            self.prune_unpinned_policy_flows(&projection)
                 .map_err(|error| wrap_err(committed, error))?;
-            let mut session_unpinned = self.session_archive.is_none();
-            if let Some(archive) = self.session_archive.as_ref() {
-                archive
-                    .store()
-                    .with_unpinned_generations(|_| {
-                        session_unpinned = true;
-                        Ok(())
-                    })
-                    .map_err(|error| wrap_err(committed, error))?;
-            }
-            if contrib_unpinned && session_unpinned {
-                {
-                    let mut mark = |refs: &ColdDictRefs| {
-                        referenced_policy_flows.extend(refs.policy_flow_ids.iter().copied());
-                    };
-                    self.contrib_archive
-                        .visit_dict_refs(&mut mark)
-                        .map_err(|error| wrap_err(committed, error))?;
-                    if let Some(archive) = self.session_archive.as_ref() {
-                        archive
-                            .visit_dict_refs(&mut mark)
-                            .map_err(|error| wrap_err(committed, error))?;
-                    }
-                }
-                self.ingest
-                    .prune_policy_flows(|id| referenced_policy_flows.contains(&id))
-                    .map_err(|error| wrap_err(committed, error))?;
-            }
             let hot_evict_keys: HashSet<FlowSessionKey> = if hot_evict_enabled {
                 archived_candidates
                     .into_iter()
@@ -345,21 +306,14 @@ impl TrafficEngine {
                     projection.prune_contributions(layout.day_from(), effective_cool_before);
                     projection.uncheckpointed_session_recalls = false;
                 }
-                self.pending_admission_checkpoint = None;
+                self.apply_published_retention_checkpoint(
+                    &mut projection,
+                    layout,
+                    &hot_evict_keys,
+                    now_ms,
+                    rotate_needed,
+                );
                 committed = true;
-                self.pending_retention_checkpoint = false;
-                self.last_projection_checkpoint_ms = Some(now_ms);
-                projection.traffic.layout = layout;
-                projection.traffic.unload_archive();
-                for key in &hot_evict_keys {
-                    if let Some(session) = projection.sessions.get(key)
-                        && let Some(entry) = Projection::cached_app_client_entry(session)
-                    {
-                        self.pending_app_client_observations.push(entry);
-                    }
-                    projection.evict_hot_session_to_cold(*key);
-                }
-                self.pending_retention_rotate |= rotate_needed;
                 publication.map_err(post_commit)?;
                 tracing::info!(target: "netqmon::maintenance", tick_id, stage = "projection_checkpoint_write", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = 0u64, output_rows = 0u64, estimated_bytes = disk_estimate, executed = true, "maintenance stage complete");
             }
@@ -398,6 +352,57 @@ impl TrafficEngine {
         }
         self.projection = Some(projection);
         step_result
+    }
+
+    fn apply_published_retention_checkpoint(
+        &mut self,
+        projection: &mut Projection,
+        layout: TierLayout,
+        hot_evict_keys: &HashSet<FlowSessionKey>,
+        now_ms: u64,
+        rotate_needed: bool,
+    ) {
+        debug_assert!(self.pending_admission_checkpoint.is_some());
+        self.pending_admission_checkpoint = None;
+        self.pending_retention_checkpoint = false;
+        self.last_projection_checkpoint_ms = Some(now_ms);
+        projection.traffic.layout = layout;
+        projection.traffic.unload_archive();
+        for key in hot_evict_keys {
+            if let Some(session) = projection.sessions.get(key)
+                && let Some(entry) = Projection::cached_app_client_entry(session)
+            {
+                self.pending_app_client_observations.push(entry);
+            }
+            projection.evict_hot_session_to_cold(*key);
+        }
+        self.pending_retention_rotate |= rotate_needed;
+    }
+
+    fn prune_unpinned_policy_flows(&mut self, projection: &Projection) -> io::Result<()> {
+        let mut referenced_policy_flows = HashSet::new();
+        for session in projection.sessions.values() {
+            if let Some(policy) = session.fact.policy_flow {
+                referenced_policy_flows.insert(policy.flow_id.0);
+            }
+        }
+        let mut mark = |refs: &ColdDictRefs| {
+            referenced_policy_flows.extend(refs.policy_flow_ids.iter().copied());
+        };
+        self.contrib_archive.visit_dict_refs(&mut mark)?;
+        if let Some(archive) = self.session_archive.as_ref() {
+            archive.visit_dict_refs(&mut mark)?;
+        }
+        Self::with_unpinned_archives(
+            &self.archive,
+            &self.contrib_archive,
+            self.session_archive.as_ref(),
+            || {
+                self.ingest
+                    .prune_policy_flows(|id| referenced_policy_flows.contains(&id))?;
+                Ok(())
+            },
+        )
     }
 
     pub(super) fn maintain_session_archive(

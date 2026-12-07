@@ -530,6 +530,13 @@ pub struct ClickHouseStorage {
     dns_cache: Arc<Mutex<HashMap<DnsLookupKey, Vec<CachedDnsObservation>>>>,
 }
 
+#[derive(Clone, Copy)]
+struct IngestBatchKey<'a> {
+    gateway_id: &'a str,
+    boot_id: &'a str,
+    sequence: u64,
+}
+
 impl ClickHouseStorage {
     pub(crate) fn query_reader(&self) -> Self {
         Self {
@@ -2999,18 +3006,36 @@ impl ClickHouseStorage {
 
     fn insert_batch_rows(
         &self,
-        batch: &TelemetryBatch,
+        key: IngestBatchKey<'_>,
         table: &str,
         rows: &[Value],
     ) -> StorageResult<()> {
         let token = format!(
             "netqmon-{}-{}-{}-{table}",
-            to_hex(batch.gateway_id.as_bytes()),
-            to_hex(batch.boot_id.as_bytes()),
-            batch.sequence,
+            to_hex(key.gateway_id.as_bytes()),
+            to_hex(key.boot_id.as_bytes()),
+            key.sequence,
         );
         self.client
             .insert_json_each_row_with_token(table, rows, Some(&token))
+    }
+
+    fn commit_ingest_acceptance(
+        &mut self,
+        key: IngestBatchKey<'_>,
+        received_at: i64,
+        batch: &TelemetryBatch,
+        staged: HashMap<FlowKey, ActiveFlow>,
+    ) -> StorageResult<PersistDisposition> {
+        let record = json!({
+            "gateway_id": key.gateway_id,
+            "boot_id": key.boot_id,
+            "sequence": to_i64(key.sequence),
+            "received_at": received_at,
+        });
+        self.insert_batch_rows(key, "ingest_batches", &[record])?;
+        crate::commit_active_flows(&mut self.active_flows, batch, staged);
+        Ok(PersistDisposition::Accepted)
     }
 }
 
@@ -3262,11 +3287,16 @@ impl StorageBackend for ClickHouseStorage {
     ) -> StorageResult<PersistDisposition> {
         let received_at = to_i64(received_at_ms);
 
+        let key = IngestBatchKey {
+            gateway_id: &batch.gateway_id,
+            boot_id: &batch.boot_id,
+            sequence: batch.sequence,
+        };
         let dup_check = format!(
             "SELECT count() AS count FROM ingest_batches WHERE gateway_id = '{}' AND boot_id = '{}' AND sequence = {} FORMAT JSON",
-            escape_sql(&batch.gateway_id),
-            escape_sql(&batch.boot_id),
-            to_i64(batch.sequence)
+            escape_sql(key.gateway_id),
+            escape_sql(key.boot_id),
+            to_i64(key.sequence)
         );
         let dup_res = self.client.query_json(&dup_check)?;
         let count = dup_res["data"]
@@ -3281,13 +3311,6 @@ impl StorageBackend for ClickHouseStorage {
         if count > 0 {
             return Ok(PersistDisposition::Duplicate);
         }
-
-        let ingest_record = json!({
-            "gateway_id": batch.gateway_id,
-            "boot_id": batch.boot_id,
-            "sequence": to_i64(batch.sequence),
-            "received_at": received_at,
-        });
 
         let health = batch.health.as_ref();
         let agent_token_hash = self
@@ -3329,7 +3352,7 @@ impl StorageBackend for ClickHouseStorage {
             "created_at": existing_gateway
                 .map_or(received_at, |row| json_i64(&row["created_at"])),
         });
-        self.insert_batch_rows(batch, "gateways", &[gw_update])?;
+        self.insert_batch_rows(key, "gateways", &[gw_update])?;
 
         let mut device_rows = Vec::new();
         let mut address_rows = Vec::new();
@@ -3463,8 +3486,8 @@ impl StorageBackend for ClickHouseStorage {
                 }));
             }
         }
-        self.insert_batch_rows(batch, "devices", &device_rows)?;
-        self.insert_batch_rows(batch, "device_addresses", &address_rows)?;
+        self.insert_batch_rows(key, "devices", &device_rows)?;
+        self.insert_batch_rows(key, "device_addresses", &address_rows)?;
 
         let newest_endpoint_seen = batch
             .flows
@@ -3603,7 +3626,7 @@ impl StorageBackend for ClickHouseStorage {
                 })
             })
             .collect::<Vec<_>>();
-        self.insert_batch_rows(batch, "self_host_endpoint_evidence", &endpoint_rows)?;
+        self.insert_batch_rows(key, "self_host_endpoint_evidence", &endpoint_rows)?;
 
         let mut affected_ips = affected_ips.into_iter().collect::<Vec<_>>();
         affected_ips.sort_unstable();
@@ -3670,7 +3693,7 @@ impl StorageBackend for ClickHouseStorage {
                 })
             }));
         }
-        self.insert_batch_rows(batch, "device_evidence", &evidence_rows)?;
+        self.insert_batch_rows(key, "device_evidence", &evidence_rows)?;
 
         let mut dns_rows = Vec::new();
         for (i, obs) in batch.dns_observations.iter().enumerate() {
@@ -3688,7 +3711,7 @@ impl StorageBackend for ClickHouseStorage {
                 "expires_at": observed_at.saturating_add(ttl_ms),
             }));
         }
-        self.insert_batch_rows(batch, "dns_observations", &dns_rows)?;
+        self.insert_batch_rows(key, "dns_observations", &dns_rows)?;
         self.invalidate_dns_cache(batch);
 
         let timestamp = to_i64(batch.sent_at) / MINUTE_MS * MINUTE_MS;
@@ -3828,12 +3851,12 @@ impl StorageBackend for ClickHouseStorage {
             }));
         }
 
-        self.insert_batch_rows(batch, "traffic_total_minute", &total_rows)?;
-        self.insert_batch_rows(batch, "traffic_device_minute", &dev_rows)?;
-        self.insert_batch_rows(batch, "traffic_application_minute", &app_rows)?;
-        self.insert_batch_rows(batch, "traffic_domain_minute", &dom_rows)?;
-        self.insert_batch_rows(batch, "traffic_destination_minute", &dst_rows)?;
-        self.insert_batch_rows(batch, "traffic_scope_minute", &scope_rows)?;
+        self.insert_batch_rows(key, "traffic_total_minute", &total_rows)?;
+        self.insert_batch_rows(key, "traffic_device_minute", &dev_rows)?;
+        self.insert_batch_rows(key, "traffic_application_minute", &app_rows)?;
+        self.insert_batch_rows(key, "traffic_domain_minute", &dom_rows)?;
+        self.insert_batch_rows(key, "traffic_destination_minute", &dst_rows)?;
+        self.insert_batch_rows(key, "traffic_scope_minute", &scope_rows)?;
         if !batch.flows.is_empty() {
             let version = rollup_marker_version(batch, received_at);
             let dirty_rows = ["total", "device", "application", "domain", "destination"]
@@ -3848,7 +3871,7 @@ impl StorageBackend for ClickHouseStorage {
                     })
                 })
                 .collect::<Vec<_>>();
-            self.insert_batch_rows(batch, "traffic_rollup_dirty", &dirty_rows)?;
+            self.insert_batch_rows(key, "traffic_rollup_dirty", &dirty_rows)?;
         }
 
         let mut session_rows = Vec::new();
@@ -3931,7 +3954,7 @@ impl StorageBackend for ClickHouseStorage {
             }
             let mut session_rows = latest_by_id.into_values().collect::<Vec<_>>();
             session_rows.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
-            self.insert_batch_rows(batch, "flow_sessions", &session_rows)?;
+            self.insert_batch_rows(key, "flow_sessions", &session_rows)?;
         }
 
         let mut active_device_ids = HashSet::new();
@@ -3967,13 +3990,10 @@ impl StorageBackend for ClickHouseStorage {
                     })
                 })
                 .collect::<Vec<_>>();
-            self.insert_batch_rows(batch, "device_traffic_activity", &activity_rows)?;
+            self.insert_batch_rows(key, "device_traffic_activity", &activity_rows)?;
         }
 
-        self.insert_batch_rows(batch, "ingest_batches", &[ingest_record])?;
-        crate::commit_active_flows(&mut self.active_flows, batch, staged_active_flows);
-
-        Ok(PersistDisposition::Accepted)
+        self.commit_ingest_acceptance(key, received_at, batch, staged_active_flows)
     }
 
     fn resolve_domain(

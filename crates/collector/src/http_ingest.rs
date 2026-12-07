@@ -37,7 +37,7 @@ pub(crate) async fn agent_policy_stream(
         .max_message_size(netqmon_protocol::policy::POLICY_MAX_FRAME_BYTES)
         .max_frame_size(netqmon_protocol::policy::POLICY_MAX_FRAME_BYTES)
         .on_upgrade(move |mut socket| async move {
-            let session = match state.policy_hub.register(&identity.gateway_id) {
+            let session = match state.policy_hub.replace_session_after_upgrade(&identity.gateway_id) {
                 Ok(session) => session,
                 Err(error) => {
                     tracing::error!(gateway_id = identity.gateway_id, %error, "could not register policy stream");

@@ -156,9 +156,7 @@ pub enum OracleEvent {
         attribution: EvidenceAttribution,
         received_at: u64,
     },
-    RollUpHourAndDay {
-        now_ms: u64,
-    },
+    RollUpHourAndDay,
     RunRetention {
         now_ms: u64,
         policy: OracleRetentionPolicy,
@@ -361,7 +359,7 @@ impl OracleModel {
                 attribution,
                 ..
             } => self.apply_reclassify(gateway_id, flow, attribution),
-            OracleEvent::RollUpHourAndDay { .. }
+            OracleEvent::RollUpHourAndDay
             | OracleEvent::RunRetention { .. }
             | OracleEvent::SimulateCrashRestart => {}
         }

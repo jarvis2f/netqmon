@@ -1739,6 +1739,11 @@ fn dictionary_tombstones_survive_reopen() {
     let now = BASE + 2 * DAY;
     let recent = batch(2, now - 1_000, 20);
     engine.append_batch(&recent, &[], now - 1_000).unwrap();
+    engine.maintain_retention(now, POLICY, 30).unwrap();
+    let pin = engine.archive.snapshot().unwrap().unwrap();
+    engine.maintain_retention(now, POLICY, 1).unwrap();
+    assert!(engine.dictionary_id(PolicyFlow, "expired-policy").is_some());
+    drop(pin);
     engine.maintain_retention(now, POLICY, 1).unwrap();
     let kind = crate::dictionary::DictionaryKind::PolicyFlow;
     assert!(engine.dictionary_id(kind, "expired-policy").is_none());

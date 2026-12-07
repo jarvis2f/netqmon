@@ -29,7 +29,7 @@ struct DictTombstone {
     value: Arc<str>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct DictTombstones {
     version: u32,
     entries: Vec<DictTombstone>,
@@ -407,6 +407,12 @@ pub struct DurabilityPipeline {
     tombstones: DictTombstones,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PolicyFlowPrune {
+    Unchanged,
+    TombstonesPublished(usize),
+}
+
 impl DurabilityPipeline {
     /// Open a dedicated, durably linked directory with exclusive writer access.
     /// The initial sequence is fixed for the lifetime of this journal.
@@ -499,8 +505,7 @@ impl DurabilityPipeline {
             {
                 return Err(invalid_data("invalid committed batch metadata"));
             }
-            apply_tombstones(&mut dictionary, &tombstones);
-            dictionary.insert_refs(&batch.dict_refs)?;
+            tombstones.stage_replayed_refs(&mut dictionary, &batch.dict_refs)?;
         }
         if batches.valid_len() != seal.batch_log_len
             || journal.valid_len() != seal.journal_len
@@ -708,7 +713,10 @@ impl DurabilityPipeline {
         (entries, bytes, policy_flows, self.tombstones.entries.len())
     }
 
-    pub(crate) fn prune_policy_flows(&mut self, keep: impl Fn(u64) -> bool) -> io::Result<usize> {
+    pub(crate) fn prune_policy_flows(
+        &mut self,
+        keep: impl Fn(u64) -> bool,
+    ) -> io::Result<PolicyFlowPrune> {
         let mut removed = Vec::new();
         for (kind, id, value) in self.dictionary.iter() {
             if kind == DictionaryKind::PolicyFlow && !keep(id) {
@@ -720,27 +728,16 @@ impl DurabilityPipeline {
             }
         }
         if removed.is_empty() {
-            return Ok(0);
+            return Ok(PolicyFlowPrune::Unchanged);
         }
-        let mut changed = false;
-        for entry in &removed {
-            if self.tombstones.entries.iter().any(|existing| {
-                existing.kind == entry.kind
-                    && existing.id == entry.id
-                    && existing.value.as_ref() == entry.value.as_ref()
-            }) {
-                continue;
-            }
-            self.tombstones.entries.push(entry.clone());
-            changed = true;
-        }
-        if changed {
-            publish(&self.dir, TOMBSTONES, &self.tombstones)?;
-        }
+        let mut next_tombstones = self.tombstones.clone();
+        next_tombstones.entries.extend(removed.iter().cloned());
+        publish(&self.dir, TOMBSTONES, &next_tombstones)?;
+        self.tombstones = next_tombstones;
         for entry in &removed {
             self.dictionary.remove(entry.kind, entry.id);
         }
-        Ok(removed.len())
+        Ok(PolicyFlowPrune::TombstonesPublished(removed.len()))
     }
 
     pub(crate) fn prepare_refs(
@@ -916,6 +913,17 @@ fn load_tombstones(dir: &Path) -> io::Result<DictTombstones> {
         }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(DictTombstones::default()),
         Err(err) => Err(err),
+    }
+}
+
+impl DictTombstones {
+    fn stage_replayed_refs(
+        &self,
+        dictionary: &mut DictionaryRefs,
+        refs: &[DictRef],
+    ) -> io::Result<()> {
+        apply_tombstones(dictionary, self);
+        dictionary.insert_refs(refs)
     }
 }
 

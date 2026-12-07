@@ -200,7 +200,9 @@ fn crash_after_staging_cold_sidecars_removes_orphan_parts_and_validates_committe
 
 #[test]
 fn crash_before_projection_rename_restores_previous_checkpoint_and_replays_tail() {
-    let (dir, mut engine) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine =
+        TrafficEngine::open_with_contribution_limit(dir.path(), Ok("37".into())).unwrap();
     append(&mut engine, 1, BASE, 10);
     engine.maintain_traffic(NOW, POLICY).unwrap();
     let old_checkpoint = dir.path().join("projection-1.json.zst");
@@ -227,6 +229,15 @@ fn crash_before_projection_rename_restores_previous_checkpoint_and_replays_tail(
     assert_eq!(
         engine.archive.snapshot().unwrap().unwrap().checkpoint(),
         Some(1)
+    );
+    assert_eq!(
+        engine
+            .projection()
+            .unwrap()
+            .traffic
+            .contribution_limit
+            .get(),
+        37
     );
     assert_eq!(fs::read(old_checkpoint).unwrap(), old_bytes);
     assert!(!next_checkpoint.exists());

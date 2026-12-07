@@ -78,6 +78,13 @@ struct {
 #define QOS_CLIENT_DOWNLOAD 2
 #define QOS_CLIENT_BLOCK 4
 
+enum qos_packet_kind {
+    QOS_PACKET_INTERNAL = 0,
+    QOS_PACKET_INTERNET = 1,
+    QOS_PACKET_DROP_MALFORMED = 2,
+    QOS_PACKET_NON_IP = 3,
+};
+
 static __always_inline void qos_priority_count(struct __sk_buff *skb, __u32 slot)
 {
     struct qos_path_value *counter = bpf_map_lookup_elem(&qos_priority_counters, &slot);
@@ -118,14 +125,14 @@ static __always_inline int qos_priority_assignment_valid(struct qos_client_assig
         (!(client->flags & QOS_CLIENT_DOWNLOAD) || client->delivery_ifindex);
 }
 
-static NETQMON_BPF_SUBPROGRAM int qos_priority_is_internet_packet(
+static NETQMON_BPF_SUBPROGRAM enum qos_packet_kind qos_priority_packet_kind(
     struct __sk_buff *skb, int source_address)
 {
     void *data = (void *)(long)skb->data;
     void *end = (void *)(long)skb->data_end;
     struct ethernet_header *eth = data;
     if ((void *)(eth + 1) > end)
-        return 1;
+        return QOS_PACKET_DROP_MALFORMED;
     __u16 protocol = netqmon_ntohs(eth->protocol);
     __u8 *cursor = (void *)(eth + 1);
 #pragma unroll
@@ -134,33 +141,40 @@ static NETQMON_BPF_SUBPROGRAM int qos_priority_is_internet_packet(
             break;
         struct vlan_header *vlan = (void *)cursor;
         if ((void *)(vlan + 1) > end)
-            return 1;
+            return QOS_PACKET_DROP_MALFORMED;
         protocol = netqmon_ntohs(vlan->encapsulated_protocol);
         cursor += sizeof(*vlan);
     }
     if (protocol == ETH_P_IP) {
         struct ipv4_header *ip = (void *)cursor;
         if ((void *)(ip + 1) > end || (ip->version_ihl >> 4) != 4)
-            return 1;
+            return QOS_PACKET_DROP_MALFORMED;
         struct qos_internal_prefix_key key = {.prefixlen = 32};
         if (source_address)
             __builtin_memcpy(key.address, &ip->source, 4);
         else
             __builtin_memcpy(key.address, &ip->destination, 4);
-        return bpf_map_lookup_elem(&qos_internal_v4, &key) == 0;
+        return bpf_map_lookup_elem(&qos_internal_v4, &key) == 0 ?
+            QOS_PACKET_INTERNET : QOS_PACKET_INTERNAL;
     }
     if (protocol == ETH_P_IPV6) {
         struct ipv6_header *ip = (void *)cursor;
         if ((void *)(ip + 1) > end || (ip->version_traffic_class >> 4) != 6)
-            return 1;
+            return QOS_PACKET_DROP_MALFORMED;
         struct qos_internal_prefix_key key = {.prefixlen = 128};
         if (source_address)
             __builtin_memcpy(key.address, ip->source, 16);
         else
             __builtin_memcpy(key.address, ip->destination, 16);
-        return bpf_map_lookup_elem(&qos_internal_v6, &key) == 0;
+        return bpf_map_lookup_elem(&qos_internal_v6, &key) == 0 ?
+            QOS_PACKET_INTERNET : QOS_PACKET_INTERNAL;
     }
-    return 0;
+    return QOS_PACKET_NON_IP;
+}
+
+static __always_inline int qos_priority_block_applies(enum qos_packet_kind kind)
+{
+    return kind == QOS_PACKET_INTERNET || kind == QOS_PACKET_DROP_MALFORMED;
 }
 
 static __always_inline int qos_priority_application_classid_valid(__u32 classid,
@@ -200,7 +214,7 @@ static NETQMON_BPF_SUBPROGRAM int qos_priority_ingress(struct __sk_buff *skb)
     /* Block the original client packet before Passwall2 REDIRECT/TPROXY can
      * move it into a local proxy path. */
     if (client->flags & QOS_CLIENT_BLOCK) {
-        if (qos_priority_is_internet_packet(skb, 0)) {
+        if (qos_priority_block_applies(qos_priority_packet_kind(skb, 0))) {
             qos_priority_count(skb, 7);
             return TC_ACT_SHOT;
         }
@@ -227,6 +241,12 @@ static NETQMON_BPF_SUBPROGRAM int qos_priority_ingress(struct __sk_buff *skb)
     return -1;
 }
 
+static __always_inline int qos_priority_uses_download_bypass(
+    const struct qos_client_assignment *client, __u64 now)
+{
+    return !client || !(client->flags & QOS_CLIENT_DOWNLOAD) || client->expires_ns <= now;
+}
+
 static NETQMON_BPF_SUBPROGRAM int qos_priority_egress(struct __sk_buff *skb)
 {
     __u32 ifindex = skb->ifindex;
@@ -239,15 +259,14 @@ static NETQMON_BPF_SUBPROGRAM int qos_priority_egress(struct __sk_buff *skb)
     if (client && client->expires_ns > now &&
         client_valid &&
         (client->flags & QOS_CLIENT_BLOCK) &&
-        qos_priority_is_internet_packet(skb, 1)) {
+        qos_priority_block_applies(qos_priority_packet_kind(skb, 1))) {
         qos_priority_count(skb, 7);
         return TC_ACT_SHOT;
     }
     int uploaded_after_ifb = qos_priority_upload_classid_valid(skb->priority);
     if (!uploaded_after_ifb &&
         (skb->priority >> 16) == NETQMON_QOS_DOWNLOAD_MAJOR) {
-        if (client && client->expires_ns > now &&
-            client_valid &&
+        if (client && client->expires_ns > now && client_valid &&
             client->delivery_ifindex == ifindex &&
             qos_priority_application_classid_valid(skb->priority,
                 NETQMON_QOS_DOWNLOAD_MAJOR, client->slot)) {
@@ -256,7 +275,7 @@ static NETQMON_BPF_SUBPROGRAM int qos_priority_egress(struct __sk_buff *skb)
         }
     }
     skb->priority = NETQMON_QOS_CLASSID(NETQMON_QOS_DOWNLOAD_MAJOR, NETQMON_QOS_BYPASS_MINOR);
-    if (!client || !(client->flags & QOS_CLIENT_DOWNLOAD) || client->expires_ns <= now) {
+    if (qos_priority_uses_download_bypass(client, now)) {
         if (uploaded_after_ifb)
             qos_priority_count(skb, 6);
         qos_priority_count(skb, 3);

@@ -196,6 +196,56 @@ def check_raw_ip(pins, work):
     assert lookup_u64(maps / "sample_counters", struct.pack("=I", 1)) == 456
 
 
+def check_client_priority_packets(pins, work):
+    maps = pins / "maps"
+    client_map = maps / "qos_clients_empty"
+    ingress_ports = maps / "qos_priority_ingress_ports"
+    client_key = CLIENT_MAC + bytes(2)
+    update(client_map, client_key,
+           struct.pack("=IIIIQII", 0, 1, 4, 1, (1 << 63) - 1,
+                       0x00520200, 0x00510200))
+    update(ingress_ports, struct.pack("=I", 1), bytes([1]))
+    context = bytearray(192)
+    struct.pack_into("=I", context, 40, 1)
+    (work / "ctx").write_bytes(context)
+    for packet, expected in (
+        (bytes.fromhex("ffffffffffff0200000000010806") + bytes(28), 0),
+        (bytes.fromhex("0200000000020200000000010800"), 2),
+    ):
+        (work / "packet").write_bytes(packet)
+        result = json.loads(bpf(
+            "-j", "prog", "run", "pinned", pins / "progs" / "netqmon_ingress",
+            "data_in", work / "packet", "ctx_in", work / "ctx"))
+        assert result["retval"] == expected, result
+    roots = maps / "qos_priority_roots"
+    update(roots, struct.pack("=I", 1), bytes([1]))
+    (work / "packet").write_bytes(CLIENT_MAC + REMOTE_MAC + bytes.fromhex("0806") + bytes(28))
+    download_class = 0x00510200
+    upload_class = 0x00520200
+    application_class = 0x00511000
+    bypass_class = 0x0051fffe
+    for delivery, flags, incoming, action, outgoing in (
+        (1, 2, upload_class, 0, download_class),
+        (2, 2, upload_class, 2, bypass_class),
+        (1, 0, application_class, 0, application_class),
+        (1, 0, upload_class, 0, bypass_class),
+    ):
+        update(client_map, client_key, struct.pack(
+            "=IIIIQII", 0, delivery, flags, 1, (1 << 63) - 1, upload_class, download_class))
+        struct.pack_into("=I", context, 32, incoming)
+        (work / "ctx").write_bytes(context)
+        result = json.loads(bpf(
+            "-j", "prog", "run", "pinned", pins / "progs" / "netqmon_egress",
+            "data_in", work / "packet", "ctx_in", work / "ctx", "ctx_out", work / "ctx-out"))
+        assert result["retval"] == action, (delivery, incoming, result)
+        assert struct.unpack_from("=I", (work / "ctx-out").read_bytes(), 32)[0] == outgoing
+    bpf("map", "delete", "pinned", roots, "key", "hex", "01", "00", "00", "00")
+    bpf("map", "delete", "pinned", client_map, "key", "hex",
+        *client_key.hex(" ").split())
+    bpf("map", "delete", "pinned", ingress_ports, "key", "hex",
+        "01", "00", "00", "00")
+
+
 def check_missing_continuation(pins, work):
     maps = pins / "maps"
     bpf("map", "delete", "pinned", maps / "packet_stages", "key", "hex", "04", "00", "00", "00")
@@ -242,6 +292,8 @@ def main():
                     bpf("prog", "loadall", obj, pins / "progs", "type", "classifier",
                         "pinmaps", pins / "maps")
                     check_policy(pins, work)
+                    if "NETQMON_QOS_PRIORITY" in defines:
+                        check_client_priority_packets(pins, work)
                     check_raw_ip(pins, work)
                     if (pins / "maps" / "packet_stages").exists():
                         check_missing_continuation(pins, work)

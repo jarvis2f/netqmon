@@ -205,16 +205,20 @@ impl PolicyHub {
         Ok(bundle)
     }
 
-    pub(crate) fn register(&self, gateway_id: &str) -> Result<AgentSession, String> {
-        let id = self.inner.next_session_id.fetch_add(1, Ordering::Relaxed);
-        if id == u64::MAX {
-            return Err("policy connection id exhausted".to_owned());
-        }
+    pub(crate) fn replace_session_after_upgrade(
+        &self,
+        gateway_id: &str,
+    ) -> Result<AgentSession, String> {
         let mut gateways = self
             .inner
             .gateways
             .lock()
             .map_err(|_| "policy hub is unavailable".to_owned())?;
+        let id = self.inner.next_session_id.load(Ordering::Relaxed);
+        if id > i64::MAX as u64 {
+            return Err("policy connection id exhausted".to_owned());
+        }
+        self.inner.next_session_id.store(id + 1, Ordering::Relaxed);
         let state = gateway_state(&mut gateways, gateway_id);
         if let Some(old) = state.session.take() {
             old.cancelled.send_replace(true);
@@ -2075,7 +2079,7 @@ mod tests {
     #[test]
     fn old_and_future_revisions_cannot_starve_current_flow_commands() {
         let hub = PolicyHub::new();
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         for number in 0..128 {
             hub.queue_flow_command(flow_command(&hub, number, 0, true))
                 .unwrap();
@@ -2146,7 +2150,7 @@ mod tests {
                 now + 1,
             )
             .unwrap();
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         let old = flow_command(&hub, 1, 0, false);
         hub.queue_flow_command_for_context(old, old_generation)
             .unwrap();
@@ -2206,7 +2210,7 @@ mod tests {
     #[test]
     fn retry_and_unsent_commands_cannot_overwrite_a_newer_decision() {
         let hub = PolicyHub::new();
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         let old = flow_command(&hub, 1, 0, false);
         hub.queue_flow_command(old.clone()).unwrap();
         let old = hub
@@ -2236,7 +2240,7 @@ mod tests {
     #[test]
     fn partial_shape_ack_retries_later_without_occupying_the_send_window() {
         let hub = PolicyHub::new();
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         let frame = flow_command(&hub, 1, 0, false);
         hub.queue_flow_command(frame).unwrap();
         for attempt in 1..=FLOW_COMMAND_MAX_ATTEMPTS {
@@ -2292,7 +2296,7 @@ mod tests {
     #[test]
     fn delayed_partial_retry_cannot_restore_a_superseded_policy() {
         let hub = PolicyHub::new();
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         hub.queue_flow_command(flow_command(&hub, 1, 0, false))
             .unwrap();
         let sent = hub
@@ -2339,7 +2343,7 @@ mod tests {
     #[test]
     fn only_partial_shape_alias_coverage_is_retried() {
         let hub = PolicyHub::new();
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         for (number, reason, revoke) in [
             (1, "proxy_return_path_unresolved", false),
             (2, "partial_alias_coverage", true),
@@ -2378,7 +2382,7 @@ mod tests {
     #[test]
     fn delayed_partial_retry_does_not_requeue_expired_commands() {
         let hub = PolicyHub::new();
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         let frame = flow_command(&hub, 1, 0, false);
         hub.queue_flow_command(frame).unwrap();
         let sent = hub
@@ -2429,7 +2433,7 @@ mod tests {
     #[test]
     fn expired_retry_waiting_for_send_releases_attempt_tracking() {
         let hub = PolicyHub::new();
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         hub.queue_flow_command(flow_command(&hub, 1, 0, false))
             .unwrap();
         let sent = hub
@@ -2485,7 +2489,7 @@ mod tests {
     fn acknowledgement_reopens_a_full_window_and_keeps_a_newer_decision() {
         use futures_util::FutureExt as _;
         let hub = PolicyHub::new();
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         for number in 0..=FLOW_COMMAND_IN_FLIGHT_CAPACITY as u64 {
             hub.queue_flow_command(flow_command(&hub, number, 0, true))
                 .unwrap();
@@ -2541,7 +2545,7 @@ mod tests {
         hub.refresh_gateway(&service, "gw-test", false).unwrap();
         let mut capabilities = PolicyCapabilities::unsupported();
         capabilities.application_block = PolicyCapability::Degraded;
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         hub.record_flow_capabilities(&session, 0, &capabilities);
         assert_eq!(hub.flow_capabilities("gw-test"), (true, false));
         hub.record_flow_capabilities(&session, 1, &capabilities);
@@ -2559,7 +2563,7 @@ mod tests {
         let same = hub.refresh_gateway(&service, "gw-test", false).unwrap();
         assert!(Arc::ptr_eq(&first, &same));
         assert_eq!(first.bytes(), same.bytes());
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         assert_eq!(
             session.updates.borrow().as_ref().unwrap().bytes(),
             first.bytes()
@@ -2569,10 +2573,43 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_session_ids_preserve_the_active_socket() {
+        let hub = PolicyHub::new();
+        let active = hub.replace_session_after_upgrade("gw-test").unwrap();
+        hub.inner.next_session_id.store(u64::MAX, Ordering::Relaxed);
+        for _ in 0..2 {
+            assert!(hub.replace_session_after_upgrade("gw-test").is_err());
+            assert!(hub.is_active(&active));
+        }
+    }
+
+    #[test]
+    fn concurrent_upgrades_leave_the_latest_connection_active() {
+        let hub = PolicyHub::new();
+        let start = std::sync::Barrier::new(2);
+        let connect = || {
+            start.wait();
+            hub.replace_session_after_upgrade("gw-test").unwrap()
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let peer = scope.spawn(connect);
+            (connect(), peer.join().unwrap())
+        });
+        let (old, current) = if first.id < second.id {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert!(*old.cancelled.borrow());
+        assert!(!hub.unregister(&old));
+        assert!(hub.is_active(&current));
+    }
+
+    #[test]
     fn new_authenticated_session_invalidates_the_previous_connection() {
         let hub = PolicyHub::new();
-        let old = hub.register("gw-test").unwrap();
-        let current = hub.register("gw-test").unwrap();
+        let old = hub.replace_session_after_upgrade("gw-test").unwrap();
+        let current = hub.replace_session_after_upgrade("gw-test").unwrap();
         assert!(!hub.is_active(&old));
         assert!(hub.is_active(&current));
         assert!(*old.cancelled.borrow());
@@ -2583,7 +2620,7 @@ mod tests {
         let hub = PolicyHub::new();
         hub.refresh_gateway(&PolicyService::open_in_memory().unwrap(), "gw-test", false)
             .unwrap();
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         hub.latch_agent_boot(&session, "boot-new");
 
         let old = flow_command_for_boot(&hub, 1, 0, false, "boot-old");
@@ -2608,7 +2645,7 @@ mod tests {
         let service = PolicyService::open_in_memory().unwrap();
         let hub = PolicyHub::new();
         hub.refresh_gateway(&service, "gw-test", false).unwrap();
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         hub.latch_agent_boot(&session, "boot-old");
         let capabilities = PolicyCapabilities {
             application_block: PolicyCapability::Degraded,
@@ -2655,7 +2692,7 @@ mod tests {
     }
 
     fn connect_session(service: &PolicyService, hub: &PolicyHub) -> AgentSession {
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         assert_eq!(
             service
                 .mark_agent_connected(&session.gateway_id, hub.controller_epoch(), session.id)

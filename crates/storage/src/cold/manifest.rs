@@ -949,6 +949,15 @@ impl<S: ColdState> ColdManifestStore<S> {
     ///          `active_readers`, and any pinned generation) + `dir.sync_all()`.
     /// Phase 2: remove unreferenced `.parquet` and `.bin` files + `dir.sync_all()`.
     pub(crate) fn reclaim(&self, keep_generations: u64, active_readers: &[u64]) -> io::Result<()> {
+        self.reclaim_with(keep_generations, active_readers, |retired| retired.remove())
+    }
+
+    pub(super) fn reclaim_with(
+        &self,
+        keep_generations: u64,
+        active_readers: &[u64],
+        remove_data: impl FnOnce(RetiredData<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
         let _lock = lock_exclusive(&self.dir, S::kind())?;
         let inventory = Inventory::read(&self.dir, S::kind())?;
         if active_readers
@@ -994,16 +1003,33 @@ impl<S: ColdState> ColdManifestStore<S> {
             fs::remove_file(path)?;
         }
         directory.sync_all()?;
-        for filename in retired_files {
-            if !kept_files.contains(&filename) {
-                match fs::remove_file(self.dir.join(filename)) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
+        remove_data(RetiredData {
+            root: &self.dir,
+            directory,
+            files: retired_files
+                .into_iter()
+                .filter(|name| !kept_files.contains(name))
+                .collect(),
+        })
+    }
+}
+
+pub(super) struct RetiredData<'a> {
+    root: &'a Path,
+    directory: File,
+    files: Vec<String>,
+}
+
+impl RetiredData<'_> {
+    fn remove(self) -> io::Result<()> {
+        for filename in self.files {
+            match fs::remove_file(self.root.join(filename)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
         }
-        directory.sync_all()
+        self.directory.sync_all()
     }
 }
 

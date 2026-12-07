@@ -507,8 +507,29 @@ fn session_cow_small_and_large_pin_isolation_cas_and_two_phase_reclaim() {
         })
         .unwrap();
     assert!(ran_unpinned);
-    archive.store().reclaim(1, &[]).unwrap();
+    let error = archive
+        .store()
+        .reclaim_with(1, &[], |_| {
+            Err(std::io::Error::other(
+                "interrupted after manifest retirement",
+            ))
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Other);
     assert!(!archive.directory().join("manifest-1.json").exists());
+    assert!(archive.directory().join(&g1_part).exists());
+    drop(archive);
+    let (archive, current) = SessionArchive::open(dir.path()).unwrap();
+    let archive = archive.with_cow_threshold(5);
+    assert_eq!(current.unwrap().generation, 2);
+    assert_eq!(
+        archive
+            .lookup_session(&updated.session_id)
+            .unwrap()
+            .unwrap()
+            .upload_bytes,
+        999_999
+    );
     assert!(!archive.directory().join(&g1_part).exists());
 
     rows_g1.clear();

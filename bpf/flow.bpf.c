@@ -1191,9 +1191,16 @@ int netqmon_ingress(struct __sk_buff *skb)
 #endif
 }
 
+static __always_inline int should_account_egress(struct __sk_buff *skb)
+{
+    __u32 ingress_ifindex = skb->ingress_ifindex;
+    return !ingress_ifindex ||
+        !bpf_map_lookup_elem(&observed_ifindexes, &ingress_ifindex);
+}
+
 #ifdef NETQMON_QOS_PRIORITY
 NETQMON_BPF_SUBPROGRAM
-static int netqmon_policy_account_egress(struct __sk_buff *skb)
+static int apply_policy_egress(struct __sk_buff *skb)
 #else
 SEC("tc")
 int netqmon_egress(struct __sk_buff *skb)
@@ -1205,22 +1212,14 @@ int netqmon_egress(struct __sk_buff *skb)
 #if defined(NETQMON_QOS_PATH_PROBE) && !defined(NETQMON_QOS_PRIORITY)
     qos_path_observe(skb, NETQMON_HOOK_EGRESS);
 #endif
-    __u32 ingress_ifindex = skb->ingress_ifindex;
-    int policy_only = 0;
-
-    if (ingress_ifindex &&
-        bpf_map_lookup_elem(&observed_ifindexes, &ingress_ifindex)) {
+    int policy_only = !should_account_egress(skb);
+    if (policy_only) {
+        if (!flow_policy_state.enabled)
+            return TC_ACT_OK;
 #ifdef NETQMON_QOS_PRIORITY
-        if (!flow_policy_state.enabled ||
-            qos_priority_upload_classid_valid(skb->priority)) {
+        if (qos_priority_upload_classid_valid(skb->priority))
             return TC_ACT_OK;
-        }
-#else
-        if (!flow_policy_state.enabled) {
-            return TC_ACT_OK;
-        }
 #endif
-        policy_only = 1;
     }
 
 #ifdef NETQMON_BPF_NO_SUBPROGRAMS
@@ -1249,7 +1248,7 @@ int netqmon_egress(struct __sk_buff *skb)
 SEC("tc")
 int netqmon_egress(struct __sk_buff *skb)
 {
-    int action = netqmon_policy_account_egress(skb);
+    int action = apply_policy_egress(skb);
 #ifdef NETQMON_BPF_NO_SUBPROGRAMS
     return tail_call_or_drop(skb, action, STAGE_FINISH_EGRESS);
 #else

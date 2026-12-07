@@ -345,26 +345,34 @@ impl TempFile {
             file,
         ))
     }
+}
+
+struct ValidatedDatabase(TempFile);
+
+enum Publication {
+    DirectorySynced,
+    DirectorySyncFailed(io::Error),
+}
+
+impl ValidatedDatabase {
+    fn open(file: TempFile) -> Result<Self, String> {
+        validate_mmdb_file(&file.path)
+            .map_err(|e| format!("downloaded data is not a valid MMDB database: {e}"))?;
+        Ok(Self(file))
+    }
 
     fn publish(
         mut self,
         target: &Path,
         sync_directory: impl FnOnce() -> io::Result<()>,
-    ) -> Result<(), String> {
-        fs::rename(&self.path, target)
+    ) -> Result<Publication, String> {
+        fs::rename(&self.0.path, target)
             .map_err(|e| format!("failed to replace {}: {e}", target.display()))?;
-        self.published = true;
-
-        // Rename commits the new database. A directory sync failure only
-        // affects crash durability, so the caller can still reload it.
-        if let Err(error) = sync_directory() {
-            tracing::warn!(
-                path = %target.display(),
-                %error,
-                "Geo database installed, but failed to sync its directory"
-            );
-        }
-        Ok(())
+        self.0.published = true;
+        Ok(match sync_directory() {
+            Ok(()) => Publication::DirectorySynced,
+            Err(error) => Publication::DirectorySyncFailed(error),
+        })
     }
 }
 
@@ -426,10 +434,12 @@ fn install_stream_to_db<R: Read>(
         download
     };
 
-    validate_mmdb_file(&prepared.path)
-        .map_err(|e| format!("downloaded data is not a valid MMDB database: {e}"))?;
-
-    prepared.publish(&target_path, || fs::File::open(directory)?.sync_all())?;
+    let validated = ValidatedDatabase::open(prepared)?;
+    if let Publication::DirectorySyncFailed(error) =
+        validated.publish(&target_path, || fs::File::open(directory)?.sync_all())?
+    {
+        tracing::warn!(path = %target_path.display(), %error, "Geo database installed, but failed to sync its directory");
+    }
 
     tracing::info!(path = %target_path.display(), "successfully installed Geo database");
     Ok(())
@@ -437,7 +447,7 @@ fn install_stream_to_db<R: Read>(
 
 fn write_stream_to_file<R: Read>(
     reader: &mut R,
-    file: &mut fs::File,
+    file: &mut impl Write,
     dest: &Path,
     source_label: &str,
 ) -> Result<(), String> {
@@ -1280,6 +1290,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn geo_download_rejects_a_writer_that_stops_after_a_short_write() {
+        let mut bytes = b"complete database".as_slice();
+        let mut dest = [0; 3];
+        let error = write_stream_to_file(
+            &mut bytes,
+            &mut dest.as_mut_slice(),
+            Path::new("short.tmp"),
+            "fixture",
+        )
+        .unwrap_err();
+        assert_eq!(&dest, b"com");
+        assert!(error.contains("failed to write to temp file short.tmp"));
+    }
+
+    #[test]
     fn geo_directory_sync_failure_keeps_successful_publication() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join(CITY_FILENAME);
@@ -1289,11 +1314,14 @@ pub(crate) mod tests {
         file.sync_all().unwrap();
         drop(file);
 
-        temp.publish(&target, || {
-            assert_eq!(fs::read(&target).unwrap(), bytes);
-            Err(io::Error::other("simulated directory sync failure"))
-        })
-        .unwrap();
+        let published = ValidatedDatabase::open(temp)
+            .unwrap()
+            .publish(&target, || {
+                assert_eq!(fs::read(&target).unwrap(), bytes);
+                Err(io::Error::other("simulated directory sync failure"))
+            })
+            .unwrap();
+        assert!(matches!(published, Publication::DirectorySyncFailed(_)));
         validate_mmdb_file(&target).unwrap();
         assert_only_database(dir.path(), CITY_FILENAME);
     }

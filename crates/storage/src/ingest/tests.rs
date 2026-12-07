@@ -408,7 +408,7 @@ fn dense_policy_flow_dictionary_scales_and_reduces_memory() {
     assert!(dense_by_id_bytes * 2 < old_hashmap_by_id_bytes);
 
     let pruned = pipeline.prune_policy_flows(|id| id % 47 != 0).unwrap();
-    assert_eq!(pruned, 10_000);
+    assert_eq!(pruned, PolicyFlowPrune::TombstonesPublished(10_000));
     assert_eq!(pipeline.resolve(DictionaryKind::PolicyFlow, 47), None);
     assert_eq!(
         pipeline.dictionary_id(DictionaryKind::PolicyFlow, "pf-000046"),
@@ -431,6 +431,10 @@ fn dense_policy_flow_dictionary_scales_and_reduces_memory() {
     assert_eq!(
         pipeline.resolve(DictionaryKind::PolicyFlow, 469_999),
         Some("pf-469998")
+    );
+    assert_eq!(
+        pipeline.prune_policy_flows(|id| id % 47 != 0).unwrap(),
+        PolicyFlowPrune::Unchanged
     );
 
     let reinterned = pipeline
@@ -653,4 +657,32 @@ fn sparse_high_dictionary_ids_do_not_allocate_dense_storage() {
             .get(&DictionaryKind::PolicyFlow)
             .is_none()
     );
+}
+
+#[test]
+fn failed_tombstone_publication_can_retry_before_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pipeline = DurabilityPipeline::open(dir.path(), FIRST_SEQ).unwrap();
+    let refs = pipeline
+        .prepare_refs([(DictionaryKind::PolicyFlow, "retired".into())])
+        .unwrap();
+    pipeline
+        .accept_batch(&batch(0), &records(FIRST_SEQ, 1), &refs)
+        .unwrap();
+    let id = refs[0].id;
+    let blocker = dir.path().join(format!("{TOMBSTONES}.tmp"));
+    fs::create_dir(&blocker).unwrap();
+    assert!(pipeline.prune_policy_flows(|_| false).is_err());
+    assert_eq!(
+        pipeline.resolve(DictionaryKind::PolicyFlow, id),
+        Some("retired")
+    );
+    fs::remove_dir(blocker).unwrap();
+    assert_eq!(
+        pipeline.prune_policy_flows(|_| false).unwrap(),
+        PolicyFlowPrune::TombstonesPublished(1)
+    );
+    drop(pipeline);
+    let pipeline = DurabilityPipeline::open(dir.path(), FIRST_SEQ).unwrap();
+    assert_eq!(pipeline.resolve(DictionaryKind::PolicyFlow, id), None);
 }
