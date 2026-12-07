@@ -1,31 +1,32 @@
-## Description
+## Problem and acceptance criteria
 
-<!-- Brief summary of what this PR does and why. -->
+<!-- Link the issue and describe an observable success and failure case. -->
 
-## Related Issues
+## Changes and contracts
 
-<!-- Closes #123, Fixes #456, or references. -->
-
-## Type of Change
-
-- [ ] Bug fix (non-breaking change fixing an issue)
-- [ ] New feature (non-breaking change adding functionality)
-- [ ] Performance improvement
-- [ ] Refactoring / cleanup
-- [ ] Documentation update
-- [ ] CI/CD or build infrastructure update
+<!-- Components, responsibilities, dependencies, wire/API/storage/behavior differences, rule IDs and decision note. -->
 
 ## Verification
 
-<!-- How was this tested? e.g. cargo test, docker compose smoke test, physical router validation -->
-- [ ] Rust checks pass (`cargo check --workspace && cargo test --workspace`)
-- [ ] Formatting passes (`cargo fmt --all -- --check`)
-- [ ] Web checks pass (`pnpm --filter @netqmon/controller-ui lint && pnpm --filter @netqmon/controller-ui typecheck`)
-- [ ] Tested on target environment (Linux/Docker/OpenWrt)
+| Command or CI job | Environment / revision | Actual result and evidence |
+|---|---|---|
 
-## Checklist
+Unverified cases and reason:
 
-- [ ] My code follows the style guidelines of this project
-- [ ] I have performed a self-review of my own code
-- [ ] I have commented my code, particularly in hard-to-understand areas
-- [ ] I have made corresponding changes to the documentation (if applicable)
+## Compatibility and rollback
+
+<!-- Include old agents/readers, kernel targets, existing data and foreign kernel resources where relevant. -->
+
+## Review
+
+<!-- Reviewer, findings, fixes and retests; identify outstanding independent review. -->
+
+## AI Usage
+
+| Stage | Human involvement and agent contribution (or none) |
+|---|---|
+| Problem decomposition | |
+| Design | |
+| Implementation | |
+| Acceptance tests | |
+| Review and fixes | |

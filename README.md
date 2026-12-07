@@ -46,7 +46,7 @@ A lightweight Agent runs on the gateway, leveraging TC eBPF for zero-overhead fl
 | **Realtime + history**     | Follow current activity and query historical ranges from the same interface.                                         |
 | **Simulation & Tracking**  | Dry-run policy evaluation against sample traffic before deployment, with real-time 4-stage synchronization tracking. |
 | **OpenWrt-native**         | TC eBPF data plane, native `procd` service, UCI configuration, emergency CLI controls, and optional LuCI app.        |
-| **Self-hosted Controller** | Docker deployment with SQLite by default and optional ClickHouse for larger datasets.                                |
+| **Self-hosted Controller** | Docker deployment with local journal/Parquet traffic storage and optional ClickHouse for larger datasets.                                |
 
 ## How it works
 
@@ -64,8 +64,8 @@ flowchart LR
   Agent -->|" Flow / DNS / Device Telemetry "| Collector["Collector & Policy Engine"]
   Collector -->|" Policy Push (WebSocket) "| Agent
   Collector --> Classifier["Classifier"]
-  Collector --> Storage[("SQLite / ClickHouse")]
-  Collector <--> UI["Next.js Web UI (Dashboard & Policies)"]
+  Collector --> Storage[("Journal + Parquet / ClickHouse")]
+  Collector <--> UI["Vite Web UI (Dashboard & Policies)"]
   Cloud["NetQmon Cloud (Rule & update services)"] -. " optional " .-> Classifier
 ```
 
@@ -112,7 +112,7 @@ docker compose up -d
 2. Navigate to **Settings** and click **Update GeoIP & ASN Database** to enable geographic location and ASN enrichment for destination traffic.
 3. Note or configure the **Enrollment Token** (default or via environment variable) to authenticate your OpenWrt Agent.
 
-SQLite is the default storage backend. ClickHouse can be enabled when you need higher ingest volume or longer retention.
+The default local backend stores control-plane records in SQLite and traffic in a journal and Parquet files. ClickHouse can be enabled when you need higher ingest volume or longer retention.
 See [Controller Configuration](docs/controller-configuration.md) for environment variables, ports, and storage options.
 
 ### OpenWrt Agent
@@ -163,7 +163,7 @@ beginning of a flow when needed. NetQmon does not decrypt TLS.
 
 The standard deployment keeps the Controller and traffic database on infrastructure you operate.
 
-See [Privacy](docs/PRIVACY.md) for the implementation details and probe limits.
+See [agent sampling options](docs/agent-cli-reference.md) for the implementation details and probe limits.
 
 ## Project layout
 
@@ -173,8 +173,8 @@ crates/agent/                OpenWrt userspace Agent (telemetry & policy executo
 crates/collector/            Ingestion, DPI, policy engine, realtime and query pipeline
 crates/classifier-client/    Classification client
 crates/classifier-manager/   Rule lifecycle and updates
-crates/storage/              SQLite / ClickHouse storage
-apps/controller-ui/          Next.js Controller UI & Policy dashboard
+crates/storage/              Journal + Parquet / ClickHouse storage
+apps/controller-ui/          Vite Controller UI & Policy dashboard
 packaging/openwrt/           OpenWrt packages and LuCI app
 deploy/docker/               Controller container build
 docs/                        Architecture, deployment, CLI and protocol docs

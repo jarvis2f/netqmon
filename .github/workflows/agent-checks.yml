@@ -1,0 +1,14 @@
+name: Agent facilities
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: make check-docs
+      - run: python3 -m unittest discover -s tests/checks -v

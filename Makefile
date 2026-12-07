@@ -29,3 +29,7 @@ build-controller:
 
 build-ui:
 	pnpm build
+
+.PHONY: check-quick check-changed check-full check-docs check-hardware
+check-quick check-changed check-full check-docs check-hardware:
+	@python3 scripts/checks/gate.py $(@:check-%=%)
