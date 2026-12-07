@@ -12,3 +12,11 @@ Search implemented notes by subsystem before changing a cross-component contract
 - Compatibility, recovery and invariants
 - Verification commands, environment and outstanding evidence
 - Source paths, commits, issues or PRs
+
+## Current records
+
+| Area | Records |
+|---|---|
+| Gateway | [TC attach](implemented/attach.md), [MIPS32](implemented/mips.md), [QoS ownership](implemented/qos.md) |
+| Traffic and attribution | [Local storage](implemented/storage.md), [aggregation](implemented/aggregation.md), [classification](implemented/classification.md) |
+| Controller | [Runtime and process boundaries](implemented/runtime.md) |

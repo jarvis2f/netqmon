@@ -1,0 +1,406 @@
+{
+  "tested_revision": "441d66f",
+  "base": "d85d088",
+  "environment": "macOS, detached worktree",
+  "cases": [
+    {
+      "case": "broken navigation",
+      "command": [
+        "python3",
+        "scripts/checks/gate.py",
+        "changed",
+        "--base",
+        "HEAD"
+      ],
+      "exit": 1,
+      "result": {
+        "mode": "changed",
+        "status": "FAIL",
+        "paths": ["docs/architecture.md"],
+        "packages": [],
+        "areas": [],
+        "follow_up": [],
+        "results": [
+          {
+            "command": ["python3", "scripts/checks/contracts.py", "docs"],
+            "status": "FAIL",
+            "detail": "exit 1"
+          },
+          {
+            "command": ["python3", "scripts/checks/contracts.py", "versions"],
+            "status": "PASS",
+            "detail": "exit 0"
+          },
+          {
+            "command": ["cargo", "fmt", "--all", "--check"],
+            "status": "PASS",
+            "detail": "exit 0"
+          },
+          {
+            "command": [
+              "python3",
+              "-m",
+              "unittest",
+              "discover",
+              "-s",
+              "tests/checks",
+              "-v"
+            ],
+            "status": "PASS",
+            "detail": "exit 0"
+          }
+        ]
+      }
+    },
+    {
+      "case": "valid navigation",
+      "command": ["python3", "scripts/checks/gate.py", "docs"],
+      "exit": 0,
+      "result": {
+        "mode": "docs",
+        "status": "PASS",
+        "paths": [],
+        "packages": [],
+        "areas": [],
+        "follow_up": [],
+        "results": [
+          {
+            "command": ["python3", "scripts/checks/contracts.py", "docs"],
+            "status": "PASS",
+            "detail": "exit 0"
+          }
+        ]
+      }
+    },
+    {
+      "case": "protocol dependency selection",
+      "command": [
+        "python3",
+        "scripts/checks/gate.py",
+        "changed",
+        "--base",
+        "HEAD",
+        "--plan"
+      ],
+      "exit": 1,
+      "result": {
+        "mode": "changed",
+        "status": "SKIPPED",
+        "paths": ["crates/protocol/src/codec.rs"],
+        "packages": [
+          "netqmon-agent",
+          "netqmon-collector",
+          "netqmon-protocol",
+          "netqmon-storage"
+        ],
+        "areas": ["openwrt", "ui"],
+        "follow_up": [
+          "Durability and performance: compatibility, oracle, reopen; real ClickHouse CI",
+          "Linux: CI BPF verifier, map ABI, TC lifecycle and foreign qdisc suites",
+          "Platform: OpenWrt SDK target matrix; device-specific behavior needs lab evidence",
+          "Public API: collector UI handlers and Playwright",
+          "Wire compatibility: old producer / new collector, identity and zstd"
+        ],
+        "results": [
+          {
+            "command": ["python3", "scripts/checks/contracts.py", "docs"],
+            "status": "SKIPPED",
+            "detail": "plan only"
+          },
+          {
+            "command": ["python3", "scripts/checks/contracts.py", "versions"],
+            "status": "SKIPPED",
+            "detail": "plan only"
+          },
+          {
+            "command": ["cargo", "fmt", "--all", "--check"],
+            "status": "SKIPPED",
+            "detail": "plan only"
+          },
+          {
+            "command": [
+              "python3",
+              "-m",
+              "unittest",
+              "discover",
+              "-s",
+              "tests/checks",
+              "-v"
+            ],
+            "status": "SKIPPED",
+            "detail": "plan only"
+          },
+          {
+            "command": ["cargo", "test", "--locked", "-p", "netqmon-agent"],
+            "status": "SKIPPED",
+            "detail": "plan only"
+          },
+          {
+            "command": ["cargo", "test", "--locked", "-p", "netqmon-collector"],
+            "status": "SKIPPED",
+            "detail": "plan only"
+          },
+          {
+            "command": ["cargo", "test", "--locked", "-p", "netqmon-protocol"],
+            "status": "SKIPPED",
+            "detail": "plan only"
+          },
+          {
+            "command": ["cargo", "test", "--locked", "-p", "netqmon-storage"],
+            "status": "SKIPPED",
+            "detail": "plan only"
+          },
+          {
+            "command": [
+              "python3",
+              "-m",
+              "unittest",
+              "discover",
+              "-s",
+              "tests/release",
+              "-v"
+            ],
+            "status": "SKIPPED",
+            "detail": "plan only"
+          },
+          {
+            "command": [
+              "bash",
+              "tests/integration/openwrt_priority_service.sh"
+            ],
+            "status": "SKIPPED",
+            "detail": "plan only"
+          },
+          {
+            "command": ["bash", "tests/integration/openwrt_luci_packaging.sh"],
+            "status": "SKIPPED",
+            "detail": "plan only"
+          },
+          {
+            "command": ["pnpm", "lint"],
+            "status": "SKIPPED",
+            "detail": "plan only"
+          },
+          {
+            "command": ["pnpm", "typecheck"],
+            "status": "SKIPPED",
+            "detail": "plan only"
+          },
+          {
+            "command": [
+              "pnpm",
+              "--filter",
+              "@netqmon/controller-ui",
+              "check:i18n"
+            ],
+            "status": "SKIPPED",
+            "detail": "plan only"
+          },
+          {
+            "command": ["pnpm", "build"],
+            "status": "SKIPPED",
+            "detail": "plan only"
+          },
+          {
+            "command": ["pnpm", "e2e"],
+            "status": "SKIPPED",
+            "detail": "plan only"
+          }
+        ]
+      }
+    },
+    {
+      "case": "oversize zstd payload accepted past limit",
+      "command": ["cargo", "test", "--locked", "-p", "netqmon-protocol"],
+      "exit": 101,
+      "result": [
+        "test sample::tests::rejects_malformed_and_oversized_wire_data ... FAILED",
+        "test codec::tests::rejects_zstd_payload_expanding_beyond_decoded_limit ... FAILED",
+        "test result: FAILED. 14 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s"
+      ]
+    },
+    {
+      "case": "protocol restored",
+      "command": ["cargo", "test", "--locked", "-p", "netqmon-protocol"],
+      "exit": 0,
+      "result": [
+        "test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+      ]
+    },
+    {
+      "case": "mismatched package",
+      "command": [
+        "python3",
+        "scripts/checks/gate.py",
+        "changed",
+        "--base",
+        "HEAD"
+      ],
+      "exit": 1,
+      "result": {
+        "mode": "changed",
+        "status": "FAIL",
+        "paths": ["packaging/openwrt/netqmon/Makefile"],
+        "packages": [],
+        "areas": ["openwrt"],
+        "follow_up": [
+          "Platform: OpenWrt SDK target matrix; device-specific behavior needs lab evidence"
+        ],
+        "results": [
+          {
+            "command": ["python3", "scripts/checks/contracts.py", "docs"],
+            "status": "PASS",
+            "detail": "exit 0"
+          },
+          {
+            "command": ["python3", "scripts/checks/contracts.py", "versions"],
+            "status": "FAIL",
+            "detail": "exit 1"
+          },
+          {
+            "command": ["cargo", "fmt", "--all", "--check"],
+            "status": "PASS",
+            "detail": "exit 0"
+          },
+          {
+            "command": [
+              "python3",
+              "-m",
+              "unittest",
+              "discover",
+              "-s",
+              "tests/checks",
+              "-v"
+            ],
+            "status": "PASS",
+            "detail": "exit 0"
+          },
+          {
+            "command": [
+              "python3",
+              "-m",
+              "unittest",
+              "discover",
+              "-s",
+              "tests/release",
+              "-v"
+            ],
+            "status": "PASS",
+            "detail": "exit 0"
+          },
+          {
+            "command": [
+              "bash",
+              "tests/integration/openwrt_priority_service.sh"
+            ],
+            "status": "PASS",
+            "detail": "exit 0"
+          },
+          {
+            "command": ["bash", "tests/integration/openwrt_luci_packaging.sh"],
+            "status": "PASS",
+            "detail": "exit 0"
+          }
+        ]
+      }
+    },
+    {
+      "case": "matching package",
+      "command": [
+        "python3",
+        "scripts/checks/gate.py",
+        "changed",
+        "--base",
+        "HEAD"
+      ],
+      "exit": 0,
+      "result": {
+        "mode": "changed",
+        "status": "PASS",
+        "paths": ["packaging/openwrt/netqmon/Makefile"],
+        "packages": [],
+        "areas": ["openwrt"],
+        "follow_up": [
+          "Platform: OpenWrt SDK target matrix; device-specific behavior needs lab evidence"
+        ],
+        "results": [
+          {
+            "command": ["python3", "scripts/checks/contracts.py", "docs"],
+            "status": "PASS",
+            "detail": "exit 0"
+          },
+          {
+            "command": ["python3", "scripts/checks/contracts.py", "versions"],
+            "status": "PASS",
+            "detail": "exit 0"
+          },
+          {
+            "command": ["cargo", "fmt", "--all", "--check"],
+            "status": "PASS",
+            "detail": "exit 0"
+          },
+          {
+            "command": [
+              "python3",
+              "-m",
+              "unittest",
+              "discover",
+              "-s",
+              "tests/checks",
+              "-v"
+            ],
+            "status": "PASS",
+            "detail": "exit 0"
+          },
+          {
+            "command": [
+              "python3",
+              "-m",
+              "unittest",
+              "discover",
+              "-s",
+              "tests/release",
+              "-v"
+            ],
+            "status": "PASS",
+            "detail": "exit 0"
+          },
+          {
+            "command": [
+              "bash",
+              "tests/integration/openwrt_priority_service.sh"
+            ],
+            "status": "PASS",
+            "detail": "exit 0"
+          },
+          {
+            "command": ["bash", "tests/integration/openwrt_luci_packaging.sh"],
+            "status": "PASS",
+            "detail": "exit 0"
+          }
+        ]
+      }
+    },
+    {
+      "case": "no approved router",
+      "command": ["python3", "scripts/checks/gate.py", "hardware"],
+      "exit": 1,
+      "result": {
+        "mode": "hardware",
+        "status": "BLOCKED",
+        "paths": [],
+        "packages": [],
+        "areas": [],
+        "follow_up": [],
+        "results": [
+          {
+            "command": ["sh", "scripts/test/validate-hardware.sh"],
+            "status": "BLOCKED",
+            "detail": "requires approved OpenWrt lab target"
+          }
+        ]
+      }
+    }
+  ]
+}

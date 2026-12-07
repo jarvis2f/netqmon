@@ -121,6 +121,8 @@ def run(command, requirement, plan):
         return "BLOCKED", "run pnpm install --frozen-lockfile"
     if requirement == "hardware" and (not Path("/etc/openwrt_release").is_file() or os.getenv("NQM_HARDWARE_APPROVED") != "1"):
         return "BLOCKED", "requires approved OpenWrt lab target"
+    if requirement == "hardware" and not os.getenv("NQM_INTERFACE"):
+        return "BLOCKED", "select an isolated NQM_INTERFACE"
     code = subprocess.run(command, stdout=sys.stderr).returncode
     return ("PASS" if code == 0 else "FAIL"), f"exit {code}"
 

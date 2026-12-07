@@ -4,8 +4,8 @@ From the repo root use Python 3.11+, Git and the Cargo toolchain. For UI install
 
 | Entry | What it runs |
 |---|---|
-| make check-docs | Agent navigation and local Markdown file targets, skill identity and Claude imports |
-| make check-quick | Documentation, package version contract and Rust formatting |
+| make check-docs | First-party Markdown file targets, documented Make targets, skill identity and Claude imports |
+| make check-quick | Documentation, package version contract, Rust formatting and facilities regression tests |
 | BASE=main make check-changed | Diff from merge base including untracked files, workspace reverse dependencies and non-Cargo consumers, then selected checks |
 | make check-full | Local workspace Clippy/tests, release/packaging checks and frontend checks including E2E |
 | make check-hardware | Explicitly approved OpenWrt smoke check on the target; see [hardware skill](../.agents/skills/nqm-hardware-validation/SKILL.md) |

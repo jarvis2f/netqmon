@@ -11,7 +11,8 @@ def versions():
     expected = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
     for name in ("netqmon", "luci-app-netqmon"):
         path = Path(f"packaging/openwrt/{name}/Makefile")
-        if f"PKG_VERSION:={expected}" not in path.read_text().splitlines():
+        declarations = re.findall(r"^PKG_VERSION:=(.*)$", path.read_text(), re.M)
+        if declarations != [expected]:
             yield f"{path}: expected PKG_VERSION:={expected}"
     path = Path("apps/controller-ui/package.json")
     if json.loads(path.read_text())["version"] != expected:
@@ -24,8 +25,9 @@ def documentation():
     scopes += list(Path("bpf").glob("AGENTS.md")) + list(Path("packaging/openwrt").glob("AGENTS.md"))
     names = subprocess.check_output(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "*.md"])
     files = {Path(name) for name in names.decode().split("\0") if name and not name.startswith("crates/libbpf-sys/")}
-    targets = set(re.findall(r"^([a-z][a-z0-9-]*):", Path("Makefile").read_text(), re.M))
-    targets.update(re.findall(r"\bcheck-[a-z]+\b", Path("Makefile").read_text()))
+    targets = set()
+    for rule in re.findall(r"^([a-z][a-z0-9 -]*):", Path("Makefile").read_text(), re.M):
+        targets.update(rule.split())
     for file in sorted(files):
         if not file.is_file():
             continue  # A tracked manual can be deleted by the current change.

@@ -11,6 +11,6 @@ Base: local main d85d088. Worktree: chore/agent-facilities.
 | 5 | Twelve runnable task-specific skills | Verified twelve entry points and references |
 | 6 | Dependency-aware gates, explicit outcomes and failure propagation | Quick gate and six selector tests pass |
 | 7 | Issue to PR protocol and worktree isolation | Checked templates against workflow and CI |
-| 8 | Three isolated negative/positive exercises and verification report | In progress; Debian verifier failure under investigation |
+| 8 | Three isolated negative/positive exercises and verification report | Three negative/positive exercises completed; Debian 6.1 verifier limit reproduced with two compilers |
 
-Update this ledger with evidence and unresolved checks as deliverables land.
+See the [audit](audit.md), [verification report](validation.md), [machine-readable exercise results](exercises.json) and [file inventory](files.txt). Open items are recorded in the verification report. Remote review and CI belong to the submitted head.
