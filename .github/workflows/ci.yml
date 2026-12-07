@@ -88,16 +88,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo metadata --locked --no-deps --format-version 1 >/dev/null
-          workspace_version="$(awk -F'"' '/^\[workspace.package\]/{in_workspace=1; next} in_workspace && /^version = /{print $2; exit}' Cargo.toml)"
-          test -n "${workspace_version}"
-          for makefile in packaging/openwrt/netqmon/Makefile packaging/openwrt/luci-app-netqmon/Makefile; do
-            package_version="$(sed -n 's/^PKG_VERSION:=//p' "${makefile}")"
-            test "${package_version}" = "${workspace_version}" \
-              || { echo "${makefile} has ${package_version}, expected ${workspace_version}" >&2; exit 1; }
-          done
-          ui_version="$(sed -n 's/^  "version": "\([^"]*\)",$/\1/p' apps/controller-ui/package.json)"
-          test "${ui_version}" = "${workspace_version}" \
-            || { echo "controller UI has ${ui_version}, expected ${workspace_version}" >&2; exit 1; }
+          python3 scripts/checks/contracts.py versions
 
   rust:
     name: Rust

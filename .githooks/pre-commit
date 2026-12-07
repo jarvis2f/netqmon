@@ -5,6 +5,10 @@ set -eu
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 
+if [ "$(git config --bool --get netqmon.requireWorktree)" = true ]; then
+    make check-worktree
+fi
+
 echo "Checking Rust formatting (cargo fmt)..."
 if ! cargo fmt --all --check; then
     echo >&2
