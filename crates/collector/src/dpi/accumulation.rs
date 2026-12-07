@@ -15,7 +15,6 @@ pub(super) const MAX_RETAINED_SAMPLE_FLOWS: usize = 512;
 pub(super) type AccumulationKey = [u8; 32];
 
 pub(super) fn accumulation_key(gateway: &str, boot: &str, key: &FlowSampleKey) -> AccumulationKey {
-    // Fixed-size index keys even when the gateway or boot ID is long.
     let mut hash = Sha256::new();
     for scope in [gateway, boot] {
         hash.update((scope.len() as u64).to_le_bytes());

@@ -13,7 +13,6 @@ pid=$!
 trap 'kill -TERM "$pid" 2>/dev/null || : ' EXIT
 trap 'exit 1' INT TERM
 sleep 5
-# An early exit (even zero) fails. Require a graceful shutdown after the probe.
 kill -TERM "$pid"
 remaining=10
 while kill -0 "$pid" 2>/dev/null; do

@@ -402,7 +402,6 @@ fn load_current_inner(
     let lock = open_lock(&dir.join(".archive.lock"))?;
     FileExt::lock_shared(&lock)?;
     let inventory = Inventory::read(dir)?;
-    // A previous writer may have stopped after rename and before the directory sync.
     File::open(dir)?.sync_all()?;
     let snapshot = if let Some((&generation, path)) = inventory.manifests.last_key_value() {
         let pin = File::open(path)?;
@@ -534,7 +533,6 @@ fn commit_inner(
     if retry {
         return sync_published_manifest(dir, &directory);
     }
-    // Order the durable part names before the new manifest name.
     directory.sync_all()?;
     let final_name = format!("manifest-{}.json", manifest.generation);
     let temp_path = dir.join(format!("{final_name}.tmp"));
@@ -627,7 +625,6 @@ pub(crate) fn reclaim(dir: &Path, keep_generations: u64, active_readers: &[u64])
     for path in retired_manifests {
         fs::remove_file(path)?;
     }
-    // A crash during reclaim can leave orphans, but never a manifest pointing to deleted data.
     directory.sync_all()?;
     for filename in retired_parts {
         if !kept_parts.contains(&filename) {
@@ -682,8 +679,6 @@ fn read_manifest(generation: u64, file: &File) -> io::Result<Manifest> {
     Ok(manifest)
 }
 
-// The store owns this local directory and never replaces the lock file. All mutations use
-// the exclusive lock. Existing snapshots pin a manifest separately while doing query I/O.
 fn open_lock(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)

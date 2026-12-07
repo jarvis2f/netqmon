@@ -210,9 +210,6 @@ pub(super) fn apply(desired: &ShapingState, previous: Option<&ShapingState>) -> 
     for interface in desired_interfaces.iter().copied() {
         let prior =
             previous.and_then(|state| state.interfaces().find(|item| item.name == interface.name));
-        // Track the interface before touching tc. A command may fail after
-        // replacing the root or some child classes, so rollback must include
-        // this partially-applied interface too.
         changed.push((interface.clone(), prior.cloned()));
         if let Err(error) = apply_interface(interface, prior) {
             rollback_changed(&changed, previous, desired);
@@ -1198,8 +1195,6 @@ fn application_child_rates(
 // Divide each direction's guarantee across every client. Tiny placeholder
 // rates cannot represent normal HTB burst sizes and stall GSO TCP traffic.
 fn shared_fallback_guarantee(interface: &ManagedInterface) -> u64 {
-    // Keep Agent control traffic and unselected clients moving even when all
-    // selected client guarantees consume their direction's capacity.
     (interface.capacity_bps / 32).min(1_000_000) / 8 * 8
 }
 
@@ -1434,9 +1429,6 @@ fn restore_interface(interface: &ManagedInterface) -> Result<(), String> {
     Ok(())
 }
 
-// An IFB lets the shaper coexist with an existing root qdisc. The name and
-// address derive from the physical ifindex, so the journal can identify a
-// partially created device even if the process dies during setup.
 fn ifb_name(ifindex: u32) -> String {
     format!("nqi{ifindex:x}")
 }
@@ -1505,7 +1497,6 @@ fn inspect_ifb_candidate(name: &str) -> Result<(), String> {
         ));
     }
     verify_tcx_compatibility(index)?;
-    // Require a valid physical root even though it is never modified.
     inspect_root(name)?;
     probe_ifb_features()?;
     Ok(())
@@ -2384,8 +2375,6 @@ fn verify_partial_leaves(
             )
         }))
         .chain(known_clients.iter().flat_map(|client| {
-            // A failed migration can leave the owned queue at either its old
-            // client class or its new default child. Both belong to this plan.
             let parents = std::iter::once(client.class_minor).chain(
                 application_parents
                     .contains(&client.class_minor)
@@ -2861,8 +2850,6 @@ mod tests {
         };
         let initial = prepare_state(&desired, None).unwrap();
         apply(&initial, None).unwrap();
-        // Older Router snapshots assigned each client its full ceiling as
-        // guarantee, even when their sum exceeded the physical capacity.
         for client in &initial.download_interface.as_ref().unwrap().clients {
             run_tc(&[
                 "class",
@@ -3107,7 +3094,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "Agent component test; requires root in a private Linux netns, not product QoS acceptance"]
-    #[allow(clippy::too_many_lines)] // Keep one end-to-end rollback and recovery scenario together.
+    #[allow(clippy::too_many_lines)]
     fn live_shared_egress_updates_rolls_back_and_recovers_one_root() {
         use super::super::shaper::{Direction, allocate_shared_client_classes};
         use std::os::unix::fs::PermissionsExt;
@@ -3185,7 +3172,6 @@ exec "${NETQMON_SHARED_TEST_TC_BIN:-/usr/sbin/tc}" "$@"
                 shared_egress: true,
                 name: "one0".to_owned(),
                 ifindex,
-                // Explicit component-test ceiling, never presented as measured capacity.
                 capacity_bps: 100_000_000,
                 original_root_kind: String::new(),
                 clients,
@@ -3517,7 +3503,6 @@ exec "${NETQMON_SHARED_TEST_TC_BIN:-/usr/sbin/tc}" "$@"
         let directory = tempfile::tempdir().unwrap();
         let state_path = directory.path().join("policy.json");
 
-        // Crash after creating the device but before it is raised or attached.
         write_journal(&state_path, None, Some(&prepared)).unwrap();
         run_ip(&[
             "link",
@@ -3532,7 +3517,6 @@ exec "${NETQMON_SHARED_TEST_TC_BIN:-/usr/sbin/tc}" "$@"
         assert!(recover_journal(&state_path, None).unwrap());
         assert!(nix::net::if_::if_nametoindex(ifb_name(ifindex).as_str()).is_err());
 
-        // Crash after the IFB tree was installed but before traffic was redirected.
         write_journal(&state_path, None, Some(&prepared)).unwrap();
         run_ip(&[
             "link",
@@ -3582,13 +3566,11 @@ exec "${NETQMON_SHARED_TEST_TC_BIN:-/usr/sbin/tc}" "$@"
         assert!(recover_journal(&state_path, None).unwrap());
         assert!(nix::net::if_::if_nametoindex(ifb_name(ifindex).as_str()).is_err());
 
-        // Crash after the redirect was attached, before committing the state.
         write_journal(&state_path, None, Some(&prepared)).unwrap();
         apply(&prepared, None).unwrap();
         assert!(recover_journal(&state_path, None).unwrap());
         assert!(nix::net::if_::if_nametoindex(ifb_name(ifindex).as_str()).is_err());
 
-        // Crash after committing: recovery must reapply the intended policy.
         write_journal(&state_path, None, Some(&prepared)).unwrap();
         apply(&prepared, None).unwrap();
         assert!(recover_journal(&state_path, Some(&prepared)).unwrap());
@@ -3615,7 +3597,6 @@ exec "${NETQMON_SHARED_TEST_TC_BIN:-/usr/sbin/tc}" "$@"
             .collect::<Vec<_>>();
         assert_eq!(original.as_array().unwrap(), &preserved);
 
-        // Existing egress classifiers cannot be silently bypassed.
         run_tc(&[
             "filter", "add", "dev", "mqtest0", "egress", "pref", "100", "matchall", "action",
             "pass",
@@ -3689,8 +3670,6 @@ exec "${NETQMON_SHARED_TEST_TC_BIN:-/usr/sbin/tc}" "$@"
             "qdisc", "replace", "dev", "mqflow0", "root", "handle", "10:", "mq",
         ])
         .unwrap();
-        // The OpenWrt compatibility run can attach a separately loaded TCX
-        // observation program before the real policy backend is selected.
         if let Ok(program_id) = std::env::var("NETQMON_TEST_TCX_PROGRAM_ID") {
             run_output(
                 "bpftool",

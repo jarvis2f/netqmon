@@ -161,7 +161,6 @@ export function SettingsDashboard({ username }: { username: string }) {
   const [activateState, setActivateState] = useState<ButtonState>("idle");
   const [checkState, setCheckState] = useState<ButtonState>("idle");
 
-  // Retention state
   const [retention, setRetention] = useState<RetentionPolicy | null>(null);
   const [retentionLoading, setRetentionLoading] = useState(true);
   const [retentionSaving, setRetentionSaving] = useState(false);
@@ -171,18 +170,15 @@ export function SettingsDashboard({ username }: { username: string }) {
   } | null>(null);
   const [retentionRunning, setRetentionRunning] = useState(false);
 
-  // Diagnostics state
   const [diagnostics, setDiagnostics] = useState<DiagnosticsInfo | null>(null);
   const [diagnosticsLoading, setDiagnosticsLoading] = useState(true);
   const [copiedDiag, setCopiedDiag] = useState(false);
   const [showRawDiag, setShowRawDiag] = useState(false);
 
-  // Rules state
   const [reloadingRules, setReloadingRules] = useState(false);
   const [rulesResult, setRulesResult] = useState<RuleReloadResult | null>(null);
   const [rulesError, setRulesError] = useState<string | null>(null);
 
-  // Geo state
   const [geoStatus, setGeoStatus] = useState<GeoDatabaseStatus | null>(null);
   const [geoLoading, setGeoLoading] = useState(true);
   const [geoUpdating, setGeoUpdating] = useState(false);
@@ -192,7 +188,6 @@ export function SettingsDashboard({ username }: { username: string }) {
   } | null>(null);
   const [copiedGeoDir, setCopiedGeoDir] = useState(false);
 
-  // Icon cache state
   const [iconCache, setIconCache] = useState<IconCacheStats | null>(null);
   const [iconCacheLoading, setIconCacheLoading] = useState(true);
   const [iconCacheClearing, setIconCacheClearing] = useState(false);
@@ -201,7 +196,6 @@ export function SettingsDashboard({ username }: { username: string }) {
     text: string;
   } | null>(null);
 
-  // Active section tab for quick jump
   const [activeTab, setActiveTab] = useState<SettingsSection>("all");
 
   useEffect(() => {
@@ -231,7 +225,6 @@ export function SettingsDashboard({ username }: { username: string }) {
         const data: ApiEnvelope<DiagnosticsInfo> = await res.json();
         if (mounted) setDiagnostics(data.data);
       } catch {
-        // Silently handle
       } finally {
         if (mounted) setDiagnosticsLoading(false);
       }
@@ -244,7 +237,6 @@ export function SettingsDashboard({ username }: { username: string }) {
         const data: ApiEnvelope<GeoDatabaseStatus> = await res.json();
         if (mounted) setGeoStatus(data.data);
       } catch {
-        // Silently handle
       } finally {
         if (mounted) setGeoLoading(false);
       }
@@ -340,7 +332,6 @@ export function SettingsDashboard({ username }: { username: string }) {
     setRetentionSaving(true);
     setRetentionMessage(null);
 
-    // Validation
     if (retention.flow_sessions_days < 1 || retention.minute_days < 1) {
       setRetentionMessage({
         type: "error",
@@ -374,7 +365,6 @@ export function SettingsDashboard({ username }: { username: string }) {
         text: t("retention.saveSuccess"),
       });
 
-      // Refresh diagnostics if db size shifted
       try {
         const diagRes = await fetch("/api/settings/diagnostics");
         if (diagRes.ok) {
@@ -455,7 +445,6 @@ export function SettingsDashboard({ username }: { username: string }) {
       }
       setGeoMessage({ type: "success", text: t("geo.updateSuccess") });
 
-      // Refresh diagnostics if geo status shifted
       try {
         const diagRes = await fetch("/api/settings/diagnostics");
         if (diagRes.ok) {
@@ -516,9 +505,7 @@ export function SettingsDashboard({ username }: { username: string }) {
         try {
           await navigator.clipboard.writeText(diagnosticsJson);
           copied = true;
-        } catch {
-          // Use the legacy copy API when the Clipboard API is denied.
-        }
+        } catch {}
       }
 
       if (!copied) {
@@ -610,7 +597,6 @@ export function SettingsDashboard({ username }: { username: string }) {
       username={username}
     >
       <div className="max-w-6xl mx-auto space-y-6 pb-12">
-        {/* Navigation pill bar for fast section jumping */}
         <div className="flex items-center justify-between gap-3 border-b border-border/60 pb-3">
           <Tabs
             value={activeTab}
@@ -668,7 +654,6 @@ export function SettingsDashboard({ username }: { username: string }) {
           </div>
         </div>
 
-        {/* Section 1: General & Preferences */}
         <section id="section-general" className="space-y-4">
           <div className="flex items-center justify-between">
             <div>
@@ -685,7 +670,6 @@ export function SettingsDashboard({ username }: { username: string }) {
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {/* Language & Theme Card */}
             <Card>
               <CardHeader>
                 <div className="flex items-center gap-2">
@@ -762,7 +746,6 @@ export function SettingsDashboard({ username }: { username: string }) {
               </CardContent>
             </Card>
 
-            {/* Session Identity Card */}
             <Card>
               <CardHeader>
                 <div className="flex items-center gap-2">
@@ -1028,7 +1011,6 @@ export function SettingsDashboard({ username }: { username: string }) {
           </Card>
         </section>
 
-        {/* Section 2: Data Storage & Retention */}
         <section id="section-retention" className="space-y-4">
           <div className="flex items-center justify-between">
             <div>
@@ -1059,7 +1041,6 @@ export function SettingsDashboard({ username }: { username: string }) {
                   </div>
                 </div>
 
-                {/* Quick Presets */}
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <span className="text-xs text-foreground-muted mr-1">
                     <Sliders className="size-3.5 inline mr-1" />
@@ -1101,7 +1082,6 @@ export function SettingsDashboard({ username }: { username: string }) {
               <form onSubmit={handleRetentionSave}>
                 <CardContent className="space-y-4 pb-4">
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-4">
-                    {/* Flow Sessions */}
                     <div className="flex items-center justify-between gap-4 p-3 rounded-lg border border-border/50 bg-surface-subtle/50">
                       <Label className="flex flex-col gap-0.5 text-xs font-medium text-foreground">
                         <span>{t("retention.flowSessions")}</span>
@@ -1129,7 +1109,6 @@ export function SettingsDashboard({ username }: { username: string }) {
                       </div>
                     </div>
 
-                    {/* DNS Observations */}
                     <div className="flex items-center justify-between gap-4 p-3 rounded-lg border border-border/50 bg-surface-subtle/50">
                       <Label className="flex flex-col gap-0.5 text-xs font-medium text-foreground">
                         <span>{t("retention.dnsObservations")}</span>
@@ -1154,7 +1133,6 @@ export function SettingsDashboard({ username }: { username: string }) {
                       </div>
                     </div>
 
-                    {/* Minute Rollups */}
                     <div className="flex items-center justify-between gap-4 p-3 rounded-lg border border-border/50 bg-surface-subtle/50">
                       <Label className="flex flex-col gap-0.5 text-xs font-medium text-foreground">
                         <span>{t("retention.minuteRollups")}</span>
@@ -1179,7 +1157,6 @@ export function SettingsDashboard({ username }: { username: string }) {
                       </div>
                     </div>
 
-                    {/* Hour Rollups */}
                     <div className="flex items-center justify-between gap-4 p-3 rounded-lg border border-border/50 bg-surface-subtle/50">
                       <Label className="flex flex-col gap-0.5 text-xs font-medium text-foreground">
                         <span>{t("retention.hourRollups")}</span>
@@ -1204,7 +1181,6 @@ export function SettingsDashboard({ username }: { username: string }) {
                       </div>
                     </div>
 
-                    {/* Day Rollups */}
                     <div className="flex items-center justify-between gap-4 p-3 rounded-lg border border-border/50 bg-surface-subtle/50 md:col-span-2">
                       <Label className="flex flex-col gap-0.5 text-xs font-medium text-foreground">
                         <span>{t("retention.dayRollups")}</span>
@@ -1230,7 +1206,6 @@ export function SettingsDashboard({ username }: { username: string }) {
                     </div>
                   </div>
 
-                  {/* Feedback Message */}
                   {retentionMessage && (
                     <div
                       className={cn(
@@ -1298,7 +1273,6 @@ export function SettingsDashboard({ username }: { username: string }) {
           </Card>
         </section>
 
-        {/* Section 3: Classification Rules */}
         <section id="section-classification" className="space-y-4">
           <div className="flex items-center justify-between">
             <div>
@@ -1315,7 +1289,6 @@ export function SettingsDashboard({ username }: { username: string }) {
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-            {/* Reload and Status Action Card */}
             <Card className="lg:col-span-1 flex flex-col justify-between">
               <div>
                 <CardHeader>
@@ -1397,7 +1370,6 @@ export function SettingsDashboard({ username }: { username: string }) {
               </CardFooter>
             </Card>
 
-            {/* Classifier Rule Statistics */}
             <Card className="lg:col-span-2">
               <CardHeader>
                 <div className="flex items-center justify-between">
@@ -1516,7 +1488,6 @@ export function SettingsDashboard({ username }: { username: string }) {
           </div>
         </section>
 
-        {/* Section 4: Geo Databases */}
         <section id="section-geo" className="space-y-4">
           <div className="flex items-center justify-between">
             <div>
@@ -1532,7 +1503,6 @@ export function SettingsDashboard({ username }: { username: string }) {
             </span>
           </div>
 
-          {/* Feedback Message */}
           {geoMessage && (
             <div
               className={cn(
@@ -1552,7 +1522,6 @@ export function SettingsDashboard({ username }: { username: string }) {
           )}
 
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-            {/* Overview & Action Card */}
             <Card className="lg:col-span-1 flex flex-col justify-between">
               <div>
                 <CardHeader>
@@ -1649,7 +1618,6 @@ export function SettingsDashboard({ username }: { username: string }) {
               </CardFooter>
             </Card>
 
-            {/* Databases Cards */}
             <div className="lg:col-span-2 space-y-4">
               {geoLoading ? (
                 <Card className="flex items-center justify-center p-8">
@@ -1922,7 +1890,6 @@ export function SettingsDashboard({ username }: { username: string }) {
           ) : null}
         </section>
 
-        {/* System & Gateway Diagnostics */}
         <section id="section-diagnostics" className="space-y-4">
           <div className="flex items-center justify-between">
             <div>
@@ -1962,7 +1929,6 @@ export function SettingsDashboard({ username }: { username: string }) {
           <RecognitionReportingPanel />
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {/* Gateway Hardware Details */}
             <Card>
               <CardHeader>
                 <div className="flex items-center justify-between">
@@ -2023,7 +1989,6 @@ export function SettingsDashboard({ username }: { username: string }) {
               </CardContent>
             </Card>
 
-            {/* Observatory Collector Core */}
             <Card>
               <CardHeader>
                 <div className="flex items-center gap-2">
@@ -2094,7 +2059,6 @@ export function SettingsDashboard({ username }: { username: string }) {
             </Card>
           </div>
 
-          {/* Collapsible Raw JSON Diagnostics */}
           {diagnostics && (
             <Card className="border-dashed">
               <button

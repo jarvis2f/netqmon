@@ -1,8 +1,3 @@
-//! Pure alias-to-application-tag selection used by exact flow commands.
-//!
-//! Kept independent of the Linux runtime so the selection rules (per-alias
-//! failure isolation and deterministic tag order) are testable everywhere.
-
 #[cfg(feature = "qos-client-priority")]
 use crate::flow::FlowKey;
 
@@ -12,10 +7,7 @@ use super::flow_alias::AliasDirection;
 #[cfg(feature = "qos-client-priority")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ShapeTagGap {
-    /// The alias has no direction metadata at all.
     DirectionUnknown,
-    /// The direction is known and shapeable, but no application class
-    /// resolves for this client/policy/interface.
     ClassUnresolved,
 }
 
@@ -26,8 +18,6 @@ pub(super) struct ShapeTags {
     pub(super) unresolved: Vec<ShapeTagGap>,
 }
 
-/// Select application tags without letting one bad alias poison the rest.
-/// Known `Unshaped` aliases are deliberately skipped and are not unresolved.
 #[cfg(feature = "qos-client-priority")]
 pub(super) fn select_priority_shape_tags(
     aliases: &[FlowKey],
@@ -41,8 +31,6 @@ pub(super) fn select_priority_shape_tags(
             continue;
         };
         let upload = match (direction, alias.hook) {
-            // Upload is shaped before mirred on LAN ingress. Its routed LAN
-            // egress alias is deliberately left on the 51:fffe bypass leaf.
             (AliasDirection::Upload, 1) => true,
             (AliasDirection::Download, 2) => false,
             _ => continue,
@@ -102,11 +90,6 @@ pub(super) fn priority_application_shape_tags(
     policy_ids: &[String],
     direction: &impl Fn(&FlowKey) -> Option<AliasDirection>,
 ) -> ShapeTags {
-    // No re-anchoring fallback: the alias cache only emits client-side aliases
-    // whose controlled hook/ifindex and exact tuple were verified (conntrack, a
-    // direct client-hook observation, or a direct non-NAT observation carrying
-    // the client address). Re-anchoring an arbitrary alias here could install a
-    // WAN tuple on the LAN hook and would mask partial coverage.
     select_priority_shape_tags(
         aliases,
         |alias| direction(alias),

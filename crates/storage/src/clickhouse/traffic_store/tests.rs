@@ -229,8 +229,6 @@ fn append_facts_ignores_zero_traffic_and_preserves_delta_count() {
 
 #[test]
 fn application_and_protocol_keys_are_orthogonal() {
-    // The caller's application dictionary maps 3 to unknown and 9 to a
-    // literal protocol:tls label. The separate protocol dictionary maps 6 to TLS.
     let plain_unknown = fact();
     let classified_protocol = TrafficFact {
         protocol_id: ProtocolId(6),

@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Exercise the feature-enabled opt-in without touching the host network or filesystem.
 set -euo pipefail
 
 if [[ ${NETQMON_TOTAL_TEST_ISOLATED:-0} != 1 ]]; then
@@ -30,7 +29,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# This mount namespace gets its own firewall configuration and sysfs view.
 mount -t tmpfs tmpfs /etc
 mkdir -p /etc/config
 printf "config defaults\n option flow_offloading '0'\n option flow_offloading_hw '0'\n" > /etc/config/firewall

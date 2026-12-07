@@ -343,12 +343,6 @@ impl StoreQueries {
         lag_threshold_ms: u64,
         high_upload_threshold_bytes: u64,
     ) -> Result<Vec<Insight>, ApiError> {
-        // Aggregate rollup and SQLite analyses cover the whole requested window.
-        // Minute-level heuristics (DNS, VPN pairing, trackers, protocol anomalies)
-        // only have the in-memory minute history. A longer window, or one that
-        // partially fell out of that history, must still answer: use the
-        // retained tail and let the aggregate analyses cover the rest instead
-        // of failing the whole request with a budget error.
         let retained_ms = u64::try_from(MAX_INSIGHT_RETENTION_MS).unwrap_or(0);
         let requested_ms = window.to.saturating_sub(window.from);
         let from = if requested_ms > retained_ms {
@@ -1437,8 +1431,6 @@ struct MatchedRows {
 }
 
 impl MatchedRows {
-    // Both sides are ordered by observation time. Check each row once per
-    // side, so several partners do not multiply its flow or byte counts.
     fn add_pairs(&mut self, left: &[(u64, usize)], right: &[(u64, usize)]) {
         self.add_calls = self.add_calls.saturating_add(1);
         self.time = self.time.max(Self::match_side(left, right, &mut self.left));
@@ -1459,7 +1451,6 @@ impl MatchedRows {
             while first < partners.len() && partners[first].0 < oldest {
                 first += 1;
             }
-            // An aggregate row with both labels cannot provide its own evidence.
             let partner = first + usize::from(partners.get(first).is_some_and(|p| p.1 == index));
             if partners.get(partner).is_some_and(|&(other_ts, _)| {
                 observed.abs_diff(other_ts) <= PT_CORRELATION_WINDOW_MS
@@ -1527,7 +1518,6 @@ fn emit_pt_tracker_correlation_insights(
                 .push(item);
         }
 
-        // Use the tracker device when present, otherwise use the peer device.
         let unidentified = trackers_by_device.remove(&DeviceId::UNIDENTIFIED);
         for (device, trackers) in trackers_by_device {
             grouped
@@ -2173,7 +2163,6 @@ mod tests {
         let items = StoreQueries::encrypted_dns_insights(&rows, &HashMap::new(), window);
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].time, 120_000);
-        // Remaining 2 tie at 100_000 and must pick highest IDs lexicographically ("192.0.2.5", "192.0.2.4").
         assert!(items[1].id.starts_with("encrypted-dns-192.0.2.5-"));
         assert!(items[2].id.starts_with("encrypted-dns-192.0.2.4-"));
     }

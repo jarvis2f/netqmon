@@ -1,9 +1,3 @@
-//! Bounded, in-memory minute aggregates for Insights.
-//!
-//! Dimensions are compact dictionary IDs (and IP values), so rows do not own
-//! per-flow strings. This module is intentionally independent of projection
-//! persistence; the next phase wires it into ingest and checkpoints.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 
@@ -101,13 +95,8 @@ pub struct InsightMinutes {
     buckets: BTreeMap<i64, HashMap<InsightKey, InsightCounts>>,
     max_buckets: usize,
     max_keys_per_bucket: usize,
-    /// Total rows across all buckets. Kept explicit so the global budget does
-    /// not rescan every bucket on each insert.
     #[serde(default)]
     total_rows: usize,
-    /// Global row budget across all minutes. Per-minute keys times 1440
-    /// minutes allows millions of rows, which is far beyond the controller
-    /// memory budget on real traffic.
     #[serde(default = "default_max_rows")]
     max_rows: usize,
     #[serde(default)]
@@ -322,7 +311,6 @@ impl InsightMinutes {
     }
 
     fn record_protocol_first_seen(&mut self, protocol: u32, at: u64) {
-        // Protocol zero is unknown and is not meaningful for first-seen insights.
         if protocol != 0 {
             self.protocol_first_seen
                 .entry(protocol)
@@ -392,7 +380,6 @@ impl InsightMinutes {
             return false;
         };
 
-        // All read-only checks succeeded; mutate the minute bucket in place without cloning.
         let at = event_at_ms.cast_unsigned();
         let rows = self
             .buckets
@@ -718,7 +705,6 @@ mod tests {
         assert_eq!(s.query(0, 60_000).unwrap().count(), 0);
         assert_eq!(s.query(60_000, 120_000).unwrap().count(), 60);
 
-        // The explicit counter survives a snapshot roundtrip and keeps enforcing.
         let json = serde_json::to_string(&s).unwrap();
         let mut restored: InsightMinutes = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.stats().rows, s.stats().rows);
@@ -810,7 +796,7 @@ mod tests {
         s.record(key(2), d(1), 1).unwrap();
         assert_eq!(s.protocol_first_seen(17), Some(60_000));
         assert_eq!(s.protocol_first_seen(0), None);
-        assert!(s.protocol_first_seen(17).unwrap() < 90_000); // first seen before window
+        assert!(s.protocol_first_seen(17).unwrap() < 90_000);
         let mut later = key(3);
         later.protocol = 18;
         s.record(later, d(1), 100_000).unwrap();
@@ -853,14 +839,12 @@ mod tests {
             })
             .collect();
 
-        // New key with new protocol underflows when bucket is full: must not evict or pollute.
         let mut bad_new = key(3);
         bad_new.protocol = 99;
         assert_eq!(
             s.record(bad_new, d(-1), 120_000),
             Err(InsightError::Underflow)
         );
-        // Existing key overflows when bucket is full.
         assert_eq!(
             s.record(
                 k1,
@@ -872,7 +856,6 @@ mod tests {
             ),
             Err(InsightError::Overflow)
         );
-        // New bucket when full with Underflow must not pop_first!
         assert_eq!(
             s.record(bad_new, d(-5), 180_000),
             Err(InsightError::Underflow)
@@ -915,14 +898,12 @@ mod tests {
             for &(id, upload, ts) in order {
                 s.record(key(id), d(upload), ts).unwrap();
             }
-            // Insert 3rd distinct key to trigger victim selection.
             s.record(key(99), d(50), 10_000).unwrap();
             let mut remaining: Vec<u32> = s.rows().map(|(_, k, _)| k.application).collect();
             remaining.sort_unstable();
             (remaining, s.total_counts())
         };
 
-        // Case A: distinct last_seen_ms -> oldest last_seen_ms (key(2) at 1_000) is evicted.
         let seq_a1 = [(1, 5, 5_000), (2, 100, 1_000)];
         let seq_a2 = [(2, 100, 1_000), (1, 5, 5_000)];
         let (rem_a1, tot_a1) = build(&seq_a1);
@@ -931,7 +912,6 @@ mod tests {
         assert_eq!(rem_a1, rem_a2);
         assert_eq!(tot_a1, tot_a2);
 
-        // Case B: equal last_seen_ms, distinct bytes -> smallest upload+download (key(1) with 5) is evicted.
         let seq_b1 = [(1, 5, 5_000), (2, 100, 5_000)];
         let seq_b2 = [(2, 100, 5_000), (1, 5, 5_000)];
         let (rem_b1, tot_b1) = build(&seq_b1);
@@ -940,7 +920,6 @@ mod tests {
         assert_eq!(rem_b1, rem_b2);
         assert_eq!(tot_b1, tot_b2);
 
-        // Case C: equal last_seen_ms and equal bytes -> smallest InsightKey (key(1) < key(2)) is evicted.
         let seq_c1 = [(1, 20, 5_000), (2, 20, 5_000)];
         let seq_c2 = [(2, 20, 5_000), (1, 20, 5_000)];
         let (rem_c1, tot_c1) = build(&seq_c1);
@@ -952,7 +931,6 @@ mod tests {
 
     #[test]
     fn truncated_distinguishes_startup_retention_and_capacity_across_serde() {
-        // 1. Fresh startup (1 minute of data), querying 24h must NOT report truncated.
         let mut s = InsightMinutes::new(1440, 2).unwrap();
         let base_min = 10_000i64;
         s.record(key(1), d(10), base_min * MINUTE_MS).unwrap();
@@ -962,19 +940,15 @@ mod tests {
         ));
         assert_eq!(s.retained_from_minute(), None);
 
-        // 2. Run past 24h and roll retention; querying recent 5m must NOT report truncated,
-        //    while querying across the evicted boundary MUST report truncated.
         for offset in 1..=1450 {
             s.record(key(1), d(10), (base_min + offset) * MINUTE_MS)
                 .unwrap();
         }
-        // Capacity bucket eviction fired for 11 buckets (minutes base_min..base_min+11).
         assert_eq!(s.capacity_evicted_buckets(), 11);
         assert_eq!(s.retained_from_minute(), Some(base_min + 11));
         assert!(!s.truncated((base_min + 1445) * MINUTE_MS, (base_min + 1451) * MINUTE_MS));
         assert!(s.truncated(base_min * MINUTE_MS, (base_min + 1451) * MINUTE_MS));
 
-        // Now run normal retention cleanup to drop up to base_min + 100.
         let ret = s.evict_before((base_min + 100) * MINUTE_MS);
         assert_eq!(ret.buckets, 89);
         assert_eq!(s.evicted_buckets(), 100);
@@ -983,16 +957,14 @@ mod tests {
         assert!(!s.truncated((base_min + 1445) * MINUTE_MS, (base_min + 1451) * MINUTE_MS));
         assert!(s.truncated((base_min + 99) * MINUTE_MS, (base_min + 1451) * MINUTE_MS));
 
-        // 3. Capacity row eviction in a specific minute marks only windows intersecting that minute.
         let target_min = base_min + 1448;
         s.record(key(2), d(20), target_min * MINUTE_MS).unwrap();
         s.record(key(3), d(30), target_min * MINUTE_MS).unwrap();
-        assert_eq!(s.capacity_evicted_rows(), 12); // 11 from evicted buckets + 1 row eviction
+        assert_eq!(s.capacity_evicted_rows(), 12);
         assert!(s.truncated((base_min + 1445) * MINUTE_MS, (base_min + 1451) * MINUTE_MS));
         assert!(!s.truncated((base_min + 1449) * MINUTE_MS, (base_min + 1451) * MINUTE_MS));
         assert!(!s.truncated((base_min + 1445) * MINUTE_MS, target_min * MINUTE_MS));
 
-        // 4. Snapshot serde roundtrip preserves exact truncated & eviction counters.
         let bytes = serde_json::to_vec(&s).unwrap();
         let restored: InsightMinutes = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(restored.evicted_buckets(), s.evicted_buckets());
@@ -1007,7 +979,6 @@ mod tests {
         assert!(!restored.truncated((base_min + 1449) * MINUTE_MS, (base_min + 1451) * MINUTE_MS));
         assert!(restored.truncated((base_min + 99) * MINUTE_MS, (base_min + 1451) * MINUTE_MS));
 
-        // 5. After retention trims past target_min, recent 5m becomes untruncated again.
         let mut s_trimmed = restored;
         s_trimmed.evict_before((target_min + 1) * MINUTE_MS);
         assert!(!s_trimmed.truncated((target_min + 1) * MINUTE_MS, (base_min + 1451) * MINUTE_MS));
@@ -1022,12 +993,10 @@ mod tests {
         s.record(unknown_key, d(100), 120_000).unwrap();
         assert_eq!(s.protocol_first_seen(17), None);
 
-        // Reassign moves unknown -> protocol 17 and updates protocol_first_seen.
         assert!(s.reassign(unknown_key, quic_key, d(100), 120_000, 125_000));
         assert_eq!(s.protocol_first_seen(17), Some(120_000));
         assert_eq!(s.stats().rows, 1);
 
-        // Missing source fails without changing state.
         let mut missing_src = key(77);
         missing_src.protocol = 0;
         let mut dst_proto = key(88);
@@ -1036,14 +1005,12 @@ mod tests {
         assert_eq!(s.skipped_corrections(), 1);
         assert_eq!(s.protocol_first_seen(88), None);
 
-        // Fill bucket (max_keys_per_bucket = 2) with another key so partial reassign cannot insert dst_proto.
         s.record(key(2), d(50), 120_000).unwrap();
         assert!(!s.reassign(quic_key, dst_proto, d(40), 120_000, 125_000));
         assert_eq!(s.skipped_corrections(), 2);
         assert_eq!(s.protocol_first_seen(88), None);
         assert_eq!(s.total_counts().upload, 150);
 
-        // Underflow on source or overflow on destination fails atomically with no half-update.
         assert!(!s.reassign(quic_key, key(2), d(200), 120_000, 125_000));
         assert_eq!(s.skipped_corrections(), 3);
         assert_eq!(s.total_counts().upload, 150);
@@ -1070,7 +1037,6 @@ mod tests {
             .2;
         assert_eq!(row1.upload, 50);
 
-        // Full move when bucket is at max_keys_per_bucket removes empty source and succeeds.
         assert!(s.reassign(quic_key, dst_proto, d(100), 120_000, 125_000));
         assert_eq!(s.protocol_first_seen(88), Some(120_000));
         assert_eq!(s.stats().rows, 2);

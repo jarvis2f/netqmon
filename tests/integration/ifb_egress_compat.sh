@@ -29,7 +29,6 @@ ip -n nq-ifb-peer addr add 192.0.2.2/24 dev nq-ifb-peer
 ip link set nq-ifb-wan up
 ip -n nq-ifb-peer link set nq-ifb-peer up
 tc qdisc replace dev nq-ifb-wan root handle 10: mq
-# A non-default leaf verifies that the existing tree is not reconstructed.
 tc qdisc replace dev nq-ifb-wan parent 10:1 fq_codel memory_limit 4Mb
 tc -j -d qdisc show dev nq-ifb-wan > "$work/before.json"
 

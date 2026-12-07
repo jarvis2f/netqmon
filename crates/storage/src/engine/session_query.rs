@@ -285,7 +285,6 @@ impl TrafficEngine {
     > {
         let projection = self.projection()?;
         let index = &projection.sessions_by_last_seen;
-        // Query windows have exclusive upper bounds at or below i64::MAX.
         let (from, to) = window.map_or((i64::MIN, None), |(from, to)| {
             (last_seen_sort_value(from), Some(last_seen_sort_value(to)))
         });
@@ -326,7 +325,6 @@ impl TrafficEngine {
     }
 
     /// Scan traffic-bearing sessions whose last-seen timestamp is in `[from, to)`.
-    /// The ordered index proves the coverage and rows outside the interval are not visited.
     pub fn window_session_records<'a>(
         &'a self,
         budget: &'a SessionScanBudget,
@@ -1000,8 +998,6 @@ impl TrafficEngine {
             let Ok(st) = i64::try_from(session.fact.key.started_at_ms) else {
                 continue;
             };
-            // The exact lifetime's start is shared by both versions, but its
-            // last-seen time is not. Even out-of-window hot rows shadow cold.
             if st < window.to_ms {
                 let id_ref = if let Some(id) = session.cursor_id.as_deref() {
                     CandidateId::Borrowed(id)
@@ -1391,9 +1387,6 @@ impl TrafficEngine {
             visit(entry)?;
         }
         let cold = self.app_client_cold().map_err(E::from)?;
-        // The archive-derived cache includes observations that may since have
-        // been recalled into the hot tier. Shadow those by session-ID hash
-        // instead of rebuilding the whole cache on every visibility change.
         let hot_hashes: HashSet<u64> = projection
             .sessions
             .values()
@@ -1416,10 +1409,6 @@ impl TrafficEngine {
         Ok(())
     }
 
-    /// Merge observations from sessions that just became cold into an existing
-    /// cache. This avoids rescanning the archive (and reallocating Parquet
-    /// buffers) on every maintenance generation. A cache that does not exist
-    /// yet is built by the first query.
     pub(super) fn merge_app_client_cache(&self, new: Vec<CachedAppClient>) {
         let Some(archive) = self.session_archive.as_ref() else {
             return;
@@ -1450,7 +1439,6 @@ impl TrafficEngine {
             return;
         };
         if cache.day_from != day_from {
-            // The day boundary moved; the next query rebuilds from scratch.
             return;
         }
         if new.is_empty() && cache.generation == generation && cache.retained_from == retained_from
@@ -1465,25 +1453,12 @@ impl TrafficEngine {
         cache.retained_from = retained_from;
     }
 
-    /// Cold app-client observations for the current archive generation, capped
-    /// at the newest 262,144 qualifying rows.
-    ///
-    /// The cap is applied to the newest *currently visible* cold observations.
-    /// A recall can therefore admit the next-newest archived row; the former
-    /// incremental index did not backfill after a recall. This is the
-    /// documented query contract for the archive-derived implementation.
-    ///
-    /// The cache holds fixed-size entries; the build itself keeps only the
-    /// newest cap-sized set in a bounded heap, so transient memory is bounded
-    /// independently of the archive size.
     fn app_client_cold(&self) -> io::Result<std::sync::Arc<Vec<CachedAppClient>>> {
         let projection = self.projection()?;
         let day_from = projection.traffic.layout.day_from();
         let Some(archive) = self.session_archive.as_ref() else {
             return Ok(std::sync::Arc::new(Vec::new()));
         };
-        // Cache hits must not scan the archive directory: the published
-        // generation hint is maintained in-process by the single writer.
         if let Some(generation_hint) = archive.generation_hint() {
             let cache = self
                 .app_client_cold
@@ -1496,17 +1471,12 @@ impl TrafficEngine {
                 return Ok(std::sync::Arc::clone(&cache.entries));
             }
         }
-        // Serialize misses: a concurrent first query must not scan the whole
-        // archive a second time. Re-read the generation after acquiring the
-        // build lock because it may have advanced while waiting.
         let _build = self
             .app_client_build
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let projection = self.projection()?;
         let day_from = projection.traffic.layout.day_from();
-        // Cache hits must not scan the archive directory: the published
-        // generation hint is maintained in-process by the single writer.
         if let Some(generation_hint) = archive.generation_hint() {
             let cache = self
                 .app_client_cold
@@ -1519,8 +1489,6 @@ impl TrafficEngine {
                 return Ok(std::sync::Arc::clone(&cache.entries));
             }
         }
-        // A miss must pin the manifest for an exact generation and retained
-        // boundary; the cache key below uses this exact generation.
         let snapshot = archive.pin_for_query()?;
         let (generation, retained_from) = snapshot.as_ref().map_or((0, 0), |snapshot| {
             (
@@ -1552,8 +1520,6 @@ impl TrafficEngine {
             .filter_map(|session| session.cursor_id.as_deref())
             .collect();
         let build_started = std::time::Instant::now();
-        // Keep only the newest cap-sized observations while scanning; this
-        // bounds transient memory even when the archive holds far more rows.
         let mut collected = std::collections::BinaryHeap::new();
         let (generation, retained_from) =
             archive.visit_app_clients(from, i64::MAX, &hot_ids, &mut |row| {
@@ -1579,8 +1545,6 @@ impl TrafficEngine {
                     .peek()
                     .is_some_and(|std::cmp::Reverse(top)| item > *top)
                 {
-                    // Replace the oldest kept observation without growing the
-                    // heap to twice the cap.
                     collected.pop();
                     collected.push(std::cmp::Reverse(item));
                 }
@@ -1747,8 +1711,6 @@ pub(super) fn hot_last_seen_iter<'a>(
     let lower = Included((from, None));
     let upper = to.map_or(Unbounded, |time| Excluded((time, None)));
     if descending {
-        // Descending pages reverse timestamps, but IDs in each timestamp
-        // still run forward. Seek directly to each preceding group.
         let mut hot_cursor = effective_cursor.map(|(time, id)| (time, Some(Arc::from(id))));
         let mut group_end = hot_cursor
             .as_ref()
@@ -1939,9 +1901,6 @@ impl PartialOrd for SessionMergeEntry {
     }
 }
 
-/// Keep the newest `MAX_COLD_APP_CLIENT_LAST_SEEN` observations. Sorting by
-/// the same `(observation, session_id)` tuple as the former `BTreeSet` keeps
-/// the boundary deterministic for equal timestamps.
 fn merge_cached_app_clients(
     mut entries: Vec<CachedAppClient>,
     new: Vec<CachedAppClient>,
@@ -1950,8 +1909,6 @@ fn merge_cached_app_clients(
     if !new.is_empty() {
         let replaced: HashSet<u64> = new.iter().map(|entry| entry.id_hash).collect();
         entries.retain(|entry| !replaced.contains(&entry.id_hash));
-        // Drop the oldest entries before extending so the Vec never grows past
-        // the cap (a doubling here would double the resident cache).
         let overflow = entries
             .len()
             .saturating_add(new.len())
@@ -2033,17 +1990,14 @@ mod tests {
         let total = MAX_COLD_APP_CLIENT_LAST_SEEN + 5_000;
         let mut collected = Vec::with_capacity(total);
         for index in 0..total {
-            // Every 1,000 rows share a timestamp to exercise the tie-break.
             collected.push((
                 observation((index / 1_000) as u64, (index % 7 + 1) as u64),
                 index as u64,
             ));
         }
-        // Reverse input order so the sort is actually required.
         collected.reverse();
         let capped = cap_cold_app_clients(collected);
         assert_eq!(capped.len(), MAX_COLD_APP_CLIENT_LAST_SEEN);
-        // The oldest (total - cap) rows were dropped.
         let first = capped.first().unwrap().observation.last_seen_at_ms;
         let expected_first = (total - MAX_COLD_APP_CLIENT_LAST_SEEN) as u64 / 1_000;
         assert!(first >= expected_first);

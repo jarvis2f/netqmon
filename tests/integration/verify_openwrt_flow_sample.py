@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Assert OpenWrt capture results copied from the disposable test directory."""
 import json
 import pathlib
 import sys

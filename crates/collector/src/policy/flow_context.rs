@@ -1,4 +1,3 @@
-//! Bounded exact-lifetime telemetry context for asynchronous DPI decisions.
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -65,9 +64,6 @@ pub(crate) struct FlowContextCache {
     anonymous_ambiguities: HashSet<AnonymousKey>,
 }
 
-/// Holds completed DPI results briefly when the matching Agent flow delta has
-/// not arrived yet. The tuple and flow lifetime still have to match before a
-/// result can be attached to an application Flow.
 #[derive(Default)]
 pub(crate) struct PendingFlowSamples {
     entries: VecDeque<(Instant, CachedResult)>,
@@ -312,9 +308,6 @@ impl FlowContextCache {
         let Some(first) = candidates.values().next() else {
             return Vec::new();
         };
-        // An app verdict needs a known client and a single consistent path
-        // identity. Fail closed if overlapping contexts disagree on ownership
-        // or NAT/path metadata, or if the sample spans too many BPF aliases.
         if first.client_mac.len() != 6
             || candidates.len() > 16
             || candidates.values().any(|flow| {
@@ -417,7 +410,6 @@ mod tests {
         }
         assert_eq!(cache.entries.len(), CAPACITY);
         assert_eq!(cache.expirations.len(), CAPACITY);
-        // Refreshing an entry cannot leave unbounded expiration records.
         for _ in 0..10 {
             cache.observe(&batch, now + Duration::from_secs(1));
         }
@@ -451,8 +443,6 @@ mod tests {
         same_connection_other_hook.policy_flow_id = "other-hook-key".into();
         same_connection_other_hook.first_seen_unix_ms = 1_010;
 
-        // A proxy-created upstream connection has a different client tuple,
-        // even when it overlaps the original socket in time.
         let mut proxy_upstream = base.clone();
         proxy_upstream.policy_flow_id = "proxy-upstream-key".into();
         proxy_upstream.client_ip = vec![192, 0, 2, 1];

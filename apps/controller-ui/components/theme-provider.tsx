@@ -26,9 +26,7 @@ function readStoredTheme(fallback: Theme): Theme {
     const stored = localStorage.getItem(THEME_STORAGE_KEY) as Theme | null;
     if (stored === "light" || stored === "dark" || stored === "system")
       return stored;
-  } catch {
-    // ignore storage failure
-  }
+  } catch {}
   return fallback;
 }
 
@@ -94,9 +92,7 @@ export function ThemeProvider({
     try {
       localStorage.setItem(THEME_STORAGE_KEY, newTheme);
       window.dispatchEvent(new Event(THEME_CHANGE_EVENT));
-    } catch {
-      // ignore storage failure
-    }
+    } catch {}
   };
 
   return (

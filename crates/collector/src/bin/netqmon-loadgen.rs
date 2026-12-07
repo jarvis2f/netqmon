@@ -140,7 +140,6 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-// Synthetic IP/TCP packet exercises real Collector DPI instead of trusting a hint.
 fn bittorrent_sample(batch: &TelemetryBatch) -> netqmon_protocol::v1::FlowSampleBatch {
     use netqmon_protocol::v1::{FlowSample, FlowSampleBatch, FlowSampleKey, SamplePacket};
     let flow = batch
@@ -440,8 +439,6 @@ fn replay_batch(
         let flow_number = (flow_offset + index * stride) as u64 + 1;
         let client = replay_client_ip(flow_number, row.ip_version);
         let remote = replay_remote_ip(flow_number, row.ip_version);
-        // Keep the flow's client MAC in sync with its device observation so
-        // replayed sessions exercise the identified-device app-client paths.
         let client_mac = [2, 0, 0, 0, 0, (flow_number % 254 + 1) as u8];
         let client_mac = identified_devices.then_some(client_mac);
         if let Some(domain) = &row.domain {
@@ -451,10 +448,6 @@ fn replay_batch(
             }
             batch.dns_observations.push(observation);
         }
-        // Replayed sessions that ended before the stale-open grace are reported
-        // as Ended, so a multi-day replay exercises cold session archival and
-        // the flow_sessions_days retention path instead of leaving every flow
-        // permanently active.
         let lifecycle = if row.last.saturating_add(5 * 60_000) < now_ms() {
             FlowLifecycle::Ended
         } else {
@@ -588,7 +581,6 @@ async fn run_replay_worker(
         let flow_count = rows.len() as u64;
         packets += rows.iter().map(|row| row.packets).sum::<u64>();
         if let Some(rate) = config.rate.filter(|_| !config.dry_run) {
-            // A batch becomes eligible at the last row's global flow slot.
             let last_index = worker_index + (flow_offset + rows.len() - 1) * config.concurrency;
             let deadline = rate_deadline(last_index + 1, rate);
             tokio::time::sleep_until(begin + deadline).await;
@@ -729,7 +721,6 @@ fn batch(config: &Config, gateway_id: &str, sequence: u64) -> TelemetryBatch {
         );
     }
 
-    // Each synthetic tuple spans the batch sequence until its final Ended delta.
     for flow in &mut flows {
         flow.first_seen_unix_ms = config.start_ms + 800;
     }

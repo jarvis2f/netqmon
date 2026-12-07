@@ -237,9 +237,6 @@ resolve_update() {
             fi
             ;;
         apk)
-            # Older beta APKs used a commit hash as the package version, whose
-            # ordering is unrelated to release order. Compare the Agent's
-            # embedded release version to the manifest channel version instead.
             if [ -x "$AGENT" ]; then
                 installed_release="$("$AGENT" --version 2>/dev/null | awk '{print $2; exit}')"
             else
@@ -253,8 +250,6 @@ resolve_update() {
             if [ "$comparison" = ">" ]; then
                 update_available=true
             elif [ "$comparison" = "=" ]; then
-                # Keep package revision upgrades working once both releases
-                # use the canonical APK version format.
                 installed_package="$(apk list --installed netqmon-agent 2>/dev/null | awk '$1 ~ /^netqmon-agent-/ {sub(/^netqmon-agent-/, "", $1); print $1; exit}')"
                 case "$installed_package" in
                     "${installed_comparable}"-r*)
@@ -323,9 +318,6 @@ apply_call() {
         "$SERVICE" start >/dev/null 2>&1 || true
         fail "$manager install failed; agent restart was attempted; verify both package versions"
     fi
-    # The base package post-install hook may already have started the Agent
-    # before the optional package was upgraded. Re-select the binary only
-    # after both packages have been installed.
     "$SERVICE" stop >/dev/null 2>&1 || true
     "$SERVICE" start >/dev/null 2>&1 || true
     "$AGENT" doctor >/tmp/netqmon-doctor.log 2>&1

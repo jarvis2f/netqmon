@@ -19,7 +19,6 @@ def git(*args):
 
 def changes(base):
     ancestor = git("merge-base", base, "HEAD").strip()
-    # Disable rename detection so both owners of a move are visited.
     paths = git("diff", "--name-only", "--no-renames", "-z", ancestor)
     paths += git("diff", "--cached", "--name-only", "--no-renames", "-z", ancestor)
     paths += git("ls-files", "--others", "--exclude-standard", "-z")
@@ -47,14 +46,12 @@ def impact(paths):
             areas.add("openwrt")
         else:
             areas.add("full")
-    # Include workspace callers through normal, build, optional and dev edges.
     while True:
         callers = {p["name"] for p in packages if any(d["name"] in rust for d in p["dependencies"])}
         if callers <= rust:
             break
         rust |= callers
     if "netqmon-classifier-manager" in rust:
-        # Activation affects the IPC peer used by collector at runtime.
         rust.add("netqmon-collector")
     if "netqmon-agent" in rust:
         areas.add("openwrt")

@@ -572,7 +572,6 @@ mod tests {
         switch_current(root.path(), &bin1).unwrap();
         assert_eq!(current_binary(root.path()), Some(bin1.clone()));
 
-        // Upgrade to v2
         let mut m2 = manifest(b"v2");
         m2.version = "1.2.4".into();
         let seed: [u8; 32] =
@@ -591,7 +590,6 @@ mod tests {
         assert_eq!(current_binary(root.path()), Some(bin2.clone()));
         assert_eq!(previous_binary(root.path()), Some(bin1.clone()));
 
-        // Rollback: switch back to previous
         let prev = previous_binary(root.path()).unwrap();
         switch_current(root.path(), &prev).unwrap();
         assert_eq!(current_binary(root.path()), Some(bin1.clone()));

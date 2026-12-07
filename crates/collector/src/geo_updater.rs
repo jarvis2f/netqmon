@@ -21,7 +21,6 @@ pub const GEOLITE_ATTRIBUTION: &str =
 pub const CITY_FILENAME: &str = "GeoLite2-City.mmdb";
 pub const ASN_FILENAME: &str = "GeoLite2-ASN.mmdb";
 
-// Backward compatibility aliases
 #[allow(dead_code)]
 pub const DEFAULT_COUNTRY_SOURCE: &str = DEFAULT_CITY_SOURCE;
 #[allow(dead_code)]
@@ -64,7 +63,6 @@ impl fmt::Display for GeoUpdateError {
     }
 }
 
-/// Held until the newly published files have been reloaded by the caller.
 pub(crate) struct GeoUpdateGuard {
     _lock: MutexGuard<'static, ()>,
 }
@@ -110,7 +108,6 @@ pub struct GeoUpdateResult {
     pub status: GeoStatusResponse,
 }
 
-/// Returns the current Geo status and database inventory for `directory`.
 pub fn get_geo_status(directory: &Path, enabled: bool) -> GeoStatusResponse {
     let city_source = std::env::var("NETQMON_GEO_CITY_URL")
         .or_else(|_| std::env::var("NETQMON_GEO_COUNTRY_URL"))
@@ -129,7 +126,6 @@ pub fn get_geo_status(directory: &Path, enabled: bool) -> GeoStatusResponse {
     databases.push(build_item(CITY_FILENAME, &city_source, city_meta.as_ref()));
     databases.push(build_item(ASN_FILENAME, &asn_source, asn_meta.as_ref()));
 
-    // Also scan directory for any other *.mmdb files that are not the two standard ones
     if let Ok(entries) = fs::read_dir(directory) {
         let mut others = entries
             .filter_map(Result::ok)
@@ -224,7 +220,6 @@ impl From<std::time::SystemTime> for ChronoFreeFormat {
     }
 }
 
-// Convert days since UNIX epoch (1970-01-01) to (year, month, day)
 fn days_to_date(days_since_epoch: i64) -> (i32, u32, u32) {
     let days = days_since_epoch + 719_468;
     let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
@@ -244,7 +239,6 @@ fn days_to_date(days_since_epoch: i64) -> (i32, u32, u32) {
 }
 
 #[allow(dead_code)]
-/// Downloads and updates both GeoLite2-City and GeoLite2-ASN databases into `directory`.
 pub fn update_geo_databases(directory: &Path) -> Result<(PathBuf, Vec<String>), String> {
     let city_source = std::env::var("NETQMON_GEO_CITY_URL")
         .or_else(|_| std::env::var("NETQMON_GEO_COUNTRY_URL"))
@@ -256,7 +250,6 @@ pub fn update_geo_databases(directory: &Path) -> Result<(PathBuf, Vec<String>), 
         .map_err(|error| error.to_string())
 }
 
-/// Downloads and updates both databases using explicit sources.
 pub(crate) fn update_geo_databases_with_urls(
     directory: &Path,
     city_source: &str,
@@ -304,12 +297,10 @@ pub(crate) fn update_geo_databases_with_urls(
         .build()
         .map_err(|e| GeoUpdateError::Other(format!("failed to build HTTP client: {e}")))?;
 
-    // 1. Download and update City DB
     tracing::info!(source = %city_source, "updating GeoLite2-City database");
     download_and_install_db(&client, city_source, &target_dir, CITY_FILENAME, "city")
         .map_err(GeoUpdateError::Other)?;
 
-    // 2. Download and update ASN DB
     tracing::info!(source = %asn_source, "updating GeoLite2-ASN database");
     let mut updated = vec![CITY_FILENAME.to_owned()];
     if let Err(reason) =
@@ -435,7 +426,6 @@ fn install_stream_to_db<R: Read>(
         download
     };
 
-    // Validate after closing the writer and before publishing the new inode.
     validate_mmdb_file(&prepared.path)
         .map_err(|e| format!("downloaded data is not a valid MMDB database: {e}"))?;
 
@@ -640,7 +630,6 @@ fn open_download(
             return Ok((response, None));
         }
 
-        // An unclassified response gets one bounded probe. Replay these bytes if it is a database.
         let mut prefix = Vec::new();
         response
             .by_ref()
@@ -697,12 +686,10 @@ fn has_database_content_type(response: &Response) -> bool {
 }
 
 fn extract_mmdb_download_link(html: &str, kind: &str) -> Option<String> {
-    // Pattern looking for https://download.db-ip.com/free/dbip-{kind}-lite-YYYY-MM.mmdb.gz
     let pattern = format!("dbip-{kind}-lite-");
     let mut search_idx = 0;
     while let Some(idx) = html[search_idx..].find(&pattern) {
         let abs_idx = search_idx + idx;
-        // find starting quote of href
         let href_start = html[..abs_idx].rfind(['\'', '"'])?;
         let href_end = html[abs_idx..]
             .find(['\'', '"'])
@@ -746,7 +733,6 @@ pub(crate) mod tests {
     use std::io::{BufRead, BufReader};
     use std::net::{TcpListener, TcpStream};
 
-    // Serialize tests that exercise the process-wide update lock.
     pub(crate) static GEO_UPDATE_TEST_LOCK: tokio::sync::Mutex<()> =
         tokio::sync::Mutex::const_new(());
 
@@ -834,7 +820,6 @@ pub(crate) mod tests {
             let mut prefix = html.into_bytes();
             prefix.resize(STREAM_CHUNK_SIZE, b' ');
             page.write_all(&prefix).unwrap();
-            // The rest of the page is deliberately withheld until the client follows the link.
             let mut download = accept_http_request(&listener, "/dbip-city-lite-fixture.mmdb");
             write_http_header(&mut download, "application/octet-stream", mmdb.len());
             download.write_all(&mmdb).unwrap();
@@ -904,7 +889,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_days_to_date() {
-        let epoch = 1_788_307_200; // approx 2026-09-02
+        let epoch = 1_788_307_200;
         let days = epoch / 86_400;
         let (y, m, _d) = days_to_date(days);
         assert_eq!(y, 2026);
@@ -1093,7 +1078,6 @@ pub(crate) mod tests {
 
     #[test]
     fn test_gzip_streaming_decompression_matches_bytes() {
-        // Exceed STREAM_CHUNK_SIZE (64 KiB) to exercise multi-chunk streaming copy.
         let original: Vec<u8> = (0..150_000)
             .map(|i| u8::try_from(i % 251).unwrap())
             .collect();
@@ -1119,7 +1103,6 @@ pub(crate) mod tests {
 
         fs::write(&target_path, b"existing valid db").unwrap();
 
-        // 1. Uncompressed invalid MMDB
         let mut raw_cursor = std::io::Cursor::new(b"not a valid mmdb database".as_slice());
         let err = install_stream_to_db(
             &mut raw_cursor,
@@ -1135,7 +1118,6 @@ pub(crate) mod tests {
         assert_only_database(dir.path(), target_filename);
         assert_eq!(fs::read(&target_path).unwrap(), b"existing valid db");
 
-        // 2. Gzipped invalid MMDB
         let compressed_invalid = gzip_compress(b"gzipped but not an mmdb");
         let mut gz_cursor = std::io::Cursor::new(compressed_invalid);
         let err = install_stream_to_db(
@@ -1152,7 +1134,6 @@ pub(crate) mod tests {
         assert_only_database(dir.path(), target_filename);
         assert_eq!(fs::read(&target_path).unwrap(), b"existing valid db");
 
-        // 3. Corrupt gzip stream
         let mut corrupt_gz = std::io::Cursor::new([0x1f, 0x8b, 0x08, 0x00, 0xff, 0xff]);
         let err = install_stream_to_db(
             &mut corrupt_gz,
@@ -1176,14 +1157,12 @@ pub(crate) mod tests {
         let target_path = dir.path().join(target_filename);
         let mmdb_bytes = build_minimal_valid_mmdb("Seattle");
 
-        // Raw install
         let mut raw_cursor = std::io::Cursor::new(&mmdb_bytes);
         install_stream_to_db(&mut raw_cursor, dir.path(), target_filename, "test://raw").unwrap();
         assert_only_database(dir.path(), target_filename);
         assert_eq!(fs::read(&target_path).unwrap(), mmdb_bytes);
         validate_mmdb_file(&target_path).unwrap();
 
-        // Gzipped install replacing existing target
         let gz_bytes = gzip_compress(&mmdb_bytes);
         let mut gz_cursor = std::io::Cursor::new(&gz_bytes);
         install_stream_to_db(&mut gz_cursor, dir.path(), target_filename, "test://gz").unwrap();
@@ -1241,8 +1220,6 @@ pub(crate) mod tests {
         let first = build_minimal_valid_mmdb("Seattle");
         let second = build_minimal_valid_mmdb("New York");
 
-        // The first installer fails after the second has published successfully.
-        // Its cleanup must leave the published database intact.
         let mut reader = first.as_slice();
         let mut paused = false;
         let overlapping_reader = |buffer: &mut [u8]| {

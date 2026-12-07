@@ -182,7 +182,6 @@ function Select({
     [extractedLabels],
   );
 
-  // Close on Escape or click outside
   React.useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -406,7 +405,6 @@ function SelectContent({
     minWidth: 120,
   });
 
-  // Calculate position relative to trigger
   React.useLayoutEffect(() => {
     if (!ctx.open) return;
     const trigger =

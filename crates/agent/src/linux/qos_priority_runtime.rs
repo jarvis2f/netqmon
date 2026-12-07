@@ -1,10 +1,3 @@
-//! Opt-in, netlink-only client total budget runtime.
-//!
-//! Activation requires an explicit runtime config. Using real interfaces in
-//! the initial network namespace additionally requires an explicit config
-//! opt-in. It owns IFB 52:, LAN egress 51: roots, the client map publication,
-//! and the independent priority state/journal.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
@@ -71,7 +64,6 @@ impl RuntimeConfig {
         Ok(Self {
             ifb: format!("nqt{ifindex:x}"),
             output: PathBuf::from(format!("/tmp/netqmon-priority-{inode}-{ifindex}/evidence")),
-            // This configuration is enabled explicitly by the administrator.
             allow_initial_namespace: true,
         })
     }
@@ -110,8 +102,6 @@ impl std::fmt::Display for PriorityPreflightError {
 
 impl std::error::Error for PriorityPreflightError {}
 
-/// A failed read-only preflight can fall back only if no priority transaction,
-/// persisted state, IFB, qdisc, filter or pinned program could be left behind.
 pub(super) fn safe_preflight_fallback(agent: &AgentConfig) -> Result<bool> {
     let ifindex = nix::net::if_::if_nametoindex(agent.interface.as_str())?;
     let namespace = fs::read_link("/proc/self/ns/net")?;
@@ -937,10 +927,6 @@ fn canonical_class_parent(minor: u32, parent: Option<(u32, u32)>, major: u32) ->
     }
 }
 
-/// Verify the exact HTB skeleton this runtime installs. Client and application
-/// leaves may be missing after a crash, but anything that is present must sit
-/// in a canonical NetQMon class slot. A partial or foreign tree is never
-/// adopted because deleting it could remove another writer's qdisc.
 fn verify_owned_htb_layout(qdiscs: &Value, classes: &Value, major: u32) -> Result<()> {
     let class_entries = classes
         .as_array()
@@ -1138,17 +1124,11 @@ fn classify_pin_owner(
     owner: Option<&RecoveryOwner>,
 ) -> PinOwnerState {
     if pid == current_pid {
-        // A PID-named directory matching the current process can only be stale:
-        // this process has not created its pins yet.
         return PinOwnerState::Stale;
     }
     if !comm.is_some_and(|comm| comm.trim() == AGENT_COMM) {
-        // A missing /proc entry is a dead process; a reused PID with a different
-        // command name means the original Agent is dead.
         return PinOwnerState::Stale;
     }
-    // When evidence records the old process start time, a PID reuse with the
-    // Agent command name is still not the owner.
     if let Some(owner) = owner
         && owner.pid == pid
         && let Some(expected) = owner.starttime
@@ -1270,8 +1250,6 @@ fn inspect_owned_priority_resources(
         }
     }
     for port in &layout.egress_ports {
-        // A recreated interface has a different ifindex; its qdiscs cannot be
-        // the ones our evidence describes.
         if !evidence_interface_ifindex_matches(evidence, &port.name) {
             continue;
         }
@@ -1483,9 +1461,6 @@ fn read_recovery_evidence(path: &Path) -> RecoveryEvidence {
 }
 
 fn plan_recovery(resources: &OwnedPriorityResources, evidence: &RecoveryEvidence) -> RecoveryPlan {
-    // Remove the previous Agent hook filters first. They are not policy
-    // matchers, but they occupy the fixed Agent handle and would otherwise
-    // trip the later foreign-filter gate.
     let mut filters = resources.agent_hook_filters.clone();
     filters.extend(resources.filters.iter().cloned());
     if let Some(filter) = &resources.ifb_filter {
@@ -1543,8 +1518,6 @@ fn expected_filter_program(hook: &str, handle_id: u32) -> Option<&'static str> {
     match handle_id {
         MATCHER_HANDLE_ID => Some(MATCHER_PROGRAM),
         IFB_OBSERVER_HANDLE_ID => Some(IFB_OBSERVER_PROGRAM),
-        // Agent hook filters use the configured bpf.tc_handle. Their program
-        // name depends on the hook, not on the handle value.
         _ => match hook {
             "ingress" => Some("netqmon_ingress"),
             "egress" => Some("netqmon_egress"),
@@ -1574,8 +1547,6 @@ fn remove_owned_filter_filtered(
     if let Err(error) = tc(&[
         "filter", "del", "dev", dev, hook, "prio", &pref, "handle", &handle, "bpf",
     ]) {
-        // A concurrent or already completed removal is success; only report the
-        // command failure when the owned filter is still attached.
         if let Some(dump) = dump_filters(dev, hook)?
             && matches!(
                 classify_owned_filter_with_id(&dump, handle_id, expected, expected_program_id)?,
@@ -1617,11 +1588,8 @@ fn remove_stale_pin_dir(path: &Path) -> Result<()> {
     }
 }
 
-/// A missing resource is success. This makes a partially completed recovery
-/// converge on the next start.
 fn delete_owned_root(dev: &str, major: u32, original: Option<&OriginalQueueRoot>) -> Result<()> {
     if nix::net::if_::if_nametoindex(dev).is_err() {
-        // The interface disappeared after inspection; its qdisc is gone too.
         return Ok(());
     }
     let qdiscs = parse_json(&tc(&["-j", "qdisc", "show", "dev", dev])?, "qdisc dump")?;
@@ -1702,8 +1670,6 @@ fn execute_recovery_plan(
     plan: &RecoveryPlan,
     evidence: &RecoveryEvidence,
 ) -> Result<RecoveryOutcome> {
-    // Re-check immediately before mutating anything. A process that is still
-    // alive may be recreating or using these exact resources.
     ensure_recovery_owner_exited(evidence)?;
     for filter in &plan.filters {
         remove_owned_filter_filtered(
@@ -1729,8 +1695,6 @@ fn execute_recovery_plan(
                 .is_none_or(|entries| entries.is_empty())
         };
         if !empty(&ingress) || !empty(&egress) {
-            // Foreign filters are not ours to remove. Leave the shared clsact
-            // in place and continue reclaiming the owned qdiscs and IFB.
             continue;
         }
         tc(&["qdisc", "del", "dev", name, "clsact"])?;
@@ -1775,8 +1739,6 @@ fn recover_stale_priority_resources(
     let boot_id = current_boot_id();
     let netns = current_netns();
     if !recovery_scope_matches(&evidence, boot_id.as_deref(), netns.as_deref()) {
-        // Different boot or network namespace: these objects are not provably
-        // ours, so leave them untouched.
         return Ok(RecoveryOutcome::default());
     }
     ensure_recovery_owner_exited(&evidence)?;
@@ -1938,9 +1900,6 @@ fn current_process_owner() -> RecoveryOwner {
     }
 }
 
-/// A matching starttime proves the recorded process is still the one that owns
-/// the resources. Without starttime evidence, a matching Agent command name is
-/// treated as live and therefore fail-closed.
 fn recovery_owner_is_live(owner: &RecoveryOwner) -> bool {
     if owner.pid == 0 {
         return false;
@@ -1969,8 +1928,6 @@ fn ensure_recovery_owner_exited(evidence: &RecoveryEvidence) -> Result<()> {
     Ok(())
 }
 
-/// Recovery is only allowed in the same boot and network namespace that wrote
-/// the evidence. Anything else may belong to a different namespace or boot.
 fn recovery_scope_matches(
     evidence: &RecoveryEvidence,
     boot_id: Option<&str>,
@@ -2005,9 +1962,6 @@ fn recovery_marker(path: &Path, boot_id: &str) -> Option<Value> {
     .then_some(value)
 }
 
-/// A crash between deleting the owned IFB root and the link itself leaves an
-/// IFB without the 52: tree. The started marker is same-boot ownership proof,
-/// so finish that one step only when the link is still an empty IFB.
 fn recover_resumed_ifb(marker: &Value, ifb_name: &str) -> Result<()> {
     if marker.get("ifb").and_then(Value::as_str) != Some(ifb_name) {
         return Ok(());
@@ -2175,9 +2129,6 @@ impl PriorityRuntime {
                 "priority_order_unverified: the client runtime currently requires explicit netlink attachment"
             );
         }
-        // The nftables table may not exist immediately after reboot, while the
-        // legacy receiver still has a snapshot or shaping transaction to restore.
-        // Priority uses separate state and must not silently skip that policy.
         for path in [
             agent.policy_state_path.clone(),
             agent.policy_state_path.with_extension("shaping-journal.json"),
@@ -2255,9 +2206,6 @@ impl PriorityRuntime {
             )
             .map_err(|reason| anyhow!("priority_capacity_unknown: {}: {reason}", port.name))?;
         }
-            // If there are provably no old priority resources to recover, check
-            // foreign queues and hooks before any data-plane mutation. A failed
-            // check can then retain the legacy backend safely.
             if automatic && safe_preflight_fallback(agent).unwrap_or(false) {
                 for port in &layout.egress_ports {
                     if has_tcx_attachment(port.ifindex) {
@@ -2375,9 +2323,6 @@ impl PriorityRuntime {
             emergency_disabled: false,
             shutdown_done: false,
         };
-        // Record process identity, boot/netns and the captured original roots
-        // before any qdisc/filter/pin is created. A SIGKILL during setup then
-        // still leaves ownership evidence behind.
         if let Err(error) = runtime.write_evidence("prepared") {
             eprintln!("priority runtime evidence could not be written at startup: {error:#}");
         }
@@ -2523,10 +2468,6 @@ impl PriorityRuntime {
         }
     }
 
-    /// Return the class leaf only when the exact FlowCommand names an active
-    /// application policy for this client and the alias is on that direction's
-    /// client-side shaping hook. Proxy-created upstream connections therefore
-    /// cannot inherit a source flow's application class.
     pub(crate) fn application_classid(
         &self,
         policy_ids: &[String],
@@ -2970,8 +2911,6 @@ impl PriorityRuntime {
 
     fn ensure_leaf_qdisc(&self, dev: &str, major: u32, minor: u32) -> Result<()> {
         let parent = format!("{major:x}:{minor:x}");
-        // Use the full minor so application qdisc handles remain unique across
-        // client slots whose application classids share a low byte.
         let handle = format!("{minor:x}:");
         let qdiscs = parse_json(&tc(&["-j", "qdisc", "show", "dev", dev])?, "qdisc dump")?;
         let existing = qdiscs.as_array().is_some_and(|entries| {
@@ -3752,10 +3691,6 @@ impl PriorityRuntime {
         Ok(())
     }
 
-    /// Remove stale Agent-owned classes only after the receiver has reset the
-    /// exact-flow verdict map for the newly applied policy revision. Shape
-    /// entries contain class IDs, so pruning before that reset can leave an
-    /// existing flow pointing at a class that has already been deleted.
     pub(crate) fn prune_unused_classes_after_flow_reset(&self) -> Result<()> {
         let Some(plan) = self.active_plan.as_ref() else {
             return Ok(());
@@ -3854,9 +3789,6 @@ impl PriorityRuntime {
             return Ok(None);
         };
         if state.gateway_id != gateway {
-            // A state file from another Controller/gateway is stale for the
-            // current snapshot. Do not fail the new snapshot; it will replace
-            // this file when applied.
             return Ok(None);
         }
         Ok(Some(state))
@@ -4535,7 +4467,6 @@ mod priority_recovery_gate_tests {
             classify_owned_root(&foreign, &serde_json::json!([]), 0x51).expect("foreign root"),
             QdiscOwnership::Foreign
         );
-        // A tree for the other direction's major is not an owned tree either.
         assert_eq!(
             classify_owned_root(&foreign, &serde_json::json!([]), 0x52).expect("foreign root"),
             QdiscOwnership::Foreign
@@ -4596,7 +4527,6 @@ mod priority_recovery_gate_tests {
             classify_pin_owner(4242, 7, Some("unrelated-daemon\n"), None),
             PinOwnerState::Stale
         );
-        // A PID-named directory for the current process predates its own pins.
         assert_eq!(
             classify_pin_owner(7, 7, Some("netqmon-agent\n"), None),
             PinOwnerState::Stale
@@ -4907,8 +4837,6 @@ mod priority_recovery_gate_tests {
             Some("boot-a"),
             Some("net:[2]")
         ));
-        // Missing evidence cannot prove a foreign owner, so the existing
-        // per-object ownership checks remain authoritative.
         assert!(recovery_scope_matches(
             &RecoveryEvidence::default(),
             Some("boot-a"),

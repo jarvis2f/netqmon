@@ -80,9 +80,6 @@ pub use types::{
 const FIRST_SEQ: u64 = 0;
 const PROJECTION_VERSION: u32 = 5;
 
-/// Minimum interval between projection checkpoints. Zero keeps the historical
-/// every-maintenance checkpoint. Long intervals reduce serialization churn;
-/// the ingest journal still covers the uncheckpointed tail for recovery.
 fn projection_checkpoint_interval_ms() -> u64 {
     std::env::var("NETQMON_PROJECTION_CHECKPOINT_INTERVAL_MS")
         .ok()
@@ -99,13 +96,10 @@ const DEFAULT_MAX_GROUP_SESSION_ENTRIES: usize = 4_096;
 const DEFAULT_MAX_SUMMARY_DEVICES_PER_KEY: usize = 4_096;
 const DEFAULT_MAX_DEVICE_TRAFFIC_TIMESTAMPS: usize = 65_536;
 const MAX_COLD_APP_CLIENT_LAST_SEEN: usize = 262_144;
-#[allow(dead_code)] // Legacy checkpoint summary decoding only.
-// A full day at 5.6 new flows/s is 483,840 sessions.
+#[allow(dead_code)]
 const MAX_COLD_RECOGNITION_SESSIONS: usize = 524_288;
 const DEFAULT_MAX_TIMESTAMPS_PER_DEVICE: usize = 4_096;
 
-// Admission limits are intentionally conservative and independently tunable.
-// Hot entries are charged at 256 bytes each to include tree-node overhead.
 const HOT_CONTRIB_BUDGET_ENV: &str = "NETQMON_HOT_CONTRIB_MAX_BYTES";
 const COLD_CONTRIB_BUDGET_ENV: &str = "NETQMON_COLD_CONTRIB_MAX_BYTES";
 const COLD_DISK_BUDGET_ENV: &str = "NETQMON_COLD_DISK_MAX_BYTES";
@@ -116,8 +110,6 @@ const HOT_CONTRIB_BYTES_PER_ENTRY: u64 = 256;
 const DEFAULT_COLD_CONTRIB_BUDGET: u64 = 4 * 1024 * 1024 * 1024;
 const DEFAULT_CONTRIB_TEMP_BUDGET: u64 = 256 * 1024 * 1024;
 const FILESYSTEM_HEADROOM_BYTES: u64 = 1024 * 1024;
-// Fixed Parquet metadata and index overhead per output partition, plus
-// row payload and dictionary/manifest entries accounted for separately.
 const COLD_PART_OVERHEAD_BYTES: u64 = 16 * 1024;
 const COLD_FIXED_ROW_BYTES: u64 = 512;
 
@@ -169,10 +161,6 @@ fn hot_session_evict_enabled() -> bool {
         Ok("false" | "0")
     )
 }
-/// Open sessions that go unseen for this long are considered stale and are
-/// removed by maintenance. Thirty minutes is deliberately conservative: agents
-/// emit lifecycle heartbeats far more often, while a shorter grace period could
-/// drop genuinely idle long-lived flows.
 const STALE_OPEN_GRACE_MS: u64 = 30 * 60 * 1_000;
 /// Safety-valve upper bound on retained hot session rows when budget-driven
 /// cold offloading cannot shrink the active window (for example burst un-ended flows).
@@ -204,7 +192,6 @@ fn contribution_limit(
         ));
     }
 
-    // An existing archive or limit file fixes the policy for this store.
     let durable = archived.or(stored);
     if configured
         .zip(durable)
@@ -223,15 +210,9 @@ fn contribution_limit(
     Ok(limit)
 }
 
-/// Bounded cold app-client cache derived from one session-archive generation.
-/// `entries` holds at most `MAX_COLD_APP_CLIENT_LAST_SEEN` fixed-size
-/// observations (~13 MiB), not a per-session heap index.
 #[derive(Clone, Copy, Debug)]
 struct CachedAppClient {
     observation: AppClientLastSeen,
-    /// 64-bit hash of the session ID. Used only to shadow sessions that are
-    /// currently hot; collisions are astronomically unlikely and cannot affect
-    /// the observation fields.
     id_hash: u64,
 }
 
@@ -247,9 +228,7 @@ pub struct TrafficEngine {
     archive: Archive,
     contrib_archive: ContribArchive,
     session_archive: Option<SessionArchive>,
-    // Reload from disk if archive publication failed at an uncertain point.
     sessions_retained_from_ms: Option<i64>,
-    // A failed commit or projection requires reopening from the durable prefix.
     projection: Option<Projection>,
     pending_admission_checkpoint: Option<AdmissionCheckpoint>,
     pending_retention_checkpoint: bool,
@@ -519,8 +498,6 @@ impl TrafficEngine {
                 ));
             }
             let mut projection = Projection::restore(&ingest, generation, state, limit)?;
-            // Earlier cold-minute checkpoints also stored copies of sealed
-            // minute buckets. Tail replay loads the authoritative archive rows.
             projection.traffic.unload_archive();
             let archive_read = ArchiveRead {
                 archive: &archive,
@@ -536,11 +513,6 @@ impl TrafficEngine {
             let mut cold_baselines = SessionBaselines::Archive(cold_sessions);
             while let Some(record) = reader.read_next()? {
                 if Some(record.seq) > state.through {
-                    // Session maintenance may have published rows from the
-                    // tail before a traffic checkpoint failed. Never use
-                    // those rows as a baseline for events they already cover.
-                    // Maintenance checkpoints recalls before advancing the
-                    // session archive, so replayed recalls follow its waterline.
                     projection.apply(
                         &ingest,
                         serde_json::from_slice(&record.payload)?,
@@ -567,8 +539,6 @@ impl TrafficEngine {
             projection.traffic.unload_archive();
             projection
         };
-        // Prune legacy zero-traffic ghosts only after the whole journal tail has
-        // been replayed, so Evidence events can still resolve their session.
         let pruned = projection.prune_zero_traffic_ghosts();
         if pruned > 0 {
             tracing::info!(pruned, "pruned zero-traffic ghost sessions");
@@ -600,7 +570,6 @@ impl TrafficEngine {
             projection.traffic.unload_archive();
         }
         if ingest.needs_rotation() {
-            // A crash can leave the checkpoint published before the segment seal.
             if !rehydrated
                 && (checkpoint.is_none() || state.through != ingest.acknowledged_through())
             {
@@ -1180,7 +1149,6 @@ impl TrafficEngine {
         }
 
         let identity = BatchIdentity {
-            // External batches cannot use this namespace.
             gateway_id: String::new(),
             boot_id: "evidence".to_owned(),
             sequence: evidence_count,
@@ -1222,8 +1190,6 @@ impl TrafficEngine {
         ))
     }
 
-    // The immutable backend borrow spans both planning and execution. A writer
-    // cannot publish or project a newer sequence during this read.
     pub(crate) fn query_state(&self) -> io::Result<(&Path, ArchiveState, &HotAggregator)> {
         let traffic = &self.projection()?.traffic;
         Ok((
@@ -1437,7 +1403,6 @@ impl TrafficEngine {
                     possible_corrections.push(session.session_id(&self.ingest)?);
                 }
             } else if !delta_has_traffic {
-                // Legacy lifecycle matching can select a different lifetime key.
                 let mut attribution = FlowAttribution::default();
                 if attribution.merge(&flow.attribution)
                     || flow.scope != FlowScope::Unspecified as i32
@@ -1615,13 +1580,10 @@ impl TrafficEngine {
             .snapshot()?
             .and_then(|snapshot| snapshot.checkpoint());
         if current == previous {
-            // The contribution manifest can be ahead of the traffic checkpoint.
-            // Roll it back and discard unpublished parts before accepting more writes.
             self.contrib_archive
                 .rollback_uncommitted_checkpoints(current)?;
             (self.contrib_archive, _) = ContribArchive::open(self.ingest.directory())?;
         } else {
-            // The final manifest rename succeeded before its directory sync failed.
             File::open(self.archive.directory())?.sync_all()?;
             let evicted = self
                 .pending_admission_checkpoint
@@ -1752,8 +1714,6 @@ impl TrafficEngine {
             let (writes, _, _, _) = candidates
                 .entry(xxh3_64(id.as_bytes()))
                 .or_insert_with(|| (0u64, 0u64, 0u64, BTreeSet::new()));
-            // The apply path publishes COW per correction. Repeated hashes
-            // share the index lookup, while each possible write is reserved.
             *writes = writes.saturating_add(1);
         }
         let retained_from = retained_from.max(snapshot.manifest.state.retained_from_ms);
@@ -1814,7 +1774,7 @@ impl TrafficEngine {
         cool_before: Option<i64>,
     ) -> io::Result<u64> {
         let projection = self.projection()?;
-        let mut output = 1024u64; // Traffic manifest envelope.
+        let mut output = 1024u64;
         let mut target_parts = BTreeSet::new();
         let mut traffic_rows = 0u64;
         for fact in projection.traffic.aggregate.facts(layout.archived()) {
@@ -2039,8 +1999,6 @@ impl TrafficEngine {
             .acknowledged_through()
             .map_or(Some(FIRST_SEQ), |seq| seq.checked_add(1))
             .ok_or_else(|| io::Error::other("journal sequence exhausted"))?;
-        // The event supplies the source of truth. IDs are staged here and
-        // published by ingest only after the journal and batch metadata sync.
         let refs = self.ingest.prepare_refs(event.dictionary_values())?;
         let record = JournalRecord {
             seq,
@@ -2182,7 +2140,6 @@ impl DiskWriteReservation {
 }
 
 fn journal_write_bytes(payload_len: usize) -> u64 {
-    // The payload and newly interned dictionary values may both be persisted.
     (payload_len as u64).saturating_mul(2).saturating_add(1024)
 }
 
@@ -2314,8 +2271,6 @@ fn nonzero_or(value: u64, fallback: u64) -> u64 {
     if value == 0 { fallback } else { value }
 }
 
-/// Compare every flow-key field except the lifetime start, which is exactly
-/// what is untrustworthy for legacy zero-traffic lifecycle events.
 fn same_lifetime_tuple(a: &FlowSessionKey, b: &FlowSessionKey) -> bool {
     a.gateway_id == b.gateway_id
         && a.ip_version == b.ip_version

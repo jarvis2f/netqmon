@@ -50,8 +50,6 @@ fn cloud_api_url() -> String {
         .to_owned()
 }
 
-/// Exclusive end of the most recent complete UTC day at or before `now_ms`,
-/// and its start 24h earlier.
 #[must_use]
 pub(crate) fn last_complete_utc_day(now_ms: u64) -> (u64, u64) {
     let day_ms = 24 * HOUR_MS;
@@ -82,7 +80,6 @@ pub(crate) fn next_run_at(now_ms: u64, offset_secs: u64) -> u64 {
     day_end.saturating_add(offset_secs.saturating_mul(1000))
 }
 
-/// Backoff before the next retry after `attempts` failures.
 #[must_use]
 pub(crate) fn backoff_delay(attempts: u32) -> Duration {
     match attempts {
@@ -282,9 +279,6 @@ impl ReportingCoordinator {
             value.running = false;
             value.last_window_start = window_start_ms(window);
             if filtered.truncated {
-                // A truncated scan that produced nothing is not proof the day
-                // was empty; keep the window pending so a later tick retries,
-                // but give up after the normal retry budget.
                 let attempts = self.attempts.fetch_add(1, Ordering::Relaxed) + 1;
                 value.last_result = "error".to_owned();
                 value.last_error =
@@ -374,8 +368,6 @@ impl ReportingCoordinator {
             }
         }
         if manual {
-            // Manual runs are user-triggered; they are never retried by the
-            // scheduler, so do not leave a pending window behind.
             value.pending_report_id = None;
         }
         let _ = save_state(state, &value, after);
@@ -482,9 +474,6 @@ pub(crate) fn install(state: &CollectorState) -> Arc<ReportingCoordinator> {
     let first_init = COORDINATOR.get().is_none();
     let coordinator = COORDINATOR.get_or_init(|| Arc::new(ReportingCoordinator::new()));
     if first_init {
-        // A persisted `running` flag cannot outlive the process that set it.
-        // Only clear it while installing the singleton so a late install call
-        // cannot race an in-flight run.
         if let Ok(mut value) = load_state(state) {
             value.running = false;
             let now_ms = crate::http_ingest::unix_time_ms();

@@ -1,5 +1,3 @@
-//! Adapt the traffic journal and its retained tiers to the oracle's observations.
-
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::net::IpAddr;
@@ -67,7 +65,6 @@ impl OracleHarness for EquivalenceHarness {
     const EXCLUSIVE_TIERS: bool = true;
 
     fn new(_use_disk: bool) -> Self {
-        // Every traffic append uses a journal, including fixtures that run SQLite in memory.
         let dir = tempfile::tempdir().expect("create traffic tempdir");
         Self {
             backend: Some(TrafficEngine::open(dir.path()).expect("open traffic engine")),
@@ -111,8 +108,6 @@ impl OracleHarness for EquivalenceHarness {
                 self.backend =
                     Some(TrafficEngine::open(self.dir.path()).expect("replay traffic journal"));
             }
-            // SQLite maintains materialized copies on this event. The traffic engine advances
-            // exclusive ownership when the fixture supplies a retention policy.
             OracleEvent::RollUpHourAndDay { .. } => {
                 self.backend().flush().expect("flush the traffic journal")
             }
@@ -163,7 +158,7 @@ impl OracleHarness for EquivalenceHarness {
         totals
     }
 
-    fn session_count_for_gate(&self) -> i128 {
+    fn unique_session_count_for_gate(&self) -> i128 {
         i128::from(
             self.backend()
                 .unique_session_count(ALL)
@@ -763,7 +758,6 @@ fn traffic_rebuild_preserves_corrected_facts_and_sessions() {
         let applications = bytes_by_application(&harness);
         assert_eq!(applications, expected, "{} before restart", scenario.id);
 
-        // These fixtures have one final fact per bucket and one session per start time.
         let snapshot = |harness: &EquivalenceHarness| {
             let mut facts = harness.facts(ALL);
             facts.sort_unstable_by_key(|fact| fact.bucket_start_ms);

@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Collect unified per-process, cgroup, latency, and SQLite/directory disk metrics."""
-
 from __future__ import annotations
 
 import argparse
@@ -40,7 +38,6 @@ def percentile(values: list[float], p: float) -> float | None:
 
 
 def parse_ps_cputime(text: str) -> float | None:
-    """Parse ps time format ([D-]HH:MM:SS[.cc] or MM:SS[.cc] or SS[.cc])."""
     raw = text.strip()
     if not raw:
         return None
@@ -67,7 +64,6 @@ def parse_ps_cputime(text: str) -> float | None:
 
 
 def parse_proc_stat(text: str, clk_tck: int) -> dict[str, Any] | None:
-    """Parse /proc/<pid>/stat for ppid, comm, and CPU core-seconds."""
     rparen = text.rfind(")")
     lparen = text.find("(")
     if lparen == -1 or rparen == -1 or rparen <= lparen:
@@ -90,7 +86,6 @@ def parse_proc_stat(text: str, clk_tck: int) -> dict[str, Any] | None:
 
 
 def parse_proc_smaps_rollup(text: str) -> dict[str, int | None]:
-    """Parse /proc/<pid>/smaps_rollup (or smaps) for Rss, Pss, Swap, file/anon."""
     totals: dict[str, int] = {}
     for line in text.splitlines():
         if ":" not in line:
@@ -148,7 +143,6 @@ def parse_proc_io(text: str) -> dict[str, int]:
 
 
 def list_all_ps_processes() -> dict[int, dict[str, Any]]:
-    """Query ps for pid, ppid, rss (bytes), cputime (seconds), comm."""
     try:
         output = subprocess.check_output(
             ["ps", "-eo", "pid=,ppid=,rss=,time=,comm="],
@@ -721,7 +715,6 @@ def main() -> int:
                     entry["initial_write_bytes"] = s["write_bytes_cumulative"]
                 entry["last_write_bytes"] = s["write_bytes_cumulative"]
                 if args.command:
-                    # Wrapped commands start at 0 cumulative bytes, so last_write_bytes is total written.
                     entry["process_write_bytes"] = s["write_bytes_cumulative"]
                 else:
                     entry["process_write_bytes"] = max(
@@ -784,7 +777,6 @@ def main() -> int:
     elif cgroup_final.get("memory_peak_bytes") is None and peak_cgroup_mem is not None:
         cgroup_final["memory_peak_bytes"] = peak_cgroup_mem
 
-    # Aggregate per-process metrics
     per_process_list = []
     for pid in sorted(per_process):
         item = dict(per_process[pid])

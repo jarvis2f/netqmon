@@ -136,9 +136,6 @@ struct BatchMetadata<Identity, Refs> {
     journal_end: u64,
 }
 
-// IDs up to this bound use a dense per-kind vector. Higher IDs stay in a
-// sparse map so a corrupt or very sparse watermark cannot force an enormous
-// allocation on commit or replay.
 const MAX_DENSE_DICTIONARY_ID: u64 = 2_097_152;
 
 #[derive(Default)]
@@ -392,7 +389,6 @@ impl Syncer for FileSyncer {
         dir: &Path,
         seal: &Seal,
     ) -> io::Result<()> {
-        // Open durably links both segment names before accepting any batch.
         journal.sync_linked_segment()?;
         batches.sync_linked_segment()?;
         publish(dir, SEAL, seal)
@@ -471,8 +467,6 @@ impl DurabilityPipeline {
         let mut dedup = DedupState::default();
         let mut dictionary = DictionaryRefs::default();
         let mut base_through = None;
-        // Apply tombstones before staging each batch so a value that was
-        // re-interned after eviction does not collide with its removed id.
         let tombstones = load_tombstones(dir)?;
         if let Some(start) = seal.segment_start {
             let base: SegmentBase = serde_json::from_reader(File::open(
@@ -528,7 +522,6 @@ impl DurabilityPipeline {
             JournalWriter::resume_segment(&journal_path, dir, seal.journal_len, next_journal_seq)?;
         let batches =
             JournalWriter::resume_segment(&batch_path, dir, seal.batch_log_len, next_batch_seq)?;
-        // This publication also syncs the directory entries of both segments.
         publish(dir, CHECKPOINT, &(seal, dedup.checkpoint()))?;
 
         apply_tombstones(&mut dictionary, &tombstones);
@@ -646,8 +639,6 @@ impl DurabilityPipeline {
             self.tombstones = DictTombstones::default();
             publish(&self.dir, TOMBSTONES, &self.tombstones)?;
         }
-        // Preserve the original link while a reader can still pin the generation.
-        // Both names refer to the same bytes and are reclaimed together.
         let first = previous.segment_start.unwrap_or(previous.first_seq);
         fs::hard_link(
             previous.journal_path(&self.dir),
@@ -703,9 +694,6 @@ impl DurabilityPipeline {
         self.dictionary.id(kind, value)
     }
 
-    /// Resident dictionary composition: `(entries, value_bytes, policy_flows,
-    /// tombstones)`. Used by the periodic memory log; the walk is allocation
-    /// free and linear in the dictionary, which is bounded by retention.
     pub(crate) fn dictionary_stats(&self) -> (usize, u64, usize, usize) {
         let mut entries = 0usize;
         let mut bytes = 0u64;
@@ -720,8 +708,6 @@ impl DurabilityPipeline {
         (entries, bytes, policy_flows, self.tombstones.entries.len())
     }
 
-    /// Remove policy-flow entries that are no longer referenced and persist a
-    /// durable tombstone so replay cannot resurrect them.
     pub(crate) fn prune_policy_flows(&mut self, keep: impl Fn(u64) -> bool) -> io::Result<usize> {
         let mut removed = Vec::new();
         for (kind, id, value) in self.dictionary.iter() {
@@ -811,8 +797,6 @@ impl DurabilityPipeline {
             DedupOutcome::Rejected(reason) => return Err(IngestError::Rejected(reason)),
         }
 
-        // A later failure may leave bytes on disk. Only reopen can establish
-        // which prefix is safe to keep. Leave the in-memory ACK boundary alone.
         self.recovery_required = true;
         for record in records {
             self.journal

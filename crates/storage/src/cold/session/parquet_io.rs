@@ -122,7 +122,6 @@ pub(crate) fn seal_session_part_with_hasher(
     let _lock = lock_exclusive(dir, ArchiveKind::Sessions)?;
     let (entry, mut temporary) =
         stage_session_part(dir, seq, is_cow_delta, rows, hasher, &mut |_| Ok(()))?;
-    // Standalone sealing relies on archive recovery for interrupted publication.
     temporary.cleanup = false;
     temporary.finalize(dir, &entry)?;
     File::open(dir)?.sync_all()?;
@@ -310,8 +309,6 @@ pub(super) fn stage_session_part(
 
     let (size_bytes, sha256) = fingerprint(&temporary.parquet)?;
     let (index_size_bytes, index_sha256) = fingerprint(&temporary.index)?;
-    // Both fingerprints have already streamed the staged files. Drop their
-    // page-cache residency only now, so hashing does not re-read from disk.
     crate::page_cache::dontneed(&file);
     drop(file);
 
@@ -486,8 +483,6 @@ pub(super) fn read_pruned_session_rows(
     Ok((rows, total_rgs, decoded_rgs))
 }
 
-/// Read only the app-client projection of rows whose `last_seen_at_ms` falls in
-/// the half-open window. Row groups are pruned using the existing statistics.
 pub(super) fn read_pruned_app_client_rows(
     path: &Path,
     from_ms: i64,

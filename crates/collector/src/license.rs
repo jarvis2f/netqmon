@@ -438,7 +438,6 @@ impl LicenseCoordinator {
             .parent()
             .unwrap_or_else(|| Path::new("."));
         if let Err(err) = fs::create_dir_all(parent) {
-            // If default path is not writable (e.g. non-root /var/lib/netqmon), fallback to temp dir
             if self.identity_path == Path::new(DEFAULT_IDENTITY_PATH) {
                 let fallback = std::env::temp_dir().join("netqmon-license.json");
                 tracing::warn!(
@@ -668,7 +667,6 @@ mod tests {
         assert_eq!(status.edition, "pro");
         assert_eq!(status.license_status, "active");
 
-        // Verify License Key is NEVER persisted to disk, only device credential
         let saved_json = fs::read_to_string(&path).unwrap();
         assert!(
             !saved_json.contains("test-key"),
@@ -753,12 +751,10 @@ mod tests {
             path,
         );
 
-        // 1. Activate Pro successfully
         let status = coordinator.activate("valid-key").await.unwrap();
         assert_eq!(status.edition, "pro");
         assert_eq!(status.license_status, "active");
 
-        // 2. Cloud now returns 403 (revoked / disabled)
         status_code.store(403, Ordering::SeqCst);
         let check_result = coordinator.check().await;
         assert!(check_result.is_err());
@@ -771,7 +767,6 @@ mod tests {
         assert!(error.contains("license_revoked"));
         assert!(error.contains("contact_support"));
 
-        // 3. Status must immediately downgrade to Community with revoked status
         let current_status = coordinator.status().unwrap();
         assert_eq!(current_status.edition, "community");
         assert_eq!(current_status.license_status, "revoked");
@@ -811,7 +806,6 @@ mod tests {
         let path = directory.path().join("license.json");
         let classifier = ClassifierHandle::test_default();
 
-        // Seed an existing Pro identity whose last success was 1 hour ago (< 24h grace)
         let now_ts = now();
         let initial_identity = PersistedIdentity {
             installation_id: Uuid::new_v4(),
@@ -822,7 +816,6 @@ mod tests {
             lease_valid_until: Some(now_ts + 86400),
         };
         fs::write(&path, serde_json::to_vec(&initial_identity).unwrap()).unwrap();
-        // Also prime the classifier mock state with Pro
         classifier
             .apply_entitlement(EntitlementLease {
                 edition: "pro".into(),
@@ -841,7 +834,6 @@ mod tests {
             path.clone(),
         );
 
-        // Check fails due to 500 error, but < 24h grace retains Pro lease
         let err = coordinator.check().await.unwrap_err();
         assert!(err.contains("Cloud device check failed (HTTP 500"));
         assert!(err.contains("gateway timeout"));
@@ -849,12 +841,10 @@ mod tests {
         assert_eq!(status.edition, "pro");
         assert_eq!(status.license_status, "active");
 
-        // Now set last_success_at to 25 hours ago (> 24h grace)
         let mut expired_identity = initial_identity;
         expired_identity.last_success_at = Some(now_ts - 25 * 3600);
         coordinator.save_identity(expired_identity).unwrap();
 
-        // Check fails again, now triggering Community downgrade
         let err = coordinator.check().await.unwrap_err();
         assert!(err.contains("Cloud device check failed (HTTP 500"));
         assert!(err.contains("gateway timeout"));
@@ -908,7 +898,6 @@ mod tests {
             path,
         ));
 
-        // Spawn 10 concurrent check tasks
         let mut handles = Vec::new();
         for _ in 0..10 {
             let coord = Arc::clone(&coordinator);

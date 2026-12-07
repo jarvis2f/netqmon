@@ -554,7 +554,10 @@ impl ClickHouseStorage {
             matched_active_flow = true;
             if attribution.protocol_confidence >= current.attribution.protocol_confidence {
                 let previous = current.attribution.clone();
-                crate::apply_late_protocol(current.attribution_mut(), attribution);
+                crate::apply_late_protocol_preserving_identity(
+                    current.attribution_mut(),
+                    attribution,
+                );
                 attribution_changed |= current.attribution != previous;
             }
         }
@@ -2938,9 +2941,6 @@ impl ClickHouseStorage {
                 .collect::<Vec<_>>()
                 .join(", ");
 
-            // Rebuild only complete buckets whose source period was touched by
-            // a new batch. This includes arbitrarily late data without scanning
-            // the entire retained history on every maintenance tick.
             self.execute_mutation(&format!(
                 "ALTER TABLE {target} DELETE WHERE gateway_id = '{gateway}'
                  AND timestamp IN ({bucket_list})"
@@ -3262,7 +3262,6 @@ impl StorageBackend for ClickHouseStorage {
     ) -> StorageResult<PersistDisposition> {
         let received_at = to_i64(received_at_ms);
 
-        // Check if duplicate batch exists.
         let dup_check = format!(
             "SELECT count() AS count FROM ingest_batches WHERE gateway_id = '{}' AND boot_id = '{}' AND sequence = {} FORMAT JSON",
             escape_sql(&batch.gateway_id),
@@ -3290,7 +3289,6 @@ impl StorageBackend for ClickHouseStorage {
             "received_at": received_at,
         });
 
-        // 1. Gateway record update
         let health = batch.health.as_ref();
         let agent_token_hash = self
             .gateway()?
@@ -3333,7 +3331,6 @@ impl StorageBackend for ClickHouseStorage {
         });
         self.insert_batch_rows(batch, "gateways", &[gw_update])?;
 
-        // 3. Batch insert into devices & device_addresses
         let mut device_rows = Vec::new();
         let mut address_rows = Vec::new();
         let mac_values = batch
@@ -3675,7 +3672,6 @@ impl StorageBackend for ClickHouseStorage {
         }
         self.insert_batch_rows(batch, "device_evidence", &evidence_rows)?;
 
-        // 4. Batch insert into dns_observations
         let mut dns_rows = Vec::new();
         for (i, obs) in batch.dns_observations.iter().enumerate() {
             let observed_at = to_i64(obs.observed_at_unix_ms);
@@ -3695,7 +3691,6 @@ impl StorageBackend for ClickHouseStorage {
         self.insert_batch_rows(batch, "dns_observations", &dns_rows)?;
         self.invalidate_dns_cache(batch);
 
-        // 5. Batch insert into traffic rollup minute tables
         let timestamp = to_i64(batch.sent_at) / MINUTE_MS * MINUTE_MS;
         let unknown = FlowAttribution::default();
         let mut total_rows = Vec::new();
@@ -3856,7 +3851,6 @@ impl StorageBackend for ClickHouseStorage {
             self.insert_batch_rows(batch, "traffic_rollup_dirty", &dirty_rows)?;
         }
 
-        // 6. BATCH insert flow_sessions (Task 18.3: No single-row synchronous insert!)
         let mut session_rows = Vec::new();
         let mut staged_active_flows = crate::stage_active_flows(&self.active_flows, batch);
         for (index, flow) in batch.flows.iter().enumerate() {
@@ -3976,9 +3970,6 @@ impl StorageBackend for ClickHouseStorage {
             self.insert_batch_rows(batch, "device_traffic_activity", &activity_rows)?;
         }
 
-        // Record acceptance last so a failed write can be replayed. Per-table
-        // insert tokens make those replays idempotent while their dedup windows
-        // retain the token.
         self.insert_batch_rows(batch, "ingest_batches", &[ingest_record])?;
         crate::commit_active_flows(&mut self.active_flows, batch, staged_active_flows);
 

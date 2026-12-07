@@ -37,7 +37,6 @@ async fn query_api_parity_against_frozen_sqlite_on_fixtures() {
             "{endpoint}",
         );
     }
-    // Exercise the SQLite session fields that enrich traffic rollups.
     let clients = ok(&traffic, &format!("/internal/clients?{window}")).await;
     assert_eq!(clients["data"][0]["last_traffic_seen"], DAY);
     let applications = ok(&traffic, &format!("/internal/applications?{window}")).await;
@@ -57,7 +56,6 @@ async fn query_api_parity_against_frozen_sqlite_on_fixtures() {
     assert_eq!(destinations["data"][0]["domain"], "fixture.example");
     assert_eq!(destinations["data"][0]["client_count"], 1);
     assert_eq!(destinations["data"][0]["application"], "fixture-app");
-    // Web dashboard uses the summary variant and the grouped chart variants.
     for endpoint in [
         format!("/internal/applications?summary=true&{window}"),
         format!("/internal/traffic?group_by=client&{window}"),
@@ -306,8 +304,6 @@ async fn pagination_stable_with_tie_breaker() {
 
 #[tokio::test]
 async fn windowed_session_scan_avoids_full_budget_for_100k_sessions() {
-    // 10k is used in the normal suite to keep ingestion time bounded; the sparse
-    // window still proves that rows outside the index range are not charged.
     let sessions = 10_000u32;
     let window_start = DAY + 20_000;
     let window_end = window_start + 100;
@@ -356,7 +352,6 @@ async fn unbounded_scan_still_returns_resource_422() {
         ..QueryLimits::default()
     })
     .unwrap();
-    // Diagnostics no longer performs a full session scan; verify 200 and summary shape.
     let (diag_status, diag_body) = get(&traffic, "/internal/settings/diagnostics").await;
     assert_eq!(diag_status, StatusCode::OK, "{diag_body}");
     assert_eq!(diag_body["data"]["session_records"], 64, "{diag_body}");
@@ -365,7 +360,6 @@ async fn unbounded_scan_still_returns_resource_422() {
         diag_body["data"]["recognition"]["traffic"]["total_flows"], 64,
         "{diag_body}"
     );
-    // Unbounded session sort still enforces row scan budget and returns 422.
     let (status, body) = get(&traffic, "/internal/flows?limit=1&sort=upload").await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(body.to_string().contains("rows"), "{body}");
@@ -554,8 +548,6 @@ async fn session_enrichment_matches_baseline_across_eviction_and_restart() {
             traffic
                 .backend
                 .maintain_retention(
-                    // Expire the older rows while the newest rows are still inside
-                    // the correction window in both hot eviction modes.
                     3 * DAY + 1,
                     TrafficRetention {
                         minute_days: 7,
@@ -630,8 +622,6 @@ async fn device_last_traffic_seen_comes_from_traffic_store() {
             dhcp: None,
         },
     ];
-    // Zero-byte Ended heartbeat at DAY + 5000 must not advance last_traffic_seen,
-    // whereas traffic at DAY + MINUTE advances it for device-one only.
     let mut b2 = batch(
         2,
         DAY + MINUTE,
@@ -716,7 +706,6 @@ async fn application_dedup_client_count_and_org_use_traffic_store() {
         1,
         HOUR,
         vec![
-            // Same device-one uses fixture-app over both tls and quic, plus device-two uses fixture-app.
             FlowDelta {
                 client_mac: mac_one.clone(),
                 ..flow(1, HOUR, 100)
@@ -731,7 +720,6 @@ async fn application_dedup_client_count_and_org_use_traffic_store() {
                 client_mac: mac_two.clone(),
                 ..flow(3, HOUR, 60)
             },
-            // Same device-one hits (unknown, quic) twice -> client_count must deduplicate to 1.
             FlowDelta {
                 client_mac: mac_one.clone(),
                 client_port: 10_012,
@@ -742,7 +730,6 @@ async fn application_dedup_client_count_and_org_use_traffic_store() {
                 client_port: 10_013,
                 ..flow(5, HOUR, 40)
             },
-            // Unidentified device -> client_count must be 0, persisted org preserved.
             FlowDelta {
                 client_ip: vec![10, 0, 0, 99],
                 client_mac: vec![],
@@ -839,7 +826,6 @@ async fn application_dedup_client_count_and_org_use_traffic_store() {
     assert_eq!(unid["client_count"], 0);
     assert_eq!(unid["organization_id"], "unidentified-org");
 
-    // Parity with SQLite (normalizing last_seen since Day tier intentionally nulls minute last_seen).
     let mut normalized_expected = expected;
     for row in normalized_expected["data"].as_array_mut().unwrap() {
         row["last_seen"] = Value::Null;
@@ -859,7 +845,6 @@ async fn application_dedup_client_count_and_org_use_traffic_store() {
 async fn organization_protocol_session_stats_use_traffic_store() {
     let mac_one = vec![2, 0, 0, 0, 0, 1];
     let mac_two = vec![2, 0, 0, 0, 0, 2];
-    // Session 1 sends two traffic deltas in two batches -> unique flows must be 1, last_seen = DAY + 500.
     let mut b1 = batch(
         1,
         DAY,
@@ -975,26 +960,22 @@ async fn destination_representative_fields_use_traffic_store() {
         1,
         DAY + 300,
         vec![
-            // Older session on 198.51.100.1 with older domain & older app.
             FlowDelta {
                 client_mac: mac_one.clone(),
                 client_port: 10_001,
                 ..flow(1, DAY + 100, 100)
             },
-            // Newer session from same device on 198.51.100.1 with newer domain and unknown app.
             FlowDelta {
                 client_mac: mac_one.clone(),
                 client_port: 10_002,
                 ..flow(1, DAY + 200, 80)
             },
-            // Newest session from second device on 198.51.100.1 with no domain and newer app.
             FlowDelta {
                 client_ip: vec![10, 0, 0, 3],
                 client_mac: mac_two.clone(),
                 client_port: 10_003,
                 ..flow(1, DAY + 300, 50)
             },
-            // Unidentified client on 198.51.100.2 with no domain and unknown app.
             FlowDelta {
                 client_ip: vec![10, 0, 0, 9],
                 client_mac: vec![],
@@ -1314,7 +1295,6 @@ async fn client_detail_and_related_use_traffic_store() {
     assert_eq!(app_rows[2]["application_id"], "unknown");
     assert_eq!(app_rows[2]["upload_bytes"], 40);
 
-    // PUT /internal/clients/1 keeps traffic store traffic metrics while updating control-plane metadata.
     let (status, updated) =
         put_json(&traffic, detail_uri, json!({ "name": "Renamed Laptop" })).await;
     assert_eq!(status, StatusCode::OK);
@@ -1510,7 +1490,6 @@ async fn flow_history_uses_traffic_store_with_paging() {
     assert_eq!(ok(&traffic, sort_uri).await, expected_sort);
     assert_eq!(ok(&traffic, path_uri).await, expected_path);
 
-    // Unified unknown vs protocol:<id> filter preserves raw business identifiers in flow items.
     let proto_flows = ok(&traffic, "/internal/flows?application=protocol:quic").await;
     assert_eq!(proto_flows["data"].as_array().unwrap().len(), 1);
     assert_eq!(proto_flows["data"][0]["application"], "unknown");

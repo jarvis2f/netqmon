@@ -45,7 +45,6 @@ def run_server(protocol: str, family: str, port: int):
                 break
 
 def run_client(protocol: str, host: str, port: int, count: int, payload_size: int):
-    # Detect address family from host
     is_ipv6 = ":" in host
     af = socket.AF_INET6 if is_ipv6 else socket.AF_INET
     payload = b"X" * payload_size
@@ -80,13 +79,11 @@ def main():
     parser = argparse.ArgumentParser(description="Transparent proxy test workload helper")
     subparsers = parser.add_subparsers(dest="mode", required=True)
 
-    # Server parser
     server_parser = subparsers.add_parser("server")
     server_parser.add_argument("--protocol", choices=["tcp", "udp"], required=True)
     server_parser.add_argument("--family", choices=["4", "6"], default="4")
     server_parser.add_argument("--port", type=int, required=True)
 
-    # Client parser
     client_parser = subparsers.add_parser("client")
     client_parser.add_argument("--protocol", choices=["tcp", "udp"], required=True)
     client_parser.add_argument("--host", required=True)

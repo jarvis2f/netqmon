@@ -588,7 +588,7 @@ mod tests {
     use crate::SqliteStorage;
     use rusqlite::params;
 
-    #[allow(clippy::too_many_lines)] // The fixture mirrors the full legacy control-plane schema.
+    #[allow(clippy::too_many_lines)]
     fn create_v1(path: &Path, orphan_address: bool) {
         let connection = Connection::open(path).unwrap();
         connection
@@ -917,7 +917,6 @@ mod tests {
         let source = directory.path().join("v1.db");
         create_v1(&source, false);
 
-        // V1 did not enforce this CHECK, so the source can hold a value the target schema rejects.
         let source_connection = Connection::open(&source).unwrap();
         source_connection
             .execute("UPDATE devices SET private_mac = 2 WHERE id = 7", [])

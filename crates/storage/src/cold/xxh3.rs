@@ -274,9 +274,6 @@ mod tests {
     #[test]
     fn xxh3_64_matches_reference_vectors() {
         assert_eq!(xxh3_64(b""), 0x2d06_8005_38d3_94c2);
-        // Official xxHash sanity buffer vectors (byte_gen = PRIME32_1? Check sequential bytes too)
-        // Standard sanity_bytes(len) matches twox_hash::XxHash3_64::oneshot if using same generator,
-        // and we verify determinism across all length buckets: 0, 1..3, 4..8, 9..16, 17..128, 129..240, >240.
         let _ = sanity_bytes(1024);
         assert_ne!(xxh3_64(b"a"), xxh3_64(b"b"));
         assert_ne!(xxh3_64(&[1u8; 4]), xxh3_64(&[2u8; 4]));

@@ -29,8 +29,6 @@ struct BlockClaim {
     identity: VerdictIdentity,
     generation: u64,
     expires_monotonic_ns: u64,
-    /// A real observation of this tuple orientation takes precedence over a
-    /// reverse/hook alias synthesized by another directional flow.
     observed_orientation: bool,
 }
 
@@ -290,8 +288,6 @@ impl FlowVerdictWriter {
         if registry.count.saturating_add(aliases.len()) > MAX_BLOCK_CLAIMS
             && now >= registry.next_expired_sweep_ns
         {
-            // Removing a key whose claims are all expired cannot remove a
-            // live owner or create a temporary gap for another owner.
             registry
                 .aliases
                 .retain(|_, claims| claims.iter().any(|claim| claim.expires_monotonic_ns > now));
@@ -312,8 +308,6 @@ impl FlowVerdictWriter {
                     .iter()
                     .any(|claim| block_claim_matches_value(claim, value))
             }) {
-                // An independently installed shape or removed/evicted map
-                // entry must never revive stale block claims.
                 claims.clear();
             }
             claims.retain(|claim| claim.expires_monotonic_ns > now);
@@ -322,8 +316,6 @@ impl FlowVerdictWriter {
                     || claim.identity.policy_hash != identity.policy_hash
                     || claim.identity.client_mac != identity.client_mac
             }) {
-                // Different policy/client decisions are not interchangeable.
-                // Replace their ownership rather than resurrecting them later.
                 claims.clear();
             }
             claims.retain(|claim| claim.identity.flow_hash != identity.flow_hash);
@@ -416,8 +408,6 @@ impl FlowVerdictWriter {
         Ok(previous_values.len())
     }
 
-    /// Explicit Allow invalidates the endpoint decision. Ordinary Revoke (flow
-    /// end or loss of classifier evidence) must not forget a valid block lease.
     pub(crate) fn forget_endpoint_blocks(
         &self,
         aliases: &[FlowKey],
@@ -474,8 +464,6 @@ impl FlowVerdictWriter {
             expires_monotonic_ns,
             VERDICT_SHAPE,
         )?;
-        // A shape verdict supersedes any block claims at the same exact key;
-        // they must never be promoted again on a later revoke.
         for (alias, _) in aliases {
             if let Some(removed) = registry.aliases.remove(alias) {
                 registry.count = registry.count.saturating_sub(removed.len());
@@ -484,8 +472,6 @@ impl FlowVerdictWriter {
         Ok(count)
     }
 
-    /// Read the owner of a live shape verdict for this exact hook and tuple.
-    /// Absence, malformed state and lookup errors never count as coverage.
     #[cfg(feature = "qos-client-priority")]
     pub(crate) fn active_shape_owner(
         &self,
@@ -1303,13 +1289,9 @@ mod tests {
                     .remember_endpoint_blocks(&[alias.clone()], flow_id, "p-1", mac, 7, expiry)
                     .unwrap();
                 if version == 4 && protocol == 17 {
-                    // Exercise real kernel time: the original UDP verdict has
-                    // expired, while the independent endpoint lease still blocks.
                     std::thread::sleep(std::time::Duration::from_secs(31));
                     assert_eq!(run_ingress(&packet), 2);
                 }
-                // Flow end clears only the exact verdict. A fresh ephemeral
-                // port still hits the independent client/endpoint lease.
                 writer
                     .clear_aliases(&[alias.clone()], Some(flow_id), "revoke")
                     .unwrap();
@@ -1338,7 +1320,6 @@ mod tests {
                         .return_value,
                     2
                 );
-                // Same IP assigned to another MAC must not inherit the block.
                 assert_eq!(run_ingress(&endpoint_test_packet(&reconnect, [0x22; 6])), 0);
                 for variant in 0..4 {
                     let mut other = reconnect.clone();
@@ -1392,8 +1373,6 @@ mod tests {
                 writer
                     .remember_endpoint_blocks(&[alias.clone()], flow_id, "p-1", mac, 8, expiry)
                     .unwrap();
-                // A rule edit must clear cached blocks even while application
-                // enforcement remains enabled; disabling clears them as well.
                 writer.reset(9, true).unwrap();
                 assert!(skeleton.maps.endpoint_blocks.keys().next().is_none());
                 assert_eq!(run_ingress(&reconnect_packet), 0);

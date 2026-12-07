@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Read-only SQLite projection for offline recognition replay (no auth/payload tables)."""
 import ipaddress
 import json
 import os
@@ -52,7 +51,6 @@ def export(database, output):
               'dns_count': connection.execute('SELECT count(*) FROM dns_observations').fetchone()[0]}
     connection.rollback()
     connection.close()
-    # Exclusive creation prevents accidental overwrite of any input or existing artifact.
     descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, 'w') as stream:
         json.dump(result, stream)

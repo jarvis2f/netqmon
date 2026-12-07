@@ -37,8 +37,6 @@ pub(crate) async fn agent_policy_stream(
         .max_message_size(netqmon_protocol::policy::POLICY_MAX_FRAME_BYTES)
         .max_frame_size(netqmon_protocol::policy::POLICY_MAX_FRAME_BYTES)
         .on_upgrade(move |mut socket| async move {
-            // Register only after the upgrade actually succeeded; a rejected or
-            // dropped handshake must not replace a live agent session.
             let session = match state.policy_hub.register(&identity.gateway_id) {
                 Ok(session) => session,
                 Err(error) => {
@@ -326,8 +324,6 @@ pub(crate) fn is_capacity_exhausted(error: &StorageError) -> bool {
     false
 }
 
-/// Maps ingestion failures into HTTP responses, turning traffic storage capacity
-/// backpressure into a retryable 503 without acknowledging unpersisted batches.
 pub(crate) fn telemetry_ingest_error_response(ingest_error: TelemetryIngestError) -> Response {
     match ingest_error {
         TelemetryIngestError::ClassifierUnavailable(classifier_error) => {
@@ -508,8 +504,6 @@ pub(crate) fn spawn_maintenance(
     })
 }
 
-/// Runs bounded DNS expiry batches. Returns `(deleted, complete)` where
-/// `complete` means a batch was not full and no known backlog remains.
 async fn run_dns_prune_round(
     state: CollectorState,
     budget: Duration,
@@ -519,9 +513,6 @@ async fn run_dns_prune_round(
     let mut deleted = 0usize;
     let mut attempted = 0usize;
     loop {
-        // Waiting for the lock must not extend the round indefinitely. Use the
-        // same round deadline for every acquisition; a batch already running
-        // under the lock is allowed to finish naturally.
         let retention_guard = match tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
             state.retention_lock.clone().lock_owned(),
@@ -554,8 +545,6 @@ async fn run_dns_prune_round(
                 }
             }
             Ok(Err(error)) if should_retry_maintenance_after_error(false, &error) => {
-                // Let writers make progress instead of holding the retention
-                // lock in a tight retry loop.
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
             Ok(Err(error)) => {
@@ -574,9 +563,6 @@ async fn run_dns_prune_round(
     }
 }
 
-/// Independent DNS expiry task. Keeps the SQLite DNS table near its live TTL
-/// working set instead of letting expired rows accumulate until the daily
-/// retention pass, which cannot keep up with the write rate.
 pub(crate) fn spawn_dns_expiry_maintenance(state: CollectorState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let batch_size = crate::dns_prune_batch_rows();
@@ -608,8 +594,6 @@ pub(crate) fn spawn_dns_expiry_maintenance(state: CollectorState) -> tokio::task
 
 pub(crate) fn schedule_retention_continuation(state: CollectorState, dns_only: bool) {
     tokio::spawn(async move {
-        // Any retention-policy update should be reflected promptly. The
-        // periodic DNS task also picks up a changed `dns_days` within a minute.
         let _ = run_dns_prune_round(
             state.clone(),
             Duration::from_secs(5),
@@ -646,10 +630,6 @@ pub(crate) fn should_retry_maintenance_after_error(retention: bool, error: &Stor
         )
 }
 
-/// Keeps a late-starting or restarted dynamically managed classifier visible
-/// without placing a health check on the ingestion path. The handle itself
-/// enforces the 1–30 second retry circuit; this task merely makes a probe when
-/// it becomes eligible and refreshes an existing entitlement after recovery.
 pub(crate) fn spawn_classifier_probe(
     classifier: ClassifierHandle,
     license: Arc<license::LicenseCoordinator>,

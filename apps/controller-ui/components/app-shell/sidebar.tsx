@@ -155,9 +155,7 @@ export function Sidebar({
     try {
       localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(next));
       window.dispatchEvent(new Event(SIDEBAR_CHANGE_EVENT));
-    } catch {
-      // ignore
-    }
+    } catch {}
   };
 
   const isExpanded = !collapsed || mobileOpen;
@@ -255,9 +253,7 @@ export function Sidebar({
 
   const sidebarContent = (
     <div className="flex h-full flex-col justify-between gap-5 overflow-y-auto overscroll-contain p-2.5">
-      {/* Top Branding and Navigation */}
       <div className="shrink-0">
-        {/* Top Header: Logo (Centered) */}
         {isExpanded ? (
           <div className="relative flex h-10 items-center justify-center mb-3">
             <Link
@@ -293,13 +289,11 @@ export function Sidebar({
           </div>
         )}
 
-        {/* Navigation List: all menu items with beUI active indicator */}
         <nav className="space-y-1" aria-label={t("mainNavigation")}>
           {NAV_ITEMS.map(renderNavItem)}
         </nav>
       </div>
 
-      {/* Bottom Section: System Status */}
       <div className="shrink-0 pt-2.5">
         {isExpanded ? (
           <section
@@ -333,7 +327,6 @@ export function Sidebar({
 
   return (
     <>
-      {/* Desktop Fixed Sidebar with Spring-animated width */}
       <motion.aside
         aria-label={t("primaryNavigationSidebar")}
         initial={false}
@@ -345,7 +338,6 @@ export function Sidebar({
         }
         className="relative hidden md:flex flex-col shrink-0 border-r border-border bg-surface select-none will-change-[width] z-20 h-screen sticky top-0 overflow-visible"
       >
-        {/* Subtle border collapse/expand button */}
         <motion.button
           onClick={toggleCollapsed}
           whileTap={reduce ? undefined : { scale: 0.9 }}
@@ -370,7 +362,6 @@ export function Sidebar({
         {sidebarContent}
       </motion.aside>
 
-      {/* Mobile Drawer with Backdrop and Spring Slide-in */}
       <AnimatePresence>
         {mobileOpen && (
           <>

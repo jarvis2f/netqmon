@@ -554,7 +554,6 @@ fn collect_rollup_groups(
             if (idx & 1023) == 0 {
                 check_deadline(deadline)?;
             }
-            // Check CounterOverflow across the whole hot window before predicates or budget exit.
             let fact = fact.map_err(|_| io::Error::other("hot aggregate: CounterOverflow"))?;
             if budget_exceeded || !filters.matches_fact(&fact) {
                 continue;
@@ -696,11 +695,6 @@ pub(super) fn execute_rollup(
     input: RustQueryInput<'_>,
     deadline: Instant,
 ) -> Result<Vec<RollupRow>, QueryError> {
-    // Charts return the complete group set; `plan.limit` is only the page
-    // bound validated by the caller. Bounding groups by it made any window
-    // with more distinct keys than one page fail with a budget error instead
-    // of aggregating them. Keep a fixed high-cardinality guard so a pathologically
-    // wide chart still fails explicitly rather than exhausting memory.
     const MAX_CHART_GROUPS: usize = 262_144;
     let groups = collect_rollup_groups(
         part_cache,

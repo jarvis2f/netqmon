@@ -78,7 +78,6 @@ async fn setup_creates_admin_and_blocks_duplicate() {
     let state = test_state();
     let router = internal_router(state);
 
-    // Initial setup succeeds.
     let response = router
         .clone()
         .oneshot(auth_setup_request("admin", "strongpassword12"))
@@ -92,12 +91,10 @@ async fn setup_creates_admin_and_blocks_duplicate() {
     assert_eq!(json["data"]["user"]["username"], "admin");
     assert!(json["data"]["expires_at"].as_u64().unwrap() > 0);
 
-    // Status now reports setup complete.
     let response = router.clone().oneshot(auth_status_request()).await.unwrap();
     let json = parse_json(response).await;
     assert_eq!(json["data"]["setup_required"], false);
 
-    // Duplicate setup is rejected with 409.
     let response = router
         .oneshot(auth_setup_request("admin2", "anotherpassword12"))
         .await
@@ -111,7 +108,6 @@ async fn setup_creates_admin_and_blocks_duplicate() {
 async fn setup_validates_credential_requirements() {
     let router = internal_router(test_state());
 
-    // Username too short.
     let response = router
         .clone()
         .oneshot(auth_setup_request("ab", "strongpassword12"))
@@ -121,7 +117,6 @@ async fn setup_validates_credential_requirements() {
     let json = parse_json(response).await;
     assert_eq!(json["error"]["code"], "invalid_credentials");
 
-    // Password too short.
     let response = router
         .oneshot(auth_setup_request("admin", "short"))
         .await
@@ -134,7 +129,6 @@ async fn login_with_valid_credentials_issues_session() {
     let state = test_state();
     let router = internal_router(state);
 
-    // Setup admin first.
     let response = router
         .clone()
         .oneshot(auth_setup_request("admin", "correcthorsebattery"))
@@ -142,7 +136,6 @@ async fn login_with_valid_credentials_issues_session() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
-    // Login with valid credentials.
     let response = router
         .clone()
         .oneshot(auth_login_request("admin", "correcthorsebattery"))
@@ -160,7 +153,6 @@ async fn login_with_invalid_credentials_returns_unauthorized() {
     let state = test_state();
     let router = internal_router(state);
 
-    // Setup admin first.
     let response = router
         .clone()
         .oneshot(auth_setup_request("admin", "correcthorsebattery"))
@@ -168,7 +160,6 @@ async fn login_with_invalid_credentials_returns_unauthorized() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
-    // Wrong password.
     let response = router
         .clone()
         .oneshot(auth_login_request("admin", "wrongpassword12"))
@@ -178,7 +169,6 @@ async fn login_with_invalid_credentials_returns_unauthorized() {
     let json = parse_json(response).await;
     assert_eq!(json["error"]["code"], "invalid_login");
 
-    // Non-existent user.
     let response = router
         .oneshot(auth_login_request("nonexistent", "somepassword12"))
         .await
@@ -191,7 +181,6 @@ async fn verify_with_valid_session_returns_user_info() {
     let state = test_state();
     let router = internal_router(state);
 
-    // Setup admin and extract token.
     let response = router
         .clone()
         .oneshot(auth_setup_request("admin", "correcthorsebattery"))
@@ -200,7 +189,6 @@ async fn verify_with_valid_session_returns_user_info() {
     let json = parse_json(response).await;
     let token = json["data"]["session_token"].as_str().unwrap().to_owned();
 
-    // Verify returns user info.
     let response = router
         .clone()
         .oneshot(auth_verify_request(&token))
@@ -212,7 +200,6 @@ async fn verify_with_valid_session_returns_user_info() {
     assert_eq!(json["data"]["user"]["username"], "admin");
     assert!(json["data"]["expires_at"].as_u64().unwrap() > 0);
 
-    // Verify with invalid token returns 401.
     let response = router
         .oneshot(auth_verify_request("invalid-token"))
         .await
@@ -225,7 +212,6 @@ async fn logout_invalidates_session() {
     let state = test_state();
     let router = internal_router(state);
 
-    // Setup admin and extract token.
     let response = router
         .clone()
         .oneshot(auth_setup_request("admin", "correcthorsebattery"))
@@ -234,7 +220,6 @@ async fn logout_invalidates_session() {
     let json = parse_json(response).await;
     let token = json["data"]["session_token"].as_str().unwrap().to_owned();
 
-    // Session is initially valid.
     let response = router
         .clone()
         .oneshot(auth_verify_request(&token))
@@ -242,7 +227,6 @@ async fn logout_invalidates_session() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
-    // Logout.
     let response = router
         .clone()
         .oneshot(auth_logout_request(&token))
@@ -250,7 +234,6 @@ async fn logout_invalidates_session() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
 
-    // Session is now invalid.
     let response = router.oneshot(auth_verify_request(&token)).await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
@@ -260,7 +243,6 @@ async fn settings_retention_endpoints_and_manual_run() {
     let state = test_state();
     let router = internal_router(state);
 
-    // 1. GET returns default retention
     let response = router
         .clone()
         .oneshot(
@@ -280,7 +262,6 @@ async fn settings_retention_endpoints_and_manual_run() {
     assert_eq!(json["data"]["hour_days"], 365);
     assert_eq!(json["data"]["day_days"], 0);
 
-    // 2. PUT with invalid minute_days: 0 returns 400
     let response = router
         .clone()
         .oneshot(
@@ -297,7 +278,6 @@ async fn settings_retention_endpoints_and_manual_run() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
-    // 3. PUT with valid policy updates and returns new policy
     let response = router
         .clone()
         .oneshot(
@@ -320,7 +300,6 @@ async fn settings_retention_endpoints_and_manual_run() {
     assert_eq!(json["data"]["hour_days"], 180);
     assert_eq!(json["data"]["day_days"], 730);
 
-    // 4. GET verifies persisted update
     let response = router
         .clone()
         .oneshot(
@@ -335,7 +314,6 @@ async fn settings_retention_endpoints_and_manual_run() {
     let json = parse_json(response).await;
     assert_eq!(json["data"]["flow_sessions_days"], 14);
 
-    // 5. POST manual retention run returns completed
     let response = router
         .clone()
         .oneshot(
@@ -740,7 +718,6 @@ async fn settings_license_endpoints() {
     let state = test_state();
     let router = internal_router(state);
 
-    // 1. GET /internal/settings/license initially returns valid status
     let response = router
         .clone()
         .oneshot(
@@ -757,7 +734,6 @@ async fn settings_license_endpoints() {
     assert_eq!(json["data"]["activated"], false);
     assert_eq!(json["data"]["edition"], "community");
 
-    // 2. POST with empty key returns BAD_REQUEST
     let response = router
         .clone()
         .oneshot(
@@ -774,7 +750,6 @@ async fn settings_license_endpoints() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
-    // 3. POST /internal/settings/license/check without activation returns bad gateway
     let response = router
         .oneshot(
             Request::builder()
@@ -1176,7 +1151,6 @@ async fn signature_sample_match_reclassifies_flow_without_dpi() {
         "raw payload bytes must never be persisted"
     );
 
-    // The next telemetry batch for the same flow attributes through the cache.
     let followup = TelemetryBatch {
         gateway_id: enrolled.gateway_id.clone(),
         boot_id: "sample-signature".into(),

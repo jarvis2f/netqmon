@@ -45,10 +45,6 @@ pub(crate) struct PolicyPreviewLimit {
     pub reason_code: Option<String>,
 }
 
-/// Translate the Preview evaluation into the exact verdict the FlowCommand
-/// executor should apply. An Allow clears an application Block, while a
-/// supported Limit still needs a Shape command so the Agent installs its HTB
-/// class tag for the same flow.
 pub(crate) fn flow_command_decision(
     evaluation: &PolicyPreviewResult,
 ) -> (Option<FlowVerdict>, Vec<String>) {
@@ -230,9 +226,6 @@ pub(crate) fn evaluate_preview(
     }
 }
 
-/// Return an expiry bounded by every selected policy's currently active UTC
-/// schedule window. `None` means the selected policies are missing, disabled,
-/// or outside their active schedule window.
 pub(crate) fn flow_verdict_expiry(
     frame: &PolicyWireFrame,
     policy_ids: &[String],

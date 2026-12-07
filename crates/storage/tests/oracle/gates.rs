@@ -1,9 +1,3 @@
-//! Executable Hard Gate evaluators (HG-1 through HG-9).
-//!
-//! Every check compares backend behavior against the independent `OracleModel`
-//! and emits structured `OracleMismatch` records containing fixture, dimension,
-//! expected value, actual value, and defect location hint.
-
 use netqmon_storage::PersistDisposition;
 
 use crate::fixtures::{
@@ -73,8 +67,6 @@ fn mismatch(
     }
 }
 
-/// HG-1 (Part A): Byte & packet global conservation across rollup tables & flow_sessions
-/// for short (<5m) ended flows in F1.
 #[must_use]
 pub fn check_hg1_short_flow_conservation<H: OracleHarness>() -> GateCheckReport {
     let scenario = f1_short_flows_and_zero_byte_lifecycle();
@@ -165,14 +157,10 @@ pub fn check_hg1_short_flow_conservation<H: OracleHarness>() -> GateCheckReport 
     }
 }
 
-/// HG-1 (Part B): Event-time window conservation on late batches (F4) and
-/// pre-checkpoint crash recovery conservation between rollups and flow_sessions (F5).
 #[must_use]
 pub fn check_hg1_late_window_and_crash_checkpoint<H: OracleHarness>() -> GateCheckReport {
     let mut mismatches = Vec::new();
 
-    // F4: batch seq=4 occurred at T0+3m (event time) but sent_at = T0+42m.
-    // Querying [T0, T0+10m) must find identical bytes in rollup and flow_sessions.
     let f4 = f4_out_of_order_late_duplicate_and_boot_restart();
     let (oracle_f4, harness_f4) = run_scenario::<H>(&f4);
     let win_from = BASE_ALIGNED_MS;
@@ -194,11 +182,9 @@ pub fn check_hg1_late_window_and_crash_checkpoint<H: OracleHarness>() -> GateChe
         ));
     }
 
-    // F5: Check immediately after crash restart (before seq=2) whether flow_sessions
-    // matches persisted rollups for an active flow <5m FLOW_CHECKPOINT_MS.
     let f5 = f5_crash_recovery_before_checkpoint();
     let mut pre_crash_events = f5.events.clone();
-    pre_crash_events.truncate(2); // IngestBatch(b1) + SimulateCrashRestart
+    pre_crash_events.truncate(2);
     let pre_crash = OracleScenario {
         events: pre_crash_events,
         ..f5.clone()
@@ -218,7 +204,6 @@ pub fn check_hg1_late_window_and_crash_checkpoint<H: OracleHarness>() -> GateChe
         ));
     }
 
-    // Also verify post-restart continuation (full F5) keeps total continuous = 15,000.
     let (oracle_f5_full, harness_f5_full) = run_scenario::<H>(&f5);
     let exp_full = oracle_f5_full.total_counters().total_bytes() as i128;
     let sess_full = harness_f5_full.sum_flow_sessions().total_bytes();
@@ -249,7 +234,6 @@ pub fn check_hg1_late_window_and_crash_checkpoint<H: OracleHarness>() -> GateChe
     }
 }
 
-/// HG-2: Zero-byte lifecycle control messages & unique flow count semantics (F1 & F2).
 #[must_use]
 pub fn check_hg2_zero_byte_and_flow_count<H: OracleHarness>() -> GateCheckReport {
     let scenario = f1_short_flows_and_zero_byte_lifecycle();
@@ -257,7 +241,6 @@ pub fn check_hg2_zero_byte_and_flow_count<H: OracleHarness>() -> GateCheckReport
     let expected = oracle.total_counters();
     let mut mismatches = Vec::new();
 
-    // F1 injects 250 zero-byte Ended control deltas on top of 1,000 non-zero flows (1,250 raw deltas).
     let actual_total = harness.sum_table("traffic_total_minute");
     if actual_total.flow_count != i128::try_from(expected.unique_flows).unwrap() {
         mismatches.push(mismatch(
@@ -274,11 +257,10 @@ pub fn check_hg2_zero_byte_and_flow_count<H: OracleHarness>() -> GateCheckReport
         ));
     }
 
-    // Also check F2: 1 unique long flow sending 95 deltas across 95 minutes.
     let f2 = f2_long_flow_across_correction_window();
     let (oracle_f2, harness_f2) = run_scenario::<H>(&f2);
     let exp_f2 = oracle_f2.total_counters();
-    let act_f2 = harness_f2.session_count_for_gate();
+    let act_f2 = harness_f2.unique_session_count_for_gate();
     if act_f2 != i128::try_from(exp_f2.unique_flows).unwrap() {
         mismatches.push(mismatch(
             "HG-2",
@@ -311,8 +293,6 @@ pub fn check_hg2_zero_byte_and_flow_count<H: OracleHarness>() -> GateCheckReport
     }
 }
 
-/// HG-3 (Part A): Batch idempotency deduplication `(gateway_id, boot_id, sequence)` +
-/// out-of-order delivery + boot_id restart sequence reset (F4).
 #[must_use]
 pub fn check_hg3_dedup_ooo_and_boot_restart<H: OracleHarness>() -> GateCheckReport {
     let scenario = f4_out_of_order_late_duplicate_and_boot_restart();
@@ -366,7 +346,6 @@ pub fn check_hg3_dedup_ooo_and_boot_restart<H: OracleHarness>() -> GateCheckRepo
     }
 }
 
-/// HG-3 (Part B): Replay after retention expires `ingest_batches` (> minute_days).
 #[must_use]
 pub fn check_hg3_post_retention_replay_dedup<H: OracleHarness>() -> GateCheckReport {
     let mut scenario = f4_out_of_order_late_duplicate_and_boot_restart();
@@ -470,7 +449,6 @@ pub fn check_hg3_post_retention_replay_dedup<H: OracleHarness>() -> GateCheckRep
     }
 }
 
-/// HG-4: High-rate 5-tuple port reuse must produce 3 isolated sessions with zero cross-contamination (F3).
 #[must_use]
 pub fn check_hg4_five_tuple_reuse<H: OracleHarness>() -> GateCheckReport {
     let scenario = f3_high_rate_five_tuple_port_reuse();
@@ -526,11 +504,9 @@ pub fn check_hg4_five_tuple_reuse<H: OracleHarness>() -> GateCheckReport {
     }
 }
 
-/// HG-5 (Part A): Progressive + 3x idempotent reclassification within correction window (F9 Part A).
 #[must_use]
 pub fn check_hg5_idempotent_reclassify<H: OracleHarness>() -> GateCheckReport {
     let f9 = f9_late_evidence_and_cross_retention_transfer();
-    // Run only Part A events (recent flow + its 5 reclassifications)
     let part_a = OracleScenario {
         id: "F9-A",
         name: "F9_part_a_progressive_idempotent_reclassify",
@@ -590,13 +566,10 @@ pub fn check_hg5_idempotent_reclassify<H: OracleHarness>() -> GateCheckReport {
     }
 }
 
-/// HG-5 (Part B): Long flow >30m correction window truncation (F2) and cross-retention
-/// minute-expired / hour-existing ghost rollback in `attribution::transfer` (F9 Part B).
 #[must_use]
 pub fn check_hg5_long_flow_and_cross_retention_transfer<H: OracleHarness>() -> GateCheckReport {
     let mut mismatches = Vec::new();
 
-    // F2: 95-minute flow reclassified at minute 45; minutes 0..14 expired 30m window.
     let f2 = f2_long_flow_across_correction_window();
     let (oracle_f2, harness_f2) = run_scenario::<H>(&f2);
     let exp_f2 = oracle_f2.bytes_by_application();
@@ -614,7 +587,6 @@ pub fn check_hg5_long_flow_and_cross_retention_transfer<H: OracleHarness>() -> G
         ));
     }
 
-    // F9 Part B: evidence corrects an already retained hour bucket.
     let f9 = f9_late_evidence_and_cross_retention_transfer();
     let (oracle_f9, harness_f9) = run_scenario::<H>(&f9);
     let table = "traffic_application_hour";
@@ -665,7 +637,6 @@ pub fn check_hg5_long_flow_and_cross_retention_transfer<H: OracleHarness>() -> G
     }
 }
 
-/// HG-6 (Part A): SQLite minute -> hour -> day rollup conservation before retention (F2).
 #[must_use]
 pub fn check_hg6_sqlite_tier_rollup_conservation<H: OracleHarness>() -> GateCheckReport {
     let f2 = f2_long_flow_across_correction_window();
@@ -766,8 +737,6 @@ pub fn check_hg6_sqlite_tier_rollup_conservation<H: OracleHarness>() -> GateChec
     }
 }
 
-/// HG-6 (Part B): Historical readability via `SqliteStorage::query_total_traffic` after
-/// minute tier expires while hour/day tiers remain intact.
 #[must_use]
 pub fn check_hg6_historical_read_after_minute_retention<H: OracleHarness>() -> GateCheckReport {
     let f9 = f9_late_evidence_and_cross_retention_transfer();
@@ -786,7 +755,6 @@ pub fn check_hg6_historical_read_after_minute_retention<H: OracleHarness>() -> G
             .to_owned();
     if H::EXCLUSIVE_TIERS {
         let expected = oracle.event_time_bytes_in_window(win_from, win_to);
-        // The recent control flow is the only contribution expected in minute.
         let minute = harness.sum_table("traffic_total_minute").total_bytes();
         let expected_minute = oracle.total_counters().total_bytes() as i128 - expected as i128;
         summary = format!(
@@ -827,8 +795,6 @@ pub fn check_hg6_historical_read_after_minute_retention<H: OracleHarness>() -> G
     }
 }
 
-/// HG-6 (Part C): Rust columnar routing across HotMinute, ColdMinute, Hour, and Day
-/// tiers plus 5-minute `chart_bucket_ms` alignment and transition clipping (F2+F9+4-tier).
 #[must_use]
 pub fn check_hg6_rust_parquet_1m_5m_1h_1d_routing<H: OracleHarness>() -> GateCheckReport {
     let mut mismatches = Vec::new();
@@ -837,7 +803,6 @@ pub fn check_hg6_rust_parquet_1m_5m_1h_1d_routing<H: OracleHarness>() -> GateChe
     let hour_ms = i32::try_from(HOUR_MS).unwrap();
     let day_ms = i32::try_from(DAY_MS).unwrap();
 
-    // 1) F2: 95m flow routes through 19x 5m buckets -> 2x 1h buckets -> 1x 1d bucket.
     let f2 = f2_long_flow_across_correction_window();
     let (oracle_f2, mut harness_f2) = run_scenario::<H>(&f2);
     let exp_f2 = oracle_f2.total_counters().total_bytes() as i128;
@@ -925,7 +890,6 @@ pub fn check_hg6_rust_parquet_1m_5m_1h_1d_routing<H: OracleHarness>() -> GateChe
         ));
     }
 
-    // 2) F9: mixed Hour + Minute routing across 2-day-old and recent buckets.
     let f9 = f9_late_evidence_and_cross_retention_transfer();
     let (oracle_f9, harness_f9) = run_scenario::<H>(&f9);
     let exp_f9 = oracle_f9.total_counters().total_bytes() as i128;
@@ -953,8 +917,6 @@ pub fn check_hg6_rust_parquet_1m_5m_1h_1d_routing<H: OracleHarness>() -> GateChe
         ));
     }
 
-    // 3) 4-tier scenario: Day + Hour + ColdMinute (Parquet) + HotMinute (HotAggregator)
-    // with 5m chart alignment and Hour->Minute transition clipping.
     let t0 = BASE_ALIGNED_MS;
     let hot_from = t0 + 3 * DAY_MS - 2 * HOUR_MS;
     let four_tier_points = [
@@ -1022,7 +984,6 @@ pub fn check_hg6_rust_parquet_1m_5m_1h_1d_routing<H: OracleHarness>() -> GateChe
     let (oracle_4t, harness_4t) = run_scenario::<H>(&four_tier_scenario);
     let exp_4t = oracle_4t.total_counters().total_bytes() as i128;
 
-    // ColdMinute only: [hot_from - 10m, hot_from) -> selected_parts > 0, 2x 5m buckets.
     let cold_min =
         harness_4t.observe_tier_routing(hot_from - 10 * MINUTE_MS, hot_from, five_min, None);
     let cold_pairs: Vec<(i64, i128)> = cold_min
@@ -1060,7 +1021,6 @@ pub fn check_hg6_rust_parquet_1m_5m_1h_1d_routing<H: OracleHarness>() -> GateChe
         ));
     }
 
-    // HotMinute only: [hot_from, hot_from + 10m) -> selected_parts == 0, 2x 5m buckets.
     let hot_min =
         harness_4t.observe_tier_routing(hot_from, hot_from + 10 * MINUTE_MS, five_min, None);
     let hot_pairs: Vec<(i64, i128)> = hot_min
@@ -1095,7 +1055,6 @@ pub fn check_hg6_rust_parquet_1m_5m_1h_1d_routing<H: OracleHarness>() -> GateChe
         ));
     }
 
-    // ColdMinute + HotMinute seam: [hot_from - 5m, hot_from + 5m).
     let seam = harness_4t.observe_tier_routing(
         hot_from - 5 * MINUTE_MS,
         hot_from + 5 * MINUTE_MS,
@@ -1129,7 +1088,6 @@ pub fn check_hg6_rust_parquet_1m_5m_1h_1d_routing<H: OracleHarness>() -> GateChe
         ));
     }
 
-    // Hour -> ColdMinute transition clip: Minute point cannot cross backward below minute_from.
     let minute_from = i64::try_from(t0 + 2 * DAY_MS).unwrap();
     let clip = harness_4t.observe_tier_routing(
         t0 + 2 * DAY_MS - HOUR_MS,
@@ -1153,7 +1111,6 @@ pub fn check_hg6_rust_parquet_1m_5m_1h_1d_routing<H: OracleHarness>() -> GateChe
         ));
     }
 
-    // Full 4-zone span across Day + Hour + ColdMinute + HotMinute.
     let full_4t = harness_4t.observe_tier_routing(t0, hot_from + 10 * MINUTE_MS, five_min, None);
     let full_4t_bytes: i128 = full_4t.points.iter().map(|p| p.total_bytes()).sum();
     let exp_routed = vec![
@@ -1199,16 +1156,12 @@ pub fn check_hg6_rust_parquet_1m_5m_1h_1d_routing<H: OracleHarness>() -> GateChe
     }
 }
 
-/// HG-7: Storage half-open time boundary `[from, to)` semantics (F1).
-/// Note: Collector HTTP single-sided `from.zip(to)` bug is in `crates/collector/src/query_api.rs`
-/// and noted separately as Collector/P05 scope.
 #[must_use]
 pub fn check_hg7_storage_half_open_boundaries<H: OracleHarness>() -> GateCheckReport {
     let scenario = f1_short_flows_and_zero_byte_lifecycle();
     let (oracle, harness) = run_scenario::<H>(&scenario);
     let mut mismatches = Vec::new();
 
-    // Exact [T0, T0+2m) must include minutes 0 and 1, exclude minute 2.
     let from = BASE_ALIGNED_MS;
     let to = BASE_ALIGNED_MS + 2 * MINUTE_MS;
     let exp = oracle.tier_bucket_bounds(from, to, MINUTE_MS, true);
@@ -1225,7 +1178,6 @@ pub fn check_hg7_storage_half_open_boundaries<H: OracleHarness>() -> GateCheckRe
         ));
     }
 
-    // Empty/degenerate [T0, T0) must return empty.
     let deg = harness.total_traffic_bytes(from, from);
     if !deg.is_empty() {
         mismatches.push(mismatch(
@@ -1253,8 +1205,6 @@ pub fn check_hg7_storage_half_open_boundaries<H: OracleHarness>() -> GateCheckRe
     }
 }
 
-/// HG-7 (Part B): Half-open `[from, to)` uniformity across the Destination, Geo,
-/// Traffic, and Insight query entry points (F1 + F8).
 #[must_use]
 pub fn check_hg7_collector_http_query_window_uniformity<H: OracleHarness>() -> GateCheckReport {
     let f1 = f1_short_flows_and_zero_byte_lifecycle();
@@ -1345,8 +1295,6 @@ pub fn check_hg7_collector_http_query_window_uniformity<H: OracleHarness>() -> G
         }
     }
 
-    // Sub-minute overlapping window [T0+30s, T0+90s): minute rollups/insights expand
-    // uniformly to overlapping minute buckets [T0, T0+2m), while session scan respects [from, to).
     let sub_from = t0 + 30_000;
     let sub_to = t0 + 90_000;
     let sub = harness_f1.observe_endpoint_windows(sub_from, sub_to, true);
@@ -1379,7 +1327,6 @@ pub fn check_hg7_collector_http_query_window_uniformity<H: OracleHarness>() -> G
         ));
     }
 
-    // Empty [T0, T0) and reversed [T0+2m, T0) must return empty / rejected cleanly.
     let empty = harness_f1.observe_endpoint_windows(t0, t0, true);
     if empty.destination_bytes != 0
         || empty.destination_total_groups != 0
@@ -1422,7 +1369,6 @@ pub fn check_hg7_collector_http_query_window_uniformity<H: OracleHarness>() -> G
         ));
     }
 
-    // Scope isolation uniformity on F8 (Internet vs All).
     let f8 = f8_ipv6_multi_addr_and_internal_scope();
     let (oracle_f8, harness_f8) = run_scenario::<H>(&f8);
     let exp_inet = *oracle_f8
@@ -1485,8 +1431,6 @@ pub fn check_hg7_collector_http_query_window_uniformity<H: OracleHarness>() -> G
     }
 }
 
-/// HG-8 (Part A): IPv6 multi-address collapse + Internal/Internet scope isolation +
-/// identified + unidentified (`device_id=0`) byte closure (F8).
 #[must_use]
 pub fn check_hg8_device_ipv6_and_scope_closure<H: OracleHarness>() -> GateCheckReport {
     let scenario = f8_ipv6_multi_addr_and_internal_scope();
@@ -1554,22 +1498,17 @@ pub fn check_hg8_device_ipv6_and_scope_closure<H: OracleHarness>() -> GateCheckR
     }
 }
 
-/// HG-8 (Part B): Orthogonal `unknown` vs `protocol:<id>` consistency across
-/// `traffic_application_minute`, `traffic_scope_minute`, `flow_sessions`, and `unknown_ratio` (F7).
 #[must_use]
 pub fn check_hg8_unknown_vs_protocol_orthogonality<H: OracleHarness>() -> GateCheckReport {
     let scenario = f7_unknown_vs_protocol_orthogonal();
     let (oracle, harness) = run_scenario::<H>(&scenario);
     let mut mismatches = Vec::new();
 
-    // Group (a): youtube+quic (60kB), (b): unknown+tls (30kB), (c): unknown+unknown (10kB).
     let app_min = harness.bytes_by_application("traffic_application_minute", None);
     let scope_min = harness.bytes_by_application("traffic_scope_minute", None);
     let app_unknown_bytes = *app_min.get("unknown").unwrap_or(&0);
     let scope_unknown_bytes = *scope_min.get("unknown").unwrap_or(&0);
 
-    // Contract: traffic_application_minute, traffic_scope_minute, flow_sessions, and unknown_ratio
-    // must use one consistent orthogonal definition of `unknown` vs `protocol:<id>`.
     if app_unknown_bytes != scope_unknown_bytes {
         mismatches.push(mismatch(
             "HG-8",
@@ -1583,7 +1522,6 @@ pub fn check_hg8_unknown_vs_protocol_orthogonality<H: OracleHarness>() -> GateCh
         ));
     }
 
-    // Also verify F6 shared CDN domain & destination isolation while we check dimension orthogonality.
     let f6 = f6_shared_cdn_ip_multi_domain();
     let (oracle_f6, harness_f6) = run_scenario::<H>(&f6);
     let exp_dom = oracle_f6.bytes_by_domain();
@@ -1615,7 +1553,6 @@ pub fn check_hg8_unknown_vs_protocol_orthogonality<H: OracleHarness>() -> GateCh
         }
     }
 
-    // Check unknown_ratio against pure unknown (1/3 of flows) vs app-unknown (2/3 of flows).
     let diag_unknown_ratio = harness.unknown_ratio(BASE_ALIGNED_MS);
     let app_table_unknown_ratio =
         app_unknown_bytes as f64 / oracle.total_counters().total_bytes() as f64;
@@ -1645,9 +1582,6 @@ pub fn check_hg8_unknown_vs_protocol_orthogonality<H: OracleHarness>() -> GateCh
     }
 }
 
-/// Pure gate judgment shared by individual gate tests and `known_defect_snapshot_is_unchanged`.
-///
-/// Returns `Ok(())` when the gate passed with zero mismatches, or `Err(diagnostic)` on failure.
 pub fn judge_gate_report(report: &GateCheckReport) -> Result<(), String> {
     if !report.mismatches.is_empty() {
         let details = report
@@ -1670,7 +1604,6 @@ pub fn judge_gate_report(report: &GateCheckReport) -> Result<(), String> {
     Ok(())
 }
 
-/// Evaluate all backend gates for the summary table.
 #[must_use]
 pub fn evaluate_all_gates<H: OracleHarness>(parity: GateCheckReport) -> Vec<GateCheckReport> {
     vec![

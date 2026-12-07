@@ -60,7 +60,6 @@ const DNS_RECENT_LOOKUP_CHUNK_SIZE: usize = 249;
 #[derive(Debug)]
 pub struct SqliteStorage {
     connection: Connection,
-    // Shared by ingest and idle maintenance on this writer connection.
     pub(crate) endpoint_cleanup_last_run: Option<Instant>,
 }
 
@@ -523,8 +522,6 @@ impl SqliteStorage {
         if metadata_new && cleanup.is_some() {
             self.endpoint_cleanup_last_run = cleanup;
         }
-        // A retry that repairs missing metadata is the first successful ingest
-        // from the Collector's perspective. Run its post-accept effects once.
         Ok(if metadata_new {
             PersistDisposition::Accepted
         } else {
@@ -570,12 +567,8 @@ impl SqliteStorage {
         max_rows: usize,
     ) -> rusqlite::Result<(usize, bool)> {
         let now = to_i64(now_ms);
-        // With both paths enabled each needs at least one row of budget;
-        // otherwise a TTL-heavy workload could starve the age sweep forever.
         let max_rows = max_rows.max(if dns_days == 0 { 1 } else { 2 });
         let limit = i64::try_from(max_rows).unwrap_or(i64::MAX);
-        // Reserve half of a shared batch for the age sweep so a large TTL
-        // backlog can never block retention forever (and vice versa).
         let ttl_limit = if dns_days == 0 {
             limit
         } else {
@@ -602,9 +595,6 @@ impl SqliteStorage {
             )?
         };
         let total = ttl_deleted + age_deleted;
-        // A path is exhausted only when it deleted fewer rows than its own
-        // share. Comparing the total against `max_rows` would report a full
-        // TTL half-batch as complete and stall the backlog at half the budget.
         let ttl_complete = (ttl_deleted as i64) < ttl_limit;
         let age_complete = dns_days == 0 || (age_deleted as i64) < age_limit;
         Ok((total, ttl_complete && age_complete))
@@ -807,9 +797,6 @@ impl SqliteStorage {
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        // Keep the independent checkpoint connection responsive to an active
-        // writer. A busy checkpoint is reported to the caller and can retry on
-        // the next maintenance pass.
         connection.busy_timeout(Duration::from_millis(50))?;
         let started = std::time::Instant::now();
         let (busy, log_frames, checkpointed_frames) =

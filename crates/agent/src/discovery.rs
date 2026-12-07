@@ -11,8 +11,6 @@ use crate::discovery_event::DiscoveryEvent;
 const DEDUP_TTL: Duration = Duration::from_secs(1);
 const DEDUP_CAPACITY: usize = 16_384;
 const HTTP_PORT: u16 = 80;
-/// HTTP requests repeat many times per page load; one User-Agent observation
-/// per minute per (device, value) is enough for device fingerprints.
 const HTTP_USER_AGENT_DEDUP_TTL: Duration = Duration::from_secs(60);
 const HTTP_USER_AGENT_DEDUP_CAPACITY: usize = 4_096;
 
@@ -78,7 +76,6 @@ impl DiscoveryProcessor {
         observed_at: u64,
         now: Instant,
     ) -> Result<Vec<DeviceDiscoveryObservation>, String> {
-        // Count captures, including repeated truncated captures. Never parse partial data.
         if event.truncated {
             self.counters.discovery_truncated += 1;
             return Ok(Vec::new());
@@ -104,7 +101,6 @@ impl DiscoveryProcessor {
             self.counters.discovery_duplicate += 1;
             return Ok(Vec::new());
         }
-        // Bound memory even if a source floods us with unique discovery packets.
         if self.recent.len() >= DEDUP_CAPACITY {
             let (_, oldest) = self.expiry.pop_front().unwrap();
             self.recent.remove(&oldest);
@@ -571,7 +567,6 @@ mod tests {
         let mut processor = DiscoveryProcessor::default();
         for length in [577, 1025, 2048, 2049, 3000] {
             let payload = mdns_payload(length);
-            // The complete wire message is valid, even when the capture cuts its TXT RR.
             assert_eq!(
                 parse(&event(5353, 5353, payload.clone()), 1).unwrap().len(),
                 1
@@ -600,7 +595,6 @@ mod tests {
         let now = Instant::now();
         let ingress = captured_bytes(5353, 5353, &mdns_payload(1025));
         let mut egress = ingress.clone();
-        // Timestamp, interface and packet length must not affect the identity.
         egress[..16].fill(42);
         assert_eq!(processor.process(&ingress, 1, now).unwrap().len(), 1);
         assert!(
@@ -629,7 +623,6 @@ mod tests {
         for offset in [20, 36, 42, 44, 60] {
             let mut changed = bytes.clone();
             changed[offset] ^= 1;
-            // Payload change may fail parsing, but must still bypass deduplication.
             let _ = processor.process(&changed, 1, now);
         }
         assert_eq!(processor.counters.discovery_duplicate, 0);

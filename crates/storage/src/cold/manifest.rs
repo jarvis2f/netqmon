@@ -598,9 +598,6 @@ pub(crate) struct ColdManifestStore<S> {
     dir: PathBuf,
     verified_cache: Mutex<VerifiedFileCache>,
     manifest_cache: Mutex<Option<(FileIdentity, Arc<ColdManifest<S>>)>>,
-    // Cheap in-process check for the newest published generation. The traffic
-    // store has a single writer, so this cannot miss an external commit.
-    // `UNKNOWN_GENERATION` disables fast cache hits until a pin heals it.
     generation_hint: AtomicU64,
     #[cfg(test)]
     fail_directory_sync: AtomicBool,
@@ -630,17 +627,12 @@ impl<S: ColdState> ColdManifestStore<S> {
         Ok((store, manifest))
     }
 
-    /// Newest published generation without touching the archive directory.
-    /// `None` means the hint is unknown (for example after a failed directory
-    /// sync) and callers must pin the manifest.
     #[must_use]
     pub(crate) fn generation_hint(&self) -> Option<u64> {
         let value = self.generation_hint.load(Ordering::Acquire);
         (value != UNKNOWN_GENERATION).then_some(value)
     }
 
-    /// Heal an unknown hint after a successful manifest pin. A known or newer
-    /// hint is never regressed.
     pub(crate) fn refresh_generation_hint(&self, generation: u64) {
         let _ = self.generation_hint.compare_exchange(
             UNKNOWN_GENERATION,
@@ -678,8 +670,6 @@ impl<S: ColdState> ColdManifestStore<S> {
         File::open(&self.dir)?.sync_all()?;
         let inventory = Inventory::read(&self.dir, S::kind())?;
 
-        // Read all manifests to determine referenced files and fail-closed on
-        // corrupt/missing latest manifest or entries.
         let mut referenced_files = HashSet::new();
         let mut latest_manifest: Option<ColdManifest<S>> = None;
         let latest_gen = inventory.manifests.last_key_value().map(|(&g, _)| g);
@@ -696,8 +686,6 @@ impl<S: ColdState> ColdManifestStore<S> {
             }
         }
 
-        // Startup always starts with an empty VerifiedFileCache: verify every part
-        // and sidecar in the latest manifest with full SHA-256 + sidecar validation.
         if let Some(manifest) = &latest_manifest {
             let mut cache = self.verified_cache.lock().expect("verified cache poisoned");
             for entry in &manifest.entries {
@@ -706,7 +694,6 @@ impl<S: ColdState> ColdManifestStore<S> {
             }
         }
 
-        // Remove all `.tmp` files and unreferenced orphan parts/sidecars.
         let mut removed_any = false;
         for temp in inventory.temp_files {
             match fs::remove_file(temp) {
@@ -744,10 +731,6 @@ impl<S: ColdState> ColdManifestStore<S> {
     pub(crate) fn pin_for_query(&self) -> io::Result<Option<ColdQuerySnapshot<S>>> {
         let lock = open_lock(&self.dir.join(S::kind().lock_name()))?;
         FileExt::lock_shared(&lock)?;
-        // The single in-process writer publishes the newest generation hint.
-        // Opening that manifest directly avoids enumerating the archive
-        // directory on every query. Missing/unknown hints fall back to the
-        // authoritative inventory scan.
         if let Some(generation) = self.generation_hint() {
             let path = self.dir.join(format!("manifest-{generation}.json"));
             if let Ok(pin) = File::open(&path)
@@ -797,8 +780,6 @@ impl<S: ColdState> ColdManifestStore<S> {
             return Ok(Arc::clone(manifest));
         }
         let manifest = Arc::new(read_manifest(generation, file)?);
-        // Cache the parsed data only. Each snapshot must pin its own file so
-        // retaining this entry cannot block compaction or reclaim.
         *cache = Some((identity, Arc::clone(&manifest)));
         Ok(manifest)
     }
@@ -933,9 +914,6 @@ impl<S: ColdState> ColdManifestStore<S> {
         writer.flush()?;
         temp.sync_all()?;
         fs::rename(temp_path, self.dir.join(final_name))?;
-        // The rename already makes the generation visible to readers. If the
-        // directory sync fails, do not leave an older fast-hit hint behind;
-        // mark it unknown so queries pin the visible manifest instead.
         if let Err(error) = self.sync_directory(&directory) {
             self.generation_hint
                 .store(UNKNOWN_GENERATION, Ordering::Release);
@@ -1015,7 +993,6 @@ impl<S: ColdState> ColdManifestStore<S> {
         for path in retired_manifests {
             fs::remove_file(path)?;
         }
-        // Phase 1 sync ensures no manifest can ever point to a deleted part/sidecar.
         directory.sync_all()?;
         for filename in retired_files {
             if !kept_files.contains(&filename) {

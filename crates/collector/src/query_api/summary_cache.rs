@@ -1,5 +1,3 @@
-//! Small, generation-invalidated cache for expensive grouped summary pages.
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -90,9 +88,6 @@ impl SummaryPageCache {
     }
 
     pub(crate) fn invalidate(&self) {
-        // Generation keys make old pages unreachable immediately. Let the
-        // bounded two-second cache reclaim them without doing cache-wide work
-        // on the ingestion path.
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 }

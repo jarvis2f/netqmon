@@ -8,19 +8,13 @@ pub(super) struct Projection {
     pub(super) sessions_by_last_seen: BTreeMap<LastSeenKey, FlowSessionKey>,
     pub(super) device_last_traffic_seen: HashMap<DeviceId, u64>,
     pub(super) sessions_by_remote_ip: HashMap<IpAddr, Vec<FlowSessionKey>>,
-    /// Only un-ended sessions with a policy flow. Maintained on insertion,
-    /// end, eviction, and rebuild; never read via an O(N) session scan.
     pub(super) sessions_by_policy_flow: HashMap<PolicyLifecycleKey, FlowSessionKey>,
     pub(super) summaries: SessionSummaries,
     pub(super) has_archived_sessions: bool,
     pub(super) uncheckpointed_session_recalls: bool,
     pub(super) evidence_count: u64,
-    /// Legacy zero-traffic lifecycle events that matched zero or several
-    /// candidates and were dropped rather than guessing a session.
     pub(super) ambiguous_legacy_lifecycle_dropped: u64,
-    /// Hard cap, overridable in tests.
     pub(super) max_sessions: usize,
-    /// Stale-open grace, overridable in tests.
     pub(super) stale_open_grace_ms: u64,
 }
 
@@ -49,7 +43,6 @@ impl Default for Projection {
 pub(super) struct TrafficProjection {
     pub(super) layout: TierLayout,
     pub(super) aggregate: HotAggregator,
-    // Complete replacement buckets, rebuilt from the journal tail on reopen.
     pub(super) dirty_archive: BTreeSet<i64>,
     pub(super) next_correction_id: u64,
     pub(super) contribution_limit: NonZeroUsize,
@@ -163,8 +156,6 @@ impl TrafficProjection {
 
     pub(super) fn unload_archive(&mut self) {
         self.aggregate.unload_before(self.layout.hot_minute_from());
-        // The checkpoint that just ran published every dirty bucket; without
-        // this the set grows by one bucket per minute for the process lifetime.
         self.aggregate.clear_dirty();
         self.dirty_archive.clear();
     }
@@ -283,13 +274,6 @@ where
     }
 }
 
-/// Cold summary rows contributed by sessions that this checkpoint is evicting
-/// from the hot tier.
-///
-/// Overlaying them while serializing lets the checkpoint carry those rows
-/// without cloning the full cold indexes, which reach hundreds of thousands of
-/// entries in production. Overlay size is bounded by the number of excluded
-/// sessions, not by the size of the cold index.
 #[derive(Default)]
 pub(super) struct ColdOverlay {
     pub(super) recognition: BTreeMap<SharedSessionId, ColdRecognitionData>,
@@ -381,8 +365,6 @@ impl Serialize for SummariesView<'_> {
                 overlay: &self.overlay.devices,
             },
         )?;
-        // Cold app-client observations are derived from the session archive at
-        // query time, so there is nothing to overlay here.
         state.serialize_field("app_clients", &self.base.app_clients)?;
         state.serialize_field("app_classification", &self.base.app_classification)?;
         state.serialize_field(
@@ -683,7 +665,6 @@ impl Projection {
                 total = total.saturating_add(len.saturating_sub(*peak) as u64);
                 *peak = (*peak).max(len);
             }
-            // clone_from may retain allocated capacity after a shorter update.
             total = total
                 .saturating_add(flow.source_segment.len().saturating_sub(*source_len) as u64)
                 .saturating_add(
@@ -770,11 +751,6 @@ impl Projection {
             .values()
             .map(|session| session.contributions.0.len() as u64)
             .sum::<u64>();
-        // Within a lifetime, add uses the session's dimensions. Attribution,
-        // device and scope changes rekey all its contributions together, so
-        // each incoming minute can add at most one entry. Only credit existing
-        // entries matching the session's current dimensions, since a legacy
-        // checkpoint can contain older dimensions that have yet to be rekeyed.
         let added = batch_entries
             .iter()
             .filter(|(key, minute)| {
@@ -820,7 +796,6 @@ impl Projection {
                     TrackedInsight::All => (value.total, true),
                     TrackedInsight::None => (value.total, false),
                     TrackedInsight::Partial(ref tracked) => {
-                        // Preserve both portions using the existing cold row format.
                         rows.push(contribution_to_cold_row(
                             &session_id,
                             session_key_hash,
@@ -893,22 +868,15 @@ impl Projection {
             })
             .map_err(|error| invalid(&error.to_string()))?;
         de.end().map_err(|error| invalid(&error.to_string()))?;
-        // The visitor constructs only an unpublished in-memory value, so it is safe
-        // to validate the complete JSON/zstd stream before exposing it to the caller.
         Ok(projection)
     }
 
-    /// Backfill the bounded app-classification summary when a checkpoint
-    /// predates its archive authority marker. Cold app-client observations are
-    /// not materialised here: queries derive them from the session archive.
     pub(super) fn restore_cold_app_clients(
         &mut self,
         ingest: &DurabilityPipeline,
         archive: Option<&SessionArchive>,
     ) -> io::Result<()> {
         let needs_class_backfill = !self.summaries.app_classification.authority_backfilled;
-        // Drop legacy checkpoint data: cold recognition now comes from the
-        // archive, and rebuilding this map would make heap use row-proportional.
         self.summaries.recent_recognition.cold = None;
         let snapshot = archive
             .map(SessionArchive::pin_for_query)
@@ -1015,7 +983,6 @@ impl Projection {
         }
         if let Some((archive, snapshot)) = archive.zip(snapshot) {
             let manifest = &snapshot.manifest;
-            // A hot lifetime shadows its cold row even when its classification key changed.
             let hot_ids = self
                 .sessions
                 .values()
@@ -1208,9 +1175,6 @@ impl Projection {
                 }
             }
         }
-        // Open sessions unseen for longer than the grace period are stale even
-        // when age-based retention is disabled. They are deleted rather than
-        // given a fabricated `ended_at_ms`.
         for (key, session) in &self.sessions {
             if session.fact.ended_at_ms.is_none()
                 && session.fact.last_seen_at_ms < stale_cutoff
@@ -1220,8 +1184,6 @@ impl Projection {
                 doomed.insert(*key);
             }
         }
-        // Hard cap: evict ended rows first, then the least recently seen open
-        // rows. Anything still inside the attribution window is protected.
         let remaining = self.sessions.len().saturating_sub(doomed.len());
         if remaining > self.max_sessions {
             let mut candidates: Vec<(bool, u64, FlowSessionKey)> = self
@@ -1314,10 +1276,6 @@ impl Projection {
                     let key = flow.key(gateway_id, received_at)?;
                     let delta_has_traffic =
                         has_traffic(flow.upload_bytes, flow.download_bytes, flow.packets);
-                    // Traffic always belongs to its exact lifetime key, and so
-                    // does any event whose exact key already exists. A
-                    // zero-traffic lifecycle event must never fabricate a
-                    // session; resolve it against a legacy lifetime or drop it.
                     let (target, recalled_for_traffic) = if self.sessions.contains_key(&key) {
                         (Some(key), false)
                     } else if delta_has_traffic {
@@ -1456,9 +1414,6 @@ impl Projection {
                             *entry = (*entry).max(session.fact.last_seen_at_ms);
                         }
                     }
-                    // Keep the policy-flow lifecycle index in sync with the
-                    // session's ended state. Field-disjoint borrows keep
-                    // `session` alive while touching the index.
                     match session.policy_lifecycle_key() {
                         Some(policy_key) if session.fact.ended_at_ms.is_some() => {
                             if self.sessions_by_policy_flow.get(&policy_key) == Some(&key) {
@@ -1573,7 +1528,6 @@ impl Projection {
             self.restore_cold_session(session);
             return Ok(Some(*key));
         }
-        // L2: the event names a policy flow, so match on that identity only.
         if !flow.policy_flow_id.is_empty() {
             let Some(flow_id) = ingest.dictionary_id(PolicyFlow, &flow.policy_flow_id) else {
                 return Ok(None);
@@ -1591,8 +1545,6 @@ impl Projection {
                     .is_some_and(|session| session.fact.ended_at_ms.is_none())
             }));
         }
-        // L3: no policy identity, so only an unambiguous legacy tuple match is
-        // safe.
         let mut matched = None;
         let mut candidates = 0usize;
         for candidate in self
@@ -1661,7 +1613,6 @@ impl Projection {
         {
             self.sessions_by_policy_flow.insert(policy_key, key);
         }
-        // The other summaries already include this lifetime from before eviction.
         if let Some(id) = session.cursor_id.as_deref() {
             self.summaries.recent_recognition.remove_cold(id);
         }

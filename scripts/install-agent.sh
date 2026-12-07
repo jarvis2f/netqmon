@@ -3,7 +3,6 @@ set -eu
 
 echo "=== NetQMon OpenWrt Agent Standalone Installer ==="
 
-# Check root permissions
 if [ "$(id -u)" -ne 0 ]; then
     echo "Error: this installer must be run as root." >&2
     exit 1
@@ -12,7 +11,6 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 NETQMON_DEFAULT_RELEASE_TAG="${NETQMON_DEFAULT_RELEASE_TAG:-}"
 
-# 1. Detect the native OpenWrt package manager and package architecture.
 if command -v opkg >/dev/null 2>&1; then
     PACKAGE_MANAGER=opkg
     PACKAGE_FORMAT=ipk
@@ -42,7 +40,6 @@ else
 fi
 echo "Detected architecture: ${TARGET_ARCH}"
 
-# 2. Check kernel module dependencies
 check_and_install_deps() {
     local missing=""
     if [ -f /proc/modules ]; then
@@ -71,9 +68,6 @@ check_and_install_deps() {
 }
 check_and_install_deps
 
-# 3. Prefer native OpenWrt package installation when opkg or apk is available. This installs both
-# the agent package and the LuCI management app from local packages or GitHub
-# release assets, then exits before the standalone binary fallback.
 download_file() {
     local url="$1"
     local output="$2"
@@ -235,7 +229,6 @@ if [ -n "$PACKAGE_MANAGER" ] && [ "${NETQMON_INSTALL_IPK:-1}" = "1" ]; then
     exit 1
 fi
 
-# 4. Locate binary
 BINARY_SOURCE=""
 if [ -f "${SCRIPT_DIR}/netqmon-agent" ]; then
     BINARY_SOURCE="${SCRIPT_DIR}/netqmon-agent"
@@ -259,7 +252,6 @@ if [ ! -x /usr/bin/netqmon-agent ]; then
     exit 1
 fi
 
-# 5. Install UCI configuration (preserve existing)
 mkdir -p /etc/config
 if [ -f /etc/config/netqmon ]; then
     echo "Preserving existing configuration at /etc/config/netqmon"
@@ -291,7 +283,6 @@ EOF
     chmod 0644 /etc/config/netqmon
 fi
 
-# 6. Install procd init script
 mkdir -p /etc/init.d
 echo "Installing init script to /etc/init.d/netqmon..."
 if [ -f "${SCRIPT_DIR}/netqmon.init" ]; then
@@ -387,7 +378,6 @@ EOF
 fi
 chmod 0755 /etc/init.d/netqmon
 
-# 7. Enable and start service
 echo "Enabling and starting netqmon service..."
 /etc/init.d/netqmon enable
 /etc/init.d/netqmon restart

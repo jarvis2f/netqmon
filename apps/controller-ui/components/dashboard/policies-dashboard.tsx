@@ -336,8 +336,6 @@ function withVisualScope(spec: PolicySpecV1): PolicySpecV1 {
     ...spec,
     network: {
       ...spec.network,
-      // Keep an explicitly selected scope, including an existing Internet
-      // limit loaded from YAML. Agent scope is only valid for client limits.
       scope: isClientTotalLimit(spec) ? spec.network.scope : "internet",
     },
   };
@@ -494,9 +492,7 @@ export function PoliciesDashboard({ username }: { username: string }) {
           `/api/policies/deployment?gateway_id=${encodeURIComponent(gatewayId)}`,
         );
         if (active) setDeployment(status);
-      } catch {
-        // Keep the last reported state visible during a temporary refresh failure.
-      }
+      } catch {}
     };
     const handleVisibilityChange = () => {
       if (!document.hidden) void refreshDeployment();

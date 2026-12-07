@@ -8,7 +8,6 @@ fn unique_session_count_30d_prunes_partitions_projects_columns_and_dedups_hot_fi
 
     let t0 = BASE;
     let mut seq = 1u64;
-    // Populate 30 days with two short sessions and a third spanning three hours each day.
     for day in 0..30u64 {
         let ts = t0 + day * DAY;
         let flows = vec![
@@ -39,7 +38,6 @@ fn unique_session_count_30d_prunes_partitions_projects_columns_and_dedups_hot_fi
         mixed.append_batch(&b, &[], b.sent_at).unwrap();
     }
 
-    // Cool & evict all 30 days across 60 hourly partitions.
     let after_30d = t0 + 30 * DAY;
     mixed
         .maintain_retention(
@@ -63,20 +61,16 @@ fn unique_session_count_30d_prunes_partitions_projects_columns_and_dedups_hot_fi
         90
     );
 
-    // Add a hot active session overlapping day 29..30, plus a hot re-update of day 29's session
-    // (creating hot-first overlap with cold), plus a brand-new hot-only session.
     let hot_overlap_batch = TelemetryBatch {
         gateway_id: "gateway".to_owned(),
         boot_id: "boot-30d".to_owned(),
         sequence: seq,
         sent_at: after_30d + 1_000,
         flows: vec![
-            // Same key as day 29's first flow -> updates last_seen in hot while still in cold!
             FlowDelta {
                 client_port: 10_029,
                 ..traffic_flow(t0 + 29 * DAY + 1_000, after_30d + 500, FlowLifecycle::Ended)
             },
-            // New hot-only session.
             FlowDelta {
                 client_port: 30_001,
                 ..traffic_flow(after_30d - 2_000, after_30d + 900, FlowLifecycle::Active)
@@ -92,8 +86,6 @@ fn unique_session_count_30d_prunes_partitions_projects_columns_and_dedups_hot_fi
         .unwrap();
     assert_eq!(mixed.projection().unwrap().sessions.len(), 2);
 
-    // Create COW deltas in several partitions, including two stale cold copies
-    // on day 15 and a cold row that overlaps the recalled hot row on day 29.
     for day in [12, 15, 18, 29, 15] {
         let cold_archive = SessionArchive::open(mixed.ingest.directory())
             .unwrap()
@@ -129,7 +121,6 @@ fn unique_session_count_30d_prunes_partitions_projects_columns_and_dedups_hot_fi
         assert!(!updated_manifest.superseded_sessions.is_empty());
     }
 
-    // 1) Empty / reversed window -> 0, no cold reads.
     let (zero_cnt, zero_stats) = mixed
         .unique_session_count_with_stats(window(t0 + 5 * DAY, t0 + 5 * DAY))
         .unwrap();
@@ -137,40 +128,34 @@ fn unique_session_count_30d_prunes_partitions_projects_columns_and_dedups_hot_fi
     assert_eq!(zero_stats.parts_scanned, 0);
     assert_eq!(zero_stats.rows_decoded, 0);
 
-    // 2) Interior sub-hour window on day 5: day 5 hour 0 has min_last_seen=ts+2_000 < from_ms=ts+5_000
-    //    <= max_last_seen=ts+10_000, forcing a partial boundary 2-column Parquet scan while all other
-    //    parts are pruned or fast-counted.
     let w_day5_h0 = window(t0 + 5 * DAY + 5_000, t0 + 5 * DAY + HOUR);
     let expected_day5_h0 = full_hot.unique_session_count(w_day5_h0).unwrap();
     let (actual_day5_h0, stats_day5_h0) = mixed.unique_session_count_with_stats(w_day5_h0).unwrap();
     assert_eq!(actual_day5_h0, expected_day5_h0);
     assert_eq!(actual_day5_h0, 2);
     assert!(stats_day5_h0.parts_pruned >= 58);
-    assert_eq!(stats_day5_h0.parts_fast_counted, 1); // day 5 hour 3 part is fully inside [ts+5_000, ts+HOUR)
-    assert_eq!(stats_day5_h0.parts_scanned, 1); // day 5 hour 0 boundary check with 2 columns!
+    assert_eq!(stats_day5_h0.parts_fast_counted, 1);
+    assert_eq!(stats_day5_h0.parts_scanned, 1);
     assert_eq!(stats_day5_h0.columns_projected_max, 2);
 
-    // 3) Window spanning day 5..day 10: parts strictly inside [day 5, day 10) use O(1) fast count!
     let w_5_10 = window(t0 + 5 * DAY, t0 + 10 * DAY);
     let expected_5_10 = full_hot.unique_session_count(w_5_10).unwrap();
     let (actual_5_10, stats_5_10) = mixed.unique_session_count_with_stats(w_5_10).unwrap();
     assert_eq!(actual_5_10, expected_5_10);
     assert!(stats_5_10.parts_fast_counted >= 8);
     assert!(stats_5_10.parts_pruned >= 48);
-    assert_eq!(stats_5_10.rows_decoded, 0); // all interior row groups fast-counted or pruned!
+    assert_eq!(stats_5_10.rows_decoded, 0);
 
-    // 4) Full 30-day window: deduplicate hot and superseded cold rows via .sidx.
     let w_all = window(t0, after_30d + 10_000);
     let expected_all = full_hot.unique_session_count(w_all).unwrap();
     let (actual_all, stats_all) = mixed.unique_session_count_with_stats(w_all).unwrap();
     assert_eq!(actual_all, expected_all);
-    assert_eq!(actual_all, 91); // 90 initial (1 updated in hot) + 1 hot-only
+    assert_eq!(actual_all, 91);
     assert!(stats_all.parts_fast_counted >= 50);
     assert_eq!(stats_all.parts_sidx_deduped, 6);
     assert_eq!(stats_all.rows_decoded, 0);
     assert_eq!(stats_all.columns_projected_max, 0);
 
-    // 5) Corrupting an un-hit cold partition's Parquet file does not break a disjoint window query.
     let day2_part = {
         let snap = mixed
             .session_archive
@@ -195,7 +180,6 @@ fn unique_session_count_30d_prunes_partitions_projects_columns_and_dedups_hot_fi
     fs::write(&day2_part, b"corrupted").unwrap();
     assert_eq!(mixed.unique_session_count(w_5_10).unwrap(), expected_5_10);
 
-    // 6) Shrinking retention to 10 days drops older cold partitions and updates unique_session_count.
     mixed
         .maintain_retention(
             after_30d,
@@ -227,10 +211,6 @@ fn unique_session_count_30d_repeated_cow_skips_unrelated_partitions_and_bounds_d
     let mut seq = 1u64;
     let day15_extra = SESSION_ROW_GROUP_ROWS + 3_000;
 
-    // Populate 30 days:
-    // - Each day has 2 short sessions in hour 0 and 1 spanning to hour 3.
-    // - Day 15 hour 0 has > SESSION_ROW_GROUP_ROWS (2 row groups) to test row-group fast counting & 2-col boundary projection.
-    // - Day 20 hour 0 has a long-lived session whose started_at overlaps Day 10 so global started_at range would falsely match Day 10 COWs.
     for day in 0..30u64 {
         let ts = t0 + day * DAY;
         let mut flows = vec![
@@ -301,7 +281,6 @@ fn unique_session_count_30d_repeated_cow_skips_unrelated_partitions_and_bounds_d
         .unwrap();
     assert_eq!(mixed.projection().unwrap().sessions.len(), 0);
 
-    // Repeatedly COW multiple partitions across 30 days (including multi-RG Day 15 and Day 10 whose started_at overlaps Day 20).
     let gw_id = GatewayId(mixed.dictionary_id(Gateway, "gateway").unwrap());
     let cow_targets: &[(u64, u16, Ipv4Addr, u64)] = &[
         (5, 10_005, Ipv4Addr::new(10, 0, 0, 2), 1_000),
@@ -352,7 +331,6 @@ fn unique_session_count_30d_repeated_cow_skips_unrelated_partitions_and_bounds_d
             .cow_replace(Some(gen_id), &[row], &BTreeSet::new(), state)
             .unwrap();
     }
-    // Reopen engine so SessionArchive reads manifest from disk cleanly.
     drop(mixed);
     let mut mixed = TrafficEngine::open(_mix_dir.path()).unwrap();
     mixed.set_test_hot_session_max_bytes(u64::MAX);
@@ -364,18 +342,13 @@ fn unique_session_count_30d_repeated_cow_skips_unrelated_partitions_and_bounds_d
     assert_eq!(actual_all, expected_all);
     assert_eq!(stats_all_1.rows_decoded, 0);
     assert_eq!(stats_all_1.columns_projected_max, 0);
-    // Day 20 overlapped Day 10's started_at range, yet has NO local COW coverage -> fast-counted via row_count!
-    // Only the actually COW'd base/delta parts (Day 5 x1, Day 10 x3, Day 15 base + delta2 = 2, Day 25 x2 -> 8) use sidx dedup.
     assert_eq!(stats_all_1.parts_sidx_deduped, 8);
     assert!(stats_all_1.parts_fast_counted >= 55);
 
-    // Repeat query hits partition-local superseded cache with identical stats and zero decoded rows.
     let (actual_all_2, stats_all_2) = mixed.unique_session_count_with_stats(w_all).unwrap();
     assert_eq!(actual_all_2, expected_all);
     assert_eq!(stats_all_2, stats_all_1);
 
-    // Boundary window cutting inside Day 15 row group 0 while row group 1 is interior:
-    // row group 1 (with its own COW row!) must be fast-counted without decoding, and row group 0 decodes only 2 columns.
     let day15_ts = t0 + 15 * DAY;
     let w_day15_rg0_boundary = window(day15_ts + 12_000, day15_ts + HOUR);
     let expected_b1 = full_hot.unique_session_count(w_day15_rg0_boundary).unwrap();
@@ -387,7 +360,6 @@ fn unique_session_count_30d_repeated_cow_skips_unrelated_partitions_and_bounds_d
     assert!(stats_b1.row_groups_fast_counted >= 1);
     assert!(stats_b1.rows_decoded <= SESSION_ROW_GROUP_ROWS);
 
-    // Boundary window where Day 15 row group 0 is interior (despite 2 COW rows in rg0!) and row group 1 is boundary:
     let w_day15_rg1_boundary = window(
         day15_ts,
         day15_ts + 1_000 + SESSION_ROW_GROUP_ROWS as u64 + 1_000,
@@ -506,7 +478,6 @@ fn bounded_summaries_match_full_scan_across_eviction_reclassify_and_reopen() {
     full_hot.append_batch(&b1, &attrs1, BASE + 1_000).unwrap();
     evicted.append_batch(&b1, &attrs1, BASE + 1_000).unwrap();
 
-    // Multi-delta update on flow 1001 + new flow 1004 to ip2.
     let mut f1_cont = b1.flows[0].clone();
     f1_cont.last_seen_unix_ms = BASE + 500;
     f1_cont.lifecycle = FlowLifecycle::Ended as i32;
@@ -543,7 +514,6 @@ fn bounded_summaries_match_full_scan_across_eviction_reclassify_and_reopen() {
     full_hot.append_batch(&b2, &attrs2, BASE + 2_000).unwrap();
     evicted.append_batch(&b2, &attrs2, BASE + 2_000).unwrap();
 
-    // Reclassify flow 1001 with higher confidence, replacing org-z -> org-a and domain alpha -> reclassified.
     let reclass_attr = FlowAttribution {
         application_id: "app-a".into(),
         organization_id: "org-a".into(),
@@ -562,7 +532,6 @@ fn bounded_summaries_match_full_scan_across_eviction_reclassify_and_reopen() {
         .reclassify_flow("gateway", &b1.flows[0], &reclass_attr, BASE + 3_000)
         .unwrap();
 
-    // Expire traffic rollup tiers and evict all sessions to cold in `evicted` (while keeping flow_sessions_days=0).
     let far_future = NOW + 10 * DAY;
     full_hot.maintain_traffic(far_future, POLICY).unwrap();
     evicted.maintain_traffic(far_future, POLICY).unwrap();
@@ -570,7 +539,6 @@ fn bounded_summaries_match_full_scan_across_eviction_reclassify_and_reopen() {
     assert_eq!(evicted.projection().unwrap().sessions.len(), 0);
     assert_eq!(full_hot.projection().unwrap().sessions.len(), 4);
 
-    // Add one fresh hot session on ip1 so hot + cold are both represented.
     let b3 = TelemetryBatch {
         gateway_id: "gateway".to_owned(),
         boot_id: "boot-sum".to_owned(),
@@ -646,7 +614,6 @@ fn bounded_summaries_match_full_scan_across_eviction_reclassify_and_reopen() {
         full_hot.destination_metadata(&query_ips).unwrap()
     );
 
-    // Persist v5 checkpoint (within 30m stale-open grace) and reopen; summaries must survive identically without scanning cold Parquet.
     evicted
         .maintain_retention(far_future + 20 * 60_000, POLICY, 0)
         .unwrap();
@@ -664,7 +631,6 @@ fn bounded_summaries_match_full_scan_across_eviction_reclassify_and_reopen() {
         full_hot.destination_metadata(&query_ips).unwrap()
     );
 
-    // Advancing past 30m stale-open grace removes stale open b3 in both full_hot and reopened identically.
     full_hot
         .maintain_retention(far_future + 2 * HOUR, POLICY, 0)
         .unwrap();
@@ -681,7 +647,6 @@ fn bounded_summaries_match_full_scan_across_eviction_reclassify_and_reopen() {
         full_hot.destination_metadata(&query_ips).unwrap()
     );
 
-    // Bounded capacity & deterministic eviction test: cap summaries at 2 entries / 2 devices.
     let (_cap_dir, mut capped) = setup();
     capped.set_test_summary_limits(2, 2, 2, 2).unwrap();
     for i in 0..4u32 {
@@ -767,7 +732,6 @@ fn budgets_are_consistent_and_reject_pre_write_across_all_write_entrypoints() {
     assert_eq!(DEFAULT_COLD_CONTRIB_BUDGET, 4 * 1024 * 1024 * 1024);
     assert_eq!(DEFAULT_CONTRIB_TEMP_BUDGET, 256 * 1024 * 1024);
 
-    // 1) Env vars configure the exact 4MiB / 512MiB / 64MiB / 4MiB budgets consistently.
     const CHILD_DIR: &str = "NETQMON_P2B_6C_BUDGET_ENV_DIR";
     if let Some(path) = std::env::var_os(CHILD_DIR) {
         let engine = TrafficEngine::open(Path::new(&path)).unwrap();
@@ -799,8 +763,6 @@ fn budgets_are_consistent_and_reject_pre_write_across_all_write_entrypoints() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // 2) append_agent_batch and reclassify_flow enforce cold/temp budgets (including sessions-archive!)
-    //    and hot session / hot contrib budgets pre-write without touching journal.
     let (_dir, mut engine) = setup();
     engine.set_test_hot_session_evict_enabled(true);
     let mut b1 = batch(1, BASE, 100);
@@ -811,7 +773,6 @@ fn budgets_are_consistent_and_reject_pre_write_across_all_write_entrypoints() {
     );
     let ack = engine.ingest.acknowledged_through();
 
-    // Put a temp file inside sessions-archive and set temp limit = 0 -> both append_agent_batch & reclassify_flow reject pre-write!
     let sess_tmp = engine
         .session_archive
         .as_ref()
@@ -842,7 +803,6 @@ fn budgets_are_consistent_and_reject_pre_write_across_all_write_entrypoints() {
     assert_eq!(engine.ingest.acknowledged_through(), ack);
     fs::remove_file(&sess_tmp).unwrap();
 
-    // Cold disk usage in sessions-archive above limit -> rejected pre-write.
     let sess_cold = engine
         .session_archive
         .as_ref()
@@ -857,7 +817,6 @@ fn budgets_are_consistent_and_reject_pre_write_across_all_write_entrypoints() {
     assert_eq!(engine.ingest.acknowledged_through(), ack);
     fs::remove_file(&sess_cold).unwrap();
 
-    // Hot session budget exceeded during reclassify_flow (via large evidence_json) -> rejected pre-write!
     engine.set_test_budgets(
         DEFAULT_HOT_CONTRIB_BUDGET,
         DEFAULT_COLD_CONTRIB_BUDGET,
@@ -872,7 +831,6 @@ fn budgets_are_consistent_and_reject_pre_write_across_all_write_entrypoints() {
     assert!(reclass_hot_err.to_string().contains("CapacityExhausted"));
     assert_eq!(engine.ingest.acknowledged_through(), ack);
 
-    // Restoring default 4MiB hot session budget allows both reclassify_flow and append_agent_batch to succeed!
     engine.set_test_hot_session_max_bytes(DEFAULT_HOT_SESSION_BUDGET);
     engine
         .reclassify_flow("gateway", &b1.flows[0], &reclass_attr, BASE + 30)
@@ -887,7 +845,6 @@ fn budgets_are_consistent_and_reject_pre_write_across_all_write_entrypoints() {
 #[ignore = "24h session pagination P95 benchmark"]
 fn benchmark_24h_session_pagination_p95() {
     let (_dir, mut engine) = setup();
-    // Add 350 hot sessions at the tail of the 24h window first so "gateway" is interned.
     let hot_base = BASE + 24 * HOUR;
     let hot_flows: Vec<FlowDelta> = (0..350u32)
         .map(|i| FlowDelta {
@@ -1013,7 +970,6 @@ fn benchmark_24h_session_pagination_p95() {
     let w_24h = Some((BASE, hot_base + 10_000));
     let mut latencies_us = Vec::with_capacity(60);
 
-    // First page + consecutive cursor pages descending, then middle cursor pages ascending.
     let mut cursor: Option<(i64, String)> = None;
     for _ in 0..30 {
         let start = std::time::Instant::now();
@@ -1073,7 +1029,6 @@ fn device_last_traffic_seen_survives_cold_eviction_windows_and_reopen_without_co
     let mac1 = vec![2, 0, 0, 0, 0, 0x11];
     let mac2 = vec![2, 0, 0, 0, 0, 0x22];
 
-    // Keep a hot-only reference for comparison with the evicted engine.
     let (_hot_dir, mut hot_default) = setup();
     hot_default.set_test_hot_session_evict_enabled(false);
     let (evict_dir, mut evicted) = setup();
@@ -1121,8 +1076,6 @@ fn device_last_traffic_seen_survives_cold_eviction_windows_and_reopen_without_co
     hot_default.append_batch(&b1, &[], BASE + 1_000).unwrap();
     evicted.append_batch(&b1, &[], BASE + 1_000).unwrap();
 
-    // Second batch at BASE + 10_000: d1 gets a second traffic session AND a zero-byte Ended
-    // heartbeat at BASE + 50_000 (which must NOT advance device_last_traffic_seen).
     let b2 = TelemetryBatch {
         gateway_id: "gateway".to_owned(),
         boot_id: "boot-dev-ts".to_owned(),
@@ -1167,7 +1120,6 @@ fn device_last_traffic_seen_survives_cold_eviction_windows_and_reopen_without_co
         "gateway",
     );
 
-    // Cool the eligible sessions while retaining their daily traffic history.
     let far_future = BASE + 10 * DAY;
     let app_policy = TrafficRetention {
         day_days: 30,
@@ -1178,7 +1130,6 @@ fn device_last_traffic_seen_survives_cold_eviction_windows_and_reopen_without_co
         .unwrap();
     evicted.maintain_traffic(far_future, app_policy).unwrap();
 
-    // Default false keeps all 3 sessions hot; explicit true evicts all 3 to cold.
     assert_eq!(hot_default.projection().unwrap().sessions.len(), 3);
     assert_eq!(evicted.projection().unwrap().sessions.len(), 0);
     assert_eq!(
@@ -1201,7 +1152,6 @@ fn device_last_traffic_seen_survives_cold_eviction_windows_and_reopen_without_co
         3
     );
 
-    // Add one live active session for d2 at far_future so both cold and hot contribute.
     let b3 = TelemetryBatch {
         gateway_id: "gateway".to_owned(),
         boot_id: "boot-dev-ts".to_owned(),
@@ -1227,27 +1177,23 @@ fn device_last_traffic_seen_survives_cold_eviction_windows_and_reopen_without_co
         assert_eq!(all.get(&d1).copied(), Some((BASE + 10_500) as i64));
         assert_eq!(all.get(&d2).copied(), Some((far_future + 500) as i64));
 
-        // Window covering only the evicted earliest sessions [BASE, BASE + 500)
         let w_early = eng
             .device_last_traffic_seen(Some(window(BASE, BASE + 500)))
             .unwrap();
         assert_eq!(w_early.get(&d1).copied(), Some((BASE + 100) as i64));
         assert_eq!(w_early.get(&d2).copied(), Some((BASE + 250) as i64));
 
-        // Window covering d1's second evicted session [BASE + 5_000, BASE + 20_000)
         let w_mid = eng
             .device_last_traffic_seen(Some(window(BASE + 5_000, BASE + 20_000)))
             .unwrap();
         assert_eq!(w_mid.get(&d1).copied(), Some((BASE + 10_500) as i64));
         assert!(!w_mid.contains_key(&d2));
 
-        // Window covering only the zero-byte heartbeat [BASE + 40_000, BASE + 60_000) -> empty
         let w_zero = eng
             .device_last_traffic_seen(Some(window(BASE + 40_000, BASE + 60_000)))
             .unwrap();
         assert!(w_zero.is_empty());
 
-        // Window covering only the hot active session [far_future, far_future + 1_000)
         let w_hot = eng
             .device_last_traffic_seen(Some(window(far_future, far_future + 1_000)))
             .unwrap();
@@ -1287,7 +1233,6 @@ fn device_last_traffic_seen_survives_cold_eviction_windows_and_reopen_without_co
     assert_app_counts(&hot_default);
     assert_app_counts(&evicted);
 
-    // Checkpoint and reopen: cold-evicted device timestamps survive without scanning cold Parquet.
     evicted
         .maintain_retention(far_future + 2_000, app_policy, 0)
         .unwrap();
@@ -1315,7 +1260,6 @@ fn device_last_traffic_seen_survives_cold_eviction_windows_and_reopen_without_co
     assert_app_counts(&reopened);
     let rebuilds_before_recall = reopened.app_client_rebuild_count();
 
-    // A traffic delta for the same lifetime supersedes its old cold timestamp.
     let late_delta = TelemetryBatch {
         sequence: 4,
         sent_at: far_future + 1_500,
@@ -1344,7 +1288,6 @@ fn device_last_traffic_seen_survives_cold_eviction_windows_and_reopen_without_co
         .unwrap();
     assert_eq!(reopened.application_client_count(app, None).unwrap(), 1);
 
-    // Verify DeviceLastTrafficSummary bounding evicts oldest entries cleanly.
     let mut summary = DeviceLastTrafficSummary::default();
     summary.max_per_device = 2;
     summary.max_total_entries = 3;
@@ -1371,7 +1314,6 @@ fn device_last_traffic_seen_survives_cold_eviction_windows_and_reopen_without_co
 
 #[test]
 fn hot_session_budget_setter_supports_zero_unlimited_high_and_default_4mib() {
-    // 1) Default production hot session budget remains 4 MiB.
     assert_eq!(DEFAULT_HOT_SESSION_BUDGET, 4 * 1024 * 1024);
 
     let (_dir, mut engine) = setup();
@@ -1381,7 +1323,6 @@ fn hot_session_budget_setter_supports_zero_unlimited_high_and_default_4mib() {
         DEFAULT_HOT_SESSION_BUDGET
     );
 
-    // 2) Setting 0 enforces immediate pre-write rejection without touching journal.
     engine.set_test_hot_session_max_bytes(0);
     let b1 = batch(1, BASE, 100);
     let err = engine.append_batch(&b1, &[], BASE).unwrap_err();
@@ -1389,7 +1330,6 @@ fn hot_session_budget_setter_supports_zero_unlimited_high_and_default_4mib() {
     assert!(err.to_string().contains("CapacityExhausted"));
     assert_eq!(engine.ingest.acknowledged_through(), None);
 
-    // 3) Setting u64::MAX (unlimited) allows large single batches and 16 MiB payloads.
     engine.set_test_hot_session_max_bytes(u64::MAX);
     let mut big_payload = batch(1, BASE, 100);
     big_payload.flows[0].source_segment = "x".repeat(16 * 1024 * 1024);
@@ -1398,7 +1338,6 @@ fn hot_session_budget_setter_supports_zero_unlimited_high_and_default_4mib() {
         PersistDisposition::Accepted
     );
 
-    // 4) Setting a high value (64 MiB) also allows large batches of new sessions.
     engine.set_test_hot_session_max_bytes(64 * 1024 * 1024);
     let many_flows: Vec<FlowDelta> = (0..5_000u32)
         .map(|i| FlowDelta {
@@ -1425,7 +1364,6 @@ fn hot_session_budget_setter_supports_zero_unlimited_high_and_default_4mib() {
         PersistDisposition::Accepted
     );
 
-    // 5) Restoring 4 MiB default rejects an un-evictable batch that exceeds 4 MiB.
     engine.set_test_hot_session_max_bytes(DEFAULT_HOT_SESSION_BUDGET);
     let ack_before = engine.ingest.acknowledged_through();
     let mut over_4mib = batch(3, BASE + 2_000, 100);
@@ -1457,8 +1395,6 @@ fn maintain_retention_post_commit_faults_preserve_projection_and_retry_in_same_p
         session_id_string(&fact.key, "gateway")
     };
 
-    // 1) Sessions manifest commits (30 -> 1), then traffic checkpoint fails:
-    //    PostCommit error, projection stays intact, watermark advances, same-process retry succeeds.
     {
         let (_dir, mut engine) = setup();
         let now = BASE + 20 * DAY;
@@ -1514,7 +1450,6 @@ fn maintain_retention_post_commit_faults_preserve_projection_and_retry_in_same_p
         assert!(engine.session_by_id(&id_recent).unwrap().is_some());
     }
 
-    // 2) Writes between failed rotations must be checkpointed before publishing a new base.
     {
         let (dir, mut engine) = setup();
         let now = BASE + 20 * DAY;
@@ -1614,8 +1549,6 @@ fn maintain_retention_post_commit_faults_preserve_projection_and_retry_in_same_p
         assert!(reopened.session_by_id(&id_recent).unwrap().is_some());
     }
 
-    // 3) Sessions manifest + traffic checkpoint + rotate commit, then reclaim fails:
-    //    PostCommit error, projection stays intact, same-process retry completes reclaim.
     {
         let (_dir, mut engine) = setup();
         let now = BASE + 20 * DAY;
@@ -1662,8 +1595,6 @@ fn maintain_retention_post_commit_faults_preserve_projection_and_retry_in_same_p
         assert!(engine.session_by_id(&id_recent).unwrap().is_some());
     }
 
-    // 4) Pre-commit failure (sessions manifest blocked):
-    //    PreCommit error, watermark unchanged, old session stays visible, retry succeeds.
     {
         let (_dir, mut engine) = setup();
         let now = BASE + 20 * DAY;
@@ -1735,7 +1666,6 @@ fn retention_without_cold_sessions_preserves_visibility_until_manifest_rename() 
     let id = session_id_string(&key, "gateway");
     assert!(engine.archive.snapshot().unwrap().is_none());
 
-    // The first publication has no previous checkpoint to compare against.
     crate::manifest::FAIL_NEXT_MANIFEST_SYNC.set(true);
     let err = engine
         .maintain_retention_detailed(now, POLICY, 30)

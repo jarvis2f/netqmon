@@ -1,5 +1,3 @@
-//! HG-9 compares the routed Rust query path with facts derived from the F1–F9 oracle.
-
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
@@ -80,8 +78,6 @@ pub(super) fn check() -> GateCheckReport {
             );
         }
 
-        // Move every fixture contribution into the Day tier and reopen the engine.
-        // The reference retains minute facts and queries the same aligned windows.
         harness.apply_event(&OracleEvent::RunRetention {
             now_ms: u64::try_from(end).unwrap() + 2 * DAY_MS,
             policy: OracleRetentionPolicy {
@@ -153,8 +149,6 @@ fn reference_store(
     let mut reference = InMemoryStore::default();
     let mut hours = BTreeSet::new();
     let mut days = BTreeSet::new();
-    // The engine supplies the numeric encoding of expected labels. All
-    // attribution, identity, event times, and counters come from the oracle.
     let id = |kind, name: &str| {
         backend
             .dictionary_id(kind, name)
@@ -331,8 +325,6 @@ fn compare(
             .into_iter()
             .map(query_row)
             .collect::<Vec<_>>();
-        // Exact ordered rows include the Top-K ranking and guard against
-        // preserving global totals while shifting counters between groups.
         if expected != result.rows {
             let first = expected
                 .iter()

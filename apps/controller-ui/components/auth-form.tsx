@@ -81,7 +81,6 @@ export function AuthForm({ mode }: AuthFormProps) {
 
   return (
     <main className="auth-canvas fixed inset-0 flex items-center justify-center p-3 sm:p-5 lg:p-6 text-slate-100 bg-[#06090e] overflow-y-auto lg:overflow-hidden select-none">
-      {/* Background ambient lighting effects */}
       <div className="pointer-events-none absolute -top-24 left-1/4 h-80 w-80 rounded-full bg-blue-600/10 blur-[100px]" />
       <div className="pointer-events-none absolute -bottom-24 right-1/4 h-80 w-80 rounded-full bg-cyan-600/10 blur-[100px]" />
 
@@ -91,9 +90,7 @@ export function AuthForm({ mode }: AuthFormProps) {
         transition={{ duration: 0.45, ease: "easeOut" }}
         className="mx-auto my-auto grid w-full max-w-5xl overflow-hidden rounded-2xl sm:rounded-3xl border border-white/10 bg-slate-950/80 shadow-2xl shadow-black/90 backdrop-blur-2xl lg:grid-cols-[1.12fr_0.88fr]"
       >
-        {/* Left Side: Brand, Network Traffic Visualization, Value Props */}
         <section className="relative hidden flex-col justify-between border-r border-white/10 p-6 lg:p-7 lg:flex">
-          {/* Top Status & Brand Header */}
           <div className="relative z-10 flex items-center justify-between">
             <div className="flex items-center gap-3">
               <NetqmonLogo size={30} />
@@ -108,7 +105,6 @@ export function AuthForm({ mode }: AuthFormProps) {
             </div>
           </div>
 
-          {/* Center: Title & Dynamic Traffic Flow Illustration */}
           <div className="relative z-10 my-auto py-2">
             <h1 className="text-2xl font-bold tracking-tight text-white sm:text-3xl lg:text-[32px] lg:leading-[1.2] whitespace-pre-line">
               {t("heroTitle")}
@@ -117,13 +113,11 @@ export function AuthForm({ mode }: AuthFormProps) {
               {t("heroSubtitle")}
             </p>
 
-            {/* Dynamic Network Traffic Illustration */}
             <div className="mt-4 flex w-full justify-center">
               <NetworkTrafficIllustration className="w-full" />
             </div>
           </div>
 
-          {/* Bottom: Feature Badges */}
           <div className="relative z-10 grid grid-cols-3 gap-2.5 border-t border-white/5 pt-3.5 font-mono text-[11px]">
             <div className="flex items-center gap-2 rounded-lg bg-white/[0.02] p-2 border border-white/5">
               <HardDrive className="size-4 text-sky-400 shrink-0" />
@@ -161,9 +155,7 @@ export function AuthForm({ mode }: AuthFormProps) {
           </div>
         </section>
 
-        {/* Right Side: Auth Form Console */}
         <section className="relative flex flex-col justify-between p-6 sm:p-8 lg:p-8">
-          {/* Top Bar with Language Switcher */}
           <div className="flex items-center justify-between lg:justify-end">
             <div className="flex items-center gap-2.5 lg:hidden">
               <NetqmonLogo size={26} />
@@ -174,7 +166,6 @@ export function AuthForm({ mode }: AuthFormProps) {
             </div>
           </div>
 
-          {/* Form Container */}
           <div className="my-auto w-full max-w-sm mx-auto py-3">
             <div className="mb-4 flex size-11 items-center justify-center rounded-2xl border border-blue-500/30 bg-gradient-to-br from-blue-500/20 to-sky-500/10 text-sky-400 shadow-inner shadow-blue-500/20">
               <LockKeyhole className="size-5" />
@@ -184,7 +175,6 @@ export function AuthForm({ mode }: AuthFormProps) {
               {setup ? t("setupStep") : t("loginStep")}
             </span>
 
-            {/* Heading required for Playwright E2E */}
             <h2 className="mt-1.5 text-xl font-bold tracking-tight text-white sm:text-2xl">
               {setup ? t("createAdmin") : t("enterConsole")}
             </h2>
@@ -289,7 +279,6 @@ export function AuthForm({ mode }: AuthFormProps) {
             </div>
           </div>
 
-          {/* Bottom subtle note on small screens */}
           <div className="lg:hidden text-center text-[10px] font-mono text-slate-500">
             netqmon · router native telemetry
           </div>

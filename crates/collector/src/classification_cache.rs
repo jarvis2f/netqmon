@@ -37,7 +37,6 @@ impl ClassificationKey {
         dns_domain: Option<&str>,
         hostname: Option<&str>,
     ) -> Option<Self> {
-        // Policy verdicts require a fresh classification.
         if !flow.policy_flow_id.is_empty() {
             return None;
         }
@@ -59,8 +58,6 @@ fn evidence_digest(
     dns_domain: Option<&str>,
     hostname: Option<&str>,
 ) -> [u8; 32] {
-    // Stable digest for cache identity, not used for security. Frame strings
-    // and optional values so distinct evidence fields cannot share an encoding.
     fn hash_text(hash: &mut Sha256, text: Option<&str>) {
         hash.update([u8::from(text.is_some())]);
         if let Some(text) = text {
@@ -99,7 +96,6 @@ struct VersionedKey {
 
 struct Entry {
     result: ClassificationResult,
-    // Replay the second-round domain choice along with the result.
     use_hostname: bool,
     expires_at: Instant,
     access: u64,
@@ -265,7 +261,6 @@ impl ClassificationCache {
         if self.capacity == 0 {
             return;
         }
-        // The first classified batch already confirmed its generation by IPC.
         self.last_probe.get_or_insert(now);
         let key = Arc::new(VersionedKey { flow, generation });
         self.access += 1;

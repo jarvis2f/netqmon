@@ -100,7 +100,6 @@ export function TimeRangePicker({
           </TabsTrigger>
         ))}
 
-        {/* Custom Option: DateTimePickerRange */}
         <DateTimePickerRange
           value={parsedCustomRange}
           onChange={handleRangeChange}

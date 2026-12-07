@@ -16,12 +16,10 @@ fn plan_prunes_row_groups_by_window() {
     manifest.archive = Some(state);
     manifest::commit(archive, &manifest).unwrap();
 
-    // This sibling matches the archive path if it is interpreted as a glob.
     let decoy = dir.path().join("netqmon's 1/traffic-archive");
     fs::create_dir_all(&decoy).unwrap();
     fs::write(decoy.join(&selected.filename), b"not a published part").unwrap();
 
-    // A pruned part is never opened, but a missing selected part fails closed.
     fs::remove_file(archive.join(excluded.filename)).unwrap();
     let request = plan(DAY + HOUR, DAY + 2 * HOUR);
     let engine = QueryEngine::new(QueryLimits::default()).unwrap();
@@ -125,7 +123,6 @@ fn cached_part_checks_the_current_manifest_digest() {
     assert_eq!(result.pruning.generation, Some(3));
     assert_eq!(manifest::FINGERPRINT_READS.get(), 0);
 
-    // Simulate a manifest written outside the publisher, which checks digests.
     snapshot.generation = 4;
     snapshot.entries[0].sha256 = "0".repeat(64);
     fs::write(
@@ -141,13 +138,10 @@ fn cached_part_checks_the_current_manifest_digest() {
 #[test]
 fn query_merges_hot_and_sealed_without_double_count() {
     let (_dir, mut backend) = setup();
-    // Keep the sealed DAY session hot after maintain(3 * DAY) so the late
-    // `reclassify_flow` on `&sealed.flows[0]` still hits the hot projection.
     backend.set_test_hot_session_evict_enabled(false);
     let sealed = batch(8, DAY, 40);
     append(&mut backend, 8, DAY, 40);
     maintain(&mut backend);
-    // An old event arriving after publication must replace the sealed range.
     append(&mut backend, 9, DAY + 60_000, 8);
     append(&mut backend, 10, 2 * DAY, 60);
     assert_eq!(
@@ -219,7 +213,6 @@ fn query_merges_hot_and_sealed_after_reclassifying_a_cold_session() {
         backend.append_batch(&sealed, &[], sealed.sent_at).unwrap(),
         PersistDisposition::Duplicate
     );
-    // Since P2B-9d, late evidence recalls the evicted session and advances the journal.
     backend
         .reclassify_flow(
             "gateway",
@@ -467,10 +460,7 @@ fn distinct_application_clients_deduplicates_across_hot_and_archive() {
                 dhcp: None,
             },
         ],
-        flows: vec![
-            make_flow(1001, mac1.clone()),
-            make_flow(1002, vec![]), // Unidentified device must be excluded.
-        ],
+        flows: vec![make_flow(1001, mac1.clone()), make_flow(1002, vec![])],
         ..TelemetryBatch::default()
     };
     let app_tls = FlowAttribution {
@@ -481,7 +471,6 @@ fn distinct_application_clients_deduplicates_across_hot_and_archive() {
     backend
         .append_batch(&b1, &[app_tls.clone(), app_tls], b1.sent_at)
         .unwrap();
-    // Seal DAY into Hour archive tier before writing hot Minute data at 2 * DAY + HOUR.
     backend
         .maintain_traffic(u64::try_from(2 * DAY + 2 * HOUR).unwrap(), POLICY)
         .unwrap();
@@ -623,7 +612,6 @@ fn hot_query_reflects_append_evidence_and_maintenance() {
         Some("video")
     );
 
-    // Sealing moves the older bucket to Parquet while preserving the query result.
     let before_maintenance = backend.query_state().unwrap().2.revision();
     maintain(&mut backend);
     assert_ne!(

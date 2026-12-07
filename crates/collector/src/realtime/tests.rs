@@ -593,8 +593,8 @@ fn p2a4_measure_realtime() {
 
     fn flow_heap_bytes(f: &ActiveFlowSnapshot) -> usize {
         size_of::<ActiveFlowSnapshot>()
-            + 16 // Arc<ActiveFlowSnapshot> strong+weak
-            + 16 // Arc<str> strong+weak (shared with active_flows & flow_order)
+            + 16
+            + 16
             + f.id.len()
             + f.client_ip.capacity()
             + f.remote_ip.capacity()

@@ -350,7 +350,6 @@ pub(crate) fn classify_resolved_batch(
         live.push(index);
     }
 
-    // Round 1: batch the flows without a final cached classification.
     let mut batch_context = None;
     if !live.is_empty() {
         let round1_inputs: Vec<ClassificationInput<'_>> = live
@@ -396,10 +395,6 @@ pub(crate) fn classify_resolved_batch(
         }
     }
 
-    // Round 2: a DNS attribution can be a generic CDN name. Batch all SNI/Host
-    // domain-only identity checks and host classifications into a single IPC
-    // round (also chunked at 1024 entries when needed), retaining an already
-    // matched DNS application.
     let mut host_candidates: Vec<(usize, &str)> = Vec::new();
     for index in 0..flow_count {
         if !classifier_available[index] {
@@ -488,7 +483,6 @@ pub(crate) fn classify_resolved_batch(
         }
     }
 
-    // A long batch can cross the next probe deadline after looking up hits.
     let hits_still_valid = cache_hits == 0
         || classification_cache
             .as_deref_mut()
@@ -507,8 +501,6 @@ pub(crate) fn classify_resolved_batch(
         if cache_hits > 0 && !reuse_hits {
             cache.discard_hits(cache_hits);
             cache.clear();
-            // A miss can discover a generation change after this batch found
-            // hits. Replay once without cache so those hits cannot escape.
             return classify_resolved_batch(
                 classifier,
                 geo_provider,
@@ -559,10 +551,6 @@ pub(crate) fn classify_resolved_batch(
         let ambiguous_signature_ids = &ambiguous_signature_ids_per_flow[index];
         let ambiguous_signatures = !ambiguous_signature_ids.is_empty();
         let mut classification = std::mem::take(&mut classifications[index]);
-        // A single flow can contain multiplexed or colliding application
-        // signatures. Choosing the classifier's highest-ranked match would
-        // guess which application owns the whole flow, so leave it on the
-        // client's default budget and avoid endpoint-cache attribution too.
         if ambiguous_signatures {
             classification.application = None;
             classification.traffic_class = None;
@@ -719,10 +707,6 @@ pub(crate) fn ambiguous_signature_application_ids(
     if ids.len() > 1 { ids } else { Vec::new() }
 }
 
-/// Result of one Geo ASN lookup retained only for a single classification batch.
-///
-/// Keeping misses and failures distinct ensures a repeatedly observed address never
-/// causes repeated provider work, even when its ASN cannot be supplied.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum BatchAsnLookup {
     Found(u32),
@@ -793,8 +777,6 @@ pub(crate) fn resolve_batch_domain<'a>(
         .map(|observation| observation.domain.as_str())
 }
 
-// Link DNS across IPv4/IPv6 only when this batch identifies both addresses
-// unambiguously by the same MAC. An answer shared by other clients is insufficient.
 pub(crate) fn same_batch_device(
     batch: &TelemetryBatch,
     left: &[u8],

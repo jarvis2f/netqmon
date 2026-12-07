@@ -54,7 +54,7 @@ pub struct RoutedTraffic {
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[allow(clippy::struct_field_names)] // Each field is the inclusive start of a tier.
+#[allow(clippy::struct_field_names)]
 pub(crate) struct TierLayout {
     hot_minute_from: i64,
     minute_from: i64,
@@ -234,8 +234,6 @@ impl Archive {
         let dir = root.join("traffic-archive");
         fs::create_dir_all(&dir)?;
         File::open(root)?.sync_all()?;
-        // Startup starts with an empty VerifiedPartCache so every manifest part
-        // undergoes a full SHA-256 check on open.
         let archive = Self {
             dir,
             verified_cache: Mutex::new(VerifiedPartCache::default()),
@@ -333,7 +331,6 @@ impl Archive {
         hot: &mut HotAggregator,
         dirty: &BTreeSet<i64>,
     ) -> io::Result<()> {
-        // Bound startup growth before decoding any archived rows.
         const MAX_REHYDRATED_FACTS: u64 = 131_072;
         let layout = snapshot
             .archive()
@@ -401,7 +398,6 @@ impl Archive {
             }
         }
         for mut rows in buckets.into_values() {
-            // Stable order across replay of the same journal prefix.
             rows.sort_unstable_by_key(|fact| crate::aggregate::FactAddress::from(fact));
             entries.push(self.seal_part(generation, &rows)?);
         }
@@ -452,7 +448,6 @@ impl Archive {
                     continue;
                 }
                 let mut start = part.min_bucket_ms.max(state.layout.day_from);
-                // Rehydrated minute buckets are written only to the projection.
                 while start <= part.max_bucket_ms && start < state.layout.hot_minute_from {
                     if let Some((tier, start)) = state.layout.bucket(start)? {
                         targets.insert((start, tier));
@@ -534,15 +529,6 @@ impl Archive {
         self.compact_with(|_| Ok(()))
     }
 
-    /// Merges adjacent same-tier parts into larger parts, reserving `bytes`
-    /// through `reserve` before the first write.
-    ///
-    /// A run is only merged once it spans the tier's compaction window
-    /// (6h for Minute, 24h for Hour, 90d for Day). This keeps the newest tail
-    /// as small parts while older windows become one part per window, so
-    /// 30 days of Minute parts settle near 120 files instead of one per
-    /// minute. Gaps between parts are allowed: a merged part simply spans
-    /// them and row-group statistics prune queries inside the span.
     pub(crate) fn compact_with(
         &self,
         reserve: impl FnOnce(u64) -> io::Result<()>,
@@ -617,8 +603,6 @@ impl Archive {
     }
 
     pub(crate) fn load_for_write(&self) -> io::Result<Option<Snapshot>> {
-        // The backend writer lock serializes all staging, so no other writer
-        // can still be preparing an unreferenced part.
         let report = manifest::load_current_cached(&self.dir, &self.verified_cache)?;
         let mut unpublished = report.orphan_parts;
         for entry in fs::read_dir(&self.dir)? {
@@ -723,8 +707,6 @@ fn compaction_span_cap(tier: Tier) -> i64 {
 }
 
 fn plan_compaction(layout: TierLayout, entries: &[PartEntry]) -> Vec<CompactChunk> {
-    /// Runs up to this many rows are merged immediately instead of waiting for
-    /// the full compaction window, so small archives compact right away.
     const SMALL_RUN_ROWS: u64 = 8_192;
 
     let mut chunks = Vec::new();
@@ -770,8 +752,6 @@ fn plan_compaction(layout: TierLayout, entries: &[PartEntry]) -> Vec<CompactChun
             });
             index = end;
         } else {
-            // Too large to rewrite eagerly and still below the window; leave it
-            // until it reaches the window and continue with later tiers.
             index = end;
         }
     }

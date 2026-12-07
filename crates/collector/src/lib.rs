@@ -1,5 +1,3 @@
-//! Bounded, authenticated telemetry ingestion for netqmon.
-
 mod auth;
 mod batch_classify;
 mod classification_cache;
@@ -101,7 +99,6 @@ const MAX_PROBE_RESULTS_PER_BATCH: usize = 64;
 const MAX_HASHES_PER_FAVICON_RESULT: usize = 8;
 const MIN_UNAMBIGUOUS_SIGNATURE_CONFIDENCE: f64 = 0.80;
 const GATEWAY_REPLACEMENT_STALE_AFTER_MS: u64 = 5 * 60 * 1_000;
-/// glibc: return free heap pages to the operating system after maintenance.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[allow(unsafe_code)]
 fn trim_allocator() {
@@ -230,8 +227,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(25);
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-/// Batch size shared by the periodic DNS worker, manual retention runs, and
-/// retention continuations. Falls back to the pre-split retention variable.
 pub(crate) fn dns_prune_batch_rows() -> usize {
     let parse = |name: &str| {
         std::env::var(name)
@@ -345,8 +340,6 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
     tracing::info!(address = %config.public_addr, "public ingestion listener started");
     tracing::info!(address = %config.internal_addr, "internal listener started");
 
-    // Close the control-plane SQLite connections on ordinary service stops so
-    // the fail-closed upgrade probe can distinguish a clean restart.
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let shutdown = async move {
@@ -381,7 +374,6 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
     tokio::select! {
         result = &mut serving => result?,
         () = shutdown.clone() => {
-            // Long-lived SSE sessions may outlast the service stop budget.
             if let Ok(result) = tokio::time::timeout(Duration::from_secs(4), serving).await {
                 result?;
             }
@@ -728,7 +720,6 @@ struct CollectorState {
     query_classifier: ClassifierHandle,
     query_geo: Arc<RwLock<Arc<dyn GeoProvider>>>,
     summary_pages: query_api::summary_cache::SummaryPageCache,
-    /// Last time archive compaction ran, in Unix milliseconds.
     last_compaction_ms: Arc<std::sync::atomic::AtomicU64>,
     icon_service: Arc<IconService>,
     sampling: Arc<dpi::SamplingService>,
@@ -945,7 +936,6 @@ impl CollectorState {
     }
 
     fn with_traffic_store(mut self, dir: &Path) -> Result<Self, Box<dyn Error>> {
-        // Production callers have already passed the guard in open_sqlite_for_collector.
         std::fs::create_dir_all(dir)?;
         let parent = dir
             .parent()
@@ -1099,8 +1089,6 @@ impl CollectorState {
         &self,
         batch: &TelemetryBatch,
     ) -> Result<BatchDisposition, TelemetryIngestError> {
-        // Serialize writer-side caches without holding the query/state mutex
-        // while classifier IPC is in flight.
         let processing_guard = self
             .processing
             .lock()
@@ -1371,13 +1359,6 @@ impl CollectorState {
                 );
             self.summary_pages.invalidate();
             apply_res.map_err(StorageError::Traffic)?;
-            // Merge adjacent cold archive parts so 30 days of minute data stay
-            // within the query part budget instead of one part per minute.
-            // Compaction failure must not fail maintenance: traffic is already
-            // correct, only the part count stays higher.
-            // Compaction is the CPU-heaviest maintenance work. Run it every
-            // five minutes instead of every tick so dashboard queries and
-            // ingest are not interrupted by a full pass each minute.
             let due = self
                 .last_compaction_ms
                 .load(std::sync::atomic::Ordering::Relaxed);
@@ -1531,9 +1512,6 @@ impl CollectorState {
         self.checkpoint_sqlite_wal_if_larger_than(sqlite_wal_truncate_threshold_bytes());
     }
 
-    /// Force a TRUNCATE checkpoint after a large bounded delete. Respects an
-    /// explicit `NETQMON_SQLITE_WAL_TRUNCATE_BYTES=0` (automatic checkpointing
-    /// disabled) and never touches the database file outside SQLite.
     fn force_checkpoint_sqlite_wal(&self) {
         if sqlite_wal_truncate_threshold_bytes() == 0 {
             return;
@@ -1545,9 +1523,6 @@ impl CollectorState {
         if threshold_bytes == 0 {
             return;
         }
-        // Copy the path while holding the Collector mutex, then open and run
-        // the checkpoint after the guard has been dropped. This keeps TRUNCATE
-        // checkpoint work off the ingestion critical section.
         let path = { self.lock().storage.database_file_path() };
         let Some(path) = path else {
             return;
@@ -1728,7 +1703,7 @@ impl CollectorInner {
             .persist_classified_batch(batch, attributions, device_identities, received_at)
     }
 
-    fn reclassify_sample(
+    fn reclassify_sample_in_all_directions(
         &mut self,
         gateway: &str,
         flow: &netqmon_protocol::v1::FlowDelta,

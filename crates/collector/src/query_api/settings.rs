@@ -183,8 +183,6 @@ pub(crate) async fn run_retention(State(state): State<CollectorState>) -> Respon
         let _retention_guard = retention_guard;
         let now = now_ms();
         task_state.run_maintenance_locked(true, now)?;
-        // The manual endpoint keeps its historical DNS behavior: run one
-        // bounded batch under the same lock and report the remaining backlog.
         task_state.prune_expired_dns(now, crate::dns_prune_batch_rows())
     })
     .await;
@@ -336,7 +334,6 @@ pub(crate) async fn post_geo_update(
     body: Option<Json<GeoUpdateRequest>>,
 ) -> Response {
     let payload = body.map(|b| b.0).unwrap_or_default();
-    // A client disconnect must allow publication and provider reload to finish together.
     match tokio::task::spawn_blocking(move || update_and_reload_geo(&state, payload)).await {
         Ok(response) => response,
         Err(error) => api_error(

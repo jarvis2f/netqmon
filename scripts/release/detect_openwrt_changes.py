@@ -1,5 +1,3 @@
-"""Decide whether a tagged release needs OpenWrt packages (Python 3.11+)."""
-
 import copy
 import os
 import re
@@ -34,14 +32,16 @@ def git(repo: Path, *args: str) -> str:
     return subprocess.check_output(["git", "-C", str(repo), *args], text=True)
 
 
-def previous_tag(repo: Path, revision: str, tag: str) -> str | None:
-    # Stable promotion must compare against the previous stable release, even
-    # when a beta containing the same agent has already been published.
-    matches = (
+def release_tag_globs(tag: str) -> list[str]:
+    return (
         ["--match", "v*-*"]
         if "-" in tag
         else ["--match", "v*", "--exclude", "v*-*"]
     )
+
+
+def previous_release_tag(repo: Path, revision: str, tag: str) -> str | None:
+    matches = release_tag_globs(tag)
     result = subprocess.run(
         [
             "git", "-C", str(repo), "describe", "--tags", "--abbrev=0",
@@ -54,7 +54,6 @@ def previous_tag(repo: Path, revision: str, tag: str) -> str | None:
 
 
 def agent_lock_snapshot(contents: str) -> dict:
-    """Compare only the agent's resolved dependency graph, including build deps."""
     packages = tomllib.loads(contents)["package"]
 
     def resolve(dependency: str) -> dict:
@@ -130,7 +129,7 @@ def relevant_change(repo: Path, base: str, revision: str, path: str) -> bool:
 def detect(repo: Path, revision: str, tag: str, event: str) -> tuple[bool, str, str]:
     if event == "workflow_dispatch":
         return True, "", "Manual run requested"
-    base = previous_tag(repo, revision, tag)
+    base = previous_release_tag(repo, revision, tag)
     if base is None:
         return True, "", "No earlier release tag in this channel; build conservatively"
     paths = git(
@@ -152,8 +151,6 @@ def main() -> None:
             os.environ["GITHUB_EVENT_NAME"],
         )
     except (subprocess.CalledProcessError, ValueError, KeyError) as error:
-        # New/missing manifests and unfamiliar lock formats must never hide a
-        # required release build. Manual dispatch can also force a rebuild.
         build, base, reason = (
             True, "", f"Could not compare release inputs; build conservatively: {error}"
         )

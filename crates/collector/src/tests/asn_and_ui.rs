@@ -467,7 +467,6 @@ async fn destinations_are_enriched_by_the_configured_geo_provider() {
     let state = query_state();
     state.lock().geo_provider = Arc::new(TestGeoProvider);
 
-    // Test default language
     let response = internal_router(state.clone())
         .oneshot(
             Request::builder()
@@ -490,7 +489,6 @@ async fn destinations_are_enriched_by_the_configured_geo_provider() {
     assert_eq!(destination["asn"], 64_496);
     assert_eq!(destination["organization"], "Example Network");
 
-    // Test with ?lang=zh-CN
     let response_zh = internal_router(state)
         .oneshot(
             Request::builder()
@@ -532,7 +530,6 @@ async fn geo_summary_aggregates_country_and_asn_traffic() {
     assert_eq!(value["data"]["top_asns"][0]["asn"], 64_496);
     assert_eq!(value["data"]["country_distribution"][0]["bytes"], 150);
 
-    // Test with ?lang=zh-CN
     let response_zh = internal_router(state)
         .oneshot(
             Request::builder()
@@ -1129,7 +1126,6 @@ async fn ui_api_requires_a_live_cookie_and_validates_paths_and_methods() {
             )
             .await
             .unwrap();
-        // Only the internal query handler checks the page size.
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
     }
 }

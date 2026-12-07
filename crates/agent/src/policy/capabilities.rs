@@ -22,7 +22,6 @@ pub(crate) struct PolicyTopology {
     pub client_limit_reason: Option<String>,
     pub lan_interfaces: Vec<String>,
     pub wan_interfaces: Vec<String>,
-    /// A verified common packet queue, distinct from the routed WAN interfaces.
     pub wan_shaping_interface: Option<String>,
     pub lan_ifindex: Option<u32>,
     pub wan_ifindex: Option<u32>,

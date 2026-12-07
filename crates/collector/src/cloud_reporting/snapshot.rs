@@ -9,12 +9,8 @@ use netqmon_storage::query::{QueryEngine, QueryLimits, TimeWindow};
 use super::etld::normalize_domain;
 use crate::query_api::store::StoreQueries;
 
-/// Maximum distinct domains or NDPI names kept in one aggregate. Bounds the
-/// report worker's memory when a gateway holds millions of sessions.
 pub(crate) const MAX_AGGREGATE_KEYS: usize = 100_000;
 
-/// Reporting scans must not monopolise the interactive query mutex; truncate
-/// the window rather than block the UI for the full interactive timeout.
 const DEFAULT_REPORTING_SCAN_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn reporting_scan_timeout() -> Duration {

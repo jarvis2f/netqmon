@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Convert a release version to an APK version with ordered prereleases."""
-
 import re
 import sys
 

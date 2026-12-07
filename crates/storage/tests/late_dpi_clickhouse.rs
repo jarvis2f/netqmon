@@ -48,8 +48,6 @@ fn disposable_clickhouse() -> TestDatabase {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    // Only generated ASCII identifiers reach the CREATE/DROP statements. Keep
-    // the configured database untouched, even when several tests share a server.
     config.database = format!(
         "netqmon_test_{}_{timestamp}_{}",
         std::process::id(),

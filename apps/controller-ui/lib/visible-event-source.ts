@@ -1,4 +1,3 @@
-/** Reconnect on return so the stream's initial snapshot catches up immediately. */
 export function subscribeVisibleEventSource(
   url: string,
   configure: (events: EventSource) => void,

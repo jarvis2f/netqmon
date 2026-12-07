@@ -4,9 +4,6 @@ use super::*;
 fn session_page_merges_hot_and_cold_with_hot_first_dedup_and_bidirectional_pagination() {
     let (_dir, mut engine) = setup();
 
-    // 4 older sessions that will cool into sessions-archive, plus 1 that stays
-    // in both cold and hot (updated in hot after archiving -> hot must win!).
-    // Include ties at the exact same last_seen_at_ms across cold and hot.
     let cooled_a = FlowDelta {
         client_port: 20_001,
         upload_bytes: 100,
@@ -52,8 +49,6 @@ fn session_page_merges_hot_and_cold_with_hot_first_dedup_and_bidirectional_pagin
         PersistDisposition::Accepted
     );
 
-    // Maintain at BASE + HOUR so all 5 ended sessions are archived into cold
-    // and evicted from hot, keeping 1 active anchor session hot.
     let hot_anchor_time = BASE + HOUR;
     let hot_top = FlowDelta {
         client_port: 20_008,
@@ -82,9 +77,6 @@ fn session_page_merges_hot_and_cold_with_hot_first_dedup_and_bidirectional_pagin
         .maintain_retention(hot_anchor_time, POLICY, 7)
         .unwrap();
 
-    // Now add hot sessions tying cold timestamps (BASE+200, BASE+300) and re-touch
-    // `overlap_cold` (client_port 20_003) in hot with new traffic and a newer last_seen
-    // (BASE + 300), so it exists in BOTH cold and hot!
     let hot_tie = FlowDelta {
         client_port: 20_006,
         upload_bytes: 600,
@@ -136,20 +128,10 @@ fn session_page_merges_hot_and_cold_with_hot_first_dedup_and_bidirectional_pagin
         "overlap session must still exist in cold archive"
     );
 
-    // Expected deduplicated logical sessions (8 total: 4 cold-only + 4 hot including overlap):
-    // (BASE + 100, 20_001) - cold
-    // (BASE + 200, 20_002) - cold
-    // (BASE + 200, 20_004) - cold
-    // (BASE + 200, 20_006) - hot
-    // (BASE + 300, 20_003) - hot (deduped! cold copy at BASE+200 must NOT appear; upload_bytes=400+999=1399)
-    // (BASE + 300, 20_007) - hot
-    // (BASE + 350, 20_005) - cold
-    // (hot_anchor_time, 20_008) - hot
     let query_engine =
         crate::query::QueryEngine::new(crate::query::QueryLimits::default()).unwrap();
     let budget = query_engine.session_scan_budget();
 
-    // Paginate forward in pages of 2 across hot/cold boundaries.
     let mut asc_all = Vec::new();
     let mut cursor: Option<(i64, String)> = None;
     loop {
@@ -188,7 +170,6 @@ fn session_page_merges_hot_and_cold_with_hot_first_dedup_and_bidirectional_pagin
             (hot_anchor_time, 20_008),
         ]
     );
-    // Hot-first verification for the overlapped session (20_003):
     let overlap_rec = asc_all
         .iter()
         .find(|r| r.fact.key.client_port == 20_003)
@@ -196,7 +177,6 @@ fn session_page_merges_hot_and_cold_with_hot_first_dedup_and_bidirectional_pagin
     assert_eq!(overlap_rec.fact.upload_bytes, 1_399);
     assert!(overlap_rec.contributions.is_some());
 
-    // Paginate backward in pages of 3: timestamps descending, same-timestamp IDs ascending.
     let mut desc_all = Vec::new();
     let mut desc_cursor: Option<(i64, String)> = None;
     loop {
@@ -241,7 +221,6 @@ fn session_page_merges_hot_and_cold_with_hot_first_dedup_and_bidirectional_pagin
 fn session_page_handles_window_cursor_boundaries_and_empty_pages() {
     let (_dir, mut engine) = setup();
 
-    // 3 sessions at BASE+100, BASE+200, BASE+300 (first 2 archived to cold, 3rd kept hot).
     let f1 = FlowDelta {
         client_port: 21_001,
         ..traffic_flow(BASE, BASE + 100, FlowLifecycle::Ended)
@@ -272,7 +251,6 @@ fn session_page_handles_window_cursor_boundaries_and_empty_pages() {
     let qe = crate::query::QueryEngine::new(crate::query::QueryLimits::default()).unwrap();
     let budget = qe.session_scan_budget();
 
-    // limit = 0 and inverted/empty windows return empty.
     assert!(
         engine
             .session_page(&budget, None, None, false, 0)
@@ -292,14 +270,12 @@ fn session_page_handles_window_cursor_boundaries_and_empty_pages() {
             .is_empty()
     );
 
-    // Half-open window [BASE+100, BASE+200) includes BASE+100 and excludes BASE+200.
     let w_page = engine
         .session_page(&budget, Some((BASE + 100, BASE + 200)), None, false, 10)
         .unwrap();
     assert_eq!(w_page.len(), 1);
     assert_eq!(w_page[0].fact.key.client_port, 21_001);
 
-    // Cursor before window start (ascending) still starts from window start.
     let before_win = engine
         .session_page(
             &budget,
@@ -317,7 +293,6 @@ fn session_page_handles_window_cursor_boundaries_and_empty_pages() {
         vec![21_002, 21_003]
     );
 
-    // Cursor after window end (descending) starts from window end.
     let after_win_desc = engine
         .session_page(
             &budget,
@@ -335,7 +310,6 @@ fn session_page_handles_window_cursor_boundaries_and_empty_pages() {
         vec![21_002, 21_001]
     );
 
-    // Cursor past the trailing boundary returns empty.
     assert!(
         engine
             .session_page(
@@ -361,7 +335,6 @@ fn session_page_handles_window_cursor_boundaries_and_empty_pages() {
             .is_empty()
     );
 
-    // Exact last item cursor returns empty page.
     let all = engine.session_page(&budget, None, None, false, 10).unwrap();
     let last_cur = record_cursor(&engine, all.last().unwrap());
     assert!(
@@ -377,7 +350,6 @@ fn session_page_handles_window_cursor_boundaries_and_empty_pages() {
             .is_empty()
     );
 
-    // Advancing cold retention hides expired cold sessions even if window covers them.
     let later = BASE + 2 * DAY;
     let keep_hot = FlowDelta {
         client_port: 21_003,
@@ -410,7 +382,6 @@ fn session_page_handles_window_cursor_boundaries_and_empty_pages() {
 fn session_page_prunes_row_groups_and_uses_sidx_without_decoding_unhit_groups() {
     let (_dir, mut engine) = setup();
 
-    // Intern "gateway" via one live hot session at BASE + 2 * HOUR.
     append_flow(
         &mut engine,
         1,
@@ -425,10 +396,6 @@ fn session_page_prunes_row_groups_and_uses_sidx_without_decoding_unhit_groups() 
         .dictionary_id(DictionaryKind::Gateway, "gateway")
         .unwrap();
 
-    // Build 16,420 cold rows across 2 row groups (16,384 + 36):
-    // - RG 0 (0..16,384): first 16,000 rows have increasing last_seen BASE..BASE+15_999,
-    //   and last 384 rows share exact timestamp BASE + 20_000.
-    // - RG 1 (16,384..16,420): all 36 rows share the same timestamp BASE + 20_000.
     let tie_ts = i64::try_from(BASE + 20_000).unwrap();
     let mut cold_rows = Vec::with_capacity(16_420);
     for i in 0..16_420u64 {
@@ -521,9 +488,6 @@ fn session_page_prunes_row_groups_and_uses_sidx_without_decoding_unhit_groups() 
     let qe = crate::query::QueryEngine::new(crate::query::QueryLimits::default()).unwrap();
     let budget = qe.session_scan_budget();
 
-    // 1) Ascending cursor at row 16,389 (inside RG 1 where all rows have last_seen == tie_ts).
-    // Even though RG 0 also has max_last_seen == tie_ts, `.sidx` locates row 16,389 in RG 1,
-    // pruning RG 0 completely and skipping offsets 0..=5 in RG 1!
     let probe_row = &cold_rows[16_389];
     assert_eq!(probe_row.last_seen_at_ms, tie_ts);
     let (page, stats) = engine
@@ -555,8 +519,6 @@ fn session_page_prunes_row_groups_and_uses_sidx_without_decoding_unhit_groups() 
         );
     }
 
-    // 2) Descending query starting at BASE + 100 (`window = [BASE, BASE + 100)`):
-    // RG 1 has min_last_seen == tie_ts > BASE + 100, so RG 1 is pruned by Min/Max stats!
     let (desc_page, desc_stats) = engine
         .session_page_with_stats(&budget, Some((BASE, BASE + 100)), None, true, 5)
         .unwrap();
@@ -572,8 +534,6 @@ fn session_page_prunes_row_groups_and_uses_sidx_without_decoding_unhit_groups() 
         vec![BASE + 99, BASE + 98, BASE + 97, BASE + 96, BASE + 95]
     );
 
-    // 3) Descending cursor inside RG 1 at tie_ts, spanning across RG 1 (30 remaining tie_ts rows)
-    // into RG 0 (rows < tie_ts): verify exact tie order (id ASC) then timestamp DESC.
     let (desc_cross, _) = engine
         .session_page_with_stats(
             &budget,
@@ -646,8 +606,6 @@ fn filtered_cold_page_charges_materialization_for_each_batch_in_one_row_group() 
         row.ended_at_ms = Some(at as i64);
         if i != 0 && i != 64 {
             row.application_id = 0;
-            // Give the group substantial compressed data away from the two
-            // selected rows so one materialization fits the byte allowance.
             row.source_segment = (0..64)
                 .map(|salt| format!("{:016x}", xxh3_64(format!("{i}/{salt}").as_bytes())))
                 .collect();
@@ -708,7 +666,6 @@ fn filtered_cold_page_charges_materialization_for_each_batch_in_one_row_group() 
         Err(QueryError::ScanBudget("session bytes"))
     ));
 
-    // The second match shares a batch with rows past the window end.
     let page = engine
         .session_page_filtered(
             &budget,
@@ -772,7 +729,6 @@ fn session_page_charges_cold_footer_index_verification_and_prefetched_batches() 
         );
     };
 
-    // The requested window is between cold rows in the same row group.
     let gap = Some((BASE + 20, BASE + 30));
     assert!(
         engine
@@ -794,9 +750,6 @@ fn session_page_charges_cold_footer_index_verification_and_prefetched_batches() 
         1,
     ));
 
-    // Ascending only Arrow-decodes the first small row. Descending prefetches
-    // the entire batch before sorting, including the large middle row that
-    // the single-result page never returns.
     let small_page_bytes = footer_bytes + group_bytes + 8192;
     let request = budget(small_page_bytes);
     assert_eq!(
@@ -820,8 +773,6 @@ fn session_page_charges_cold_footer_index_verification_and_prefetched_batches() 
         Err(QueryError::ScanBudget("session rows"))
     ));
 
-    // Change identity without changing contents to force the digest cache
-    // to re-read both files before planning the same request.
     let changed = std::time::UNIX_EPOCH + std::time::Duration::from_secs(12345);
     File::options()
         .write(true)
@@ -842,8 +793,6 @@ fn session_page_charges_cold_footer_index_verification_and_prefetched_batches() 
         false,
         1,
     ));
-    // The successful Parquet verification can be reused on the next call,
-    // while the sidecar still needs its own read and the plan still needs its footer.
     is_byte_error(engine.session_page(
         &budget(entry.index_size_bytes + footer_bytes - 1),
         gap,
@@ -885,11 +834,9 @@ fn session_page_enforces_scan_budget_rows_and_bytes() {
         engine.append_batch(&batch, &[], now).unwrap(),
         PersistDisposition::Accepted
     );
-    // Keep 2 sessions hot and archive 8 to cold.
     engine.projection.as_mut().unwrap().max_sessions = 2;
     engine.maintain_retention(now, POLICY, 7).unwrap();
 
-    // Row budget: 3 rows allowed -> limit=2 succeeds, limit=5 fails with ScanBudget("session rows").
     let row_qe = crate::query::QueryEngine::new(crate::query::QueryLimits {
         hot_scan_rows: 3,
         scan_rows: 3,
@@ -912,7 +859,6 @@ fn session_page_enforces_scan_budget_rows_and_bytes() {
         "unexpected error: {row_err:?}"
     );
 
-    // Byte budget: small scan_bytes fails with ScanBudget("session bytes").
     let byte_qe = crate::query::QueryEngine::new(crate::query::QueryLimits {
         scan_bytes: 512,
         ..crate::query::QueryLimits::default()
@@ -929,7 +875,6 @@ fn session_page_enforces_scan_budget_rows_and_bytes() {
         "unexpected error: {byte_err:?}"
     );
 
-    // Expired deadline returns TimedOut.
     let timeout_qe = crate::query::QueryEngine::new(crate::query::QueryLimits {
         timeout: std::time::Duration::from_nanos(1),
         ..crate::query::QueryLimits::default()
@@ -956,8 +901,6 @@ fn session_page_matches_last_seen_baseline_across_hot_and_partial_cold_cooling()
     let now = BASE + HOUR;
     let mut flows = Vec::new();
     for i in 0..12u32 {
-        // Group timestamps so several sessions share last_seen_at_ms; active sessions
-        // stay within the live window (`now - 1_000`) so `maintain_retention` keeps them.
         let (last_seen, lifecycle) = if i >= 9 {
             (now - 1_000, FlowLifecycle::Active)
         } else {
@@ -986,8 +929,6 @@ fn session_page_matches_last_seen_baseline_across_hot_and_partial_cold_cooling()
         PersistDisposition::Accepted
     );
 
-    // Keep 6 sessions hot (3 active + 3 ended already archived in cold!) and evict 6 to cold.
-    // This leaves 3 ended sessions present in BOTH hot (with contributions) and cold at the same last_seen!
     mixed.projection.as_mut().unwrap().max_sessions = 6;
     mixed.maintain_retention(now, POLICY, 7).unwrap();
     assert_eq!(mixed.projection().unwrap().sessions.len(), 6);
@@ -1161,38 +1102,31 @@ fn hot_session_evict_removes_eligible_cold_sessions_cleans_indexes_and_persists_
     engine.set_test_hot_session_evict_enabled(true);
     let now = BASE + HOUR;
 
-    // 1) Ended > 60s without policy_flow, sharing remote_ip 192.0.2.1 with hot recent session.
     let cold_plain = FlowDelta {
         client_port: 20_001,
         ..traffic_flow(BASE, BASE + 100, FlowLifecycle::Ended)
     };
-    // 2) Ended > 60s with historical policy_flow (already removed from sessions_by_policy_flow),
-    //    using its own unique remote_ip 192.0.2.202.
     let cold_ended_policy = FlowDelta {
         client_port: 20_002,
         remote_ip: vec![192, 0, 2, 202],
         policy_flow_id: "pf-ended".to_owned(),
         ..traffic_flow(BASE + 1_000, BASE + 1_100, FlowLifecycle::Ended)
     };
-    // 3) Ended < 60s -> must stay hot.
     let hot_recent_ended = FlowDelta {
         client_port: 20_003,
         ..traffic_flow(now - 20_000, now - 10_000, FlowLifecycle::Ended)
     };
-    // 4) Ended > 60s but receives recent Evidence within 60s -> must stay hot.
     let hot_recent_evidence = FlowDelta {
         client_port: 20_004,
         remote_ip: vec![192, 0, 2, 204],
         ..traffic_flow(BASE + 2_000, BASE + 2_100, FlowLifecycle::Ended)
     };
-    // 5) Un-ended active session with policy_flow_id (within 30m grace -> keep hot).
     let hot_active_policy = FlowDelta {
         client_port: 20_005,
         remote_ip: vec![192, 0, 2, 205],
         policy_flow_id: "pf-active".to_owned(),
         ..traffic_flow(now - 500_000, now - 200_000, FlowLifecycle::Active)
     };
-    // 6) Un-ended active session without policy_flow_id (within 30m grace -> keep hot).
     let hot_active_plain = FlowDelta {
         client_port: 20_006,
         remote_ip: vec![192, 0, 2, 206],
@@ -1258,7 +1192,6 @@ fn hot_session_evict_removes_eligible_cold_sessions_cleans_indexes_and_persists_
 
     engine.maintain_retention(now, POLICY, 7).unwrap();
 
-    // Cold-written eligible sessions removed from hot projection + all derived indexes.
     let proj = engine.projection().unwrap();
     assert_eq!(proj.sessions.len(), 4);
     assert!(!proj.sessions.contains_key(&k_cold_plain));
@@ -1289,11 +1222,9 @@ fn hot_session_evict_removes_eligible_cold_sessions_cleans_indexes_and_persists_
             .any(|k| *k == k_hot_active_policy)
     );
 
-    // Legacy hot-only APIs are unchanged and only observe the 4 hot sessions.
     assert_eq!(engine.sessions().unwrap().count(), 4);
     assert_eq!(engine.session_records().unwrap().count(), 4);
 
-    // New cold-capable APIs still return the 2 cold records + 4 hot records.
     let got_cold_plain = engine.session_by_id(&id_cold_plain).unwrap().unwrap();
     assert_eq!(got_cold_plain.fact, expected_cold_plain.fact);
     assert_eq!(got_cold_plain.attribution, expected_cold_plain.attribution);
@@ -1333,7 +1264,6 @@ fn hot_session_evict_removes_eligible_cold_sessions_cleans_indexes_and_persists_
         vec![20_003, 20_005, 20_006, 20_004, 20_002, 20_001]
     );
 
-    // Restart consistency: evicted sessions stay out of hot projection and counts/pages match.
     drop(engine);
     let mut reopened = TrafficEngine::open(dir.path()).unwrap();
     reopened.set_test_hot_session_evict_enabled(true);
@@ -1363,8 +1293,6 @@ fn hot_session_evict_removes_eligible_cold_sessions_cleans_indexes_and_persists_
         asc_page
     );
 
-    // Advance past 60s for hot_recent_ended and hot_recent_evidence: both cool & evict,
-    // while active sessions remain hot.
     reopened
         .maintain_retention(now + 60_001, POLICY, 7)
         .unwrap();
@@ -1379,7 +1307,6 @@ fn hot_session_evict_removes_eligible_cold_sessions_cleans_indexes_and_persists_
         }
     );
 
-    // Also verify real env var switching via child process.
     let env_dir = tempfile::tempdir().unwrap();
     let test = format!(
         "{}::hot_session_evict_removes_eligible_cold_sessions_cleans_indexes_and_persists_across_reopen",
@@ -1405,7 +1332,6 @@ fn hot_session_evict_budget_triggers_cooling_on_admission_and_retains_un_evictab
     let (dir, mut engine) = setup();
     engine.set_test_hot_session_evict_enabled(true);
 
-    // 1) Admission triggers synchronous cooling + hot unloading when projected bytes exceed budget.
     append_flow(
         &mut engine,
         1,
@@ -1427,8 +1353,6 @@ fn hot_session_evict_budget_triggers_cooling_on_admission_and_retains_un_evictab
         .session_id(&engine.ingest)
         .unwrap();
 
-    // Limit fits 1 session, so admitting a 2nd session > 60s later triggers cooling + hot eviction
-    // before committing batch 2.
     engine.set_test_hot_session_max_bytes(one_session_bytes);
     let now = BASE + 120_000;
     append_flow(
@@ -1452,8 +1376,6 @@ fn hot_session_evict_budget_triggers_cooling_on_admission_and_retains_un_evictab
     );
     assert!(engine.session_by_id(&cold_id).unwrap().is_some());
 
-    // 2) If hot sessions still exceed budget after cooling (active or < 60s),
-    //    reject pre-write with StorageFull without touching the journal, and accept on retry.
     let ack_before = engine.ingest.acknowledged_through();
     engine.set_test_hot_session_max_bytes(1);
     let rejected = TelemetryBatch {
@@ -1530,7 +1452,6 @@ fn hot_session_evict_preserves_hot_sessions_on_cold_or_checkpoint_failure_and_wh
         return;
     }
 
-    // 1) Cold session manifest publication failure keeps hot sessions and derived indexes intact.
     {
         let (_dir, mut engine) = setup();
         engine.set_test_hot_session_evict_enabled(true);
@@ -1568,8 +1489,6 @@ fn hot_session_evict_preserves_hot_sessions_on_cold_or_checkpoint_failure_and_wh
         );
     }
 
-    // 2) Projection/traffic checkpoint failure after cold manifest write does not drop hot
-    //    sessions across reopen; retrying maintain completes eviction cleanly.
     {
         let (dir, mut engine) = setup();
         engine.set_test_hot_session_evict_enabled(true);
@@ -1601,7 +1520,6 @@ fn hot_session_evict_preserves_hot_sessions_on_cold_or_checkpoint_failure_and_wh
         );
     }
 
-    // 3) Unwritten session (skipped by retention floor) is not deleted by hot-eviction.
     {
         let (_dir, mut engine) = setup();
         engine.set_test_hot_session_evict_enabled(true);
@@ -1612,8 +1530,6 @@ fn hot_session_evict_preserves_hot_sessions_on_cold_or_checkpoint_failure_and_wh
         end.flows[0].last_seen_unix_ms = now - 10_000;
         engine.append_batch(&end, &[], now - 10_000).unwrap();
         engine.maintain_retention(now, POLICY, 1).unwrap();
-        // Cold archive skipped BASE (last_seen < now - 1d), while evict_sessions kept it
-        // because ended_at_ms >= now - 1d. Unwritten to cold => must remain hot.
         assert_eq!(engine.projection().unwrap().sessions.len(), 1);
         assert_eq!(
             engine
@@ -1626,7 +1542,6 @@ fn hot_session_evict_preserves_hot_sessions_on_cold_or_checkpoint_failure_and_wh
         );
     }
 
-    // 4) NETQMON_COLD_SESSIONS=false with NETQMON_HOT_SESSION_EVICT=true never deletes hot.
     {
         let dir = tempfile::tempdir().unwrap();
         let test = format!(
@@ -1656,7 +1571,6 @@ fn unique_session_count_excludes_the_cold_copy_when_hot_is_outside_the_window() 
     let (_dir, mut engine) = setup();
     append(&mut engine, 1, BASE, 10);
     let mut stale = session_row_at(&engine, BASE);
-    // Model a pre-fix projection where the hot last-seen value regressed.
     stale.last_seen_at_ms = (BASE + HOUR + 10) as i64;
     stale.ended_at_ms = Some(stale.last_seen_at_ms);
     let mut neighbor_key = engine.sessions().unwrap().next().unwrap().key;

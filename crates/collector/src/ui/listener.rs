@@ -103,7 +103,6 @@ fn classify_asset_path(path: &str) -> Result<bool, ()> {
         normalized = rest.trim_start_matches('/');
     }
     if normalized == "assets" || normalized.starts_with("assets/") {
-        // Only a literal asset prefix reaches the dedicated asset service.
         return (path.strip_prefix('/') == Some(normalized))
             .then_some(true)
             .ok_or(());

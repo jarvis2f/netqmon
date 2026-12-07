@@ -168,8 +168,6 @@ impl FlowAttribution {
             self.protocol_id.clone_from(&incoming.protocol_id);
             self.protocol_confidence = incoming.protocol_confidence;
         }
-        // Category/role follow application identity when one is known. A generic
-        // protocol result must never replace an application's category.
         let category = !Self::known_dimension(&self.application_id)
             && Self::known_dimension(&incoming.category_id)
             && (!Self::known_dimension(&self.category_id) || protocol || org);
@@ -192,8 +190,6 @@ impl FlowAttribution {
             self.domain.clone_from(&incoming.domain);
         }
         if app || org || protocol || category || role {
-            // Preserve evidence from independent dimensions, including the domain
-            // that established an application before late protocol metadata arrived.
             let mut evidence: Vec<serde_json::Value> =
                 serde_json::from_str(&self.evidence_json).unwrap_or_default();
             for item in serde_json::from_str::<Vec<serde_json::Value>>(&incoming.evidence_json)
@@ -326,8 +322,6 @@ pub struct RetentionPolicy {
 impl Default for RetentionPolicy {
     fn default() -> Self {
         Self {
-            // Session detail is kept for 24h; long-term trends are carried by
-            // the minute/hour/day traffic aggregates, not by raw sessions.
             flow_sessions_days: 1,
             dns_days: 7,
             minute_days: 30,
@@ -1290,7 +1284,6 @@ fn commit_active_flows(
     batch: &TelemetryBatch,
     staged: HashMap<FlowKey, ActiveFlow>,
 ) {
-    // An End can remove a staged entry, so publish deletions as well as updates.
     for flow in &batch.flows {
         active.remove(&FlowKey::from_batch(&batch.gateway_id, flow));
     }
@@ -1348,8 +1341,6 @@ impl FlowKey {
 
 #[derive(Clone, Debug)]
 struct ActiveFlow {
-    // Most IDs are derivable from the flow key and start time; retain an
-    // override only for historical rows that used a non-canonical ID.
     session_id_override: Option<Box<str>>,
     client_mac: Vec<u8>,
     device_id: Option<i64>,
@@ -1360,8 +1351,6 @@ struct ActiveFlow {
     last_seen_at: i64,
     checkpointed_at: i64,
     last_received_at: i64,
-    // Unknown classifications are common. Share the canonical default across
-    // cache entries and detach only when attribution receives new evidence.
     attribution: Arc<FlowAttribution>,
     scope: i64,
     path_type: i64,
@@ -1478,10 +1467,10 @@ fn sample_matches(key: &FlowKey, current: &ActiveFlow, gateway: &str, flow: &Flo
         && current.last_seen_at >= to_i64(flow.first_seen_unix_ms.saturating_sub(1))
 }
 
-// Late DPI must not erase the independently established DNS/application identity.
-fn apply_late_protocol(current: &mut FlowAttribution, incoming: &FlowAttribution) {
-    // Legacy ClickHouse protocol rewrite. SQLite uses the transactional,
-    // dimension-aware path in attribution::reclassify_sqlite instead.
+fn apply_late_protocol_preserving_identity(
+    current: &mut FlowAttribution,
+    incoming: &FlowAttribution,
+) {
     current.protocol_id.clone_from(&incoming.protocol_id);
     current.protocol_confidence = incoming.protocol_confidence;
     if incoming.application_id != "unknown"

@@ -1,6 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0
- * Compile-time opt-in instrumentation. Not a policy-enforcement backend.
- */
+/* SPDX-License-Identifier: Apache-2.0 */
 #ifndef NETQMON_QOS_POC_H
 #define NETQMON_QOS_POC_H
 
@@ -32,8 +30,6 @@ struct {
     __type(value, struct qos_poc_config);
 } qos_poc_config_map SEC(".maps");
 
-/* ingress before/after classification, IFB egress, LAN egress before/after,
- * and the non-direct-action matcher immediately before mirred. */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 6);
@@ -62,8 +58,6 @@ static __always_inline void qos_poc_observe(struct __sk_buff *skb, __u32 slot)
     }
 }
 
-/* Exact test endpoints only. This intentionally does not infer application
- * identities, classify arbitrary client networks, or advertise QoS support. */
 static __always_inline int qos_poc_equal(const __u8 *a, const __u8 *b, int size)
 {
     if (size == 4) {
@@ -132,7 +126,7 @@ static NETQMON_BPF_SUBPROGRAM int qos_poc_ingress(struct __sk_buff *skb)
     skb->priority = NETQMON_QOS_CLASSID(NETQMON_QOS_UPLOAD_MAJOR,
                                        NETQMON_QOS_POC_LEAF_MINOR);
     qos_poc_observe(skb, 1);
-    return -1; /* TC_ACT_UNSPEC / TCX_NEXT: reach the mirred matcher. */
+    return -1;
 }
 
 static NETQMON_BPF_SUBPROGRAM void qos_poc_egress(struct __sk_buff *skb)
@@ -141,10 +135,6 @@ static NETQMON_BPF_SUBPROGRAM void qos_poc_egress(struct __sk_buff *skb)
     if (!config || skb->ifindex != config->lan_ifindex)
         return;
     int direction = qos_poc_direction(skb, config);
-    /* Only the exact client-facing download tuple consumes that budget.
-     * SNAT and proxy-created upstream sockets may erase upload metadata;
-     * all other LAN egress traffic explicitly takes the real bypass leaf.
-     * Neither skb_iif nor an upstream proxy tuple is an application identity. */
     qos_poc_observe(skb, 3);
     if (direction == 2)
         skb->priority = NETQMON_QOS_CLASSID(NETQMON_QOS_DOWNLOAD_MAJOR,
@@ -165,7 +155,7 @@ int netqmon_qos_poc_match(struct __sk_buff *skb)
         qos_poc_direction(skb, config) != 1)
         return 0;
     qos_poc_observe(skb, 5);
-    return -1; /* Match the configured non-direct-action mirred extension. */
+    return -1;
 }
 
 SEC("tc")
@@ -177,8 +167,6 @@ int netqmon_qos_poc_ifb(struct __sk_buff *skb)
     return -1;
 }
 
-/* One-arm capture runs on bridge members. Classify at the bridge's actual
- * shaping egress without introducing a second accounting/sampling hook. */
 SEC("tc")
 int netqmon_qos_poc_lan_egress(struct __sk_buff *skb)
 {

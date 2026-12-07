@@ -19,7 +19,6 @@ pub struct TimeWindow {
     pub to_ms: i64,
 }
 
-// The contract is currently loaded only by the library test harness.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FactDimension {

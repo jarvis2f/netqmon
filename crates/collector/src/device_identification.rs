@@ -519,7 +519,6 @@ pub(crate) fn refresh_mac_dataset(
     Ok(dataset)
 }
 
-/// Compact, deduplicated vendor string pool backing `MacPrefixDataset`.
 #[derive(Clone, Debug, Default)]
 struct VendorArena {
     buf: String,
@@ -540,7 +539,6 @@ impl VendorArena {
     }
 }
 
-/// Sorted prefix table for a single prefix bit-length (e.g. 24, 28, 36, 40).
 #[derive(Clone, Debug)]
 struct PrefixBucket {
     bits: u8,
@@ -548,8 +546,6 @@ struct PrefixBucket {
     vendor_ids: Vec<u32>,
 }
 
-/// Compact in-memory MAC prefix dataset organized by descending bit length for
-/// O(log N) longest-prefix lookup without duplicating strings or prefix vectors.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MacPrefixDataset {
     pub(crate) metadata: MacDatasetMetadata,
@@ -673,18 +669,9 @@ impl<'a> DatasetBuilder<'a> {
 
     fn finish(mut self, mut metadata: MacDatasetMetadata) -> MacPrefixDataset {
         self.vendors.shrink_to_fit();
-        // Store longest bit-lengths first; within each bucket keep the earliest
-        // source entry on duplicate prefix keys to preserve legacy find() semantics.
         let mut buckets = Vec::with_capacity(self.by_bits.len());
-        for (bits, mut entries) in self.by_bits.into_iter().rev() {
-            entries.sort_unstable_by_key(|&(prefix, order, _)| (prefix, order));
-            entries.dedup_by_key(|entry| entry.0);
-            let mut prefixes = Vec::with_capacity(entries.len());
-            let mut vendor_ids = Vec::with_capacity(entries.len());
-            for (prefix, _, vendor_id) in entries {
-                prefixes.push(prefix);
-                vendor_ids.push(vendor_id);
-            }
+        for (bits, entries) in self.by_bits.into_iter().rev() {
+            let (prefixes, vendor_ids) = dedup_prefixes_keep_earliest_source(entries);
             buckets.push(PrefixBucket {
                 bits,
                 prefixes,
@@ -698,6 +685,18 @@ impl<'a> DatasetBuilder<'a> {
             buckets,
         }
     }
+}
+
+fn dedup_prefixes_keep_earliest_source(mut entries: Vec<(u64, u32, u32)>) -> (Vec<u64>, Vec<u32>) {
+    entries.sort_unstable_by_key(|&(prefix, order, _)| (prefix, order));
+    entries.dedup_by_key(|entry| entry.0);
+    let mut prefixes = Vec::with_capacity(entries.len());
+    let mut vendor_ids = Vec::with_capacity(entries.len());
+    for (prefix, _, vendor_id) in entries {
+        prefixes.push(prefix);
+        vendor_ids.push(vendor_id);
+    }
+    (prefixes, vendor_ids)
 }
 
 impl MacPrefixDataset {
@@ -863,7 +862,6 @@ impl IdentityResolver {
     }
 
     fn best(&self, field: &str) -> (Option<String>, f64) {
-        // One vote per independent source. Repeated packets never manufacture confidence.
         let now = self.now.max(
             self.evidence
                 .iter()
@@ -893,7 +891,6 @@ impl IdentityResolver {
             let decay = if matches!(evidence.source.as_str(), "mac_oui" | "matter_dataset") {
                 1.0
             } else {
-                // Weak observations have a one-day half-life; stronger ones a week.
                 2.0_f64.powf(-age_days / if evidence.confidence < 0.7 { 1.0 } else { 7.0 })
             };
             let score = (evidence.confidence * priority_weight * decay).clamp(0.0, 0.99);
@@ -1290,7 +1287,6 @@ mod tests {
     #[test]
     fn vendor_arena_rejects_offset_overflow_before_appending() {
         let mut builder = DatasetBuilder::new();
-        // Model a full arena without allocating 4 GiB of vendor strings.
         builder.vendors.offsets.push(u32::MAX);
         assert_eq!(
             builder.push(0xa0b2c3, 24, "Vendor"),
@@ -1620,21 +1616,17 @@ mod tests {
         let compact = MacPrefixDataset::from_ieee_oui(raw, "http://example.test/oui.txt").unwrap();
 
         let test_macs: &[&[u8]] = &[
-            // Overlapping 24 / 28 / 36 / 40
             &[0xa0, 0xb2, 0xc3, 0xd4, 0xe5, 0x99], // 40-bit
             &[0xa0, 0xb2, 0xc3, 0xd4, 0xe0, 0x01], // 36-bit
             &[0xa0, 0xb2, 0xc3, 0xd0, 0x00, 0x01], // 28-bit
             &[0xa0, 0xb2, 0xc3, 0x00, 0x00, 0x01], // 24-bit (first wins!)
-            // Colon / dot / plain variants
             &[0x11, 0x22, 0x33, 0x4f, 0x00, 0x01], // 28-bit
             &[0x11, 0x22, 0x33, 0x00, 0x00, 0x01], // 24-bit
             &[0x44, 0x55, 0x66, 0x77, 0x88, 0xaa], // 40-bit
             &[0x44, 0x55, 0x66, 0x77, 0x80, 0xaa], // 36-bit
             &[0x44, 0x55, 0x66, 0x77, 0x99, 0xaa], // no match
-            // 48-bit exact & near miss
             &[0x99, 0x88, 0x77, 0x66, 0x55, 0x44],
             &[0x99, 0x88, 0x77, 0x66, 0x55, 0x45],
-            // Non-matching & invalid lengths
             &[0xaa, 0xbb, 0xcc, 0x01, 0x02, 0x03],
             &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
             &[0xa0, 0xb2, 0xc3],
@@ -1649,7 +1641,6 @@ mod tests {
             );
         }
 
-        // Verify save_atomic -> load round-trip preserves identical lookups and schema
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mac-prefixes.json");
         compact.save_atomic(&path).unwrap();

@@ -1,4 +1,3 @@
-//! Counts unique stored clients and flow sessions, never sample packets or payloads.
 use netqmon_storage::Storage;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};

@@ -424,9 +424,6 @@ fn projection_checkpoint_rejects_stale_version_and_generation_mismatch() {
 
 #[test]
 fn old_v5_checkpoint_restores_classification_for_hot_and_cold_applications() {
-    // Captured from the v5 checkpoint writer at f0c6bf2 after the same
-    // ingest and maintenance below. The old summary has no classification
-    // or recognition fields, and its checkpoint contains only the hot row.
     let old_v5 = concat!(
         "28b52ffd0048941f00c6ffaa23406d9b0374c18350b6afacc7418f5e6c761969",
         "3da79606958977213242df641c453910a3009e009e0070757cde59dc9ec2f58e",
@@ -933,7 +930,6 @@ fn dedup_state_survives_traffic_retention() {
         PersistDisposition::Duplicate,
     );
     assert!(backend.query_window(ALL).unwrap().is_empty());
-    // A new identity with old event time is acknowledged without recreating expired traffic.
     assert_eq!(
         backend
             .append_batch(&batch(2, BASE, 10), &[], NOW + DAY)
@@ -1023,7 +1019,6 @@ fn archive_recovers_journaled_evidence_after_failed_manifest_publish() {
     let generation = snapshot.generation();
     drop(snapshot);
 
-    // Force manifest staging to fail after the evidence and new part are durable.
     let blocker = dir
         .path()
         .join("traffic-archive")
@@ -1151,7 +1146,6 @@ fn session_indexes_survive_archive_retention_and_reclassify() {
         backend.append_batch(&first, &attrs, BASE).unwrap(),
         PersistDisposition::Accepted
     );
-    // Zero-byte Ended event must not advance device_last_traffic_seen.
     let heartbeat = TelemetryBatch {
         gateway_id: "gateway".into(),
         boot_id: "boot".into(),
@@ -1171,7 +1165,6 @@ fn session_indexes_survive_archive_retention_and_reclassify() {
         backend.append_batch(&heartbeat, &[], BASE + 900).unwrap(),
         PersistDisposition::Accepted
     );
-    // Reclassify first flow to a higher-confidence org and app.
     backend
         .reclassify_flow(
             "gateway",
@@ -1187,7 +1180,6 @@ fn session_indexes_survive_archive_retention_and_reclassify() {
             BASE + 1_000,
         )
         .unwrap();
-    // Expire all traffic tiers via retention and verify session-derived indexes remain intact.
     backend.maintain_traffic(NOW + 10 * DAY, POLICY).unwrap();
     assert!(backend.query_window(ALL).unwrap().is_empty());
 
@@ -1316,7 +1308,6 @@ fn traffic_path_does_not_depend_on_legacy_attribution_module() {
     backend
         .reclassify_flow("gateway", &flow, &incoming, BASE + 10)
         .unwrap();
-    // Re-applying identical evidence must be a no-op via FlowAttribution::merge.
     backend
         .reclassify_flow("gateway", &flow, &incoming, BASE + 20)
         .unwrap();
@@ -1571,7 +1562,6 @@ fn contributions_follow_the_published_retention_boundary() {
     input.flows.truncate(1);
     backend.append_batch(&input, &[], NOW + DAY).unwrap();
     assert_eq!(contribution_count(&backend), 1);
-    // Expired traffic does not displace a contribution still inside retention.
     input.sequence = 3;
     backend.append_batch(&input, &[], NOW + DAY).unwrap();
     assert_eq!(contribution_count(&backend), 1);

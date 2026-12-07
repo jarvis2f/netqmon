@@ -557,7 +557,6 @@ impl StoreQueries {
                 return Ok(());
             }
         }
-        // Complementing the primary key reverses its order, including at i64::MIN.
         let sort_key = if options.descending {
             !sort_value
         } else {
@@ -720,8 +719,6 @@ fn full_flow_json(
 ) -> Value {
     let fact = record.fact;
     let attr = record.attribution;
-    // The flow DTO reports raw attribution. Application queries and search use
-    // the effective application group derived from application and protocol IDs.
     let application = if attr.application_id.is_empty() {
         "unknown"
     } else {
@@ -816,7 +813,6 @@ pub(super) fn client_flow_json(
 ) -> Value {
     let fact = record.fact;
     let attr = record.attribution;
-    // Keep the same raw application field as Flow History.
     let application = if attr.application_id.is_empty() {
         "unknown"
     } else {

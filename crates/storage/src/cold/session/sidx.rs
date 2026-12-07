@@ -302,7 +302,6 @@ pub(super) fn lookup_sidx_entry<R: Read + Seek>(
         Ok(decode_sidx_entry(&buf))
     };
 
-    // Binary search lower_bound for `target_hash`.
     let mut lo = 0u32;
     let mut hi = hdr.entry_count;
     while lo < hi {
@@ -315,7 +314,6 @@ pub(super) fn lookup_sidx_entry<R: Read + Seek>(
         }
     }
 
-    // Scan all entries matching `target_hash` (handles arbitrary hash collisions).
     let target_bytes = target_session_id.as_bytes();
     let mut idx = lo;
     let mut id_buf = Vec::new();

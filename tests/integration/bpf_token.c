@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-// Include the loader to exercise its internal preflight without requiring a
-// token-capable kernel. Remaining definitions come from the same libbpf archive.
 #include "../../crates/libbpf-sys/libbpf/src/libbpf.c"
 #include <assert.h>
 
@@ -25,7 +23,7 @@ int __wrap_bpf_prog_load(enum bpf_prog_type type, const char *name,
     (void)count;
     load_attempts++;
     load_options += opts != NULL;
-    errno = EPERM; // Simulate a restricted token/environment denying probes.
+    errno = EPERM;
     return -EPERM;
 }
 
@@ -51,7 +49,6 @@ int main(void)
     assert(memlock_attempts == 1);
     assert(load_options == 0);
 
-    // Without a token, feature detection still obeys actual probe results.
     cache.token_fd = 0;
     assert(!feat_supported(&cache, FEAT_EXP_ATTACH_TYPE));
     assert(load_attempts == 3);

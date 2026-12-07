@@ -330,8 +330,6 @@ fn parse_insight_window(
             &error.body_text(),
         ))
     })?;
-    // Default windows are minute-aligned so repeated dashboard polls can hit
-    // the 30-second insights cache instead of recomputing a new exact-now key.
     let to = query.to.unwrap_or_else(|| now_ms() / 60_000 * 60_000);
     let from = query
         .from
@@ -392,7 +390,6 @@ struct FlowPageOptions {
     cursor: Option<FlowCursor>,
 }
 
-// The persistent page header needs no traffic history, flows, or aggregate scans.
 async fn overview_status(State(state): State<CollectorState>) -> Response {
     let topology = state
         .realtime_snapshot()
@@ -824,7 +821,6 @@ struct UpdateClientRequest {
     device_type: Option<Option<String>>,
 }
 
-// Missing fields leave a setting unchanged; explicit null clears it.
 fn deserialize_client_update<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
 where
     D: serde::Deserializer<'de>,

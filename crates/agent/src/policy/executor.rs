@@ -160,8 +160,6 @@ pub(crate) fn priority_runtime_capabilities(
     };
     PolicyCapabilities {
         client_block,
-        // The priority runtime accepts client-total limits, but deliberately
-        // rejects Internet-only client limits. These are distinct capabilities.
         client_limit: PolicyCapability::Unsupported,
         application_block: application_capability,
         application_limit: application_capability,
@@ -1148,8 +1146,6 @@ pub(crate) fn status_json(config: &AgentConfig) -> serde_json::Value {
     };
     serde_json::json!({
         "policy_backend": policy_backend,
-        // This command runs in a new process. Its environment cannot attest
-        // to the backend selected by an already-running Agent.
         "policy_backend_status_source": "cli_process_environment",
         "policy_backend_runtime_verified": false,
         "gateway_id": state.as_ref().map(|state| state.gateway_id.as_str()),
@@ -1184,6 +1180,11 @@ pub(crate) fn status_json(config: &AgentConfig) -> serde_json::Value {
     })
 }
 
+fn has_enabled_application_policy(snapshot: &PolicyWireFrame) -> bool {
+    matches!(snapshot, PolicyWireFrame::PolicySnapshot { policies, .. }
+        if policies.iter().any(|policy| policy.spec.enabled && is_application_policy(policy)))
+}
+
 pub(crate) fn restore_command(config: &AgentConfig) -> Result<(), String> {
     if !is_root() {
         return Err("policy resume must run as root".to_owned());
@@ -1191,13 +1192,7 @@ pub(crate) fn restore_command(config: &AgentConfig) -> Result<(), String> {
     let saved = state::load_any(&config.policy_state_path)?
         .ok_or_else(|| "no valid local policy snapshot is available".to_owned())?;
     state::remove_disabled_marker(&config.policy_disabled_path)?;
-    // The CLI has no handle to the running Agent's exact-flow BPF maps.
-    // Re-enable application snapshots for its next reconciliation tick (or
-    // startup), which checks the real map readiness and reinstalls the tree.
-    // Processing them here as BPF-unavailable would erase their saved classes.
-    if matches!(&saved.snapshot, PolicyWireFrame::PolicySnapshot { policies, .. }
-        if policies.iter().any(|policy| policy.spec.enabled && is_application_policy(policy)))
-    {
+    if has_enabled_application_policy(&saved.snapshot) {
         return Ok(());
     }
     let acknowledgement =
@@ -2409,8 +2404,6 @@ fn now_ms() -> Option<i64> {
 
 fn topology_fingerprint(topology: &PolicyTopology) -> String {
     let bytes = serde_json::to_vec(&(
-        // Force reconciliation after upgrades that change the owned rules,
-        // even when the saved snapshot and network topology are unchanged.
         super::nft::RULESET_VERSION,
         &topology.lan_interfaces,
         &topology.wan_interfaces,

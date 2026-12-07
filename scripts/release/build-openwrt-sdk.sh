@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Build both Agent and LuCI packages with an already extracted release SDK.
 set -euo pipefail
 
 if [ "$#" -ne 3 ]; then
@@ -32,7 +31,6 @@ make defconfig
 make -j"${BUILD_JOBS:-$(nproc)}" V=s \
   package/netqmon/compile package/luci-app-netqmon/compile
 
-# A successful make must produce both packages, not just dependencies.
 for package in netqmon-agent netqmon-agent-priority luci-app-netqmon; do
   test -n "$(find bin/packages -type f -name "$package-[0-9]*.apk" -print -quit)" || {
     echo "Missing APK for $package" >&2

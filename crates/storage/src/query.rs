@@ -46,11 +46,6 @@ pub const DEFAULT_HOT_SCAN_ROWS: usize = 2_000_000;
 pub const MAX_PAGE_ROWS: u32 = 1000;
 pub const MAX_PAGE_END: u32 = 10_000;
 /// How long a query waits for the shared engine lock before reporting `Busy`.
-///
-/// Ingest, maintenance and compaction all share the same serialized store, and a
-/// single compaction pass can hold it for several seconds. Waiting far longer
-/// than the historical 200 ms trades latency for a working response instead of
-/// a spurious 503 `query_busy` on every dashboard panel.
 pub const QUERY_LOCK_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug)]
@@ -632,9 +627,6 @@ impl<'a> Sources<'a> {
                 }
                 let width = i64::from(tier.bucket_ms());
                 if include_overlapping_buckets {
-                    // Retention boundaries are aligned to the bucket widths on
-                    // both sides, so expanding within each tier cannot overlap
-                    // a neighboring tier. MAX is the open-ended upper bound.
                     window.from_ms = tier.floor(window.from_ms);
                     window.to_ms = window
                         .to_ms
@@ -650,8 +642,6 @@ impl<'a> Sources<'a> {
             }
         }
 
-        // Manifest validation guarantees sorted, non-overlapping archived bucket ranges.
-        // Hour and Day own adjacent time slices, so one predicate covers both.
         let mut archive_slices = tiers.iter().filter(|slice| slice.tier != Tier::Minute);
         let cold_minute = tiers
             .iter()
@@ -736,7 +726,6 @@ impl<'a> Sources<'a> {
         let Some(first) = starts.next() else {
             return;
         };
-        // The projection holds only replacement buckets below the minute tier.
         self.hot = Some(TimeWindow {
             from_ms: first,
             to_ms: self.hot.map_or(window.to_ms, |hot| hot.to_ms),
@@ -845,10 +834,6 @@ impl PartCache {
             .into());
         }
 
-        // The archive directory is trusted operational input. Reuse successful
-        // checks for immutable parts while filesystem identity is unchanged.
-        // Compare against the pinned manifest's digest on every lookup so a
-        // later generation can reuse only an identical content expectation.
         let key = VerifiedPart {
             path: path.to_path_buf(),
             identity,

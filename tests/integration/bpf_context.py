@@ -140,8 +140,6 @@ def check_policy(pins, work):
             packet(0)
 
             if hook == 2:
-                # Forwarded packets already observed at ingress still enforce
-                # policy at egress, without recording or sampling them twice.
                 update(maps / "observed_ifindexes", struct.pack("=I", 7), bytes([1]))
                 struct.pack_into("=I", context, 36, 7)
                 (work / "ctx").write_bytes(context)
@@ -155,7 +153,6 @@ def check_policy(pins, work):
                 struct.pack_into("=I", context, 36, 0)
                 (work / "ctx").write_bytes(context)
 
-    # Allowed packets 1 and 3 are sampled; blocked packets are only accounted.
     assert lookup_u64(maps / "sample_counters", struct.pack("=I", 4)) == 8
     assert lookup_u64(maps / "sample_counters", struct.pack("=I", 1)) == 304
 
@@ -195,15 +192,12 @@ def check_raw_ip(pins, work):
             bpf("map", "delete", "pinned", maps / "flow_verdict_map", "key", "hex",
                 *key.hex(" ").split())
 
-    # Four RAW IP samples contribute only the IP datagrams, with no L2 offset.
     assert lookup_u64(maps / "sample_counters", struct.pack("=I", 4)) == 12
     assert lookup_u64(maps / "sample_counters", struct.pack("=I", 1)) == 456
 
 
 def check_missing_continuation(pins, work):
     maps = pins / "maps"
-    # A missing QoS continuation must not silently bypass enforcement. Run
-    # this last because deleting the stage intentionally leaves the map altered.
     bpf("map", "delete", "pinned", maps / "packet_stages", "key", "hex", "04", "00", "00", "00")
     result = json.loads(bpf("-j", "prog", "run", "pinned", pins / "progs" / "netqmon_ingress",
                             "data_in", work / "packet", "ctx_in", work / "ctx"))
@@ -219,7 +213,6 @@ def main():
         work = Path(tmp)
         clang = ["clang", "-O2", "-g", "-target", "bpf", "-mcpu=v3", "-Wall", "-Werror",
                  "-D__sk_buff=netqmon_test_skb", "-I", str(ROOT / "bpf/include")]
-        # Prove that the test actually rejects the original global-ctx pattern.
         control = work / "control.c"
         control.write_text('#include "netqmon_bpf.h"\n'
                            '__attribute__((noinline)) int global_ctx(struct __sk_buff *skb) '

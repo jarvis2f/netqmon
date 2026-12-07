@@ -163,7 +163,6 @@ fn crash_between_append_and_sync_replays_without_double_count() {
     assert_eq!(pipeline.acknowledged_through(), None);
     drop(pipeline);
 
-    // Complete speculative frames are visible, as after a process crash.
     let mut raw = JournalReader::open(dir.path()).unwrap();
     assert_eq!(raw.read_next().unwrap(), Some(input[0].clone()));
     assert_eq!(raw.read_next().unwrap(), Some(input[1].clone()));
@@ -190,7 +189,6 @@ fn crash_after_sync_before_ack_replays_as_duplicate() {
     let mut pipeline = DurabilityPipeline::open(dir.path(), FIRST_SEQ).unwrap();
     let before = checkpoint(dir.path());
     let input = records(FIRST_SEQ, 2);
-    // Sequence 2 is pending behind a gateway sequence gap.
     pipeline.syncer = Box::new(FakeSyncer::CrashAfter);
     assert!(
         catch_unwind(AssertUnwindSafe(|| pipeline.accept_batch(
@@ -231,7 +229,6 @@ fn crash_after_sync_before_ack_replays_as_duplicate() {
     assert_eq!(sizes(), before_duplicate);
     assert_eq!(replay(&recovered), input);
 
-    // A corrupt committed prefix is fatal and is left intact.
     drop(recovered);
     let file = fs::OpenOptions::new().write(true).open(data_path).unwrap();
     file.set_len(before_duplicate.0 - 1).unwrap();
@@ -306,7 +303,6 @@ fn dense_policy_flow_dictionary_scales_and_reduces_memory() {
     let mut next_seq = FIRST_SEQ;
     let mut next_batch_seq = 0_u64;
 
-    // Intern a non-PolicyFlow entry alongside 470k PolicyFlow entries.
     let device_refs = pipeline
         .prepare_refs([(DictionaryKind::Device, "gw-device-1".to_owned())])
         .unwrap();
@@ -340,7 +336,6 @@ fn dense_policy_flow_dictionary_scales_and_reduces_memory() {
         next_batch_seq += 1;
     }
 
-    // Duplicate values do not allocate new IDs and resolve to existing IDs.
     let dup_refs = pipeline
         .prepare_refs([
             (DictionaryKind::PolicyFlow, "pf-000000".to_owned()),
@@ -362,7 +357,6 @@ fn dense_policy_flow_dictionary_scales_and_reduces_memory() {
         Some(470_000)
     );
 
-    // Resolve hits & boundary checks.
     assert_eq!(pipeline.resolve(DictionaryKind::PolicyFlow, 0), None);
     assert_eq!(
         pipeline.resolve(DictionaryKind::PolicyFlow, 1),
@@ -383,7 +377,6 @@ fn dense_policy_flow_dictionary_scales_and_reduces_memory() {
         Some("gw-device-1")
     );
 
-    // Verify Arc sharing between by_id and by_value (no string duplication).
     let policy_vec = &pipeline.dictionary.by_id[&DictionaryKind::PolicyFlow];
     let policy_map = &pipeline.dictionary.by_value[&DictionaryKind::PolicyFlow];
     for sample_id in [1_u64, 235_000, 470_000] {
@@ -393,7 +386,6 @@ fn dense_policy_flow_dictionary_scales_and_reduces_memory() {
         assert!(Arc::ptr_eq(by_id_arc, by_val_arc));
     }
 
-    // Memory / capacity estimation vs previous HashMap<(DictionaryKind, u64), Arc<str>>.
     let vec_len = policy_vec.len();
     let vec_cap = policy_vec.capacity();
     let string_bytes: usize = policy_vec
@@ -404,8 +396,6 @@ fn dense_policy_flow_dictionary_scales_and_reduces_memory() {
     let dense_slot_bytes = std::mem::size_of::<Option<Arc<str>>>();
     let dense_by_id_bytes = vec_cap * dense_slot_bytes;
     let old_entry_bytes = std::mem::size_of::<((DictionaryKind, u64), Arc<str>)>();
-    // Hashbrown grows to keep load <= 7/8, so buckets >= (n * 8 / 7 + 1).next_power_of_two(),
-    // plus 1 byte of control metadata per bucket.
     let old_buckets = ((COUNT * 8 / 7) + 1).next_power_of_two();
     let old_hashmap_by_id_bytes = old_buckets * (old_entry_bytes + 1);
     eprintln!(
@@ -417,7 +407,6 @@ fn dense_policy_flow_dictionary_scales_and_reduces_memory() {
     assert_eq!(vec_len, COUNT);
     assert!(dense_by_id_bytes * 2 < old_hashmap_by_id_bytes);
 
-    // Prune 10,000 PolicyFlow entries (every 47th ID, including 470,000 at the tail).
     let pruned = pipeline.prune_policy_flows(|id| id % 47 != 0).unwrap();
     assert_eq!(pruned, 10_000);
     assert_eq!(pipeline.resolve(DictionaryKind::PolicyFlow, 47), None);
@@ -431,7 +420,6 @@ fn dense_policy_flow_dictionary_scales_and_reduces_memory() {
         Some("pf-469998")
     );
 
-    // Replay before rotation preserves tombstones and remaining mappings.
     drop(pipeline);
     let mut pipeline = DurabilityPipeline::open(dir.path(), FIRST_SEQ).unwrap();
     assert_eq!(pipeline.resolve(DictionaryKind::PolicyFlow, 47), None);
@@ -445,7 +433,6 @@ fn dense_policy_flow_dictionary_scales_and_reduces_memory() {
         Some("pf-469998")
     );
 
-    // Re-interning a tombstoned value allocates a new ID and survives replay.
     let reinterned = pipeline
         .prepare_refs([(DictionaryKind::PolicyFlow, "pf-000046".to_owned())])
         .unwrap();
@@ -472,7 +459,6 @@ fn dense_policy_flow_dictionary_scales_and_reduces_memory() {
         Some(470_001)
     );
 
-    // Rotate keeping only PolicyFlow IDs > 450_000 (and Device).
     pipeline
         .rotate(pipeline.acknowledged_through(), |kind, id| {
             kind != DictionaryKind::PolicyFlow || id > 450_000
@@ -502,7 +488,6 @@ fn dense_policy_flow_dictionary_scales_and_reduces_memory() {
         Some("gw-device-1")
     );
 
-    // Post-rotate batch appends from preserved last_id watermark (470_002).
     let post_rotate_refs = pipeline
         .prepare_refs([(DictionaryKind::PolicyFlow, "pf-post-rotate".to_owned())])
         .unwrap();
@@ -519,7 +504,6 @@ fn dense_policy_flow_dictionary_scales_and_reduces_memory() {
         AcceptOutcome::Accepted
     );
 
-    // Replay after rotate restores both base.refs and post-rotate batch.dict_refs.
     drop(pipeline);
     let reopened = DurabilityPipeline::open(dir.path(), FIRST_SEQ).unwrap();
     assert_eq!(reopened.resolve(DictionaryKind::PolicyFlow, 1), None);
@@ -630,7 +614,6 @@ fn sparse_high_dictionary_ids_do_not_allocate_dense_storage() {
             .map(AsRef::as_ref),
         Some("flow-very-high")
     );
-    // No dense vector is allocated for IDs beyond the bounded dense range.
     assert!(
         dictionary
             .by_id
@@ -647,11 +630,9 @@ fn sparse_high_dictionary_ids_do_not_allocate_dense_storage() {
         "iteration must include sparse IDs for rotate/prune"
     );
 
-    // Replaying the same sparse mapping is idempotent.
     dictionary.insert_refs(&refs).unwrap();
     assert_eq!(dictionary.iter().count(), 2);
 
-    // A conflicting value for the same ID is rejected before persistence.
     let conflict = [DictRef {
         kind: DictionaryKind::PolicyFlow,
         id: high_id,

@@ -23,9 +23,6 @@ use tokio::process::{Child, Command};
 const DEFAULT_COMPONENT_ROOT: &str = "/data/components/classifierd";
 const DEFAULT_SOCKET: &str = "/run/netqmon/classifierd.sock";
 const DEFAULT_COMPONENT_API_URL: &str = "https://netqmon.com";
-/// Pre-release builds (version contains `-`, e.g. `1.2.0-beta.1`) default to the
-/// beta component channel so they can obtain a matching classifierd; stable
-/// builds stay on stable. An explicit `NETQMON_CLASSIFIER_UPDATE_CHANNEL` wins.
 fn default_update_channel() -> &'static str {
     if env!("CARGO_PKG_VERSION").contains('-') {
         "beta"

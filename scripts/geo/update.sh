@@ -18,7 +18,6 @@ checksum_file() {
     fi
 }
 
-# If sources file does not exist, use default GeoLite2 sources
 read_sources() {
     if [ -f "$sources_file" ]; then
         cat "$sources_file"
@@ -48,7 +47,6 @@ read_sources | while read -r filename url checksum extra; do
         exit 2
     fi
 
-    # If the URL is a DB-IP download web page, resolve direct download link
     case "$url" in
         *db-ip.com/db/download/*)
             page_content=$(curl --fail --location --retry 3 --silent --show-error -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" "$url" 2>/dev/null || true)
@@ -70,7 +68,6 @@ read_sources | while read -r filename url checksum extra; do
         -H "Referer: https://db-ip.com/" \
         --output "$temporary_dl" "$url"
 
-    # Check if download is gzipped and decompress if necessary
     if gzip -t "$temporary_dl" >/dev/null 2>&1; then
         gzip -dc "$temporary_dl" > "$temporary"
         rm -f "$temporary_dl"
@@ -94,7 +91,6 @@ read_sources | while read -r filename url checksum extra; do
     echo "Updated $destination/$filename"
 done
 
-# If sources file was given but empty
 if [ -f "$sources_file" ] && [ ! -s "$sources_file" ]; then
     echo "No Geo database sources configured" >&2
     exit 2

@@ -1,7 +1,5 @@
 use super::*;
 
-// Correlate INFO phase records with external cgroup sampling. Example on pve-dev:
-// while :; do printf '%s ' "$(date +%s.%N)"; cat /sys/fs/cgroup/<controller>/memory.current; cat /sys/fs/cgroup/<controller>/memory.stat; sleep 0.05; done
 static MAINTENANCE_TICK_ID: AtomicU64 = AtomicU64::new(1);
 
 impl TrafficEngine {
@@ -132,9 +130,6 @@ impl TrafficEngine {
             .transpose()
             .map_err(before_publication)?
             .flatten();
-        // Commit point for session retention shrink: publish the sessions
-        // manifest (and advance `sessions_retained_from_ms`) before evicting
-        // projection sessions and publishing the traffic checkpoint.
         let stage_started = Instant::now();
         let archived_candidates = match self.maintain_session_archive(
             now_ms,
@@ -222,8 +217,6 @@ impl TrafficEngine {
                     referenced_policy_flows.insert(policy.flow_id.0);
                 }
             }
-            // A pinned archive generation can still resolve dictionary IDs, so
-            // defer tombstoning until every generation is unpinned.
             let mut contrib_unpinned = false;
             self.contrib_archive
                 .store()
@@ -269,8 +262,6 @@ impl TrafficEngine {
                 HashSet::new()
             };
             let hot_evicted = !hot_evict_keys.is_empty();
-            // Minute insights retain a bounded 24-hour hot window; older trends
-            // require the P2-3 cold tier.
             let insight_evicted = projection
                 .insights
                 .evict_before((now_ms as i64).saturating_sub(24 * 60 * 60 * 1_000))
@@ -283,16 +274,12 @@ impl TrafficEngine {
                 .pin_for_query()
                 .map_err(|e| wrap_err(committed, e))?
                 .is_some_and(|snap| layout.day_from() > snap.manifest.state.retained_from_ms);
-            // Policy-flow removals are made durable by the dictionary tombstone
-            // sidecar, so eviction alone no longer needs a full journal rotation.
             #[cfg(any(test, feature = "test-support"))]
             let force_rotate = std::mem::take(&mut self.test_force_rotate_once);
             #[cfg(not(any(test, feature = "test-support")))]
             let force_rotate = false;
             let rotate_needed =
                 self.pending_retention_rotate || self.ingest.needs_rotation() || force_rotate;
-            // A failed rotation leaves the old segment writable. Checkpoint any
-            // newly acknowledged tail before retrying with the current layout.
             let checkpoint_needed = self.pending_retention_checkpoint
                 || self.ingest.needs_rotation()
                 || evicted
@@ -305,12 +292,6 @@ impl TrafficEngine {
                     && self.ingest.acknowledged_through()
                         > Self::checkpoint_through(&self.archive)
                             .map_err(|error| wrap_err(committed, error))?);
-            // Coalesce projection checkpoints when explicitly configured. The
-            // journal tail keeps the projection recoverable between checkpoints.
-            // A checkpoint forced by an already-committed retention step stays
-            // immediate: deferring it leaves freshly COW-written session rows
-            // invisible to `lookup_in_snapshot` until the archive state rolls,
-            // so each tick re-archives the same sessions.
             let checkpoint_interval = projection_checkpoint_interval_ms();
             let checkpoint_due = checkpoint_interval == 0
                 || self
@@ -434,8 +415,6 @@ impl TrafficEngine {
         );
         if let Err(error) = &result {
             if error.kind() != ErrorKind::StorageFull || error.raw_os_error().is_some() {
-                // Interrupted I/O can leave unreferenced sealed files. Clear
-                // those before a retry with a different eligible session set.
                 match SessionArchive::open(self.ingest.directory()) {
                     Ok((archive, manifest)) => {
                         self.sessions_retained_from_ms = Some(
@@ -495,7 +474,6 @@ impl TrafficEngine {
                 continue;
             };
             let last_seen = last_seen_sort_value(session.fact.last_seen_at_ms);
-            // Only unended sessions are in the active policy-flow index.
             if session.fact.ended_at_ms.is_none() || last_seen < state.sessions_retained_from_ms {
                 continue;
             }
@@ -541,8 +519,6 @@ impl TrafficEngine {
         };
         reservation.reserve(recall_bytes)?;
 
-        // Replay needs the old cold row until the hot recall is checkpointed.
-        // Defer that checkpoint until the replacement has cleared admission.
         let mut checkpoint_recalls = || {
             if recalls {
                 let projection = self.projection.as_mut().expect("validated projection");
@@ -595,12 +571,6 @@ impl TrafficEngine {
 
     /// Merges the multi-part / COW-delta session partitions of one hour.
     ///
-    /// Session admission writes a new Parquet part for the current hour each
-    /// time it archives a batch, so without this pass an hour accumulates
-    /// dozens of parts and long-window session queries eventually exceed the
-    /// part budget. One hour bucket is merged per call; maintenance runs it
-    /// every tick so the archive stays near one part per hour.
-    ///
     /// # Errors
     ///
     /// Returns `WouldBlock` while a generation is pinned, or an archive error.
@@ -621,9 +591,6 @@ impl TrafficEngine {
             None => Ok(false),
         }?;
         if changed {
-            // Compaction publishes a new generation without changing which
-            // observations are visible; advance the cache metadata instead of
-            // forcing the next query to rescan.
             self.merge_app_client_cache(Vec::new());
         }
         Ok(changed)

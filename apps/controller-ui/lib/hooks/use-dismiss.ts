@@ -22,15 +22,9 @@ export interface DismissOptions {
   ignore?: (target: Element) => boolean;
 }
 
-/**
- * What every currently open dismiss scope counts as inside itself. A consumed
- * dismissal reads this to tell a stray gesture from one that belongs to an
- * overlay in front of it: overlays have no shared z-order to consult, but the
- * one the gesture landed in has said as much by registering it.
- */
 const openScopes = new Set<(target: Element) => boolean>();
 
-function claimedByAnotherScope(
+function isClaimedByAnotherOverlayScope(
   self: (target: Element) => boolean,
   target: Element,
 ) {
@@ -100,10 +94,10 @@ export function useDismiss(
     const onPointer = (event: PointerEvent) => {
       const target = event.target as Element | null;
       if (!target || inside(target)) return;
-      // Outside this overlay, but inside one that is also open: the gesture is
-      // that overlay's to answer, and swallowing its click from behind would
-      // cost the user the control they actually aimed at.
-      if (behavior === "consume" && !claimedByAnotherScope(inside, target)) {
+      if (
+        behavior === "consume" &&
+        !isClaimedByAnotherOverlayScope(inside, target)
+      ) {
         consumeActivation(event);
       }
       onDismiss();

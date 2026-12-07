@@ -831,14 +831,8 @@ impl AppClientLastSeen {
     }
 }
 
-// Cold app-client observations are not retained in memory. They are derived
-// from the session archive on demand (see `application_client_counts`). `hot`
-// is rebuilt from the checkpointed sessions, so this struct serializes as an
-// empty object.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct AppClientSummary {
-    // Each hot lifetime contributes only its current attribution and timestamp.
-    // Multiplicity keeps identical observations from distinct lifetimes intact.
     #[serde(skip)]
     pub(super) hot: BTreeMap<AppClientLastSeen, usize>,
 }
@@ -969,7 +963,6 @@ pub(super) mod app_classification_entries_serde {
 pub(super) struct LatestAppClassification {
     #[serde(with = "app_classification_entries_serde")]
     pub(super) entries: HashMap<AppDetailKey, AppClassificationEntry>,
-    // Older v5 summaries lack revision-aware winners and need one rebuild.
     #[serde(default)]
     pub(super) authority_backfilled: bool,
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
@@ -1249,7 +1242,6 @@ pub(super) struct ColdRecognitionData {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct ColdRecognitionSummary {
     pub(super) entries: HashMap<SharedSessionId, ColdRecognitionData>,
-    // None identifies checkpoints written before evictions were tracked.
     #[serde(default)]
     pub(super) coverage_from: Option<u64>,
     #[serde(skip)]
@@ -1281,7 +1273,7 @@ impl ColdRecognitionSummary {
         }
     }
 
-    #[allow(dead_code)] // Retained to deserialize/rebuild legacy checkpoint state.
+    #[allow(dead_code)]
     pub(super) fn add(&mut self, id: &str, data: ColdRecognitionData) {
         self.remove(id);
         let session_id = SharedSessionId::new(id);
@@ -1293,7 +1285,6 @@ impl ColdRecognitionSummary {
                 break;
             };
             self.entries.remove(&victim);
-            // Other sessions can share the evicted row's timestamp.
             self.coverage_from = Some(
                 self.coverage_from
                     .unwrap_or_default()
@@ -1314,7 +1305,7 @@ impl ColdRecognitionSummary {
         }
     }
 
-    #[allow(dead_code)] // Legacy checkpoint tests; queries now scan the archive.
+    #[allow(dead_code)]
     pub(super) fn range(
         &self,
         from_ms: u64,
@@ -1341,7 +1332,7 @@ impl RecentRecognitionSummary {
         }
     }
 
-    #[allow(dead_code)] // Retained only for legacy checkpoint compatibility.
+    #[allow(dead_code)]
     pub(super) fn add_cold(&mut self, id: &str, data: ColdRecognitionData) {
         self.cold.get_or_insert_default().add(id, data);
     }
@@ -1352,7 +1343,7 @@ impl RecentRecognitionSummary {
         }
     }
 
-    #[allow(dead_code)] // Legacy checkpoint fixture support.
+    #[allow(dead_code)]
     pub(super) fn range(
         &self,
         from_ms: u64,
@@ -1427,9 +1418,6 @@ impl SessionSummaries {
             self.device_last_traffic
                 .record(session.fact.device_id, session.fact.last_seen_at_ms);
         }
-        // Cold app-client and recognition data are queried from the session
-        // archive on demand; a per-session heap index would grow with retained
-        // rows and inflate every checkpoint.
     }
 
     pub(super) fn normalize_org(ingest: &DurabilityPipeline, id: OrganizationId) -> u64 {
@@ -1681,8 +1669,6 @@ impl SessionSummaries {
     }
 }
 
-// Retention without a sessions manifest may still fail before publication.
-// Keep the removed rows and their affected index entries until that point.
 pub(super) struct RetentionProjectionBackup {
     pub(super) sessions: Vec<Session>,
     pub(super) remote_ip_index: HashMap<IpAddr, Vec<FlowSessionKey>>,
@@ -1766,7 +1752,6 @@ mod shared_session_id_tests {
         let mut summary = ColdRecognitionSummary::default();
         summary.add("session-a", recognition(1_000));
         summary.add("session-b", recognition(2_000));
-        // Overriding an identifier must not grow either index.
         summary.add("session-a", recognition(3_000));
         assert_eq!(summary.entries.len(), 2);
         assert_eq!(summary.order.len(), 2);
@@ -1797,7 +1782,6 @@ mod shared_session_id_tests {
                 .unwrap()
                 .contains_key("session-a")
         );
-        // Cold app-client observations are archive-derived, not checkpointed.
         assert!(value["app_clients"].get("cold").is_none());
     }
 

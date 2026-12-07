@@ -82,7 +82,6 @@ fn traffic_write_path_does_not_touch_legacy_traffic_tables() {
         BatchDisposition::Duplicate
     );
 
-    // A late sample has no direction but should update the uploaded session.
     let flow = &batch.flows[0];
     let sample = dpi::CachedResult::for_test(
         batch.gateway_id.clone(),
@@ -248,7 +247,6 @@ fn traffic_ack_still_requires_durable_journal_before_accept() {
         reopened.accept_batch(&batch).unwrap(),
         BatchDisposition::Duplicate
     );
-    // A synthetic missing sequence zero would block this batch after recovery.
     let later = traffic_batch(&enrolled.gateway_id, 1025, START + 60_000);
     assert_eq!(
         reopened.accept_batch(&later).unwrap(),
@@ -273,8 +271,6 @@ fn control_plane_tables_still_owned_by_sqlite() {
             observed_at_unix_ms: START,
             ..DeviceDiscoveryObservation::default()
         });
-    // The traffic append can succeed even if SQLite commit fails. The retry
-    // must finish metadata and the Collector's acceptance exactly once.
     state
         .lock()
         .storage
@@ -435,7 +431,6 @@ async fn new_database_creates_only_control_plane_tables() {
         );
     }
 
-    // End-to-end local control-plane + traffic ingestion + queries work without legacy tables.
     let enrolled = state
         .enroll(&EnrollRequest {
             enrollment_token: ENROLLMENT_TOKEN.into(),
@@ -528,7 +523,6 @@ fn startup_recovers_control_plane_wal() {
         "expected an uncheckpointed WAL while the writer is open"
     );
 
-    // Snapshot the database group exactly as a crash would leave it.
     let crashed = root.join("crashed.db");
     std::fs::copy(&live, &crashed).unwrap();
     std::fs::copy(&wal, root.join("crashed.db-wal")).unwrap();

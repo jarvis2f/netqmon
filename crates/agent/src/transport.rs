@@ -38,7 +38,6 @@ pub(super) struct TelemetryQueue {
     policy_credentials: watch::Receiver<Option<Credentials>>,
 }
 
-/// Cumulative transport-level statistics shared between producer and sender.
 #[derive(Debug, Default)]
 pub(crate) struct TransportStats {
     pub sent_batches: AtomicU64,
@@ -666,7 +665,6 @@ mod tests {
     }
 }
 
-/// Independent best-effort queue: samples never wait behind telemetry retries.
 pub(super) struct SampleQueue {
     sender: Option<SyncSender<netqmon_protocol::v1::FlowSample>>,
     dropped: Arc<AtomicU64>,
@@ -706,7 +704,6 @@ impl SampleQueue {
                         .sum::<usize>();
                     worker_queued_items.fetch_sub(pending.len() as u64, Ordering::Relaxed);
                     worker_queued_bytes.fetch_sub(drained_bytes as u64, Ordering::Relaxed);
-                    // Merge fragments of one flow, preserving each packet boundary.
                     let samples = merge_samples(pending);
                     let packet_count = samples.iter().map(|s| s.packets.len() as u64).sum::<u64>();
                     let byte_count = samples
@@ -714,7 +711,6 @@ impl SampleQueue {
                         .map(|s| u64::from(s.total_captured_bytes))
                         .sum::<u64>();
                     sequence = sequence.saturating_add(1);
-                    // Enrollment belongs to telemetry. Never race its credential writer.
                     let sent = load_credentials(Path::new(DEFAULT_CREDENTIAL_PATH))
                         .ok()
                         .flatten()

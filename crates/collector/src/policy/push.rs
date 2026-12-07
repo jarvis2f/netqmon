@@ -221,9 +221,6 @@ impl PolicyHub {
         }
         let (cancelled, cancel_receiver) = watch::channel(false);
         state.session = Some(ActiveSession { id, cancelled });
-        // A new transport does not prove a new boot yet. Hold flow delivery
-        // until the authenticated health frame latches its boot id, then
-        // requeue only the state that matches that boot.
         state.session_boot_id = None;
         state.clear_flow_delivery();
         Ok(AgentSession {
@@ -243,8 +240,6 @@ impl PolicyHub {
         let Some(state) = gateways.get_mut(&session.gateway_id) else {
             return false;
         };
-        // Boot state belongs to the transport session that reported it. A late
-        // frame from a replaced socket must not latch a boot for its successor.
         if !state
             .session
             .as_ref()
@@ -255,15 +250,12 @@ impl PolicyHub {
         let first_latch = state.session_boot_id.is_none();
         let boot_changed = state.flow_boot_id.as_deref() != Some(boot_id);
         if boot_changed {
-            // Never keep pending commands, contexts, or capability claims from
-            // a previous Agent boot.
             state.clear_flow_commands();
             state.flow_capabilities = None;
         }
         state.session_boot_id = Some(boot_id.to_owned());
         state.flow_boot_id = Some(boot_id.to_owned());
         if first_latch && !boot_changed {
-            // Same boot reconnecting: re-deliver only the retained commands.
             state.requeue_flow_states(now_ms());
         }
         boot_changed
@@ -361,8 +353,6 @@ impl PolicyHub {
             let Some(state) = gateways.get_mut(&session.gateway_id) else {
                 return;
             };
-            // Capability claims are owned by the live session; a replaced
-            // socket must not publish capabilities for its successor.
             if !state
                 .session
                 .as_ref()
@@ -595,8 +585,6 @@ impl PolicyHub {
         if let Some(current_boot) = state.session_boot_id.as_deref()
             && current_boot != boot_id
         {
-            // A decision produced from an older Agent boot must never replace
-            // the current boot's flow state.
             return Ok(());
         }
         if let Some(bundle) = &state.bundle {
@@ -620,8 +608,6 @@ impl PolicyHub {
                     .map(|context| context.generation)
                     != Some(generation)
             {
-                // A newer packet, agent boot, or snapshot has superseded this
-                // asynchronous decision; it must not replace current flow state.
                 return Ok(());
             }
         }
@@ -774,8 +760,6 @@ impl PolicyHub {
                 continue;
             }
             if flow_command_boot(&frame) != Some(current_boot_id) {
-                // Old-boot commands are dropped instead of being requeued, so
-                // they cannot crowd out commands for the current boot.
                 continue;
             }
             state.fill_flow_queue();
@@ -908,8 +892,6 @@ impl PolicyHub {
         {
             return;
         }
-        // A partial acknowledgement releases the in-flight window immediately.
-        // Retry later, after fresh flow/conntrack observations may have arrived.
         let ready = state
             .flow_partial_retries
             .iter()
@@ -1152,8 +1134,6 @@ impl GatewayState {
             .as_ref()
             .and_then(|bundle| bundle.frame.snapshot_identity())
             .map(|identity| identity.2);
-        // A previous revision can never be sent after the new snapshot.
-        // Keeping it in the bounded queue can indefinitely hide current flows.
         let discarded = self
             .flow_pending
             .values()
@@ -1814,8 +1794,6 @@ fn handle_agent_frame(
                     return FrameOutcome::CLOSE;
                 }
             }
-            // Latch boot state only after the persisted session check accepted
-            // the frame, so a replaced socket cannot reset its successor.
             let _ = hub.latch_agent_boot(session, &boot_id);
             *agent_boot_id = Some(boot_id);
             if boot_switched {
@@ -2913,7 +2891,6 @@ mod tests {
                     .is_none()
             );
 
-            // A command produced for the previous boot is never delivered.
             hub.queue_flow_command(flow_command_for_boot(&hub, 2, revision, false, previous))
                 .unwrap();
             assert!(

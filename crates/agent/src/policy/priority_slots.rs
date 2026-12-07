@@ -1,5 +1,3 @@
-//! Priority-backend class leases, separate from legacy mark/tag allocation.
-//! A removed client's slot stays reserved until runtime queue-drain verification.
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,8 +54,6 @@ fn canonical_mac(value: &str) -> Result<MacAddress, String> {
     Ok(mac)
 }
 
-/// Pure allocation only. Does not mutate maps, qdiscs, policy files or journals.
-/// Passing an old MarkRule/ShapingState is deliberately not supported.
 pub(crate) fn allocate(
     selected: &BTreeSet<String>,
     previous: &[ClientSlotLease],

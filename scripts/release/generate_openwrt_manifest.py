@@ -167,8 +167,6 @@ def create_manifest(repository: str, releases: list[str]) -> dict[str, object]:
 
         channels[channel] = {
             "version": tag[1:],
-            # Keep every IPK record before every APK record so format-unaware
-            # v1 updaters continue to select an IPK agent by architecture.
             "packages": sorted(
                 packages.values(),
                 key=lambda record: (

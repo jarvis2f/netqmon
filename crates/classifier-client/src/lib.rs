@@ -2106,8 +2106,6 @@ mod tests {
             evidence
         );
 
-        // Older classifiers omit the field; the collector must keep the
-        // historical one-per-entry meaning.
         let legacy: ApplicationSignatureEvidence = serde_json::from_str(
             r#"{"application_id":"honor_of_kings","source":"payload_signature","confidence":0.95}"#,
         )

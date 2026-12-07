@@ -149,7 +149,7 @@ pub struct FactRef {
 /// An immutable correction leg. Each leg has its own ID. The version identifies
 /// the evidence revision, so distinct IDs can contribute at the same version.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(clippy::struct_field_names)] // Keep the correction ID explicit in the record.
+#[allow(clippy::struct_field_names)]
 pub struct Correction {
     pub correction_id: u64,
     pub target: FactRef,
@@ -196,7 +196,6 @@ type Counters = [i128; 4];
 
 const MAX_CORRECTIONS: usize = 4_096;
 const INITIAL_CORRECTION_SLOTS: usize = 64;
-// Keep exact replay detection at most 50% load up to MAX_CORRECTIONS.
 const CORRECTION_SLOTS: usize = MAX_CORRECTIONS * 2;
 
 struct CorrectionLog {
@@ -246,7 +245,6 @@ impl CorrectionLog {
 
     fn check_capacity(&self, additional: usize) -> Result<(), AggregateError> {
         if self.len + additional > MAX_CORRECTIONS {
-            // Reclaim only after durable publication can identify all old IDs.
             return Err(AggregateError::CorrectionCapacity);
         }
         Ok(())
@@ -277,7 +275,6 @@ impl CorrectionLog {
 static NEXT_PROJECTION_ID: AtomicU64 = AtomicU64::new(0);
 
 pub struct HotAggregator {
-    // Replays and separate backends can have the same local revision.
     projection_id: u64,
     revision: u64,
     facts: BTreeMap<i64, HashMap<FactAddress, RegularCounters>>,
@@ -485,7 +482,6 @@ impl HotAggregator {
         self.dirty_since_revision.get()
     }
 
-    /// Forget dirty buckets after the archive publication that consumed them.
     pub(crate) fn clear_dirty(&self) {
         self.dirty_buckets.borrow_mut().clear();
         self.dirty_since_revision.set(self.revision);

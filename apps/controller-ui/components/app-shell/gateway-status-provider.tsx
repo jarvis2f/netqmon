@@ -149,7 +149,6 @@ function GatewayStatusConnection({ children }: { children: ReactNode }) {
           controllerVersion: data.controller_version || null,
           agentVersion: gateway?.agent_version || null,
         });
-        // A slow overview request must not overwrite a newer SSE observation.
         if (!gateway || gateway.last_seen >= lastSeen) {
           lastSeen = gateway?.last_seen ?? 0;
           update({

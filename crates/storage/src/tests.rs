@@ -588,7 +588,6 @@ fn dns_prune_splits_ttl_and_age_paths_with_indexes() {
     let (deleted, complete) = storage.prune_dns_observations(now as u64, 7, 4).unwrap();
     assert_eq!(deleted, 4, "shared budget must cap one invocation");
     assert!(!complete);
-    // Both paths progressed in the same invocation (2 TTL + 2 age).
     let ttl_left: i64 = storage
         .connection()
         .query_row(
@@ -673,8 +672,6 @@ fn dns_prune_keeps_both_paths_progressing_with_a_tiny_batch() {
             )
             .unwrap();
     }
-    // A configured batch of one is raised to two when both paths are active,
-    // so neither the TTL nor the age sweep can starve the other.
     let (deleted, complete) = storage.prune_dns_observations(now as u64, 7, 1).unwrap();
     assert_eq!(deleted, 2);
     assert!(!complete);
@@ -698,8 +695,6 @@ fn dns_prune_reports_incomplete_when_ttl_half_batch_fills() {
             )
             .unwrap();
     }
-    // With dns_days > 0 half the budget is reserved for the age path, so a
-    // full TTL half-batch must report incomplete even though total < max_rows.
     let (deleted, complete) = storage.prune_dns_observations(now as u64, 7, 4).unwrap();
     assert_eq!(deleted, 2);
     assert!(!complete);
@@ -744,7 +739,6 @@ fn dns_prune_uses_strict_boundaries_and_zero_days_keeps_age_rows() {
             )
             .unwrap();
     }
-    // dns_days = 0 disables the age path. Strict `<` keeps boundary rows.
     let (deleted, complete) = storage.prune_dns_observations(now as u64, 0, 100).unwrap();
     assert_eq!(deleted, 1);
     assert!(complete);
@@ -758,7 +752,6 @@ fn dns_prune_uses_strict_boundaries_and_zero_days_keeps_age_rows() {
         .unwrap();
     assert_eq!(remaining, vec!["boundary-age", "boundary-ttl", "old-age"]);
 
-    // The age path removes only observations strictly older than the cutoff.
     let (deleted, complete) = storage.prune_dns_observations(now as u64, 7, 100).unwrap();
     assert_eq!(deleted, 1);
     assert!(complete);
@@ -1020,7 +1013,7 @@ fn database_size_is_positive() {
 #[test]
 fn late_application_dpi_upgrades_an_unknown_flow_identity() {
     let mut current = FlowAttribution::default();
-    super::apply_late_protocol(
+    super::apply_late_protocol_preserving_identity(
         &mut current,
         &FlowAttribution {
             domain: Some("v11-hcd.douyinvod.com".into()),
@@ -1071,7 +1064,7 @@ fn late_transport_dpi_preserves_application_and_tracker_identity() {
         confidence: 1.0,
         ..Default::default()
     };
-    super::apply_late_protocol(
+    super::apply_late_protocol_preserving_identity(
         &mut current,
         &FlowAttribution {
             protocol_id: "tls".into(),
@@ -1255,7 +1248,6 @@ fn ingest_reuses_fixed_dml_preparations() {
 
     for sequence in 1..=3 {
         if sequence == 3 {
-            // Force a second sweep to cover both expiration statements on a cache hit.
             storage.endpoint_cleanup_last_run = None;
         }
         storage
@@ -1550,7 +1542,6 @@ fn query_engine_incremental_hot_sync_handles_windows_writes_and_unload() {
         200
     );
 
-    // Append a second flow into the second bucket and confirm no double-counting.
     backend
         .append_batch(
             &make_batch(3, 2 * DAY_MS_I64 + HOUR_MS_I64, 50),
@@ -1567,8 +1558,6 @@ fn query_engine_incremental_hot_sync_handles_windows_writes_and_unload() {
         100
     );
 
-    // Unload DAY_MS_I64 via retention maintenance; w1 now routes to sealed Hour tier cleanly
-    // and hot bucket 2*DAY + HOUR stays accurate.
     backend
         .maintain_traffic(
             u64::try_from(3 * DAY_MS_I64).unwrap(),

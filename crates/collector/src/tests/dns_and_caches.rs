@@ -101,7 +101,6 @@ mod rust_heap_meter {
     }
 }
 
-// Original expiration behavior, used as a differential oracle.
 fn legacy_dns_observe(cache: &mut DnsDomainCache, batch: &TelemetryBatch) {
     for observation in &batch.dns_observations {
         if observation.domain.is_empty() || observation.answer_ip.is_empty() {
@@ -317,8 +316,6 @@ fn dns_cache_idle_scan_benchmark() {
             values[100], values[190], values[198]
         );
     }
-    // Also measure an actual expiration sweep. Clone outside the timed region
-    // and alternate order; half the entries survive the cutoff.
     for (key, value) in &mut original.entries {
         if key.answer_ip[3] % 2 == 0 {
             value.observed_at = 2_000;

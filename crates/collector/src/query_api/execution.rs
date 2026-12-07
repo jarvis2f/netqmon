@@ -1,5 +1,3 @@
-//! Keep synchronous SQLite/ClickHouse reads off Tokio's request workers.
-
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,8 +25,6 @@ pub(super) struct InsightsCacheKey {
 }
 
 tokio::task_local! {
-    // Each router owns its cache. The handler supplies a key while holding
-    // the same backend lock used to read the projection.
     static INSIGHTS_CACHE: Cache<InsightsCacheKey, Bytes>;
 }
 
@@ -82,9 +78,6 @@ fn wrap_with_parallelism(
     router: Router<CollectorState>,
     parallelism: usize,
 ) -> Router<CollectorState> {
-    // A dashboard fetches several independent panels together. Reserve separate
-    // capacity for analysis and status reads so a slow insight cannot stall
-    // every page, including on one- and two-core hosts. All lanes stay bounded.
     let interactive_permits = Arc::new(Semaphore::new(parallelism.clamp(2, 4)));
     let analysis_permits = Arc::new(Semaphore::new(1));
     let status_permits = Arc::new(Semaphore::new(2));
@@ -108,8 +101,6 @@ fn wrap_with_parallelism(
             if request.uri().path() != "/internal/insights" {
                 return read(permits, request, next, None).await;
             }
-            // One analysis slot serializes misses. Read and insert under
-            // the backend lock so a response is always keyed to its own data.
             read(
                 permits,
                 request,
@@ -132,7 +123,6 @@ async fn read(
     insights: Option<InsightsRead>,
 ) -> Response {
     let started = Instant::now();
-    // Do not log query strings: they may contain search terms or addresses.
     let path = request.uri().path().to_owned();
     let Ok(permit) = permits.acquire_owned().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -140,7 +130,6 @@ async fn read(
     let queue_wait = started.elapsed();
     let runtime = tokio::runtime::Handle::current();
     let response = match tokio::task::spawn_blocking(move || {
-        // Retain the slot even if the client disconnects while SQLite is busy.
         let _permit = permit;
         runtime.block_on(async move {
             let Some(insights) = insights else {
@@ -427,7 +416,6 @@ mod tests {
         .with_state(CollectorState::new("test"));
         let heavy = tokio::spawn(router.oneshot(request("/internal/traffic")));
         entered.notified().await;
-        // A timer must still run on this runtime's only async worker.
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(!heavy.is_finished());
         resume.send(()).unwrap();

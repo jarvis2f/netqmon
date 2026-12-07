@@ -30,14 +30,12 @@ export function AppLayout({
 
   return (
     <div className="flex min-h-screen w-full bg-background text-foreground">
-      {/* Sidebar (Desktop sticky & Mobile drawer) */}
       <Sidebar
         mobileOpen={mobileMenuOpen}
         onMobileClose={() => setMobileMenuOpen(false)}
         gatewayStatus={gatewayStatus}
       />
 
-      {/* Main Content Column */}
       <div className="flex flex-1 flex-col min-w-0 overflow-x-hidden">
         <Header
           title={title}

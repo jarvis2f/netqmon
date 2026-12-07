@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Unit and smoke tests for scripts/benchmark/collect_metrics.py."""
-
 import json
 import os
 import pathlib
@@ -55,7 +53,6 @@ class CollectMetricsTests(unittest.TestCase):
                 [(f"payload-{i}",) for i in range(200)],
             )
             conn.commit()
-            # Keep WAL uncheckpointed to verify WAL byte measurement
             snap = cm.snapshot_storage([str(root)], [])
             conn.close()
 

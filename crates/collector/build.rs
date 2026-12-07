@@ -1,8 +1,6 @@
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(ndpi_available)");
     println!("cargo:rerun-if-changed=src/dpi/ndpi_shim.c");
-    // Keep pure-Rust development builds possible; runtime exposes unavailability.
-    // Release images install pinned nDPI before building the Collector.
     match pkg_config::Config::new()
         .range_version("4.14".."5")
         .statik(false)

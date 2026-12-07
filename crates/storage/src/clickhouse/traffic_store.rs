@@ -110,7 +110,6 @@ impl<E: ClickHouseExecutor> ClickHouseStore<E> {
         }
 
         let [from, to] = bounds(plan.window);
-        // Any earlier bucket ends at or before the window's lower bound.
         let earliest = plan.window.from_ms.saturating_sub(i64::from(i32::MAX) - 1);
         let rows = self.query(
             CHECK_TIER,
@@ -252,8 +251,6 @@ impl<E: ClickHouseExecutor> TrafficStore for ClickHouseStore<E> {
         if window.from_ms >= window.to_ms || window.to_ms <= 0 {
             return Ok(0);
         }
-        // Session timestamps are unsigned. Every start is at least zero, and a
-        // negative lower bound includes every last-seen timestamp.
         let from = u64::try_from(window.from_ms).unwrap_or(0);
         let to = window.to_ms.unsigned_abs();
         let rows = self.query(
@@ -264,7 +261,6 @@ impl<E: ClickHouseExecutor> TrafficStore for ClickHouseStore<E> {
     }
 
     fn flush(&mut self) -> Result<(), StoreError> {
-        // Appends wait for the insert with part syncing enabled by SCHEMA.
         Ok(())
     }
 }
@@ -283,7 +279,6 @@ fn fact_json(fact: &TrafficFact) -> Value {
 }
 
 fn session_key(key: FlowSessionKey) -> String {
-    // '/' is outside the alphabet of both numeric fields and canonical IPs.
     format!(
         "{}/{}/{}/{}/{}/{}/{}/{}/{}",
         key.gateway_id.0,

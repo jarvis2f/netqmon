@@ -3,8 +3,6 @@ use std::collections::HashMap;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
-// Most installations fit in memory. Large cardinalities spill to a private,
-// automatically deleted SQLite temporary database rather than growing the heap.
 const GROUP_LIMIT: usize = 4096;
 
 pub(super) struct GeoAccumulator {

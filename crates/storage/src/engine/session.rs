@@ -22,8 +22,6 @@ pub(super) fn cold_session_row(session: &Session) -> io::Result<ColdSessionRow> 
         .cursor_id
         .as_deref()
         .ok_or_else(|| invalid("missing session cursor ID"))?;
-    // Hot contribution tallies may already have been cooled or evicted, so
-    // the session alone cannot provide its lifetime traffic event count.
     ColdSessionRow::from_record(
         session_id.to_owned(),
         &session.record(),
@@ -179,8 +177,6 @@ pub(super) struct ContributionValue {
 pub(super) enum TrackedInsight {
     All,
     None,
-    // A failed insight reassignment can leave earlier deltas at their old
-    // insight key even when later deltas enter the same contribution key.
     Partial(Box<ContributionTally>),
 }
 
@@ -227,8 +223,6 @@ impl HotContributionMap {
     }
 }
 
-// JSON object keys must be strings. Write the ordered entries as pairs without
-// collecting a second copy of the contribution map.
 impl Serialize for HotContributionMap {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_seq(&self.0)
@@ -473,8 +467,6 @@ impl Session {
                     let new_insight_key =
                         insight_key(&self.fact.key, &updated, updated_key.insight_meta())?;
                     let next_tracked = if tracked && old_insight_key != new_insight_key {
-                        // Use the actual reassign result in COW and keep live
-                        // insights untouched if publication fails.
                         reassign_insight(
                             updated_insights.get_or_insert_with(|| insights.clone()),
                             old_insight_key,
@@ -510,7 +502,6 @@ impl Session {
             }
         }
 
-        // Complete contrib-archive COW before mutating in-memory session, traffic, or insights.
         if let (Some(contrib_archive), Some((session_id, loaded))) =
             (contrib_archive.as_deref_mut(), loaded_cold)
         {
@@ -741,7 +732,6 @@ pub(super) fn reassign_insight(
         observed_at_ms,
     );
     if moved && tracked.max_event_at_ms != tracked.min_event_at_ms {
-        // Keep the destination's last-seen timestamp without adding counts.
         insights
             .record(new_key, InsightDelta::default(), tracked.max_event_at_ms)
             .map_err(|error| invalid(format!("{error:?}")))?;
@@ -865,8 +855,6 @@ pub(super) fn transfer(
         };
         let mut result = aggregate.apply_attribution(event_at_ms, &debit, &credit);
         if result == Err(AggregateError::CorrectionCapacity) {
-            // The durable journal owns replay and supplies each event once.
-            // This projection never resubmits an earlier correction ID.
             aggregate.reset_correction_log();
             result = aggregate.apply_attribution(event_at_ms, &debit, &credit);
         }

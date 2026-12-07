@@ -229,9 +229,7 @@ export function ClientsDashboard({
         events.addEventListener("snapshot", (event) => {
           try {
             applySnapshot(JSON.parse(event.data) as RealtimeSnapshot);
-          } catch {
-            // Ignore decode issues
-          }
+          } catch {}
         });
         events.addEventListener("device_seen", (event) => {
           try {
@@ -251,9 +249,7 @@ export function ClientsDashboard({
                   : client,
               ),
             );
-          } catch {
-            // Ignore decode issues
-          }
+          } catch {}
         });
         events.onerror = () => setStreamConnected(false);
       },
@@ -261,8 +257,6 @@ export function ClientsDashboard({
   }, [applySnapshot]);
 
   useEffect(() => {
-    // Online state uses a 30s threshold; a coarse tick avoids an extra full
-    // re-render every second on top of the realtime snapshots.
     const tick = () => setNow(Date.now());
     const first = window.setTimeout(tick, 0);
     const timer = window.setInterval(tick, 5_000);

@@ -209,16 +209,12 @@ pub fn normalize_with_resolution(
     ))
 }
 
-/// The exact conntrack tuple orientation matched by a captured flow key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConntrackOrientation {
     Original,
     Reply,
 }
 
-/// Match a captured key against both conntrack tuples and their reversals.
-/// Only a complete tuple match is accepted: a partial field match (for example
-/// only the client address) is ambiguous under NAT/REDIRECT.
 pub(crate) fn conntrack_orientation(
     key: &FlowKey,
     entry: &ConntrackEntry,
@@ -236,8 +232,6 @@ pub(crate) fn conntrack_orientation(
     match (original, reply) {
         (true, false) => Some(ConntrackOrientation::Original),
         (false, true) => Some(ConntrackOrientation::Reply),
-        // A symmetric tuple (for example the same address and port on both
-        // sides) cannot be oriented; do not guess.
         _ => None,
     }
 }
@@ -393,8 +387,6 @@ mod tests {
             source_nat: false,
             destination_nat: false,
         };
-        // The destination equals the reply destination (the client), but the
-        // source is a third party, so this is not the reply tuple.
         let captured = key("203.0.113.5", 1_234, "192.168.2.100", 50_000);
         assert_eq!(
             original_orientation(&captured, entry),
@@ -429,7 +421,6 @@ mod tests {
             source_nat: false,
             destination_nat: true,
         };
-        // reverse(reply) is the post-DNAT original-direction tuple.
         let post_dnat = key("192.168.2.100", 50_000, "203.0.113.9", 8_443);
         assert_eq!(
             original_orientation(&post_dnat, entry),
@@ -440,7 +431,6 @@ mod tests {
                 entry.original.destination_port,
             )
         );
-        // reverse(original) is the pre-SNAT reply-direction tuple.
         let pre_snat_reply = key("198.51.100.1", 443, "192.168.2.100", 50_000);
         assert_eq!(
             original_orientation(&pre_snat_reply, entry),

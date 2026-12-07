@@ -37,9 +37,6 @@ use crate::query::{QueryError, SessionScanBudget};
 pub(crate) const SESSION_ROW_GROUP_ROWS: usize = 16_384;
 pub(crate) const SESSION_BATCH_ROWS: usize = 4_096;
 pub(crate) const DEFAULT_SESSION_COW_THRESHOLD: usize = 32_768;
-// Session compaction retains decoded rows in a BTreeMap and then builds the
-// sealed output vector. Bound that working set to one Parquet row group; larger
-// partitions remain readable across parts and are compacted as they shrink.
 pub(crate) const MAX_COMPACTED_SESSION_ROWS: u64 = SESSION_ROW_GROUP_ROWS as u64;
 
 const SIDX_MAGIC: [u8; 4] = *b"NQSX";
@@ -100,9 +97,6 @@ pub(crate) struct ColdSessionRow {
     pub dropped_contributions: u64,
 }
 
-/// Minimal projection of a cold session used by app-client queries. Keeping
-/// this separate avoids decoding the full 40-column row for a distinct-client
-/// count.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ColdAppClientRow<'a> {
     pub session_id: &'a str,
@@ -391,8 +385,6 @@ impl FilteredColdRowGroupIter {
         if offsets.is_empty() {
             return Ok(Vec::new());
         }
-        // Each selection opens a full-column reader and can reread the same
-        // compressed pages, including the columns read by the filter.
         budget.charge_bytes(self.rg_compressed_bytes)?;
         let selection = build_row_selection(offsets, self.rg_rows);
         let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
@@ -509,7 +501,6 @@ pub(crate) struct SessionArchive {
 }
 
 impl SessionArchive {
-    /// Newest published generation without scanning the archive directory.
     pub(crate) fn generation_hint(&self) -> Option<u64> {
         self.store.generation_hint()
     }
@@ -616,7 +607,6 @@ impl SessionArchive {
             .unwrap_or_default();
         let existing_entries = current_manifest.map_or(&[][..], |m| m.entries.as_slice());
 
-        // Group updates by (gateway_id, hour_bucket_ms) and deduplicate by latest revision.
         let mut updates_by_partition: BTreeMap<(u64, i64), BTreeMap<String, ColdSessionRow>> =
             BTreeMap::new();
         let mut touched_ids: BTreeSet<String> = remove_ids.clone();
@@ -654,7 +644,6 @@ impl SessionArchive {
             Ok::<_, io::Error>(entry)
         };
 
-        // Inspect existing parts (filtering out those expired by retention).
         let mut parts_by_partition: BTreeMap<(u64, i64), Vec<&ColdPartEntry>> = BTreeMap::new();
         for entry in existing_entries {
             let (_, max_ls) = entry.time_bounds();
@@ -667,7 +656,6 @@ impl SessionArchive {
                 .push(entry);
         }
 
-        // First identify which existing parts actually contain any `touched_ids` via `.sidx`.
         for ((gw, hour), parts) in parts_by_partition {
             let part_updates = updates_by_partition.remove(&(gw, hour));
             let mut hit_parts = Vec::new();
@@ -695,7 +683,6 @@ impl SessionArchive {
                 }
             }
 
-            // Keep untouched parts as-is.
             kept_entries.extend(untouched_parts);
 
             if hit_parts.is_empty() {
@@ -711,8 +698,6 @@ impl SessionArchive {
             }
 
             if total_hit_rows <= self.cow_threshold {
-                // Small partition: read hit parts, filter superseded/removed/updated IDs,
-                // merge updates, and write a clean replacement base part.
                 hit_parts.sort_by_key(|(p, _)| p.seq);
                 let mut merged: BTreeMap<String, (u64, ColdSessionRow)> = BTreeMap::new();
                 for (part, _) in &hit_parts {
@@ -760,9 +745,6 @@ impl SessionArchive {
                     kept_entries.push(sealed);
                 }
             } else {
-                // Large partition (> cow_threshold): keep hit parts intact, record per-ID
-                // `valid_from_seq = max_hit_seq + 1` (or `delta_seq` if updated in this
-                // partition), and write a COW delta part for updated rows in this partition.
                 let mut hit_id_max_seq: BTreeMap<String, u64> = BTreeMap::new();
                 for (part, hits) in hit_parts {
                     for id in hits {
@@ -804,7 +786,6 @@ impl SessionArchive {
             }
         }
 
-        // Remaining updates belong to brand new (gateway_id, hour_bucket_ms) partitions.
         for ((_gw, _hour), upds) in updates_by_partition {
             let mut rows: Vec<ColdSessionRow> = upds.into_values().collect();
             if rows.is_empty() {
@@ -813,7 +794,6 @@ impl SessionArchive {
             sort_session_rows(&mut rows);
             let seq = next_seq;
             next_seq += 1;
-            // Ensure superseded map lets this new seq be visible.
             for row in &rows {
                 if superseded.get(&row.session_id).is_some_and(|&v| v > seq) {
                     superseded.insert(row.session_id.clone(), seq);
@@ -931,7 +911,6 @@ impl SessionArchive {
         }
         next_entries.sort_by_key(|e| (e.gateway_id, e.hour_bucket_ms, e.seq));
 
-        // Prune any `superseded_sessions` entry that no longer masks any remaining part.
         let mut next_superseded = manifest.superseded_sessions.clone();
         let mut to_prune = Vec::new();
         for (id, &min_seq) in &next_superseded {
@@ -1075,8 +1054,6 @@ impl SessionArchive {
         self.count_rows(&snapshot, from_ms, Some(to_ms), hot_candidates, budget)
     }
 
-    // A finite upper bound selects the distinct overlapping-session count.
-    // The retention-only count has no upper bound or version deduplication.
     #[allow(clippy::too_many_lines)]
     fn count_rows(
         &self,
@@ -1419,7 +1396,6 @@ impl SessionArchive {
                     && min_valid_seq.is_none_or(|min_seq| entry.seq >= min_seq)
             })
             .collect();
-        // Check highest seq first so COW delta parts mask lower seq parts.
         candidates.sort_by_key(|entry| std::cmp::Reverse(entry.seq));
 
         for entry in candidates {
@@ -1464,9 +1440,6 @@ impl SessionArchive {
         Self::scan_in_snapshot(self.directory(), &self.store, &snapshot, query)
     }
 
-    /// Visit every visible row in a time window without retaining a global
-    /// session-id map or sorting/paging the result. Rows are delivered in
-    /// manifest/part order; callers that aggregate must be order independent.
     pub(crate) fn visit_window(
         &self,
         query: SessionScanQuery,
@@ -1478,10 +1451,6 @@ impl SessionArchive {
         Self::visit_window_in_snapshot(self.directory(), &self.store, &snapshot, query, visit)
     }
 
-    /// Visit visible cold sessions in `[from_ms, to_ms)` with only the
-    /// app-client projection. Sessions currently live in the hot tier are
-    /// shadowed, matching the archive's visibility rules. Rows are delivered in
-    /// manifest order; the caller must not depend on ordering.
     pub(crate) fn visit_app_clients(
         &self,
         from_ms: i64,

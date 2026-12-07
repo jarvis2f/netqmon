@@ -98,7 +98,6 @@ CREATE TABLE IF NOT EXISTS dns_observations (
   expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS dns_observations_expires_at ON dns_observations(expires_at);
--- Retention age sweep for DNS observations; TTL expiry uses the index above.
 CREATE INDEX IF NOT EXISTS dns_observations_observed_at ON dns_observations(observed_at);
 CREATE INDEX IF NOT EXISTS dns_observations_lookup ON dns_observations(gateway_id, client_ip, answer_ip, observed_at);
 CREATE INDEX IF NOT EXISTS dns_observations_answer_lookup

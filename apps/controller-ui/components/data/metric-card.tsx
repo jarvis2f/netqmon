@@ -77,7 +77,6 @@ export function MetricCard({
         className,
       )}
     >
-      {/* Top Label & Icon / Badge */}
       <div className="flex items-center justify-between gap-2">
         <span className="text-[11px] font-semibold tracking-wider text-foreground-muted uppercase truncate">
           {label}
@@ -88,7 +87,6 @@ export function MetricCard({
         </div>
       </div>
 
-      {/* Metric Main Value */}
       <div className="flex items-baseline gap-1 my-1">
         <span className="text-2xl font-bold tracking-tight text-foreground tabular-nums">
           {value ?? "—"}
@@ -100,7 +98,6 @@ export function MetricCard({
         )}
       </div>
 
-      {/* Bottom Subtext or Delta Indicator */}
       <div className="flex items-center gap-1.5 text-xs truncate">
         {delta ? (
           <div

@@ -1,5 +1,3 @@
-//! Explicit, compile-time opt-in compatibility experiment in a test netns.
-//! Does not read/write policy snapshots or advertise policy QoS capability.
 use std::{
     fs,
     net::{Ipv4Addr, Ipv6Addr},
@@ -260,13 +258,9 @@ impl QosPoc {
         tc(&[
             "qdisc", "add", "dev", interface, "root", "handle", &root, "htb", "default", "fffe",
         ])?;
-        // Track partial creation too, so a failed class install can roll back.
         if major == DOWNLOAD_MAJOR {
             self.lan_root_created = true;
         }
-        // These are structural classes for the isolated compatibility gate,
-        // not requested global link budgets. Keep bypass eligible without
-        // borrowing behind a busy client. Real client rates belong to stage 2.
         for (class, ancestor, rate) in [
             (&parent, &root, "100000mbit"),
             (&client, &parent, "100000mbit"),

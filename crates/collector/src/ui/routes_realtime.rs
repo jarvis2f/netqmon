@@ -41,6 +41,5 @@ pub(super) async fn realtime(
             .headers_mut()
             .insert("x-accel-buffering", HeaderValue::from_static("no"));
     }
-    // The returned body owns the stream subscription until the client disconnects.
     response
 }

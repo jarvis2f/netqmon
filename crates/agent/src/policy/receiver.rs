@@ -330,8 +330,6 @@ async fn run(
             Ok(()) => retry_delay = MIN_RETRY,
             Err(error) => {
                 tracing::warn!(gateway_id = credential.gateway_id, %error, "policy WebSocket disconnected");
-                // Policy tracing has no subscriber in the Agent process; keep
-                // the reconnect cause visible in the service log.
                 eprintln!("policy WebSocket disconnected: {error:#}");
                 let mut sleep_remaining = jitter(retry_delay);
                 retry_delay = (retry_delay * 2).min(MAX_RETRY);
@@ -524,9 +522,6 @@ async fn connect_and_run(
                             flow_bpf_ready.load(Ordering::Acquire),
                             std::path::Path::new(&config.policy_disabled_path).exists(),
                         );
-                        // Identity tracking must be live before an application policy exists:
-                        // the Collector needs a Flow ID before it can return an exact-flow
-                        // command. `flow_commands_enabled` remains gated by an accepted policy.
                         policy_flows_enabled.store(flow_ready, Ordering::Release);
                         flow_commands_enabled.store(
                             has_flow_policy
@@ -842,8 +837,6 @@ async fn handle_frame(
                 } else if reset_result.is_err() {
                     *applied_flow_snapshot = None;
                 }
-                // Keep emitting exact identities before the Collector has an application
-                // policy to request. Enforcement remains gated by `flow_commands_enabled`.
                 policy_flows_enabled.store(
                     flow_identity_tracking_enabled(
                         flow_bpf_ready,
@@ -946,10 +939,6 @@ fn apply_flow_command(
             .iter()
             .any(|alias| conntrack_snapshot.resolve(alias).is_none())
     {
-        // The observer refreshes conntrack every five seconds. A newly
-        // established flow can therefore reach its first FlowCommand before
-        // that snapshot contains the entry. Refresh once at the command
-        // boundary and publish the updated snapshot to SharedConntrack.
         let refreshed = Arc::new(ConntrackContext::discover());
         if let Ok(mut guard) = conntrack.write() {
             *guard = Arc::clone(&refreshed);
@@ -1221,11 +1210,7 @@ fn apply_flow_command(
                         } else {
                             None
                         };
-                        // A FlowCommand may only contain the client-to-server
-                        // alias. For a block, also install the exact reverse
-                        // tuple so the response direction is covered even when
-                        // the download-side alias was not observed.
-                        let block_aliases = block_reverse_aliases(&aliases);
+                        let block_aliases = block_aliases_for_both_directions_and_hooks(&aliases);
                         match flow_verdict_writer
                             .install_block(
                                 &block_aliases,
@@ -1283,7 +1268,7 @@ fn apply_flow_command(
                     }
                 }
                 (FlowCommandOperation::Upsert, Some(FlowVerdict::Allow)) => {
-                    let installed_aliases = block_reverse_aliases(&aliases);
+                    let installed_aliases = block_aliases_for_both_directions_and_hooks(&aliases);
                     match flow_verdict_writer
                         .clear_aliases(&installed_aliases, Some(&policy_flow_id), &command_id)
                         .and_then(|count| {
@@ -1323,9 +1308,6 @@ fn apply_flow_command(
                     let mut unresolved_direction = false;
                     #[allow(unused_mut)]
                     let mut unresolved_class = false;
-                    // Aliases observed on an untranslated WAN hook without
-                    // conntrack are deliberately kept out of the installable
-                    // set. Report them precisely instead of guessing a tuple.
                     #[allow(unused_mut)]
                     let mut tuple_unverified = flow_alias_cache
                         .lock()
@@ -1445,10 +1427,6 @@ fn apply_flow_command(
                                                 if let Some(pending) =
                                                     cache.unresolved_aliases(&policy_flow_id)
                                                 {
-                                                    // A different directional flow can independently own the
-                                                    // opposite exact tuple. Count it only when its BPF verdict is
-                                                    // live and its recorded client and policy match. We never
-                                                    // install or revoke a peer's alias on this flow's behalf.
                                                     tuple_unverified = pending.is_empty()
                                                         || !pending.iter().all(|alias| {
                                                             flow_verdict_writer
@@ -1549,7 +1527,7 @@ fn apply_flow_command(
                     }
                 }
                 (FlowCommandOperation::Revoke, None) => {
-                    let installed_aliases = block_reverse_aliases(&aliases);
+                    let installed_aliases = block_aliases_for_both_directions_and_hooks(&aliases);
                     match flow_verdict_writer.clear_aliases(
                         &installed_aliases,
                         Some(&policy_flow_id),
@@ -1688,12 +1666,9 @@ fn block_ack_status(
     }
 }
 
-fn block_reverse_aliases(aliases: &[crate::flow::FlowKey]) -> Vec<crate::flow::FlowKey> {
-    // The same wire tuple can be observed at either TC hook depending on which
-    // interface carries the client-facing side (LAN bridge port, WAN uplink,
-    // or a tunnel). A block must therefore cover both the exact tuple and its
-    // reverse on both hooks; reasoning that hook 1 is always upload and hook 2
-    // is always download leaves traffic unblocked on the other topology.
+fn block_aliases_for_both_directions_and_hooks(
+    aliases: &[crate::flow::FlowKey],
+) -> Vec<crate::flow::FlowKey> {
     const MAX_BLOCK_ALIASES: usize = 8;
     let mut result = Vec::with_capacity(MAX_BLOCK_ALIASES);
     let mut push = |alias: crate::flow::FlowKey| {
@@ -1701,8 +1676,6 @@ fn block_reverse_aliases(aliases: &[crate::flow::FlowKey]) -> Vec<crate::flow::F
             result.push(alias);
         }
     };
-    // Preserve every observed/verified tuple first, including a proxy-return
-    // tuple. Variants must never evict the real path from the four/eight slots.
     for alias in aliases.iter().take(MAX_BLOCK_ALIASES) {
         push(alias.clone());
     }
@@ -1734,9 +1707,6 @@ fn application_verdict_capable(
         || capabilities.application_limit == PolicyCapability::Supported
 }
 
-/// A shape command is only `Applied` when every necessary controlled-direction
-/// alias was verified and tagged. Any unresolved alias, missing class or alias
-/// cap is reported as partial coverage instead of a false full success.
 fn shape_coverage_status(
     incomplete: bool,
 ) -> (netqmon_protocol::policy::FlowAckStatus, Option<String>) {
@@ -2170,8 +2140,6 @@ mod tests {
 
     #[test]
     fn exact_flow_identity_tracking_does_not_require_an_active_app_policy() {
-        // The exact-flow map can track identities while empty. The Collector needs those IDs
-        // to identify an application and only then request a policy for it.
         assert!(super::flow_identity_tracking_enabled(true, false));
         assert!(!super::flow_identity_tracking_enabled(false, false));
         assert!(!super::flow_identity_tracking_enabled(true, true));
@@ -2515,7 +2483,7 @@ mod tests {
     #[test]
     fn block_aliases_cover_both_hooks_and_directions() {
         let alias = flow_key(2, 2);
-        let aliases = block_reverse_aliases(std::slice::from_ref(&alias));
+        let aliases = block_aliases_for_both_directions_and_hooks(std::slice::from_ref(&alias));
         assert_eq!(aliases.len(), 4);
         assert!(aliases.contains(&alias));
 
@@ -2574,7 +2542,8 @@ mod tests {
         );
         std::mem::swap(&mut download.source_port, &mut download.destination_port);
         download.hook = 2;
-        let aliases = block_reverse_aliases(&[upload.clone(), download.clone()]);
+        let aliases =
+            block_aliases_for_both_directions_and_hooks(&[upload.clone(), download.clone()]);
         assert!(aliases.contains(&upload));
         assert!(aliases.contains(&download));
         assert_eq!(aliases.len(), 4);

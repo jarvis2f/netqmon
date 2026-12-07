@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Assert stored metadata after openwrt_recognition.sh; never reads packet payloads."""
 import json
 import sqlite3
 import sys

@@ -1,4 +1,3 @@
-//! Numeric class IDs shared with BPF, independent of legacy mark/tag encoding.
 #![allow(dead_code)]
 
 include!(concat!(env!("OUT_DIR"), "/qos_classid.rs"));

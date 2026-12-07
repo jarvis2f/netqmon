@@ -304,8 +304,6 @@ fn seed_mixed_four_tier_dataset() -> (TempDir, TrafficEngine, i64, i64) {
     backend.append_batch(&b5, &[attr_b], b5.sent_at).unwrap();
     maintain(&mut backend);
 
-    // Dirty archive replacement in ColdMinute (hot_from - 2 * minute) and Day (0),
-    // plus an active HotMinute write at hot_from + minute.
     let b6 = rich_batch(
         6,
         hot_from - 2 * minute,

@@ -443,8 +443,6 @@ async fn policy_mutation_pushes_the_latest_snapshot_and_ack_updates_deployment()
         1
     );
 
-    // Accept a valid policy drop metric on the authenticated WebSocket and
-    // persist it in the deployment view.
     let metrics = PolicyWireFrame::PolicyMetrics {
         wire_version: netqmon_protocol::policy::POLICY_WIRE_VERSION,
         gateway_id: gateway_id.to_owned(),
@@ -506,7 +504,6 @@ async fn policy_mutation_pushes_the_latest_snapshot_and_ack_updates_deployment()
     assert_eq!(blocked.packets, Some(1));
     assert_eq!(blocked.drops, Some(1));
 
-    // A duplicate ACK for the currently sent snapshot is harmless.
     socket
         .send(tokio_tungstenite::tungstenite::Message::Text(
             String::from_utf8(ack.encode().unwrap()).unwrap().into(),
@@ -514,8 +511,6 @@ async fn policy_mutation_pushes_the_latest_snapshot_and_ack_updates_deployment()
         .await
         .unwrap();
 
-    // Advance the desired revision, then replay the older ACK. The stream must
-    // reject it without advancing the applied revision.
     let disable = internal_router(state.clone())
         .oneshot(
             Request::builder()
@@ -554,8 +549,6 @@ async fn policy_mutation_pushes_the_latest_snapshot_and_ack_updates_deployment()
         ))
         .await
         .unwrap();
-    // A stale ACK must not close the stream; it may trigger a resend of the
-    // current snapshot, which is also not a close.
     let resent = tokio::time::timeout(Duration::from_secs(2), socket.next())
         .await
         .unwrap()
@@ -706,8 +699,6 @@ async fn policy_stream_drops_old_boot_frames_without_closing() {
         .await
         .unwrap();
 
-    // A stale boot ACK must be dropped and answered only with the current
-    // snapshot, never with a 1008 close.
     let resent = tokio::time::timeout(Duration::from_secs(2), socket.next())
         .await
         .unwrap()

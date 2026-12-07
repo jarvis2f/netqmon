@@ -225,7 +225,7 @@ fn checksum_mismatch_marks_part_invalid() {
 
     let part_path = path.join(&part.filename);
     let mut corrupt = fs::read(&part_path).unwrap();
-    corrupt[4] ^= 1; // Preserve the length so the checksum must catch the corruption.
+    corrupt[4] ^= 1;
     fs::write(&part_path, corrupt).unwrap();
 
     assert!(commit(path, &Manifest::new(2, vec![part.clone()])).is_err());
@@ -311,7 +311,6 @@ fn seal_populates_sorted_dedup_dict_refs_and_validate_rejects_tampering() {
         );
     }
 
-    // Sorted/deduped tampering that disagrees with actual Parquet rows is caught by read_part.
     let mut wrong_ids = part.clone();
     wrong_ids.dict_refs = Some(PartDictRefs {
         domain_ids: vec![0, 7, 99],
@@ -422,7 +421,6 @@ fn archive_publish_incremental_compact_recomputes_dict_refs_and_falls_back() {
         })
     );
 
-    // Missing dict_refs falls back to full Parquet row scan.
     let mut missing_entry = compacted_entries[0].clone();
     missing_entry.dict_refs = None;
     let next_gen = compacted.generation() + 1;
@@ -484,16 +482,13 @@ fn verified_part_cache_hits_and_invalidates_on_ctime_open_tamper_and_decode_erro
     archive
         .publish(state, [Ok(row)].into_iter(), &BTreeSet::from([hour]))
         .unwrap();
-    // seal() computed the fingerprint once and seeded VerifiedPartCache, so commit_cached hit it.
     assert_eq!(FINGERPRINT_READS.get(), 1);
     assert_eq!(archive.verified_cache().lock().unwrap().len(), 1);
 
-    // Subsequent snapshot and load_for_write reuse the verified cache (0 SHA-256 reads).
     assert!(archive.snapshot().unwrap().is_some());
     assert!(archive.load_for_write().unwrap().is_some());
     assert_eq!(FINGERPRINT_READS.get(), 1);
 
-    // Startup Archive::open MUST always run full SHA-256 verification.
     drop(archive);
     FINGERPRINT_READS.set(0);
     let (reopened, snapshot) = Archive::open(dir.path()).unwrap();
@@ -530,14 +525,11 @@ fn verified_part_cache_hits_and_invalidates_on_ctime_open_tamper_and_decode_erro
         (after_id.ctime_sec, after_id.ctime_nsec),
     );
 
-    // ctime change invalidates the cached identity and forces SHA-256 recomputation.
     assert!(reopened.snapshot().unwrap().is_some());
     assert_eq!(FINGERPRINT_READS.get(), 2);
     assert!(reopened.snapshot().unwrap().is_some());
     assert_eq!(FINGERPRINT_READS.get(), 2);
 
-    // Simulate silent bit-rot under a matching cached identity: Parquet decode failure
-    // must invalidate the cache entry, recompute SHA-256, and fail closed.
     let mut corrupt = fs::read(&part_path).unwrap();
     corrupt[0] ^= 1;
     let last = corrupt.len() - 1;
@@ -574,7 +566,6 @@ fn verified_part_cache_hits_and_invalidates_on_ctime_open_tamper_and_decode_erro
             .contains_filename(&entry.filename)
     );
 
-    // LRU capacity bound (4,096).
     let mut cache = VerifiedPartCache::default();
     for i in 0..=VERIFIED_PART_CACHE_CAPACITY {
         cache.insert_for_test(VerifiedPart {
@@ -624,8 +615,6 @@ fn archive_compact_merges_sparse_minute_runs_within_the_window() {
         contribution_limit: None,
     };
 
-    // Sparse traffic: one minute bucket every three minutes across ten hours,
-    // Every part is a lone minute with two empty minutes between neighbours.
     let start = now - 20 * HOUR_MS;
     let mut hot = HotAggregator::default();
     let mut dirty = BTreeSet::new();

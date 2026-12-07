@@ -35,15 +35,12 @@ test.describe("License & Edition Management", () => {
 
     await activateButton.click();
 
-    // Verify Pro state after activation
     await expect(page.getByText("Pro").first()).toBeVisible();
     await expect(page.getByText("active").first()).toBeVisible();
     await expect(page.getByText("2026.09.08-pro")).toBeVisible();
 
-    // Key input should be cleared after activation
     await expect(keyInput).toHaveValue("");
 
-    // Check Now button should now be enabled and work
     const checkButton = page.getByRole("button", { name: "Check Now" });
     await expect(checkButton).toBeEnabled();
     await checkButton.click();

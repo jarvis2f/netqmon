@@ -27,7 +27,6 @@ impl SignatureMatcher for FixtureMatcher {
     }
 }
 
-/// Minimal raw-packet payload extraction mirroring classifierd's parser.
 fn fixture_l4_payload(raw: &[u8]) -> &[u8] {
     let Some(&first) = raw.first() else {
         return &[];
@@ -279,8 +278,8 @@ fn cumulative_direction_limit_and_duplicate_batches_do_not_repeat_dpi() {
     full.samples[0].total_captured_bytes = 64 * 32;
     assert!(service.submit(full.clone()));
     rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    assert!(service.submit(full)); // Duplicate sequence is ignored.
-    assert!(service.submit(batch(2))); // Direction budget was exhausted in batch 1.
+    assert!(service.submit(full));
+    assert!(service.submit(batch(2)));
     let mut marker = batch(3);
     marker.samples[0].flow_id = "marker".into();
     marker.samples[0].key.as_mut().unwrap().client_port = 60000;
@@ -438,7 +437,6 @@ fn signature_matches_complete_without_a_dpi_result() {
     assert!(analysis.dpi.is_none());
     assert_eq!(analysis.signatures.len(), 1);
 
-    // A miss must complete with no analysis at all.
     assert!(service.submit(batch(2)));
     let analysis = service.lookup("a", "boot", &wire_flow()).unwrap();
     assert!(analysis.signatures.is_empty() || analysis.dpi.is_none());
@@ -591,7 +589,6 @@ fn flow_end_releases_accumulation() {
         }
     }
 
-    // Late samples are still matched, but cannot reuse or recreate the buffer.
     for sequence in 3..=4 {
         assert!(service.submit(batch_for_window(sequence, "flow", 1_000, 1_002)));
         assert_eq!(requests.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
@@ -783,8 +780,6 @@ fn ending_index_scopes_identity_and_preserves_overlapping_time_windows() {
         );
     }
 
-    // Markers with a different identity or outside both sample windows must
-    // not finalize either reused five-tuple flow.
     service.observe_telemetry(&ending_batch("other-gateway", "boot", 4, 1_000, 5_000));
     service.observe_telemetry(&ending_batch("a", "other-boot", 4, 1_000, 5_000));
     service.observe_telemetry(&ending_batch("a", "boot", 6, 1_000, 5_000));
@@ -809,7 +804,6 @@ fn ending_index_scopes_identity_and_preserves_overlapping_time_windows() {
         Err(mpsc::RecvTimeoutError::Timeout)
     ));
 
-    // This interval overlaps both reused flow windows, so both finalize.
     service.observe_telemetry(&ending_batch("a", "boot", 4, 3_500, 4_500));
     let mut finalized = (0..2)
         .map(|_| {
@@ -897,7 +891,7 @@ fn ending_received_before_sample_still_finalizes_after_grace_period() {
 #[test]
 fn ending_interval_index_preserves_one_millisecond_boundary_semantics() {
     let index = EndingIntervalIndex::new(vec![(2_001, 3_000), (500, 999)]).unwrap();
-    assert!(index.overlaps(1_000, 2_000)); // Adjacent by 1ms at either edge.
+    assert!(index.overlaps(1_000, 2_000));
     assert!(!index.overlaps(1_001, 1_999));
     assert!(index.overlaps(2_500, 2_500));
 
@@ -982,7 +976,6 @@ fn nat_reply_protocol_only_result_preserves_client_sni_and_signatures() {
         let mut stats = service.stats.lock().unwrap();
         stats.insert_result(("a".into(), "boot".into(), "upload".into()), upload, now);
         stats.insert_result(("a".into(), "boot".into(), "reply".into()), reply, now);
-        // Both ordinary telemetry lookup and late completion use this merge.
         let combined = stats
             .combined_result(
                 &FlowIdentity::from_delta("a", "boot", &wire_flow()),
@@ -1010,7 +1003,6 @@ fn nat_reply_protocol_only_result_preserves_client_sni_and_signatures() {
             now,
         );
     }
-    // Even a broad telemetry interval selects the newest disjoint lifetime.
     flow.last_seen_unix_ms = 2_200;
     let reused = service.lookup("a", "boot", &flow).unwrap();
     assert!(!reused.dpi.unwrap().metadata.contains_key("hostname"));
@@ -1107,24 +1099,19 @@ fn seen_flow_expiry_is_periodic_exact_and_capacity_bounded() {
     assert_eq!(stats.seen_flow_expirations.len(), SEEN_FLOWS_CAPACITY);
     assert!(!stats.record_seen_flow("overflow".into(), now));
 
-    // A live observation refreshes its TTL without counting a new flow.
     assert!(!stats.record_seen_flow("flow-0".into(), now + Duration::from_secs(1)));
     assert_eq!(stats.seen_flow_expirations.len(), SEEN_FLOWS_CAPACITY);
 
-    // An expired identity is counted as new immediately, even while the cache
-    // is full and the periodic sweep is not due yet.
     let expired_at = now + CACHE_TTL + Duration::from_secs(2);
     assert!(stats.record_seen_flow("flow-1".into(), expired_at));
     assert_eq!(stats.seen_flows.len(), SEEN_FLOWS_CAPACITY);
 
-    // Capacity pressure drains expired entries before admitting another ID.
     assert!(stats.record_seen_flow("overflow".into(), expired_at));
     assert_eq!(stats.seen_flows.len(), 2);
     assert!(stats.seen_flows.contains_key("flow-1"));
     assert!(stats.seen_flows.contains_key("overflow"));
     assert_eq!(stats.seen_flow_expirations.len(), 2);
 
-    // Periodic maintenance runs at 30 seconds; a not-yet-due call is a no-op.
     let cleanup_at = expired_at + Duration::from_secs(60);
     let short_id: Arc<str> = Arc::from("short-lived");
     let short_expiry = cleanup_at.checked_sub(Duration::from_nanos(1)).unwrap();

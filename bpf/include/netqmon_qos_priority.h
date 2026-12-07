@@ -1,7 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0
- * Experimental client budget classifier. No mark writes or app inference.
- * Userspace publishes immutable inner maps only after class readback.
- */
+/* SPDX-License-Identifier: Apache-2.0 */
 #ifndef NETQMON_QOS_PRIORITY_H
 #define NETQMON_QOS_PRIORITY_H
 struct qos_client_key {
@@ -45,8 +42,6 @@ struct {
     __type(key, __u32);
     __type(value, __u8);
 } qos_priority_ingress_ports SEC(".maps");
-/* Remains populated until each actual root has been removed. An empty client
- * map must still explicitly bypass download budgets while roots exist. */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 32);
@@ -60,8 +55,6 @@ struct {
     __type(value, struct qos_path_value);
 } qos_priority_counters SEC(".maps");
 
-/* Internet-scoped client blocks must leave configured LAN, routed-LAN and
- * tunnel networks reachable. Separate LPM tries keep v4/v6 lookups exact. */
 struct qos_internal_prefix_key {
     __u32 prefixlen;
     __u8 address[16];
@@ -125,9 +118,6 @@ static __always_inline int qos_priority_assignment_valid(struct qos_client_assig
         (!(client->flags & QOS_CLIENT_DOWNLOAD) || client->delivery_ifindex);
 }
 
-/* Return true only for routed IP packets outside all configured internal
- * prefixes. Non-IP control traffic stays available; malformed IP is dropped
- * for a blocked client so parser uncertainty cannot create an Internet bypass. */
 static NETQMON_BPF_SUBPROGRAM int qos_priority_is_internet_packet(
     struct __sk_buff *skb, int source_address)
 {
@@ -190,8 +180,6 @@ static __always_inline int qos_priority_upload_classid_valid(__u32 classid)
 {
     __u32 major = classid >> 16;
     __u32 minor = classid & 0xffff;
-    /* 52:200..2ff is reserved for upload client slots. The slot remains
-     * available after L3 routing rewrites the Ethernet source MAC. */
     return major == NETQMON_QOS_UPLOAD_MAJOR &&
         ((minor >= NETQMON_QOS_DEFAULT_FIRST && minor <= NETQMON_QOS_DEFAULT_LAST) ||
          (minor >= NETQMON_QOS_APPLICATION_FIRST && minor <= NETQMON_QOS_APPLICATION_LAST));
@@ -217,12 +205,8 @@ static NETQMON_BPF_SUBPROGRAM int qos_priority_ingress(struct __sk_buff *skb)
             return TC_ACT_SHOT;
         }
     }
-    /* Exact app Flow verdicts run during packet parsing. Preserve only a leaf
-     * assigned to this client's slot; unknown flows use the total/default leaf. */
     if (qos_priority_application_classid_valid(skb->priority,
             NETQMON_QOS_UPLOAD_MAJOR, client->slot)) {
-        /* Keep the ingress-to-mirred packet reconciliation complete when a
-         * reliable application Flow uses its own upload leaf. */
         if (ifb && *ifb && *ifb != ifindex) {
             skb->cb[0] = NETQMON_QOS_MIRRED_CB_MAGIC ^ ifindex;
             skb->cb[1] = skb->priority;
@@ -240,7 +224,7 @@ static NETQMON_BPF_SUBPROGRAM int qos_priority_ingress(struct __sk_buff *skb)
     skb->cb[0] = NETQMON_QOS_MIRRED_CB_MAGIC ^ ifindex;
     skb->cb[1] = skb->priority;
     qos_priority_count(skb, 0);
-    return -1; /* Sampling/blocking already ran. Continue to the mirred matcher. */
+    return -1;
 }
 
 static NETQMON_BPF_SUBPROGRAM int qos_priority_egress(struct __sk_buff *skb)
@@ -248,9 +232,6 @@ static NETQMON_BPF_SUBPROGRAM int qos_priority_egress(struct __sk_buff *skb)
     __u32 ifindex = skb->ifindex;
     if (!bpf_map_lookup_elem(&qos_priority_roots, &ifindex))
         return TC_ACT_OK;
-    /* Capture metadata before we overwrite priority with the 51: class. This
-     * lets the isolated Agent probe prove whether upload classid survived the
-     * IFB return path, independently of a routed frame's rewritten source MAC. */
     qos_path_observe(skb, NETQMON_HOOK_QOS_EGRESS_PRE);
     struct qos_client_assignment *client = qos_priority_client(skb, 0);
     __u64 now = client ? bpf_ktime_get_ns() : 0;
@@ -285,9 +266,6 @@ static NETQMON_BPF_SUBPROGRAM int qos_priority_egress(struct __sk_buff *skb)
         qos_priority_count(skb, 4);
         return TC_ACT_SHOT;
     }
-    /* A moved/flooded selected destination cannot silently escape its total
-     * budget through another port's bypass. Userspace must verify the new FDB
-     * binding and prepare its classes before publishing that delivery path. */
     if (client->delivery_ifindex != ifindex) {
         qos_priority_count(skb, 5);
         return TC_ACT_SHOT;
@@ -323,7 +301,7 @@ int netqmon_qos_priority_match(struct __sk_buff *skb)
         skb->priority != client->upload_classid))
         return 0;
     qos_priority_count(skb, 1);
-    return -1; /* Non-direct-action match; the owned mirred action redirects. */
+    return -1;
 }
 
 SEC("tc")

@@ -277,8 +277,6 @@ fn comparable_page(
         .collect()
 }
 
-/// Cooled sessions must page identically to a hot-only reference: same
-/// records, same order, same cursor boundaries, same limit handling.
 #[test]
 fn cooled_session_pages_match_hot_reference_at_cursor_and_limit_boundaries() {
     let (_hot_dir, mut hot) = setup();
@@ -304,8 +302,6 @@ fn cooled_session_pages_match_hot_reference_at_cursor_and_limit_boundaries() {
         cold.append_batch(&batch, &[], batch.sent_at).unwrap();
     }
     cold.maintain_retention(BASE + 2 * HOUR, POLICY, 0).unwrap();
-    // Some sessions are still inside the cooling grace window; the page must
-    // merge hot and cold rows exactly like the reference engine.
     assert!(cold.projection().unwrap().sessions.len() < 8);
 
     let query_engine =
@@ -357,8 +353,6 @@ fn cooled_session_pages_match_hot_reference_at_cursor_and_limit_boundaries() {
     }
 }
 
-/// A window that starts after cooling must return the same rows from both
-/// engines, including the boundary record at the window start.
 #[test]
 fn cooled_session_window_boundaries_match_hot_reference() {
     let (_hot_dir, mut hot) = setup();

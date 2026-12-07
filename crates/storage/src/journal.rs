@@ -180,7 +180,6 @@ impl JournalWriter {
             .write_all(&header[..body_offset + 16])
             .and_then(|()| self.file.write_all(payload));
         if let Err(err) = result {
-            // A short write may already have left part of the frame on disk.
             self.io_failed = true;
             return Err(err);
         }
@@ -365,7 +364,6 @@ impl JournalReader {
         segments.sort_unstable_by_key(|segment| {
             (segment.first_seq, std::cmp::Reverse(segment.last_seq))
         });
-        // A retired ingest segment can retain its original link while pinned.
         segments.dedup_by(|next, previous| {
             next.first_seq == previous.first_seq
                 && next.last_seq.is_none()
@@ -444,7 +442,6 @@ impl JournalReader {
                     self.stop_at(Damage::Incomplete);
                 }
                 Err(err) => {
-                    // Reopen at the last verified frame boundary on retry.
                     self.file = None;
                     return Err(err);
                 }

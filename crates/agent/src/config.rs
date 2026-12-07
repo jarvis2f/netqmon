@@ -33,8 +33,6 @@ pub const DEFAULT_TC_PRIORITY: u32 = 49_152;
 pub const DEFAULT_TC_HANDLE: u32 = 0x4e51_4d01;
 pub const MAX_INTERFACES: usize = 32;
 pub(crate) const MIN_POLICY_CAPACITY_BPS: u64 = 64_000;
-// Keep capacities exactly representable in JSON diagnostics and bounded for
-// aggregate class arithmetic, independently of explicit policy rate limits.
 pub(crate) const MAX_POLICY_CAPACITY_BPS: u64 = netqmon_protocol::policy::MAX_SAFE_JSON_INTEGER;
 
 #[derive(Debug, Parser)]

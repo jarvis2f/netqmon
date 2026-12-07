@@ -1,4 +1,3 @@
-//! The only unsafe boundary: opaque, independently owned nDPI module/flow pairs.
 #![allow(unsafe_code)]
 use super::engine::{DpiEngine, DpiFlow};
 use netqmon_protocol::v1::FlowSampleKey;
@@ -68,7 +67,6 @@ mod native {
             confidence: *mut f64,
         ) -> i32;
     }
-    // Buffers use the same bounded ABI for incremental and final results.
     pub struct NativeFlow {
         module: Arc<Mutex<Module>>,
         flow: *mut c_void,

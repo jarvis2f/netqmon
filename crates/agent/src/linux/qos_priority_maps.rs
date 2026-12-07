@@ -1,4 +1,3 @@
-//! Explicit handles and immutable publication for the experimental priority runtime.
 #![allow(dead_code)]
 
 use std::{
@@ -313,7 +312,6 @@ impl PriorityMaps {
         Ok(PreparedClients { map, entries })
     }
 
-    /// Retains a prior map FD for transaction rollback. Never edits active entries.
     pub(super) fn publish(&mut self, next: &PreparedClients) -> Result<MapHandle> {
         if self.poisoned || self.published_id()? != self.active.info()?.info.id {
             bail!("priority_map_ownership_changed: refusing publication");
@@ -349,8 +347,6 @@ impl PriorityMaps {
         Ok(())
     }
 
-    /// Atomically stop all client assignment lookups while preserving the
-    /// owned IFB/root configuration needed to send every packet to bypass.
     pub(super) fn publish_empty(&mut self) -> Result<()> {
         let empty = self.prepare(Vec::new())?;
         let _previous = self.publish(&empty)?;
@@ -386,8 +382,6 @@ impl PriorityMaps {
         ))
     }
 
-    /// Run only before attaching hooks, inside the validated private path
-    /// fixture. Exercises actual kernel publication without activating a budget.
     pub(super) fn verify_idle_publication(&mut self) -> Result<serde_json::Value> {
         if self.active.keys().next().is_some()
             || self.ingress_ports.keys().next().is_some()

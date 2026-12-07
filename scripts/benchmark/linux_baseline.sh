@@ -1,12 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Official Linux x86_64 baseline benchmark runner (validated on Debian 12).
-# Wraps the full Controller inside systemd-run cgroup limits (2 CPU, 1 GiB RAM, 0 swap),
-# guarantees single-run exclusivity via flock, checks idle load via uptime / /proc/loadavg,
-# replays a synthetic CSV via netqmon-loadgen, probes internal query endpoints, and writes
-# unified metrics JSON (with no null Linux process/disk/cgroup fields) to --output-dir.
-
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "${SCRIPT_DIR}/../.." && pwd)
 
@@ -152,7 +146,6 @@ else
   fi
 fi
 
-# 1. Exclusive lock via flock
 mkdir -p "$(dirname "${LOCK_FILE}")" 2>/dev/null || LOCK_FILE="/tmp/netqmon-bench.lock"
 exec 9>"${LOCK_FILE}"
 if [[ "${WAIT_LOCK_SECONDS}" -gt 0 ]]; then
@@ -167,7 +160,6 @@ else
   fi
 fi
 
-# 2. Check uptime load before running
 UPTIME_STR=$(uptime)
 LOAD_1M=$(awk '{print $1}' /proc/loadavg)
 echo "Pre-flight uptime: ${UPTIME_STR}" | tee "${OUTPUT_DIR}/preflight.txt"
@@ -190,7 +182,6 @@ fi
   df -h "${OUTPUT_DIR}" "${DATA_DIR}" || true
 } >> "${OUTPUT_DIR}/preflight.txt"
 
-# 3. Prepare synthetic Small dataset if --input not provided
 if [[ -z "${INPUT_CSV}" ]]; then
   INPUT_CSV="${OUTPUT_DIR}/small.csv"
   python3 "${SCRIPT_DIR}/synthetic_dataset.py" \
@@ -205,7 +196,6 @@ if [[ ! -f "${INPUT_CSV}" ]]; then
 fi
 DELTAS_COUNT=$(awk 'NR > 1 && $0 != "" { n++ } END { print n + 0 }' "${INPUT_CSV}")
 
-# 4. Launch full Controller inside systemd-run cgroup (2 CPU, 1 GiB RAM, 0 swap)
 RUN_TMP=$(mktemp -d "${OUTPUT_DIR}/run-state.XXXXXX")
 PIDS_FILE="${RUN_TMP}/controller.pids"
 CGROUP_FILE="${RUN_TMP}/cgroup.path"
@@ -341,8 +331,6 @@ curl --fail --silent "http://${PUBLIC_ADDR}/health" >/dev/null
 curl --fail --silent "http://${INTERNAL_ADDR}/internal/health" >/dev/null
 CGROUP_DIR=$(cat "${CGROUP_FILE}")
 
-# 5. Sample controller PIDs, cgroup, the full data root, and the traffic directory.
-# SQLite metrics describe control-plane and policy databases.
 python3 "${SCRIPT_DIR}/collect_metrics.py" \
   --output "${OUTPUT_DIR}/metrics.json" \
   --storage-root "${DATA_DIR}" \
@@ -359,7 +347,6 @@ python3 "${SCRIPT_DIR}/collect_metrics.py" \
   > "${OUTPUT_DIR}/metrics-collector.stdout.json" &
 METRICS_PID=$!
 
-# 6. Replay synthetic dataset via netqmon-loadgen
 LOADGEN_ARGS=("${PUBLIC_ADDR}" "${ENROLLMENT_TOKEN}" --scenario replay --input "${INPUT_CSV}" --out "${OUTPUT_DIR}/loadgen.json")
 if [[ "${MODE}" == "saturate" ]]; then
   LOADGEN_ARGS+=(--saturate)
@@ -371,7 +358,6 @@ else
 fi
 "${LOADGEN_BIN}" "${LOADGEN_ARGS[@]}" > "${OUTPUT_DIR}/loadgen.stdout.log" 2>&1
 
-# 7. Probe unified internal query endpoints to collect query_latency_ms
 python3 - "${INTERNAL_ADDR}" "${OUTPUT_DIR}/query-latencies.jsonl" <<'PY'
 import json
 import sys
@@ -400,18 +386,15 @@ with open(out_path, "w") as f:
             f.write(json.dumps({"endpoint": ep, "latency_ms": ms}) + "\n")
 PY
 
-# Allow one more sampling cycle so WAL/disk/cgroup reflect post-replay state while cgroup is alive
 sleep 0.5
 touch "${STOP_METRICS_FILE}"
 wait "${METRICS_PID}"
 METRICS_PID=""
 
-# Gracefully stop controller scope
 touch "${STOP_CTRL_FILE}"
 wait "${SCOPE_PID}" || true
 SCOPE_PID=""
 
-# 8. Assert zero null required Linux metrics
 python3 - "${OUTPUT_DIR}/metrics.json" "${DATA_DIR}/netqmon.db.traffic" <<'PY'
 import json
 import sys
