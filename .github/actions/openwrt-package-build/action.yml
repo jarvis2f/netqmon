@@ -48,18 +48,21 @@ runs:
         path: ${{ runner.temp }}/openwrt-sdk-build/${{ inputs.archive }}
         key: openwrt-sdk-${{ inputs.archive }}-${{ inputs.sha256 }}
 
-    - name: Restore OpenWrt source downloads
+    - name: Restore OpenWrt feeds
       uses: actions/cache@v4
       with:
-        path: ${{ runner.temp }}/openwrt-sdk-dl/${{ inputs.target }}-${{ inputs.subtarget }}
-        key: openwrt-dl-${{ inputs.sdk-version }}-${{ inputs.target }}-${{ inputs.subtarget }}-v1
+        path: ${{ runner.temp }}/openwrt-sdk-feeds/${{ inputs.sdk-version }}
+        key: openwrt-feeds-${{ inputs.sdk-version }}-v1
 
     - name: Build with pinned OpenWrt SDK
       id: build
       shell: bash
       continue-on-error: true
       env:
-        OPENWRT_DL_DIR: ${{ runner.temp }}/openwrt-sdk-dl/${{ inputs.target }}-${{ inputs.subtarget }}
+        OPENWRT_FEEDS_DIR: ${{ runner.temp }}/openwrt-sdk-feeds/${{ inputs.sdk-version }}
+        # Optional repository variable to point the download at a mirror; the
+        # script verifies the same pinned digest either way.
+        OPENWRT_SDK_BASE_URL: ${{ vars.OPENWRT_SDK_BASE_URL }}
       run: |
         bash scripts/release/build-pinned-openwrt-package.sh \
           --sdk-version "${{ inputs.sdk-version }}" \
@@ -75,7 +78,10 @@ runs:
       if: steps.build.outcome == 'failure'
       shell: bash
       env:
-        OPENWRT_DL_DIR: ${{ runner.temp }}/openwrt-sdk-dl/${{ inputs.target }}-${{ inputs.subtarget }}
+        OPENWRT_FEEDS_DIR: ${{ runner.temp }}/openwrt-sdk-feeds/${{ inputs.sdk-version }}
+        # Optional repository variable to point the download at a mirror; the
+        # script verifies the same pinned digest either way.
+        OPENWRT_SDK_BASE_URL: ${{ vars.OPENWRT_SDK_BASE_URL }}
       run: |
         echo "First SDK attempt failed; retrying once with the restored archive." >&2
         bash scripts/release/build-pinned-openwrt-package.sh \

@@ -63,10 +63,12 @@ rm -rf "$sdk_dir"
 mkdir -p "$sdk_dir"
 tar --zstd -xf "$archive_path" -C "$sdk_dir" --strip-components=1
 
-if [ -n "${OPENWRT_DL_DIR:-}" ]; then
-  mkdir -p "$OPENWRT_DL_DIR"
-  rm -rf "$sdk_dir/dl"
-  ln -s "$OPENWRT_DL_DIR" "$sdk_dir/dl"
+# Feeds are identical for every target of one SDK release, so the restored
+# directory turns the full clone into a small incremental fetch.
+if [ -n "${OPENWRT_FEEDS_DIR:-}" ]; then
+  mkdir -p "$OPENWRT_FEEDS_DIR"
+  rm -rf "$sdk_dir/feeds"
+  ln -s "$OPENWRT_FEEDS_DIR" "$sdk_dir/feeds"
 fi
 
 bash "$(dirname "$0")/build-openwrt-sdk.sh" \
