@@ -50,7 +50,9 @@ archive_path="$work_dir/$archive"
 if [ ! -f "$archive_path" ]; then
   url="${base_url%/}/${sdk_version}/targets/${target}/${subtarget}/${archive}"
   echo "Downloading ${url}"
+  # A stalled mirror connection must fail and retry instead of hanging the job.
   curl -fL --retry 5 --retry-connrefused --retry-delay 5 \
+    --speed-limit 1024 --speed-time 60 \
     --connect-timeout 15 --continue-at - -o "$archive_path" "$url"
 fi
 
