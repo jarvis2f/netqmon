@@ -1,15 +1,17 @@
 //! Traffic storage contract and in-memory reference implementation.
 
-use std::collections::BTreeMap;
-use std::collections::HashMap;
+#[cfg(test)]
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt;
 
 use netqmon_protocol::v1::{Direction, FlowScope};
 
+#[cfg(test)]
+use crate::fact::FlowSessionKey;
 use crate::fact::{
-    ApplicationId, CategoryId, DeviceId, DomainId, FlowSessionFact, FlowSessionKey, GatewayId,
-    IpVersion, OrganizationId, ProtocolId, RemoteIpId, TrafficFact,
+    ApplicationId, CategoryId, DeviceId, DomainId, FlowSessionFact, GatewayId, IpVersion,
+    OrganizationId, ProtocolId, RemoteIpId, TrafficFact,
 };
 
 /// Half-open Unix millisecond range. Equal or reversed bounds select no data.
@@ -56,6 +58,7 @@ pub enum FactKey {
     Destination(RemoteIpId),
 }
 
+#[cfg(test)]
 impl FactDimension {
     pub(crate) fn key(self, fact: &TrafficFact) -> FactKey {
         match self {
@@ -89,6 +92,7 @@ pub struct FactRow {
     pub flow_count: u64,
 }
 
+#[cfg(test)]
 impl FactRow {
     fn total_bytes(self) -> u128 {
         u128::from(self.upload_bytes) + u128::from(self.download_bytes)
@@ -160,12 +164,14 @@ pub trait TrafficStore {
 
 /// In-process reference store. Successful writes are immediately visible and
 /// flush has no work to do.
+#[cfg(test)]
 #[derive(Default)]
 pub struct InMemoryStore {
     facts: Vec<TrafficFact>,
     sessions: HashMap<FlowSessionKey, FlowSessionFact>,
 }
 
+#[cfg(test)]
 impl TrafficStore for InMemoryStore {
     fn append_facts(&mut self, facts: &[TrafficFact]) -> Result<(), StoreError> {
         for fact in facts {

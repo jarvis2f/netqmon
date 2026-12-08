@@ -90,7 +90,7 @@ pub fn check_hg1_short_flow_conservation<H: OracleHarness>() -> GateCheckReport 
                 format!("{table}.non_negative"),
                 "all counters >= 0",
                 "negative counter detected",
-                "crates/storage/src/lib.rs:3731-3841",
+                "persist_minute_rollups counter conservation",
             ));
         }
         if actual.upload_bytes != expected.upload_bytes as i128
@@ -109,7 +109,7 @@ pub fn check_hg1_short_flow_conservation<H: OracleHarness>() -> GateCheckReport 
                     "upload={}, download={}, packets={}",
                     actual.upload_bytes, actual.download_bytes, actual.packets
                 ),
-                "crates/storage/src/lib.rs:3731-3841 persist_minute_rollups",
+                "persist_minute_rollups",
             ));
         }
     }
@@ -135,7 +135,7 @@ pub fn check_hg1_short_flow_conservation<H: OracleHarness>() -> GateCheckReport 
                 sessions.packets,
                 sessions.row_count
             ),
-            "crates/storage/src/lib.rs:4298-4306 write_flow_session",
+            "write_flow_session",
         ));
     }
 
@@ -178,7 +178,7 @@ pub fn check_hg1_late_window_and_crash_checkpoint<H: OracleHarness>() -> GateChe
             "event_time_window_[T0,T0+10m)",
             format!("rollup==flow_sessions=={expected_win}"),
             format!("rollup={rollup_win}, flow_sessions={session_win}"),
-            "crates/storage/src/lib.rs:3740 buckets rollups by batch.sent_at instead of event time while flow_sessions uses last_seen_at",
+            "persist_minute_rollups must bucket rollups by event time to match flow_sessions last_seen_at",
         ));
     }
 
@@ -200,7 +200,7 @@ pub fn check_hg1_late_window_and_crash_checkpoint<H: OracleHarness>() -> GateChe
             "crash_recovery_pre_checkpoint_flow_sessions",
             format!("rollup==flow_sessions=={exp_f5}"),
             format!("rollup={rollup_f5}, flow_sessions={sess_f5}"),
-            "crates/storage/src/lib.rs:4295-4306 defers flow_sessions write until 5m FLOW_CHECKPOINT_MS or Ended; crash before 5m leaves rollups ahead of flow_sessions",
+            "write_flow_session crash recovery must keep flow_sessions in parity with rollups before FLOW_CHECKPOINT_MS",
         ));
     }
 
@@ -214,7 +214,7 @@ pub fn check_hg1_late_window_and_crash_checkpoint<H: OracleHarness>() -> GateChe
             "crash_recovery_post_continuation_bytes",
             exp_full.to_string(),
             sess_full.to_string(),
-            "crates/storage/src/attribution/pending.rs:216-249 restore_active",
+            "restore_active post-crash flow continuation",
         ));
     }
 
@@ -253,7 +253,7 @@ pub fn check_hg2_zero_byte_and_flow_count<H: OracleHarness>() -> GateCheckReport
                 expected.raw_deltas - expected.non_zero_deltas
             ),
             format!("{} (raw FlowDelta count)", actual_total.flow_count),
-            "crates/storage/src/lib.rs:4084,4175 increments flow_count=1 for every FlowDelta including zero-byte Ended/Idle/Active events",
+            "flow_count must exclude zero-byte Ended/Idle/Active lifecycle FlowDelta events",
         ));
     }
 
@@ -268,7 +268,7 @@ pub fn check_hg2_zero_byte_and_flow_count<H: OracleHarness>() -> GateCheckReport
             "long_flow.flow_count",
             format!("{} unique flow", exp_f2.unique_flows),
             format!("{} (counted every minute delta as a new flow)", act_f2),
-            "crates/storage/src/lib.rs:3731-3841,4084 accumulates +1 flow_count per batch delta",
+            "unique_session_count must count distinct long-lived sessions instead of per-batch deltas",
         ));
     }
 
@@ -312,7 +312,7 @@ pub fn check_hg3_dedup_ooo_and_boot_restart<H: OracleHarness>() -> GateCheckRepo
             "duplicate_disposition_count",
             oracle.duplicate_batches.to_string(),
             dup_count.to_string(),
-            "crates/storage/src/lib.rs:1278-1291 ingest_batches INSERT OR IGNORE",
+            "ingest_batches deduplication",
         ));
     }
 
@@ -324,7 +324,7 @@ pub fn check_hg3_dedup_ooo_and_boot_restart<H: OracleHarness>() -> GateCheckRepo
             "total_bytes_after_ooo_dup_reboot",
             expected.total_bytes().to_string(),
             actual_total.total_bytes().to_string(),
-            "crates/storage/src/lib.rs:1278-1291",
+            "ingest_batches out-of-order, duplicate, and boot-restart deduplication",
         ));
     }
 
@@ -430,7 +430,7 @@ pub fn check_hg3_post_retention_replay_dedup<H: OracleHarness>() -> GateCheckRep
                 expected.total_bytes(),
                 actual_sessions.total_bytes()
             ),
-            "crates/storage/src/lib.rs:1713-1718 deletes ingest_batches at minute_days, dropping idempotency for delayed/replayed batches",
+            "retention must preserve ingest_batches idempotency for delayed/replayed batches",
         ));
     }
 
@@ -463,7 +463,7 @@ pub fn check_hg4_five_tuple_reuse<H: OracleHarness>() -> GateCheckReport {
             "flow_sessions.count",
             format!("{} distinct sessions (A, B, C)", oracle.sessions.len()),
             format!("{} sessions", actual_sessions.len()),
-            "crates/storage/src/lib.rs:4518-4527 FlowKey omits started_at & policy_flow_id, causing Flow C to merge into active Flow B",
+            "FlowKey must include started_at/policy_flow_id so reused five-tuples stay distinct",
         ));
     } else {
         for ((key, exp), act) in oracle.sessions.iter().zip(actual_sessions.iter()) {
@@ -482,7 +482,7 @@ pub fn check_hg4_five_tuple_reuse<H: OracleHarness>() -> GateCheckReport {
                         exp.final_attribution.application_id
                     ),
                     format!("bytes={act_bytes}, app={}", act.application_id),
-                    "crates/storage/src/attribution.rs:513-523 reclassify_sqlite matches by tuple + [first-1,last+1] overlap instead of started_at/policy_flow_id",
+                    "reclassify must isolate reused five-tuples by started_at/policy_flow_id",
                 ));
             }
         }
@@ -534,7 +534,7 @@ pub fn check_hg5_idempotent_reclassify<H: OracleHarness>() -> GateCheckReport {
             "traffic_application_minute.non_negative",
             "all >= 0",
             "negative count",
-            "crates/storage/src/attribution.rs:418-496",
+            "attribution reassignment must never produce negative counters",
         ));
     }
     let exp_yt = *exp_apps.get("youtube").unwrap_or(&0) as i128;
@@ -547,7 +547,7 @@ pub fn check_hg5_idempotent_reclassify<H: OracleHarness>() -> GateCheckReport {
             "traffic_application_minute.pairwise_transfer",
             format!("youtube={exp_yt}, total={exp_yt}"),
             format!("youtube={act_yt}, total={total_act}, map={act_apps:?}"),
-            "crates/storage/src/attribution.rs:223-387 reassign",
+            "attribution::reassign pairwise byte conservation",
         ));
     }
 
@@ -583,7 +583,7 @@ pub fn check_hg5_long_flow_and_cross_retention_transfer<H: OracleHarness>() -> G
             "traffic_application_minute.youtube_bytes",
             format!("youtube={exp_yt_f2} (100% of 95m flow)"),
             format!("youtube={act_yt_f2}, breakdown={act_f2_apps:?}"),
-            "crates/storage/src/attribution/pending.rs:10 CORRECTION_WINDOW_MS=30m truncates early minute contributions in attribution::reassign (attribution.rs:260)",
+            "attribution::reassign must preserve early minute contributions beyond CORRECTION_WINDOW_MS",
         ));
     }
 
@@ -611,7 +611,7 @@ pub fn check_hg5_long_flow_and_cross_retention_transfer<H: OracleHarness>() -> G
                 act_table.any_negative,
                 oracle_f9.total_counters().total_bytes()
             ),
-            "crates/storage/src/attribution.rs:438-492 transfer() skips minute (no pending trigger) when minute is expired, yet still writes (+old,-new) into hour_pending causing ghost rollback on next rollup",
+            "attribution transfer across expired minute retention must preserve retained hour totals without ghost rollback",
         ));
     }
 
@@ -715,7 +715,7 @@ pub fn check_hg6_sqlite_tier_rollup_conservation<H: OracleHarness>() -> GateChec
                 format!("{table}.total_bytes"),
                 exp_total.to_string(),
                 act.to_string(),
-                "crates/storage/src/lib.rs:1481-1634 roll_up_hour_and_day",
+                "roll_up_hour_and_day tier conservation",
             ));
         }
     }
@@ -776,7 +776,7 @@ pub fn check_hg6_historical_read_after_minute_retention<H: OracleHarness>() -> G
             "query_total_traffic.historical_hour_routing",
             format!("{hour_table_bytes} (from retained hour/day tier)"),
             format!("{queried_bytes} (empty because minute tier expired)"),
-            "crates/storage/src/lib.rs:2257-2278 query_total_traffic (and collector query_api.rs) only reads *_minute, ignoring *_hour/*_day",
+            "query_total_traffic must fall back to retained hour/day tiers after minute retention",
         ));
     }
 
@@ -1174,7 +1174,7 @@ pub fn check_hg7_storage_half_open_boundaries<H: OracleHarness>() -> GateCheckRe
             "query_total_traffic.half_open_[T0,T0+2m)",
             exp.inner.to_string(),
             act.to_string(),
-            "crates/storage/src/lib.rs:2262-2266",
+            "query_total_traffic half-open [from, to) boundary",
         ));
     }
 
@@ -1186,7 +1186,7 @@ pub fn check_hg7_storage_half_open_boundaries<H: OracleHarness>() -> GateCheckRe
             "query_total_traffic.empty_half_open",
             "0 rows".to_owned(),
             format!("{} rows", deg.len()),
-            "crates/storage/src/lib.rs:2262-2266",
+            "query_total_traffic empty [from, from) range",
         ));
     }
 
@@ -1446,7 +1446,7 @@ pub fn check_hg8_device_ipv6_and_scope_closure<H: OracleHarness>() -> GateCheckR
             "devices.ipv6_multi_addr_collapse",
             exp_devices.to_string(),
             act_devices.to_string(),
-            "crates/storage/src/lib.rs:3466-3524 persist_devices",
+            "persist_devices multi-IPv6 device collapse",
         ));
     }
 
@@ -1462,7 +1462,7 @@ pub fn check_hg8_device_ipv6_and_scope_closure<H: OracleHarness>() -> GateCheckR
             "scope_isolation_internet_vs_internal",
             format!("internet={exp_inet}, internal={exp_int}"),
             format!("internet={act_inet}, internal={act_int}"),
-            "crates/storage/src/lib.rs:3813-3839",
+            "persist_minute_rollups Internet vs Internal scope isolation",
         ));
     }
 
@@ -1477,7 +1477,7 @@ pub fn check_hg8_device_ipv6_and_scope_closure<H: OracleHarness>() -> GateCheckR
             "identified_plus_unidentified_closure",
             format!("id={exp_id}, unid={exp_unid}, sum={}", exp_id + exp_unid),
             format!("id={act_id}, unid={act_unid}, total={act_total}"),
-            "crates/storage/src/lib.rs:3757-3812",
+            "persist_minute_rollups identified + unidentified device closure",
         ));
     }
 
@@ -1518,7 +1518,7 @@ pub fn check_hg8_unknown_vs_protocol_orthogonality<H: OracleHarness>() -> GateCh
             format!(
                 "traffic_application_minute['unknown']={app_unknown_bytes} (rewrote tls to 'protocol:tls'), traffic_scope_minute['unknown']={scope_unknown_bytes}"
             ),
-            "crates/storage/src/lib.rs:3744-3756 rewrites unknown+tls -> 'protocol:tls' in traffic_application_minute only, causing Insights vs Diagnostics unknown_ratio split (lib.rs:2221)",
+            "unknown application dimension must stay orthogonal to protocol across application and scope rollups",
         ));
     }
 
@@ -1536,7 +1536,7 @@ pub fn check_hg8_unknown_vs_protocol_orthogonality<H: OracleHarness>() -> GateCh
                 format!("shared_cdn_domain.{d}"),
                 b.to_string(),
                 act_dom.get(d).copied().unwrap_or(0).to_string(),
-                "crates/storage/src/lib.rs:3784-3800",
+                "shared CDN per-domain rollup isolation",
             ));
         }
     }
@@ -1548,7 +1548,7 @@ pub fn check_hg8_unknown_vs_protocol_orthogonality<H: OracleHarness>() -> GateCh
                 "shared_cdn_destination_sum",
                 b.to_string(),
                 act_dst.get(ip).copied().unwrap_or(0).to_string(),
-                "crates/storage/src/lib.rs:3801-3811",
+                "shared CDN destination IP rollup aggregation",
             ));
         }
     }
@@ -1563,7 +1563,7 @@ pub fn check_hg8_unknown_vs_protocol_orthogonality<H: OracleHarness>() -> GateCh
             "unknown_ratio_consistency",
             format!("{app_table_unknown_ratio:.3}"),
             format!("{diag_unknown_ratio:.3}"),
-            "crates/storage/src/lib.rs:2219-2231",
+            "diagnostics unknown_ratio consistency with application rollup",
         ));
     }
 

@@ -16,18 +16,8 @@ mod harness;
 mod model;
 #[path = "oracle/parquet_parity.rs"]
 mod parquet_parity;
-#[path = "../src"]
-mod reference_source {
-    pub mod dictionary;
-    pub mod store;
-}
-use reference_source::{dictionary, store};
-mod fact {
-    pub use netqmon_storage::engine::{
-        ApplicationId, CategoryId, DeviceId, DomainId, FlowSessionFact, FlowSessionKey, GatewayId,
-        IpVersion, OrganizationId, ProtocolId, RemoteIpId, TrafficFact,
-    };
-}
+#[path = "oracle/reference_store.rs"]
+mod reference_store;
 
 use equivalence_harness::EquivalenceHarness;
 use gates::{GateStatus, evaluate_all_gates, judge_gate_report};
