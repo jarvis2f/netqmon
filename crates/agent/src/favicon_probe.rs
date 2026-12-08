@@ -1,17 +1,27 @@
-use std::io::Read as _;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use netqmon_protocol::v1::{FaviconProbe, FaviconProbeResult};
-use reqwest::Url;
-use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
+use reqwest::{Client, Url};
 use sha2::{Digest as _, Sha256};
 
-const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DISCOVERED_ICONS: usize = 4;
 
+#[cfg(test)]
 pub(super) fn execute(request: &FaviconProbe) -> (FaviconProbeResult, String) {
+    execute_with_shutdown(request, &AtomicBool::new(false))
+}
+
+pub(super) fn execute_with_shutdown(
+    request: &FaviconProbe,
+    shutdown: &AtomicBool,
+) -> (FaviconProbeResult, String) {
+    if shutdown.load(Ordering::Relaxed) {
+        return result(request, Vec::new(), "cancelled");
+    }
     let Some(ip) = decode_ip(&request.target_ip) else {
         return result(request, Vec::new(), "invalid_target");
     };
@@ -21,6 +31,8 @@ pub(super) fn execute(request: &FaviconProbe) -> (FaviconProbeResult, String) {
     if port == 0 || !private_target(ip) {
         return result(request, Vec::new(), "invalid_target");
     }
+    let runtime = crate::transport::http_runtime();
+    let _guard = runtime.enter();
     let Ok(client) = Client::builder()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(5))
@@ -38,11 +50,14 @@ pub(super) fn execute(request: &FaviconProbe) -> (FaviconProbeResult, String) {
         ["http", "https"]
     };
     for scheme in schemes {
+        if shutdown.load(Ordering::Relaxed) {
+            return result(request, Vec::new(), "cancelled");
+        }
         let Ok(base) = Url::parse(&format!("{scheme}://{}/", authority(ip, port))) else {
             continue;
         };
         let mut paths = vec!["/favicon.ico".to_owned()];
-        if let Some(page) = fetch(&client, &base) {
+        if let Some(page) = fetch(runtime, &client, &base, shutdown) {
             for href in icon_hrefs(&page) {
                 if let Ok(url) = base.join(&href) {
                     if url.host_str() == base.host_str()
@@ -62,8 +77,11 @@ pub(super) fn execute(request: &FaviconProbe) -> (FaviconProbeResult, String) {
         }
         let mut hashes = Vec::new();
         for path in paths.into_iter().take(MAX_DISCOVERED_ICONS) {
+            if shutdown.load(Ordering::Relaxed) {
+                return result(request, Vec::new(), "cancelled");
+            }
             let Ok(url) = base.join(&path) else { continue };
-            let Some(bytes) = fetch(&client, &url) else {
+            let Some(bytes) = fetch(runtime, &client, &url, shutdown) else {
                 continue;
             };
             let digest = Sha256::digest(bytes).to_vec();
@@ -78,17 +96,35 @@ pub(super) fn execute(request: &FaviconProbe) -> (FaviconProbeResult, String) {
     result(request, Vec::new(), "not_found")
 }
 
-fn fetch(client: &Client, url: &Url) -> Option<Vec<u8>> {
-    let response = client.get(url.clone()).send().ok()?;
-    if !response.status().is_success() {
+fn fetch(
+    runtime: &tokio::runtime::Runtime,
+    client: &Client,
+    url: &Url,
+    shutdown: &AtomicBool,
+) -> Option<Vec<u8>> {
+    if shutdown.load(Ordering::Relaxed) {
         return None;
     }
-    let mut body = Vec::new();
-    response
-        .take(MAX_BODY_BYTES + 1)
-        .read_to_end(&mut body)
-        .ok()?;
-    (body.len() as u64 <= MAX_BODY_BYTES && !body.is_empty()).then_some(body)
+    runtime.block_on(async {
+        let fetch_future = async {
+            let mut response = client.get(url.clone()).send().await.ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.ok()? {
+                if body.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
+                    return None;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            (!body.is_empty()).then_some(body)
+        };
+        tokio::select! {
+            () = crate::transport::wait_for_shutdown(shutdown) => None,
+            result = fetch_future => result,
+        }
+    })
 }
 
 fn icon_hrefs(page: &[u8]) -> Vec<String> {
@@ -211,5 +247,51 @@ mod tests {
     fn extracts_link_icons_without_accepting_inline_data() {
         let html = br#"<link href='/a.png' rel='shortcut icon'><link rel=icon href=data:image/png,abc><link REL=ICON HREF=/b.ico>"#;
         assert_eq!(icon_hrefs(html), vec!["/a.png", "/b.ico"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn favicon_probe_cancels_promptly_on_shutdown_during_hung_target() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, mpsc};
+        use std::thread;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = u32::from(listener.local_addr().unwrap().port());
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = accepted_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = Arc::clone(&shutdown);
+        let worker = thread::spawn(move || {
+            let request = FaviconProbe {
+                target_ip: vec![127, 0, 0, 1],
+                port,
+            };
+            execute_with_shutdown(&request, &worker_shutdown)
+        });
+
+        accepted_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("favicon probe should connect to mock hung target");
+
+        let started = Instant::now();
+        shutdown.store(true, Ordering::Relaxed);
+        let (_probe, status) = worker.join().unwrap();
+        let elapsed = started.elapsed();
+
+        let _ = release_tx.send(());
+        let _ = server.join();
+        assert_eq!(status, "cancelled");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "favicon probe took {elapsed:?} to cancel on shutdown"
+        );
     }
 }

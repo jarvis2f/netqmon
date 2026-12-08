@@ -1,16 +1,22 @@
+use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use netqmon_protocol::v1::probe_request::Target;
 use netqmon_protocol::v1::probe_result::Outcome;
 use netqmon_protocol::v1::{ProbeRequest, ProbeResult};
 
+#[cfg(test)]
 pub(super) fn execute(request: &ProbeRequest) -> ProbeResult {
+    execute_with_shutdown(request, &AtomicBool::new(false))
+}
+
+pub(super) fn execute_with_shutdown(request: &ProbeRequest, shutdown: &AtomicBool) -> ProbeResult {
     let observed_at_unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis() as u64);
     let (outcome, status) = match request.target.as_ref() {
         Some(Target::Favicon(target)) => {
-            let (result, status) = crate::favicon_probe::execute(target);
+            let (result, status) = crate::favicon_probe::execute_with_shutdown(target, shutdown);
             (Some(Outcome::Favicon(result)), status)
         }
         None => (None, "unsupported".to_owned()),
