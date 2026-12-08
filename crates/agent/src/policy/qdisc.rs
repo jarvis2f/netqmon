@@ -2725,9 +2725,21 @@ impl Drop for NamespaceCleanup {
 
 fn is_tunnel_interface(interface: &str) -> bool {
     let lower = interface.to_ascii_lowercase();
-    ["tun", "tap", "wg", "ppp", "gre", "sit", "ip6tnl", "vxlan"]
-        .iter()
-        .any(|prefix| lower.starts_with(prefix))
+    [
+        "tun",
+        "utun",
+        "tap",
+        "wg",
+        "ppp",
+        "gre",
+        "sit",
+        "ip6tnl",
+        "vxlan",
+        "tailscale",
+        "zt",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
 }
 
 #[cfg(test)]
@@ -4071,7 +4083,11 @@ exec "${NETQMON_SHARED_TEST_TC_BIN:-/usr/sbin/tc}" "$@"
     #[test]
     fn rejects_tunnel_interfaces_and_accepts_ordinary_ethernet_names() {
         assert!(is_tunnel_interface("wg0"));
+        assert!(is_tunnel_interface("WG"));
         assert!(is_tunnel_interface("tun-home"));
+        assert!(is_tunnel_interface("utun0"));
+        assert!(is_tunnel_interface("tailscale0"));
+        assert!(is_tunnel_interface("zt0"));
         assert!(!is_tunnel_interface("eth0"));
         assert!(!is_tunnel_interface("br-lan"));
     }
