@@ -42,7 +42,6 @@ const zhKeyMap = new Map(zhLeaves.map((item) => [item.key, item.value]));
 
 let hasError = false;
 
-// Check missing in zh-CN
 for (const [key] of enKeyMap.entries()) {
   if (!zhKeyMap.has(key)) {
     console.error(`[MISSING in zh-CN] ${key}`);
@@ -56,7 +55,6 @@ for (const [key] of enKeyMap.entries()) {
   }
 }
 
-// Check extra in zh-CN
 for (const [key] of zhKeyMap.entries()) {
   if (!enKeyMap.has(key)) {
     console.error(`[EXTRA in zh-CN] ${key}`);

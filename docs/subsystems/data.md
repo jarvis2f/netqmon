@@ -2,11 +2,7 @@
 
 ## Scope and evidence
 
-This is a source-level audit of the controller data path at commit `d85d088` (the
-history immediately preceding this note includes `562e835`, the journal/Parquet/
-DuckDB migration, `c6b6c85` cold/hot storage, and `0f24aaf` memory bounds). It is
-not a deployment specification; behavior not visible in these crates is marked
-unknown.
+This is a source-level audit of the controller data path at commit `d85d088` (covering the journal/Parquet local storage engine, `c6b6c85` cold/hot storage, and `0f24aaf` memory bounds; DuckDB was removed before 1.2.0). It is not a deployment specification; behavior not visible in these crates is marked unknown.
 
 ## Runtime flow
 

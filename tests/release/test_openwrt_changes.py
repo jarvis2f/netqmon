@@ -49,7 +49,6 @@ class OpenWrtChangesTests(unittest.TestCase):
         self.git("init", "-q")
         self.git("config", "user.name", "Release test")
         self.git("config", "user.email", "release-test@example.invalid")
-        # These fixtures create commits only in an isolated temporary repository.
         self.git("config", "core.hooksPath", str(self.repo / "no-hooks"))
         self.git("config", "commit.gpgsign", "false")
         self.write("Cargo.toml", MANIFEST)
@@ -98,7 +97,6 @@ class OpenWrtChangesTests(unittest.TestCase):
 
     def test_only_version_bumps_skip_builds(self):
         self.write("Cargo.toml", MANIFEST.replace('version = "1.0.0"', 'version = "1.0.1"'))
-        # Only local workspace package versions change, not external dependencies.
         self.write("Cargo.lock", LOCK.replace('name = "netqmon-agent"\nversion = "1.0.0"', 'name = "netqmon-agent"\nversion = "1.0.1"').replace('name = "netqmon-protocol"\nversion = "1.0.0"', 'name = "netqmon-protocol"\nversion = "1.0.1"'))
         for path in ["packaging/openwrt/netqmon/Makefile", "packaging/openwrt/luci-app-netqmon/Makefile"]:
             self.write(path, "PKG_VERSION:=1.0.1\nPKG_RELEASE:=1\n")

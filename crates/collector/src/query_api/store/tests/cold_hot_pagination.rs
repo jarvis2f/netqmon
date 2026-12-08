@@ -99,7 +99,6 @@ fn build_mixed_cold_hot_flows() -> MixedColdHotFlows {
         PersistDisposition::Accepted
     );
 
-    // Move all ended batch-1 flows past the 60s cooling window into cold sessions-archive.
     backend
         .maintain_retention(
             base + HOUR,
@@ -115,10 +114,6 @@ fn build_mixed_cold_hot_flows() -> MixedColdHotFlows {
     assert_eq!(cold_summary.cold_total_rows, 5);
     assert_eq!(cold_summary.hot_len, 0);
 
-    // Keep hot flows (Active / within 60s of sent_at = base + HOUR), including:
-    // - a tie at base + 200 with cold sessions,
-    // - an update to overlap_cold (flow 3) so the same session_id exists in both hot and cold,
-    // - an unidentified client flow (empty MAC).
     let mut hot_tie = flow(6, base + 5, 600);
     hot_tie.lifecycle = FlowLifecycle::Active as i32;
     hot_tie.last_seen_unix_ms = base + 200;
@@ -298,7 +293,6 @@ async fn flows_last_seen_pagination_merges_hot_and_cold_hot_first_without_dups_o
         assert!(overlap["upload_bytes"].as_u64().unwrap() >= 999);
     }
 
-    // Filtered cross-cold-hot pagination must continue scanning via cursor until page fills.
     let udp_rows = collect_flow_pages(
         &fixture.state,
         "/internal/flows?limit=1&protocol=udp&order=desc",
@@ -308,7 +302,6 @@ async fn flows_last_seen_pagination_merges_hot_and_cold_hot_first_without_dups_o
     assert_eq!(udp_rows[0]["application"], "app-hot-udp");
     assert_eq!(udp_rows[1]["application"], "app-cold-udp");
 
-    // Windowed cross-cold-hot pagination excludes outside sessions and keeps boundary ties.
     let windowed_rows = collect_flow_pages(
         &fixture.state,
         &format!(
@@ -417,7 +410,6 @@ async fn client_history_includes_cooled_sessions_and_prefers_hot_revisions() {
     assert_eq!(destinations[0]["flow_count"], 1);
     assert_eq!(destinations[0]["upload_bytes"], overlap[0]["upload_bytes"]);
 
-    // Even the cold overlap that never reaches the aggregation consumes a row.
     fixture
         .state
         .traffic_queries
@@ -492,7 +484,6 @@ async fn flows_non_last_seen_sort_scans_cold_within_budget_and_returns_422_on_ov
     }
     let fixture = build_mixed_cold_hot_flows();
 
-    // Within budget: non-last_seen sort must include cold sessions without silently dropping them.
     let upload_rows = collect_flow_pages(
         &fixture.state,
         "/internal/flows?sort=upload&order=desc&limit=3",
@@ -513,7 +504,6 @@ async fn flows_non_last_seen_sort_scans_cold_within_budget_and_returns_422_on_ov
         assert!(a_up > b_up || (a_up == b_up && a_id < b_id));
     }
 
-    // Over row budget: must return 422 query_budget_exceeded with resource and window details.
     let queries = fixture.state.traffic_queries.as_ref().unwrap();
     queries.lock().unwrap().engine = QueryEngine::new(QueryLimits {
         hot_scan_rows: 4,
@@ -558,7 +548,6 @@ async fn flows_non_last_seen_sort_scans_cold_within_budget_and_returns_422_on_ov
         json!({ "from": from, "to": to })
     );
 
-    // Over byte budget also returns 422 query_budget_exceeded with resource="session bytes".
     queries.lock().unwrap().engine = QueryEngine::new(QueryLimits {
         scan_bytes: 1,
         ..QueryLimits::default()
@@ -590,7 +579,6 @@ async fn flow_detail_returns_hot_and_cold_sessions_with_client_meta_and_404_when
         percent_encoding::utf8_percent_encode(id, percent_encoding::NON_ALPHANUMERIC).to_string()
     };
 
-    // 1. Hot session lookup with SQLite client metadata
     let hot_body = ok(
         &fixture.state,
         &format!("/internal/flows/{}", encode_id(&fixture.hot_only_id)),
@@ -605,7 +593,6 @@ async fn flow_detail_returns_hot_and_cold_sessions_with_client_meta_and_404_when
     assert_eq!(hot_body["data"]["client_name"], "fixture-laptop");
     assert_eq!(hot_body["data"]["client_mac"], "02:00:00:00:00:01");
 
-    // 2. Unidentified client session returns null client_id / empty client_name
     let unid_body = ok(
         &fixture.state,
         &format!(
@@ -619,7 +606,6 @@ async fn flow_detail_returns_hot_and_cold_sessions_with_client_meta_and_404_when
     assert_eq!(unid_body["data"]["client_name"], "");
     assert!(unid_body["data"]["client_mac"].is_null());
 
-    // 3. Cold-only session lookup via .sidx + single RowGroup + SQLite client metadata
     let started = std::time::Instant::now();
     let cold_body = ok(
         &fixture.state,
@@ -636,7 +622,6 @@ async fn flow_detail_returns_hot_and_cold_sessions_with_client_meta_and_404_when
     assert_eq!(cold_body["data"]["client_name"], "fixture-laptop");
     assert_eq!(cold_body["data"]["client_mac"], "02:00:00:00:00:01");
 
-    // 4. Overlapping session resolves hot-first
     let overlap_body = ok(
         &fixture.state,
         &format!("/internal/flows/{}", encode_id(&fixture.overlap_id)),
@@ -645,7 +630,6 @@ async fn flow_detail_returns_hot_and_cold_sessions_with_client_meta_and_404_when
     assert_eq!(overlap_body["data"]["application"], "app-overlap-hot");
     assert_eq!(overlap_body["data"]["domain"], "hot-updated.example");
 
-    // 5. Missing, malformed, and non-canonical IDs return 404 not_found
     let non_canonical = fixture
         .cold_only_id
         .replace("[a, 0, 0, 2]", "[0a, 0, 0, 2]");
@@ -665,7 +649,6 @@ async fn flow_detail_returns_hot_and_cold_sessions_with_client_meta_and_404_when
         assert_eq!(body["error"]["code"], "not_found");
     }
 
-    // 6. Retention shrink immediately hides expired cold session from point lookup
     {
         let mut queries = fixture
             .state
@@ -734,7 +717,6 @@ async fn apply_flow_sessions_retention_tracks_1_7_30_1_7_across_simulated_days_w
         day_days: 0,
     };
 
-    // Day 0: start at default 1d, ingest S0, then expand 1 -> 7.
     let s0_at = t0 - 2 * HOUR;
     let mut s0 = flow(1, s0_at, 111);
     s0.last_seen_unix_ms = s0_at;
@@ -762,9 +744,8 @@ async fn apply_flow_sessions_retention_tracks_1_7_30_1_7_across_simulated_days_w
     let list_day0 = ok(&state, "/internal/flows?limit=10").await;
     assert_eq!(list_day0["data"].as_array().unwrap().len(), 1);
     let s0_id = list_day0["data"][0]["id"].as_str().unwrap().to_owned();
-    assert_eq!(partition_files().len(), 2); // 1 spart + 1 sidx
+    assert_eq!(partition_files().len(), 2);
 
-    // Day 3: expand 7 -> 30; S0 (> 1d, <= 7d) remains cold and visible.
     let t3 = t0 + 3 * DAY;
     {
         let mut queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
@@ -776,7 +757,6 @@ async fn apply_flow_sessions_retention_tracks_1_7_30_1_7_across_simulated_days_w
     assert_eq!(list_day3["data"].as_array().unwrap().len(), 1);
     assert_eq!(list_day3["data"][0]["id"], s0_id);
 
-    // Day 10: S0 (> 10d old, <= 30d) is still visible; ingest S1 at t10 - 2h.
     let t10 = t0 + 10 * DAY;
     let s1_at = t10 - 2 * HOUR;
     let mut s1 = flow(2, s1_at, 222);
@@ -813,9 +793,8 @@ async fn apply_flow_sessions_retention_tracks_1_7_30_1_7_across_simulated_days_w
         .as_str()
         .unwrap()
         .to_owned();
-    assert_eq!(partition_files().len(), 4); // 2 sparts + 2 sidxs
+    assert_eq!(partition_files().len(), 4);
 
-    // Shrink 30 -> 1 at Day 10: S0 cold partition deleted and immediately invisible; S1 kept.
     {
         let mut queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
         queries
@@ -829,7 +808,6 @@ async fn apply_flow_sessions_retention_tracks_1_7_30_1_7_across_simulated_days_w
     let (s0_status, _) = get(&state, &format!("/internal/flows/{}", encode_id(&s0_id))).await;
     assert_eq!(s0_status, StatusCode::NOT_FOUND);
 
-    // Expand 1 -> 7 at Day 10: S0 does NOT backfill.
     {
         let mut queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
         queries
@@ -842,7 +820,6 @@ async fn apply_flow_sessions_retention_tracks_1_7_30_1_7_across_simulated_days_w
     let (s0_status_after, _) = get(&state, &format!("/internal/flows/{}", encode_id(&s0_id))).await;
     assert_eq!(s0_status_after, StatusCode::NOT_FOUND);
 
-    // Day 12: S1 (now > 2d old, <= 7d) continues accumulating and remains visible.
     let t12 = t0 + 12 * DAY;
     {
         let mut queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
@@ -929,8 +906,6 @@ async fn thirty_day_cold_endpoints_return_200_without_cold_session_scan() {
         let summary = queries.backend.session_counts_summary().unwrap();
         assert_eq!(summary.cold_total_rows, 40);
         assert_eq!(summary.hot_len, 0);
-        // Set a strict session scan budget (10 < 40) to prove these endpoints
-        // do not trigger a full cold session scan.
         queries.engine = QueryEngine::new(QueryLimits {
             hot_scan_rows: 10,
             ..QueryLimits::default()
@@ -938,7 +913,6 @@ async fn thirty_day_cold_endpoints_return_200_without_cold_session_scan() {
         .unwrap();
     }
 
-    // Confirm a full session scan endpoint indeed hits 422 under this budget.
     let (flows_status, flows_body) = get(&state, "/internal/flows?sort=upload&limit=1").await;
     assert_eq!(
         flows_status,
@@ -947,13 +921,11 @@ async fn thirty_day_cold_endpoints_return_200_without_cold_session_scan() {
     );
     assert_eq!(flows_body["error"]["code"], "query_budget_exceeded");
 
-    // 1. diagnostics
     let diag = ok(&state, "/internal/settings/diagnostics").await;
     assert_eq!(diag["data"]["session_records"], 40);
     assert_eq!(diag["data"]["active_flows"], 0);
     assert_eq!(diag["data"]["recognition"]["traffic"]["total_flows"], 10);
 
-    // 2. flow_groups (organizations & protocols)
     let orgs = ok(&state, "/internal/organizations?limit=10").await;
     let org_row = orgs["data"]
         .as_array()
@@ -975,7 +947,6 @@ async fn thirty_day_cold_endpoints_return_200_without_cold_session_scan() {
     assert_eq!(proto_row["flows"], 40);
     assert!(proto_row["last_seen"].as_i64().is_some());
 
-    // 3. applications
     let apps = ok(&state, "/internal/applications?limit=10").await;
     let app_row = apps["data"]
         .as_array()
@@ -987,7 +958,6 @@ async fn thirty_day_cold_endpoints_return_200_without_cold_session_scan() {
     assert_eq!(app_row["client_count"], 1);
     assert_eq!(app_row["organization_id"], "cold-30d-org");
 
-    // 4. destinations
     let dests = ok(&state, "/internal/destinations?limit=50").await;
     assert_eq!(dests["pagination"]["total"], 40);
     let dest_row = &dests["data"][0];
@@ -995,7 +965,6 @@ async fn thirty_day_cold_endpoints_return_200_without_cold_session_scan() {
     assert_eq!(dest_row["application"], "cold-30d-app");
     assert_eq!(dest_row["client_count"], 1);
 
-    // 5. application_detail & application_related (destinations)
     let app_detail = ok(&state, "/internal/applications/cold-30d-app").await;
     assert_eq!(app_detail["data"]["application_id"], "cold-30d-app");
     assert_eq!(app_detail["data"]["flow_count"], 40);
@@ -1034,7 +1003,6 @@ async fn diagnostics_deduplicates_multi_delta_hot_cold_overlap_and_cow_shadowed_
     state.lock().geo_provider = Arc::new(FixtureGeo);
     *state.query_geo.write().unwrap() = Arc::new(FixtureGeo);
 
-    // Force COW delta parts on any cold update (`cow_threshold = 0`) to test COW shadowing.
     {
         let mut queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
         queries.backend.set_test_session_cow_threshold(0);
@@ -1054,7 +1022,6 @@ async fn diagnostics_deduplicates_multi_delta_hot_cold_overlap_and_cow_shadowed_
     };
     let unknown_attr = FlowAttribution::default();
 
-    // 1) Two ended sessions at `t_old` (3h ago), then archive to cold (`hot_len = 0`, `cold_total_rows = 2`).
     let s1_part1 = flow(1, t_old, 100);
     let s2_cold = flow(2, t_old, 200);
     {
@@ -1088,8 +1055,6 @@ async fn diagnostics_deduplicates_multi_delta_hot_cold_overlap_and_cow_shadowed_
         assert_eq!(summary.cold_total_rows, 2);
     }
 
-    // 2) Send 4 more deltas for `s1` at `t_recent`: recalls `s1` from cold -> hot (hot/cold overlap!)
-    //    plus a brand new hot session `s3` with 3 deltas -> total unique sessions = 3 (not 9 deltas, not 4 physical rows!).
     for seq in 2..=5_u64 {
         let ts = t_recent + seq * 1_000;
         let mut s1_delta = FlowDelta {
@@ -1116,7 +1081,6 @@ async fn diagnostics_deduplicates_multi_delta_hot_cold_overlap_and_cow_shadowed_
             PersistDisposition::Accepted
         );
     }
-    // End `s1` and `s3` so next maintenance writes a COW delta part while `s2_cold` stays in the base part.
     let mut s1_end = FlowDelta {
         lifecycle: FlowLifecycle::Ended as i32,
         first_seen_unix_ms: t_old,
@@ -1142,20 +1106,17 @@ async fn diagnostics_deduplicates_multi_delta_hot_cold_overlap_and_cow_shadowed_
         );
     }
 
-    // Before archiving the updated `s1`, `s1` is hot AND still in cold (hot/cold overlap).
     let diag_overlap = ok(&state, "/internal/settings/diagnostics").await;
     assert_eq!(diag_overlap["data"]["session_records"], 3);
     assert_eq!(diag_overlap["data"]["active_flows"], 0);
     let recog = &diag_overlap["data"]["recognition"]["traffic"];
     assert_eq!(recog["denominator"], "stored_flow_sessions");
     assert_eq!(recog["total_flows"], 3);
-    // 1 app (s1) + 2 unknown (s2, s3) -> unknown_ratio = 2/3, app_rate = 1/3, domain_hit_rate = 1/3.
     assert!((diag_overlap["data"]["unknown_ratio"].as_f64().unwrap() - 2.0 / 3.0).abs() < 1e-9);
     assert!((recog["application_identified_rate"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-9);
     assert!((recog["domain_application_hit_rate"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-9);
     assert!((recog["unknown_rate"].as_f64().unwrap() - 2.0 / 3.0).abs() < 1e-9);
 
-    // 3) Archive `s1` into a COW delta part (so physical `cold_total_rows` > unique sessions due to COW shadowing!).
     {
         let mut queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
         queries
@@ -1172,9 +1133,6 @@ async fn diagnostics_deduplicates_multi_delta_hot_cold_overlap_and_cow_shadowed_
     assert_eq!(diag_cow["data"]["recognition"]["traffic"]["total_flows"], 3);
     assert!((diag_cow["data"]["unknown_ratio"].as_f64().unwrap() - 2.0 / 3.0).abs() < 1e-9);
 
-    // 4) Partially expired cold partition: place two sessions in the same hour bucket
-    //    straddling the 1d retention watermark, shrink retention to 1d, and verify both
-    //    `session_records` and 24h `recognition` exclude the expired row while keeping the retained one.
     let t_hour = (now - 23 * HOUR) / HOUR * HOUR;
     let t_part_start = t_hour + 5 * MINUTE;
     let t_cross = t_hour + 10 * MINUTE;
@@ -1203,8 +1161,6 @@ async fn diagnostics_deduplicates_multi_delta_hot_cold_overlap_and_cow_shadowed_
     };
     {
         let mut queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
-        // First archive both into one mixed cold partition under 30d retention, then shrink to 1d at `t_cross + 1d`
-        // so `cutoff = t_cross`: `s4_expiring` (< t_cross) expires while `s5_retained` (>= t_cross) stays visible.
         queries
             .apply_flow_sessions_retention(t_recent + 3 * MINUTE, &retention_30d)
             .unwrap();
@@ -1219,7 +1175,6 @@ async fn diagnostics_deduplicates_multi_delta_hot_cold_overlap_and_cow_shadowed_
         4
     );
 
-    // 5) Reopen traffic store from disk and verify counts & 24h recognition persist.
     drop(state);
     let reopened = TrafficEngine::open(dir.path()).unwrap();
     assert_eq!(
@@ -1233,8 +1188,6 @@ async fn diagnostics_deduplicates_multi_delta_hot_cold_overlap_and_cow_shadowed_
     );
     let groups = reopened
         .recognition_session_groups(netqmon_storage::query::TimeWindow {
-            // Shrinking to one day moved the retention watermark to `t_cross`;
-            // a window that starts earlier reports truncated coverage.
             from_ms: i64::try_from(t_cross).unwrap(),
             to_ms: (now + 1) as i64,
         })
@@ -1327,7 +1280,6 @@ async fn application_detail_restores_confidence_and_classifier_reason() {
         );
     }
 
-    // Archive to cold and apply a strict scan budget to prove summary restoration works without full scan.
     {
         let mut queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
         queries
@@ -1357,7 +1309,6 @@ async fn application_detail_restores_confidence_and_classifier_reason() {
     assert_eq!(d["flow_count"], 2);
     assert!((d["confidence"].as_f64().unwrap() - 0.96).abs() < 1e-9);
     assert_eq!(d["classifier_reason"], "domain_exact match: new.example");
-    // Verify legacy response field set is preserved.
     for key in [
         "application_id",
         "category_id",
@@ -1387,7 +1338,6 @@ async fn application_detail_restores_confidence_and_classifier_reason() {
         "ndpi protocol quic"
     );
 
-    // Historical sub-window excluding the latest session falls back to filtered cold lookup of the in-window session.
     let hist_detail = ok(
         &state,
         &format!(
@@ -1400,7 +1350,6 @@ async fn application_detail_restores_confidence_and_classifier_reason() {
     assert!((hist_detail["data"]["confidence"].as_f64().unwrap() - 0.72).abs() < 1e-9);
     assert_eq!(hist_detail["data"]["classifier_reason"], "ndpi heuristic");
 
-    // Reopen traffic store from disk and verify classification summary survives checkpoint restore.
     drop(state);
     let reopened = TrafficEngine::open(dir.path()).unwrap();
     let app_summary = reopened
@@ -1501,7 +1450,6 @@ async fn rare_30d_application_flows_uses_dict_ref_pruning_and_column_projection(
         ..Default::default()
     };
 
-    // Day 0: 30 common sessions; Day 15: 2 rare sessions; Day 29: 20 common + 1 crowded-rare session.
     let day0_flows: Vec<_> = (1_u8..=30_u8).map(|i| flow(i, t_day0, 100)).collect();
     let day0_attrs = vec![common_attr.clone(); day0_flows.len()];
 
@@ -1545,8 +1493,6 @@ async fn rare_30d_application_flows_uses_dict_ref_pruning_and_column_projection(
         assert_eq!(summary.hot_len, 0);
         assert_eq!(summary.cold_total_rows, 53);
 
-        // Enforce strict row budget (10 << 53): rare-30d-app must succeed (only Day 15 part has 2 rows),
-        // while crowded-rare-app in the 21-row Day 29 part must return 422 without scanning Day 0/Day 15.
         queries.engine = QueryEngine::new(QueryLimits {
             hot_scan_rows: 10,
             ..QueryLimits::default()
@@ -1591,7 +1537,6 @@ async fn rare_30d_application_flows_uses_dict_ref_pruning_and_column_projection(
     assert_eq!(items[0]["upload_bytes"], 888);
     assert_eq!(items[1]["upload_bytes"], 777);
 
-    // Mismatched category returns 200 empty without scanning non-matching partitions.
     let wrong_cat_uri = format!(
         "/internal/applications/rare-30d-app/flows?category=web&from={t_day0}&to={}&limit=10",
         now + MINUTE
@@ -1599,7 +1544,6 @@ async fn rare_30d_application_flows_uses_dict_ref_pruning_and_column_projection(
     let wrong_cat = ok(&state, &wrong_cat_uri).await;
     assert!(wrong_cat["data"].as_array().unwrap().is_empty());
 
-    // Oversized partition containing crowded-rare-app hits explicit 422 budget exceeded.
     let crowded_uri = format!(
         "/internal/applications/crowded-rare-app/flows?from={t_day0}&to={}&limit=10",
         now + MINUTE

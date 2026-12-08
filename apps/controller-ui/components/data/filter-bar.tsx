@@ -59,7 +59,6 @@ export function FilterBar({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [filterMenuOpen, setFilterMenuOpen] = useState(false);
 
-  // Global hotkey: press '/' to focus search input (Section 64)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (
@@ -77,11 +76,8 @@ export function FilterBar({
 
   return (
     <div className={cn("flex flex-col gap-2 w-full", className)}>
-      {/* Top Query Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
-        {/* Left: Search & Filter Menu Button */}
         <div className="flex items-center gap-2 flex-1 min-w-[240px] max-w-lg">
-          {/* Search Box */}
           <div className="relative flex-1">
             <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 size-3.5 text-foreground-muted pointer-events-none z-10" />
             <Input
@@ -107,7 +103,6 @@ export function FilterBar({
             )}
           </div>
 
-          {/* Filter Popover Trigger */}
           {(filterOptions.length > 0 || customFilterContent) && (
             <Popover open={filterMenuOpen} onOpenChange={setFilterMenuOpen}>
               <PopoverTrigger
@@ -141,7 +136,6 @@ export function FilterBar({
                   popoverClassName,
                 )}
               >
-                {/* Header */}
                 <div className="flex items-center justify-between border-b border-border/60 pb-2">
                   <div className="flex items-center gap-1.5">
                     <SlidersHorizontal className="size-3.5 text-accent" />
@@ -168,7 +162,6 @@ export function FilterBar({
                   )}
                 </div>
 
-                {/* Preset Options (Protocol, Direction) */}
                 {filterOptions.length > 0 && (
                   <div className="space-y-2.5">
                     {filterOptions.map((group) => (
@@ -211,7 +204,6 @@ export function FilterBar({
                   </div>
                 )}
 
-                {/* Custom Filter Content */}
                 {customFilterContent && (
                   <div
                     className={cn(
@@ -227,7 +219,6 @@ export function FilterBar({
           )}
         </div>
 
-        {/* Right: Time Range & Secondary Controls */}
         <div className="flex items-center gap-2 shrink-0">
           {rightSlot}
 
@@ -245,7 +236,6 @@ export function FilterBar({
         </div>
       </div>
 
-      {/* Removable Active Filter Chips (Section 31) */}
       {activeFilters.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5 pt-1">
           <span className="text-[11px] text-foreground-muted">

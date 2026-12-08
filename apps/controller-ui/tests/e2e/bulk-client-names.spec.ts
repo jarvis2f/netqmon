@@ -137,7 +137,6 @@ test("opens a usable mobile dialog and places the button before the topology tog
   await page.goto("/clients");
   const bulk = page.getByRole("button", { name: "Bulk update names" });
   const topology = page.getByRole("button", { name: "Hide Topology" });
-  // Both actions are ordered in the same toolbar; the toggle is hidden on mobile.
   expect(
     await bulk.evaluate((button) => button.nextElementSibling?.textContent),
   ).toContain("Hide");

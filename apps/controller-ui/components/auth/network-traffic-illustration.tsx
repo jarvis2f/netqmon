@@ -15,19 +15,16 @@ export function NetworkTrafficIllustration({
   const prefersReducedMotion = useReducedMotion();
   const idPrefix = useId();
 
-  // Packet animation variants for WAN -> Gateway -> Clients
   const packetDurations = useMemo(() => [2.4, 3.1, 2.7, 3.6, 2.2], []);
 
   return (
     <div
       className={`relative flex w-full flex-col items-center justify-center overflow-hidden rounded-2xl border border-blue-500/20 bg-slate-950/60 p-4 shadow-xl shadow-blue-950/40 backdrop-blur-xl ${className ?? ""}`}
     >
-      {/* Ambient background glows */}
       <div className="pointer-events-none absolute -top-16 -left-16 h-56 w-56 rounded-full bg-blue-500/15 blur-3xl" />
       <div className="pointer-events-none absolute -bottom-16 -right-16 h-56 w-56 rounded-full bg-cyan-500/15 blur-3xl" />
       <div className="pointer-events-none absolute top-1/2 left-1/2 h-44 w-44 -translate-x-1/2 -translate-y-1/2 rounded-full bg-emerald-500/10 blur-2xl" />
 
-      {/* Top Telemetry Header Pill */}
       <div className="relative z-10 mb-2.5 flex w-full items-center justify-between border-b border-white/5 pb-2 font-mono text-[11px]">
         <div className="flex items-center gap-2 text-slate-300">
           <span className="relative flex h-2 w-2">
@@ -52,7 +49,6 @@ export function NetworkTrafficIllustration({
         </div>
       </div>
 
-      {/* Main SVG Network Map */}
       <div className="relative z-10 w-full aspect-[520/240] max-w-[480px] mx-auto">
         <svg
           viewBox="0 0 520 240"
@@ -61,7 +57,6 @@ export function NetworkTrafficIllustration({
           className="h-full w-full select-none"
         >
           <defs>
-            {/* Gradients for conduits */}
             <linearGradient
               id={`${idPrefix}-wan-gw`}
               x1="75"
@@ -110,7 +105,6 @@ export function NetworkTrafficIllustration({
               <stop offset="100%" stopColor="#06b6d4" stopOpacity="0.8" />
             </linearGradient>
 
-            {/* Wave gradient */}
             <linearGradient
               id={`${idPrefix}-wave-grad`}
               x1="0"
@@ -124,8 +118,6 @@ export function NetworkTrafficIllustration({
             </linearGradient>
           </defs>
 
-          {/* Conduit Guide Paths */}
-          {/* Path 1: WAN to Gateway */}
           <path
             id={`${idPrefix}-path-wan`}
             d="M 75 105 L 260 105"
@@ -135,7 +127,6 @@ export function NetworkTrafficIllustration({
             className="opacity-40"
           />
 
-          {/* Path 2: Gateway to Client 1 (PC) */}
           <path
             id={`${idPrefix}-path-c1`}
             d="M 260 105 C 320 105, 345 42, 395 42"
@@ -145,7 +136,6 @@ export function NetworkTrafficIllustration({
             className="opacity-40"
           />
 
-          {/* Path 3: Gateway to Client 2 (Server/NAS) */}
           <path
             id={`${idPrefix}-path-c2`}
             d="M 260 105 L 405 105"
@@ -155,7 +145,6 @@ export function NetworkTrafficIllustration({
             className="opacity-40"
           />
 
-          {/* Path 4: Gateway to Client 3 (Mobile) */}
           <path
             id={`${idPrefix}-path-c3`}
             d="M 260 105 C 320 105, 345 168, 395 168"
@@ -165,10 +154,8 @@ export function NetworkTrafficIllustration({
             className="opacity-40"
           />
 
-          {/* Animated Flow Packets (Moving along paths) */}
           {!prefersReducedMotion && (
             <>
-              {/* Downstream WAN -> GW packet */}
               <circle
                 r="3.5"
                 fill="#38bdf8"
@@ -192,7 +179,6 @@ export function NetworkTrafficIllustration({
                 />
               </circle>
 
-              {/* Upstream GW -> WAN packet */}
               <circle
                 r="3"
                 fill="#34d399"
@@ -207,7 +193,6 @@ export function NetworkTrafficIllustration({
                 />
               </circle>
 
-              {/* GW -> Client 1 packet */}
               <circle
                 r="3"
                 fill="#38bdf8"
@@ -222,7 +207,6 @@ export function NetworkTrafficIllustration({
                 />
               </circle>
 
-              {/* Client 2 -> GW packet */}
               <circle
                 r="3"
                 fill="#10b981"
@@ -237,7 +221,6 @@ export function NetworkTrafficIllustration({
                 />
               </circle>
 
-              {/* GW -> Client 3 packet */}
               <circle
                 r="3"
                 fill="#06b6d4"
@@ -254,7 +237,6 @@ export function NetworkTrafficIllustration({
             </>
           )}
 
-          {/* Gateway Pulse Wave (Center Node) */}
           <circle
             cx="260"
             cy="105"
@@ -297,7 +279,6 @@ export function NetworkTrafficIllustration({
             </>
           )}
 
-          {/* WAN Node (Left) */}
           <g transform="translate(55, 85)">
             <circle
               cx="20"
@@ -325,7 +306,6 @@ export function NetworkTrafficIllustration({
             </text>
           </g>
 
-          {/* Gateway Core Node (Center) */}
           <g transform="translate(238, 83)">
             <circle
               cx="22"
@@ -354,7 +334,6 @@ export function NetworkTrafficIllustration({
             </text>
           </g>
 
-          {/* LAN Client 1: Workstation */}
           <g transform="translate(379, 26)">
             <circle
               cx="16"
@@ -391,7 +370,6 @@ export function NetworkTrafficIllustration({
             </text>
           </g>
 
-          {/* LAN Client 2: NAS / Server */}
           <g transform="translate(389, 89)">
             <circle
               cx="16"
@@ -428,7 +406,6 @@ export function NetworkTrafficIllustration({
             </text>
           </g>
 
-          {/* LAN Client 3: Mobile / IoT */}
           <g transform="translate(379, 152)">
             <circle
               cx="16"
@@ -465,7 +442,6 @@ export function NetworkTrafficIllustration({
             </text>
           </g>
 
-          {/* Live Waveform Indicator at bottom */}
           <path
             d="M 30 220 Q 70 205 110 216 T 190 210 T 270 222 T 350 208 T 430 216 T 490 212 L 490 235 L 30 235 Z"
             fill={`url(#${idPrefix}-wave-grad)`}
@@ -480,7 +456,6 @@ export function NetworkTrafficIllustration({
         </svg>
       </div>
 
-      {/* Bottom Live Metrics Strip */}
       <div className="relative z-10 mt-2.5 grid w-full grid-cols-3 gap-2 border-t border-white/5 pt-2 font-mono text-[9.5px]">
         <div className="rounded-lg bg-white/[0.02] p-2 border border-white/5">
           <span className="text-slate-400 block">DOWNSTREAM</span>

@@ -16,27 +16,19 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 pub mod control_plane_import;
 pub mod insight_minutes;
 
-#[allow(dead_code)]
 mod aggregate;
 mod archive;
-#[allow(dead_code)]
 mod cold;
-#[allow(dead_code)]
 mod dedup;
-#[allow(dead_code)]
 mod dictionary;
 pub mod engine;
-#[allow(dead_code)]
 mod fact;
-#[allow(dead_code)]
 mod ingest;
-#[allow(dead_code)]
 mod journal;
 mod manifest;
 mod page_cache;
 pub mod query;
 mod seal;
-#[allow(dead_code)]
 mod store;
 
 mod sqlite;
@@ -56,6 +48,18 @@ pub struct GatewayRecord {
     pub id: String,
     pub agent_token_hash: [u8; 32],
     pub last_seen_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TiePreference {
+    KeepExisting,
+    PreferIncoming,
+}
+
+impl TiePreference {
+    fn prefers_incoming(self) -> bool {
+        matches!(self, Self::PreferIncoming)
+    }
 }
 
 /// One client-scoped DNS history lookup with a caller-bounded time window.
@@ -116,45 +120,56 @@ impl FlowAttribution {
         old_score: f64,
         new: &str,
         new_score: f64,
-        prefer_incoming_on_tie: bool,
+        tie: TiePreference,
     ) -> bool {
         Self::known_dimension(new)
             && (!Self::known_dimension(old)
                 || new_score > old_score
-                || (prefer_incoming_on_tie && new != old && new_score == old_score))
+                || (tie.prefers_incoming() && new != old && new_score == old_score))
     }
 
     /// Merges incoming dimension-level classification evidence into `self`,
     /// returning `true` when any field changed.
     pub fn merge(&mut self, incoming: &Self) -> bool {
-        self.merge_with_tie_preference(incoming, false)
+        self.merge_with_tie_preference(incoming, TiePreference::KeepExisting)
     }
 
     pub(crate) fn merge_prefer_incoming(&mut self, incoming: &Self) -> bool {
-        self.merge_with_tie_preference(incoming, true)
+        self.merge_with_tie_preference(incoming, TiePreference::PreferIncoming)
     }
 
-    fn merge_with_tie_preference(&mut self, incoming: &Self, prefer_incoming_on_tie: bool) -> bool {
+    fn should_update_fallback_classification(
+        application_id: &str,
+        existing: &str,
+        incoming: &str,
+        improved_non_application: bool,
+    ) -> bool {
+        !Self::known_dimension(application_id)
+            && Self::known_dimension(incoming)
+            && (!Self::known_dimension(existing) || improved_non_application)
+    }
+
+    fn merge_with_tie_preference(&mut self, incoming: &Self, tie: TiePreference) -> bool {
         let app = Self::improves_dimension(
             &self.application_id,
             self.application_confidence,
             &incoming.application_id,
             incoming.application_confidence,
-            prefer_incoming_on_tie,
+            tie,
         );
         let org = Self::improves_dimension(
             &self.organization_id,
             self.organization_confidence,
             &incoming.organization_id,
             incoming.organization_confidence,
-            prefer_incoming_on_tie,
+            tie,
         );
         let protocol = Self::improves_dimension(
             &self.protocol_id,
             self.protocol_confidence,
             &incoming.protocol_id,
             incoming.protocol_confidence,
-            prefer_incoming_on_tie,
+            tie,
         );
         if app {
             self.application_id.clone_from(&incoming.application_id);
@@ -168,14 +183,18 @@ impl FlowAttribution {
             self.protocol_id.clone_from(&incoming.protocol_id);
             self.protocol_confidence = incoming.protocol_confidence;
         }
-        // Category/role follow application identity when one is known. A generic
-        // protocol result must never replace an application's category.
-        let category = !Self::known_dimension(&self.application_id)
-            && Self::known_dimension(&incoming.category_id)
-            && (!Self::known_dimension(&self.category_id) || protocol || org);
-        let role = !Self::known_dimension(&self.application_id)
-            && Self::known_dimension(&incoming.traffic_role)
-            && (!Self::known_dimension(&self.traffic_role) || protocol || org);
+        let category = Self::should_update_fallback_classification(
+            &self.application_id,
+            &self.category_id,
+            &incoming.category_id,
+            protocol || org,
+        );
+        let role = Self::should_update_fallback_classification(
+            &self.application_id,
+            &self.traffic_role,
+            &incoming.traffic_role,
+            protocol || org,
+        );
         if app {
             self.category_id.clone_from(&incoming.category_id);
             self.traffic_role.clone_from(&incoming.traffic_role);
@@ -192,8 +211,6 @@ impl FlowAttribution {
             self.domain.clone_from(&incoming.domain);
         }
         if app || org || protocol || category || role {
-            // Preserve evidence from independent dimensions, including the domain
-            // that established an application before late protocol metadata arrived.
             let mut evidence: Vec<serde_json::Value> =
                 serde_json::from_str(&self.evidence_json).unwrap_or_default();
             for item in serde_json::from_str::<Vec<serde_json::Value>>(&incoming.evidence_json)
@@ -326,32 +343,11 @@ pub struct RetentionPolicy {
 impl Default for RetentionPolicy {
     fn default() -> Self {
         Self {
-            // Session detail is kept for 24h; long-term trends are carried by
-            // the minute/hour/day traffic aggregates, not by raw sessions.
             flow_sessions_days: 1,
             dns_days: 7,
             minute_days: 30,
             hour_days: 365,
             day_days: 0,
-        }
-    }
-}
-
-/// Limits work per SQLite retention invocation. Transaction time is a target:
-/// an individual SQLite statement or trigger cannot be preempted safely here.
-#[derive(Clone, Copy, Debug)]
-pub struct RetentionBudget {
-    pub max_rows_per_batch: usize,
-    pub transaction_target: Duration,
-    pub total_budget: Duration,
-}
-
-impl Default for RetentionBudget {
-    fn default() -> Self {
-        Self {
-            max_rows_per_batch: 500,
-            transaction_target: Duration::from_millis(100),
-            total_budget: Duration::from_secs(5),
         }
     }
 }
@@ -411,7 +407,7 @@ pub trait StorageBackend {
     ///
     /// Returns an error when backend cannot execute or decode the query.
     fn gateway(&self) -> StorageResult<Option<GatewayRecord>>;
-    /// Creates the v1 Gateway if none is enrolled.
+    /// Creates the Gateway if none is enrolled.
     ///
     /// # Errors
     ///
@@ -670,23 +666,6 @@ impl Storage {
         gateway: &str,
         flow: &FlowDelta,
         attribution: &FlowAttribution,
-    ) -> StorageResult<()> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-            });
-        self.reclassify_flow_at(gateway, flow, attribution, now)
-    }
-
-    /// Applies late classification using collector receipt time for the bounded
-    /// correction window, independently of device packet timestamps.
-    pub fn reclassify_flow_at(
-        &mut self,
-        gateway: &str,
-        flow: &FlowDelta,
-        attribution: &FlowAttribution,
-        _received_at_ms: u64,
     ) -> StorageResult<()> {
         match self {
             Self::ClickHouse(storage) => storage.reclassify_flow(gateway, flow, attribution),
@@ -1290,7 +1269,6 @@ fn commit_active_flows(
     batch: &TelemetryBatch,
     staged: HashMap<FlowKey, ActiveFlow>,
 ) {
-    // An End can remove a staged entry, so publish deletions as well as updates.
     for flow in &batch.flows {
         active.remove(&FlowKey::from_batch(&batch.gateway_id, flow));
     }
@@ -1348,8 +1326,6 @@ impl FlowKey {
 
 #[derive(Clone, Debug)]
 struct ActiveFlow {
-    // Most IDs are derivable from the flow key and start time; retain an
-    // override only for historical rows that used a non-canonical ID.
     session_id_override: Option<Box<str>>,
     client_mac: Vec<u8>,
     device_id: Option<i64>,
@@ -1360,8 +1336,6 @@ struct ActiveFlow {
     last_seen_at: i64,
     checkpointed_at: i64,
     last_received_at: i64,
-    // Unknown classifications are common. Share the canonical default across
-    // cache entries and detach only when attribution receives new evidence.
     attribution: Arc<FlowAttribution>,
     scope: i64,
     path_type: i64,
@@ -1478,10 +1452,10 @@ fn sample_matches(key: &FlowKey, current: &ActiveFlow, gateway: &str, flow: &Flo
         && current.last_seen_at >= to_i64(flow.first_seen_unix_ms.saturating_sub(1))
 }
 
-// Late DPI must not erase the independently established DNS/application identity.
-fn apply_late_protocol(current: &mut FlowAttribution, incoming: &FlowAttribution) {
-    // Legacy ClickHouse protocol rewrite. SQLite uses the transactional,
-    // dimension-aware path in attribution::reclassify_sqlite instead.
+fn apply_late_protocol_preserving_identity(
+    current: &mut FlowAttribution,
+    incoming: &FlowAttribution,
+) {
     current.protocol_id.clone_from(&incoming.protocol_id);
     current.protocol_confidence = incoming.protocol_confidence;
     if incoming.application_id != "unknown"

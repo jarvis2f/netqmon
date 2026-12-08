@@ -44,9 +44,7 @@ export function useRouter() {
       back() {
         void navigate(-1);
       },
-      refresh() {
-        // SPA state updates via React context/effects rather than server re-render.
-      },
+      refresh() {},
     }),
     [navigate],
   );

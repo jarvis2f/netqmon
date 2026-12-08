@@ -1,5 +1,5 @@
 use std::sync::{
-    Arc, OnceLock,
+    Arc,
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use std::time::Duration;
@@ -22,6 +22,24 @@ const MINUTE_MS: u64 = 60_000;
 const HOUR_MS: u64 = 60 * MINUTE_MS;
 const DAY_MS: u64 = 24 * HOUR_MS;
 
+enum ReportScan {
+    Items,
+    Empty,
+    TruncatedEmpty,
+}
+
+impl ReportScan {
+    fn from_aggregate(aggregate: &RecognitionAggregate) -> Self {
+        if !aggregate.domains.is_empty() || !aggregate.ndpi.is_empty() {
+            Self::Items
+        } else if aggregate.truncated {
+            Self::TruncatedEmpty
+        } else {
+            Self::Empty
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ManualStartError {
     Running,
@@ -37,11 +55,8 @@ pub(crate) struct ReportingCoordinator {
     active: AtomicBool,
 }
 
-static COORDINATOR: OnceLock<Arc<ReportingCoordinator>> = OnceLock::new();
-
-pub(crate) fn coordinator() -> Option<Arc<ReportingCoordinator>> {
-    COORDINATOR.get().cloned()
-}
+#[derive(Default)]
+pub(crate) struct CoordinatorSlot(std::sync::Mutex<Option<Arc<ReportingCoordinator>>>);
 
 fn cloud_api_url() -> String {
     std::env::var("NETQMON_CLOUD_API_URL")
@@ -50,8 +65,6 @@ fn cloud_api_url() -> String {
         .to_owned()
 }
 
-/// Exclusive end of the most recent complete UTC day at or before `now_ms`,
-/// and its start 24h earlier.
 #[must_use]
 pub(crate) fn last_complete_utc_day(now_ms: u64) -> (u64, u64) {
     let day_ms = 24 * HOUR_MS;
@@ -82,7 +95,6 @@ pub(crate) fn next_run_at(now_ms: u64, offset_secs: u64) -> u64 {
     day_end.saturating_add(offset_secs.saturating_mul(1000))
 }
 
-/// Backoff before the next retry after `attempts` failures.
 #[must_use]
 pub(crate) fn backoff_delay(attempts: u32) -> Duration {
     match attempts {
@@ -129,16 +141,13 @@ fn edition_and_rule(state: &CollectorState) -> (String, Option<String>) {
     }
 }
 
-fn status_value(value: &RecognitionReportingState, now_ms: u64) -> Value {
+fn status_value(value: &RecognitionReportingState, now_ms: u64, retry_after_ms: u64) -> Value {
     let mut next = next_run_at(now_ms, value.report_offset_secs);
     if value.last_window_end >= next_run_at(now_ms, 0) {
         next = next.saturating_add(DAY_MS);
     }
-    let retry_at = coordinator().map_or(0, |coordinator| {
-        coordinator.retry_after_ms.load(Ordering::Relaxed)
-    });
-    if retry_at > next {
-        next = retry_at;
+    if retry_after_ms > next {
+        next = retry_after_ms;
     }
     json!({
         "enabled": value.enabled,
@@ -170,7 +179,11 @@ impl ReportingCoordinator {
         let now_ms = crate::http_ingest::unix_time_ms();
         let mut value = load_state(state)?;
         value.prune(now_ms);
-        Ok(status_value(&value, now_ms))
+        Ok(status_value(
+            &value,
+            now_ms,
+            self.retry_after_ms.load(Ordering::Relaxed),
+        ))
     }
 
     pub(crate) fn set_enabled(&self, state: &CollectorState, enabled: bool) -> Result<(), String> {
@@ -266,6 +279,9 @@ impl ReportingCoordinator {
             Ok(aggregate) => aggregate,
             Err(error) => {
                 tracing::warn!(%error, "recognition snapshot failed");
+                if manual {
+                    value.pending_report_id = None;
+                }
                 value.running = false;
                 value.last_result = "error".to_owned();
                 value.last_error = Some(error);
@@ -278,35 +294,9 @@ impl ReportingCoordinator {
         if !manual {
             value.filter_automatic(&mut filtered.domains, &mut filtered.ndpi, now_ms);
         }
-        if filtered.domains.is_empty() && filtered.ndpi.is_empty() {
-            value.running = false;
-            value.last_window_start = window_start_ms(window);
-            if filtered.truncated {
-                // A truncated scan that produced nothing is not proof the day
-                // was empty; keep the window pending so a later tick retries,
-                // but give up after the normal retry budget.
-                let attempts = self.attempts.fetch_add(1, Ordering::Relaxed) + 1;
-                value.last_result = "error".to_owned();
-                value.last_error =
-                    Some("recognition scan truncated before producing items".to_owned());
-                if attempts > MAX_RETRIES {
-                    value.last_window_end = window_end_ms(window);
-                    self.attempts.store(0, Ordering::Relaxed);
-                    self.retry_after_ms.store(0, Ordering::Relaxed);
-                } else {
-                    self.retry_after_ms.store(
-                        now_ms.saturating_add(backoff_delay(attempts).as_millis() as u64),
-                        Ordering::Relaxed,
-                    );
-                }
-            } else {
-                value.last_result = "empty".to_owned();
-                value.last_error = None;
-                value.last_window_end = window_end_ms(window);
-                value.pending_report_id = None;
-                self.attempts.store(0, Ordering::Relaxed);
-                self.retry_after_ms.store(0, Ordering::Relaxed);
-            }
+        let scan = ReportScan::from_aggregate(&filtered);
+        if !matches!(scan, ReportScan::Items) {
+            self.finish_non_item_scan(scan, manual, window, now_ms, &mut value);
             let _ = save_state(state, &value, now_ms);
             return;
         }
@@ -374,11 +364,49 @@ impl ReportingCoordinator {
             }
         }
         if manual {
-            // Manual runs are user-triggered; they are never retried by the
-            // scheduler, so do not leave a pending window behind.
             value.pending_report_id = None;
         }
         let _ = save_state(state, &value, after);
+    }
+
+    fn finish_non_item_scan(
+        &self,
+        scan: ReportScan,
+        manual: bool,
+        window: TimeWindow,
+        now_ms: u64,
+        value: &mut RecognitionReportingState,
+    ) {
+        value.running = false;
+        value.last_window_start = window_start_ms(window);
+        match scan {
+            ReportScan::TruncatedEmpty => {
+                let attempts = self.attempts.fetch_add(1, Ordering::Relaxed) + 1;
+                value.last_result = "error".to_owned();
+                value.last_error =
+                    Some("recognition scan truncated before producing items".to_owned());
+                if manual || attempts > MAX_RETRIES {
+                    value.pending_report_id = None;
+                    value.last_window_end = window_end_ms(window);
+                    self.attempts.store(0, Ordering::Relaxed);
+                    self.retry_after_ms.store(0, Ordering::Relaxed);
+                } else {
+                    self.retry_after_ms.store(
+                        now_ms.saturating_add(backoff_delay(attempts).as_millis() as u64),
+                        Ordering::Relaxed,
+                    );
+                }
+            }
+            ReportScan::Empty => {
+                value.last_result = "empty".to_owned();
+                value.last_error = None;
+                value.last_window_end = window_end_ms(window);
+                value.pending_report_id = None;
+                self.attempts.store(0, Ordering::Relaxed);
+                self.retry_after_ms.store(0, Ordering::Relaxed);
+            }
+            ReportScan::Items => {}
+        }
     }
 
     async fn maybe_run_automatic(&self, state: &CollectorState) {
@@ -478,30 +506,33 @@ fn window_end_ms(window: TimeWindow) -> u64 {
     u64::try_from(window.to_ms.max(0)).unwrap_or(0)
 }
 
-pub(crate) fn install(state: &CollectorState) -> Arc<ReportingCoordinator> {
-    let first_init = COORDINATOR.get().is_none();
-    let coordinator = COORDINATOR.get_or_init(|| Arc::new(ReportingCoordinator::new()));
-    if first_init {
-        // A persisted `running` flag cannot outlive the process that set it.
-        // Only clear it while installing the singleton so a late install call
-        // cannot race an in-flight run.
-        if let Ok(mut value) = load_state(state) {
-            value.running = false;
-            let now_ms = crate::http_ingest::unix_time_ms();
-            let _ = save_state(state, &value, now_ms);
-        }
+pub(crate) fn install(state: &CollectorState) -> Result<Arc<ReportingCoordinator>, String> {
+    let mut installed = state
+        .reporting
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(coordinator) = installed.as_ref() {
+        return Ok(Arc::clone(coordinator));
     }
-    Arc::clone(coordinator)
+    let mut value = load_state(state)?;
+    if value.running {
+        value.running = false;
+        save_state(state, &value, crate::http_ingest::unix_time_ms())?;
+    }
+    let coordinator = Arc::new(ReportingCoordinator::new());
+    *installed = Some(Arc::clone(&coordinator));
+    Ok(coordinator)
 }
 
 pub(crate) fn spawn(state: CollectorState) {
-    let _ = install(&state);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(TICK);
         loop {
             tick.tick().await;
-            if let Some(coordinator) = coordinator() {
-                coordinator.maybe_run_automatic(&state).await;
+            match install(&state) {
+                Ok(coordinator) => coordinator.maybe_run_automatic(&state).await,
+                Err(error) => tracing::error!(%error, "reporting coordinator recovery failed"),
             }
         }
     });
@@ -512,6 +543,21 @@ mod tests {
     use super::*;
 
     const HOUR: u64 = 3_600_000;
+
+    #[test]
+    fn installation_recovers_only_the_abandoned_run() {
+        let state = CollectorState::new("report-test");
+        let running = RecognitionReportingState {
+            running: true,
+            ..Default::default()
+        };
+        save_state(&state, &running, 1).unwrap();
+        let coordinator = install(&state).unwrap();
+        assert!(!load_state(&state).unwrap().running);
+        save_state(&state, &running, 2).unwrap();
+        assert!(Arc::ptr_eq(&coordinator, &install(&state.clone()).unwrap()));
+        assert!(load_state(&state).unwrap().running);
+    }
 
     #[test]
     fn computes_last_complete_utc_day() {
@@ -548,6 +594,63 @@ mod tests {
         assert_eq!(backoff_delay(1), Duration::from_secs(900));
         assert_eq!(backoff_delay(2), Duration::from_secs(3600));
         assert_eq!(backoff_delay(3), Duration::from_secs(4 * 3600));
+    }
+
+    #[test]
+    fn truncated_empty_scan_retries_for_automatic_and_clears_pending_for_manual() {
+        let coordinator = ReportingCoordinator::new();
+        let window = TimeWindow {
+            from_ms: 0,
+            to_ms: (24 * HOUR) as i64,
+        };
+        let mut auto_state = RecognitionReportingState {
+            running: true,
+            pending_report_id: Some("auto-1".to_owned()),
+            ..Default::default()
+        };
+        for attempt in 1..=MAX_RETRIES {
+            coordinator.finish_non_item_scan(
+                ReportScan::TruncatedEmpty,
+                false,
+                window,
+                100 * HOUR,
+                &mut auto_state,
+            );
+            assert!(!auto_state.running);
+            assert_eq!(auto_state.last_result, "error");
+            assert_eq!(auto_state.pending_report_id.as_deref(), Some("auto-1"));
+            assert_eq!(coordinator.attempts.load(Ordering::Relaxed), attempt);
+            assert!(coordinator.retry_after_ms.load(Ordering::Relaxed) > 100 * HOUR);
+        }
+        coordinator.finish_non_item_scan(
+            ReportScan::TruncatedEmpty,
+            false,
+            window,
+            100 * HOUR,
+            &mut auto_state,
+        );
+        assert!(auto_state.pending_report_id.is_none());
+        assert_eq!(auto_state.last_window_end, 24 * HOUR);
+        assert_eq!(coordinator.attempts.load(Ordering::Relaxed), 0);
+        assert_eq!(coordinator.retry_after_ms.load(Ordering::Relaxed), 0);
+
+        let mut manual_state = RecognitionReportingState {
+            running: true,
+            pending_report_id: Some("manual-1".to_owned()),
+            ..Default::default()
+        };
+        coordinator.finish_non_item_scan(
+            ReportScan::TruncatedEmpty,
+            true,
+            window,
+            100 * HOUR,
+            &mut manual_state,
+        );
+        assert!(!manual_state.running);
+        assert_eq!(manual_state.last_result, "error");
+        assert!(manual_state.pending_report_id.is_none());
+        assert_eq!(coordinator.attempts.load(Ordering::Relaxed), 0);
+        assert_eq!(coordinator.retry_after_ms.load(Ordering::Relaxed), 0);
     }
 
     #[test]

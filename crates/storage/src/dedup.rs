@@ -18,7 +18,6 @@ pub struct BatchIdentity {
     pub gateway_id: String,
     pub boot_id: String,
     pub sequence: u64,
-    // Old journal metadata and internal evidence sequences start at zero.
     #[serde(default)]
     pub one_based: bool,
 }
@@ -122,6 +121,7 @@ impl DedupState {
     /// rule that rejects all future submissions for this gateway/boot and
     /// ensure no previously admitted submission can still reach `observe`.
     /// Apply that rule after restart, before using a reclaimed checkpoint.
+    #[cfg(test)]
     pub fn reclaim_expired_boots(
         &mut self,
         mut retries_expired: impl FnMut(&str, &str) -> bool,
@@ -142,9 +142,6 @@ impl DedupState {
 struct BootState {
     next_sequence: u64,
     exhausted: bool,
-    // Pending sequences are in (next_sequence, next_sequence + WINDOW].
-    // Those sequences each own a distinct slot modulo WINDOW. The slot shared
-    // with next_sequence belongs to the far end until the watermark advances.
     pending: [u64; BITMAP_WORDS],
 }
 
@@ -198,7 +195,6 @@ impl BootState {
         if self.exhausted && self.next_sequence != u64::MAX {
             return false;
         }
-        // Near MAX, the unreachable positions wrap to slots starting at zero.
         let available = (u64::MAX - self.next_sequence).min(WINDOW);
         (0..WINDOW - available).all(|slot| {
             let (word, mask) = Self::bitmap_slot(slot);
@@ -291,8 +287,6 @@ mod tests {
         let mut dedup = DedupState::restore(&checkpoint).unwrap();
         assert_eq!(dedup.observe(&id), Duplicate);
 
-        // Simulate a closed boot, a retry deadline, and a durable admission
-        // allowlist from which this boot is removed when its deadline expires.
         let mut admitted_boot = Some((id.gateway_id.as_str(), id.boot_id.as_str()));
         assert_eq!(
             dedup.reclaim_expired_boots(|gateway, boot| admitted_boot != Some((gateway, boot))),
@@ -346,7 +340,6 @@ mod tests {
         assert_eq!(restored.observe(&batch(1)), Accepted);
         assert_eq!(restored.observe(&batch(3)), Accepted);
 
-        // Resume a boot with one missing sequence before MAX.
         let mut near_end: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         near_end["version"] = (CHECKPOINT_VERSION + 1).into();
         assert!(DedupState::restore(&serde_json::to_vec(&near_end).unwrap()).is_err());

@@ -15,10 +15,22 @@ fn rollup_maintenance_retries_only_transient_sqlite_lock_errors() {
         None,
     ));
 
-    assert!(super::should_retry_maintenance_after_error(false, &busy));
-    assert!(super::should_retry_maintenance_after_error(false, &locked));
-    assert!(!super::should_retry_maintenance_after_error(false, &io));
-    assert!(super::should_retry_maintenance_after_error(true, &io));
+    assert!(super::should_retry_maintenance_after_error(
+        MaintenanceKind::Rollup,
+        &busy
+    ));
+    assert!(super::should_retry_maintenance_after_error(
+        MaintenanceKind::Rollup,
+        &locked
+    ));
+    assert!(!super::should_retry_maintenance_after_error(
+        MaintenanceKind::Rollup,
+        &io
+    ));
+    assert!(super::should_retry_maintenance_after_error(
+        MaintenanceKind::Retention,
+        &io
+    ));
 }
 
 #[cfg(feature = "rust-heap-meter")]
@@ -101,7 +113,6 @@ mod rust_heap_meter {
     }
 }
 
-// Original expiration behavior, used as a differential oracle.
 fn legacy_dns_observe(cache: &mut DnsDomainCache, batch: &TelemetryBatch) {
     for observation in &batch.dns_observations {
         if observation.domain.is_empty() || observation.answer_ip.is_empty() {
@@ -317,8 +328,6 @@ fn dns_cache_idle_scan_benchmark() {
             values[100], values[190], values[198]
         );
     }
-    // Also measure an actual expiration sweep. Clone outside the timed region
-    // and alternate order; half the entries survive the cutoff.
     for (key, value) in &mut original.entries {
         if key.answer_ip[3] % 2 == 0 {
             value.observed_at = 2_000;
@@ -988,7 +997,7 @@ fn lifecycle_without_new_evidence_keeps_a_flow_verdict_but_end_revokes_it() {
     let hub = PolicyHub::new();
     let bundle = hub.refresh_gateway(&service, "gw-test", false).unwrap();
     let epoch = bundle.frame.snapshot_identity().unwrap().1.to_owned();
-    let session = hub.register("gw-test").unwrap();
+    let session = hub.replace_session_after_upgrade("gw-test").unwrap();
     let now = policy::push::now_ms();
     let flow_id = "00000000000000000000000000000001";
     hub.queue_flow_command(PolicyWireFrame::FlowCommand {
@@ -1058,7 +1067,10 @@ fn late_dpi_recovers_exact_client_context_and_queues_block() {
         .policy_hub
         .refresh_gateway(&state.policy_service, gateway, false)
         .unwrap();
-    let session = state.policy_hub.register(gateway).unwrap();
+    let session = state
+        .policy_hub
+        .replace_session_after_upgrade(gateway)
+        .unwrap();
     state.policy_hub.record_flow_capabilities(
         &session,
         bundle.frame.snapshot_identity().unwrap().2,
@@ -1183,7 +1195,7 @@ fn policy_revision_re_evaluates_active_flow_with_allow_and_keeps_matching_limit(
     let hub = PolicyHub::new();
     let bundle = hub.refresh_gateway(&service, gateway, false).unwrap();
     let revision = bundle.frame.snapshot_identity().unwrap().2;
-    let session = hub.register(gateway).unwrap();
+    let session = hub.replace_session_after_upgrade(gateway).unwrap();
     let capabilities = PolicyCapabilities {
         application_block: PolicyCapability::Supported,
         application_limit: PolicyCapability::Supported,
@@ -1378,7 +1390,7 @@ fn initial_allow_and_limit_evaluation_sends_shape_for_the_active_limit() {
     let hub = PolicyHub::new();
     let bundle = hub.refresh_gateway(&service, gateway, false).unwrap();
     let revision = bundle.frame.snapshot_identity().unwrap().2;
-    let session = hub.register(gateway).unwrap();
+    let session = hub.replace_session_after_upgrade(gateway).unwrap();
     hub.record_flow_capabilities(
         &session,
         revision,

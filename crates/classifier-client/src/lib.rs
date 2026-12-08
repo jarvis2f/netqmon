@@ -56,6 +56,7 @@ pub struct RuleExpectation {
     pub require_exact: bool,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -724,7 +725,6 @@ pub struct ClassifierClient {
     request_sequence: AtomicU64,
     negotiated_protocol_version: AtomicU64,
     v1_fallback: AtomicBool,
-    rule_context: Mutex<Option<RuleContext>>,
 }
 
 struct Connection {
@@ -765,7 +765,6 @@ impl ClassifierClient {
             request_sequence: AtomicU64::new(1),
             negotiated_protocol_version: AtomicU64::new(1),
             v1_fallback: AtomicBool::new(false),
-            rule_context: Mutex::new(None),
         })
     }
 
@@ -777,7 +776,7 @@ impl ClassifierClient {
 
     #[must_use]
     pub fn negotiated_protocol_version(&self) -> u32 {
-        self.negotiated_protocol_version.load(Ordering::Relaxed) as u32
+        u32::try_from(self.negotiated_protocol_version.load(Ordering::Relaxed)).unwrap_or(u32::MAX)
     }
 
     #[must_use]
@@ -792,14 +791,6 @@ impl ClassifierClient {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map_or(LEGACY_FRAME_BYTES, |c| c.max_frame_bytes)
-    }
-
-    #[must_use]
-    pub fn rule_context(&self) -> Option<RuleContext> {
-        self.rule_context
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
     }
 
     /// Classifies a batch of independent flows.
@@ -1070,7 +1061,7 @@ impl ClassifierClient {
                     ..
                 } if request_id == handshake_id => {
                     self.negotiated_protocol_version
-                        .store(handshake.max_protocol_version as u64, Ordering::Relaxed);
+                        .store(u64::from(handshake.max_protocol_version), Ordering::Relaxed);
                     connected.max_frame_bytes = if handshake.max_frame_bytes == 0 {
                         LEGACY_FRAME_BYTES
                     } else {
@@ -1217,8 +1208,7 @@ impl Connection {
         if count > max_frame_bytes || line.last() != Some(&b'\n') {
             return Err(ClassifierClientError::Protocol {
                 message: format!(
-                    "classifier response exceeds max_line_bytes {} or is not newline-delimited",
-                    max_frame_bytes
+                    "classifier response exceeds max_line_bytes {max_frame_bytes} or is not newline-delimited"
                 ),
             });
         }
@@ -2106,8 +2096,6 @@ mod tests {
             evidence
         );
 
-        // Older classifiers omit the field; the collector must keep the
-        // historical one-per-entry meaning.
         let legacy: ApplicationSignatureEvidence = serde_json::from_str(
             r#"{"application_id":"honor_of_kings","source":"payload_signature","confidence":0.95}"#,
         )

@@ -222,9 +222,6 @@ fn cross_bucket_correction_updates_target_bucket() {
 
 #[test]
 fn late_evidence_beyond_window_becomes_correction_not_dropped() {
-    // The minute has expired. The hour owns its bytes and a new minute has
-    // traffic of its own. Replaying against a different tier must not deduct
-    // the same contribution again or undo the hour's new attribution.
     let hour = fact(0, HOUR_MS, 40_000);
     let day = fact(i64::from(DAY_MS), DAY_MS, 20_000);
     let observed_at_ms = 31 * i64::from(DAY_MS);
@@ -337,7 +334,6 @@ fn final_counts_never_negative_or_error_reported() {
     assert_eq!(aggregator.read(&FactAddress::from(&new)), Ok(None));
     assert_eq!(aggregator.recorded_correction(debit.correction_id), None);
 
-    // Reject the whole pair if the credit overflows, even if the debit fits.
     let huge = correction(3, &new, Counter::UploadBytes, i128::MAX);
     aggregator.apply_correction(&huge).unwrap();
     aggregator.apply_fact(&old).unwrap();
@@ -450,7 +446,6 @@ fn transient_u64_max_plus_u64_max_overflow_demotes_and_isolates_windows() {
     assert!(aggregator.overflow_facts.is_empty());
     assert_eq!(aggregator.fact_count(), 1);
 
-    // u64::MAX + u64::MAX promotes transiently to overflow_facts without losing fact_count.
     aggregator.apply_fact(&overflow_fact).unwrap();
     aggregator.apply_fact(&valid_fact).unwrap();
     assert_eq!(aggregator.overflow_facts.len(), 1);
@@ -462,7 +457,6 @@ fn transient_u64_max_plus_u64_max_overflow_demotes_and_isolates_windows() {
     );
     assert_eq!(upload(&aggregator, &valid_fact), 42);
 
-    // Window isolation: querying only the valid hour succeeds without CounterOverflow.
     let valid_rows: Vec<_> = aggregator
         .facts_by_bucket(TimeWindow {
             from_ms: i64::from(HOUR_MS),
@@ -496,7 +490,6 @@ fn transient_u64_max_plus_u64_max_overflow_demotes_and_isolates_windows() {
         vec![0]
     );
 
-    // Negative correction brings count back into u64 range and demotes to regular facts.
     let pull_back = -i128::from(u64::MAX) - 10;
     aggregator
         .apply_correction(&correction(
@@ -536,7 +529,6 @@ fn correction_log_grows_from_zero_to_64_to_8192_and_enforces_capacity() {
     aggregator.apply_fact(&base).unwrap();
     assert!(aggregator.corrections.is_none());
 
-    // Failed correction must not eagerly allocate the log.
     assert_eq!(
         aggregator.apply_correction(&correction(1, &base, Counter::UploadBytes, -11)),
         Err(AggregateError::NegativeCount {

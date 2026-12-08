@@ -1,12 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Official Linux x86_64 baseline benchmark runner (validated on Debian 12).
-# Wraps the full Controller inside systemd-run cgroup limits (2 CPU, 1 GiB RAM, 0 swap),
-# guarantees single-run exclusivity via flock, checks idle load via uptime / /proc/loadavg,
-# replays a synthetic CSV via netqmon-loadgen, probes internal query endpoints, and writes
-# unified metrics JSON (with no null Linux process/disk/cgroup fields) to --output-dir.
-
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "${SCRIPT_DIR}/../.." && pwd)
 
@@ -21,7 +15,6 @@ COLLECTOR_BIN="${NETQMON_COLLECTOR_BIN:-}"
 LOADGEN_BIN="${NETQMON_LOADGEN_BIN:-}"
 CLASSIFIER_MGR_BIN="${NETQMON_CLASSIFIER_MANAGER_BIN:-}"
 MOCK_CLASSIFIER_BIN="${NETQMON_MOCK_CLASSIFIER_BIN:-}"
-UI_SERVER_JS="${NETQMON_UI_SERVER_JS:-}"
 USE_MOCK_CLASSIFIER=0
 PUBLIC_ADDR="${NETQMON_BENCH_PUBLIC_ADDR:-127.0.0.1:18090}"
 INTERNAL_ADDR="${NETQMON_BENCH_INTERNAL_ADDR:-127.0.0.1:18091}"
@@ -48,7 +41,6 @@ Options:
   --classifier-mgr-bin PATH Path to netqmon-classifier-manager binary
   --mock-classifier-bin PATH Path to mock-classifierd binary (requires --use-mock-classifier)
   --use-mock-classifier     Use mock-classifierd instead of netqmon-classifier-manager
-  --ui-server-js PATH       Path to controller-ui server.js (optional)
   --dpi-enabled true|false  NETQMON_DPI_ENABLED value (default: false)
   --sample-interval SEC     Metrics polling interval (default: 0.2)
   -h, --help                Show help
@@ -70,7 +62,6 @@ while [[ $# -gt 0 ]]; do
     --classifier-mgr-bin) CLASSIFIER_MGR_BIN="$2"; shift 2 ;;
     --mock-classifier-bin) MOCK_CLASSIFIER_BIN="$2"; shift 2 ;;
     --use-mock-classifier) USE_MOCK_CLASSIFIER=1; shift ;;
-    --ui-server-js) UI_SERVER_JS="$2"; shift 2 ;;
     --dpi-enabled) DPI_ENABLED="$2"; shift 2 ;;
     --sample-interval) SAMPLE_INTERVAL="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -126,11 +117,6 @@ CLASSIFIER_MGR_BIN=$(resolve_bin "${CLASSIFIER_MGR_BIN}" "netqmon-classifier-man
 if [[ -z "${MOCK_CLASSIFIER_BIN}" && -x "${TARGET_ROOT}/release/examples/mock-classifierd" ]]; then
   MOCK_CLASSIFIER_BIN="${TARGET_ROOT}/release/examples/mock-classifierd"
 fi
-if [[ -z "${UI_SERVER_JS}" && -f "${REPO_ROOT}/apps/controller-ui/.next/standalone/apps/controller-ui/server.js" ]]; then
-  UI_SERVER_JS="${REPO_ROOT}/apps/controller-ui/.next/standalone/apps/controller-ui/server.js"
-elif [[ -z "${UI_SERVER_JS}" && -f "/app/apps/controller-ui/server.js" ]]; then
-  UI_SERVER_JS="/app/apps/controller-ui/server.js"
-fi
 
 if [[ -z "${COLLECTOR_BIN}" || ! -x "${COLLECTOR_BIN}" ]]; then
   echo "ERROR: netqmon-collector binary not found (set --collector-bin or CARGO_TARGET_DIR)" >&2
@@ -152,7 +138,6 @@ else
   fi
 fi
 
-# 1. Exclusive lock via flock
 mkdir -p "$(dirname "${LOCK_FILE}")" 2>/dev/null || LOCK_FILE="/tmp/netqmon-bench.lock"
 exec 9>"${LOCK_FILE}"
 if [[ "${WAIT_LOCK_SECONDS}" -gt 0 ]]; then
@@ -167,7 +152,6 @@ else
   fi
 fi
 
-# 2. Check uptime load before running
 UPTIME_STR=$(uptime)
 LOAD_1M=$(awk '{print $1}' /proc/loadavg)
 echo "Pre-flight uptime: ${UPTIME_STR}" | tee "${OUTPUT_DIR}/preflight.txt"
@@ -185,12 +169,10 @@ fi
   echo "storage_backend=local"
   echo "traffic_storage_root=${DATA_DIR}/netqmon.db.traffic"
   echo "use_mock_classifier=${USE_MOCK_CLASSIFIER}"
-  echo "ui_server_js=${UI_SERVER_JS:-none}"
   free -m || true
   df -h "${OUTPUT_DIR}" "${DATA_DIR}" || true
 } >> "${OUTPUT_DIR}/preflight.txt"
 
-# 3. Prepare synthetic Small dataset if --input not provided
 if [[ -z "${INPUT_CSV}" ]]; then
   INPUT_CSV="${OUTPUT_DIR}/small.csv"
   python3 "${SCRIPT_DIR}/synthetic_dataset.py" \
@@ -205,7 +187,6 @@ if [[ ! -f "${INPUT_CSV}" ]]; then
 fi
 DELTAS_COUNT=$(awk 'NR > 1 && $0 != "" { n++ } END { print n + 0 }' "${INPUT_CSV}")
 
-# 4. Launch full Controller inside systemd-run cgroup (2 CPU, 1 GiB RAM, 0 swap)
 RUN_TMP=$(mktemp -d "${OUTPUT_DIR}/run-state.XXXXXX")
 PIDS_FILE="${RUN_TMP}/controller.pids"
 CGROUP_FILE="${RUN_TMP}/cgroup.path"
@@ -245,11 +226,10 @@ COLLECTOR_BIN="$8"
 USE_MOCK_CLASSIFIER="$9"
 CLASSIFIER_MGR_BIN="${10}"
 MOCK_CLASSIFIER_BIN="${11}"
-UI_SERVER_JS="${12}"
-PUBLIC_ADDR="${13}"
-INTERNAL_ADDR="${14}"
-ENROLLMENT_TOKEN="${15}"
-DPI_ENABLED="${16}"
+PUBLIC_ADDR="${12}"
+INTERNAL_ADDR="${13}"
+ENROLLMENT_TOKEN="${14}"
+DPI_ENABLED="${15}"
 
 rel_cg=$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup)
 echo "/sys/fs/cgroup${rel_cg}" > "${CGROUP_FILE}"
@@ -282,6 +262,7 @@ else
   p=$!; child_pids+=("$p"); echo "$p" >> "${PIDS_FILE}"
 fi
 
+NETQMON_UI_ADDR=off \
 NETQMON_STORAGE_BACKEND=local \
 NETQMON_TRAFFIC_DATA_DIR="${DATA_DIR}/netqmon.db.traffic" \
 NETQMON_COLLECTOR_PUBLIC_ADDR="${PUBLIC_ADDR}" \
@@ -294,14 +275,6 @@ NETQMON_LICENSE_STATE_PATH="${DATA_DIR}/license.json" \
 NETQMON_DPI_ENABLED="${DPI_ENABLED}" \
   "${COLLECTOR_BIN}" > "${OUTPUT_DIR}/collector.log" 2>&1 &
 p=$!; child_pids+=("$p"); echo "$p" >> "${PIDS_FILE}"
-
-if [[ -n "${UI_SERVER_JS}" && -f "${UI_SERVER_JS}" ]] && command -v node >/dev/null 2>&1; then
-  PORT="${NETQMON_UI_PORT:-13000}" \
-  HOSTNAME="127.0.0.1" \
-  NETQMON_COLLECTOR_INTERNAL_URL="http://${INTERNAL_ADDR}" \
-    node "${UI_SERVER_JS}" > "${OUTPUT_DIR}/controller-ui.log" 2>&1 &
-  p=$!; child_pids+=("$p"); echo "$p" >> "${PIDS_FILE}"
-fi
 
 while [[ ! -f "${STOP_CTRL_FILE}" ]]; do
   sleep 0.2
@@ -319,7 +292,7 @@ systemd-run \
   -- bash "${SCOPE_RUNNER}" \
     "${DATA_DIR}" "${OUTPUT_DIR}" "${RUN_TMP}" "${PIDS_FILE}" "${CGROUP_FILE}" "${STOP_CTRL_FILE}" \
     "${CLASSIFIER_SOCK}" "${COLLECTOR_BIN}" "${USE_MOCK_CLASSIFIER}" "${CLASSIFIER_MGR_BIN}" \
-    "${MOCK_CLASSIFIER_BIN}" "${UI_SERVER_JS}" "${PUBLIC_ADDR}" "${INTERNAL_ADDR}" \
+    "${MOCK_CLASSIFIER_BIN}" "${PUBLIC_ADDR}" "${INTERNAL_ADDR}" \
     "${ENROLLMENT_TOKEN}" "${DPI_ENABLED}" &
 SCOPE_PID=$!
 
@@ -341,8 +314,6 @@ curl --fail --silent "http://${PUBLIC_ADDR}/health" >/dev/null
 curl --fail --silent "http://${INTERNAL_ADDR}/internal/health" >/dev/null
 CGROUP_DIR=$(cat "${CGROUP_FILE}")
 
-# 5. Sample controller PIDs, cgroup, the full data root, and the traffic directory.
-# SQLite metrics describe control-plane and policy databases.
 python3 "${SCRIPT_DIR}/collect_metrics.py" \
   --output "${OUTPUT_DIR}/metrics.json" \
   --storage-root "${DATA_DIR}" \
@@ -359,7 +330,6 @@ python3 "${SCRIPT_DIR}/collect_metrics.py" \
   > "${OUTPUT_DIR}/metrics-collector.stdout.json" &
 METRICS_PID=$!
 
-# 6. Replay synthetic dataset via netqmon-loadgen
 LOADGEN_ARGS=("${PUBLIC_ADDR}" "${ENROLLMENT_TOKEN}" --scenario replay --input "${INPUT_CSV}" --out "${OUTPUT_DIR}/loadgen.json")
 if [[ "${MODE}" == "saturate" ]]; then
   LOADGEN_ARGS+=(--saturate)
@@ -371,7 +341,6 @@ else
 fi
 "${LOADGEN_BIN}" "${LOADGEN_ARGS[@]}" > "${OUTPUT_DIR}/loadgen.stdout.log" 2>&1
 
-# 7. Probe unified internal query endpoints to collect query_latency_ms
 python3 - "${INTERNAL_ADDR}" "${OUTPUT_DIR}/query-latencies.jsonl" <<'PY'
 import json
 import sys
@@ -400,18 +369,15 @@ with open(out_path, "w") as f:
             f.write(json.dumps({"endpoint": ep, "latency_ms": ms}) + "\n")
 PY
 
-# Allow one more sampling cycle so WAL/disk/cgroup reflect post-replay state while cgroup is alive
 sleep 0.5
 touch "${STOP_METRICS_FILE}"
 wait "${METRICS_PID}"
 METRICS_PID=""
 
-# Gracefully stop controller scope
 touch "${STOP_CTRL_FILE}"
 wait "${SCOPE_PID}" || true
 SCOPE_PID=""
 
-# 8. Assert zero null required Linux metrics
 python3 - "${OUTPUT_DIR}/metrics.json" "${DATA_DIR}/netqmon.db.traffic" <<'PY'
 import json
 import sys

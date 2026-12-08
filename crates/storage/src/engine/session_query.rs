@@ -285,7 +285,6 @@ impl TrafficEngine {
     > {
         let projection = self.projection()?;
         let index = &projection.sessions_by_last_seen;
-        // Query windows have exclusive upper bounds at or below i64::MAX.
         let (from, to) = window.map_or((i64::MIN, None), |(from, to)| {
             (last_seen_sort_value(from), Some(last_seen_sort_value(to)))
         });
@@ -326,7 +325,6 @@ impl TrafficEngine {
     }
 
     /// Scan traffic-bearing sessions whose last-seen timestamp is in `[from, to)`.
-    /// The ordered index proves the coverage and rows outside the interval are not visited.
     pub fn window_session_records<'a>(
         &'a self,
         budget: &'a SessionScanBudget,
@@ -974,8 +972,7 @@ impl TrafficEngine {
         if window.from_ms >= window.to_ms {
             return Ok((0, ColdUniqueCountStats::default()));
         }
-        let hot_count = count_sessions(window, projection.sessions.values().map(|s| &s.fact))
-            .map_err(io::Error::other)?;
+        let hot_count = count_sessions(window, projection.sessions.values().map(|s| &s.fact))?;
         let Some(archive) = &self.session_archive else {
             return Ok((hot_count, ColdUniqueCountStats::default()));
         };
@@ -1000,9 +997,7 @@ impl TrafficEngine {
             let Ok(st) = i64::try_from(session.fact.key.started_at_ms) else {
                 continue;
             };
-            // The exact lifetime's start is shared by both versions, but its
-            // last-seen time is not. Even out-of-window hot rows shadow cold.
-            if st < window.to_ms {
+            if Self::hot_session_shadows_cold_window(st, window) {
                 let id_ref = if let Some(id) = session.cursor_id.as_deref() {
                     CandidateId::Borrowed(id)
                 } else {
@@ -1030,6 +1025,10 @@ impl TrafficEngine {
         let (cold_count, stats) =
             archive.count_unique_sessions(window.from_ms, window.to_ms, &hot_candidates, budget)?;
         Ok((hot_count.saturating_add(cold_count), stats))
+    }
+
+    fn hot_session_shadows_cold_window(started_at_ms: i64, window: TimeWindow) -> bool {
+        started_at_ms < window.to_ms
     }
 
     /// Count observed gateway/MAC pairs.
@@ -1121,11 +1120,11 @@ impl TrafficEngine {
 
     /// Return deduplicated visible traffic-bearing session groups within
     /// `[window.from_ms, window.to_ms)` (clipped by `sessions_retained_from_ms`)
-    /// from in-memory hot sessions and the bounded cold recognition summary.
+    /// from in-memory hot sessions and the cold session archive.
     ///
     /// # Errors
     ///
-    /// Returns an error if recovery is required or cold coverage is incomplete.
+    /// Returns an error if recovery is required or scan coverage is incomplete.
     pub fn recognition_session_groups(
         &self,
         window: TimeWindow,
@@ -1140,8 +1139,8 @@ impl TrafficEngine {
         Ok(summary.groups)
     }
 
-    /// Summarize the fully covered portion of the requested recognition
-    /// window. Excluded timestamps may have lost cold entries to capacity.
+    /// Summarize the visible portion of the requested recognition window
+    /// across hot sessions and the cold session archive.
     ///
     /// # Errors
     /// Returns an error if recovery is required.
@@ -1238,7 +1237,7 @@ impl TrafficEngine {
                 offset: 0,
                 limit: usize::MAX,
             };
-            match archive.visit_window(query, &mut |row| {
+            match archive.visit_window_unordered(query, &mut |row| {
                 if hot_ids.contains(row.session_id.as_str()) {
                     return Ok(());
                 }
@@ -1321,8 +1320,9 @@ impl TrafficEngine {
     }
 
     /// Count distinct identified client IPs per application using current session
-    /// last-seen timestamps in the optional half-open window. The cold index
-    /// retains up to the most recent 262,144 session observations.
+    /// last-seen timestamps in the optional half-open window. Cold observations
+    /// are read from the session archive with a bounded, generation-keyed cache
+    /// that retains the most recent 262,144 observations.
     ///
     /// # Errors
     /// Returns an error if recovery is required.
@@ -1331,12 +1331,13 @@ impl TrafficEngine {
         window: Option<TimeWindow>,
     ) -> io::Result<HashMap<ApplicationId, u64>> {
         let mut clients = HashMap::<ApplicationId, HashSet<IpAddr>>::new();
-        for entry in self.app_client_last_seen(window)? {
+        self.visit_app_client_last_seen(window, &mut |entry| {
             clients
                 .entry(entry.application_id)
                 .or_default()
                 .insert(entry.client_ip);
-        }
+            Ok::<(), io::Error>(())
+        })?;
         Ok(clients
             .into_iter()
             .map(|(app, ips)| (app, ips.len() as u64))
@@ -1352,11 +1353,13 @@ impl TrafficEngine {
         application: ApplicationId,
         window: Option<TimeWindow>,
     ) -> io::Result<u64> {
-        let clients: HashSet<_> = self
-            .app_client_last_seen(window)?
-            .filter(|entry| entry.application_id == application)
-            .map(|entry| entry.client_ip)
-            .collect();
+        let mut clients = HashSet::new();
+        self.visit_app_client_last_seen(window, &mut |entry| {
+            if entry.application_id == application {
+                clients.insert(entry.client_ip);
+            }
+            Ok::<(), io::Error>(())
+        })?;
         Ok(clients.len() as u64)
     }
 
@@ -1371,37 +1374,216 @@ impl TrafficEngine {
         window: Option<TimeWindow>,
         mut visit: impl FnMut(ApplicationId, ProtocolId, DeviceId) -> Result<(), E>,
     ) -> Result<(), E> {
-        for entry in self.app_client_last_seen(window)? {
-            visit(entry.application_id, entry.protocol_id, entry.device_id)?;
+        self.visit_app_client_last_seen(window, &mut |entry| {
+            visit(entry.application_id, entry.protocol_id, entry.device_id)
+        })
+    }
+
+    fn visit_app_client_last_seen<E: From<io::Error>>(
+        &self,
+        window: Option<TimeWindow>,
+        visit: &mut impl FnMut(&AppClientLastSeen) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let projection = self.projection().map_err(E::from)?;
+        let day_from = projection.traffic.layout.day_from();
+        for entry in projection.summaries.app_clients.entries(window, day_from) {
+            visit(entry)?;
+        }
+        let cold = self.app_client_cold().map_err(E::from)?;
+        let hot_hashes = hot_session_id_hashes(projection);
+        let from = window.map_or(0, |w| w.from_ms).max(day_from).max(0) as u64;
+        let to = window.map(|w| (w.to_ms.max(0) as u64).max(from));
+        let start = cold.partition_point(|entry| entry.observation.last_seen_at_ms < from);
+        let end = to.map_or(cold.len(), |to| {
+            cold.partition_point(|entry| entry.observation.last_seen_at_ms < to)
+        });
+        for entry in &cold[start..end.max(start)] {
+            if hot_hashes.contains(&entry.id_hash) {
+                continue;
+            }
+            visit(&entry.observation)?;
         }
         Ok(())
     }
 
-    fn app_client_last_seen(
-        &self,
-        window: Option<TimeWindow>,
-    ) -> io::Result<impl Iterator<Item = &AppClientLastSeen>> {
-        let projection = self.projection()?;
-        Ok(projection
-            .summaries
-            .app_clients
-            .entries(window, projection.traffic.layout.day_from()))
+    pub(super) fn merge_app_client_cache(&self, new: Vec<CachedAppClient>) {
+        let Some(archive) = self.session_archive.as_ref() else {
+            return;
+        };
+        let Ok(projection) = self.projection() else {
+            return;
+        };
+        let day_from = projection.traffic.layout.day_from();
+        let snapshot = match archive.pin_for_query() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::warn!(%error, "cold app-client cache merge could not pin the archive");
+                return;
+            }
+        };
+        let (generation, retained_from) = snapshot.as_ref().map_or((0, 0), |snapshot| {
+            (
+                snapshot.manifest.generation,
+                snapshot.manifest.state.sessions_retained_from_ms,
+            )
+        });
+        drop(snapshot);
+        let key = ColdAppClientCacheKey {
+            generation,
+            day_from,
+            retained_from,
+        };
+        let mut cache = self
+            .app_client_cold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(cache) = cache.as_mut() else {
+            return;
+        };
+        if cache.key.day_from != day_from {
+            return;
+        }
+        if new.is_empty() && cache.matches_snapshot(key) {
+            return;
+        }
+        let old = std::mem::replace(&mut cache.entries, std::sync::Arc::new(Vec::new()));
+        let entries = std::sync::Arc::try_unwrap(old).unwrap_or_else(|entries| (*entries).clone());
+        let cutoff = retained_from.max(day_from).max(0) as u64;
+        cache.entries = std::sync::Arc::new(merge_cached_app_clients(entries, new, cutoff));
+        cache.key = key;
     }
 
-    /// Aggregate application organizations while visiting hot traffic-bearing
-    /// sessions for additional query-side statistics.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if recovery is required or the visitor returns an error.
-    pub fn application_organizations_with<E: From<io::Error>>(
-        &self,
-        mut visit: impl FnMut(&FlowSessionFact) -> Result<(), E>,
-    ) -> Result<HashMap<ApplicationId, OrganizationId>, E> {
-        for fact in self.sessions()? {
-            visit(fact)?;
+    fn app_client_cold(&self) -> io::Result<std::sync::Arc<Vec<CachedAppClient>>> {
+        let projection = self.projection()?;
+        let day_from = projection.traffic.layout.day_from();
+        let Some(archive) = self.session_archive.as_ref() else {
+            return Ok(std::sync::Arc::new(Vec::new()));
+        };
+        if let crate::cold::manifest::GenerationHint::Known(generation_hint) =
+            archive.generation_hint()
+        {
+            let cache = self
+                .app_client_cold
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cache) = cache.as_ref()
+                && cache.matches_hint(generation_hint, day_from)
+            {
+                return Ok(std::sync::Arc::clone(&cache.entries));
+            }
         }
-        self.application_organizations().map_err(E::from)
+        let _build = self
+            .app_client_build
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let projection = self.projection()?;
+        let day_from = projection.traffic.layout.day_from();
+        if let crate::cold::manifest::GenerationHint::Known(generation_hint) =
+            archive.generation_hint()
+        {
+            let cache = self
+                .app_client_cold
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cache) = cache.as_ref()
+                && cache.matches_hint(generation_hint, day_from)
+            {
+                return Ok(std::sync::Arc::clone(&cache.entries));
+            }
+        }
+        let snapshot = archive.pin_for_query()?;
+        let (generation, retained_from) = snapshot.as_ref().map_or((0, 0), |snapshot| {
+            (
+                snapshot.manifest.generation,
+                snapshot.manifest.state.sessions_retained_from_ms,
+            )
+        });
+        drop(snapshot);
+        archive.refresh_generation_hint(generation);
+        let key = ColdAppClientCacheKey {
+            generation,
+            day_from,
+            retained_from,
+        };
+        {
+            let cache = self
+                .app_client_cold
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cache) = cache.as_ref()
+                && cache.matches_snapshot(key)
+            {
+                return Ok(std::sync::Arc::clone(&cache.entries));
+            }
+        }
+        let from = day_from.max(retained_from).max(0);
+        let hot_ids: HashSet<&str> = self
+            .projection()?
+            .sessions
+            .values()
+            .filter(|session| session.has_traffic())
+            .filter_map(|session| session.cursor_id.as_deref())
+            .collect();
+        let build_started = std::time::Instant::now();
+        let mut collected = std::collections::BinaryHeap::new();
+        let (generation, retained_from) =
+            archive.visit_app_clients(from, i64::MAX, &hot_ids, &mut |row| {
+                if row.device_id == DeviceId::UNIDENTIFIED.0 || row.last_seen_at_ms < from {
+                    return Ok(());
+                }
+                let last_seen_at_ms = u64::try_from(row.last_seen_at_ms).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "negative session last_seen")
+                })?;
+                let item = (
+                    AppClientLastSeen {
+                        last_seen_at_ms,
+                        application_id: ApplicationId(row.application_id),
+                        protocol_id: ProtocolId(row.protocol_id),
+                        client_ip: crate::cold::bytes_to_ip(row.ip_version, row.client_ip)?,
+                        device_id: DeviceId(row.device_id),
+                    },
+                    crate::cold::xxh3::xxh3_64(row.session_id.as_bytes()),
+                );
+                if collected.len() < MAX_COLD_APP_CLIENT_LAST_SEEN {
+                    collected.push(std::cmp::Reverse(item));
+                } else if collected
+                    .peek()
+                    .is_some_and(|std::cmp::Reverse(top)| item > *top)
+                {
+                    collected.pop();
+                    collected.push(std::cmp::Reverse(item));
+                }
+                Ok(())
+            })?;
+        let collected = collected
+            .into_iter()
+            .map(|std::cmp::Reverse(value)| value)
+            .collect();
+        let mut entries = cap_cold_app_clients(collected);
+        entries.shrink_to_fit();
+        let entries = std::sync::Arc::new(entries);
+        let mut cache = self
+            .app_client_cold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *cache = Some(AppClientColdCache {
+            key: ColdAppClientCacheKey {
+                generation,
+                day_from,
+                retained_from,
+            },
+            entries: std::sync::Arc::clone(&entries),
+        });
+        tracing::info!(
+            generation,
+            entries = entries.len(),
+            elapsed_ms = build_started.elapsed().as_millis() as u64,
+            "cold app-client cache rebuilt"
+        );
+        #[cfg(test)]
+        self.app_client_rebuilds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(entries)
     }
 
     /// Aggregate unique traffic-bearing session counts, exact `last_seen_at_ms`,
@@ -1520,8 +1702,6 @@ pub(super) fn hot_last_seen_iter<'a>(
     let lower = Included((from, None));
     let upper = to.map_or(Unbounded, |time| Excluded((time, None)));
     if descending {
-        // Descending pages reverse timestamps, but IDs in each timestamp
-        // still run forward. Seek directly to each preceding group.
         let mut hot_cursor = effective_cursor.map(|(time, id)| (time, Some(Arc::from(id))));
         let mut group_end = hot_cursor
             .as_ref()
@@ -1709,5 +1889,128 @@ impl Ord for SessionMergeEntry {
 impl PartialOrd for SessionMergeEntry {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+fn merge_cached_app_clients(
+    mut entries: Vec<CachedAppClient>,
+    new: Vec<CachedAppClient>,
+    cutoff: u64,
+) -> Vec<CachedAppClient> {
+    if !new.is_empty() {
+        let replaced: HashSet<u64> = new.iter().map(|entry| entry.id_hash).collect();
+        entries.retain(|entry| !replaced.contains(&entry.id_hash));
+        let overflow = entries
+            .len()
+            .saturating_add(new.len())
+            .saturating_sub(MAX_COLD_APP_CLIENT_LAST_SEEN);
+        if overflow > 0 {
+            entries.drain(0..overflow.min(entries.len()));
+        }
+        entries.extend(new);
+    }
+    let first_retained =
+        entries.partition_point(|entry| entry.observation.last_seen_at_ms < cutoff);
+    if first_retained > 0 {
+        entries.drain(0..first_retained);
+    }
+    entries.sort_unstable_by(|left, right| {
+        left.observation
+            .cmp(&right.observation)
+            .then_with(|| left.id_hash.cmp(&right.id_hash))
+    });
+    if entries.len() > MAX_COLD_APP_CLIENT_LAST_SEEN {
+        let drop = entries.len() - MAX_COLD_APP_CLIENT_LAST_SEEN;
+        entries.drain(0..drop);
+    }
+    entries
+}
+
+fn hot_session_id_hashes(projection: &Projection) -> HashSet<u64> {
+    projection
+        .sessions
+        .values()
+        .filter(|session| session.has_traffic())
+        .filter_map(|session| session.cursor_id.as_deref())
+        .map(|id| crate::cold::xxh3::xxh3_64(id.as_bytes()))
+        .collect()
+}
+
+fn cap_cold_app_clients(mut collected: Vec<(AppClientLastSeen, u64)>) -> Vec<CachedAppClient> {
+    collected
+        .sort_unstable_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    if collected.len() > MAX_COLD_APP_CLIENT_LAST_SEEN {
+        let drop = collected.len() - MAX_COLD_APP_CLIENT_LAST_SEEN;
+        collected.drain(0..drop);
+    }
+    collected
+        .into_iter()
+        .map(|(observation, id_hash)| CachedAppClient {
+            observation,
+            id_hash,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn observation(last_seen_at_ms: u64, device: u64) -> AppClientLastSeen {
+        AppClientLastSeen {
+            last_seen_at_ms,
+            application_id: ApplicationId(1),
+            protocol_id: ProtocolId(1),
+            client_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            device_id: DeviceId(device),
+        }
+    }
+
+    #[test]
+    fn merge_replaces_by_hash_prunes_and_sorts() {
+        let entry = |last_seen, id_hash| CachedAppClient {
+            observation: observation(last_seen, 1),
+            id_hash,
+        };
+        let merged = merge_cached_app_clients(
+            vec![entry(100, 1), entry(200, 2), entry(300, 3)],
+            vec![entry(250, 2), entry(400, 4)],
+            150,
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .map(|entry| (entry.observation.last_seen_at_ms, entry.id_hash))
+                .collect::<Vec<_>>(),
+            vec![(250, 2), (300, 3), (400, 4)]
+        );
+    }
+
+    #[test]
+    fn cold_app_client_cap_keeps_newest_rows_with_deterministic_ties() {
+        let total = MAX_COLD_APP_CLIENT_LAST_SEEN + 5_000;
+        let mut collected = Vec::with_capacity(total);
+        for index in 0..total {
+            collected.push((
+                observation((index / 1_000) as u64, (index % 7 + 1) as u64),
+                index as u64,
+            ));
+        }
+        collected.reverse();
+        let capped = cap_cold_app_clients(collected);
+        assert_eq!(capped.len(), MAX_COLD_APP_CLIENT_LAST_SEEN);
+        let first = capped.first().unwrap().observation.last_seen_at_ms;
+        let expected_first = (total - MAX_COLD_APP_CLIENT_LAST_SEEN) as u64 / 1_000;
+        assert!(first >= expected_first);
+        assert!(
+            capped
+                .windows(2)
+                .all(|pair| pair[0].observation <= pair[1].observation)
+        );
+        let resident = std::mem::size_of::<CachedAppClient>() * MAX_COLD_APP_CLIENT_LAST_SEEN;
+        assert!(
+            resident <= 16 * 1024 * 1024,
+            "cold app-client cache must stay within 20 MiB, got {resident} bytes"
+        );
     }
 }

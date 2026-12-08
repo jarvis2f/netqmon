@@ -12,7 +12,6 @@ const TLS_CLIENT_HELLO: u8 = 1;
 const SNI_EXTENSION: u16 = 0;
 const MAX_HOSTNAME_LEN: usize = 253;
 
-/// Extract a validated SNI hostname from sampled TCP ClientHello packets.
 pub(crate) fn extract_tls_sni(packets: &[SamplePacket]) -> Option<String> {
     let mut payload = Vec::new();
     for packet in packets {

@@ -100,7 +100,6 @@ struct OverviewData<'a> {
     application_count: i64,
 }
 
-// The dashboard can reuse historical totals for up to this long within one generation.
 pub(super) const OVERVIEW_TTL: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy)]
@@ -417,7 +416,6 @@ impl StoreQueries {
         let mut batch_limit = initial_limit.clamp(1, CLIENT_SESSION_BATCH_SIZE);
         let mut cursor: Option<(i64, String)> = None;
         loop {
-            // At the row limit, distinguish exhaustion from an additional row.
             let limit = batch_limit.min(budget.remaining_rows().max(1));
             let rows = self.backend.session_page(
                 budget,
@@ -571,8 +569,6 @@ impl StoreQueries {
                             Ok(false)
                         },
                     );
-                    // A long window can exhaust the session scan deadline. Return
-                    // the groups proven so far instead of failing the whole panel.
                     let truncated = match scan {
                         Ok(()) => false,
                         Err(ApiError::Query(QueryError::TimedOut | QueryError::Busy)) => true,
@@ -875,9 +871,6 @@ impl StoreQueries {
                     )
                 });
             };
-            // The detail summary only needs per-protocol totals. Keeping the
-            // filter's chart bucket here multiplied groups by every bucket in
-            // the window and exceeded the chart group budget on 24h+ windows.
             let rollup = self.rollup(
                 window,
                 Dimension::ApplicationProtocol,
@@ -935,9 +928,6 @@ impl StoreQueries {
             let matched_projection = self
                 .resolve_application_filter(id, Some(&matched_category))?
                 .map_or(projection, |(proj, _)| proj);
-            // Counts and protocol lists need one total per key, not a series
-            // per chart bucket. Bucketing here multiplied the group count by
-            // the window and tripped the chart group budget on 24h+ windows.
             let totals_projection = RollupProjection {
                 chart_bucket_ms: None,
                 ..matched_projection.clone()
@@ -1502,7 +1492,7 @@ impl StoreQueries {
             budget.check_deadline()?;
             Ok(json!({
                 "collector_version": env!("CARGO_PKG_VERSION"),
-                "db_backend": inner.storage.backend_name(),
+                "db_backend": "local",
                 "db_size_bytes": db_size,
                 "sqlite": sqlite,
                 "gateway": gateway,

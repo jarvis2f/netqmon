@@ -21,7 +21,6 @@ pub(crate) fn same_origin(headers: &HeaderMap, uri: &Uri) -> bool {
     else {
         return false;
     };
-    // Uri inserts a slash for absolute URIs with an empty path.
     let Some((scheme, authority)) = origin.split_once("://") else {
         return false;
     };

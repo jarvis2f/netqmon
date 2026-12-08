@@ -16,7 +16,7 @@ netqmon-agent [OPTIONS] [COMMAND]
 
 | 参数 | 短参数 | 说明 | 示例 |
 | :--- | :---: | :--- | :--- |
-| `--config <PATH>` | `-c` | 指定 TOML 配置文件路径。省略时使用 `NETQMON_CONFIG`。 | `-c /etc/netqmon/agent.toml` |
+| `--config <PATH>` | *(无)* | 指定 TOML 配置文件路径。省略时使用 `NETQMON_CONFIG`。 | `--config /etc/netqmon/agent.toml` |
 | `--interface <NAME>` | `-i` | 指定或覆盖监听的网络接口名称。**可重复指定多次**以监听多网卡（默认 `br-lan`）。 | `-i br-lan -i eth1` |
 | `--help` | `-h` | 打印帮助信息。 | `-h` |
 | `--version` | `-V` | 打印当前 Agent 版本号。 | `-V` |
@@ -86,9 +86,24 @@ netqmon-agent doctor
 
 ---
 
-### 2.3 `diagnostics` / `diag`（运行期诊断与控制）
+### 2.3 `policies`（本地策略状态与紧急恢复）
 
-通过本地 Unix Domain Socket（默认 `/run/netqmon/agent.sock`）与正在运行中的 Agent 守护进程通信，获取或调整运行期遥测指标。
+在不依赖 Controller 连接的情况下检查策略版本与本地执行能力，或管理本地紧急禁用标记：
+
+```bash
+netqmon-agent policies status
+netqmon-agent policies status --json
+netqmon-agent policies unlock
+netqmon-agent policies resume
+```
+
+`unlock` 会禁用后续远程策略快照并仅清理经验证由 NetQmon 创建的规则与 qdisc 队列；`resume` 会移除本地禁用标记并重新应用最近一次有效的本地策略快照。链路容量可通过 `[policy_interface_capacity_bps]` 或 `NETQMON_POLICY_INTERFACE_CAPACITY_BPS` 显式配置（详见英文参考文档第 2.3 节）。
+
+---
+
+### 2.4 `diagnostics`（运行期诊断与控制）
+
+通过本地 Unix Domain Socket（默认 `/var/run/netqmon-agent.sock`）与正在运行中的 Agent 守护进程通信，获取或调整运行期遥测指标。
 
 ```bash
 # 查看当前运行期诊断摘要（文本展示）
@@ -132,7 +147,6 @@ batch_interval_ms = 1000      # 向 Controller 批量推送遥测的间隔（毫
 max_flows = 65536             # eBPF 流跟踪表最大容量
 
 # 容灾与重试队列
-retry_buffer_seconds = 60                   # 网络闪断时最大缓冲秒数
 telemetry_retry_buffer_bytes = 8388608      # 重试队列最大内存（字节，默认 8MB）
 
 # 流空闲超时判断
@@ -155,7 +169,7 @@ diagnostics_enabled = false
 backend = "auto"              # TC 挂载后端: "auto", "tcx", "netlink"
 tc_priority = 49152           # 经典 TC Filter 优先级
 tc_handle = 1313946881        # 经典 TC Filter 句柄 (0x4e514d01)
-tcx_order = "first"           # TCX 挂载顺序: "first", "last"
+tcx_order = "last"            # TCX 挂载顺序: "first", "last"（默认 "last"）
 ```
 
 ---
@@ -177,7 +191,7 @@ tcx_order = "first"           # TCX 挂载顺序: "first", "last"
 | `NETQMON_MAX_FLOWS` | `max_flows` | `65536` |
 | `NETQMON_SAMPLE_ENABLED` | `sample_enabled` | `true` |
 | `NETQMON_LOG_LEVEL` | `log_level` | `info` |
-| `NETQMON_SOCKET_PATH` | *(诊断套接字)* | `/run/netqmon/agent.sock` |
+| `NETQMON_SOCKET_PATH` | *(诊断套接字)* | `/var/run/netqmon-agent.sock` |
 
 ---
 

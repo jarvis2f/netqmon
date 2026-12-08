@@ -60,7 +60,6 @@ const Input = React.forwardRef<HTMLInputElement, InputProps>(function Input(
   const errorMessage = typeof error === "string" ? error : null;
   const prevHasError = React.useRef(false);
 
-  // Shake the field when an error state appears
   React.useEffect(() => {
     if (hasError && !prevHasError.current && fieldRef.current && !reduce) {
       animate(

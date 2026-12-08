@@ -1,4 +1,3 @@
-//! Resolve physical link capacity without trusting virtual bridge/veth speeds.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::IpAddr;
@@ -121,9 +120,6 @@ fn detect(
                 .collect::<Result<Vec<_>, _>>()?;
             return combine(links, "bridge_gateway");
         }
-        // A LAN bridge without a routed next hop may still have one physical
-        // attachment. Ignore virtual members; multiple links are ambiguous,
-        // rather than summing speeds or choosing the bridge's synthetic speed.
         let links = members
             .iter()
             .filter_map(|name| detect(root, name, &[], neighbors, fdb, depth + 1).ok())

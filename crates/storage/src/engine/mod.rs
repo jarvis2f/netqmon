@@ -79,6 +79,14 @@ pub use types::{
 
 const FIRST_SEQ: u64 = 0;
 const PROJECTION_VERSION: u32 = 5;
+
+fn projection_checkpoint_interval_ms() -> u64 {
+    std::env::var("NETQMON_PROJECTION_CHECKPOINT_INTERVAL_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
 const DEFAULT_CONTRIBUTION_LIMIT: usize = 4096;
 const CONTRIBUTION_COOLING_WINDOW_MS: i64 = crate::aggregate::ATTRIBUTION_WINDOW_MS;
 
@@ -88,13 +96,8 @@ const DEFAULT_MAX_GROUP_SESSION_ENTRIES: usize = 4_096;
 const DEFAULT_MAX_SUMMARY_DEVICES_PER_KEY: usize = 4_096;
 const DEFAULT_MAX_DEVICE_TRAFFIC_TIMESTAMPS: usize = 65_536;
 const MAX_COLD_APP_CLIENT_LAST_SEEN: usize = 262_144;
-#[allow(dead_code)] // Legacy checkpoint summary decoding only.
-// A full day at 5.6 new flows/s is 483,840 sessions.
-const MAX_COLD_RECOGNITION_SESSIONS: usize = 524_288;
 const DEFAULT_MAX_TIMESTAMPS_PER_DEVICE: usize = 4_096;
 
-// Admission limits are intentionally conservative and independently tunable.
-// Hot entries are charged at 256 bytes each to include tree-node overhead.
 const HOT_CONTRIB_BUDGET_ENV: &str = "NETQMON_HOT_CONTRIB_MAX_BYTES";
 const COLD_CONTRIB_BUDGET_ENV: &str = "NETQMON_COLD_CONTRIB_MAX_BYTES";
 const COLD_DISK_BUDGET_ENV: &str = "NETQMON_COLD_DISK_MAX_BYTES";
@@ -105,8 +108,6 @@ const HOT_CONTRIB_BYTES_PER_ENTRY: u64 = 256;
 const DEFAULT_COLD_CONTRIB_BUDGET: u64 = 4 * 1024 * 1024 * 1024;
 const DEFAULT_CONTRIB_TEMP_BUDGET: u64 = 256 * 1024 * 1024;
 const FILESYSTEM_HEADROOM_BYTES: u64 = 1024 * 1024;
-// Fixed Parquet metadata and index overhead per output partition, plus
-// row payload and dictionary/manifest entries accounted for separately.
 const COLD_PART_OVERHEAD_BYTES: u64 = 16 * 1024;
 const COLD_FIXED_ROW_BYTES: u64 = 512;
 
@@ -158,10 +159,6 @@ fn hot_session_evict_enabled() -> bool {
         Ok("false" | "0")
     )
 }
-/// Open sessions that go unseen for this long are considered stale and are
-/// removed by maintenance. Thirty minutes is deliberately conservative: agents
-/// emit lifecycle heartbeats far more often, while a shorter grace period could
-/// drop genuinely idle long-lived flows.
 const STALE_OPEN_GRACE_MS: u64 = 30 * 60 * 1_000;
 /// Safety-valve upper bound on retained hot session rows when budget-driven
 /// cold offloading cannot shrink the active window (for example burst un-ended flows).
@@ -169,11 +166,13 @@ const MAX_SESSIONS: usize = 32_768;
 const CONTRIBUTION_LIMIT_FILE: &str = "session-contribution-limit.json";
 const CONTRIBUTION_LIMIT_ENV: &str = "NETQMON_MAX_SESSION_CONTRIBUTIONS";
 
+struct DurableContributionLimit(NonZeroUsize);
+
 fn contribution_limit(
     dir: &Path,
     configured: Result<String, std::env::VarError>,
     archived: Option<NonZeroUsize>,
-) -> io::Result<NonZeroUsize> {
+) -> io::Result<DurableContributionLimit> {
     let configured = match configured {
         Ok(value) => Some(value.parse::<NonZeroUsize>().map_err(invalid)?),
         Err(std::env::VarError::NotPresent) => None,
@@ -193,7 +192,6 @@ fn contribution_limit(
         ));
     }
 
-    // An existing archive or limit file fixes the policy for this store.
     let durable = archived.or(stored);
     if configured
         .zip(durable)
@@ -209,7 +207,35 @@ fn contribution_limit(
     if stored.is_none() {
         crate::ingest::publish(dir, CONTRIBUTION_LIMIT_FILE, &limit)?;
     }
-    Ok(limit)
+    Ok(DurableContributionLimit(limit))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CachedAppClient {
+    observation: AppClientLastSeen,
+    id_hash: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ColdAppClientCacheKey {
+    generation: u64,
+    day_from: i64,
+    retained_from: i64,
+}
+
+struct AppClientColdCache {
+    key: ColdAppClientCacheKey,
+    entries: std::sync::Arc<Vec<CachedAppClient>>,
+}
+
+impl AppClientColdCache {
+    fn matches_hint(&self, generation: u64, day_from: i64) -> bool {
+        self.key.generation == generation && self.key.day_from == day_from
+    }
+
+    fn matches_snapshot(&self, key: ColdAppClientCacheKey) -> bool {
+        self.key == key
+    }
 }
 
 pub struct TrafficEngine {
@@ -217,9 +243,7 @@ pub struct TrafficEngine {
     archive: Archive,
     contrib_archive: ContribArchive,
     session_archive: Option<SessionArchive>,
-    // Reload from disk if archive publication failed at an uncertain point.
     sessions_retained_from_ms: Option<i64>,
-    // A failed commit or projection requires reopening from the durable prefix.
     projection: Option<Projection>,
     pending_admission_checkpoint: Option<AdmissionCheckpoint>,
     pending_retention_checkpoint: bool,
@@ -228,6 +252,12 @@ pub struct TrafficEngine {
     pending_retention_session_recovery: bool,
     retention_continuation_policy: Option<[u32; 4]>,
     last_retention_post_commit_failure: bool,
+    app_client_cold: std::sync::Mutex<Option<AppClientColdCache>>,
+    app_client_build: std::sync::Mutex<()>,
+    pending_app_client_observations: Vec<CachedAppClient>,
+    last_projection_checkpoint_ms: Option<u64>,
+    #[cfg(test)]
+    app_client_rebuilds: std::sync::atomic::AtomicU64,
     _writer: File,
     #[cfg(any(test, feature = "test-support"))]
     test_budgets: Option<(u64, u64, u64)>,
@@ -242,6 +272,45 @@ pub struct TrafficEngine {
 }
 
 impl TrafficEngine {
+    /// Ingest dictionary and cold app-client cache composition for the
+    /// periodic memory log: `((entries, value_bytes, policy_flows, tombstones),
+    /// (cache_entries, cache_bytes))`.
+    pub fn memory_composition(&self) -> ((usize, u64, usize, usize), (usize, u64)) {
+        let dictionary = self.ingest.dictionary_stats();
+        let cache = self
+            .app_client_cold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or((0, 0), |cache| {
+                let entries = cache.entries.len();
+                (
+                    entries,
+                    (entries.saturating_mul(std::mem::size_of::<CachedAppClient>())) as u64,
+                )
+            });
+        (dictionary, cache)
+    }
+
+    /// In-memory minute aggregate composition: `(fact_count,
+    /// dirty_bucket_count, oldest_dirty_bucket_ms, newest_dirty_bucket_ms)`.
+    /// The aggregate holds every fact in the hot minute window, so this is the
+    /// dominant data-driven resident structure for a busy controller.
+    #[must_use]
+    pub fn aggregate_composition(&self) -> (usize, usize, Option<i64>, Option<i64>) {
+        let Ok(projection) = self.projection() else {
+            return (0, 0, None, None);
+        };
+        let aggregate = &projection.traffic.aggregate;
+        let dirty = aggregate.dirty_buckets();
+        (
+            aggregate.fact_count(),
+            dirty.len(),
+            dirty.first().copied(),
+            dirty.last().copied(),
+        )
+    }
+
     /// Return the earliest recorded event for a protocol dictionary ID.
     pub fn insight_protocol_first_seen(&self, protocol: u32) -> Option<u64> {
         self.projection()
@@ -402,16 +471,8 @@ impl TrafficEngine {
         let sessions_retained_from_ms =
             session_manifest.map_or(0, |manifest| manifest.state.sessions_retained_from_ms);
         let checkpoint = snapshot.as_ref().and_then(Snapshot::checkpoint);
-        let (mut contrib_archive, mut contrib_manifest) = ContribArchive::open(dir)?;
-        if contrib_manifest
-            .as_ref()
-            .is_some_and(|manifest| manifest.state.checkpoint > checkpoint)
-        {
-            contrib_archive.rollback_uncommitted_checkpoints(checkpoint)?;
-            let (reopened_contrib, reopened_manifest) = ContribArchive::open(dir)?;
-            contrib_archive = reopened_contrib;
-            contrib_manifest = reopened_manifest;
-        }
+        let (mut contrib_archive, contrib_manifest) =
+            Self::recover_contribution_archive(dir, checkpoint)?;
         if !cold_contrib_enabled()
             && contrib_manifest
                 .as_ref()
@@ -437,63 +498,15 @@ impl TrafficEngine {
             return Err(invalid("archive checkpoint is ahead of the journal"));
         }
         let limit = contribution_limit(dir, configured, state.contribution_limit)?;
-        let mut projection = if let Some(generation) = checkpoint {
-            if state.through < ingest.base_through() {
-                return Err(invalid(
-                    "projection checkpoint does not cover the journal base",
-                ));
-            }
-            let mut projection = Projection::restore(&ingest, generation, state, limit)?;
-            // Earlier cold-minute checkpoints also stored copies of sealed
-            // minute buckets. Tail replay loads the authoritative archive rows.
-            projection.traffic.unload_archive();
-            let archive_read = ArchiveRead {
-                archive: &archive,
-                snapshot: OnceCell::new(),
-            };
-            let mut reader = ingest.committed_records()?;
-            let mut tail_contrib = cold_contrib_enabled().then_some(&mut contrib_archive);
-            let cold_sessions = SessionArchiveRead::new(session_archive.as_ref());
-            let session_archive_through = cold_sessions
-                .snapshot()?
-                .and_then(|snapshot| snapshot.manifest.state.through);
-            let mut no_cold_sessions = SessionBaselines::Prepared(HashMap::new());
-            let mut cold_baselines = SessionBaselines::Archive(cold_sessions);
-            while let Some(record) = reader.read_next()? {
-                if Some(record.seq) > state.through {
-                    // Session maintenance may have published rows from the
-                    // tail before a traffic checkpoint failed. Never use
-                    // those rows as a baseline for events they already cover.
-                    // Maintenance checkpoints recalls before advancing the
-                    // session archive, so replayed recalls follow its waterline.
-                    projection.apply(
-                        &ingest,
-                        serde_json::from_slice(&record.payload)?,
-                        record.ts_ms,
-                        Some(&archive_read),
-                        tail_contrib.as_mut().map(|archive| &mut **archive),
-                        if session_archive_through < Some(record.seq) {
-                            &mut cold_baselines
-                        } else {
-                            &mut no_cold_sessions
-                        },
-                    )?;
-                }
-            }
-            projection
-        } else {
-            if ingest.base_through().is_some() {
-                return Err(invalid("missing projection checkpoint for journal base"));
-            }
-            let mut projection = Self::replay(&ingest, state.layout, state.through, limit)?;
-            if !projection.traffic.dirty_archive.is_empty() {
-                Self::publish_replay(&archive, &ingest, &mut projection)?;
-            }
-            projection.traffic.unload_archive();
-            projection
-        };
-        // Prune legacy zero-traffic ghosts only after the whole journal tail has
-        // been replayed, so Evidence events can still resolve their session.
+        let mut projection = Self::recover_projection(
+            &ingest,
+            &archive,
+            session_archive.as_ref(),
+            &mut contrib_archive,
+            checkpoint,
+            state,
+            limit,
+        )?;
         let pruned = projection.prune_zero_traffic_ghosts();
         if pruned > 0 {
             tracing::info!(pruned, "pruned zero-traffic ghost sessions");
@@ -525,7 +538,6 @@ impl TrafficEngine {
             projection.traffic.unload_archive();
         }
         if ingest.needs_rotation() {
-            // A crash can leave the checkpoint published before the segment seal.
             if !rehydrated
                 && (checkpoint.is_none() || state.through != ingest.acknowledged_through())
             {
@@ -568,6 +580,12 @@ impl TrafficEngine {
             pending_retention_session_recovery: false,
             retention_continuation_policy: None,
             last_retention_post_commit_failure: false,
+            app_client_cold: std::sync::Mutex::new(None),
+            app_client_build: std::sync::Mutex::new(()),
+            pending_app_client_observations: Vec::new(),
+            last_projection_checkpoint_ms: None,
+            #[cfg(test)]
+            app_client_rebuilds: std::sync::atomic::AtomicU64::new(0),
             _writer: writer,
             #[cfg(any(test, feature = "test-support"))]
             test_budgets: None,
@@ -580,6 +598,84 @@ impl TrafficEngine {
             #[cfg(any(test, feature = "test-support"))]
             test_hot_session_max_bytes: None,
         })
+    }
+
+    fn recover_projection(
+        ingest: &DurabilityPipeline,
+        archive: &Archive,
+        session_archive: Option<&SessionArchive>,
+        contrib_archive: &mut ContribArchive,
+        checkpoint: Option<u64>,
+        state: ArchiveState,
+        limit: DurableContributionLimit,
+    ) -> io::Result<Projection> {
+        let projection = if let Some(generation) = checkpoint {
+            if state.through < ingest.base_through() {
+                return Err(invalid(
+                    "projection checkpoint does not cover the journal base",
+                ));
+            }
+            let mut projection = Projection::restore(ingest, generation, state, limit.0)?;
+            projection.traffic.unload_archive();
+            let archive_read = ArchiveRead {
+                archive,
+                snapshot: OnceCell::new(),
+            };
+            let mut reader = ingest.committed_records()?;
+            let mut tail_contrib = cold_contrib_enabled().then_some(contrib_archive);
+            let cold_sessions = SessionArchiveRead::new(session_archive);
+            let session_archive_through = cold_sessions
+                .snapshot()?
+                .and_then(|snapshot| snapshot.manifest.state.through);
+            let mut no_cold_sessions = SessionBaselines::Prepared(HashMap::new());
+            let mut cold_baselines = SessionBaselines::Archive(cold_sessions);
+            while let Some(record) = reader.read_next()? {
+                if Some(record.seq) > state.through {
+                    projection.apply(
+                        ingest,
+                        serde_json::from_slice(&record.payload)?,
+                        record.ts_ms,
+                        Some(&archive_read),
+                        tail_contrib.as_deref_mut(),
+                        if session_archive_through < Some(record.seq) {
+                            &mut cold_baselines
+                        } else {
+                            &mut no_cold_sessions
+                        },
+                    )?;
+                }
+            }
+            projection
+        } else {
+            if ingest.base_through().is_some() {
+                return Err(invalid("missing projection checkpoint for journal base"));
+            }
+            let mut projection = Self::replay(ingest, state.layout, state.through, limit.0)?;
+            if !projection.traffic.dirty_archive.is_empty() {
+                Self::publish_replay(archive, ingest, &mut projection)?;
+            }
+            projection.traffic.unload_archive();
+            projection
+        };
+        Ok(projection)
+    }
+
+    fn recover_contribution_archive(
+        dir: &Path,
+        checkpoint: Option<u64>,
+    ) -> io::Result<(
+        ContribArchive,
+        Option<crate::cold::manifest::ColdManifest<ContribArchiveState>>,
+    )> {
+        let (mut archive, mut manifest) = ContribArchive::open(dir)?;
+        let needs_recovery = manifest
+            .as_ref()
+            .is_some_and(|value| value.state.checkpoint > checkpoint);
+        if needs_recovery {
+            archive.rollback_uncommitted_checkpoints(checkpoint)?;
+            (archive, manifest) = ContribArchive::open(dir)?;
+        }
+        Ok((archive, manifest))
     }
 
     fn replay(
@@ -717,6 +813,23 @@ impl TrafficEngine {
         }))
     }
 
+    fn with_unpinned_archives(
+        archive: &Archive,
+        contrib_archive: &ContribArchive,
+        session_archive: Option<&SessionArchive>,
+        action: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        crate::manifest::with_unpinned_generations(archive.directory(), |_| {
+            contrib_archive.store().with_unpinned_generations(|_| {
+                if let Some(sessions) = session_archive {
+                    sessions.store().with_unpinned_generations(|_| action())
+                } else {
+                    action()
+                }
+            })
+        })
+    }
+
     fn rotate(
         archive: &Archive,
         contrib_archive: &ContribArchive,
@@ -769,26 +882,15 @@ impl TrafficEngine {
             }
         }
         let mut rotated = false;
-        crate::manifest::with_unpinned_generations(archive.directory(), |_| {
-            contrib_archive.store().with_unpinned_generations(|_| {
-                let mut rotate_referenced = || {
-                    ingest.rotate(checkpoint_through, |kind, id| match kind {
-                        PolicyFlow => policy_flows.contains(&id),
-                        Domain => domains.contains(&id),
-                        RemoteIp => remote_ips.contains(&id),
-                        _ => true,
-                    })?;
-                    rotated = true;
-                    Ok(())
-                };
-                if let Some(archive) = session_archive {
-                    archive
-                        .store()
-                        .with_unpinned_generations(|_| rotate_referenced())
-                } else {
-                    rotate_referenced()
-                }
-            })
+        Self::with_unpinned_archives(archive, contrib_archive, session_archive, || {
+            ingest.rotate(checkpoint_through, |kind, id| match kind {
+                PolicyFlow => policy_flows.contains(&id),
+                Domain => domains.contains(&id),
+                RemoteIp => remote_ips.contains(&id),
+                _ => true,
+            })?;
+            rotated = true;
+            Ok(())
         })?;
         if !rotated {
             ingest.rotate(checkpoint_through, |_, _| true)?;
@@ -833,7 +935,6 @@ impl TrafficEngine {
                 let name = name.strip_suffix(".tmp").unwrap_or(name);
                 let candidate = name
                     .strip_suffix(".json.zst")
-                    .or_else(|| name.strip_suffix(".json"))
                     .and_then(|name| name.parse::<u64>().ok());
                 if candidate.is_some() && (temporary || candidate != generation) {
                     fs::remove_file(entry.path())?;
@@ -1099,7 +1200,6 @@ impl TrafficEngine {
         }
 
         let identity = BatchIdentity {
-            // External batches cannot use this namespace.
             gateway_id: String::new(),
             boot_id: "evidence".to_owned(),
             sequence: evidence_count,
@@ -1141,8 +1241,6 @@ impl TrafficEngine {
         ))
     }
 
-    // The immutable backend borrow spans both planning and execution. A writer
-    // cannot publish or project a newer sequence during this read.
     pub(crate) fn query_state(&self) -> io::Result<(&Path, ArchiveState, &HotAggregator)> {
         let traffic = &self.projection()?.traffic;
         Ok((
@@ -1266,6 +1364,12 @@ impl TrafficEngine {
         self.projection().map(|_| ())
     }
 
+    #[cfg(test)]
+    pub(super) fn app_client_rebuild_count(&self) -> u64 {
+        self.app_client_rebuilds
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn projection(&self) -> io::Result<&Projection> {
         self.projection
             .as_ref()
@@ -1350,7 +1454,6 @@ impl TrafficEngine {
                     possible_corrections.push(session.session_id(&self.ingest)?);
                 }
             } else if !delta_has_traffic {
-                // Legacy lifecycle matching can select a different lifetime key.
                 let mut attribution = FlowAttribution::default();
                 if attribution.merge(&flow.attribution)
                     || flow.scope != FlowScope::Unspecified as i32
@@ -1528,13 +1631,10 @@ impl TrafficEngine {
             .snapshot()?
             .and_then(|snapshot| snapshot.checkpoint());
         if current == previous {
-            // The contribution manifest can be ahead of the traffic checkpoint.
-            // Roll it back and discard unpublished parts before accepting more writes.
             self.contrib_archive
                 .rollback_uncommitted_checkpoints(current)?;
             (self.contrib_archive, _) = ContribArchive::open(self.ingest.directory())?;
         } else {
-            // The final manifest rename succeeded before its directory sync failed.
             File::open(self.archive.directory())?.sync_all()?;
             let evicted = self
                 .pending_admission_checkpoint
@@ -1665,8 +1765,6 @@ impl TrafficEngine {
             let (writes, _, _, _) = candidates
                 .entry(xxh3_64(id.as_bytes()))
                 .or_insert_with(|| (0u64, 0u64, 0u64, BTreeSet::new()));
-            // The apply path publishes COW per correction. Repeated hashes
-            // share the index lookup, while each possible write is reserved.
             *writes = writes.saturating_add(1);
         }
         let retained_from = retained_from.max(snapshot.manifest.state.retained_from_ms);
@@ -1727,7 +1825,7 @@ impl TrafficEngine {
         cool_before: Option<i64>,
     ) -> io::Result<u64> {
         let projection = self.projection()?;
-        let mut output = 1024u64; // Traffic manifest envelope.
+        let mut output = 1024u64;
         let mut target_parts = BTreeSet::new();
         let mut traffic_rows = 0u64;
         for fact in projection.traffic.aggregate.facts(layout.archived()) {
@@ -1952,8 +2050,6 @@ impl TrafficEngine {
             .acknowledged_through()
             .map_or(Some(FIRST_SEQ), |seq| seq.checked_add(1))
             .ok_or_else(|| io::Error::other("journal sequence exhausted"))?;
-        // The event supplies the source of truth. IDs are staged here and
-        // published by ingest only after the journal and batch metadata sync.
         let refs = self.ingest.prepare_refs(event.dictionary_values())?;
         let record = JournalRecord {
             seq,
@@ -2095,7 +2191,6 @@ impl DiskWriteReservation {
 }
 
 fn journal_write_bytes(payload_len: usize) -> u64 {
-    // The payload and newly interned dictionary values may both be persisted.
     (payload_len as u64).saturating_mul(2).saturating_add(1024)
 }
 
@@ -2227,8 +2322,6 @@ fn nonzero_or(value: u64, fallback: u64) -> u64 {
     if value == 0 { fallback } else { value }
 }
 
-/// Compare every flow-key field except the lifetime start, which is exactly
-/// what is untrustworthy for legacy zero-traffic lifecycle events.
 fn same_lifetime_tuple(a: &FlowSessionKey, b: &FlowSessionKey) -> bool {
     a.gateway_id == b.gateway_id
         && a.ip_version == b.ip_version

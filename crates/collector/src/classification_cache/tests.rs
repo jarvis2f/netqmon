@@ -337,7 +337,6 @@ fn classification_cache_misses_on_generation_change() {
     assert_eq!((cache.stats().hits, cache.stats().misses), (0, 2));
     assert_eq!(mock.handle().rule_context().unwrap().rule_generation, 8);
 
-    // A fresh miss can reveal a reload before the next timed probe.
     mock.generation.store(9, Ordering::SeqCst);
     telemetry.flows.extend(batch(50002).flows);
     assert!(
@@ -434,7 +433,6 @@ fn classification_cache_probes_generation_at_interval() {
     assert_eq!(mock.calls(), (1, 2));
     assert_eq!((cache.stats().hits, cache.stats().misses), (4, 1));
 
-    // A Version response without context cannot validate a cached result.
     mock.version_has_context.store(false, Ordering::SeqCst);
     cache.test_now = Some(now + Duration::from_secs(3));
     classify(&mock, &mut cache, &batch, None, None);
@@ -456,10 +454,6 @@ fn p2a4_measure_classification_cache() {
     );
 
     fn estimate_cache_bytes(cache: &ClassificationCache) -> usize {
-        // HashMap bucket table: capacity * (size_of::<(Arc<VersionedKey>, Entry)>() + 1 control byte)
-        // + Arc<VersionedKey> heap (16B counters + VersionedKey)
-        // + BTreeMap<u64, Arc<VersionedKey>> (~48B/node average overhead)
-        // + string/vec heap inside ClassificationResult
         let map_table =
             cache.entries.capacity() * (size_of::<Arc<VersionedKey>>() + size_of::<Entry>() + 8);
         let arc_nodes = cache.entries.len() * (16 + size_of::<VersionedKey>());
@@ -510,7 +504,6 @@ fn p2a4_measure_classification_cache() {
             let sample = Some(evidence("host.example", "tls", "signature-a"));
 
             let t0 = Instant::now();
-            // 5 rounds of `working_set` flows (chunked in 500-flow batches like live ingest)
             for round in 0..5 {
                 for start in (0..working_set).step_by(500) {
                     let end = (start + 500).min(working_set);

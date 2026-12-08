@@ -1,4 +1,3 @@
-//! Counts unique stored clients and flow sessions, never sample packets or payloads.
 use netqmon_storage::Storage;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,7 +57,7 @@ pub(crate) fn recognition_aggregate_clickhouse(
 pub(crate) fn diagnostics(storage: &Storage, since: u64) -> Result<Value, String> {
     let device_sql = "SELECT device_type, vendor, private_mac, identity_evidence_json FROM devices";
     let flow_sql = format!(
-        "SELECT application_id, protocol_id, domain, classification_evidence_json, count(*) AS count FROM flow_sessions {{final}} WHERE last_seen_at >= {since} GROUP BY application_id, protocol_id, domain, classification_evidence_json"
+        "SELECT application_id, protocol_id, domain, classification_evidence_json, count(*) AS count FROM flow_sessions FINAL WHERE last_seen_at >= {since} GROUP BY application_id, protocol_id, domain, classification_evidence_json FORMAT JSON"
     );
     let (devices, flows) = if let Some(ch) = storage.clickhouse_storage() {
         let devices = ch
@@ -67,10 +66,7 @@ pub(crate) fn diagnostics(storage: &Storage, since: u64) -> Result<Value, String
             .map_err(|e| e.to_string())?;
         let flows = ch
             .client()
-            .query_json(&format!(
-                "{} FORMAT JSON",
-                flow_sql.replace("{final}", "FINAL")
-            ))
+            .query_json(&flow_sql)
             .map_err(|e| e.to_string())?;
         (
             devices["data"].as_array().cloned().unwrap_or_default(),

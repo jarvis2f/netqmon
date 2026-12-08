@@ -270,6 +270,10 @@ function rgba(hex: string, alpha: number) {
   return `rgba(${(value >> 16) & 255},${(value >> 8) & 255},${value & 255},${alpha})`;
 }
 
+function triangularLateralRatio(): number {
+  return (Math.random() + Math.random() - 1) * 0.95;
+}
+
 class SwarmParticle {
   t: number;
   lateralRatio: number;
@@ -284,11 +288,10 @@ class SwarmParticle {
     this.edge = edge;
     this.direction = direction;
     this.t = initialT ?? Math.random();
-    // Triangular distribution centered around 0 to naturally cluster near the middle of the river
-    this.lateralRatio = (Math.random() + Math.random() - 1) * 0.95;
-    this.radius = 0.75 + Math.random() * 0.55; // 0.75px to 1.3px
-    this.speedMult = 0.85 + Math.random() * 0.3; // natural speed variation
-    this.alpha = 0.5 + Math.random() * 0.45; // twinkling opacity
+    this.lateralRatio = triangularLateralRatio();
+    this.radius = 0.75 + Math.random() * 0.55;
+    this.speedMult = 0.85 + Math.random() * 0.3;
+    this.alpha = 0.5 + Math.random() * 0.45;
 
     const rand = Math.random();
     if (direction === "down") {
@@ -305,7 +308,7 @@ class SwarmParticle {
 
 function computeStreamWidth(trafficBps: number, isWan: boolean): number {
   if (trafficBps <= 50) return 0;
-  if (trafficBps < 5_000) return 9; // like 864 bps in UniFi console
+  if (trafficBps < 5_000) return 9;
   if (trafficBps < 50_000) return 12;
   if (trafficBps < 500_000) return 15;
   if (trafficBps < 10_000_000) return 18;
@@ -726,7 +729,6 @@ export function ClientTrafficFlowMap({
         context.clearRect(0, 0, size.width, size.height);
         const palette = dark ? COLORS.dark : COLORS.light;
 
-        // Smoothly interpolate rates for nodes
         nodes.forEach((node) => {
           const targetDown = node.down;
           const targetUp = node.up;
@@ -762,7 +764,6 @@ export function ClientTrafficFlowMap({
           );
         }
 
-        // 1. Sleek Cable Tracks & UniFi Translucent River Conduits
         edges.forEach((edge) => {
           const g = geometries.get(edge)!;
           const related =
@@ -775,7 +776,6 @@ export function ClientTrafficFlowMap({
           const streamWidth = computeStreamWidth(totalTraffic, isWan);
           const hasTraffic = streamWidth > 0;
 
-          // 1a. Base center guide wire (crisp 1.5px, subtle slate)
           context.beginPath();
           context.moveTo(g.p0x, g.p0y);
           context.bezierCurveTo(g.p1x, g.p1y, g.p2x, g.p2y, g.p3x, g.p3y);
@@ -794,9 +794,7 @@ export function ClientTrafficFlowMap({
           context.lineWidth = 1.5;
           context.stroke();
 
-          // 1b. Translucent river corridor (UniFi fluid bed) when active
           if (hasTraffic && related) {
-            // Outer soft river conduit
             context.beginPath();
             context.moveTo(g.p0x, g.p0y);
             context.bezierCurveTo(g.p1x, g.p1y, g.p2x, g.p2y, g.p3x, g.p3y);
@@ -807,7 +805,6 @@ export function ClientTrafficFlowMap({
             context.lineWidth = streamWidth + 4;
             context.stroke();
 
-            // Inner river corridor
             context.beginPath();
             context.moveTo(g.p0x, g.p0y);
             context.bezierCurveTo(g.p1x, g.p1y, g.p2x, g.p2y, g.p3x, g.p3y);
@@ -820,7 +817,6 @@ export function ClientTrafficFlowMap({
           }
         });
 
-        // 2. Hardware Connection Ports (Crisp terminal pins)
         edges.forEach((edge) => {
           const g = geometries.get(edge)!;
           const related =
@@ -840,13 +836,11 @@ export function ClientTrafficFlowMap({
               ? "#64748b"
               : "#94a3b8";
 
-          // Top pin
           context.beginPath();
           context.arc(g.p0x, g.p0y, 2.5, 0, Math.PI * 2);
           context.fillStyle = rgba(pinColor, pinAlpha);
           context.fill();
 
-          // Bottom pin
           context.beginPath();
           context.arc(g.p3x, g.p3y, 2.5, 0, Math.PI * 2);
           context.fillStyle = rgba(pinColor, pinAlpha);
@@ -865,7 +859,6 @@ export function ClientTrafficFlowMap({
           }
         });
 
-        // 3. UniFi Stardust Particle Swarm (Dense Micro-Particles)
         const aquaDots: { x: number; y: number; r: number; a: number }[] = [];
         const purpleDots: { x: number; y: number; r: number; a: number }[] = [];
         const whiteDots: { x: number; y: number; r: number; a: number }[] = [];
@@ -890,7 +883,6 @@ export function ClientTrafficFlowMap({
             const streamWidth = computeStreamWidth(traffic, isWan);
             if (streamWidth <= 0) return;
 
-            // Speed formula: steady, smooth, natural drift
             const baseSpeed =
               0.00012 +
               Math.min(1, Math.log10(Math.max(1, traffic / 3000)) / 6) *
@@ -898,10 +890,8 @@ export function ClientTrafficFlowMap({
 
             if (animate) p.update(dt, baseSpeed);
 
-            // Compute curve parameter s along the path
             const s = p.direction === "down" ? p.t : 1 - p.t;
 
-            // Smooth fade in near source port, fade out near destination port
             const edgeFade = Math.min(
               1,
               Math.min(p.t / 0.08, (1 - p.t) / 0.08),
@@ -909,7 +899,6 @@ export function ClientTrafficFlowMap({
             const totalAlpha = p.alpha * edgeFade * (related ? 1.0 : 0.15);
             if (totalAlpha <= 0.02) return;
 
-            // Point along the curve + lateral stardust offset
             const evalPt = evalCurve(g, s);
             const offset = p.lateralRatio * (streamWidth / 2);
             const px = evalPt.x + offset * evalPt.nx;
@@ -930,7 +919,6 @@ export function ClientTrafficFlowMap({
           });
         });
 
-        // Batch render all aqua stardust
         if (aquaDots.length > 0) {
           context.fillStyle = dark ? "#38bdf8" : "#0284c7";
           aquaDots.forEach((pt) => {
@@ -941,7 +929,6 @@ export function ClientTrafficFlowMap({
           });
         }
 
-        // Batch render all purple stardust
         if (purpleDots.length > 0) {
           context.fillStyle = dark ? "#c084fc" : "#7c3aed";
           purpleDots.forEach((pt) => {
@@ -952,7 +939,6 @@ export function ClientTrafficFlowMap({
           });
         }
 
-        // Batch render all white sparkle stardust
         if (whiteDots.length > 0) {
           context.fillStyle = "#ffffff";
           whiteDots.forEach((pt) => {

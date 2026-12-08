@@ -1,4 +1,3 @@
-//! Independent bounded DPI worker and payload-free, gateway-scoped diagnostics.
 mod accumulation;
 pub mod engine;
 mod ndpi;
@@ -114,17 +113,14 @@ struct EndingWindow {
     expires: Instant,
 }
 
-/// One application matched from sampled packet payloads by classifierd.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SignatureApplicationMatch {
     pub application_id: String,
     pub confidence: f64,
-    /// Independent signatures that matched this application. Older
-    /// classifierd responses omit it and leave the wire default of one.
     pub signature_hits: u32,
 }
 
-fn merge_signature_matches(
+fn merge_overlapping_snapshot_matches(
     signatures: &mut Vec<SignatureApplicationMatch>,
     matches: impl IntoIterator<Item = SignatureApplicationMatch>,
 ) {
@@ -143,9 +139,6 @@ fn merge_signature_matches(
     }
 }
 
-/// Matches the bounded packets of a flow sample against Pro payload
-/// signatures. Implementations must never block the DPI worker: a missing
-/// classifier yields no matches.
 pub trait SignatureMatcher: Send + Sync {
     fn match_sample(
         &self,
@@ -164,8 +157,6 @@ pub trait SignatureMatcher: Send + Sync {
     }
 }
 
-/// Cached sample analysis for one flow: the nDPI result, the payload
-/// signature matches, or both.
 #[derive(Clone)]
 pub struct CachedResult {
     pub gateway: String,
@@ -202,7 +193,6 @@ impl CachedResult {
     }
 }
 
-/// Everything the attribution pipeline needs for one analysed flow.
 #[derive(Clone, Default)]
 pub struct SampleAnalysis {
     pub dpi: Option<DpiResult>,
@@ -231,7 +221,6 @@ struct MinuteStats {
     network_bytes: u64,
     new_flows: u64,
     theoretical_bytes: u64,
-    // Exact bounded histogram of received FlowSample message sizes (0..65536).
     sizes: HashMap<u32, u64>,
 }
 struct Stats {
@@ -298,7 +287,6 @@ impl Stats {
         }
     }
 
-    /// Records a flow observation and returns true when it is a new flow.
     fn record_seen_flow(&mut self, id: String, now: Instant) -> bool {
         let existing = self
             .seen_flows
@@ -315,8 +303,6 @@ impl Stats {
         }
 
         if is_new && self.seen_flows.len() >= SEEN_FLOWS_CAPACITY {
-            // At capacity, reclaim expired entries immediately before rejecting
-            // a new flow instead of waiting for the periodic sweep.
             self.expire_seen_flows(now);
         }
         if is_new && self.seen_flows.len() >= SEEN_FLOWS_CAPACITY {
@@ -530,7 +516,10 @@ impl Stats {
         for result in overlapping {
             combined.expires = combined.expires.min(result.expires);
             policy_ids.extend(result.policy_flow_ids.iter().cloned());
-            merge_signature_matches(&mut combined.signatures, result.signatures.iter().cloned());
+            merge_overlapping_snapshot_matches(
+                &mut combined.signatures,
+                result.signatures.iter().cloned(),
+            );
         }
         combined.policy_flow_ids = policy_ids
             .into_iter()
@@ -546,8 +535,6 @@ impl Stats {
             cached.last_packet_ms,
             now,
         )?;
-        // Preserve the identity/interval of the completion event even when its
-        // classification includes evidence from another observation point.
         combined.key.clone_from(&cached.key);
         combined.last_packet_ms = cached.last_packet_ms;
         Some(combined)
@@ -804,8 +791,6 @@ impl SamplingService {
                         if now >= stats.next_cleanup {
                             stats.cleanup_if_due(now);
                         } else {
-                            // Expire ready ending windows from the local interval index
-                            // without walking the full ending cache on every batch.
                             stats.expire_endings(now);
                         }
                         let (deadlines, mut refresh_identities, rebuild_all) =
@@ -897,8 +882,6 @@ impl SamplingService {
                             front.2.key.as_ref().expect("validated sample"),
                         );
                         if pending_sig_ids.contains(&sample_key) {
-                            // Restore the accumulated packets before processing the next
-                            // sample of this flow so the match sees both batches.
                             break;
                         }
                         let (gateway_id, boot_id, sample) =
@@ -1113,7 +1096,7 @@ impl SamplingService {
                                 accumulations.store(item.accumulation_key, item.sample);
                             }
                             if let Some(entry) = flows.get_mut(&item.id) {
-                                merge_signature_matches(&mut entry.signatures, matches);
+                                merge_overlapping_snapshot_matches(&mut entry.signatures, matches);
                                 record_flow_completion(
                                     &item.id,
                                     entry,
@@ -1245,7 +1228,6 @@ impl SamplingService {
             .map(|f| f.upload_bytes.saturating_add(f.download_bytes))
             .sum::<u64>();
     }
-    // Ratios and bandwidth are deliberately approximate floating-point metrics.
     #[allow(clippy::cast_precision_loss)]
     pub fn diagnostics(&self) -> Value {
         let mut stats = self

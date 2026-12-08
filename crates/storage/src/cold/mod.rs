@@ -55,7 +55,6 @@ impl BloomFilter {
                 bits: Vec::new(),
             };
         }
-        // ~16 bits per entry (min 64 bytes) with k=10 yields <0.05% false positives.
         let byte_len = (hashes.len().saturating_mul(2)).clamp(64, 256 * 1024);
         let bit_len = (byte_len * 8) as u64;
         let k = 10u32;

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Deterministic, payload-free synthetic traffic dataset for benchmark preflight."""
 import argparse, csv, hashlib, json, os, resource, time
 from pathlib import Path
 
@@ -16,7 +15,6 @@ def main():
     with a.output.open('w', newline='') as f:
         w=csv.writer(f, lineterminator='\n'); w.writerow(['session_id','device','ip_version','protocol','shape','first_ms','last_ms','packets','bytes','late_evidence','duplicate_batch','out_of_order'])
         for i in range(a.sessions):
-            # Counter-based PRNG keeps generation stable independent of Python's RNG version.
             x=(i*1103515245+a.seed*12345)&0x7fffffff
             row=[f's{i:08x}',f'device-{i%a.devices:02d}',6 if x%5==0 else 4,
                  [6,17,17,6][x%4],['tcp-long','udp','quic','tls'][x%4],

@@ -64,8 +64,6 @@ ip netns exec "${namespace}" ip link set "${peer}" up
 "${agent}" --interface "${interface}" >"${output_file}" 2>&1 &
 agent_pid=$!
 
-# Previous tests may leave map IDs visible briefly during kernel cleanup.
-# Wait for this agent to create its maps and attach before choosing an ID.
 wait_for_hooks
 
 map_id=

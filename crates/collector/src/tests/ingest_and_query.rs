@@ -212,7 +212,6 @@ async fn late_start_classifier_recovers_and_switches_to_ready() {
     let temp = tempfile::tempdir().unwrap();
     let socket_path = temp.path().join("classifier.sock");
 
-    // 1. Collector connects to socket before classifier exists
     let classifier = crate::classifier::ClassifierHandle::connect(socket_path.clone()).unwrap();
     let state = CollectorState::with_storage(
         ENROLLMENT_TOKEN,
@@ -220,7 +219,6 @@ async fn late_start_classifier_recovers_and_switches_to_ready() {
         classifier.clone(),
     )
     .unwrap();
-    // 2. Health fails and diagnostics shows unavailable
     assert!(classifier.health().is_err());
     let router = internal_router(state);
     let diagnostics = router
@@ -239,7 +237,6 @@ async fn late_start_classifier_recovers_and_switches_to_ready() {
         "unavailable"
     );
 
-    // 3. Late start: Classifier UnixListener binds socket
     let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
     let server_handle = std::thread::spawn(move || {
         while let Ok((stream, _)) = listener.accept() {
@@ -303,10 +300,8 @@ async fn late_start_classifier_recovers_and_switches_to_ready() {
         }
     });
 
-    // Wait until probe backoff passes (initial delay is 1s)
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
 
-    // 4. Probing classifier now succeeds and transitions to ready
     assert!(classifier.health().is_ok());
 
     let diagnostics = router
@@ -412,7 +407,6 @@ async fn overview_summary_uses_counts_and_sse_reconnects_restore_history() {
         );
         let next = stream.next().await.unwrap().unwrap();
         let text = String::from_utf8_lossy(&next);
-        // Updates may first announce gateway/device events. Find the snapshot.
         let mut text = text.into_owned();
         while !text.contains("event: snapshot") {
             text = String::from_utf8_lossy(&stream.next().await.unwrap().unwrap()).into_owned();
@@ -554,7 +548,6 @@ async fn client_queries_expose_last_traffic_seen_separately_from_discovery() {
 async fn update_client_info_modifies_display_name_and_device_type() {
     let router = internal_router(query_state());
 
-    // 1. Update client 1 name and device_type
     let update_req = router
         .clone()
         .oneshot(
@@ -583,7 +576,6 @@ async fn update_client_info_modifies_display_name_and_device_type() {
         "laptop"
     );
 
-    // 2. Verify GET /internal/clients/1 reflects the changes
     let get_req = router
         .clone()
         .oneshot(
@@ -603,7 +595,6 @@ async fn update_client_info_modifies_display_name_and_device_type() {
         "laptop"
     );
 
-    // 3. Clear display_name with null or empty string, fallback to hostname
     let clear_name_req = router
         .clone()
         .oneshot(
@@ -630,7 +621,6 @@ async fn update_client_info_modifies_display_name_and_device_type() {
     .unwrap();
     assert_eq!(clear_json["data"]["client"]["name"], "laptop");
 
-    // 4. Non-existent client returns 404
     let not_found_req = router
         .oneshot(
             Request::builder()
@@ -705,7 +695,6 @@ async fn client_device_type_override_is_used_by_queries_and_null_restores_auto()
             assert_eq!(client["name"], "laptop");
         }
 
-        // A later automatic result is retained underneath the manual selection.
         state
             .lock()
             .storage
@@ -964,7 +953,7 @@ async fn pt_correlation_within_30_minutes_succeeds() {
     let state = query_state();
     let gateway_id = state.lock().gateway.as_ref().unwrap().gateway_id.clone();
     let tracker_time = 1_700_000_002_000;
-    let peer_time = tracker_time + 20 * 60 * 1000; // 20 minutes later
+    let peer_time = tracker_time + 20 * 60 * 1000;
     let batch = TelemetryBatch {
         gateway_id,
         boot_id: "boot-query".to_owned(),
@@ -1051,7 +1040,7 @@ async fn pt_correlation_beyond_30_minutes_fails() {
     let state = query_state();
     let gateway_id = state.lock().gateway.as_ref().unwrap().gateway_id.clone();
     let tracker_time = 1_700_000_002_000;
-    let peer_time = tracker_time + 120 * 60 * 1000; // 2 hours later
+    let peer_time = tracker_time + 120 * 60 * 1000;
     let batch = TelemetryBatch {
         gateway_id,
         boot_id: "boot-query".to_owned(),
@@ -1554,7 +1543,7 @@ async fn summary_page_cache_is_invalidated_after_accepted_file_ingest() {
 }
 
 #[tokio::test]
-async fn late_dpi_domain_reclassification_invalidates_cached_summary_pages() {
+async fn late_dpi_domain_reclassification_updates_domain_query_results() {
     let state = query_state();
     let router = internal_router(state.clone());
     let request = || {
@@ -1566,7 +1555,6 @@ async fn late_dpi_domain_reclassification_invalidates_cached_summary_pages() {
     let before = parse_json(router.clone().oneshot(request()).await.unwrap()).await;
     let previous_domain = before["data"][0]["domain"].as_str().unwrap();
     assert_ne!(previous_domain, "www.youtube.com");
-    let generation = state.summary_pages.generation();
     let gateway_id: String = state
         .lock()
         .storage
@@ -1597,9 +1585,8 @@ async fn late_dpi_domain_reclassification_invalidates_cached_summary_pages() {
         }),
     );
     let processing = state.processing.lock().unwrap();
-    process_sample(&state.inner, &sample, &processing, &state.summary_pages).unwrap();
+    process_sample(&state.inner, &sample, &processing).unwrap();
     drop(processing);
-    assert_eq!(state.summary_pages.generation(), generation + 1);
 
     let after = parse_json(router.oneshot(request()).await.unwrap()).await;
     assert_eq!(after["pagination"]["total"], 1);

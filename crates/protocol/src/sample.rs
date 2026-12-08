@@ -10,7 +10,6 @@ use crate::{
 /// Default capture budget, shared by future Agent and Collector configuration.
 pub const DEFAULT_SAMPLE_BYTES_PER_FLOW: u32 = 4096;
 pub const DEFAULT_SAMPLE_PACKETS_PER_DIRECTION: u32 = 4;
-pub const DEFAULT_SAMPLE_BYTES_PER_PACKET: u32 = 1024;
 /// Hard protocol ceilings; deployment configuration may impose lower limits.
 pub const MAX_SAMPLE_BYTES_PER_FLOW: u32 = 65536;
 pub const MAX_SAMPLE_PACKETS_PER_DIRECTION: usize = 32;

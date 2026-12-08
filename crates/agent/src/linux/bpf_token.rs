@@ -101,8 +101,6 @@ mod tests {
 
     #[test]
     fn existing_directory_reaches_token_creation() {
-        // A regular directory can be opened but cannot supply a BPF token.
-        // This works on kernels without token support and catches O_RDWR/EISDIR.
         let directory = tempfile::tempdir().unwrap();
         let error = BpfToken::at(Some(directory.path().to_owned()))
             .err()
@@ -112,7 +110,6 @@ mod tests {
 
     #[test]
     fn standalone_maps_pass_both_token_fd_and_flag() {
-        // Only checks construction of options; no BPF syscall with this FD.
         let token = BpfToken(tempfile::tempfile().unwrap().into());
         let options = token.map_options();
         assert_eq!(
@@ -130,7 +127,6 @@ mod tests {
     fn delegated_load_sets_attach_types_for_every_tail_call_stage() {
         let mut object = MaybeUninit::uninit();
         let mut skeleton = FlowSkelBuilder::default().open(&mut object).unwrap();
-        // Ordinary builds must retain the legacy attach type for old kernels.
         for program in skeleton.open_object().progs() {
             assert_eq!(
                 unsafe {

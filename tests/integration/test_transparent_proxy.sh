@@ -1,15 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Automated integration test for Transparent Proxy monitoring and tuple recovery:
-# - IPv4 TCP REDIRECT
-# - IPv4 UDP REDIRECT
-# - IPv6 TCP REDIRECT
-# - IPv6 UDP REDIRECT
-# - Proxy reply traffic retention (not discarded as RouterLocal)
-# - Cross-hook deduplication (no double counting)
-# - Short connection and burst capture
-
 if [[ ${EUID} -ne 0 ]]; then
   echo "test_transparent_proxy.sh must run as root" >&2
   exit 1
@@ -56,7 +47,6 @@ ip netns add "${ns_client}"
 ip link add "${veth_host}" type veth peer name "${veth_peer}"
 ip link set "${veth_peer}" netns "${ns_client}"
 
-# Assign IPv4 and IPv6 addresses
 ip addr add 192.0.2.1/24 dev "${veth_host}"
 ip addr add fd00:2::1/64 dev "${veth_host}"
 ip link set "${veth_host}" up
@@ -73,9 +63,6 @@ sysctl -q -w net.ipv4.ip_forward=1
 sysctl -q -w net.ipv6.conf.all.forwarding=1
 
 echo "=== 2. Configuring nftables REDIRECT Rules on Host ==="
-# Ports:
-# IPv4 TCP: 7890, IPv4 UDP: 7891
-# IPv6 TCP: 7892, IPv6 UDP: 7893
 nft delete table inet nqm_tproxy_test 2>/dev/null || true
 nft add table inet nqm_tproxy_test
 nft 'add chain inet nqm_tproxy_test prerouting { type nat hook prerouting priority dstnat; policy accept; }'
@@ -135,12 +122,10 @@ grep -Eq "attached (tcx|netlink) ingress and egress hooks" "${agent_log}"
 
 echo "=== 5. Running Transparent Proxy Traffic Workloads ==="
 
-# 5.1 IPv4 TCP REDIRECT
 echo "Testing IPv4 TCP REDIRECT..."
 ip netns exec "${ns_client}" python3 tests/integration/test_transparent_proxy_workload.py client \
   --protocol tcp --host 203.0.113.88 --port 443 --count 5 --payload-size 128
 
-# Wait for conntrack and flow poll
 for _ in $(seq 1 60); do
   if grep -Fq "client=192.0.2.10" "${agent_log}" && grep -Fq "remote=203.0.113.88:443" "${agent_log}"; then
     break
@@ -149,11 +134,9 @@ for _ in $(seq 1 60); do
 done
 grep -Fq "client=192.0.2.10" "${agent_log}"
 grep -Fq "remote=203.0.113.88:443" "${agent_log}"
-# Assert proxy reply is not marked as RouterLocal
 ! grep -Fq "client=192.0.2.1 remote=192.0.2.10.*direction=router_local" "${agent_log}"
 echo "IPv4 TCP REDIRECT passed."
 
-# 5.2 IPv4 UDP REDIRECT
 echo "Testing IPv4 UDP REDIRECT..."
 ip netns exec "${ns_client}" python3 tests/integration/test_transparent_proxy_workload.py client \
   --protocol udp --host 203.0.113.88 --port 443 --count 5 --payload-size 128
@@ -168,7 +151,6 @@ grep -Fq "protocol=17 client=192.0.2.10" "${agent_log}"
 grep -Fq "remote=203.0.113.88:443" "${agent_log}"
 echo "IPv4 UDP REDIRECT passed."
 
-# 5.3 IPv6 TCP REDIRECT
 echo "Testing IPv6 TCP REDIRECT..."
 ip netns exec "${ns_client}" python3 tests/integration/test_transparent_proxy_workload.py client \
   --protocol tcp --host 2001:db8::88 --port 443 --count 5 --payload-size 128
@@ -183,7 +165,6 @@ grep -Fq "client=fd00:2::10" "${agent_log}"
 grep -Fq "remote=2001:db8::88:443" "${agent_log}"
 echo "IPv6 TCP REDIRECT passed."
 
-# 5.4 IPv6 UDP REDIRECT
 echo "Testing IPv6 UDP REDIRECT..."
 ip netns exec "${ns_client}" python3 tests/integration/test_transparent_proxy_workload.py client \
   --protocol udp --host 2001:db8::88 --port 443 --count 5 --payload-size 128
@@ -198,7 +179,6 @@ grep -Fq "protocol=17 client=fd00:2::10" "${agent_log}"
 grep -Fq "remote=2001:db8::88:443" "${agent_log}"
 echo "IPv6 UDP REDIRECT passed."
 
-# 5.5 Short connection burst test (10 rapid connections)
 echo "Testing short connections and conntrack refresh timing..."
 ip netns exec "${ns_client}" python3 tests/integration/test_transparent_proxy_workload.py client \
   --protocol tcp --host 203.0.113.99 --port 443 --count 10 --payload-size 32
@@ -212,7 +192,6 @@ done
 grep -Fq "remote=203.0.113.99:443" "${agent_log}"
 echo "Short connections test passed."
 
-# Shutdown
 kill -TERM "${agent_pid}"
 wait "${agent_pid}"
 agent_pid=""

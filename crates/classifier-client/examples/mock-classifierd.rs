@@ -1,8 +1,3 @@
-//! Deterministic classifierd stand-in for integration and CI tests.
-//!
-//! This is deliberately an example rather than a production binary: it speaks
-//! the public NDJSON socket protocol without shipping any rule material.
-
 use std::{
     collections::BTreeMap,
     env,
@@ -494,7 +489,6 @@ fn community_entitlement() -> ClassifierEntitlement {
     }
 }
 
-/// Deterministic rule statistics mirroring the mock's mini rule tables.
 fn mock_stats(state: &Arc<Mutex<MockState>>) -> RuleStats {
     RuleStats {
         application_count: 3,

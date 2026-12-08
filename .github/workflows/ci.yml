@@ -205,15 +205,10 @@ jobs:
           cargo check --locked -p netqmon-collector --no-default-features
           cargo test --locked -p netqmon-collector --no-default-features --lib
 
-      - name: Check and test default storage
-        run: |
-          cargo check --locked -p netqmon-storage
-          cargo test --locked -p netqmon-storage
-
       - name: Check and test storage
         run: |
           cargo check --locked -p netqmon-storage
-          cargo test --locked -p netqmon-storage --lib --test clickhouse_coexistence --test compatibility --test oracle_equivalence
+          cargo test --locked -p netqmon-storage
 
       - name: Test classifier IPC integration and DNS attribution
         run: cargo test --package netqmon-classifier-client --package netqmon-collector

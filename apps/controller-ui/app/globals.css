@@ -203,7 +203,6 @@
   }
 }
 
-/* Auth Canvas styling for setup/login views */
 html:has(.auth-canvas),
 body:has(.auth-canvas) {
   background-color: #06090e !important;

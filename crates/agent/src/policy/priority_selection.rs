@@ -1,4 +1,3 @@
-//! Pure policy selection for the priority backend; no legacy mark compilation.
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,12 +28,8 @@ pub(crate) struct ApplicationRates {
 #[derive(Debug)]
 pub(crate) struct PrioritySelection {
     pub totals: BTreeMap<String, TotalRates>,
-    /// A class budget exists for the selected client, but packets enter it only
-    /// when an exact, high-confidence Flow verdict names this policy.
     pub application_limits: Vec<ApplicationRates>,
     pub clients: BTreeSet<String>,
-    /// Existing Internet block semantics; address resolution remains a separate
-    /// verified step. A client total itself requires MAC/FDB, not an IP guess.
     pub blocked_macs: BTreeSet<String>,
     pub results: Vec<PolicyResult>,
     pub next_transition_ms: Option<i64>,
@@ -198,12 +193,8 @@ impl PrioritySelection {
                         download_bps: policy.spec.action.download_bps,
                     });
                 } else if application_block {
-                    // The client lease is needed to validate exact FlowCommand
-                    // identities; this does not block the entire client.
                     selection.clients.insert(mac);
                 } else if application_allow {
-                    // Allow is enforced by the exact FlowVerdict path. Retain
-                    // the client's identity lease without removing its limits.
                     selection.clients.insert(mac);
                 } else if block_decided.insert(mac.clone())
                     && policy.spec.action.kind == PolicyActionKind::Block

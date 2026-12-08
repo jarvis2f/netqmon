@@ -113,10 +113,41 @@ struct ActivateRequest<'a> {
     classifier_key_id: Option<&'a str>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum LicensePath {
+    Configured(PathBuf),
+    DefaultWithTempFallback { primary: PathBuf, fallback: PathBuf },
+    FallbackTemp(PathBuf),
+}
+
+impl LicensePath {
+    fn from_env() -> Self {
+        if let Some(configured) = env::var_os("NETQMON_LICENSE_STATE_PATH") {
+            return Self::Configured(PathBuf::from(configured));
+        }
+        if cfg!(test) {
+            return Self::Configured(
+                std::env::temp_dir().join(format!("netqmon-test-license-{}.json", Uuid::new_v4())),
+            );
+        }
+        let primary = PathBuf::from(DEFAULT_IDENTITY_PATH);
+        let fallback = temporary_identity_path();
+        if primary.exists()
+            || primary
+                .parent()
+                .is_none_or(|parent| parent.exists() || fs::create_dir_all(parent).is_ok())
+        {
+            Self::DefaultWithTempFallback { primary, fallback }
+        } else {
+            Self::FallbackTemp(fallback)
+        }
+    }
+}
+
 pub(crate) struct LicenseCoordinator {
     client: reqwest::Client,
     cloud_api_url: String,
-    identity_path: PathBuf,
+    identity_path: Mutex<LicensePath>,
     classifier: ClassifierHandle,
     identity: Mutex<Option<PersistedIdentity>>,
     last_error: Mutex<Option<String>>,
@@ -125,42 +156,34 @@ pub(crate) struct LicenseCoordinator {
 
 impl LicenseCoordinator {
     pub(crate) fn from_env(classifier: ClassifierHandle) -> Self {
-        let identity_path = env::var_os("NETQMON_LICENSE_STATE_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                if cfg!(test) {
-                    std::env::temp_dir()
-                        .join(format!("netqmon-test-license-{}.json", Uuid::new_v4()))
-                } else {
-                    let default_path = PathBuf::from(DEFAULT_IDENTITY_PATH);
-                    if default_path.exists() {
-                        default_path
-                    } else if let Some(parent) = default_path.parent() {
-                        if parent.exists() || fs::create_dir_all(parent).is_ok() {
-                            default_path
-                        } else {
-                            std::env::temp_dir().join("netqmon-license.json")
-                        }
-                    } else {
-                        default_path
-                    }
-                }
-            });
-        Self::new(
+        Self::with_path(
             classifier,
             env::var("NETQMON_CLOUD_API_URL")
                 .unwrap_or_else(|_| DEFAULT_CLOUD_API_URL.into())
                 .trim_end_matches('/')
                 .to_owned(),
-            identity_path,
+            LicensePath::from_env(),
         )
     }
 
+    #[cfg(test)]
     fn new(classifier: ClassifierHandle, cloud_api_url: String, identity_path: PathBuf) -> Self {
+        Self::with_path(
+            classifier,
+            cloud_api_url,
+            LicensePath::Configured(identity_path),
+        )
+    }
+
+    fn with_path(
+        classifier: ClassifierHandle,
+        cloud_api_url: String,
+        identity_path: LicensePath,
+    ) -> Self {
         Self {
             client: reqwest::Client::new(),
             cloud_api_url,
-            identity_path,
+            identity_path: Mutex::new(identity_path),
             classifier,
             identity: Mutex::new(None),
             last_error: Mutex::new(None),
@@ -177,11 +200,43 @@ impl LicenseCoordinator {
         {
             return Ok(());
         }
-        let identity = if self.identity_path.exists() {
-            fs::set_permissions(&self.identity_path, fs::Permissions::from_mode(0o600))
-                .map_err(display)?;
-            serde_json::from_slice(&fs::read(&self.identity_path).map_err(display)?)
-                .map_err(display)?
+        let mut path_state = self
+            .identity_path
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let identity = match path_state.clone() {
+            LicensePath::Configured(path) | LicensePath::FallbackTemp(path) => {
+                self.load_or_create(&path)?
+            }
+            LicensePath::DefaultWithTempFallback { primary, fallback } => {
+                match self.load_or_create(&primary) {
+                    Ok(identity) => identity,
+                    Err(error) => {
+                        tracing::warn!(
+                            path = %primary.display(),
+                            fallback = %fallback.display(),
+                            error,
+                            "default license path unavailable; using temporary directory"
+                        );
+                        let identity = self.load_or_create(&fallback)?;
+                        *path_state = LicensePath::FallbackTemp(fallback);
+                        identity
+                    }
+                }
+            }
+        };
+        drop(path_state);
+        *self.identity.lock().unwrap_or_else(PoisonError::into_inner) = Some(identity);
+        Ok(())
+    }
+
+    fn load_or_create(&self, path: &Path) -> Result<PersistedIdentity, String> {
+        if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            return Err(format!("refusing symlink license path: {}", path.display()));
+        }
+        if path.exists() {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(display)?;
+            serde_json::from_slice(&fs::read(path).map_err(display)?).map_err(display)
         } else {
             let identity = PersistedIdentity {
                 installation_id: Uuid::new_v4(),
@@ -191,11 +246,9 @@ impl LicenseCoordinator {
                 license_status: "unlicensed".into(),
                 lease_valid_until: None,
             };
-            self.persist(&identity)?;
-            identity
-        };
-        *self.identity.lock().unwrap_or_else(PoisonError::into_inner) = Some(identity);
-        Ok(())
+            self.persist_to(path, &identity)?;
+            Ok(identity)
+        }
     }
 
     pub(crate) fn status(&self) -> Result<LicenseStatus, String> {
@@ -433,28 +486,47 @@ impl LicenseCoordinator {
     }
 
     fn persist(&self, identity: &PersistedIdentity) -> Result<(), String> {
-        let parent = self
+        let mut path_state = self
             .identity_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."));
-        if let Err(err) = fs::create_dir_all(parent) {
-            // If default path is not writable (e.g. non-root /var/lib/netqmon), fallback to temp dir
-            if self.identity_path == Path::new(DEFAULT_IDENTITY_PATH) {
-                let fallback = std::env::temp_dir().join("netqmon-license.json");
-                tracing::warn!(
-                    path = %self.identity_path.display(),
-                    fallback = %fallback.display(),
-                    error = %err,
-                    "default license path not writable; falling back to temporary directory"
-                );
-                return Self::persist_to_path(&fallback, identity);
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match path_state.clone() {
+            LicensePath::Configured(path) | LicensePath::FallbackTemp(path) => {
+                self.persist_to(&path, identity)
             }
-            return Err(display(err));
+            LicensePath::DefaultWithTempFallback { primary, fallback } => {
+                match self.persist_to(&primary, identity) {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        tracing::warn!(
+                            path = %primary.display(),
+                            fallback = %fallback.display(),
+                            error,
+                            "default license path not writable; falling back to temporary directory"
+                        );
+                        self.persist_to(&fallback, identity)?;
+                        *path_state = LicensePath::FallbackTemp(fallback);
+                        Ok(())
+                    }
+                }
+            }
         }
-        Self::persist_to_path(&self.identity_path, identity)
+    }
+
+    fn persist_to(&self, path: &Path, identity: &PersistedIdentity) -> Result<(), String> {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(display)?;
+        Self::persist_to_path(path, identity)
     }
 
     fn persist_to_path(target_path: &Path, identity: &PersistedIdentity) -> Result<(), String> {
+        if fs::symlink_metadata(target_path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            return Err(format!(
+                "refusing symlink license path: {}",
+                target_path.display()
+            ));
+        }
         let temporary = target_path.with_extension(format!("tmp-{}", Uuid::new_v4()));
         let mut file = fs::OpenOptions::new()
             .create(true)
@@ -469,6 +541,10 @@ impl LicenseCoordinator {
         fs::rename(&temporary, target_path).map_err(display)?;
         fs::set_permissions(target_path, fs::Permissions::from_mode(0o600)).map_err(display)
     }
+}
+
+fn temporary_identity_path() -> PathBuf {
+    std::env::temp_dir().join("netqmon-license.json")
 }
 
 pub(crate) fn spawn(coordinator: Arc<LicenseCoordinator>) {
@@ -598,6 +674,70 @@ mod tests {
         assert_eq!(reloaded.status().unwrap().installation_id, first);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn explicit_license_path_errors_instead_of_using_fallback() {
+        let coordinator = LicenseCoordinator::new(
+            ClassifierHandle::test_default(),
+            "http://127.0.0.1:1".into(),
+            PathBuf::from("/dev/null/license.json"),
+        );
+        let error = coordinator.ensure_identity().unwrap_err();
+        assert!(!error.is_empty());
+        assert!(!temporary_identity_path().exists() || error.contains("/dev/null"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_license_path_is_rejected_before_permission_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target.json");
+        fs::write(&target, b"not an identity").unwrap();
+        let link = directory.path().join("license.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let coordinator = LicenseCoordinator::new(
+            ClassifierHandle::test_default(),
+            "http://127.0.0.1:1".into(),
+            link,
+        );
+        let error = coordinator.ensure_identity().unwrap_err();
+        assert!(error.contains("symlink"));
+        assert_eq!(fs::read(&target).unwrap(), b"not an identity");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_path_falls_back_to_temp_when_unwritable_and_reloads_stable_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let fallback = directory.path().join("fallback-license.json");
+        let primary = PathBuf::from("/dev/null/license.json");
+        let coordinator = LicenseCoordinator::with_path(
+            ClassifierHandle::test_default(),
+            "http://127.0.0.1:1".into(),
+            LicensePath::DefaultWithTempFallback {
+                primary: primary.clone(),
+                fallback: fallback.clone(),
+            },
+        );
+        coordinator.ensure_identity().unwrap();
+        let first = coordinator.status().unwrap().installation_id;
+        assert_eq!(
+            *coordinator.identity_path.lock().unwrap(),
+            LicensePath::FallbackTemp(fallback.clone())
+        );
+        assert_eq!(
+            fs::metadata(&fallback).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let restarted = LicenseCoordinator::with_path(
+            ClassifierHandle::test_default(),
+            "http://127.0.0.1:1".into(),
+            LicensePath::DefaultWithTempFallback { primary, fallback },
+        );
+        assert_eq!(restarted.status().unwrap().installation_id, first);
+    }
+
     #[tokio::test]
     async fn check_and_activate_report_classifier_identity_and_forward_sealed_rule_key() {
         use axum::{Json, Router, routing::post};
@@ -668,7 +808,6 @@ mod tests {
         assert_eq!(status.edition, "pro");
         assert_eq!(status.license_status, "active");
 
-        // Verify License Key is NEVER persisted to disk, only device credential
         let saved_json = fs::read_to_string(&path).unwrap();
         assert!(
             !saved_json.contains("test-key"),
@@ -753,12 +892,10 @@ mod tests {
             path,
         );
 
-        // 1. Activate Pro successfully
         let status = coordinator.activate("valid-key").await.unwrap();
         assert_eq!(status.edition, "pro");
         assert_eq!(status.license_status, "active");
 
-        // 2. Cloud now returns 403 (revoked / disabled)
         status_code.store(403, Ordering::SeqCst);
         let check_result = coordinator.check().await;
         assert!(check_result.is_err());
@@ -771,7 +908,6 @@ mod tests {
         assert!(error.contains("license_revoked"));
         assert!(error.contains("contact_support"));
 
-        // 3. Status must immediately downgrade to Community with revoked status
         let current_status = coordinator.status().unwrap();
         assert_eq!(current_status.edition, "community");
         assert_eq!(current_status.license_status, "revoked");
@@ -811,7 +947,6 @@ mod tests {
         let path = directory.path().join("license.json");
         let classifier = ClassifierHandle::test_default();
 
-        // Seed an existing Pro identity whose last success was 1 hour ago (< 24h grace)
         let now_ts = now();
         let initial_identity = PersistedIdentity {
             installation_id: Uuid::new_v4(),
@@ -822,7 +957,6 @@ mod tests {
             lease_valid_until: Some(now_ts + 86400),
         };
         fs::write(&path, serde_json::to_vec(&initial_identity).unwrap()).unwrap();
-        // Also prime the classifier mock state with Pro
         classifier
             .apply_entitlement(EntitlementLease {
                 edition: "pro".into(),
@@ -841,7 +975,6 @@ mod tests {
             path.clone(),
         );
 
-        // Check fails due to 500 error, but < 24h grace retains Pro lease
         let err = coordinator.check().await.unwrap_err();
         assert!(err.contains("Cloud device check failed (HTTP 500"));
         assert!(err.contains("gateway timeout"));
@@ -849,12 +982,10 @@ mod tests {
         assert_eq!(status.edition, "pro");
         assert_eq!(status.license_status, "active");
 
-        // Now set last_success_at to 25 hours ago (> 24h grace)
         let mut expired_identity = initial_identity;
         expired_identity.last_success_at = Some(now_ts - 25 * 3600);
         coordinator.save_identity(expired_identity).unwrap();
 
-        // Check fails again, now triggering Community downgrade
         let err = coordinator.check().await.unwrap_err();
         assert!(err.contains("Cloud device check failed (HTTP 500"));
         assert!(err.contains("gateway timeout"));
@@ -908,7 +1039,6 @@ mod tests {
             path,
         ));
 
-        // Spawn 10 concurrent check tasks
         let mut handles = Vec::new();
         for _ in 0..10 {
             let coord = Arc::clone(&coordinator);

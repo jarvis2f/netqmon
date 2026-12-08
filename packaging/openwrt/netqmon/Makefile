@@ -107,7 +107,6 @@ define Package/netqmon-agent-priority/install
 endef
 
 define Build/Compile
-	# precompiled binary
 endef
 
 define Package/netqmon-agent/install

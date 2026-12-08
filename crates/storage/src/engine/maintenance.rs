@@ -1,7 +1,5 @@
 use super::*;
 
-// Correlate INFO phase records with external cgroup sampling. Example on pve-dev:
-// while :; do printf '%s ' "$(date +%s.%N)"; cat /sys/fs/cgroup/<controller>/memory.current; cat /sys/fs/cgroup/<controller>/memory.stat; sleep 0.05; done
 static MAINTENANCE_TICK_ID: AtomicU64 = AtomicU64::new(1);
 
 impl TrafficEngine {
@@ -62,6 +60,12 @@ impl TrafficEngine {
             self.retention_continuation_policy = Some(policy_days);
         } else if result.is_ok() {
             self.retention_continuation_policy = None;
+        }
+        if result.is_ok() {
+            let pending = std::mem::take(&mut self.pending_app_client_observations);
+            self.merge_app_client_cache(pending);
+        } else {
+            self.pending_app_client_observations.clear();
         }
         result
     }
@@ -126,9 +130,6 @@ impl TrafficEngine {
             .transpose()
             .map_err(before_publication)?
             .flatten();
-        // Commit point for session retention shrink: publish the sessions
-        // manifest (and advance `sessions_retained_from_ms`) before evicting
-        // projection sessions and publishing the traffic checkpoint.
         let stage_started = Instant::now();
         let archived_candidates = match self.maintain_session_archive(
             now_ms,
@@ -174,6 +175,7 @@ impl TrafficEngine {
             self.pending_retention_session_recovery = true;
             post_commit(error)
         })?;
+        debug_assert!(post_session_retained_from_ms >= pre_session_retained_from_ms);
         let mut committed = post_session_retained_from_ms > pre_session_retained_from_ms;
         let archived_set: HashSet<FlowSessionKey> = archived_candidates.iter().copied().collect();
         let hot_evict_enabled = self.hot_session_evict_enabled();
@@ -197,7 +199,10 @@ impl TrafficEngine {
                 projection.has_archived_sessions = true;
             }
             let evicted = !doomed.is_empty();
-            projection.evict_sessions(&self.ingest, doomed, &archived_set, backup.as_mut());
+            let cold_app_clients =
+                projection.evict_sessions(&self.ingest, doomed, &archived_set, backup.as_mut());
+            self.pending_app_client_observations
+                .extend(cold_app_clients);
             if flow_sessions_days != 0 {
                 let cutoff = now_ms.saturating_sub(u64::from(flow_sessions_days) * 86_400_000);
                 projection.prune_summaries_before(&self.ingest, cutoff);
@@ -207,50 +212,8 @@ impl TrafficEngine {
                 .refresh_app_classification(&self.ingest, self.session_archive.as_ref())
                 .map_err(|error| wrap_err(committed, error))?;
             tracing::info!(target: "netqmon::maintenance", tick_id, stage = "app_classification_refresh", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = 0u64, output_rows = 0u64, estimated_bytes = 0u64, executed = true, "maintenance stage complete");
-            let mut referenced_policy_flows = HashSet::new();
-            for session in projection.sessions.values() {
-                if let Some(policy) = session.fact.policy_flow {
-                    referenced_policy_flows.insert(policy.flow_id.0);
-                }
-            }
-            // A pinned archive generation can still resolve dictionary IDs, so
-            // defer tombstoning until every generation is unpinned.
-            let mut contrib_unpinned = false;
-            self.contrib_archive
-                .store()
-                .with_unpinned_generations(|_| {
-                    contrib_unpinned = true;
-                    Ok(())
-                })
+            self.prune_unpinned_policy_flows(&projection)
                 .map_err(|error| wrap_err(committed, error))?;
-            let mut session_unpinned = self.session_archive.is_none();
-            if let Some(archive) = self.session_archive.as_ref() {
-                archive
-                    .store()
-                    .with_unpinned_generations(|_| {
-                        session_unpinned = true;
-                        Ok(())
-                    })
-                    .map_err(|error| wrap_err(committed, error))?;
-            }
-            if contrib_unpinned && session_unpinned {
-                {
-                    let mut mark = |refs: &ColdDictRefs| {
-                        referenced_policy_flows.extend(refs.policy_flow_ids.iter().copied());
-                    };
-                    self.contrib_archive
-                        .visit_dict_refs(&mut mark)
-                        .map_err(|error| wrap_err(committed, error))?;
-                    if let Some(archive) = self.session_archive.as_ref() {
-                        archive
-                            .visit_dict_refs(&mut mark)
-                            .map_err(|error| wrap_err(committed, error))?;
-                    }
-                }
-                self.ingest
-                    .prune_policy_flows(|id| referenced_policy_flows.contains(&id))
-                    .map_err(|error| wrap_err(committed, error))?;
-            }
             let hot_evict_keys: HashSet<FlowSessionKey> = if hot_evict_enabled {
                 archived_candidates
                     .into_iter()
@@ -260,8 +223,6 @@ impl TrafficEngine {
                 HashSet::new()
             };
             let hot_evicted = !hot_evict_keys.is_empty();
-            // Minute insights retain a bounded 24-hour hot window; older trends
-            // require the P2-3 cold tier.
             let insight_evicted = projection
                 .insights
                 .evict_before((now_ms as i64).saturating_sub(24 * 60 * 60 * 1_000))
@@ -274,16 +235,12 @@ impl TrafficEngine {
                 .pin_for_query()
                 .map_err(|e| wrap_err(committed, e))?
                 .is_some_and(|snap| layout.day_from() > snap.manifest.state.retained_from_ms);
-            // Policy-flow removals are made durable by the dictionary tombstone
-            // sidecar, so eviction alone no longer needs a full journal rotation.
             #[cfg(any(test, feature = "test-support"))]
             let force_rotate = std::mem::take(&mut self.test_force_rotate_once);
             #[cfg(not(any(test, feature = "test-support")))]
             let force_rotate = false;
             let rotate_needed =
                 self.pending_retention_rotate || self.ingest.needs_rotation() || force_rotate;
-            // A failed rotation leaves the old segment writable. Checkpoint any
-            // newly acknowledged tail before retrying with the current layout.
             let checkpoint_needed = self.pending_retention_checkpoint
                 || self.ingest.needs_rotation()
                 || evicted
@@ -296,8 +253,25 @@ impl TrafficEngine {
                     && self.ingest.acknowledged_through()
                         > Self::checkpoint_through(&self.archive)
                             .map_err(|error| wrap_err(committed, error))?);
-
-            if checkpoint_needed {
+            let urgency = projection_checkpoint_urgency(
+                checkpoint_needed,
+                projection_checkpoint_interval_ms(),
+                self.last_projection_checkpoint_ms,
+                now_ms,
+                committed
+                    || layout != current
+                    || rotate_needed
+                    || self.pending_retention_checkpoint
+                    || self.pending_retention_rotate,
+            );
+            if urgency == CheckpointUrgency::DeferredByInterval {
+                tracing::debug!(
+                    target: "netqmon::maintenance",
+                    tick_id,
+                    "projection checkpoint deferred by interval"
+                );
+            }
+            if urgency == CheckpointUrgency::Immediate {
                 let stage_started = Instant::now();
                 let pre_checkpoint = self
                     .archive
@@ -331,15 +305,14 @@ impl TrafficEngine {
                     projection.prune_contributions(layout.day_from(), effective_cool_before);
                     projection.uncheckpointed_session_recalls = false;
                 }
-                self.pending_admission_checkpoint = None;
+                self.apply_published_retention_checkpoint(
+                    &mut projection,
+                    layout,
+                    &hot_evict_keys,
+                    now_ms,
+                    rotate_needed,
+                );
                 committed = true;
-                self.pending_retention_checkpoint = false;
-                projection.traffic.layout = layout;
-                projection.traffic.unload_archive();
-                for key in &hot_evict_keys {
-                    projection.evict_hot_session_to_cold(*key);
-                }
-                self.pending_retention_rotate |= rotate_needed;
                 publication.map_err(post_commit)?;
                 tracing::info!(target: "netqmon::maintenance", tick_id, stage = "projection_checkpoint_write", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = 0u64, output_rows = 0u64, estimated_bytes = disk_estimate, executed = true, "maintenance stage complete");
             }
@@ -380,6 +353,57 @@ impl TrafficEngine {
         step_result
     }
 
+    fn apply_published_retention_checkpoint(
+        &mut self,
+        projection: &mut Projection,
+        layout: TierLayout,
+        hot_evict_keys: &HashSet<FlowSessionKey>,
+        now_ms: u64,
+        rotate_needed: bool,
+    ) {
+        debug_assert!(self.pending_admission_checkpoint.is_some());
+        self.pending_admission_checkpoint = None;
+        self.pending_retention_checkpoint = false;
+        self.last_projection_checkpoint_ms = Some(now_ms);
+        projection.traffic.layout = layout;
+        projection.traffic.unload_archive();
+        for key in hot_evict_keys {
+            if let Some(session) = projection.sessions.get(key)
+                && let Some(entry) = Projection::cached_app_client_entry(session)
+            {
+                self.pending_app_client_observations.push(entry);
+            }
+            projection.evict_hot_session_to_cold(*key);
+        }
+        self.pending_retention_rotate |= rotate_needed;
+    }
+
+    fn prune_unpinned_policy_flows(&mut self, projection: &Projection) -> io::Result<()> {
+        let mut referenced_policy_flows = HashSet::new();
+        for session in projection.sessions.values() {
+            if let Some(policy) = session.fact.policy_flow {
+                referenced_policy_flows.insert(policy.flow_id.0);
+            }
+        }
+        let mut mark = |refs: &ColdDictRefs| {
+            referenced_policy_flows.extend(refs.policy_flow_ids.iter().copied());
+        };
+        self.contrib_archive.visit_dict_refs(&mut mark)?;
+        if let Some(archive) = self.session_archive.as_ref() {
+            archive.visit_dict_refs(&mut mark)?;
+        }
+        Self::with_unpinned_archives(
+            &self.archive,
+            &self.contrib_archive,
+            self.session_archive.as_ref(),
+            || {
+                self.ingest
+                    .prune_policy_flows(|id| referenced_policy_flows.contains(&id))?;
+                Ok(())
+            },
+        )
+    }
+
     pub(super) fn maintain_session_archive(
         &mut self,
         now_ms: u64,
@@ -395,8 +419,6 @@ impl TrafficEngine {
         );
         if let Err(error) = &result {
             if error.kind() != ErrorKind::StorageFull || error.raw_os_error().is_some() {
-                // Interrupted I/O can leave unreferenced sealed files. Clear
-                // those before a retry with a different eligible session set.
                 match SessionArchive::open(self.ingest.directory()) {
                     Ok((archive, manifest)) => {
                         self.sessions_retained_from_ms = Some(
@@ -456,7 +478,6 @@ impl TrafficEngine {
                 continue;
             };
             let last_seen = last_seen_sort_value(session.fact.last_seen_at_ms);
-            // Only unended sessions are in the active policy-flow index.
             if session.fact.ended_at_ms.is_none() || last_seen < state.sessions_retained_from_ms {
                 continue;
             }
@@ -502,8 +523,6 @@ impl TrafficEngine {
         };
         reservation.reserve(recall_bytes)?;
 
-        // Replay needs the old cold row until the hot recall is checkpointed.
-        // Defer that checkpoint until the replacement has cleared admission.
         let mut checkpoint_recalls = || {
             if recalls {
                 let projection = self.projection.as_mut().expect("validated projection");
@@ -554,21 +573,85 @@ impl TrafficEngine {
             .compact_with(|bytes| reservation.reserve(bytes))
     }
 
-    /// Merges the multi-part / COW-delta session partitions of one hour.
+    /// Merge bounded contribution-archive partitions. This archive is read
+    /// during late reattribution and session reclassification; leaving it at
+    /// one part per ingest hour makes lookups reopen hundreds of Parquet files.
     ///
-    /// Session admission writes a new Parquet part for the current hour each
-    /// time it archives a batch, so without this pass an hour accumulates
-    /// dozens of parts and long-window session queries eventually exceed the
-    /// part budget. One hour bucket is merged per call; maintenance runs it
-    /// every tick so the archive stays near one part per hour.
+    /// # Errors
+    ///
+    /// Returns `WouldBlock` while a generation is pinned, or an archive error.
+    pub fn compact_contrib(&mut self) -> io::Result<bool> {
+        self.contrib_archive.compact()
+    }
+
+    /// Merges the multi-part / COW-delta session partitions of one hour.
     ///
     /// # Errors
     ///
     /// Returns `WouldBlock` while a generation is pinned, or an archive error.
     pub fn compact_sessions(&mut self) -> io::Result<bool> {
-        match &self.session_archive {
+        let changed = match &self.session_archive {
             Some(archive) => archive.compact(),
             None => Ok(false),
+        }?;
+        if changed {
+            self.merge_app_client_cache(Vec::new());
         }
+        Ok(changed)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CheckpointUrgency {
+    NotNeeded,
+    DeferredByInterval,
+    Immediate,
+}
+
+fn projection_checkpoint_urgency(
+    checkpoint_needed: bool,
+    interval_ms: u64,
+    last_checkpoint_ms: Option<u64>,
+    now_ms: u64,
+    must_checkpoint_immediately: bool,
+) -> CheckpointUrgency {
+    if !checkpoint_needed {
+        return CheckpointUrgency::NotNeeded;
+    }
+    let interval_elapsed = interval_ms == 0
+        || last_checkpoint_ms.is_none_or(|last| now_ms.saturating_sub(last) >= interval_ms);
+    if must_checkpoint_immediately || interval_elapsed {
+        CheckpointUrgency::Immediate
+    } else {
+        CheckpointUrgency::DeferredByInterval
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_urgency_defers_within_interval_unless_retention_committed() {
+        assert_eq!(
+            projection_checkpoint_urgency(false, 60_000, Some(10_000), 20_000, false),
+            CheckpointUrgency::NotNeeded
+        );
+        assert_eq!(
+            projection_checkpoint_urgency(true, 60_000, Some(10_000), 20_000, false),
+            CheckpointUrgency::DeferredByInterval
+        );
+        assert_eq!(
+            projection_checkpoint_urgency(true, 60_000, Some(10_000), 20_000, true),
+            CheckpointUrgency::Immediate
+        );
+        assert_eq!(
+            projection_checkpoint_urgency(true, 60_000, Some(10_000), 70_000, false),
+            CheckpointUrgency::Immediate
+        );
+        assert_eq!(
+            projection_checkpoint_urgency(true, 0, Some(10_000), 10_001, false),
+            CheckpointUrgency::Immediate
+        );
     }
 }

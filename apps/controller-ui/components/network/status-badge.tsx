@@ -88,9 +88,6 @@ const STATUS_CONFIG: Record<
   },
 };
 
-/**
- * Compact Status Badge (22px height) for dashboards and inspector panels
- */
 export function StatusBadge({ status, label, className }: StatusBadgeProps) {
   const t = useTranslations("common.status");
   const config = STATUS_CONFIG[status] ?? STATUS_CONFIG.unknown;
@@ -112,9 +109,6 @@ export function StatusBadge({ status, label, className }: StatusBadgeProps) {
   );
 }
 
-/**
- * Dot Status (6px dot + text) for high-density table rows
- */
 export function DotStatus({
   status,
   label,

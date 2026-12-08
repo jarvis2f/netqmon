@@ -25,7 +25,6 @@ SH
 chmod +x "$work/bin/opkg"
 export PATH="$work/bin:$PATH"
 
-# Exercise the real init script with only UCI/procd calls stubbed.
 source "$root_dir/packaging/openwrt/files/etc/init.d/netqmon"
 PROG="$work/agent"
 PRIORITY_PROG="$work/priority"

@@ -168,7 +168,6 @@ fn rust_covers_all_rollup_projection_filters_and_charts() {
         }
     }
 
-    // Also test DistinctApplicationClients across hot + cold + dirty + unidentified exclusion.
     let distinct = engine
         .execute_distinct_application_clients(
             &backend,
@@ -192,8 +191,6 @@ fn rust_rollup_page_high_cardinality_ipv4_ipv6_domain_and_offset() {
     let minute = i64::from(Tier::Minute.bucket_ms());
     let hot_from = 3 * DAY - 2 * HOUR;
 
-    // 4,500 distinct destination IPs across Cold Hour (DAY) and HotMinute (hot_from)
-    // to exceed MAX_PREAGG_GROUPS (4096), plus explicit IPv4/IPv6 tie-break pairs.
     let mut cold_flows = Vec::with_capacity(2_500);
     let mut cold_attrs = Vec::with_capacity(2_500);
     for i in 0..2_500u32 {
@@ -268,7 +265,6 @@ fn rust_rollup_page_high_cardinality_ipv4_ipv6_domain_and_offset() {
             ..FlowAttribution::default()
         });
     }
-    // Equal-traffic tie-break test entries (999_999 bytes total each) across IPv4 and IPv6
     let tie_ips: [(u32, Vec<u8>, &str); 4] = [
         (
             6,
@@ -333,7 +329,6 @@ fn rust_rollup_page_high_cardinality_ipv4_ipv6_domain_and_offset() {
         to_ms: hot_from + minute,
     };
 
-    // High-cardinality Destination page (>4096 groups) + IPv4/IPv6 tie-break
     let dest_page = engine
         .execute_rollup_page(
             &backend,
@@ -356,13 +351,11 @@ fn rust_rollup_page_high_cardinality_ipv4_ipv6_domain_and_offset() {
             _ => unreachable!(),
         })
         .collect();
-    // Byte order of octets: [10,0,0,99] < [32,1,13,184,...,1] < [32,1,13,184,...,2] < [192,0,2,99]
     assert_eq!(
         resolved_top4,
         vec!["10.0.0.99", "2001:db8::1", "2001:db8::2", "192.0.2.99"]
     );
 
-    // Paging near tail and offset >= total
     let tail = engine
         .execute_rollup_page(
             &backend,
@@ -395,7 +388,6 @@ fn rust_rollup_page_high_cardinality_ipv4_ipv6_domain_and_offset() {
     assert_eq!(past_end.total, 4_504);
     assert!(past_end.rows.is_empty());
 
-    // Domain page: explicit "unknown" merges into DomainId(0)
     let domain_page = engine
         .execute_rollup_page(
             &backend,
@@ -422,8 +414,6 @@ fn rust_counter_overflow_window_local_cross_part_and_u128_sort() {
     let minute = i64::from(Tier::Minute.bucket_ms());
     let hot_from = 3 * DAY - 2 * HOUR;
 
-    // Two cold Hour parts at DAY and DAY + HOUR that sum > u64::MAX when queried together,
-    // plus a valid part at DAY + 2 * HOUR.
     maintain(&mut backend);
     let (archive, state, _) = backend.query_state().unwrap();
     let mut f1 = fact(DAY);
@@ -444,18 +434,15 @@ fn rust_counter_overflow_window_local_cross_part_and_u128_sort() {
 
     let engine = QueryEngine::new(QueryLimits::default()).unwrap();
 
-    // Single bucket with upload = u64::MAX and download = u64::MAX succeeds using u128 total sort.
     let single = engine.execute(&backend, plan(DAY, DAY + HOUR)).unwrap();
     assert_eq!(single.rows[0].upload_bytes, u64::MAX);
     assert_eq!(single.rows[0].download_bytes, u64::MAX);
 
-    // Non-overlapping valid window succeeds.
     let valid = engine
         .execute(&backend, plan(DAY + 2 * HOUR, DAY + 3 * HOUR))
         .unwrap();
     assert_eq!(valid.rows[0].upload_bytes, 42);
 
-    // Window spanning f1 + f2 overflows u64 and returns a storage error.
     let overflow_win = TimeWindow {
         from_ms: DAY,
         to_ms: DAY + 2 * HOUR,
@@ -494,7 +481,6 @@ fn rust_counter_overflow_window_local_cross_part_and_u128_sort() {
         Err(QueryError::Io(_))
     ));
 
-    // Also test HotAggregator window-local CounterOverflow via execute (hot_from vs hot_from + minute).
     let mut hot = HotAggregator::default();
     let mut ov = fact(hot_from);
     ov.bucket_ms = Tier::Minute.bucket_ms();
@@ -524,7 +510,6 @@ fn rust_engine_enforces_budgets_memory_limit_timeout_and_row_group_skipping() {
     let (_dir, mut backend) = setup();
     maintain(&mut backend);
     let (archive, state, _) = backend.query_state().unwrap();
-    // 2 row groups in one part: [0..65536] at DAY, [65536] at DAY + HOUR
     let mut facts = Vec::with_capacity(65_537);
     for i in 0..65_536u64 {
         let mut f = fact(DAY);
@@ -537,7 +522,6 @@ fn rust_engine_enforces_budgets_memory_limit_timeout_and_row_group_skipping() {
     manifest.archive = Some(state);
     manifest::commit(archive, &manifest).unwrap();
 
-    // Row group skipping verification in pure Rust mode
     let rust_engine = QueryEngine::new(QueryLimits::default()).unwrap();
     rust_exec::RUST_DECODED_ROW_GROUPS.set(0);
     let res = rust_engine
@@ -547,8 +531,6 @@ fn rust_engine_enforces_budgets_memory_limit_timeout_and_row_group_skipping() {
     assert_eq!(rust_exec::RUST_DECODED_ROW_GROUPS.get(), 1);
     assert_eq!(res.rows[0].upload_bytes, 19);
 
-    // A page limit must not bound the rollup group set: 200 destinations
-    // are all aggregated before paging/sorting.
     let rows = rust_engine
         .execute_rollup(
             &backend,
@@ -563,7 +545,6 @@ fn rust_engine_enforces_budgets_memory_limit_timeout_and_row_group_skipping() {
         .rows;
     assert_eq!(rows.len(), 200);
 
-    // Scan budgets: parts / bytes / rows / hot_scan_rows
     for (limits, expected_resource) in [
         (
             QueryLimits {
@@ -595,7 +576,6 @@ fn rust_engine_enforces_budgets_memory_limit_timeout_and_row_group_skipping() {
         );
     }
 
-    // Rust memory limit
     let mem_engine = QueryEngine::new(QueryLimits {
         memory_limit_bytes: 512,
         ..QueryLimits::default()
@@ -612,7 +592,6 @@ fn rust_engine_enforces_budgets_memory_limit_timeout_and_row_group_skipping() {
         .unwrap_err();
     assert!(matches!(mem_err, QueryError::ResourceLimit(_)));
 
-    // Rust timeout
     let timeout_engine = QueryEngine::new(QueryLimits {
         timeout: Duration::from_nanos(1),
         ..QueryLimits::default()
@@ -634,7 +613,6 @@ fn benchmark_24h_continuous_write_p95_rust() {
     let now_24h = 2 * DAY + 2 * HOUR;
     let hot_from = now_24h - 2 * HOUR;
 
-    // Seed 24h dataset: Day/Hour/ColdMinute + HotMinute across 200 destinations, 20 apps, 10 devices
     let devices: Vec<Vec<u8>> = (0..10u8).map(|i| vec![2, 0, 0, 0, 0, i + 1]).collect();
     let dev_obs: Vec<DeviceObservation> = devices
         .iter()
@@ -649,7 +627,6 @@ fn benchmark_24h_continuous_write_p95_rust() {
         .collect();
 
     let mut seq = 1u64;
-    // Hour tier (22 hours) + ColdMinute (1 hour) + HotMinute (1 hour) = 24h span
     for hour_idx in 0..24i64 {
         let ts = DAY + 2 * HOUR + hour_idx * HOUR;
         let mut flows = Vec::with_capacity(100);
@@ -721,7 +698,6 @@ fn benchmark_24h_continuous_write_p95_rust() {
         to_ms: now_24h,
     };
     let rust_engine = QueryEngine::new(QueryLimits::default()).unwrap();
-    // Warm the part cache before measuring.
     rust_engine
         .execute(
             &backend,
@@ -735,7 +711,6 @@ fn benchmark_24h_continuous_write_p95_rust() {
     let mut rust_samples = Vec::with_capacity(iterations);
 
     for i in 0..iterations {
-        // Simulate continuous hot write before each query round so hot revision advances
         let write_ts = hot_from + i64::try_from(i % 60).unwrap() * minute;
         let write_batch = rich_batch(
             seq,

@@ -140,8 +140,6 @@ def check_policy(pins, work):
             packet(0)
 
             if hook == 2:
-                # Forwarded packets already observed at ingress still enforce
-                # policy at egress, without recording or sampling them twice.
                 update(maps / "observed_ifindexes", struct.pack("=I", 7), bytes([1]))
                 struct.pack_into("=I", context, 36, 7)
                 (work / "ctx").write_bytes(context)
@@ -155,7 +153,6 @@ def check_policy(pins, work):
                 struct.pack_into("=I", context, 36, 0)
                 (work / "ctx").write_bytes(context)
 
-    # Allowed packets 1 and 3 are sampled; blocked packets are only accounted.
     assert lookup_u64(maps / "sample_counters", struct.pack("=I", 4)) == 8
     assert lookup_u64(maps / "sample_counters", struct.pack("=I", 1)) == 304
 
@@ -195,15 +192,64 @@ def check_raw_ip(pins, work):
             bpf("map", "delete", "pinned", maps / "flow_verdict_map", "key", "hex",
                 *key.hex(" ").split())
 
-    # Four RAW IP samples contribute only the IP datagrams, with no L2 offset.
     assert lookup_u64(maps / "sample_counters", struct.pack("=I", 4)) == 12
     assert lookup_u64(maps / "sample_counters", struct.pack("=I", 1)) == 456
 
 
+def check_client_priority_packets(pins, work):
+    maps = pins / "maps"
+    client_map = maps / "qos_clients_empty"
+    ingress_ports = maps / "qos_priority_ingress_ports"
+    client_key = CLIENT_MAC + bytes(2)
+    update(client_map, client_key,
+           struct.pack("=IIIIQII", 0, 1, 4, 1, (1 << 63) - 1,
+                       0x00520200, 0x00510200))
+    update(ingress_ports, struct.pack("=I", 1), bytes([1]))
+    context = bytearray(192)
+    struct.pack_into("=I", context, 40, 1)
+    (work / "ctx").write_bytes(context)
+    # test_run rejects frames shorter than an Ethernet plus IP header; a
+    # zero-filled L3 header still exercises the malformed-IPv4 drop path.
+    for packet, expected in (
+        (bytes.fromhex("ffffffffffff0200000000010806") + bytes(28), 0),
+        (bytes.fromhex("0200000000020200000000010800") + bytes(20), 2),
+    ):
+        (work / "packet").write_bytes(packet)
+        result = json.loads(bpf(
+            "-j", "prog", "run", "pinned", pins / "progs" / "netqmon_ingress",
+            "data_in", work / "packet", "ctx_in", work / "ctx"))
+        assert result["retval"] == expected, result
+    roots = maps / "qos_priority_roots"
+    update(roots, struct.pack("=I", 1), bytes([1]))
+    (work / "packet").write_bytes(CLIENT_MAC + REMOTE_MAC + bytes.fromhex("0806") + bytes(28))
+    download_class = 0x00510200
+    upload_class = 0x00520200
+    application_class = 0x00511000
+    bypass_class = 0x0051fffe
+    for delivery, flags, incoming, action, outgoing in (
+        (1, 2, upload_class, 0, download_class),
+        (2, 2, upload_class, 2, bypass_class),
+        (1, 0, application_class, 0, application_class),
+        (1, 0, upload_class, 0, bypass_class),
+    ):
+        update(client_map, client_key, struct.pack(
+            "=IIIIQII", 0, delivery, flags, 1, (1 << 63) - 1, upload_class, download_class))
+        struct.pack_into("=I", context, 32, incoming)
+        (work / "ctx").write_bytes(context)
+        result = json.loads(bpf(
+            "-j", "prog", "run", "pinned", pins / "progs" / "netqmon_egress",
+            "data_in", work / "packet", "ctx_in", work / "ctx", "ctx_out", work / "ctx-out"))
+        assert result["retval"] == action, (delivery, incoming, result)
+        assert struct.unpack_from("=I", (work / "ctx-out").read_bytes(), 32)[0] == outgoing
+    bpf("map", "delete", "pinned", roots, "key", "hex", "01", "00", "00", "00")
+    bpf("map", "delete", "pinned", client_map, "key", "hex",
+        *client_key.hex(" ").split())
+    bpf("map", "delete", "pinned", ingress_ports, "key", "hex",
+        "01", "00", "00", "00")
+
+
 def check_missing_continuation(pins, work):
     maps = pins / "maps"
-    # A missing QoS continuation must not silently bypass enforcement. Run
-    # this last because deleting the stage intentionally leaves the map altered.
     bpf("map", "delete", "pinned", maps / "packet_stages", "key", "hex", "04", "00", "00", "00")
     result = json.loads(bpf("-j", "prog", "run", "pinned", pins / "progs" / "netqmon_ingress",
                             "data_in", work / "packet", "ctx_in", work / "ctx"))
@@ -219,7 +265,6 @@ def main():
         work = Path(tmp)
         clang = ["clang", "-O2", "-g", "-target", "bpf", "-mcpu=v3", "-Wall", "-Werror",
                  "-D__sk_buff=netqmon_test_skb", "-I", str(ROOT / "bpf/include")]
-        # Prove that the test actually rejects the original global-ctx pattern.
         control = work / "control.c"
         control.write_text('#include "netqmon_bpf.h"\n'
                            '__attribute__((noinline)) int global_ctx(struct __sk_buff *skb) '
@@ -249,6 +294,8 @@ def main():
                     bpf("prog", "loadall", obj, pins / "progs", "type", "classifier",
                         "pinmaps", pins / "maps")
                     check_policy(pins, work)
+                    if "NETQMON_QOS_PRIORITY" in defines:
+                        check_client_priority_packets(pins, work)
                     check_raw_ip(pins, work)
                     if (pins / "maps" / "packet_stages").exists():
                         check_missing_continuation(pins, work)

@@ -74,7 +74,6 @@ pub(super) fn router_with(cache: Arc<ReleaseCache>) -> Router {
 }
 
 async fn releases(State(cache): State<Arc<ReleaseCache>>) -> Response {
-    // Hold the async mutex across the refresh to coalesce concurrent release checks.
     let mut state = cache.state.lock().await;
     let now = (cache.now)();
     let fresh = state

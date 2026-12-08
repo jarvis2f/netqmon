@@ -1,4 +1,3 @@
-/* Small version-pinned ABI boundary. No logging, packet dumping or disk I/O. */
 #include <ndpi_api.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,7 +27,6 @@ void *nqm_ndpi_create(void) {
 void nqm_ndpi_destroy(void *module) { ndpi_exit_detection_module(module); }
 void *nqm_ndpi_flow_create(void) { return ndpi_flow_malloc(SIZEOF_FLOW_STRUCT); }
 void nqm_ndpi_flow_destroy(void *flow) { ndpi_free_flow(flow); }
-/* Caller zeroes opaque flow storage through this allocator. */
 void *nqm_ndpi_flow_new(void) {
     void *flow = nqm_ndpi_flow_create();
     if (flow) memset(flow, 0, SIZEOF_FLOW_STRUCT);

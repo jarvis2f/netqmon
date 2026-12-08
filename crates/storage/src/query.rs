@@ -35,9 +35,7 @@ pub use crate::store::{FactDimension as Dimension, FactKey, FactRow, TimeWindow}
 
 const MIB: u64 = 1024 * 1024;
 const PART_CACHE_CAPACITY: usize = 4096;
-pub const DEFAULT_THREADS: u32 = 1;
 pub const DEFAULT_MEMORY_LIMIT_BYTES: u64 = 128 * MIB;
-pub const DEFAULT_TEMP_LIMIT_BYTES: u64 = 256 * MIB;
 pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_SCAN_BYTES: u64 = 1024 * MIB;
 pub const DEFAULT_SCAN_ROWS: u64 = 4_000_000;
@@ -46,21 +44,29 @@ pub const DEFAULT_HOT_SCAN_ROWS: usize = 2_000_000;
 pub const MAX_PAGE_ROWS: u32 = 1000;
 pub const MAX_PAGE_END: u32 = 10_000;
 /// How long a query waits for the shared engine lock before reporting `Busy`.
-///
-/// Ingest, maintenance and compaction all share the same serialized store, and a
-/// single compaction pass can hold it for several seconds. Waiting far longer
-/// than the historical 200 ms trades latency for a working response instead of
-/// a spurious 503 `query_busy` on every dashboard panel.
 pub const QUERY_LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// Complete grouping budget used by the non-paged rollup executor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct GroupBudget(usize);
+
+impl GroupBudget {
+    pub(crate) const COMPLETE_ROLLUP: Self = Self(262_144);
+
+    #[cfg(test)]
+    pub(crate) const fn new(max_groups: usize) -> Self {
+        Self(max_groups)
+    }
+
+    pub(crate) const fn max_groups(self) -> usize {
+        self.0
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct QueryLimits {
-    /// Retained for compatibility with existing query limit configurations.
-    pub threads: u32,
     /// Query aggregation memory budget, in bytes.
     pub memory_limit_bytes: u64,
-    /// Retained for compatibility. The executor does not spill to disk.
-    pub temp_limit_bytes: u64,
     pub timeout: Duration,
     pub scan_bytes: u64,
     pub scan_rows: u64,
@@ -75,9 +81,7 @@ impl Default for QueryLimits {
     /// records and cold Parquet reads, including prefetched batches.
     fn default() -> Self {
         Self {
-            threads: DEFAULT_THREADS,
             memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
-            temp_limit_bytes: DEFAULT_TEMP_LIMIT_BYTES,
             timeout: DEFAULT_QUERY_TIMEOUT,
             scan_bytes: DEFAULT_SCAN_BYTES,
             scan_rows: DEFAULT_SCAN_ROWS,
@@ -391,9 +395,9 @@ impl QueryEngine {
     /// # Errors
     /// Returns an error if the limits are invalid.
     pub fn new(limits: QueryLimits) -> Result<Self, QueryError> {
-        if limits.threads == 0 || limits.memory_limit_bytes == 0 || limits.timeout.is_zero() {
+        if limits.memory_limit_bytes == 0 || limits.timeout.is_zero() {
             return Err(QueryError::InvalidPlan(
-                "threads, memory and timeout must be positive".into(),
+                "memory and timeout must be positive".into(),
             ));
         }
         Ok(Self {
@@ -452,6 +456,7 @@ impl QueryEngine {
                 rust_exec::execute_rollup(
                     parts,
                     plan,
+                    GroupBudget::COMPLETE_ROLLUP,
                     projection,
                     &sources.pruning.tiers,
                     input,
@@ -632,9 +637,6 @@ impl<'a> Sources<'a> {
                 }
                 let width = i64::from(tier.bucket_ms());
                 if include_overlapping_buckets {
-                    // Retention boundaries are aligned to the bucket widths on
-                    // both sides, so expanding within each tier cannot overlap
-                    // a neighboring tier. MAX is the open-ended upper bound.
                     window.from_ms = tier.floor(window.from_ms);
                     window.to_ms = window
                         .to_ms
@@ -650,8 +652,6 @@ impl<'a> Sources<'a> {
             }
         }
 
-        // Manifest validation guarantees sorted, non-overlapping archived bucket ranges.
-        // Hour and Day own adjacent time slices, so one predicate covers both.
         let mut archive_slices = tiers.iter().filter(|slice| slice.tier != Tier::Minute);
         let cold_minute = tiers
             .iter()
@@ -736,7 +736,6 @@ impl<'a> Sources<'a> {
         let Some(first) = starts.next() else {
             return;
         };
-        // The projection holds only replacement buckets below the minute tier.
         self.hot = Some(TimeWindow {
             from_ms: first,
             to_ms: self.hot.map_or(window.to_ms, |hot| hot.to_ms),
@@ -845,10 +844,6 @@ impl PartCache {
             .into());
         }
 
-        // The archive directory is trusted operational input. Reuse successful
-        // checks for immutable parts while filesystem identity is unchanged.
-        // Compare against the pinned manifest's digest on every lookup so a
-        // later generation can reuse only an identical content expectation.
         let key = VerifiedPart {
             path: path.to_path_buf(),
             identity,

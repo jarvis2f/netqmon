@@ -12,8 +12,6 @@ use super::shaper::{ClientClass, Direction, client_mark_value};
 #[cfg(target_os = "linux")]
 use super::shaper::{ManagedInterface, ShapingState};
 
-// The application tag can be set at LAN ingress, before this forward rule.
-// Replace the client bits while preserving both the application and user bits.
 pub(super) const PRESERVED_MARK_MASK: u32 = !super::shaper::CLIENT_MARK_MASK;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

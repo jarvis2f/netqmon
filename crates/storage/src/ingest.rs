@@ -29,7 +29,7 @@ struct DictTombstone {
     value: Arc<str>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct DictTombstones {
     version: u32,
     entries: Vec<DictTombstone>,
@@ -136,37 +136,133 @@ struct BatchMetadata<Identity, Refs> {
     journal_end: u64,
 }
 
+const MAX_DENSE_DICTIONARY_ID: u64 = 2_097_152;
+
 #[derive(Default)]
 struct DictionaryRefs {
-    by_id: HashMap<(DictionaryKind, u64), Arc<str>>,
+    by_id: HashMap<DictionaryKind, Vec<Option<Arc<str>>>>,
+    by_id_sparse: HashMap<DictionaryKind, HashMap<u64, Arc<str>>>,
     by_value: HashMap<DictionaryKind, HashMap<Arc<str>, u64>>,
     last_id: HashMap<DictionaryKind, u64>,
 }
 
+fn dense_index(id: u64) -> Option<usize> {
+    if id == 0 || id > MAX_DENSE_DICTIONARY_ID {
+        return None;
+    }
+    usize::try_from(id - 1).ok()
+}
+
+#[derive(Default)]
+struct StagedDictionaryRefs {
+    by_id: HashMap<DictionaryKind, HashMap<u64, Arc<str>>>,
+    by_value: HashMap<DictionaryKind, HashMap<Arc<str>, u64>>,
+    last_id: HashMap<DictionaryKind, u64>,
+}
+
+impl StagedDictionaryRefs {
+    fn get(&self, kind: DictionaryKind, id: u64) -> Option<&Arc<str>> {
+        self.by_id.get(&kind)?.get(&id)
+    }
+
+    fn id(&self, kind: DictionaryKind, value: &str) -> Option<u64> {
+        self.by_value.get(&kind)?.get(value).copied()
+    }
+}
+
+fn validate_id(id: u64) -> io::Result<()> {
+    if id == 0 {
+        return Err(invalid_data("dictionary ID zero is reserved"));
+    }
+    Ok(())
+}
+
+fn validate_mapping(
+    existing_by_id: Option<&Arc<str>>,
+    existing_id_for_value: Option<u64>,
+    mapping: &DictRef,
+) -> io::Result<Option<Arc<str>>> {
+    if let Some(value) = existing_by_id {
+        if value.as_ref() != mapping.value.as_ref() {
+            return Err(invalid_data(
+                "dictionary ID already maps to a different value",
+            ));
+        }
+        return Ok(None);
+    }
+    if existing_id_for_value.is_some() {
+        return Err(invalid_data(
+            "dictionary value already maps to a different ID",
+        ));
+    }
+    Ok(Some(Arc::clone(&mapping.value)))
+}
+
 impl DictionaryRefs {
-    fn stage(&self, refs: &[DictRef]) -> io::Result<Self> {
-        let mut staged = Self::default();
-        for mapping in refs {
-            let key = (mapping.kind, mapping.id);
-            if mapping.id == 0 {
-                return Err(invalid_data("dictionary ID zero is reserved"));
-            }
-            if let Some(value) = self.by_id.get(&key).or_else(|| staged.by_id.get(&key)) {
-                if value.as_ref() != mapping.value.as_ref() {
-                    return Err(invalid_data(
-                        "dictionary ID already maps to a different value",
-                    ));
+    fn get(&self, kind: DictionaryKind, id: u64) -> Option<&Arc<str>> {
+        if let Some(index) = dense_index(id)
+            && let Some(value) = self
+                .by_id
+                .get(&kind)
+                .and_then(|values| values.get(index))
+                .and_then(Option::as_ref)
+        {
+            return Some(value);
+        }
+        self.by_id_sparse.get(&kind)?.get(&id)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (DictionaryKind, u64, &Arc<str>)> + '_ {
+        self.by_id
+            .iter()
+            .flat_map(|(&kind, values)| {
+                values.iter().enumerate().filter_map(move |(index, value)| {
+                    value
+                        .as_ref()
+                        .map(|value| (kind, (index as u64) + 1, value))
+                })
+            })
+            .chain(self.by_id_sparse.iter().flat_map(|(&kind, values)| {
+                values.iter().map(move |(&id, value)| (kind, id, value))
+            }))
+    }
+
+    fn put(&mut self, kind: DictionaryKind, id: u64, value: Arc<str>) {
+        if let Some(index) = dense_index(id) {
+            if let Some(sparse) = self.by_id_sparse.get_mut(&kind) {
+                sparse.remove(&id);
+                if sparse.is_empty() {
+                    self.by_id_sparse.remove(&kind);
                 }
+            }
+            let entries = self.by_id.entry(kind).or_default();
+            if index >= entries.len() {
+                entries.resize_with(index + 1, || None);
+            }
+            entries[index] = Some(value);
+        } else {
+            self.by_id_sparse.entry(kind).or_default().insert(id, value);
+        }
+    }
+
+    fn stage(&self, refs: &[DictRef]) -> io::Result<StagedDictionaryRefs> {
+        let mut staged = StagedDictionaryRefs::default();
+        for mapping in refs {
+            validate_id(mapping.id)?;
+            let existing_by_id = self
+                .get(mapping.kind, mapping.id)
+                .or_else(|| staged.get(mapping.kind, mapping.id));
+            let existing_id = self
+                .id(mapping.kind, &mapping.value)
+                .or_else(|| staged.id(mapping.kind, &mapping.value));
+            let Some(value) = validate_mapping(existing_by_id, existing_id, mapping)? else {
                 continue;
-            }
-            let value = Arc::clone(&mapping.value);
-            if self.id(mapping.kind, &value).is_some() || staged.id(mapping.kind, &value).is_some()
-            {
-                return Err(invalid_data(
-                    "dictionary value already maps to a different ID",
-                ));
-            }
-            staged.by_id.insert(key, Arc::clone(&value));
+            };
+            staged
+                .by_id
+                .entry(mapping.kind)
+                .or_default()
+                .insert(mapping.id, Arc::clone(&value));
             staged
                 .by_value
                 .entry(mapping.kind)
@@ -178,8 +274,54 @@ impl DictionaryRefs {
         Ok(staged)
     }
 
-    fn extend(&mut self, staged: Self) {
-        self.by_id.extend(staged.by_id);
+    fn insert_refs(&mut self, refs: &[DictRef]) -> io::Result<()> {
+        if refs.len() > 16 {
+            let mut max_index_by_kind: HashMap<DictionaryKind, usize> = HashMap::new();
+            let mut count_by_kind: HashMap<DictionaryKind, usize> = HashMap::new();
+            for mapping in refs {
+                validate_id(mapping.id)?;
+                if let Some(index) = dense_index(mapping.id) {
+                    max_index_by_kind
+                        .entry(mapping.kind)
+                        .and_modify(|max| *max = (*max).max(index))
+                        .or_insert(index);
+                }
+                *count_by_kind.entry(mapping.kind).or_default() += 1;
+            }
+            for (kind, max_index) in max_index_by_kind {
+                let entries = self.by_id.entry(kind).or_default();
+                if max_index >= entries.len() {
+                    entries.resize_with(max_index + 1, || None);
+                }
+            }
+            for (kind, count) in count_by_kind {
+                self.by_value.entry(kind).or_default().reserve(count);
+            }
+        }
+        for mapping in refs {
+            validate_id(mapping.id)?;
+            let existing_by_id = self.get(mapping.kind, mapping.id);
+            let existing_id = self.id(mapping.kind, &mapping.value);
+            let Some(value) = validate_mapping(existing_by_id, existing_id, mapping)? else {
+                continue;
+            };
+            self.put(mapping.kind, mapping.id, Arc::clone(&value));
+            self.by_value
+                .entry(mapping.kind)
+                .or_default()
+                .insert(value, mapping.id);
+            let last_id = self.last_id.entry(mapping.kind).or_default();
+            *last_id = (*last_id).max(mapping.id);
+        }
+        Ok(())
+    }
+
+    fn extend(&mut self, staged: StagedDictionaryRefs) {
+        for (kind, entries) in staged.by_id {
+            for (id, value) in entries {
+                self.put(kind, id, value);
+            }
+        }
         for (kind, values) in staged.by_value {
             self.by_value.entry(kind).or_default().extend(values);
         }
@@ -194,7 +336,32 @@ impl DictionaryRefs {
     }
 
     fn remove(&mut self, kind: DictionaryKind, id: u64) {
-        if let Some(value) = self.by_id.remove(&(kind, id))
+        let value = if let Some(index) = dense_index(id) {
+            let Some(entries) = self.by_id.get_mut(&kind) else {
+                return;
+            };
+            let Some(slot) = entries.get_mut(index) else {
+                return;
+            };
+            let value = slot.take();
+            while entries.last().is_some_and(Option::is_none) {
+                entries.pop();
+            }
+            if entries.is_empty() {
+                self.by_id.remove(&kind);
+            }
+            value
+        } else {
+            let value = self
+                .by_id_sparse
+                .get_mut(&kind)
+                .and_then(|entries| entries.remove(&id));
+            if self.by_id_sparse.get(&kind).is_some_and(HashMap::is_empty) {
+                self.by_id_sparse.remove(&kind);
+            }
+            value
+        };
+        if let Some(value) = value
             && let Some(values) = self.by_value.get_mut(&kind)
         {
             values.remove(&value);
@@ -222,7 +389,6 @@ impl Syncer for FileSyncer {
         dir: &Path,
         seal: &Seal,
     ) -> io::Result<()> {
-        // Open durably links both segment names before accepting any batch.
         journal.sync_linked_segment()?;
         batches.sync_linked_segment()?;
         publish(dir, SEAL, seal)
@@ -239,6 +405,12 @@ pub struct DurabilityPipeline {
     syncer: Box<dyn Syncer>,
     recovery_required: bool,
     tombstones: DictTombstones,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PolicyFlowPrune {
+    Unchanged,
+    TombstonesPublished(usize),
 }
 
 impl DurabilityPipeline {
@@ -301,8 +473,6 @@ impl DurabilityPipeline {
         let mut dedup = DedupState::default();
         let mut dictionary = DictionaryRefs::default();
         let mut base_through = None;
-        // Apply tombstones before staging each batch so a value that was
-        // re-interned after eviction does not collide with its removed id.
         let tombstones = load_tombstones(dir)?;
         if let Some(start) = seal.segment_start {
             let base: SegmentBase = serde_json::from_reader(File::open(
@@ -313,7 +483,7 @@ impl DurabilityPipeline {
             }
             base_through = Some(base.through);
             dedup = DedupState::restore(&base.dedup.to_bytes()?)?;
-            dictionary.extend(dictionary.stage(&base.refs)?);
+            dictionary.insert_refs(&base.refs)?;
             for (kind, watermark) in base.last_id {
                 let id = dictionary.last_id.entry(kind).or_default();
                 *id = (*id).max(watermark);
@@ -335,8 +505,7 @@ impl DurabilityPipeline {
             {
                 return Err(invalid_data("invalid committed batch metadata"));
             }
-            apply_tombstones(&mut dictionary, &tombstones);
-            dictionary.extend(dictionary.stage(&batch.dict_refs)?);
+            tombstones.stage_replayed_refs(&mut dictionary, &batch.dict_refs)?;
         }
         if batches.valid_len() != seal.batch_log_len
             || journal.valid_len() != seal.journal_len
@@ -358,7 +527,6 @@ impl DurabilityPipeline {
             JournalWriter::resume_segment(&journal_path, dir, seal.journal_len, next_journal_seq)?;
         let batches =
             JournalWriter::resume_segment(&batch_path, dir, seal.batch_log_len, next_batch_seq)?;
-        // This publication also syncs the directory entries of both segments.
         publish(dir, CHECKPOINT, &(seal, dedup.checkpoint()))?;
 
         apply_tombstones(&mut dictionary, &tombstones);
@@ -437,9 +605,8 @@ impl DurabilityPipeline {
         };
         let refs = self
             .dictionary
-            .by_id
             .iter()
-            .filter_map(|(&(kind, id), value)| {
+            .filter_map(|(kind, id, value)| {
                 keep(kind, id).then(|| DictRef {
                     kind,
                     id,
@@ -454,7 +621,7 @@ impl DurabilityPipeline {
             last_id: self.dictionary.last_id.clone(),
         };
         let mut dictionary = DictionaryRefs::default();
-        dictionary.extend(dictionary.stage(&base.refs)?);
+        dictionary.insert_refs(&base.refs)?;
         dictionary.last_id.clone_from(&base.last_id);
         publish(&self.dir, &format!("ingest-base-{start}.json"), &base)?;
         let journal = JournalWriter::resume_segment(
@@ -477,8 +644,6 @@ impl DurabilityPipeline {
             self.tombstones = DictTombstones::default();
             publish(&self.dir, TOMBSTONES, &self.tombstones)?;
         }
-        // Preserve the original link while a reader can still pin the generation.
-        // Both names refer to the same bytes and are reclaimed together.
         let first = previous.segment_start.unwrap_or(previous.first_seq);
         fs::hard_link(
             previous.journal_path(&self.dir),
@@ -527,18 +692,33 @@ impl DurabilityPipeline {
     }
 
     pub fn resolve(&self, kind: DictionaryKind, id: u64) -> Option<&str> {
-        self.dictionary.by_id.get(&(kind, id)).map(AsRef::as_ref)
+        self.dictionary.get(kind, id).map(AsRef::as_ref)
     }
 
     pub(crate) fn dictionary_id(&self, kind: DictionaryKind, value: &str) -> Option<u64> {
         self.dictionary.id(kind, value)
     }
 
-    /// Remove policy-flow entries that are no longer referenced and persist a
-    /// durable tombstone so replay cannot resurrect them.
-    pub(crate) fn prune_policy_flows(&mut self, keep: impl Fn(u64) -> bool) -> io::Result<usize> {
+    pub(crate) fn dictionary_stats(&self) -> (usize, u64, usize, usize) {
+        let mut entries = 0usize;
+        let mut bytes = 0u64;
+        let mut policy_flows = 0usize;
+        for (kind, _, value) in self.dictionary.iter() {
+            entries += 1;
+            bytes = bytes.saturating_add(value.len() as u64);
+            if kind == DictionaryKind::PolicyFlow {
+                policy_flows += 1;
+            }
+        }
+        (entries, bytes, policy_flows, self.tombstones.entries.len())
+    }
+
+    pub(crate) fn prune_policy_flows(
+        &mut self,
+        keep: impl Fn(u64) -> bool,
+    ) -> io::Result<PolicyFlowPrune> {
         let mut removed = Vec::new();
-        for (&(kind, id), value) in &self.dictionary.by_id {
+        for (kind, id, value) in self.dictionary.iter() {
             if kind == DictionaryKind::PolicyFlow && !keep(id) {
                 removed.push(DictTombstone {
                     kind,
@@ -548,27 +728,16 @@ impl DurabilityPipeline {
             }
         }
         if removed.is_empty() {
-            return Ok(0);
+            return Ok(PolicyFlowPrune::Unchanged);
         }
-        let mut changed = false;
-        for entry in &removed {
-            if self.tombstones.entries.iter().any(|existing| {
-                existing.kind == entry.kind
-                    && existing.id == entry.id
-                    && existing.value.as_ref() == entry.value.as_ref()
-            }) {
-                continue;
-            }
-            self.tombstones.entries.push(entry.clone());
-            changed = true;
-        }
-        if changed {
-            publish(&self.dir, TOMBSTONES, &self.tombstones)?;
-        }
+        let mut next_tombstones = self.tombstones.clone();
+        next_tombstones.entries.extend(removed.iter().cloned());
+        publish(&self.dir, TOMBSTONES, &next_tombstones)?;
+        self.tombstones = next_tombstones;
         for entry in &removed {
             self.dictionary.remove(entry.kind, entry.id);
         }
-        Ok(removed.len())
+        Ok(PolicyFlowPrune::TombstonesPublished(removed.len()))
     }
 
     pub(crate) fn prepare_refs(
@@ -625,8 +794,6 @@ impl DurabilityPipeline {
             DedupOutcome::Rejected(reason) => return Err(IngestError::Rejected(reason)),
         }
 
-        // A later failure may leave bytes on disk. Only reopen can establish
-        // which prefix is safe to keep. Leave the in-memory ACK boundary alone.
         self.recovery_required = true;
         for record in records {
             self.journal
@@ -749,11 +916,21 @@ fn load_tombstones(dir: &Path) -> io::Result<DictTombstones> {
     }
 }
 
+impl DictTombstones {
+    fn stage_replayed_refs(
+        &self,
+        dictionary: &mut DictionaryRefs,
+        refs: &[DictRef],
+    ) -> io::Result<()> {
+        apply_tombstones(dictionary, self);
+        dictionary.insert_refs(refs)
+    }
+}
+
 fn apply_tombstones(dictionary: &mut DictionaryRefs, tombstones: &DictTombstones) {
     for entry in &tombstones.entries {
         if dictionary
-            .by_id
-            .get(&(entry.kind, entry.id))
+            .get(entry.kind, entry.id)
             .is_some_and(|value| value.as_ref() == entry.value.as_ref())
         {
             dictionary.remove(entry.kind, entry.id);

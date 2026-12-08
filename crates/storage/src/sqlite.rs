@@ -60,7 +60,6 @@ const DNS_RECENT_LOOKUP_CHUNK_SIZE: usize = 249;
 #[derive(Debug)]
 pub struct SqliteStorage {
     connection: Connection,
-    // Shared by ingest and idle maintenance on this writer connection.
     pub(crate) endpoint_cleanup_last_run: Option<Instant>,
 }
 
@@ -98,10 +97,10 @@ impl SqliteStorage {
         })?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "query_only", read_only)?;
-        // Bound SQLite's per-connection page cache (including read-only archive
-        // scans). Leave mmap unchanged: mmap affects the read path and its
-        // accounting differs from SQLite's cache; changing it risks performance
-        // and is not needed for correctness or bounded SQLite-managed memory.
+        // Bound SQLite's per-connection page cache. Leave mmap unchanged: mmap
+        // affects the read path and its accounting differs from SQLite's cache;
+        // changing it risks performance and is not needed for correctness or
+        // bounded SQLite-managed memory.
         connection.pragma_update(None, "cache_size", -4096)?;
         if read_only {
             connection.execute_batch("BEGIN DEFERRED")?;
@@ -200,7 +199,7 @@ impl SqliteStorage {
             .optional()
     }
 
-    /// Creates the v1 Gateway if none is enrolled.
+    /// Creates the Gateway if none is enrolled.
     ///
     /// # Errors
     ///
@@ -523,8 +522,6 @@ impl SqliteStorage {
         if metadata_new && cleanup.is_some() {
             self.endpoint_cleanup_last_run = cleanup;
         }
-        // A retry that repairs missing metadata is the first successful ingest
-        // from the Collector's perspective. Run its post-accept effects once.
         Ok(if metadata_new {
             PersistDisposition::Accepted
         } else {
@@ -555,7 +552,10 @@ impl SqliteStorage {
     }
 
     /// Reclaim a bounded batch of DNS observations used for classification.
-    /// Returns true when the delete did not fill the batch.
+    ///
+    /// TTL expiry and the optional `dns_days` age sweep share one batch budget
+    /// but keep separate index-backed queries so neither can starve the other.
+    /// Returns the number of deleted rows and whether the batch was not full.
     ///
     /// # Errors
     ///
@@ -565,21 +565,32 @@ impl SqliteStorage {
         now_ms: u64,
         dns_days: u32,
         max_rows: usize,
-    ) -> rusqlite::Result<bool> {
+    ) -> rusqlite::Result<(usize, bool)> {
         let now = to_i64(now_ms);
-        let cutoff = if dns_days == 0 {
-            i64::MIN
-        } else {
-            now.saturating_sub(i64::from(dns_days) * DAY_MS)
-        };
-        let deleted = self.connection.execute(
+        let budget = DnsPruneBudget::new(dns_days, max_rows);
+        let ttl_deleted = self.connection.execute(
             "DELETE FROM dns_observations WHERE rowid IN (
                 SELECT rowid FROM dns_observations
-                WHERE expires_at < ?1 OR observed_at < ?2 LIMIT ?3
+                WHERE expires_at < ?1 ORDER BY expires_at LIMIT ?2
             )",
-            params![now, cutoff, i64::try_from(max_rows).unwrap_or(i64::MAX)],
+            params![now, budget.ttl],
         )?;
-        Ok(deleted < max_rows)
+        let age_limit = budget.age_limit(ttl_deleted);
+        let age_deleted = if dns_days == 0 || age_limit <= 0 {
+            0
+        } else {
+            let cutoff = now.saturating_sub(i64::from(dns_days) * DAY_MS);
+            self.connection.execute(
+                "DELETE FROM dns_observations WHERE rowid IN (
+                    SELECT rowid FROM dns_observations
+                    WHERE observed_at < ?1 ORDER BY observed_at LIMIT ?2
+                )",
+                params![cutoff, age_limit],
+            )?
+        };
+        let total = ttl_deleted + age_deleted;
+        let complete = budget.is_complete(dns_days, ttl_deleted, age_deleted);
+        Ok((total, complete))
     }
 
     /// Loads the accumulated identity evidence for one device.
@@ -779,9 +790,6 @@ impl SqliteStorage {
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        // Keep the independent checkpoint connection responsive to an active
-        // writer. A busy checkpoint is reported to the caller and can retry on
-        // the next maintenance pass.
         connection.busy_timeout(Duration::from_millis(50))?;
         let started = std::time::Instant::now();
         let (busy, log_frames, checkpointed_frames) =
@@ -792,6 +800,10 @@ impl SqliteStorage {
         let wal_bytes_after = std::fs::metadata(&wal_path)
             .map(|metadata| metadata.len())
             .unwrap_or(0);
+        // Do not open/close the main database file here: closing any descriptor
+        // for the same inode can release this process's POSIX advisory locks and
+        // let another process corrupt an active SQLite database. Reclaiming file
+        // pages is left to the kernel (memory.high/max) instead.
         Ok(Some(WalCheckpointStats {
             wal_bytes_before,
             wal_bytes_after,
@@ -1403,5 +1415,54 @@ fn ip_version(ip: &[u8]) -> Option<i64> {
         4 => Some(4),
         16 => Some(6),
         _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DnsPruneBudget {
+    total: i64,
+    ttl: i64,
+}
+
+impl DnsPruneBudget {
+    fn new(dns_days: u32, max_rows: usize) -> Self {
+        let clamped = max_rows.max(if dns_days == 0 { 1 } else { 2 });
+        let total = i64::try_from(clamped).unwrap_or(i64::MAX);
+        let ttl = if dns_days == 0 {
+            total
+        } else {
+            i64::try_from((clamped / 2).max(1)).unwrap_or(total)
+        };
+        Self { total, ttl }
+    }
+
+    fn age_limit(self, ttl_deleted: usize) -> i64 {
+        self.total.saturating_sub(ttl_deleted as i64)
+    }
+
+    fn is_complete(self, dns_days: u32, ttl_deleted: usize, age_deleted: usize) -> bool {
+        let ttl_complete = (ttl_deleted as i64) < self.ttl;
+        let age_complete = dns_days == 0 || (age_deleted as i64) < self.age_limit(ttl_deleted);
+        ttl_complete && age_complete
+    }
+}
+
+#[cfg(test)]
+mod dns_prune_budget_tests {
+    use super::DnsPruneBudget;
+
+    #[test]
+    fn half_budget_ttl_exhaustion_is_never_reported_complete() {
+        let budget = DnsPruneBudget::new(7, 10);
+        assert_eq!(budget, DnsPruneBudget { total: 10, ttl: 5 });
+        assert_eq!(budget.age_limit(5), 5);
+        assert!(!budget.is_complete(7, 5, 0));
+        assert!(budget.is_complete(7, 4, 5));
+        assert!(!budget.is_complete(7, 4, 6));
+
+        let ttl_only = DnsPruneBudget::new(0, 10);
+        assert_eq!(ttl_only, DnsPruneBudget { total: 10, ttl: 10 });
+        assert!(!ttl_only.is_complete(0, 10, 0));
+        assert!(ttl_only.is_complete(0, 9, 0));
     }
 }

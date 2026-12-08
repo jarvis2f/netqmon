@@ -21,14 +21,6 @@ pub const GEOLITE_ATTRIBUTION: &str =
 pub const CITY_FILENAME: &str = "GeoLite2-City.mmdb";
 pub const ASN_FILENAME: &str = "GeoLite2-ASN.mmdb";
 
-// Backward compatibility aliases
-#[allow(dead_code)]
-pub const DEFAULT_COUNTRY_SOURCE: &str = DEFAULT_CITY_SOURCE;
-#[allow(dead_code)]
-pub const COUNTRY_FILENAME: &str = CITY_FILENAME;
-#[allow(dead_code)]
-pub const DB_IP_ATTRIBUTION: &str = GEOLITE_ATTRIBUTION;
-
 const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 static UPDATE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -64,7 +56,6 @@ impl fmt::Display for GeoUpdateError {
     }
 }
 
-/// Held until the newly published files have been reloaded by the caller.
 pub(crate) struct GeoUpdateGuard {
     _lock: MutexGuard<'static, ()>,
 }
@@ -101,20 +92,9 @@ pub struct GeoStatusResponse {
     pub attribution: String,
 }
 
-#[allow(dead_code)]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct GeoUpdateResult {
-    pub success: bool,
-    pub message: String,
-    pub updated_files: Vec<String>,
-    pub status: GeoStatusResponse,
-}
-
-/// Returns the current Geo status and database inventory for `directory`.
 pub fn get_geo_status(directory: &Path, enabled: bool) -> GeoStatusResponse {
-    let city_source = std::env::var("NETQMON_GEO_CITY_URL")
-        .or_else(|_| std::env::var("NETQMON_GEO_COUNTRY_URL"))
-        .unwrap_or_else(|_| DEFAULT_CITY_SOURCE.to_owned());
+    let city_source =
+        std::env::var("NETQMON_GEO_CITY_URL").unwrap_or_else(|_| DEFAULT_CITY_SOURCE.to_owned());
     let asn_source =
         std::env::var("NETQMON_GEO_ASN_URL").unwrap_or_else(|_| DEFAULT_ASN_SOURCE.to_owned());
 
@@ -129,7 +109,6 @@ pub fn get_geo_status(directory: &Path, enabled: bool) -> GeoStatusResponse {
     databases.push(build_item(CITY_FILENAME, &city_source, city_meta.as_ref()));
     databases.push(build_item(ASN_FILENAME, &asn_source, asn_meta.as_ref()));
 
-    // Also scan directory for any other *.mmdb files that are not the two standard ones
     if let Ok(entries) = fs::read_dir(directory) {
         let mut others = entries
             .filter_map(Result::ok)
@@ -224,7 +203,6 @@ impl From<std::time::SystemTime> for ChronoFreeFormat {
     }
 }
 
-// Convert days since UNIX epoch (1970-01-01) to (year, month, day)
 fn days_to_date(days_since_epoch: i64) -> (i32, u32, u32) {
     let days = days_since_epoch + 719_468;
     let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
@@ -243,20 +221,6 @@ fn days_to_date(days_since_epoch: i64) -> (i32, u32, u32) {
     )
 }
 
-#[allow(dead_code)]
-/// Downloads and updates both GeoLite2-City and GeoLite2-ASN databases into `directory`.
-pub fn update_geo_databases(directory: &Path) -> Result<(PathBuf, Vec<String>), String> {
-    let city_source = std::env::var("NETQMON_GEO_CITY_URL")
-        .or_else(|_| std::env::var("NETQMON_GEO_COUNTRY_URL"))
-        .unwrap_or_else(|_| DEFAULT_CITY_SOURCE.to_owned());
-    let asn_source =
-        std::env::var("NETQMON_GEO_ASN_URL").unwrap_or_else(|_| DEFAULT_ASN_SOURCE.to_owned());
-    let guard = GeoUpdateGuard::try_acquire().map_err(|error| error.to_string())?;
-    update_geo_databases_with_urls(directory, &city_source, &asn_source, &guard)
-        .map_err(|error| error.to_string())
-}
-
-/// Downloads and updates both databases using explicit sources.
 pub(crate) fn update_geo_databases_with_urls(
     directory: &Path,
     city_source: &str,
@@ -304,12 +268,10 @@ pub(crate) fn update_geo_databases_with_urls(
         .build()
         .map_err(|e| GeoUpdateError::Other(format!("failed to build HTTP client: {e}")))?;
 
-    // 1. Download and update City DB
     tracing::info!(source = %city_source, "updating GeoLite2-City database");
     download_and_install_db(&client, city_source, &target_dir, CITY_FILENAME, "city")
         .map_err(GeoUpdateError::Other)?;
 
-    // 2. Download and update ASN DB
     tracing::info!(source = %asn_source, "updating GeoLite2-ASN database");
     let mut updated = vec![CITY_FILENAME.to_owned()];
     if let Err(reason) =
@@ -354,26 +316,34 @@ impl TempFile {
             file,
         ))
     }
+}
+
+struct ValidatedDatabase(TempFile);
+
+enum Publication {
+    DirectorySynced,
+    DirectorySyncFailed(io::Error),
+}
+
+impl ValidatedDatabase {
+    fn open(file: TempFile) -> Result<Self, String> {
+        validate_mmdb_file(&file.path)
+            .map_err(|e| format!("downloaded data is not a valid MMDB database: {e}"))?;
+        Ok(Self(file))
+    }
 
     fn publish(
         mut self,
         target: &Path,
         sync_directory: impl FnOnce() -> io::Result<()>,
-    ) -> Result<(), String> {
-        fs::rename(&self.path, target)
+    ) -> Result<Publication, String> {
+        fs::rename(&self.0.path, target)
             .map_err(|e| format!("failed to replace {}: {e}", target.display()))?;
-        self.published = true;
-
-        // Rename commits the new database. A directory sync failure only
-        // affects crash durability, so the caller can still reload it.
-        if let Err(error) = sync_directory() {
-            tracing::warn!(
-                path = %target.display(),
-                %error,
-                "Geo database installed, but failed to sync its directory"
-            );
-        }
-        Ok(())
+        self.0.published = true;
+        Ok(match sync_directory() {
+            Ok(()) => Publication::DirectorySynced,
+            Err(error) => Publication::DirectorySyncFailed(error),
+        })
     }
 }
 
@@ -403,15 +373,18 @@ fn download_and_install_db(
 }
 
 fn fetch_download(client: &Client, url: &str) -> Result<Response, reqwest::Error> {
-    client
-        .get(url)
-        .header("Referer", "https://db-ip.com/")
-        .header(
-            "Accept",
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        )
-        .send()?
-        .error_for_status()
+    let mut request = client.get(url).header(
+        "Accept",
+        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    );
+    if Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        .is_some_and(|host| host == "db-ip.com" || host.ends_with(".db-ip.com"))
+    {
+        request = request.header("Referer", "https://db-ip.com/");
+    }
+    request.send()?.error_for_status()
 }
 
 fn install_stream_to_db<R: Read>(
@@ -435,11 +408,12 @@ fn install_stream_to_db<R: Read>(
         download
     };
 
-    // Validate after closing the writer and before publishing the new inode.
-    validate_mmdb_file(&prepared.path)
-        .map_err(|e| format!("downloaded data is not a valid MMDB database: {e}"))?;
-
-    prepared.publish(&target_path, || fs::File::open(directory)?.sync_all())?;
+    let validated = ValidatedDatabase::open(prepared)?;
+    if let Publication::DirectorySyncFailed(error) =
+        validated.publish(&target_path, || fs::File::open(directory)?.sync_all())?
+    {
+        tracing::warn!(path = %target_path.display(), %error, "Geo database installed, but failed to sync its directory");
+    }
 
     tracing::info!(path = %target_path.display(), "successfully installed Geo database");
     Ok(())
@@ -447,7 +421,7 @@ fn install_stream_to_db<R: Read>(
 
 fn write_stream_to_file<R: Read>(
     reader: &mut R,
-    file: &mut fs::File,
+    file: &mut impl Write,
     dest: &Path,
     source_label: &str,
 ) -> Result<(), String> {
@@ -640,7 +614,6 @@ fn open_download(
             return Ok((response, None));
         }
 
-        // An unclassified response gets one bounded probe. Replay these bytes if it is a database.
         let mut prefix = Vec::new();
         response
             .by_ref()
@@ -697,12 +670,10 @@ fn has_database_content_type(response: &Response) -> bool {
 }
 
 fn extract_mmdb_download_link(html: &str, kind: &str) -> Option<String> {
-    // Pattern looking for https://download.db-ip.com/free/dbip-{kind}-lite-YYYY-MM.mmdb.gz
     let pattern = format!("dbip-{kind}-lite-");
     let mut search_idx = 0;
     while let Some(idx) = html[search_idx..].find(&pattern) {
         let abs_idx = search_idx + idx;
-        // find starting quote of href
         let href_start = html[..abs_idx].rfind(['\'', '"'])?;
         let href_end = html[abs_idx..]
             .find(['\'', '"'])
@@ -723,16 +694,6 @@ fn extract_mmdb_download_link(html: &str, kind: &str) -> Option<String> {
     None
 }
 
-#[allow(dead_code)]
-fn fallback_predicted_url(kind: &str) -> String {
-    let now = std::time::SystemTime::now();
-    let date: ChronoFreeFormat = now.into();
-    format!(
-        "https://download.db-ip.com/free/dbip-{kind}-lite-{:04}-{:02}.mmdb.gz",
-        date.year, date.month
-    )
-}
-
 fn has_mmdb_extension(url: &str) -> bool {
     Path::new(url)
         .extension()
@@ -746,7 +707,6 @@ pub(crate) mod tests {
     use std::io::{BufRead, BufReader};
     use std::net::{TcpListener, TcpStream};
 
-    // Serialize tests that exercise the process-wide update lock.
     pub(crate) static GEO_UPDATE_TEST_LOCK: tokio::sync::Mutex<()> =
         tokio::sync::Mutex::const_new(());
 
@@ -834,7 +794,6 @@ pub(crate) mod tests {
             let mut prefix = html.into_bytes();
             prefix.resize(STREAM_CHUNK_SIZE, b' ');
             page.write_all(&prefix).unwrap();
-            // The rest of the page is deliberately withheld until the client follows the link.
             let mut download = accept_http_request(&listener, "/dbip-city-lite-fixture.mmdb");
             write_http_header(&mut download, "application/octet-stream", mmdb.len());
             download.write_all(&mmdb).unwrap();
@@ -904,7 +863,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_days_to_date() {
-        let epoch = 1_788_307_200; // approx 2026-09-02
+        let epoch = 1_788_307_200;
         let days = epoch / 86_400;
         let (y, m, _d) = days_to_date(days);
         assert_eq!(y, 2026);
@@ -1093,7 +1052,6 @@ pub(crate) mod tests {
 
     #[test]
     fn test_gzip_streaming_decompression_matches_bytes() {
-        // Exceed STREAM_CHUNK_SIZE (64 KiB) to exercise multi-chunk streaming copy.
         let original: Vec<u8> = (0..150_000)
             .map(|i| u8::try_from(i % 251).unwrap())
             .collect();
@@ -1119,7 +1077,6 @@ pub(crate) mod tests {
 
         fs::write(&target_path, b"existing valid db").unwrap();
 
-        // 1. Uncompressed invalid MMDB
         let mut raw_cursor = std::io::Cursor::new(b"not a valid mmdb database".as_slice());
         let err = install_stream_to_db(
             &mut raw_cursor,
@@ -1135,7 +1092,6 @@ pub(crate) mod tests {
         assert_only_database(dir.path(), target_filename);
         assert_eq!(fs::read(&target_path).unwrap(), b"existing valid db");
 
-        // 2. Gzipped invalid MMDB
         let compressed_invalid = gzip_compress(b"gzipped but not an mmdb");
         let mut gz_cursor = std::io::Cursor::new(compressed_invalid);
         let err = install_stream_to_db(
@@ -1152,7 +1108,6 @@ pub(crate) mod tests {
         assert_only_database(dir.path(), target_filename);
         assert_eq!(fs::read(&target_path).unwrap(), b"existing valid db");
 
-        // 3. Corrupt gzip stream
         let mut corrupt_gz = std::io::Cursor::new([0x1f, 0x8b, 0x08, 0x00, 0xff, 0xff]);
         let err = install_stream_to_db(
             &mut corrupt_gz,
@@ -1176,14 +1131,12 @@ pub(crate) mod tests {
         let target_path = dir.path().join(target_filename);
         let mmdb_bytes = build_minimal_valid_mmdb("Seattle");
 
-        // Raw install
         let mut raw_cursor = std::io::Cursor::new(&mmdb_bytes);
         install_stream_to_db(&mut raw_cursor, dir.path(), target_filename, "test://raw").unwrap();
         assert_only_database(dir.path(), target_filename);
         assert_eq!(fs::read(&target_path).unwrap(), mmdb_bytes);
         validate_mmdb_file(&target_path).unwrap();
 
-        // Gzipped install replacing existing target
         let gz_bytes = gzip_compress(&mmdb_bytes);
         let mut gz_cursor = std::io::Cursor::new(&gz_bytes);
         install_stream_to_db(&mut gz_cursor, dir.path(), target_filename, "test://gz").unwrap();
@@ -1241,8 +1194,6 @@ pub(crate) mod tests {
         let first = build_minimal_valid_mmdb("Seattle");
         let second = build_minimal_valid_mmdb("New York");
 
-        // The first installer fails after the second has published successfully.
-        // Its cleanup must leave the published database intact.
         let mut reader = first.as_slice();
         let mut paused = false;
         let overlapping_reader = |buffer: &mut [u8]| {
@@ -1288,7 +1239,16 @@ pub(crate) mod tests {
         let result = std::thread::scope(|scope| {
             let directory = dir.path();
             scope.spawn(move || {
-                let result = update_geo_databases(directory);
+                let result = GeoUpdateGuard::try_acquire()
+                    .and_then(|guard| {
+                        update_geo_databases_with_urls(
+                            directory,
+                            DEFAULT_CITY_SOURCE,
+                            DEFAULT_ASN_SOURCE,
+                            &guard,
+                        )
+                    })
+                    .map_err(|error| error.to_string());
                 sender.send(result).unwrap();
             });
             let result = receiver.recv_timeout(Duration::from_secs(5));
@@ -1303,6 +1263,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn geo_download_rejects_a_writer_that_stops_after_a_short_write() {
+        let mut bytes = b"complete database".as_slice();
+        let mut dest = [0; 3];
+        let error = write_stream_to_file(
+            &mut bytes,
+            &mut dest.as_mut_slice(),
+            Path::new("short.tmp"),
+            "fixture",
+        )
+        .unwrap_err();
+        assert_eq!(&dest, b"com");
+        assert!(error.contains("failed to write to temp file short.tmp"));
+    }
+
+    #[test]
     fn geo_directory_sync_failure_keeps_successful_publication() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join(CITY_FILENAME);
@@ -1312,11 +1287,14 @@ pub(crate) mod tests {
         file.sync_all().unwrap();
         drop(file);
 
-        temp.publish(&target, || {
-            assert_eq!(fs::read(&target).unwrap(), bytes);
-            Err(io::Error::other("simulated directory sync failure"))
-        })
-        .unwrap();
+        let published = ValidatedDatabase::open(temp)
+            .unwrap()
+            .publish(&target, || {
+                assert_eq!(fs::read(&target).unwrap(), bytes);
+                Err(io::Error::other("simulated directory sync failure"))
+            })
+            .unwrap();
+        assert!(matches!(published, Publication::DirectorySyncFailed(_)));
         validate_mmdb_file(&target).unwrap();
         assert_only_database(dir.path(), CITY_FILENAME);
     }

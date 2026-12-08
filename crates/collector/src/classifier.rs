@@ -1,8 +1,3 @@
-//! Collector-facing adapter for the private classifier IPC service.
-//!
-//! This module intentionally contains only wire conversion and diagnostics;
-//! classification is performed by `netqmon-classifierd`.
-
 use std::{
     collections::HashMap,
     net::IpAddr,
@@ -70,13 +65,9 @@ pub struct EntityMetadata {
 }
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct RuleDiagnostics {
-    /// Version of the connected classifierd, when reachable.
     pub classifier_version: Option<String>,
-    /// Rule-set statistics reported by classifierd, when reachable.
     pub stats: Option<netqmon_classifier_client::RuleStats>,
-    /// Connection state of the separately managed classifier process.
     pub availability: String,
-    /// Most recent IPC failure. This deliberately contains no request data.
     pub last_error: Option<String>,
 }
 #[derive(Clone, Debug)]
@@ -227,16 +218,17 @@ fn map_classification_result(
     }
 }
 
+const CLASSIFIER_CONNECT_TIMEOUT_MS: u64 = 250;
+const CLASSIFIER_READ_TIMEOUT_MS: u64 = 500;
+const CLASSIFIER_WRITE_TIMEOUT_MS: u64 = 500;
+
 impl ClassifierHandle {
     pub fn connect(socket_path: PathBuf) -> Result<Self, String> {
         let client = ClassifierClient::new(ClassifierClientConfig {
             socket_path,
-            // A missing dynamic component must not hold ingestion for the
-            // client library's multi-second defaults. The availability circuit
-            // prevents subsequent flows from attempting an IPC call at all.
-            connect_timeout: Duration::from_millis(250),
-            read_timeout: Duration::from_millis(500),
-            write_timeout: Duration::from_millis(500),
+            connect_timeout: Duration::from_millis(CLASSIFIER_CONNECT_TIMEOUT_MS),
+            read_timeout: Duration::from_millis(CLASSIFIER_READ_TIMEOUT_MS),
+            write_timeout: Duration::from_millis(CLASSIFIER_WRITE_TIMEOUT_MS),
             ..ClassifierClientConfig::default()
         })
         .map_err(|error| error.to_string())?;
@@ -278,17 +270,7 @@ impl ClassifierHandle {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn classify(
-        &self,
-        input: &ClassificationInput<'_>,
-    ) -> Result<ClassificationResult, String> {
-        self.classify_many(std::slice::from_ref(input))
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| Err("classifier returned an empty result".to_owned()))
-    }
-
+    #[cfg(test)]
     pub fn classify_many(
         &self,
         inputs: &[ClassificationInput<'_>],
@@ -322,7 +304,6 @@ impl ClassifierHandle {
         self.classify_requests_with_context(requests)
     }
 
-    /// Reports a context only when every chunk of this round confirms the same rules.
     pub(crate) fn classify_requests_with_context(
         &self,
         requests: Vec<ClassificationRequest>,
@@ -422,37 +403,6 @@ impl ClassifierHandle {
     pub(crate) fn match_samples_batch_call_count(&self) -> usize {
         self.test_match_samples_batch_calls
             .load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// Resolve a domain identity without letting ASN, address or DPI matches
-    /// masquerade as a domain rule.
-    #[allow(dead_code)]
-    pub fn classify_domain(&self, domain: &str) -> Result<ClassificationResult, String> {
-        #[cfg(test)]
-        if self.test_mode {
-            return Ok(fixture_classification(&ClassificationInput {
-                domain: Some(domain),
-                remote_ip: "0.0.0.0".parse().unwrap(),
-                remote_asn: None,
-                remote_port: 0,
-                protocol: 0,
-                dpi: None,
-                signatures: Vec::new(),
-            }));
-        }
-        self.classify_request(ClassificationRequest {
-            entry_id: "collector-domain".to_owned(),
-            domain_only: true,
-            domain: Some(domain.to_owned()),
-            remote_ip: None,
-            remote_asn: None,
-            remote_port: None,
-            protocol: None,
-            favicon_sha256: None,
-            dpi_evidence: None,
-            device_evidence: Vec::new(),
-            signature_evidence: Vec::new(),
-        })
     }
 
     pub fn health(&self) -> Result<(), String> {
@@ -697,9 +647,6 @@ impl ClassifierHandle {
             .flatten()
             .map(map_metadata)
     }
-    /// Matches bounded flow samples through classifierd's payload-signature
-    /// engine. A missing or older classifierd yields no matches and never
-    /// blocks sampling.
     pub fn match_flow_samples(
         &self,
         request: FlowSampleMatchRequest,
@@ -716,10 +663,6 @@ impl ClassifierHandle {
             .collect())
     }
 
-    /// Matches a batch of flow samples through classifierd's v2
-    /// `MatchFlowSamplesBatch` IPC call, chunking at 128 entries and 2 MiB of
-    /// raw packet payload bytes while preserving 1-to-1 entry order and
-    /// entry-level partial failures.
     pub fn match_samples_batch(
         &self,
         requests: Vec<FlowSampleMatchRequest>,
@@ -806,9 +749,6 @@ impl ClassifierHandle {
         }
     }
 
-    /// Runs an IPC operation when the circuit is closed. A failed operation
-    /// opens the circuit and schedules a 1–30 second retry; successful calls
-    /// immediately make the component ready again.
     fn request<T>(
         &self,
         operation: impl FnOnce(
@@ -874,12 +814,6 @@ impl ClassifierHandle {
         }
     }
 
-    #[allow(dead_code)]
-    #[allow(clippy::unused_self)]
-    pub fn ndpi_applications(&self) -> &HashMap<String, String> {
-        static EMPTY: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
-        EMPTY.get_or_init(HashMap::new)
-    }
     pub fn valid_icon_hostname_for_metadata(hostname: &str) -> bool {
         !hostname.is_empty()
             && hostname.len() <= 253
@@ -1135,9 +1069,6 @@ fn hex_digest(bytes: &[u8]) -> String {
     output
 }
 
-/// Bridges the DPI worker to classifierd's sample-matching IPC. The handle's
-/// circuit breaker and sub-second timeouts keep a missing daemon from ever
-/// stalling the sampling pipeline.
 pub struct ClassifierdSignatureMatcher {
     handle: ClassifierHandle,
 }
@@ -1317,7 +1248,6 @@ fn fixture_signature_matches(request: &FlowSampleMatchRequest) -> Vec<SignatureA
     }
 }
 
-/// Minimal raw-packet payload extraction mirroring classifierd's parser.
 #[cfg(test)]
 fn fixture_l4_payload(raw: &[u8]) -> &[u8] {
     let Some(&first) = raw.first() else {
@@ -1457,14 +1387,12 @@ mod tests {
             }],
         };
 
-        // Entry-count chunking: 129 -> [128, 1].
         let entry_chunks =
             chunk_sample_match_requests((0..129u16).map(|i| make_req(40_000 + i, 8)).collect());
         assert_eq!(entry_chunks.len(), 2);
         assert_eq!(entry_chunks[0].len(), 128);
         assert_eq!(entry_chunks[1].len(), 1);
 
-        // Byte-budget chunking: 3 x 1 MiB -> [2, 1] (2 MiB limit).
         let byte_chunks = chunk_sample_match_requests(vec![
             make_req(1, 1024 * 1024),
             make_req(2, 1024 * 1024),
@@ -1474,7 +1402,6 @@ mod tests {
         assert_eq!(byte_chunks[0].len(), 2);
         assert_eq!(byte_chunks[1].len(), 1);
 
-        // IPC round-trip verification: 32 entries -> 1 call, 130 entries -> 2 calls.
         let temp = tempfile::tempdir().unwrap();
         let socket_path = temp.path().join("sample-batch.sock");
         let listener = UnixListener::bind(&socket_path).unwrap();
@@ -1499,8 +1426,8 @@ mod tests {
                             let resp = netqmon_classifier_client::ServerResponse::Handshake {
                                 request_id,
                                 handshake: netqmon_classifier_client::Handshake {
-                                    min_protocol_version: 2,
-                                    max_protocol_version: 2,
+                                    min_protocol_version: 1,
+                                    max_protocol_version: 1,
                                     capabilities: handshake.capabilities,
                                     max_frame_bytes: 4 * 1024 * 1024,
                                 },

@@ -38,7 +38,6 @@ pub fn default_socket_path() -> PathBuf {
     PathBuf::from(DEFAULT_SOCKET_PATH)
 }
 
-/// Snapshot of runtime agent diagnostics for E2E verification and troubleshooting.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AgentDiagnostics {
@@ -309,7 +308,6 @@ struct TransportBaseline {
     dropped_bytes: u64,
 }
 
-/// In-memory diagnostics store updated by the agent runtime and read by IPC.
 pub struct DiagnosticsHub {
     enabled: AtomicBool,
     flow_map_entries: AtomicU64,
@@ -644,7 +642,6 @@ pub struct DiagnosticsServer {
 
 #[cfg(unix)]
 impl DiagnosticsServer {
-    /// Starts the Unix Domain Socket IPC server in a background thread.
     pub fn start(socket_path: PathBuf, hub: Arc<DiagnosticsHub>) -> std::io::Result<Self> {
         let _ = std::fs::remove_file(&socket_path);
         if let Some(parent) = socket_path.parent() {
@@ -756,16 +753,13 @@ fn send_ipc_command(_socket_path: &Path, _command: &str) -> Result<String, Strin
     Err("Unix domain sockets are not supported on this platform".to_owned())
 }
 
-/// Persists the `diagnostics_enabled` flag into `OpenWrt` UCI configuration if `uci` exists.
 pub fn persist_uci(enabled: bool) -> Result<(), String> {
     let val = if enabled { "1" } else { "0" };
 
-    // Try setting netqmon.main.diagnostics_enabled first
     let mut set_status = std::process::Command::new("uci")
         .args(["set", &format!("netqmon.main.diagnostics_enabled={val}")])
         .status();
 
-    // If section 'main' is not found, fallback to '@agent[0]'
     if set_status.as_ref().is_ok_and(|s| !s.success()) {
         set_status = std::process::Command::new("uci")
             .args([
@@ -787,15 +781,11 @@ pub fn persist_uci(enabled: bool) -> Result<(), String> {
             }
         }
         Ok(s) => Err(format!("uci set failed with exit code {:?}", s.code())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // UCI command is not present (e.g. standard Linux / dev host). Gracefully ignore.
-            Ok(())
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("failed to execute uci: {e}")),
     }
 }
 
-/// Entrypoint for handling `netqmon-agent diagnostics ...` CLI invocations.
 pub fn handle_command(args: DiagnosticsArgs) {
     let socket = default_socket_path();
 
@@ -928,7 +918,6 @@ mod tests {
         assert_eq!(snap.transport_sent_flows, 5);
         assert_eq!(snap.transport_sent_bytes, 1000);
 
-        // Reset
         hub.reset();
         let snap_after_reset = hub.snapshot();
         assert_eq!(snap_after_reset.cumulative_deltas_emitted, 0);
@@ -939,7 +928,6 @@ mod tests {
         assert_eq!(snap_after_reset.conntrack_misses, 0);
         assert_eq!(snap_after_reset.transport_sent_batches, 0);
 
-        // Additional events after reset
         ct_stats.record_hit();
         hub.record_emitted(2, 200, 2);
         let snap_incremental = hub.snapshot();
@@ -1041,29 +1029,24 @@ mod tests {
         let server =
             DiagnosticsServer::start(sock_path.clone(), hub.clone()).expect("server start");
 
-        // GET when disabled
         let resp = send_ipc_command(&sock_path, "GET").expect("get");
         let diag: AgentDiagnostics = serde_json::from_str(&resp).expect("parse json");
         assert!(!diag.enabled);
 
-        // ENABLE
         let resp = send_ipc_command(&sock_path, "ENABLE").expect("enable");
         assert!(resp.contains("\"ok\":true"));
         assert!(hub.is_enabled());
 
-        // Snapshot now enabled
         let resp = send_ipc_command(&sock_path, "GET").expect("get");
         let diag: AgentDiagnostics = serde_json::from_str(&resp).expect("parse json");
         assert!(diag.enabled);
 
-        // RESET
         hub.record_emitted(10, 1000, 10);
         let resp = send_ipc_command(&sock_path, "RESET").expect("reset");
         assert!(resp.contains("\"ok\":true"));
         let snap = hub.snapshot();
         assert_eq!(snap.cumulative_deltas_emitted, 0);
 
-        // DISABLE
         let resp = send_ipc_command(&sock_path, "DISABLE").expect("disable");
         assert!(resp.contains("\"ok\":true"));
         assert!(!hub.is_enabled());
@@ -1076,7 +1059,6 @@ mod tests {
         use crate::config::{Cli, Command};
         use clap::Parser as _;
 
-        // netqmon-agent diagnostics
         let cli = Cli::try_parse_from(["netqmon-agent", "diagnostics"]).expect("parse diagnostics");
         assert_eq!(
             cli.command,
@@ -1086,7 +1068,6 @@ mod tests {
             }))
         );
 
-        // netqmon-agent diagnostics --json
         let cli =
             Cli::try_parse_from(["netqmon-agent", "diagnostics", "--json"]).expect("parse json");
         assert_eq!(
@@ -1097,7 +1078,6 @@ mod tests {
             }))
         );
 
-        // netqmon-agent diagnostics enable
         let cli =
             Cli::try_parse_from(["netqmon-agent", "diagnostics", "enable"]).expect("parse enable");
         assert_eq!(
@@ -1108,7 +1088,6 @@ mod tests {
             }))
         );
 
-        // netqmon-agent diagnostics disable
         let cli = Cli::try_parse_from(["netqmon-agent", "diagnostics", "disable"])
             .expect("parse disable");
         assert_eq!(
@@ -1119,7 +1098,6 @@ mod tests {
             }))
         );
 
-        // netqmon-agent diagnostics reset
         let cli =
             Cli::try_parse_from(["netqmon-agent", "diagnostics", "reset"]).expect("parse reset");
         assert_eq!(

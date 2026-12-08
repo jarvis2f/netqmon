@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Tests OpenWrt LuCI frontend logic, UCI configuration generation & fallback,
-# and rpcd script behavior for multi-interface monitoring.
-
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 LUCI_DIR="${ROOT_DIR}/packaging/openwrt/luci-app-netqmon"
 export GENERAL_JS="${LUCI_DIR}/root/www/luci-static/resources/view/netqmon/general.js"
@@ -19,7 +16,6 @@ const fs = require('fs');
 const generalContent = fs.readFileSync(process.env.GENERAL_JS, 'utf8');
 const statusContent = fs.readFileSync(process.env.STATUS_JS, 'utf8');
 
-// Extract normalizeInterfaces, validateInterfaceName, and validateInterfaces
 const normMatch = generalContent.match(/function normalizeInterfaces\(value\) \{[\s\S]*?\n\}/);
 const nameMatch = generalContent.match(/function validateInterfaceName\(name\) \{[\s\S]*?\n\}/);
 const valMatch = generalContent.match(/function validateInterfaces\(value\) \{[\s\S]*?\n\}/);
@@ -35,13 +31,11 @@ eval(nameMatch[0]);
 eval(valMatch[0]);
 eval(formatMatch[0]);
 
-// Test normalizeInterfaces
 console.log("Testing normalizeInterfaces...");
 if (JSON.stringify(normalizeInterfaces("eth0")) !== JSON.stringify(["eth0"])) throw new Error("Single string normalization failed");
 if (JSON.stringify(normalizeInterfaces(["eth0", "wg0"])) !== JSON.stringify(["eth0", "wg0"])) throw new Error("Array normalization failed");
 if (JSON.stringify(normalizeInterfaces(null)) !== JSON.stringify([])) throw new Error("Null normalization failed");
 
-// Test validateInterfaceName
 console.log("Testing validateInterfaceName...");
 if (!validateInterfaceName("eth0")) throw new Error("Valid interface name rejected");
 if (!validateInterfaceName("tun0")) throw new Error("Valid tun interface name rejected");
@@ -49,7 +43,6 @@ if (validateInterfaceName("")) throw new Error("Empty interface name accepted");
 if (validateInterfaceName("eth0/1")) throw new Error("Interface with slash accepted");
 if (validateInterfaceName("this_interface_name_is_way_too_long")) throw new Error("Interface > 15 chars accepted");
 
-// Test validateInterfaces
 console.log("Testing validateInterfaces...");
 if (!validateInterfaces(["eth0", "wg0", "tun0"])) throw new Error("Valid interfaces list rejected");
 if (validateInterfaces([])) throw new Error("Empty interfaces accepted");
@@ -58,7 +51,6 @@ if (validateInterfaces([""])) throw new Error("Empty string interface accepted")
 if (validateInterfaces(["eth0/1"])) throw new Error("Interface with slash accepted");
 if (validateInterfaces(["this_interface_name_is_way_too_long"])) throw new Error("Interface > 15 chars accepted");
 
-// Test DynamicList option validate callback behavior
 console.log("Testing DynamicList option validate callback...");
 const dynListValidate = function(section_id, value) {
   if (value == null || value === '') return true;
@@ -72,7 +64,6 @@ if (dynListValidate("main", "eth/0") === true) throw new Error("DynamicList inva
 if (dynListValidate("main", ["br-lan", "tun0"]) !== true) throw new Error("DynamicList valid array rejected");
 if (dynListValidate("main", []) === true) throw new Error("DynamicList empty array accepted");
 
-// Test formatInterfaces
 console.log("Testing formatInterfaces...");
 if (formatInterfaces({ interfaces: ["eth1", "wg0"] }) !== "eth1, wg0") throw new Error("formatInterfaces array failed");
 if (formatInterfaces({ interface: "eth1" }) !== "eth1") throw new Error("formatInterfaces fallback failed");
@@ -82,15 +73,12 @@ console.log("LuCI JS function unit tests passed.");
 NODE_EOF
 
 echo "=== 2. OpenWrt init.d Environment Bridge Behavior Verification ==="
-# Test shell simulation of init.d multi-interface export vs fallback
 tmp_uci_test=$(mktemp -d)
 trap 'rm -rf "${tmp_uci_test}"' EXIT
 
 cat << 'SH' > "${tmp_uci_test}/test_init_env.sh"
 #!/usr/bin/env bash
-# Simulation of etc/init.d/netqmon multi-interface logic
 
-# Case A: config_list_foreach main interfaces configured
 interfaces_a=("eth1" "wg0" "tun0")
 NETQMON_INTERFACES_A=""
 for iface in "${interfaces_a[@]}"; do
@@ -98,7 +86,6 @@ for iface in "${interfaces_a[@]}"; do
 done
 [ "${NETQMON_INTERFACES_A}" = "eth1,wg0,tun0" ] || exit 1
 
-# Case B: fallback when interfaces list is empty but interface option is set
 interfaces_b=()
 interface_b="br-lan"
 NETQMON_INTERFACES_B=""

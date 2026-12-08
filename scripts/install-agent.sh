@@ -3,7 +3,6 @@ set -eu
 
 echo "=== NetQMon OpenWrt Agent Standalone Installer ==="
 
-# Check root permissions
 if [ "$(id -u)" -ne 0 ]; then
     echo "Error: this installer must be run as root." >&2
     exit 1
@@ -12,7 +11,6 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 NETQMON_DEFAULT_RELEASE_TAG="${NETQMON_DEFAULT_RELEASE_TAG:-}"
 
-# 1. Detect the native OpenWrt package manager and package architecture.
 if command -v opkg >/dev/null 2>&1; then
     PACKAGE_MANAGER=opkg
     PACKAGE_FORMAT=ipk
@@ -42,7 +40,6 @@ else
 fi
 echo "Detected architecture: ${TARGET_ARCH}"
 
-# 2. Check kernel module dependencies
 check_and_install_deps() {
     local missing=""
     if [ -f /proc/modules ]; then
@@ -71,9 +68,6 @@ check_and_install_deps() {
 }
 check_and_install_deps
 
-# 3. Prefer native OpenWrt package installation when opkg or apk is available. This installs both
-# the agent package and the LuCI management app from local packages or GitHub
-# release assets, then exits before the standalone binary fallback.
 download_file() {
     local url="$1"
     local output="$2"
@@ -235,7 +229,6 @@ if [ -n "$PACKAGE_MANAGER" ] && [ "${NETQMON_INSTALL_IPK:-1}" = "1" ]; then
     exit 1
 fi
 
-# 4. Locate binary
 BINARY_SOURCE=""
 if [ -f "${SCRIPT_DIR}/netqmon-agent" ]; then
     BINARY_SOURCE="${SCRIPT_DIR}/netqmon-agent"
@@ -259,7 +252,6 @@ if [ ! -x /usr/bin/netqmon-agent ]; then
     exit 1
 fi
 
-# 5. Install UCI configuration (preserve existing)
 mkdir -p /etc/config
 if [ -f /etc/config/netqmon ]; then
     echo "Preserving existing configuration at /etc/config/netqmon"
@@ -277,21 +269,31 @@ config agent 'main'
     list interfaces 'br-lan'
     option controller_url 'http://127.0.0.1:8090'
     option policy_ws_url ''
+    option policy_client_total_enabled '0'
+    option policy_application_endpoint_cache_enabled '0'
     option allow_insecure_policy_ws '1'
     option token ''
     option poll_interval_ms '1000'
     option batch_interval_ms '1000'
     option max_flows '65536'
-    option retry_buffer_seconds '60'
     option telemetry_retry_buffer_bytes '8388608'
     option tcp_idle_timeout_seconds '120'
     option udp_idle_timeout_seconds '30'
+    option sample_enabled '1'
+    option sample_max_packets_per_direction '4'
+    option sample_max_bytes_per_packet '1024'
+    option sample_max_bytes_per_flow '4096'
+    option interface_counter_sanity_enabled '1'
+    option interface_counter_min_bytes '65536'
+    option interface_counter_max_unaccounted_ratio '4'
+    option log_level 'info'
+    option diagnostics_enabled '0'
+    option update_channel 'stable'
 EOF
     fi
     chmod 0644 /etc/config/netqmon
 fi
 
-# 6. Install procd init script
 mkdir -p /etc/init.d
 echo "Installing init script to /etc/init.d/netqmon..."
 if [ -f "${SCRIPT_DIR}/netqmon.init" ]; then
@@ -307,6 +309,21 @@ START=99
 STOP=10
 
 PROG=/usr/bin/netqmon-agent
+PRIORITY_PROG=/usr/bin/netqmon-agent-priority
+
+priority_package_versions_match() {
+    local base_package priority_package
+    if command -v opkg >/dev/null 2>&1; then
+        base_package="$(opkg list-installed netqmon-agent 2>/dev/null | awk '$1 == "netqmon-agent" {print $3; exit}')"
+        priority_package="$(opkg list-installed netqmon-agent-priority 2>/dev/null | awk '$1 == "netqmon-agent-priority" {print $3; exit}')"
+    elif command -v apk >/dev/null 2>&1; then
+        base_package="$(apk info -v netqmon-agent 2>/dev/null | awk 'NR == 1 {sub(/^netqmon-agent-/, ""); print; exit}')"
+        priority_package="$(apk info -v netqmon-agent-priority 2>/dev/null | awk 'NR == 1 {sub(/^netqmon-agent-priority-/, ""); print; exit}')"
+    else
+        return 0
+    fi
+    [ -n "$base_package" ] && [ "$base_package" = "$priority_package" ]
+}
 
 append_capture_interface() {
     [ -z "$interfaces" ] || interfaces="${interfaces},"
@@ -320,17 +337,40 @@ start_service() {
     config_get_bool enabled main enabled 1
     [ "$enabled" -eq 1 ] || return 0
 
-    local interface interfaces controller_url token poll_interval_ms batch_interval_ms max_flows retry_buffer_seconds telemetry_retry_buffer_bytes tcp_idle_timeout_seconds udp_idle_timeout_seconds sample_enabled sample_bool sample_max_packets_per_direction sample_max_bytes_per_packet sample_max_bytes_per_flow interface_counter_sanity_enabled interface_counter_sanity_bool interface_counter_min_bytes interface_counter_max_unaccounted_ratio
+    local interface interfaces controller_url token policy_ws_url policy_client_total_enabled allow_insecure_policy_ws allow_insecure_policy_ws_bool poll_interval_ms batch_interval_ms max_flows telemetry_retry_buffer_bytes tcp_idle_timeout_seconds udp_idle_timeout_seconds sample_enabled sample_bool sample_max_packets_per_direction sample_max_bytes_per_packet sample_max_bytes_per_flow interface_counter_sanity_enabled interface_counter_sanity_bool interface_counter_min_bytes interface_counter_max_unaccounted_ratio log_level diagnostics_enabled diagnostics_bool
     config_get interface main interface "br-lan"
     interfaces=
     config_list_foreach main interfaces append_capture_interface
     [ -n "$interfaces" ] || interfaces="$interface"
     config_get controller_url main controller_url "http://127.0.0.1:8090"
+    config_get policy_ws_url main policy_ws_url ""
+    config_get_bool policy_client_total_enabled main policy_client_total_enabled 0
+    local policy_application_endpoint_cache_enabled
+    config_get_bool policy_application_endpoint_cache_enabled main policy_application_endpoint_cache_enabled 0
+    local agent_prog base_version priority_version
+    agent_prog="$PROG"
+    if [ "$policy_client_total_enabled" -eq 1 ]; then
+        if [ -x "$PRIORITY_PROG" ]; then
+            base_version="$("$PROG" --version 2>/dev/null)"
+            priority_version="$("$PRIORITY_PROG" --version 2>/dev/null)"
+            if [ -n "$base_version" ] && [ "$base_version" = "$priority_version" ] && priority_package_versions_match; then
+                agent_prog="$PRIORITY_PROG"
+            else
+                logger -t netqmon "client-total backend unavailable: priority package does not match the installed Agent version"
+            fi
+        else
+            logger -t netqmon "client-total backend unavailable: install the matching netqmon-agent-priority package"
+        fi
+    fi
+    config_get allow_insecure_policy_ws main allow_insecure_policy_ws 1
     config_get token main token ""
+    [ -n "$token" ] || {
+        logger -t netqmon "netqmon-agent not started: token is not configured in /etc/config/netqmon"
+        return 0
+    }
     config_get poll_interval_ms main poll_interval_ms 1000
     config_get batch_interval_ms main batch_interval_ms 1000
     config_get max_flows main max_flows 65536
-    config_get retry_buffer_seconds main retry_buffer_seconds 60
     config_get telemetry_retry_buffer_bytes main telemetry_retry_buffer_bytes 8388608
     config_get tcp_idle_timeout_seconds main tcp_idle_timeout_seconds 120
     config_get udp_idle_timeout_seconds main udp_idle_timeout_seconds 30
@@ -341,6 +381,8 @@ start_service() {
     config_get interface_counter_sanity_enabled main interface_counter_sanity_enabled 1
     config_get interface_counter_min_bytes main interface_counter_min_bytes 65536
     config_get interface_counter_max_unaccounted_ratio main interface_counter_max_unaccounted_ratio 4
+    config_get log_level main log_level info
+    config_get diagnostics_enabled main diagnostics_enabled 0
 
     case "$sample_enabled" in
         1|true|TRUE|on|ON|yes|YES) sample_bool=true ;;
@@ -352,18 +394,30 @@ start_service() {
         0|false|FALSE|off|OFF|no|NO) interface_counter_sanity_bool=false ;;
         *) interface_counter_sanity_bool="$interface_counter_sanity_enabled" ;;
     esac
+    case "$diagnostics_enabled" in
+        1|true|TRUE|on|ON|yes|YES) diagnostics_bool=true ;;
+        0|false|FALSE|off|OFF|no|NO) diagnostics_bool=false ;;
+        *) diagnostics_bool="$diagnostics_enabled" ;;
+    esac
+    case "$allow_insecure_policy_ws" in
+        1|true|TRUE|on|ON|yes|YES) allow_insecure_policy_ws_bool=true ;;
+        0|false|FALSE|off|OFF|no|NO) allow_insecure_policy_ws_bool=false ;;
+        *) allow_insecure_policy_ws_bool="$allow_insecure_policy_ws" ;;
+    esac
 
     procd_open_instance
-    procd_set_param command "$PROG" run
+    procd_set_param command "$agent_prog" run
     procd_set_param env \
         NETQMON_INTERFACE="$interface" \
         NETQMON_INTERFACES="$interfaces" \
         NETQMON_CONTROLLER_URL="$controller_url" \
+        NETQMON_ALLOW_INSECURE_POLICY_WS="$allow_insecure_policy_ws_bool" \
+        NETQMON_POLICY_CLIENT_TOTAL_ENABLED="$policy_client_total_enabled" \
+        NETQMON_POLICY_APPLICATION_ENDPOINT_CACHE_ENABLED="$policy_application_endpoint_cache_enabled" \
         NETQMON_TOKEN="$token" \
         NETQMON_POLL_INTERVAL_MS="$poll_interval_ms" \
         NETQMON_BATCH_INTERVAL_MS="$batch_interval_ms" \
         NETQMON_MAX_FLOWS="$max_flows" \
-        NETQMON_RETRY_BUFFER_SECONDS="$retry_buffer_seconds" \
         NETQMON_TELEMETRY_RETRY_BUFFER_BYTES="$telemetry_retry_buffer_bytes" \
         NETQMON_TCP_IDLE_TIMEOUT_SECONDS="$tcp_idle_timeout_seconds" \
         NETQMON_UDP_IDLE_TIMEOUT_SECONDS="$udp_idle_timeout_seconds" \
@@ -373,21 +427,29 @@ start_service() {
         NETQMON_SAMPLE_MAX_BYTES_PER_FLOW="$sample_max_bytes_per_flow" \
         NETQMON_INTERFACE_COUNTER_SANITY_ENABLED="$interface_counter_sanity_bool" \
         NETQMON_INTERFACE_COUNTER_MIN_BYTES="$interface_counter_min_bytes" \
-        NETQMON_INTERFACE_COUNTER_MAX_UNACCOUNTED_RATIO="$interface_counter_max_unaccounted_ratio"
+        NETQMON_INTERFACE_COUNTER_MAX_UNACCOUNTED_RATIO="$interface_counter_max_unaccounted_ratio" \
+        NETQMON_LOG_LEVEL="$log_level" \
+        NETQMON_DIAGNOSTICS_ENABLED="$diagnostics_bool"
+    [ -z "$policy_ws_url" ] || procd_append_param env NETQMON_POLICY_WS_URL="$policy_ws_url"
     procd_set_param respawn 3600 5 0
     procd_set_param stdout 1
     procd_set_param stderr 1
     procd_close_instance
 }
 
+reload_service() {
+    stop
+    start
+}
+
 service_triggers() {
     procd_add_reload_trigger "netqmon"
+    procd_add_reload_trigger "firewall"
 }
 EOF
 fi
 chmod 0755 /etc/init.d/netqmon
 
-# 7. Enable and start service
 echo "Enabling and starting netqmon service..."
 /etc/init.d/netqmon enable
 /etc/init.d/netqmon restart

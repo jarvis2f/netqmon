@@ -27,10 +27,7 @@ use crate::cold::xxh3::xxh3_64;
 pub(crate) const CONTRIB_ROW_GROUP_ROWS: usize = 16_384;
 pub(crate) const CONTRIB_BATCH_ROWS: usize = 4_096;
 pub(crate) const DEFAULT_CONTRIB_COW_THRESHOLD: usize = 32_768;
-// Compaction currently merges one partition in memory before sealing it. Keep
-// that temporary working set to one row group so maintenance cannot decode and
-// retain several large parts at once.
-pub(crate) const MAX_COMPACTED_CONTRIB_ROWS: u64 = CONTRIB_ROW_GROUP_ROWS as u64;
+pub(crate) const MAX_COMPACTION_WORKING_SET_ROWS: u64 = CONTRIB_ROW_GROUP_ROWS as u64;
 
 const CIDX_MAGIC: [u8; 4] = *b"NQCX";
 const CIDX_VERSION: u32 = 1;
@@ -341,7 +338,6 @@ impl ContribArchive {
             .unwrap_or_default();
         let existing_entries = current_manifest.map_or(&[][..], |m| m.entries.as_slice());
 
-        // Group updates by (gateway_id, hour_bucket_ms).
         let mut updates_by_partition: BTreeMap<(u64, i64), Vec<ColdContribRow>> = BTreeMap::new();
         let mut updated_ids_by_partition: BTreeMap<(u64, i64), BTreeSet<String>> = BTreeMap::new();
         for row in updates {
@@ -537,6 +533,7 @@ impl ContribArchive {
         Ok(manifest)
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_retention(
         &self,
         expected_generation: Option<u64>,
@@ -593,15 +590,13 @@ impl ContribArchive {
         let target = by_part.into_iter().find(|(_, parts)| {
             let has_delta = parts.iter().any(|p| p.is_cow_delta);
             let total_rows: u64 = parts.iter().map(|p| p.row_count).sum();
-            (parts.len() > 1 || has_delta) && total_rows <= MAX_COMPACTED_CONTRIB_ROWS
+            (parts.len() > 1 || has_delta) && total_rows <= MAX_COMPACTION_WORKING_SET_ROWS
         });
         let Some(((gw, hour), mut parts)) = target else {
             return Ok(false);
         };
         parts.sort_by_key(|p| p.seq);
 
-        // When a COW delta exists for (gw, hour, session_id), `superseded_sessions` already
-        // records `valid_from_seq = delta_seq`, so filtering `part.seq < min_seq` discards old rows.
         let mut merged = Vec::new();
         for part in &parts {
             self.store.verify_entry_cached(part)?;
@@ -707,6 +702,7 @@ impl ContribArchive {
 
     /// Pulls back all cold contributions for `session_id` (filtered by `retained_from_ms` and
     /// optional `min_minute_ms`) using `.cidx` lookup and exact `session_id` filtering.
+    #[cfg(test)]
     pub(crate) fn pull_session_contributions(
         &self,
         session_id: &str,

@@ -3,8 +3,6 @@ use super::*;
 #[test]
 fn incremental_retention_matches_replay_across_three_hour_boundaries() {
     let (_dir, mut backend) = setup();
-    // Start just before midnight so that the second advance also promotes
-    // existing hour data into the day tier.
     for index in 0..6 {
         append(
             &mut backend,
@@ -28,9 +26,6 @@ fn incremental_retention_matches_replay_across_three_hour_boundaries() {
             .unwrap();
         assert_matches_replay(&backend);
         if offset == 0 {
-            // The third hour is on the next day. Its part will have to
-            // split on the next advance, preserving the still-hourly rows.
-            // One pass merges every eligible run, so a second pass has no work.
             assert!(backend.compact_archive().unwrap());
             assert!(!backend.compact_archive().unwrap());
             assert_matches_replay(&backend);
@@ -661,8 +656,6 @@ fn zero_traffic_lifecycle_without_a_match_creates_no_session() {
         1
     );
 
-    // The checkpoint before COW preserves the hot session if the eviction
-    // checkpoint fails after the newer cold row has already been published.
     let blocker = backend.archive.directory().join("manifest-3.json.tmp");
     fs::create_dir(&blocker).unwrap();
     assert!(backend.maintain_traffic(now, POLICY).is_err());
@@ -700,7 +693,6 @@ fn zero_traffic_lifecycle_matches_by_policy_flow() {
     established.policy_flow_id = "policy-1".into();
     append_flow(&mut backend, 1, BASE + 100, established);
 
-    // The broken agent emits a fresh first_seen on lifecycles, which misses L1.
     let mut ended = zero_flow(BASE + 5_000, BASE + 5_100, FlowLifecycle::Ended);
     ended.policy_flow_id = "policy-1".into();
     append_flow(&mut backend, 2, BASE + 5_100, ended);
@@ -815,8 +807,6 @@ fn open_prunes_a_ghost_only_after_replaying_tail_evidence() {
     let (dir, mut backend) = setup();
     append(&mut backend, 1, BASE, 10);
 
-    // Simulate a legacy projection checkpoint that still holds a zero-traffic
-    // ghost created by the old unconditional insert.
     let ghost_flow = zero_flow(BASE + 1_000, BASE + 1_001, FlowLifecycle::Active);
     let gateway_id = GatewayId(backend.dictionary_id(Gateway, "gateway").unwrap());
     let ghost_key = Flow::new(&ghost_flow, &FlowAttribution::default())
@@ -844,8 +834,6 @@ fn open_prunes_a_ghost_only_after_replaying_tail_evidence() {
     .unwrap();
     backend.projection = Some(projection);
 
-    // Tail evidence reclassifies the ghost, so replay must still resolve it
-    // before pruning runs.
     let attribution = FlowAttribution {
         application_id: "ghost-app".into(),
         application_confidence: 0.9,
@@ -887,7 +875,6 @@ fn contrib_cooling_archives_older_than_60s_keeps_recent_and_preserves_totals() {
     let before_query = totals(&backend.query_window(ALL).unwrap());
     assert_eq!(before_query, [600, 300, 9, 3]);
 
-    // Cutoff = BASE + 130_000: t1 and t2 are < cutoff; t3 is >= cutoff.
     backend
         .maintain_retention(BASE + 190_000, POLICY, 1)
         .unwrap();
@@ -895,21 +882,17 @@ fn contrib_cooling_archives_older_than_60s_keeps_recent_and_preserves_totals() {
     let projection = backend.projection().unwrap();
     assert_eq!(projection.sessions.len(), 1);
     let session = projection.sessions.values().next().unwrap();
-    // Long-lived active flow stays open and keeps cumulative session totals.
     assert!(session.fact.ended_at_ms.is_none());
     assert_eq!(session.fact.upload_bytes, 600);
     assert_eq!(session.fact.download_bytes, 300);
     assert_eq!(session.fact.packets, 9);
-    // Only <60s entry (t3) remains hot.
     assert_eq!(session.contributions.0.len(), 1);
     let hot_entry = session.contributions.0.values().next().unwrap();
     assert_eq!(hot_entry.total.max_event_at_ms, (BASE + 140_000) as i64);
     assert_eq!(hot_entry.total.upload_bytes, 300);
 
-    // Query totals remain unchanged.
     assert_eq!(totals(&backend.query_window(ALL).unwrap()), before_query);
 
-    // contrib-archive contains cpart + cidx with the 2 cooled rows indexed by session_id.
     let sid = session.cursor_id.as_deref().unwrap().to_owned();
     let pulled = backend
         .contrib_archive
@@ -936,7 +919,6 @@ fn contrib_cooling_archives_older_than_60s_keeps_recent_and_preserves_totals() {
     );
     drop(contrib_snap);
 
-    // Exact boundary: max_event_at_ms == now - 60_000 stays hot; 1ms later cools it.
     backend
         .maintain_retention(BASE + 200_000, POLICY, 1)
         .unwrap();
@@ -1000,7 +982,6 @@ fn contrib_cooling_is_idempotent_across_repeated_maintain_and_checkpoint_reopen(
         .generation();
     assert_eq!(gen_after_first, 1);
 
-    // Repeated maintain at the same timestamp is completely idempotent.
     backend
         .maintain_retention(BASE + 150_000, POLICY, 1)
         .unwrap();
@@ -1012,7 +993,6 @@ fn contrib_cooling_is_idempotent_across_repeated_maintain_and_checkpoint_reopen(
     assert_eq!(snap.manifest.total_rows, 2);
     drop(snap);
 
-    // Append tail delta after checkpoint, reopen, verify totals and no duplicate cooling.
     append_flow(&mut backend, 3, BASE + 200_000, f3);
     let expected_totals = totals(&backend.query_window(ALL).unwrap());
     assert_eq!(expected_totals, [600, 0, 3, 3]);
@@ -1030,7 +1010,6 @@ fn contrib_cooling_is_idempotent_across_repeated_maintain_and_checkpoint_reopen(
         .values()
         .map(|s| s.contributions.0.len())
         .sum();
-    // Only the post-checkpoint tail delta (BASE + 200_000) is hot.
     assert_eq!(hot_contribs, 1);
     let sid = reopened
         .projection()
@@ -1044,7 +1023,6 @@ fn contrib_cooling_is_idempotent_across_repeated_maintain_and_checkpoint_reopen(
         .unwrap()
         .to_owned();
 
-    // Maintaining at BASE + 270_000 cools ONLY the tail delta, yielding 3 total cold rows.
     reopened
         .maintain_retention(BASE + 270_000, POLICY, 1)
         .unwrap();
@@ -1061,7 +1039,6 @@ fn contrib_cooling_is_idempotent_across_repeated_maintain_and_checkpoint_reopen(
 
 #[test]
 fn contrib_cooling_manifest_failure_preserves_hot_data_and_rolls_back_on_reopen() {
-    // Part A: contrib-archive manifest failure preserves hot contributions in memory and on reopen.
     {
         let (dir, mut backend) = setup();
         append(&mut backend, 1, BASE, 100);
@@ -1084,7 +1061,6 @@ fn contrib_cooling_manifest_failure_preserves_hot_data_and_rolls_back_on_reopen(
             )
             .is_err()
         );
-        // Hot contribution must still be present in projection when manifest commit fails.
         assert_eq!(
             projection
                 .sessions
@@ -1136,7 +1112,6 @@ fn contrib_cooling_manifest_failure_preserves_hot_data_and_rolls_back_on_reopen(
         );
     }
 
-    // Part B: traffic-archive manifest failure after contrib-archive commit rolls back on reopen.
     {
         let (dir, mut backend) = setup();
         append(&mut backend, 1, BASE, 100);
@@ -1148,14 +1123,12 @@ fn contrib_cooling_manifest_failure_preserves_hot_data_and_rolls_back_on_reopen(
                 .maintain_retention(BASE + 120_000, POLICY, 1)
                 .is_err()
         );
-        // contrib-archive manifest-1 was staged, while traffic-archive manifest-1 failed.
         assert!(backend.contrib_archive.pin_for_query().unwrap().is_some());
         assert!(backend.archive.snapshot().unwrap().is_none());
         fs::remove_dir(&blocker).unwrap();
         drop(backend);
 
         let mut reopened = TrafficEngine::open(dir.path()).unwrap();
-        // Uncommitted contrib manifest rolled back cleanly so journal replay preserves hot data.
         assert!(reopened.contrib_archive.pin_for_query().unwrap().is_none());
         assert_eq!(
             reopened
@@ -1192,19 +1165,16 @@ fn contrib_cooling_on_rotation_preserves_dict_refs_and_recovers() {
     };
     backend.append_batch(&b1, &[attr], BASE).unwrap();
 
-    // Force ingest rotation 1 hour later via oversized segment payload.
     let mut b2 = batch(2, BASE + HOUR, 200);
     b2.flows[0].client_port += 1;
     b2.flows[0].remote_ip = vec![198, 51, 100, 9];
     b2.flows[0].source_segment = "x".repeat(16 * 1024 * 1024);
     backend.append_batch(&b2, &[], BASE + HOUR).unwrap();
 
-    // Session 1's >60s contribution cooled during rotation checkpoint, while session 2 stayed hot.
     let snap = backend.contrib_archive.pin_for_query().unwrap().unwrap();
     assert_eq!(snap.manifest.total_rows, 1);
     drop(snap);
 
-    // Cold contribution's Domain and RemoteIp dictionary entries survived segment rotation.
     assert!(backend.dictionary_id(Domain, "cool-dict.example").is_some());
     assert!(backend.dictionary_id(RemoteIp, "192.0.2.1").is_some());
     drop(backend);
@@ -1253,10 +1223,10 @@ fn cold_contrib_pullback_conserves_across_minute_hour_day_and_dim_changes() {
 
     let attr_a = attributed_app("app-a", 0.5, "ordinary");
     for (seq, (at, upload)) in [
-        (started_at, 100),                        // Cold Day (BASE)
-        (BASE + DAY + 3 * HOUR + 1_000, 200),     // Cold Hour
-        (BASE + 2 * DAY + 4 * HOUR + 1_000, 300), // Cold Minute
-        (now - 10_000, 400),                      // Hot Minute (<60s)
+        (started_at, 100),
+        (BASE + DAY + 3 * HOUR + 1_000, 200),
+        (BASE + 2 * DAY + 4 * HOUR + 1_000, 300),
+        (now - 10_000, 400),
     ]
     .into_iter()
     .enumerate()
@@ -1303,7 +1273,6 @@ fn cold_contrib_pullback_conserves_across_minute_hour_day_and_dim_changes() {
         1
     );
 
-    // Delta 5 brings device_id + scope change (Internal -> Internet) + app-a -> app-b.
     let attr_b = attributed_app("app-b", 0.7, "ordinary");
     let d5_at = now - 5_000;
     let b5 = TelemetryBatch {
@@ -1323,7 +1292,6 @@ fn cold_contrib_pullback_conserves_across_minute_hour_day_and_dim_changes() {
     };
     backend.append_batch(&b5, &[attr_b], d5_at).unwrap();
 
-    // Late Evidence upgrades app-b -> app-c with domain + streaming role.
     let attr_c = FlowAttribution {
         domain: Some("video.example".into()),
         application_id: "app-c".into(),
@@ -1410,7 +1378,6 @@ fn cold_contrib_cow_failure_leaves_memory_and_archive_intact_and_recovers_on_reo
         .join("manifest-2.json.tmp");
     fs::create_dir(&blocker).unwrap();
 
-    // Part A: Direct Projection::apply failure must leave memory untouched.
     let youtube = FlowAttribution {
         application_id: "youtube".into(),
         application_confidence: 0.99,
@@ -1462,7 +1429,6 @@ fn cold_contrib_cow_failure_leaves_memory_and_archive_intact_and_recovers_on_reo
         );
     }
 
-    // Part B: reclassify_flow fails at COW after journaling Evidence, then recovers on reopen.
     assert!(
         backend
             .reclassify_flow("gateway", &b.flows[0], &youtube, BASE + 130_000)
@@ -1479,8 +1445,6 @@ fn cold_contrib_cow_failure_leaves_memory_and_archive_intact_and_recovers_on_reo
         Some("youtube")
     );
 
-    // Reclaim while contrib gen 2 is uncommitted relative to traffic checkpoint 1 must preserve
-    // gen 1 so a subsequent reopen rollback + tail replay still succeeds.
     reopened
         .maintain_retention(BASE + 130_000, POLICY, 1)
         .unwrap();
@@ -1525,7 +1489,6 @@ fn cold_contrib_reattribution_is_idempotent_across_duplicate_evidence_maintain_a
     let corr_after_first = backend.projection().unwrap().traffic.next_correction_id;
     let ev_after_first = backend.projection().unwrap().evidence_count;
 
-    // Duplicate Evidence is a complete no-op.
     backend
         .reclassify_flow("gateway", &b.flows[0], &attr_b, BASE + 131_000)
         .unwrap();
@@ -1544,7 +1507,6 @@ fn cold_contrib_reattribution_is_idempotent_across_duplicate_evidence_maintain_a
     );
     assert_eq!(backend.projection().unwrap().evidence_count, ev_after_first);
 
-    // Higher confidence for the same app IDs updates confidence without redundant COW or transfer.
     let attr_b_hi = attributed_app("app-b", 0.9, "ordinary");
     backend
         .reclassify_flow("gateway", &b.flows[0], &attr_b_hi, BASE + 132_000)
@@ -1563,7 +1525,6 @@ fn cold_contrib_reattribution_is_idempotent_across_duplicate_evidence_maintain_a
         corr_after_first
     );
 
-    // Repeated maintain and reopen preserve identical traffic, insights, and cold rows.
     backend
         .maintain_retention(BASE + 140_000, POLICY, 1)
         .unwrap();

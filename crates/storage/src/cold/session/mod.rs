@@ -37,10 +37,7 @@ use crate::query::{QueryError, SessionScanBudget};
 pub(crate) const SESSION_ROW_GROUP_ROWS: usize = 16_384;
 pub(crate) const SESSION_BATCH_ROWS: usize = 4_096;
 pub(crate) const DEFAULT_SESSION_COW_THRESHOLD: usize = 32_768;
-// Session compaction retains decoded rows in a BTreeMap and then builds the
-// sealed output vector. Bound that working set to one Parquet row group; larger
-// partitions remain readable across parts and are compacted as they shrink.
-pub(crate) const MAX_COMPACTED_SESSION_ROWS: u64 = SESSION_ROW_GROUP_ROWS as u64;
+pub(crate) const MAX_COMPACTION_WORKING_SET_ROWS: u64 = SESSION_ROW_GROUP_ROWS as u64;
 
 const SIDX_MAGIC: [u8; 4] = *b"NQSX";
 const SIDX_VERSION: u32 = 1;
@@ -98,6 +95,17 @@ pub(crate) struct ColdSessionRow {
     pub conf: f64,
     pub traffic_event_count: u64,
     pub dropped_contributions: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ColdAppClientRow<'a> {
+    pub session_id: &'a str,
+    pub last_seen_at_ms: i64,
+    pub application_id: u64,
+    pub protocol_id: u64,
+    pub device_id: u64,
+    pub ip_version: u8,
+    pub client_ip: &'a [u8],
 }
 
 impl ColdSessionRow {
@@ -210,11 +218,15 @@ pub(crate) struct SessionScanQuery {
     pub from_ms: i64,
     pub to_ms: i64,
     pub gateway_id: Option<u64>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub ascending: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub offset: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub limit: usize,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) struct SessionScanResult {
     pub rows: Vec<ColdSessionRow>,
@@ -377,8 +389,6 @@ impl FilteredColdRowGroupIter {
         if offsets.is_empty() {
             return Ok(Vec::new());
         }
-        // Each selection opens a full-column reader and can reread the same
-        // compressed pages, including the columns read by the filter.
         budget.charge_bytes(self.rg_compressed_bytes)?;
         let selection = build_row_selection(offsets, self.rg_rows);
         let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
@@ -495,6 +505,14 @@ pub(crate) struct SessionArchive {
 }
 
 impl SessionArchive {
+    pub(crate) fn generation_hint(&self) -> crate::cold::manifest::GenerationHint {
+        self.store.generation_hint()
+    }
+
+    pub(crate) fn refresh_generation_hint(&self, generation: u64) {
+        self.store.refresh_generation_hint(generation);
+    }
+
     pub(crate) fn open(
         root: &Path,
     ) -> io::Result<(Self, Option<ColdManifest<SessionArchiveState>>)> {
@@ -593,7 +611,6 @@ impl SessionArchive {
             .unwrap_or_default();
         let existing_entries = current_manifest.map_or(&[][..], |m| m.entries.as_slice());
 
-        // Group updates by (gateway_id, hour_bucket_ms) and deduplicate by latest revision.
         let mut updates_by_partition: BTreeMap<(u64, i64), BTreeMap<String, ColdSessionRow>> =
             BTreeMap::new();
         let mut touched_ids: BTreeSet<String> = remove_ids.clone();
@@ -631,7 +648,6 @@ impl SessionArchive {
             Ok::<_, io::Error>(entry)
         };
 
-        // Inspect existing parts (filtering out those expired by retention).
         let mut parts_by_partition: BTreeMap<(u64, i64), Vec<&ColdPartEntry>> = BTreeMap::new();
         for entry in existing_entries {
             let (_, max_ls) = entry.time_bounds();
@@ -644,7 +660,6 @@ impl SessionArchive {
                 .push(entry);
         }
 
-        // First identify which existing parts actually contain any `touched_ids` via `.sidx`.
         for ((gw, hour), parts) in parts_by_partition {
             let part_updates = updates_by_partition.remove(&(gw, hour));
             let mut hit_parts = Vec::new();
@@ -672,7 +687,6 @@ impl SessionArchive {
                 }
             }
 
-            // Keep untouched parts as-is.
             kept_entries.extend(untouched_parts);
 
             if hit_parts.is_empty() {
@@ -688,8 +702,6 @@ impl SessionArchive {
             }
 
             if total_hit_rows <= self.cow_threshold {
-                // Small partition: read hit parts, filter superseded/removed/updated IDs,
-                // merge updates, and write a clean replacement base part.
                 hit_parts.sort_by_key(|(p, _)| p.seq);
                 let mut merged: BTreeMap<String, (u64, ColdSessionRow)> = BTreeMap::new();
                 for (part, _) in &hit_parts {
@@ -737,9 +749,6 @@ impl SessionArchive {
                     kept_entries.push(sealed);
                 }
             } else {
-                // Large partition (> cow_threshold): keep hit parts intact, record per-ID
-                // `valid_from_seq = max_hit_seq + 1` (or `delta_seq` if updated in this
-                // partition), and write a COW delta part for updated rows in this partition.
                 let mut hit_id_max_seq: BTreeMap<String, u64> = BTreeMap::new();
                 for (part, hits) in hit_parts {
                     for id in hits {
@@ -781,7 +790,6 @@ impl SessionArchive {
             }
         }
 
-        // Remaining updates belong to brand new (gateway_id, hour_bucket_ms) partitions.
         for ((_gw, _hour), upds) in updates_by_partition {
             let mut rows: Vec<ColdSessionRow> = upds.into_values().collect();
             if rows.is_empty() {
@@ -790,7 +798,6 @@ impl SessionArchive {
             sort_session_rows(&mut rows);
             let seq = next_seq;
             next_seq += 1;
-            // Ensure superseded map lets this new seq be visible.
             for row in &rows {
                 if superseded.get(&row.session_id).is_some_and(|&v| v > seq) {
                     superseded.insert(row.session_id.clone(), seq);
@@ -839,7 +846,7 @@ impl SessionArchive {
         self.cow_replace(expected_generation, &[], &BTreeSet::new(), state)
     }
 
-    /// Merges multi-part / COW-delta partitions whose combined row count <= `MAX_COMPACTED_SESSION_ROWS`.
+    /// Merges multi-part / COW-delta partitions within the compaction working-set bound.
     pub(crate) fn compact(&self) -> io::Result<bool> {
         let Some(snapshot) = self.store.pin_for_query()? else {
             return Ok(false);
@@ -856,7 +863,7 @@ impl SessionArchive {
         let target = by_part.into_iter().find(|(_, parts)| {
             let has_delta = parts.iter().any(|p| p.is_cow_delta);
             let total_rows: u64 = parts.iter().map(|p| p.row_count).sum();
-            (parts.len() > 1 || has_delta) && total_rows <= MAX_COMPACTED_SESSION_ROWS
+            (parts.len() > 1 || has_delta) && total_rows <= MAX_COMPACTION_WORKING_SET_ROWS
         });
 
         let Some(((gw, hour), mut parts)) = target else {
@@ -908,7 +915,6 @@ impl SessionArchive {
         }
         next_entries.sort_by_key(|e| (e.gateway_id, e.hour_bucket_ms, e.seq));
 
-        // Prune any `superseded_sessions` entry that no longer masks any remaining part.
         let mut next_superseded = manifest.superseded_sessions.clone();
         let mut to_prune = Vec::new();
         for (id, &min_seq) in &next_superseded {
@@ -1052,8 +1058,6 @@ impl SessionArchive {
         self.count_rows(&snapshot, from_ms, Some(to_ms), hot_candidates, budget)
     }
 
-    // A finite upper bound selects the distinct overlapping-session count.
-    // The retention-only count has no upper bound or version deduplication.
     #[allow(clippy::too_many_lines)]
     fn count_rows(
         &self,
@@ -1320,6 +1324,7 @@ impl SessionArchive {
 
     /// O(log N) point lookup by `session_id` via `.sidx` Bloom filter + binary search
     /// + single row-group / single-row Parquet decode.
+    #[cfg(test)]
     pub(crate) fn lookup_session(&self, session_id: &str) -> io::Result<Option<ColdSessionRow>> {
         self.lookup_session_for_gateway(session_id, None)
     }
@@ -1396,7 +1401,6 @@ impl SessionArchive {
                     && min_valid_seq.is_none_or(|min_seq| entry.seq >= min_seq)
             })
             .collect();
-        // Check highest seq first so COW delta parts mask lower seq parts.
         candidates.sort_by_key(|entry| std::cmp::Reverse(entry.seq));
 
         for entry in candidates {
@@ -1430,6 +1434,7 @@ impl SessionArchive {
 
     /// Scans sessions in `[from_ms, to_ms)` using Parquet row-group `last_seen_at_ms` Min/Max
     /// statistics pruning, deduplicating across COW parts, and sorting/paginating deterministically.
+    #[cfg(test)]
     pub(crate) fn scan_sessions(&self, query: SessionScanQuery) -> io::Result<SessionScanResult> {
         let Some(snapshot) = self.store.pin_for_query()? else {
             return Ok(SessionScanResult {
@@ -1441,10 +1446,7 @@ impl SessionArchive {
         Self::scan_in_snapshot(self.directory(), &self.store, &snapshot, query)
     }
 
-    /// Visit every visible row in a time window without retaining a global
-    /// session-id map or sorting/paging the result. Rows are delivered in
-    /// manifest/part order; callers that aggregate must be order independent.
-    pub(crate) fn visit_window(
+    pub(crate) fn visit_window_unordered(
         &self,
         query: SessionScanQuery,
         visit: &mut impl FnMut(&ColdSessionRow) -> io::Result<()>,
@@ -1453,6 +1455,48 @@ impl SessionArchive {
             return Ok(SessionScanStats::default());
         };
         Self::visit_window_in_snapshot(self.directory(), &self.store, &snapshot, query, visit)
+    }
+
+    pub(crate) fn visit_app_clients(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        hot_ids: &HashSet<&str>,
+        visit: &mut impl FnMut(&ColdAppClientRow<'_>) -> io::Result<()>,
+    ) -> io::Result<(u64, i64)> {
+        let Some(snapshot) = self.store.pin_for_query()? else {
+            return Ok((0, 0));
+        };
+        let manifest = &snapshot.manifest;
+        let generation = manifest.generation;
+        let retained_from = manifest.state.sessions_retained_from_ms;
+        let from = from_ms.max(retained_from);
+        if from >= to_ms {
+            return Ok((generation, retained_from));
+        }
+        for entry in &manifest.entries {
+            let (min_ls, max_ls) = entry.time_bounds();
+            if max_ls < from || min_ls >= to_ms {
+                continue;
+            }
+            self.store.verify_entry_cached(entry)?;
+            let path = self.directory().join(&entry.filename);
+            read_pruned_app_client_rows(&path, from, to_ms, &mut |row| {
+                if hot_ids.contains(row.session_id)
+                    || manifest
+                        .superseded_sessions
+                        .get(row.session_id)
+                        .is_some_and(|&min_seq| entry.seq < min_seq)
+                {
+                    return Ok(());
+                }
+                visit(row)
+            })
+            .inspect_err(|_| {
+                let _ = self.store.invalidate_and_verify(entry);
+            })?;
+        }
+        Ok((generation, retained_from))
     }
 
     fn visit_window_in_snapshot(
@@ -1508,6 +1552,7 @@ impl SessionArchive {
         Ok(stats)
     }
 
+    #[cfg(test)]
     pub(crate) fn scan_in_snapshot(
         dir: &Path,
         store: &ColdManifestStore<SessionArchiveState>,

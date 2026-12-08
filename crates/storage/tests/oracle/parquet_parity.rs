@@ -1,5 +1,3 @@
-//! HG-9 compares the routed Rust query path with facts derived from the F1–F9 oracle.
-
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
@@ -8,7 +6,7 @@ use netqmon_storage::engine::{
     ApplicationId, CategoryId, DeviceId, DictionaryKind, DomainId, FlowSessionFact, FlowSessionKey,
     GatewayId, IpVersion, OrganizationId, ProtocolId, RemoteIpId, Tier, TrafficEngine, TrafficFact,
 };
-use netqmon_storage::query::{Dimension, FactKey, FactRow, MAX_PAGE_ROWS, QueryPlan, TimeWindow};
+use netqmon_storage::query::{Dimension, FactRow, MAX_PAGE_ROWS, QueryPlan, TimeWindow};
 
 use crate::equivalence_harness::EquivalenceHarness;
 use crate::fixtures::all_fixtures;
@@ -17,30 +15,24 @@ use crate::harness::OracleHarness;
 use crate::model::{
     DAY_MS, HOUR_MS, MINUTE_MS, OracleEvent, OracleMismatch, OracleModel, OracleRetentionPolicy,
 };
-use crate::store::{self, FactDimension, InMemoryStore, TrafficStore};
+use crate::reference_store::ReferenceStore;
 
 const GATE: &str = "HG-9";
-const DIMENSIONS: &[(Dimension, FactDimension)] = &[
-    (Dimension::Total, FactDimension::Total),
-    (Dimension::Gateway, FactDimension::Gateway),
-    (Dimension::Scope, FactDimension::Scope),
-    (Dimension::Direction, FactDimension::Direction),
-    (
-        Dimension::TransportProtocol,
-        FactDimension::TransportProtocol,
-    ),
-    (Dimension::IpVersion, FactDimension::IpVersion),
-    (Dimension::Device, FactDimension::Device),
-    (Dimension::Application, FactDimension::Application),
-    (Dimension::Category, FactDimension::Category),
-    (Dimension::Organization, FactDimension::Organization),
-    (Dimension::Protocol, FactDimension::Protocol),
-    (
-        Dimension::ApplicationProtocol,
-        FactDimension::ApplicationProtocol,
-    ),
-    (Dimension::Domain, FactDimension::Domain),
-    (Dimension::Destination, FactDimension::Destination),
+const DIMENSIONS: &[Dimension] = &[
+    Dimension::Total,
+    Dimension::Gateway,
+    Dimension::Scope,
+    Dimension::Direction,
+    Dimension::TransportProtocol,
+    Dimension::IpVersion,
+    Dimension::Device,
+    Dimension::Application,
+    Dimension::Category,
+    Dimension::Organization,
+    Dimension::Protocol,
+    Dimension::ApplicationProtocol,
+    Dimension::Domain,
+    Dimension::Destination,
 ];
 
 pub(super) fn check() -> GateCheckReport {
@@ -80,8 +72,6 @@ pub(super) fn check() -> GateCheckReport {
             );
         }
 
-        // Move every fixture contribution into the Day tier and reopen the engine.
-        // The reference retains minute facts and queries the same aligned windows.
         harness.apply_event(&OracleEvent::RunRetention {
             now_ms: u64::try_from(end).unwrap() + 2 * DAY_MS,
             policy: OracleRetentionPolicy {
@@ -131,7 +121,7 @@ pub(super) fn check() -> GateCheckReport {
             GateStatus::Fail
         },
         summary: format!(
-            "Rust Parquet vs InMemoryStore, 14 dimensions and unique sessions: {}",
+            "Rust Parquet vs ReferenceStore, 14 dimensions and unique sessions: {}",
             details.join(", ")
         ),
         mismatches,
@@ -149,12 +139,10 @@ fn decode_ip(bytes: &[u8]) -> IpAddr {
 fn reference_store(
     oracle: &OracleModel,
     backend: &TrafficEngine,
-) -> (InMemoryStore, BTreeSet<i64>, BTreeSet<i64>) {
-    let mut reference = InMemoryStore::default();
+) -> (ReferenceStore, BTreeSet<i64>, BTreeSet<i64>) {
+    let mut reference = ReferenceStore::default();
     let mut hours = BTreeSet::new();
     let mut days = BTreeSet::new();
-    // The engine supplies the numeric encoding of expected labels. All
-    // attribution, identity, event times, and counters come from the oracle.
     let id = |kind, name: &str| {
         backend
             .dictionary_id(kind, name)
@@ -227,47 +215,45 @@ fn reference_store(
                 .expect("append fixture fact to reference store");
         }
 
-        reference
-            .append_sessions(&[FlowSessionFact {
-                key: FlowSessionKey {
-                    gateway_id,
-                    ip_version,
-                    protocol,
-                    client_ip: decode_ip(&key.client_ip),
-                    client_port: u16::try_from(key.client_port).unwrap(),
-                    remote_ip,
-                    remote_port: u16::try_from(key.remote_port).unwrap(),
-                    direction,
-                    started_at_ms: key.started_at,
-                },
-                policy_flow: None,
-                scope,
-                last_seen_at_ms: session.last_seen_at,
-                ended_at_ms: session.ended_at,
-                lifecycle: if session.ended_at.is_some() {
-                    FlowLifecycle::Ended
-                } else {
-                    FlowLifecycle::Active
-                },
-                device_id,
-                application_id,
-                category_id,
-                organization_id,
-                protocol_id,
-                domain_id,
-                upload_bytes: u64::try_from(session.upload_bytes).unwrap(),
-                download_bytes: u64::try_from(session.download_bytes).unwrap(),
-                packets: u64::try_from(session.packets).unwrap(),
-                revision: 1,
-            }])
-            .expect("append fixture session to reference store");
+        reference.append_sessions(&[FlowSessionFact {
+            key: FlowSessionKey {
+                gateway_id,
+                ip_version,
+                protocol,
+                client_ip: decode_ip(&key.client_ip),
+                client_port: u16::try_from(key.client_port).unwrap(),
+                remote_ip,
+                remote_port: u16::try_from(key.remote_port).unwrap(),
+                direction,
+                started_at_ms: key.started_at,
+            },
+            policy_flow: None,
+            scope,
+            last_seen_at_ms: session.last_seen_at,
+            ended_at_ms: session.ended_at,
+            lifecycle: if session.ended_at.is_some() {
+                FlowLifecycle::Ended
+            } else {
+                FlowLifecycle::Active
+            },
+            device_id,
+            application_id,
+            category_id,
+            organization_id,
+            protocol_id,
+            domain_id,
+            upload_bytes: u64::try_from(session.upload_bytes).unwrap(),
+            download_bytes: u64::try_from(session.download_bytes).unwrap(),
+            packets: u64::try_from(session.packets).unwrap(),
+            revision: 1,
+        }]);
     }
     (reference, hours, days)
 }
 
 fn compare(
     harness: &EquivalenceHarness,
-    reference: &InMemoryStore,
+    reference: &ReferenceStore,
     window: TimeWindow,
     fixture: &'static str,
     phase: &str,
@@ -280,17 +266,13 @@ fn compare(
             dimension: format!("{phase} {window:?} {dimension}"),
             expected,
             actual,
-            hint: "Compare the Rust query path with independent F1–F9 facts in InMemoryStore"
+            hint: "Compare the Rust query path with independent F1–F9 facts in ReferenceStore"
                 .into(),
         });
     };
-    let expected_window = store::TimeWindow {
-        from_ms: window.from_ms,
-        to_ms: window.to_ms,
-    };
     let backend = harness.backend();
     let mut sealed_parts = 0;
-    for &(dimension, reference_dimension) in DIMENSIONS {
+    for &dimension in DIMENSIONS {
         let result = harness
             .query_engine()
             .execute(
@@ -326,13 +308,8 @@ fn compare(
             sealed_parts = parts;
         }
         let expected = reference
-            .query_facts(expected_window, reference_dimension)
-            .expect("query reference facts")
-            .into_iter()
-            .map(query_row)
-            .collect::<Vec<_>>();
-        // Exact ordered rows include the Top-K ranking and guard against
-        // preserving global totals while shifting counters between groups.
+            .query_facts(window, dimension)
+            .expect("query reference facts");
         if expected != result.rows {
             let first = expected
                 .iter()
@@ -350,7 +327,7 @@ fn compare(
         }
     }
     let expected = reference
-        .unique_session_count(expected_window)
+        .unique_session_count(window)
         .expect("count reference sessions");
     let actual = backend
         .unique_session_count(window)
@@ -359,31 +336,4 @@ fn compare(
         check("unique sessions", expected.to_string(), actual.to_string());
     }
     sealed_parts
-}
-
-fn query_row(row: store::FactRow) -> FactRow {
-    use store::FactKey as Key;
-    let key = match row.key {
-        Key::Total => FactKey::Total,
-        Key::Gateway(id) => FactKey::Gateway(id),
-        Key::Scope(scope) => FactKey::Scope(scope),
-        Key::Direction(direction) => FactKey::Direction(direction),
-        Key::TransportProtocol(protocol) => FactKey::TransportProtocol(protocol),
-        Key::IpVersion(version) => FactKey::IpVersion(version),
-        Key::Device(id) => FactKey::Device(id),
-        Key::Application(id) => FactKey::Application(id),
-        Key::Category(id) => FactKey::Category(id),
-        Key::Organization(id) => FactKey::Organization(id),
-        Key::Protocol(id) => FactKey::Protocol(id),
-        Key::ApplicationProtocol(app, proto) => FactKey::ApplicationProtocol(app, proto),
-        Key::Domain(id) => FactKey::Domain(id),
-        Key::Destination(id) => FactKey::Destination(id),
-    };
-    FactRow {
-        key,
-        upload_bytes: row.upload_bytes,
-        download_bytes: row.download_bytes,
-        packets: row.packets,
-        flow_count: row.flow_count,
-    }
 }

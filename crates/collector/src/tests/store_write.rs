@@ -82,7 +82,6 @@ fn traffic_write_path_does_not_touch_legacy_traffic_tables() {
         BatchDisposition::Duplicate
     );
 
-    // A late sample has no direction but should update the uploaded session.
     let flow = &batch.flows[0];
     let sample = dpi::CachedResult::for_test(
         batch.gateway_id.clone(),
@@ -248,7 +247,6 @@ fn traffic_ack_still_requires_durable_journal_before_accept() {
         reopened.accept_batch(&batch).unwrap(),
         BatchDisposition::Duplicate
     );
-    // A synthetic missing sequence zero would block this batch after recovery.
     let later = traffic_batch(&enrolled.gateway_id, 1025, START + 60_000);
     assert_eq!(
         reopened.accept_batch(&later).unwrap(),
@@ -273,8 +271,6 @@ fn control_plane_tables_still_owned_by_sqlite() {
             observed_at_unix_ms: START,
             ..DeviceDiscoveryObservation::default()
         });
-    // The traffic append can succeed even if SQLite commit fails. The retry
-    // must finish metadata and the Collector's acceptance exactly once.
     state
         .lock()
         .storage
@@ -354,7 +350,6 @@ fn control_plane_tables_still_owned_by_sqlite() {
 #[test]
 fn dns_retention_slice_does_not_repeat_traffic_maintenance() {
     let (_dir, state, gateway) = setup();
-    let cache_generation = state.summary_pages.generation();
     {
         let inner = state.lock();
         inner
@@ -369,8 +364,11 @@ fn dns_retention_slice_does_not_repeat_traffic_maintenance() {
             .unwrap();
     }
 
-    assert!(state.prune_expired_dns(START + 2_000).unwrap());
-    assert_eq!(state.summary_pages.generation(), cache_generation);
+    let batch = state.prune_expired_dns(START + 2_000, 500).unwrap();
+    let deleted = batch.deleted;
+    let complete = batch.progress == crate::DnsPruneProgress::Complete;
+    assert_eq!(deleted, 1);
+    assert!(complete);
     let count: i64 = state
         .lock()
         .storage
@@ -433,7 +431,6 @@ async fn new_database_creates_only_control_plane_tables() {
         );
     }
 
-    // End-to-end local control-plane + traffic ingestion + queries work without legacy tables.
     let enrolled = state
         .enroll(&EnrollRequest {
             enrollment_token: ENROLLMENT_TOKEN.into(),
@@ -526,7 +523,6 @@ fn startup_recovers_control_plane_wal() {
         "expected an uncheckpointed WAL while the writer is open"
     );
 
-    // Snapshot the database group exactly as a crash would leave it.
     let crashed = root.join("crashed.db");
     std::fs::copy(&live, &crashed).unwrap();
     std::fs::copy(&wal, root.join("crashed.db-wal")).unwrap();
@@ -548,4 +544,127 @@ fn startup_recovers_control_plane_wal() {
         )
         .unwrap();
     assert_eq!(value, "wal");
+}
+
+#[test]
+fn compaction_outcome_respects_interval_between_ticks() {
+    let dir = tempdir().unwrap();
+    let control_db = dir.path().join("compaction.db");
+    let traffic_dir = dir.path().join("compaction.traffic");
+    let state =
+        CollectorState::open_with_traffic_dir(ENROLLMENT_TOKEN, &control_db, &traffic_dir).unwrap();
+
+    let first = state
+        .run_maintenance_locked(
+            crate::MaintenanceKind::Rollup,
+            crate::COMPACTION_INTERVAL_MS,
+        )
+        .unwrap();
+    assert_eq!(first, crate::CompactionOutcome::Completed);
+
+    let within_window = state
+        .run_maintenance_locked(
+            crate::MaintenanceKind::Rollup,
+            crate::COMPACTION_INTERVAL_MS + 60_000,
+        )
+        .unwrap();
+    assert_eq!(within_window, crate::CompactionOutcome::NotDue);
+
+    let after_window = state
+        .run_maintenance_locked(
+            crate::MaintenanceKind::Rollup,
+            crate::COMPACTION_INTERVAL_MS * 2,
+        )
+        .unwrap();
+    assert_eq!(after_window, crate::CompactionOutcome::Completed);
+}
+
+#[test]
+fn with_traffic_store_rejects_database_path_and_non_directory() {
+    let dir = tempdir().unwrap();
+    let control_db = dir.path().join("control.db");
+    let regular_file = dir.path().join("not-a-dir");
+    std::fs::write(&regular_file, b"file").unwrap();
+
+    let storage = crate::open_sqlite_for_collector(&control_db).unwrap();
+    let state = CollectorState::with_storage(
+        ENROLLMENT_TOKEN,
+        storage,
+        crate::classifier::ClassifierHandle::test_default(),
+    )
+    .unwrap();
+    let same_path_err = match state.with_traffic_store(&control_db) {
+        Ok(_) => panic!("must reject traffic directory equal to sqlite database path"),
+        Err(err) => err,
+    };
+    assert!(same_path_err.to_string().contains("separate directory"));
+
+    let storage = crate::open_sqlite_for_collector(&control_db).unwrap();
+    let state = CollectorState::with_storage(
+        ENROLLMENT_TOKEN,
+        storage,
+        crate::classifier::ClassifierHandle::test_default(),
+    )
+    .unwrap();
+    let file_err = match state.with_traffic_store(&regular_file) {
+        Ok(_) => panic!("must reject existing non-directory traffic path"),
+        Err(err) => err,
+    };
+    assert!(file_err.to_string().contains("not a directory"));
+}
+
+#[tokio::test]
+async fn dns_prune_round_reports_backlog_when_lock_times_out_and_drains_multi_batch_ttl() {
+    let (_dir, state, gateway) = setup();
+    let now = crate::http_ingest::unix_time_ms();
+    {
+        let inner = state.lock();
+        for index in 0..7_u64 {
+            inner
+                .storage
+                .connection()
+                .execute(
+                    "INSERT INTO dns_observations
+                        (gateway_id, client_ip, domain, answer_ip, record_type, ttl, observed_at, expires_at)
+                     VALUES (?1, X'C0000201', ?2, X'C0000202', 1, 1, ?3, ?4)",
+                    rusqlite::params![
+                        gateway.gateway_id,
+                        format!("expired-{index}.test"),
+                        (now - 5_000) as i64,
+                        (now - 1_000 - index) as i64
+                    ],
+                )
+                .unwrap();
+        }
+    }
+
+    let held_guard = state.retention_lock.clone().lock_owned().await;
+    let blocked = crate::http_ingest::run_dns_prune_round(
+        state.clone(),
+        std::time::Duration::from_millis(25),
+        4,
+    )
+    .await;
+    assert_eq!(
+        blocked,
+        crate::http_ingest::DnsPruneRound {
+            deleted: 0,
+            outcome: crate::http_ingest::DnsPruneRoundOutcome::BacklogPending,
+        }
+    );
+    drop(held_guard);
+
+    let drained = crate::http_ingest::run_dns_prune_round(
+        state.clone(),
+        std::time::Duration::from_secs(2),
+        4,
+    )
+    .await;
+    assert_eq!(
+        drained,
+        crate::http_ingest::DnsPruneRound {
+            deleted: 7,
+            outcome: crate::http_ingest::DnsPruneRoundOutcome::Drained,
+        }
+    );
 }

@@ -67,7 +67,6 @@ export function Header({
 
   return (
     <header className="sticky top-0 z-10 flex h-[52px] w-full shrink-0 items-center justify-between border-b border-border bg-surface px-4 lg:px-6 select-none">
-      {/* Left: Mobile Menu Toggle & Title */}
       <div className="flex items-center gap-3 min-w-0">
         <button
           onClick={onMobileMenuToggle}
@@ -89,9 +88,7 @@ export function Header({
         </div>
       </div>
 
-      {/* Right: Status Indicators, Page Actions, Language Switcher, Theme Toggle, User Menu */}
       <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-        {/* Gateway Status Badge */}
         <div
           className="hidden md:flex items-center gap-1.5 px-2 py-1 rounded-md border border-border bg-surface-subtle text-xs text-foreground-secondary"
           title={t("header.gatewayStatus", {
@@ -109,7 +106,6 @@ export function Header({
           />
         </div>
 
-        {/* Realtime Live Indicator */}
         <div className="flex items-center">
           {isLive === "loading" ? (
             <span
@@ -138,13 +134,10 @@ export function Header({
           )}
         </div>
 
-        {/* Custom Header Actions Slot */}
         {actions && <div className="flex items-center gap-1.5">{actions}</div>}
 
-        {/* Language Switcher */}
         <LanguageSwitcher variant="header" />
 
-        {/* Theme Switcher Button */}
         <button
           onClick={cycleTheme}
           className="flex size-8 items-center justify-center rounded-md border border-border bg-surface text-foreground-secondary hover:bg-surface-hover hover:text-foreground transition-colors cursor-pointer"
@@ -154,7 +147,6 @@ export function Header({
           {getThemeIcon()}
         </button>
 
-        {/* User Menu & Logout */}
         {username !== null && (
           <div className="relative">
             <button
@@ -168,7 +160,6 @@ export function Header({
               <span className="hidden sm:inline">{username}</span>
             </button>
 
-            {/* User Dropdown */}
             {userMenuOpen && (
               <>
                 <div

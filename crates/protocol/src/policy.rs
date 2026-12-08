@@ -431,8 +431,6 @@ impl PolicyWireFrame {
     /// # Errors
     ///
     /// Returns an error when a field, identity, size, or checksum is invalid.
-    // Keep the exhaustive protocol-frame validation in one match so adding a
-    // wire variant cannot silently bypass a branch-specific validation path.
     #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> Result<(), String> {
         match self {

@@ -110,7 +110,6 @@ test.describe("traffic policies", () => {
     const waitForRefresh = async () => {
       await Promise.all([
         page.waitForResponse("**/api/policies/deployment?*"),
-        // Keep the field idle through a full polling cycle and its render.
         page.waitForTimeout(5_500),
       ]);
     };

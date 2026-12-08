@@ -38,7 +38,6 @@ DATA_DIR="${TMP_DIR}/data"
 CONTROL_DIR="${TMP_DIR}/control"
 mkdir -p "${DATA_DIR}/usr/bin" "${DATA_DIR}/usr/share/netqmon" "${DATA_DIR}/etc/config" "${DATA_DIR}/etc/init.d" "${CONTROL_DIR}" "${OUTPUT_DIR}"
 
-# 1. Populate data payload
 cp "${BINARY_PATH}" "${DATA_DIR}/usr/bin/netqmon-agent"
 chmod 0755 "${DATA_DIR}/usr/bin/netqmon-agent"
 
@@ -51,11 +50,10 @@ chmod 0755 "${DATA_DIR}/etc/init.d/netqmon"
 cp "${ROOT_DIR}/scripts/benchmark/openwrt-sfo-compatibility.sh" "${DATA_DIR}/usr/share/netqmon/openwrt-sfo-compatibility.sh"
 chmod 0755 "${DATA_DIR}/usr/share/netqmon/openwrt-sfo-compatibility.sh"
 
-# 2. Populate control files
 cat << EOF > "${CONTROL_DIR}/control"
 Package: netqmon-agent
 Version: ${VERSION}
-Depends: kmod-sched-core, kmod-sched-bpf, kmod-veth, kmod-ifb, ip-full, tc-full
+Depends: kmod-sched-core, kmod-sched-bpf, kmod-sched, kmod-veth, kmod-ifb, ip-full, tc-full, nftables-json, libelf, zlib
 Section: net
 Architecture: ${ARCH}
 Maintainer: netqmon Authors
@@ -86,12 +84,10 @@ exit 0
 EOF
 chmod 0755 "${CONTROL_DIR}/prerm"
 
-# 3. Create sub-archives
 (cd "${DATA_DIR}" && tar --format ustar -czf "${TMP_DIR}/data.tar.gz" .)
 (cd "${CONTROL_DIR}" && tar --format ustar -czf "${TMP_DIR}/control.tar.gz" .)
 printf "2.0\n" > "${TMP_DIR}/debian-binary"
 
-# 4. Create agent package
 PACKAGE_NAME="netqmon-agent_${VERSION}_${ARCH}.ipk"
 PACKAGE_FILE="${OUTPUT_DIR}/${PACKAGE_NAME}"
 
@@ -122,7 +118,6 @@ EOF
     echo "Successfully built optional priority package: ${PRIORITY_PACKAGE_FILE}"
 fi
 
-# 5. Create LuCI package
 LUCI_TMP_DIR="${TMP_DIR}/luci"
 LUCI_DATA_DIR="${LUCI_TMP_DIR}/data"
 LUCI_CONTROL_DIR="${LUCI_TMP_DIR}/control"

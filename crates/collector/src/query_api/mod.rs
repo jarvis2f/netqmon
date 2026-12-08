@@ -54,7 +54,6 @@ pub(crate) fn effective_application_id<'a>(
 mod execution;
 mod geo_accumulator;
 pub(crate) mod store;
-pub(crate) mod summary_cache;
 
 mod flows;
 mod settings;
@@ -330,7 +329,7 @@ fn parse_insight_window(
             &error.body_text(),
         ))
     })?;
-    let to = query.to.unwrap_or_else(now_ms);
+    let to = query.to.unwrap_or_else(|| now_ms() / 60_000 * 60_000);
     let from = query
         .from
         .unwrap_or_else(|| to.saturating_sub(DEFAULT_INSIGHT_WINDOW_MS));
@@ -390,7 +389,6 @@ struct FlowPageOptions {
     cursor: Option<FlowCursor>,
 }
 
-// The persistent page header needs no traffic history, flows, or aggregate scans.
 async fn overview_status(State(state): State<CollectorState>) -> Response {
     let topology = state
         .realtime_snapshot()
@@ -822,7 +820,6 @@ struct UpdateClientRequest {
     device_type: Option<Option<String>>,
 }
 
-// Missing fields leave a setting unchanged; explicit null clears it.
 fn deserialize_client_update<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1738,13 +1735,12 @@ fn geo_summary_value(
 fn query_clients(
     connection: &Connection,
     page: Page,
-    _window: Option<(i64, i64)>,
-    projected_traffic: Option<&str>,
-    traffic_last_seen: Option<&HashMap<i64, i64>>,
+    projected_traffic: &str,
+    traffic_last_seen: &HashMap<i64, i64>,
 ) -> rusqlite::Result<(Vec<Value>, u64)> {
     let total: i64 = scalar(connection, "SELECT COUNT(*) FROM devices", [])?;
-    let traffic_json = projected_traffic.ok_or(rusqlite::Error::InvalidQuery)?;
-    let last_traffic_seen_map = traffic_last_seen.ok_or(rusqlite::Error::InvalidQuery)?;
+    let traffic_json = projected_traffic;
+    let last_traffic_seen_map = traffic_last_seen;
     let sql = "WITH client_page AS (
              SELECT d.id AS device_id,
                     COALESCE(SUM(t.upload_bytes), 0) AS upload_bytes,

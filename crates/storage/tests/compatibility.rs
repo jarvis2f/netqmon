@@ -151,7 +151,6 @@ fn handle_client(stream: &mut TcpStream, db: &Arc<Mutex<MockClickHouseDb>>) {
         String::new()
     } else if body_str.contains("ALTER TABLE auth_sessions DELETE") {
         let mut mock = db.lock().unwrap();
-        // Extract token_hash from query: WHERE token_hash = '...'
         if let Some(pos) = body_str.find("token_hash = '") {
             let start = pos + 14;
             if let Some(end) = body_str[start..].find('\'') {
@@ -330,7 +329,6 @@ fn handle_client(stream: &mut TcpStream, db: &Arc<Mutex<MockClickHouseDb>>) {
         }
     } else if body_str.contains("FROM ingest_batches") {
         let mock = db.lock().unwrap();
-        // dup check: gateway_id, boot_id, sequence
         let mut count = 0;
         if let (Some(g_pos), Some(b_pos), Some(s_pos)) = (
             body_str.find("gateway_id = '"),
@@ -468,7 +466,6 @@ fn backend_compatibility_identical_fixtures_and_semantic_parity() {
     assert_eq!(reader.backend_name(), "clickhouse");
     assert!(reader.clickhouse_storage().is_some());
 
-    // 1. Gateway registration
     let token_hash = [42u8; 32];
     assert!(
         sqlite
@@ -520,7 +517,6 @@ fn backend_compatibility_identical_fixtures_and_semantic_parity() {
             .unwrap()
     );
 
-    // 2. Admin user management
     assert!(!sqlite.admin_exists().unwrap());
     assert!(!clickhouse.admin_exists().unwrap());
 
@@ -554,7 +550,6 @@ fn backend_compatibility_identical_fixtures_and_semantic_parity() {
     assert_eq!(sqlite_user.username, ch_user.username);
     assert_eq!(sqlite_user.password_hash, ch_user.password_hash);
 
-    // 3. Auth Sessions & deletion
     let session_token = [7u8; 32];
     sqlite
         .create_session("u-1", &session_token, 1_000, 10_000)
@@ -583,7 +578,6 @@ fn backend_compatibility_identical_fixtures_and_semantic_parity() {
     assert!(sqlite.session(&session_token, 2_000).unwrap().is_none());
     assert!(clickhouse.session(&session_token, 2_000).unwrap().is_none());
 
-    // 4. Batch persistence & deduplication (ClickHouse verified against independent input expectations)
     let batch = TelemetryBatch {
         gateway_id: "gw-100".to_owned(),
         boot_id: "boot-xyz".to_owned(),
@@ -633,13 +627,11 @@ fn backend_compatibility_identical_fixtures_and_semantic_parity() {
     let gateway_after_batch = clickhouse.gateway().unwrap().expect("gateway after batch");
     assert_eq!(gateway_after_batch.agent_token_hash, [9; 32]);
 
-    // Duplicate batch check
     let ch_dup = clickhouse
         .persist_classified_batch(&batch, &attributions, &[], 60_000)
         .unwrap();
     assert_eq!(ch_dup, PersistDisposition::Duplicate);
 
-    // 5. DNS Resolution (ClickHouse verified against independent input expectations)
     let ch_dom = clickhouse
         .resolve_domain("gw-100", &[192, 168, 1, 100], &[93, 184, 216, 34], 60_001)
         .unwrap();
@@ -665,7 +657,6 @@ fn backend_compatibility_identical_fixtures_and_semantic_parity() {
         StorageBackend::resolve_recent_domains(&clickhouse, "gw-100", &recent_lookup).unwrap();
     assert_eq!(ch_recent_batch, vec![ch_recent_dom]);
 
-    // 6. Traffic Totals (verified against independent fixture byte/packet/flow totals)
     let ch_traffic = reader.query_total_traffic(0, 120_000).unwrap();
     let [clickhouse_bucket] = ch_traffic.as_slice() else {
         panic!("expected one traffic bucket from ClickHouse");
@@ -676,7 +667,6 @@ fn backend_compatibility_identical_fixtures_and_semantic_parity() {
     assert_eq!(clickhouse_bucket.packets, 20);
     assert_eq!(clickhouse_bucket.flow_count, 1);
 
-    // 7. Retention Policy Roundtrip
     let policy = RetentionPolicy {
         flow_sessions_days: 14,
         dns_days: 7,

@@ -20,7 +20,6 @@ fn crash_after_staging_parquet_parts_cleans_all_archives_on_reopen() {
         .unwrap();
     let traffic = crate::seal::seal(engine.archive.directory(), 1, &facts).unwrap();
 
-    // Recreate the durable Parquet staging boundary with the real writer output.
     let staged = [
         (session_archive.directory(), session.filename.as_str()),
         (
@@ -127,7 +126,6 @@ fn crash_after_staging_cold_sidecars_removes_orphan_parts_and_validates_committe
             final_index,
         )
     });
-    // Block index finalization after the Parquet part has been finalized.
     assert_eq!(
         sessions.seal_part(1, false, &[row]).unwrap_err().kind(),
         ErrorKind::IsADirectory
@@ -202,7 +200,9 @@ fn crash_after_staging_cold_sidecars_removes_orphan_parts_and_validates_committe
 
 #[test]
 fn crash_before_projection_rename_restores_previous_checkpoint_and_replays_tail() {
-    let (dir, mut engine) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine =
+        TrafficEngine::open_with_contribution_limit(dir.path(), Ok("37".into())).unwrap();
     append(&mut engine, 1, BASE, 10);
     engine.maintain_traffic(NOW, POLICY).unwrap();
     let old_checkpoint = dir.path().join("projection-1.json.zst");
@@ -211,8 +211,6 @@ fn crash_before_projection_rename_restores_previous_checkpoint_and_replays_tail(
     append(&mut engine, 2, NOW, 20);
     let next_checkpoint = dir.path().join("projection-2.json.zst");
     let temp = dir.path().join("projection-2.json.zst.tmp");
-    let legacy_temp = dir.path().join("projection-1.json.tmp");
-    fs::write(&legacy_temp, b"incomplete checkpoint").unwrap();
     fs::create_dir(&next_checkpoint).unwrap();
     assert_eq!(
         engine
@@ -230,10 +228,18 @@ fn crash_before_projection_rename_restores_previous_checkpoint_and_replays_tail(
         engine.archive.snapshot().unwrap().unwrap().checkpoint(),
         Some(1)
     );
+    assert_eq!(
+        engine
+            .projection()
+            .unwrap()
+            .traffic
+            .contribution_limit
+            .get(),
+        37
+    );
     assert_eq!(fs::read(old_checkpoint).unwrap(), old_bytes);
     assert!(!next_checkpoint.exists());
     assert!(!temp.exists());
-    assert!(!legacy_temp.exists());
     assert_acknowledged_batches(&mut engine, &[(1, BASE, 10), (2, NOW, 20)]);
 
     engine.maintain_traffic(NOW + HOUR, POLICY).unwrap();
@@ -271,7 +277,6 @@ fn crash_with_sessions_manifest_ahead_of_traffic_preserves_both_acknowledged_vie
     append(&mut engine, 2, at, 20);
     let expected = session_row_at(&engine, at);
     let now = at + HOUR;
-    // Session revisions are published before eviction and the traffic checkpoint.
     let blocker = engine.archive.directory().join("manifest-2.json.tmp");
     fs::create_dir(&blocker).unwrap();
     assert!(engine.maintain_traffic(now, POLICY).is_err());
@@ -437,7 +442,7 @@ fn crash_before_journal_seal_switch_repairs_tail_and_rejects_damage_inside_ack_b
 
     drop(engine);
     let mut damaged = committed.clone();
-    damaged[4] ^= 1; // Alter the first frame CRC without changing the sealed length.
+    damaged[4] ^= 1;
     fs::write(&journal, damaged).unwrap();
     let error = TrafficEngine::open(dir.path()).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::InvalidData);
@@ -505,8 +510,6 @@ fn crash_mid_session_retention_reclaim_recovers_committed_partitions_and_waterma
     drop(old);
     drop(engine);
 
-    // Model a crash after phase 1 removed the retired manifest and synced the
-    // directory, while phase 2 still had the retired part and sidecar to unlink.
     fs::remove_file(&old_manifest).unwrap();
     fs::File::open(old_manifest.parent().unwrap())
         .unwrap()
@@ -673,7 +676,6 @@ fn session_by_id_looks_up_hot_sessions_including_ipv6_and_colon_gateways() {
     assert_eq!(got_v6.destination_segment, "dns");
     assert!(got_v6.contributions.as_ref().is_some_and(|c| !c.is_empty()));
 
-    // Non-canonical variants and missing IDs must not match.
     let non_canonical = v4_id.replace("[a, 0, 0, 2]", "[0a, 0, 0, 2]");
     assert_eq!(engine.session_by_id(&non_canonical).unwrap(), None);
     assert_eq!(
@@ -753,8 +755,6 @@ fn session_by_id_falls_back_to_cold_sidx_and_returns_none_when_missing() {
         (sid, record)
     };
 
-    // Keep one newer ended session hot via max_sessions=1 so the older archived
-    // session is evicted from hot projection while retained in sessions-archive.
     let now = BASE + HOUR;
     append_flow(
         &mut engine,
@@ -879,8 +879,6 @@ fn session_counts_summary_combines_hot_and_cold_manifest_without_scanning_parque
         }
     );
 
-    // 1 cooled ended session (archived & evicted), 1 recent ended session (kept hot),
-    // and 2 active sessions (kept hot).
     let now = BASE + HOUR;
     let cooled_ended = FlowDelta {
         client_port: 10_001,
@@ -943,8 +941,6 @@ fn session_counts_summary_combines_hot_and_cold_manifest_without_scanning_parque
         }
     );
 
-    // Corrupt the cold Parquet file on disk: summary reads only the manifest and succeeds,
-    // while cold point lookup reads Parquet and fails closed.
     let archive = engine.session_archive.as_ref().unwrap();
     let entry = archive.pin_for_query().unwrap().unwrap().manifest.entries[0].clone();
     let part_path = archive.directory().join(&entry.filename);

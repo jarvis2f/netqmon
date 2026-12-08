@@ -1,7 +1,7 @@
 # NetQmon Controller Configuration & Port Reference
 
 The NetQmon Controller is the central server component of the NetQmon observability stack, packaged and deployed as a Docker container. It coordinates two core runtime processes:
-* **`netqmon-collector`**: High-performance telemetry ingestion and query engine (supporting SQLite and ClickHouse backends, bounded nDPI deep packet analysis, GeoIP, and MAC OUI vendor resolution), which also hosts the static `controller-ui` web console, cookie session authentication, and `/api/*` endpoints directly on the UI listener.
+* **`netqmon-collector`**: High-performance telemetry ingestion and query engine (supporting the `local` SQLite control-plane + journal/Parquet traffic backend and optional ClickHouse, bounded nDPI deep packet analysis, GeoIP, and MAC OUI vendor resolution), which also hosts the static `controller-ui` web console, cookie session authentication, and `/api/*` endpoints directly on the UI listener.
 * **`netqmon-classifier-manager`**: Classification daemon supervisor and signed component update coordinator.
 
 ---
@@ -96,6 +96,8 @@ Migrated tables: `sites`, `gateways`, `users`, `devices` (including `display_nam
 The `flow_sessions_days` setting controls session retention: maintenance evicts finished sessions older than the retention window from the projection and cold archive. Sessions still inside the attribution window or inside the retention window are kept.
 
 Read APIs execute on bounded blocking workers: two to four interactive reads, one analysis/diagnostics read, and two overview/status/license reads have separate capacity. Slow diagnostics and insights cannot occupy interactive or overview slots, including on small hosts. Insights responses are cached for 10 seconds per exact request URI; concurrent identical requests share a computation, and failed responses are not cached.
+
+Queries taking longer than 1 second log `slow query handler` with the route path, queue wait time, and total handling duration (query parameters are omitted). Telemetry batches taking longer than 2 seconds log `slow telemetry batch processing` with batch size, flow count, and handling duration so they can be correlated with Agent timeout logs.
 
 ### 2.3 Network Listeners & Service Bindings
 

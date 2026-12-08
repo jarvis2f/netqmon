@@ -215,7 +215,6 @@ async fn p2a4_measure_icon_cache() {
         size_of::<IconCacheStats>()
     );
 
-    // 1. Measure 100 hits (8 KiB each) + 1000 misses weight vs estimated heap
     let provider = Arc::new(MockProvider::default());
     let payload = Box::leak(vec![0xABu8; 8192].into_boxed_slice());
     for i in 0..100 {
@@ -231,7 +230,6 @@ async fn p2a4_measure_icon_cache() {
         let _ = cache
             .get_or_fetch("favicon-im", &host, provider.clone())
             .await;
-        // key ("favicon-im:" + host) + content_type ("image/png") + payload + entry overhead
         est_heap += ("favicon-im:".len() + host.len())
             + "image/png".len()
             + 8192
@@ -259,7 +257,6 @@ async fn p2a4_measure_icon_cache() {
         est_heap.saturating_sub(stats_all.weighted_size_bytes as usize)
     );
 
-    // 2. Hit rate across max_bytes under Zipf-like 500-domain 16 KiB icon working set (8 MiB unique)
     let icon_16k = Box::leak(vec![0xCDu8; 16384].into_boxed_slice());
     let ws_provider = Arc::new(MockProvider::default());
     for i in 0..500 {
@@ -274,7 +271,6 @@ async fn p2a4_measure_icon_cache() {
         for i in 0..500 {
             p.hit(&format!("app-{i:04}.example"), icon_16k);
         }
-        // 2000 requests with 80/20 hot-set skew (top 100 domains get 80% of requests)
         let mut total_reqs = 0usize;
         for step in 0..2000usize {
             let idx = if step % 5 != 0 {

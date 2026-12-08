@@ -35,7 +35,6 @@ fn append_and_read_roundtrip_preserves_seq_and_payload() {
     assert_eq!(writer.sealed_len(), 27);
     drop(writer);
 
-    // Supply a second segment so that lexical ordering would replay seq 10 first.
     let mut writer = JournalWriter::open(next_segment.path(), 10).unwrap();
     writer.append(records[1].clone()).unwrap();
     drop(writer);
@@ -127,7 +126,6 @@ fn corrupted_middle_frame_stops_reading_without_panic() {
 
     let path = dir.path().join("journal-30.log");
     let mut file = OpenOptions::new().write(true).open(&path).unwrap();
-    // Modify a payload byte without touching framing or the following record.
     file.seek(SeekFrom::Start(
         first_len + HEADER_LEN + u64::from(RECORD_PREFIX_LEN),
     ))
@@ -178,8 +176,6 @@ fn sync_survives_sigkill() {
         writeln!(stdout, "\n{READY}").unwrap();
         stdout.flush().unwrap();
         drop(stdout);
-        // The parent holds the other end open until SIGKILL. If it exits early,
-        // EOF releases this reader without leaving a hung child.
         let _ = io::stdin().read_exact(&mut [0]);
         return;
     }
@@ -298,7 +294,6 @@ fn compressed_frame_crc_detects_corruption() {
 
     let path = dir.path().join("journal-0.log");
     let mut bytes = fs::read(&path).unwrap();
-    // Change the timestamp while leaving the Zstd frame intact.
     bytes[20] ^= 1;
     fs::write(path, &bytes).unwrap();
     let mut reader = JournalReader::open(dir.path()).unwrap();
@@ -314,7 +309,6 @@ fn compressed_frame_crc_detects_corruption() {
 fn legacy_and_compressed_frames_replay_in_the_same_segment() {
     let dir = tempdir().unwrap();
     let records = [record(0), compressible_record(1), record(2)];
-    // Hand-built original-format fixture, independent of the current writer.
     let mut legacy = vec![19, 0, 0, 0];
     let mut body = 0u64.to_le_bytes().to_vec();
     body.extend_from_slice(&(-1_234_567i64).to_le_bytes());
@@ -350,7 +344,7 @@ fn compressed_frame_rejects_invalid_zstd_even_with_valid_crc() {
 
     let path = dir.path().join("journal-0.log");
     let mut bytes = fs::read(&path).unwrap();
-    bytes[28] ^= 1; // Zstd magic
+    bytes[28] ^= 1;
     let crc = crc32(&[&bytes[..4], &bytes[8..]]);
     bytes[4..8].copy_from_slice(&crc.to_le_bytes());
     fs::write(path, &bytes).unwrap();

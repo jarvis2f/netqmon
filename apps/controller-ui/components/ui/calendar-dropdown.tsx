@@ -35,11 +35,9 @@ function CalendarDropdown({
 }) {
   const defaultClassNames = getDefaultClassNames();
 
-  // Custom dropdown component with scrollable Select (v10 pattern)
   const CustomDropdown = (props: DropdownProps) => {
     const { options, value, onChange, "aria-label": ariaLabel } = props;
 
-    // Find the selected option to display its label
     const selectedOption = options?.find((option) => option.value === value);
 
     const handleValueChange = (newValue: string | null) => {

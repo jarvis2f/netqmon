@@ -1,8 +1,3 @@
-//! Frozen V1 baseline and current storage correctness gates.
-//!
-//! Run with:
-//! `DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib NETQMON_DPI_ENABLED=false cargo test -p netqmon-storage --test oracle_equivalence -- --nocapture --test-threads=1`
-
 #![allow(
     clippy::cast_possible_wrap,
     clippy::cast_precision_loss,
@@ -21,19 +16,8 @@ mod harness;
 mod model;
 #[path = "oracle/parquet_parity.rs"]
 mod parquet_parity;
-// Compile the private reference store without expanding the production API.
-#[path = "../src"]
-mod reference_source {
-    pub mod dictionary;
-    pub mod store;
-}
-use reference_source::{dictionary, store};
-mod fact {
-    pub use netqmon_storage::engine::{
-        ApplicationId, CategoryId, DeviceId, DomainId, FlowSessionFact, FlowSessionKey, GatewayId,
-        IpVersion, OrganizationId, ProtocolId, RemoteIpId, TrafficFact,
-    };
-}
+#[path = "oracle/reference_store.rs"]
+mod reference_store;
 
 use equivalence_harness::EquivalenceHarness;
 use gates::{GateStatus, evaluate_all_gates, judge_gate_report};

@@ -181,8 +181,6 @@ export function ClientDetailDashboard({
   ];
 
   useEffect(() => {
-    // Online state uses a 30s threshold; a coarse tick avoids an extra full
-    // re-render every second on top of the realtime snapshots.
     const tick = () => setNow(Date.now());
     const first = window.setTimeout(tick, 0);
     const timer = window.setInterval(tick, 5_000);

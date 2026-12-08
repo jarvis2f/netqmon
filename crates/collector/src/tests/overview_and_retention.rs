@@ -67,7 +67,6 @@ async fn overview_counts_applications_above_2000_combinations_and_merges_unknown
         });
     };
 
-    // 500 apps * 5 protocols = 2,500 combinations (> 2,000 threshold)
     for app_idx in 0..500 {
         for proto_idx in 0..5 {
             push_flow(
@@ -77,7 +76,6 @@ async fn overview_counts_applications_above_2000_combinations_and_merges_unknown
             );
         }
     }
-    // Deduplication rules: empty / "unknown" merge, and unknown-app + known-protocol maps to "protocol:<p>"
     push_flow(2_500, "", "unknown");
     push_flow(2_501, "unknown", "");
     push_flow(2_502, "unknown", "quic");
@@ -101,7 +99,6 @@ async fn overview_counts_applications_above_2000_combinations_and_merges_unknown
     }
 
     let json = fetch_overview_json(crate::internal_router(state)).await;
-    // 500 named apps + "unknown" + "protocol:quic" + "protocol:dns" = 503
     assert_eq!(json["data"]["application_count"], 503);
     assert_eq!(json["data"]["last_24_hours"]["upload_bytes"], 2_505 * 100);
     assert!(json["data"]["gateway_status"].is_string());
@@ -127,7 +124,6 @@ async fn overview_cache_invalidates_across_continuous_writes_and_high_combinatio
         .unwrap();
 
     let now = unix_time_ms();
-    // Seed 4,500 combinations to exercise the high-cardinality application/protocol rollup.
     let flows = (0..4_500_usize)
         .map(|idx| d8_combination_flow(idx, now - 60_000, 50))
         .collect();
@@ -162,7 +158,6 @@ async fn overview_cache_invalidates_across_continuous_writes_and_high_combinatio
     let first = fetch_overview_json(router.clone()).await;
     assert_eq!(first["data"]["application_count"], 900);
 
-    // Continuous writes with new applications must invalidate overview cache via generation.
     for step in 1..=10_u64 {
         let ts = now - 60_000 + step * 100;
         let write_batch = TelemetryBatch {
@@ -284,7 +279,6 @@ async fn telemetry_capacity_exhausted_returns_503_without_acking_and_allows_retr
             ..TelemetryBatch::default()
         };
 
-    // Two batches of 8,500 entries would cross the 4 MiB limit (16,384 entries).
     let first_batch = make_batch(1, 0, 8_500, 100);
     let accepted = router
         .clone()
@@ -314,7 +308,6 @@ async fn telemetry_capacity_exhausted_returns_503_without_acking_and_allows_retr
         "expected capacity_exhausted in 503 body, got: {rejected_text}"
     );
 
-    // Auth and validation errors remain unchanged while capacity is exhausted.
     let unauthorized = router
         .clone()
         .oneshot(telemetry_request(&rejected_batch, "invalid-token"))
@@ -330,7 +323,6 @@ async fn telemetry_capacity_exhausted_returns_503_without_acking_and_allows_retr
         .unwrap();
     assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
 
-    // Rejected batch must not be ACKed or recorded in SQLite / traffic engine.
     assert_eq!(state.stats().accepted_batches, 1);
     {
         let inner = state.lock();
@@ -361,10 +353,8 @@ async fn telemetry_capacity_exhausted_returns_503_without_acking_and_allows_retr
     };
     assert_eq!(total_upload_before_retry(), 8_500 * 100);
 
-    // Advance maintenance past the 60s cooling window so hot contributions cool to cold.
     assert!(state.run_maintenance_at(false, now + 120_000).unwrap());
 
-    // Agent retries the exact same batch and succeeds.
     let retried = router
         .clone()
         .oneshot(telemetry_request(&rejected_batch, &enrolled.agent_token))
@@ -388,7 +378,6 @@ async fn telemetry_capacity_exhausted_returns_503_without_acking_and_allows_retr
         assert_eq!(max_seq, 2);
     }
 
-    // Re-sending the now-accepted batch is treated as an idempotent duplicate.
     let duplicate = router
         .oneshot(telemetry_request(&rejected_batch, &enrolled.agent_token))
         .await
@@ -421,7 +410,6 @@ async fn internal_flow_detail_preserves_ui_isolation_and_auth() {
         percent_encoding::utf8_percent_encode(flow_id, percent_encoding::NON_ALPHANUMERIC)
             .to_string();
 
-    // Direct internal listener returns 200 for known flow ID and 404 for unknown ID.
     let detail_response = internal_router(state.clone())
         .oneshot(
             Request::builder()
@@ -452,7 +440,6 @@ async fn internal_flow_detail_preserves_ui_isolation_and_auth() {
         .unwrap();
     assert_eq!(missing_response.status(), StatusCode::NOT_FOUND);
 
-    // UI listener continues isolating /internal/* routes and requiring session cookies on /api/*.
     let dist = tempfile::tempdir().unwrap();
     std::fs::write(dist.path().join("index.html"), "<main>ui</main>").unwrap();
     let ui_app = ui::listener::router(
@@ -550,7 +537,6 @@ async fn put_retention_http_e2e_1_7_30_expand_30_1_shrink_and_7_no_backfill() {
         percent_encoding::utf8_percent_encode(id, percent_encoding::NON_ALPHANUMERIC).to_string()
     };
 
-    // Part 1: Verify 1 -> 7 -> 30 expansion makes cross-day cold sessions visible via /internal/flows.
     {
         let state = test_state();
         let pub_router = public_router(state.clone());
@@ -558,17 +544,14 @@ async fn put_retention_http_e2e_1_7_30_expand_30_1_shrink_and_7_no_backfill() {
         let enrolled = enroll_agent(&pub_router).await;
         let now = unix_time_ms();
 
-        // Default policy starts at flow_sessions_days = 1.
         let (status, initial) =
             get_internal_json(&int_router, "/internal/settings/retention").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(initial["data"]["flow_sessions_days"], 1);
 
-        // Expand 1 -> 7 via HTTP PUT.
         let put_7 = put_retention_http(&int_router, 7).await;
         assert_eq!(put_7["data"]["flow_sessions_days"], 7);
 
-        // Ingest a cross-day session (now - 3d) and a recent session (now - 2h).
         let batch_1 = TelemetryBatch {
             gateway_id: enrolled.gateway_id.clone(),
             boot_id: "boot-ret-1".to_owned(),
@@ -589,7 +572,6 @@ async fn put_retention_http_e2e_1_7_30_expand_30_1_shrink_and_7_no_backfill() {
             .unwrap();
         assert_eq!(ingest_res.status(), StatusCode::NO_CONTENT);
 
-        // Trigger retention run so both cooled sessions seal into cold sessions-archive partitions.
         let (run_status, _) = get_internal_json(&int_router, "/internal/flows?limit=20").await;
         assert_eq!(run_status, StatusCode::OK);
         let run_resp = int_router
@@ -604,14 +586,13 @@ async fn put_retention_http_e2e_1_7_30_expand_30_1_shrink_and_7_no_backfill() {
             .await
             .unwrap();
         assert_eq!(run_resp.status(), StatusCode::OK);
-        assert_eq!(cold_session_archive_files(&state).len(), 4); // 2 sparts + 2 sidxs
+        assert_eq!(cold_session_archive_files(&state).len(), 4);
 
         let (list_7_status, list_7) =
             get_internal_json(&int_router, "/internal/flows?limit=20").await;
         assert_eq!(list_7_status, StatusCode::OK);
         assert_eq!(list_7["data"].as_array().unwrap().len(), 2);
 
-        // Expand 7 -> 30 via HTTP PUT; cross-day cold session stays visible.
         let put_30 = put_retention_http(&int_router, 30).await;
         assert_eq!(put_30["data"]["flow_sessions_days"], 30);
         let (list_30_status, list_30) =
@@ -620,7 +601,6 @@ async fn put_retention_http_e2e_1_7_30_expand_30_1_shrink_and_7_no_backfill() {
         assert_eq!(list_30["data"].as_array().unwrap().len(), 2);
     }
 
-    // Part 2: Verify 30 -> 1 immediate invisibility & cold partition deletion, followed by 1 -> 7 no-backfill.
     let state = test_state();
     let pub_router = public_router(state.clone());
     let int_router = internal_router(state.clone());
@@ -651,9 +631,8 @@ async fn put_retention_http_e2e_1_7_30_expand_30_1_shrink_and_7_no_backfill() {
         .unwrap();
     assert_eq!(ingest_res.status(), StatusCode::NO_CONTENT);
 
-    // Seal all 3 hourly buckets into cold sessions-archive via PUT (same 30d policy).
     put_retention_http(&int_router, 30).await;
-    assert_eq!(cold_session_archive_files(&state).len(), 6); // 3 sparts + 3 sidxs
+    assert_eq!(cold_session_archive_files(&state).len(), 6);
 
     let (status_30, flows_30) = get_internal_json(&int_router, "/internal/flows?limit=20").await;
     assert_eq!(status_30, StatusCode::OK);
@@ -681,10 +660,9 @@ async fn put_retention_http_e2e_1_7_30_expand_30_1_shrink_and_7_no_backfill() {
         .unwrap()
         .to_owned();
 
-    // Shrink 30 -> 1 via HTTP PUT: cold partitions > 1d must be deleted immediately and disappear from /internal/flows.
     let put_1 = put_retention_http(&int_router, 1).await;
     assert_eq!(put_1["data"]["flow_sessions_days"], 1);
-    assert_eq!(cold_session_archive_files(&state).len(), 2); // only the now-2h partition remains
+    assert_eq!(cold_session_archive_files(&state).len(), 2);
 
     let (status_1, flows_1) = get_internal_json(&int_router, "/internal/flows?limit=20").await;
     assert_eq!(status_1, StatusCode::OK);
@@ -708,7 +686,6 @@ async fn put_retention_http_e2e_1_7_30_expand_30_1_shrink_and_7_no_backfill() {
     assert_eq!(kept_status, StatusCode::OK);
     assert_eq!(kept_detail["data"]["id"], id_2h);
 
-    // Expand 1 -> 7 via HTTP PUT: old deleted sessions do NOT backfill, only new data accumulates.
     let put_back_7 = put_retention_http(&int_router, 7).await;
     assert_eq!(put_back_7["data"]["flow_sessions_days"], 7);
     assert_eq!(cold_session_archive_files(&state).len(), 2);
@@ -728,7 +705,6 @@ async fn put_retention_http_e2e_1_7_30_expand_30_1_shrink_and_7_no_backfill() {
         assert_eq!(detail_status, StatusCode::NOT_FOUND);
     }
 
-    // New telemetry ingested after 1 -> 7 accumulates and is visible.
     let batch_new = TelemetryBatch {
         gateway_id: enrolled.gateway_id.clone(),
         boot_id: "boot-ret-2".to_owned(),
@@ -860,7 +836,6 @@ async fn put_retention_releases_collector_inner_lock_before_traffic_store_and_ha
     let int_router = internal_router(state.clone());
     let enrolled = enroll_agent(&pub_router).await;
 
-    // 1. Prove PUT /internal/settings/retention releases CollectorInner before locking traffic_queries.
     {
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -876,7 +851,6 @@ async fn put_retention_releases_collector_inner_lock_before_traffic_store_and_ha
         let put_router = int_router.clone();
         let put_task = tokio::spawn(async move { put_retention_http(&put_router, 7).await });
 
-        // Wait until SQLite has persisted flow_sessions_days = 7 while put_task is blocked on traffic_guard.
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if let Ok(inner) = state.inner.try_lock()
@@ -895,7 +869,6 @@ async fn put_retention_releases_collector_inner_lock_before_traffic_store_and_ha
         .await
         .expect("put_retention should write SQLite and release CollectorInner before locking the traffic store");
 
-        // CollectorInner must NOT be held while put_task waits on traffic_queries.
         assert!(
             state.inner.try_lock().is_ok(),
             "CollectorInner lock must be released before traffic store retention runs"
@@ -911,7 +884,6 @@ async fn put_retention_releases_collector_inner_lock_before_traffic_store_and_ha
         assert_eq!(put_res["data"]["flow_sessions_days"], 7);
     }
 
-    // 2. Concurrent PUT /internal/settings/retention + GET /internal/flows + POST /v1/ingest/telemetry must not deadlock.
     let now = unix_time_ms();
     let mut handles = Vec::new();
     for worker in 0..4 {
@@ -994,7 +966,6 @@ async fn put_retention_concurrent_short_long_ordering_and_traffic_failure_retry(
         percent_encoding::utf8_percent_encode(id, percent_encoding::NON_ALPHANUMERIC).to_string()
     };
 
-    // 1. Short -> Long concurrent PUTs: serialized so old short task cannot advance watermark after new long PUT returns 200.
     {
         let state = test_state();
         let pub_router = public_router(state.clone());
@@ -1060,7 +1031,6 @@ async fn put_retention_concurrent_short_long_ordering_and_traffic_failure_retry(
         let long_router = int_router.clone();
         let long_task = tokio::spawn(async move { put_retention_http(&long_router, 30).await });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        // Because PUTs are serialized, long_task must NOT overwrite SQLite or return before short_task completes.
         assert!(!long_task.is_finished());
         assert_eq!(
             state
@@ -1102,7 +1072,6 @@ async fn put_retention_concurrent_short_long_ordering_and_traffic_failure_retry(
         assert_eq!(get_body["data"]["flow_sessions_days"], 30);
     }
 
-    // 2. Long -> Short concurrent PUTs: final policy & archive watermark both shorten to 1d.
     {
         let state = test_state();
         let pub_router = public_router(state.clone());
@@ -1217,7 +1186,6 @@ async fn put_retention_concurrent_short_long_ordering_and_traffic_failure_retry(
         assert!(wm >= i64::try_from(now - DAY_MS).unwrap());
     }
 
-    // 3. traffic store apply failure returns retryable 503, rolls back SQLite, invalidates cache, and retry succeeds.
     {
         let state = test_state();
         let pub_router = public_router(state.clone());
@@ -1261,7 +1229,6 @@ async fn put_retention_concurrent_short_long_ordering_and_traffic_failure_retry(
             let queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
             queries.backend.test_sessions_retained_from_ms().unwrap()
         };
-        let cache_gen_before = state.summary_pages.generation();
 
         {
             let mut queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
@@ -1297,8 +1264,6 @@ async fn put_retention_concurrent_short_long_ordering_and_traffic_failure_retry(
         let fail_json: serde_json::Value = serde_json::from_slice(&fail_bytes).unwrap();
         assert_eq!(fail_json["error"]["code"], "retention_apply_failed");
 
-        // Cache must be invalidated even when traffic store apply fails, and GET + archive watermark must agree.
-        assert!(state.summary_pages.generation() > cache_gen_before);
         let (get_after_fail_status, get_after_fail) =
             get_internal_json(&int_router, "/internal/settings/retention").await;
         assert_eq!(get_after_fail_status, StatusCode::OK);
@@ -1318,7 +1283,6 @@ async fn put_retention_concurrent_short_long_ordering_and_traffic_failure_retry(
             StatusCode::OK
         );
 
-        // Clear fault and retry -> succeeds and shrinks watermark consistently.
         {
             let mut queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
             queries.backend.set_test_disk_budgets(None);
@@ -1416,7 +1380,6 @@ async fn put_retention_post_commit_faults_preserve_sqlite_and_retry_in_same_proc
             .unwrap();
         assert_eq!(ingest_res.status(), StatusCode::NO_CONTENT);
         put_retention_http(&int_router, 30).await;
-        // Ingest an additional un-evicted 5d flow so shrink triggers projection eviction + checkpoint + rotate.
         let batch2 = TelemetryBatch {
             gateway_id: enrolled.gateway_id.clone(),
             boot_id: "boot-post-fault-2".to_owned(),
@@ -1452,7 +1415,6 @@ async fn put_retention_post_commit_faults_preserve_sqlite_and_retry_in_same_proc
             let queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
             queries.backend.test_sessions_retained_from_ms().unwrap()
         };
-        let cache_gen_before = state.summary_pages.generation();
 
         let blocker = {
             let mut queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
@@ -1466,8 +1428,6 @@ async fn put_retention_post_commit_faults_preserve_sqlite_and_retry_in_same_proc
                 }
                 FaultKind::Rotate => {
                     let next_seq = queries.backend.test_next_ingest_seq();
-                    // Eviction no longer rewrites the dictionary base, so ask the
-                    // engine to rotate explicitly before injecting the fault.
                     queries.backend.test_force_rotate_once();
                     queries
                         .backend
@@ -1505,7 +1465,6 @@ async fn put_retention_post_commit_faults_preserve_sqlite_and_retry_in_same_proc
         );
         let fail_bytes = to_bytes(fail_resp.into_body(), 16 * 1024).await.unwrap();
         let fail_json: serde_json::Value = serde_json::from_slice(&fail_bytes).unwrap();
-        assert!(state.summary_pages.generation() > cache_gen_before);
         {
             let queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
             assert!(queries.backend.test_has_projection());
@@ -1613,8 +1572,6 @@ async fn put_retention_cancellation_preserves_order_rollback_cache_and_periodic_
         percent_encoding::utf8_percent_encode(id, percent_encoding::NON_ALPHANUMERIC).to_string()
     };
 
-    // 1. Cancelled PUT waiting on traffic store lock keeps ordering guard until its blocking task completes;
-    //    subsequent PUT runs strictly after it.
     {
         let state = test_state();
         let pub_router = public_router(state.clone());
@@ -1676,7 +1633,6 @@ async fn put_retention_cancellation_preserves_order_rollback_cache_and_periodic_
         .await
         .expect("short PUT should persist to SQLite and block on traffic_queries");
 
-        // Cancel the waiting HTTP handler future!
         short_task.abort();
         let cancel_err = short_task.await.unwrap_err();
         assert!(cancel_err.is_cancelled());
@@ -1684,7 +1640,6 @@ async fn put_retention_cancellation_preserves_order_rollback_cache_and_periodic_
         let long_router = int_router.clone();
         let long_task = tokio::spawn(async move { put_retention_http(&long_router, 30).await });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        // Guard must still be owned by the cancelled PUT's blocking task!
         assert!(!long_task.is_finished());
         assert_eq!(
             state
@@ -1716,8 +1671,6 @@ async fn put_retention_cancellation_preserves_order_rollback_cache_and_periodic_
         assert_eq!(get_body["data"]["flow_sessions_days"], 30);
     }
 
-    // 2. Cancelled failing PUT still rolls back SQLite and invalidates summary cache;
-    //    periodic maintenance and /retention/run wait on the same guard and never consume uncommitted 1d.
     {
         let state = test_state();
         let pub_router = public_router(state.clone());
@@ -1761,9 +1714,7 @@ async fn put_retention_cancellation_preserves_order_rollback_cache_and_periodic_
             let queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
             queries.backend.test_sessions_retained_from_ms().unwrap()
         };
-        let cache_gen_before = state.summary_pages.generation();
 
-        // Block session manifest publish so 0->1 fails pre-commit while 0->0 maintenance succeeds.
         let blocker = {
             let queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
             let next_sgen = queries
@@ -1811,13 +1762,14 @@ async fn put_retention_cancellation_preserves_order_rollback_cache_and_periodic_
         .await
         .expect("short PUT should persist 1d temporarily before blocking on traffic_queries");
 
-        // Cancel the failing PUT before releasing traffic store lock.
         short_task.abort();
         let _ = short_task.await;
 
-        // Start both periodic maintenance and /internal/settings/retention/run while cancelled PUT holds guard.
-        let maint_handle =
-            super::spawn_maintenance(state.clone(), std::time::Duration::from_millis(10), true);
+        let maint_handle = super::spawn_maintenance(
+            state.clone(),
+            std::time::Duration::from_millis(10),
+            crate::MaintenanceKind::Retention,
+        );
         let run_router = int_router.clone();
         let run_task = tokio::spawn(async move {
             run_router
@@ -1847,7 +1799,6 @@ async fn put_retention_cancellation_preserves_order_rollback_cache_and_periodic_
         let _ = maint_handle.await;
         std::fs::remove_dir(&blocker).unwrap();
 
-        assert!(state.summary_pages.generation() > cache_gen_before);
         let (get_status, get_body) =
             get_internal_json(&int_router, "/internal/settings/retention").await;
         assert_eq!(get_status, StatusCode::OK);
@@ -1898,8 +1849,6 @@ async fn reporting_settings_http_defaults_toggle_and_running_conflict() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["data"]["enabled"], true);
 
-    // Seed a running state so the manual trigger takes the 409 path without
-    // starting a network report.
     let seeded = serde_json::json!({
         "enabled": true,
         "running": true,

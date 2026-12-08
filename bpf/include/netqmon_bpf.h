@@ -37,12 +37,19 @@
 #define BPF_F_NO_PREALLOC 1
 #define MAX_FLOW_VERDICT_ENTRIES 16384
 
+enum netqmon_sample_counter {
+    NETQMON_SAMPLE_COUNTER_SAMPLED_FLOWS = 0,
+    NETQMON_SAMPLE_COUNTER_SAMPLED_BYTES = 1,
+    NETQMON_SAMPLE_COUNTER_SAMPLE_DROPS = 2,
+    NETQMON_SAMPLE_COUNTER_DROPPED_SAMPLE_BYTES = 3,
+    NETQMON_SAMPLE_COUNTER_SUBMITTED_EVENTS = 4,
+};
+
 #define TC_ACT_OK 0
 #define TC_ACT_SHOT 2
 
 #define NETQMON_HOOK_INGRESS 1
 #define NETQMON_HOOK_EGRESS 2
-/* Read-only observation immediately before the QoS egress class rewrite. */
 #define NETQMON_HOOK_QOS_EGRESS_PRE 3
 #define NETQMON_VERDICT_BLOCK 1
 #define NETQMON_VERDICT_SHAPE 2
@@ -212,8 +219,6 @@ struct flow_verdict {
     __u8 reserved[3];
 };
 
-/* Original client -> remote endpoint, independent of the ephemeral port,
- * interface and flow lifetime. MAC binding prevents address-reuse spillover. */
 struct endpoint_block_key {
     __u8 ip_version;
     __u8 protocol;
@@ -345,4 +350,4 @@ static __always_inline __u16 netqmon_ntohs(__be16 value)
     return __builtin_bswap16(value);
 }
 
-#endif /* NETQMON_BPF_H */
+#endif

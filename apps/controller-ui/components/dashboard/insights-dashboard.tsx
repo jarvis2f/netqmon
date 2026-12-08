@@ -184,7 +184,6 @@ function resolveInsightText(
     }
   }
 
-  // Populate common aliases
   const clientName = (item.params?.name ??
     item.params?.client ??
     item.affected_client?.name ??

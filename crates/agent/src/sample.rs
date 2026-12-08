@@ -1,4 +1,3 @@
-//! Pure packet observation: no protocol detection or payload logging.
 use crate::{
     conntrack::ConntrackContext,
     flow::{FLOW_KEY_SIZE, FlowKey, policy_flow_id},
@@ -10,7 +9,6 @@ use netqmon_protocol::v1::{Direction as WireDirection, FlowSample, FlowSampleKey
 pub const SAMPLE_EVENT_SIZE: usize = 4176;
 const SAMPLE_EVENT_HEADER_SIZE: usize = 80;
 
-/// Decode metadata first; allocate/copy payload only for eligible observations.
 pub fn decode_sample(
     bytes: &[u8],
     network: &NetworkContext,

@@ -24,14 +24,12 @@ async fn insights_and_diagnostics_share_unknown_protocol_rule() {
                 client_port: 10_011,
                 ..flow(3, recent, 1_000_000)
             },
-            // DoH encrypted DNS flow (1.1.1.1:443) with protocol:quic.
             FlowDelta {
                 client_mac: mac_one.clone(),
                 client_port: 10_012,
                 remote_ip: vec![1, 1, 1, 1],
                 ..flow(4, recent, 1_000)
             },
-            // Second client has 100% pure unknown >= 1 MiB.
             FlowDelta {
                 client_ip: vec![10, 0, 0, 3],
                 client_mac: mac_two.clone(),
@@ -79,7 +77,6 @@ async fn insights_and_diagnostics_share_unknown_protocol_rule() {
 
     let diag = ok(&traffic, "/internal/settings/diagnostics").await;
     assert_eq!(diag["data"]["active_flows"], 1);
-    // 5 sessions: 1 app, 2 protocol-only (quic), 2 pure unknown -> unknown_ratio = 2/5 = 0.4.
     assert_eq!(diag["data"]["unknown_ratio"], 0.4);
     assert_eq!(diag["data"]["recognition"]["traffic"]["total_flows"], 5);
     assert_eq!(diag["data"]["recognition"]["traffic"]["unknown_rate"], 0.4);
@@ -107,7 +104,6 @@ async fn insights_and_diagnostics_share_unknown_protocol_rule() {
         .iter()
         .find(|item| item["code"] == "classification.unknown_ratio_high")
         .unwrap();
-    // Pure unknown bytes = (1_000_000 + 1_200_000) * 1.5 = 3_300_000 (protocol:quic excluded).
     assert_eq!(ratio_item["evidence"]["unknown_bytes"], 3_300_000);
     assert_eq!(ratio_item["evidence"]["total_bytes"], 9_301_500);
     assert_eq!(ratio_item["severity"], "warning");
@@ -503,8 +499,6 @@ async fn traffic_session_endpoints_enforce_scan_budgets_and_deadline() {
         }
     }
 
-    // A deadline expiry reports the timeout for the global flows search, but a
-    // client relation returns the groups proven so far instead of failing.
     queries.lock().unwrap().engine = QueryEngine::new(QueryLimits {
         timeout: std::time::Duration::from_nanos(1),
         ..QueryLimits::default()
@@ -529,7 +523,6 @@ async fn traffic_session_endpoints_enforce_scan_budgets_and_deadline() {
 #[tokio::test]
 async fn insights_reads_minutes_when_the_session_scan_would_exceed_its_budget() {
     let at = now_ms() - MINUTE;
-    // Distinct client ports produce 64 sessions but one shared minute row.
     let flows = (1..=64)
         .map(|index| FlowDelta {
             remote_ip: vec![1, 1, 1, 1],
@@ -622,7 +615,6 @@ async fn insights_uses_the_retained_tail_when_history_is_truncated() {
         .unwrap();
     assert_eq!(dns["evidence"]["observed_bytes"], 150);
 
-    // Expire the minute just before start so retention advances to start.
     let expired = start - MINUTE;
     let expired_batch = batch(2, expired, vec![flow(2, expired, 100)]);
     {
@@ -647,8 +639,6 @@ async fn insights_uses_the_retained_tail_when_history_is_truncated() {
             .unwrap();
     }
 
-    // A window that crosses the retention boundary still answers from the
-    // retained minute tail plus the aggregate analyses.
     let (status, body) = get(
         &state,
         &format!(
@@ -660,8 +650,6 @@ async fn insights_uses_the_retained_tail_when_history_is_truncated() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    // A 30-day window must answer instead of failing: aggregate analyses cover
-    // the full window and minute-level heuristics use the retained tail.
     let (status, body) = get(
         &state,
         &format!("/internal/insights?from={}&to={}", end - 30 * DAY, end),
@@ -718,7 +706,6 @@ async fn insights_24h_72000_rows_latency() {
     }
 
     let uri = format!("/internal/insights?from={start}&to={end}&limit=20");
-    // Each request uses a fresh router and therefore measures a cache miss.
     for _ in 0..5 {
         std::hint::black_box(ok(&state, &uri).await);
     }
@@ -912,8 +899,6 @@ async fn indexed_flow_pages_match_c296c19_http_bytes() {
             traffic
                 .backend
                 .maintain_retention(
-                    // Expire the older rows while the newest rows are still inside
-                    // the correction window in both hot eviction modes.
                     3 * DAY + 1,
                     TrafficRetention {
                         minute_days: 7,
@@ -968,7 +953,6 @@ async fn indexed_flow_pages_match_c296c19_http_bytes() {
                                 .then(|| body["data"][0]["id"].as_str())
                                 .flatten()
                         });
-                        // For single-item queries, also probe a cursor beyond the data.
                         let Some(cursor) = cursor else { break };
                         assert!(page < 5, "{phase} {uri}");
                         let cursor = if body["pagination"]["next_cursor"].is_null() {

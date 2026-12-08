@@ -283,7 +283,6 @@ fn compact_networks<'a>(values: impl Iterator<Item = &'a str>) -> Vec<String> {
         if let Ok(network) = value.parse::<NetworkPrefix>() {
             networks.push(network);
         } else {
-            // Preserve malformed input so nft reports the same configuration error as before.
             invalid.push(value.to_owned());
         }
     }

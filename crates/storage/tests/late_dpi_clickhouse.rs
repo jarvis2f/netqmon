@@ -48,8 +48,6 @@ fn disposable_clickhouse() -> TestDatabase {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    // Only generated ASCII identifiers reach the CREATE/DROP statements. Keep
-    // the configured database untouched, even when several tests share a server.
     config.database = format!(
         "netqmon_test_{}_{timestamp}_{}",
         std::process::id(),
@@ -107,6 +105,64 @@ fn device_type_fixture(gateway_id: String, now: u64) -> (TelemetryBatch, DeviceI
         evidence: vec![],
     };
     (batch, identity)
+}
+
+#[test]
+#[ignore = "requires a disposable ClickHouse database"]
+fn partial_write_retry_keeps_counters_and_one_acceptance() {
+    let database = disposable_clickhouse();
+    let now = 1_700_000_000_000;
+    let gateway_id = format!("partial-write-{}", std::process::id());
+    let (batch, identity) = device_type_fixture(gateway_id.clone(), now);
+    let attribution = FlowAttribution {
+        application_id: "partial-write-test".into(),
+        ..Default::default()
+    };
+    let mut storage = Storage::clickhouse(database.open());
+    storage
+        .save_gateway(&gateway_id, "test", "test", &[42; 32], now)
+        .unwrap();
+    let table = format!("{}.traffic_device_minute", database.config.database);
+    let broken = format!("{}.traffic_device_minute_broken", database.config.database);
+    database
+        .admin
+        .execute(&format!("RENAME TABLE {table} TO {broken}"))
+        .unwrap();
+    let persist = |storage: &mut Storage| {
+        storage.persist_classified_batch(
+            &batch,
+            std::slice::from_ref(&attribution),
+            std::slice::from_ref(&identity),
+            now,
+        )
+    };
+    let assert_state = |storage: &Storage, accepted: &str| {
+        let client = storage.clickhouse_storage().unwrap().client();
+        let result = client.query_json(
+            "SELECT toString(sum(upload_bytes)) AS upload, toString(sum(download_bytes)) AS download,
+                    (SELECT toString(count()) FROM ingest_batches) AS accepted
+             FROM traffic_total_minute FORMAT JSON"
+        ).unwrap();
+        let row = &result["data"][0];
+        assert_eq!(row["upload"], "100");
+        assert_eq!(row["download"], "0");
+        assert_eq!(row["accepted"], accepted);
+    };
+    assert!(persist(&mut storage).is_err());
+    assert_state(&storage, "0");
+    database
+        .admin
+        .execute(&format!("RENAME TABLE {broken} TO {table}"))
+        .unwrap();
+    assert_eq!(
+        persist(&mut storage).unwrap(),
+        netqmon_storage::PersistDisposition::Accepted
+    );
+    assert_eq!(
+        persist(&mut storage).unwrap(),
+        netqmon_storage::PersistDisposition::Duplicate
+    );
+    assert_state(&storage, "1");
 }
 
 #[test]

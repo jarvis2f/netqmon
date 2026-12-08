@@ -35,7 +35,6 @@ ENV RUSTFLAGS="-C link-arg=-static"
 
 
 
-# Ensure standard ld-musl symlink exists in /lib and /lib64
 RUN ARCH=$(uname -m) && \
     MUSL_SO=$(ls /lib/ld-musl-*.so.1 2>/dev/null | head -n 1) && \
     if [ -n "$MUSL_SO" ]; then \
@@ -52,7 +51,6 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY bpf ./bpf
 
-# Native build without --target flag
 RUN if [ -n "$NETQMON_AGENT_FEATURES" ]; then \
         cargo build --release --package netqmon-agent --features "$NETQMON_AGENT_FEATURES"; \
     else \

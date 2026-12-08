@@ -1,4 +1,3 @@
-"""Exercise smoke-script exit handling without a device or network capability."""
 import os
 from pathlib import Path
 import subprocess

@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasher, RandomState};
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use netqmon_protocol::v1::{Direction, FlowScope};
@@ -17,16 +18,20 @@ pub const ATTRIBUTION_WINDOW_MS: i64 = 60_000;
 
 #[derive(Clone, Copy)]
 pub enum AttributionWindow {
+    #[cfg(test)]
     Seconds30,
     Seconds60,
+    #[cfg(test)]
     Seconds120,
 }
 
 impl AttributionWindow {
     const fn as_ms(self) -> i64 {
         match self {
+            #[cfg(test)]
             Self::Seconds30 => 30_000,
             Self::Seconds60 => ATTRIBUTION_WINDOW_MS,
+            #[cfg(test)]
             Self::Seconds120 => 120_000,
         }
     }
@@ -36,6 +41,7 @@ impl AttributionWindow {
 pub enum LateEvidencePolicy {
     #[default]
     ApplyAsCorrection,
+    #[cfg(test)]
     RejectWithReason,
 }
 
@@ -149,7 +155,7 @@ pub struct FactRef {
 /// An immutable correction leg. Each leg has its own ID. The version identifies
 /// the evidence revision, so distinct IDs can contribute at the same version.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(clippy::struct_field_names)] // Keep the correction ID explicit in the record.
+#[allow(clippy::struct_field_names)]
 pub struct Correction {
     pub correction_id: u64,
     pub target: FactRef,
@@ -166,6 +172,7 @@ pub struct RecordedCorrection {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CorrectionOrigin {
+    #[cfg(test)]
     Standalone,
     Pair {
         counterpart_id: u64,
@@ -181,14 +188,25 @@ pub enum ApplyOutcome {
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum AggregateError {
-    InvalidBucket { start_ms: i64, width_ms: i32 },
-    NegativeCount { counter: Counter },
+    InvalidBucket {
+        start_ms: i64,
+        width_ms: i32,
+    },
+    NegativeCount {
+        counter: Counter,
+    },
     CounterOverflow,
     InvalidPair,
     PartialReplay,
-    CorrectionIdConflict { correction_id: u64 },
+    CorrectionIdConflict {
+        correction_id: u64,
+    },
     CorrectionCapacity,
-    LateEvidence { age_ms: i128, window_ms: i64 },
+    #[cfg(test)]
+    LateEvidence {
+        age_ms: i128,
+        window_ms: i64,
+    },
 }
 
 type RegularCounters = [u64; 4];
@@ -196,7 +214,6 @@ type Counters = [i128; 4];
 
 const MAX_CORRECTIONS: usize = 4_096;
 const INITIAL_CORRECTION_SLOTS: usize = 64;
-// Keep exact replay detection at most 50% load up to MAX_CORRECTIONS.
 const CORRECTION_SLOTS: usize = MAX_CORRECTIONS * 2;
 
 struct CorrectionLog {
@@ -246,7 +263,6 @@ impl CorrectionLog {
 
     fn check_capacity(&self, additional: usize) -> Result<(), AggregateError> {
         if self.len + additional > MAX_CORRECTIONS {
-            // Reclaim only after durable publication can identify all old IDs.
             return Err(AggregateError::CorrectionCapacity);
         }
         Ok(())
@@ -274,10 +290,11 @@ impl CorrectionLog {
     }
 }
 
+#[cfg(test)]
 static NEXT_PROJECTION_ID: AtomicU64 = AtomicU64::new(0);
 
 pub struct HotAggregator {
-    // Replays and separate backends can have the same local revision.
+    #[cfg(test)]
     projection_id: u64,
     revision: u64,
     facts: BTreeMap<i64, HashMap<FactAddress, RegularCounters>>,
@@ -299,6 +316,7 @@ impl Default for HotAggregator {
 impl HotAggregator {
     pub fn new(window: AttributionWindow, late_evidence_policy: LateEvidencePolicy) -> Self {
         Self {
+            #[cfg(test)]
             projection_id: NEXT_PROJECTION_ID.fetch_add(1, Ordering::Relaxed),
             revision: 0,
             facts: BTreeMap::new(),
@@ -335,6 +353,7 @@ impl HotAggregator {
 
     /// Apply one explicitly addressed signed contribution. Reattribution
     /// callers should submit both legs together via `apply_correction_pair`.
+    #[cfg(test)]
     pub fn apply_correction(
         &mut self,
         correction: &Correction,
@@ -351,6 +370,7 @@ impl HotAggregator {
     }
 
     /// Transfer one metric between facts as a single operation.
+    #[cfg(test)]
     pub fn apply_correction_pair(
         &mut self,
         debit: &Correction,
@@ -371,6 +391,7 @@ impl HotAggregator {
         let age_ms = i128::from(debit.observed_at_ms) - i128::from(event_at_ms);
         let window_ms = self.window.as_ms();
         let late = age_ms > i128::from(window_ms);
+        #[cfg(test)]
         if late
             && matches!(
                 self.late_evidence_policy,
@@ -379,9 +400,11 @@ impl HotAggregator {
         {
             return Err(AggregateError::LateEvidence { age_ms, window_ms });
         }
+        let _ = &self.late_evidence_policy;
         self.apply_pair(debit, credit, late)
     }
 
+    #[cfg(test)]
     pub fn read(&self, address: &FactAddress) -> Result<Option<TrafficFact>, AggregateError> {
         if !self.overflow_facts.is_empty()
             && let Some(counts) = self.overflow_facts.get(address)
@@ -395,6 +418,7 @@ impl HotAggregator {
             .map(|counts| address.with_u64_counts(*counts)))
     }
 
+    #[cfg(test)]
     pub(crate) fn revision(&self) -> (u64, u64) {
         (self.projection_id, self.revision)
     }
@@ -442,6 +466,7 @@ impl HotAggregator {
         regular.chain(overflow)
     }
 
+    #[cfg(test)]
     pub(crate) fn facts_for_buckets<'a, I>(
         &'a self,
         buckets: I,
@@ -481,10 +506,17 @@ impl HotAggregator {
         self.dirty_buckets.borrow().iter().copied().collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn dirty_since_revision(&self) -> u64 {
         self.dirty_since_revision.get()
     }
 
+    pub(crate) fn clear_dirty(&self) {
+        self.dirty_buckets.borrow_mut().clear();
+        self.dirty_since_revision.set(self.revision);
+    }
+
+    #[cfg(test)]
     pub(crate) fn clear_dirty_if_revision(&self, revision: u64) -> bool {
         if self.revision == revision {
             self.dirty_buckets.borrow_mut().clear();
@@ -557,6 +589,7 @@ impl HotAggregator {
         self.corrections = None;
     }
 
+    #[cfg(test)]
     pub fn recorded_correction(&self, correction_id: u64) -> Option<RecordedCorrection> {
         self.corrections
             .as_deref()

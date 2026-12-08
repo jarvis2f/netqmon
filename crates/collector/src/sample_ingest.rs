@@ -328,8 +328,7 @@ pub(crate) fn sample_batch(cached: &dpi::CachedResult) -> TelemetryBatch {
 pub(crate) fn process_sample(
     shared: &Arc<Mutex<CollectorInner>>,
     cached: &dpi::CachedResult,
-    _processing_guard: &MutexGuard<'_, ()>,
-    summary_pages: &query_api::summary_cache::SummaryPageCache,
+    processing_guard: &MutexGuard<'_, ClassificationWriter>,
 ) -> Result<Vec<(TelemetryBatch, FlowAttribution)>, StorageError> {
     let batch = sample_batch(cached);
     let (mut work, domains, recent_dns_domains) = {
@@ -348,7 +347,7 @@ pub(crate) fn process_sample(
             &domains,
         )?;
         (
-            ClassificationWork::take(&mut inner),
+            processing_guard.take_work(&mut inner),
             domains,
             recent_dns_domains,
         )
@@ -367,8 +366,6 @@ pub(crate) fn process_sample(
         false,
         &domains,
         &recent_dns_domains,
-        // A late sample can supply a policy verdict even without an explicit
-        // policy flow ID, through the flow context's tuple/lifetime match.
         None,
     );
     let mut inner = shared
@@ -378,9 +375,6 @@ pub(crate) fn process_sample(
     match classified {
         Ok(attributions) => {
             let decisions = commit_sample_result(&mut inner, cached, &batch, &attributions)?;
-            // A late SNI/hostname match can change the domain dimension even
-            // when no policy context is waiting for the classification.
-            summary_pages.invalidate();
             Ok(decisions)
         }
         Err(TelemetryIngestError::ClassifierUnavailable(error)) => {
@@ -397,7 +391,11 @@ pub(crate) fn commit_sample_result(
     batch: &TelemetryBatch,
     attributions: &[FlowAttribution],
 ) -> Result<Vec<(TelemetryBatch, FlowAttribution)>, StorageError> {
-    inner.reclassify_sample(&cached.gateway, &batch.flows[0], &attributions[0])?;
+    inner.reclassify_sample_in_all_directions(
+        &cached.gateway,
+        &batch.flows[0],
+        &attributions[0],
+    )?;
     let contexts = inner
         .policy_flow_contexts
         .matching(cached, std::time::Instant::now())

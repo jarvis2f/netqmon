@@ -94,7 +94,6 @@ export function RankList({
         className,
       )}
     >
-      {/* Header */}
       <div
         className={cn(
           "flex items-center justify-between",
@@ -115,7 +114,6 @@ export function RankList({
         )}
       </div>
 
-      {/* Item List */}
       {displayedItems.length === 0 ? (
         <div
           className={cn(
@@ -178,7 +176,6 @@ export function RankList({
                   </div>
                 </div>
 
-                {/* Progress Bar (2px height) */}
                 <div className="h-1 w-full rounded-full bg-surface-subtle overflow-hidden">
                   <div
                     style={{ width: `${Math.min(pct, 100)}%` }}

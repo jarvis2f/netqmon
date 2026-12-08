@@ -165,7 +165,6 @@ fn late_evidence_and_traffic_refresh_an_archived_session_across_hours() {
         Some("youtube")
     );
 
-    // An interrupted checkpoint must leave the older cold row available for replay.
     let blocker = engine.archive.directory().join("manifest-2.json.tmp");
     fs::create_dir(&blocker).unwrap();
     assert!(engine.maintain_traffic(now, POLICY).is_err());
@@ -357,7 +356,6 @@ fn late_traffic_recalls_cold_baseline_and_replays_once() {
         Some(old.clone())
     );
     let through = engine.ingest.acknowledged_through();
-    // Open twice against the same pre-delta checkpoint and journal tail.
     for _ in 0..2 {
         drop(engine);
         engine = TrafficEngine::open(dir.path()).unwrap();
@@ -558,7 +556,6 @@ fn rotation_uses_traffic_summaries_and_preserves_cold_session_dictionary_ids() {
     let refs = manifest.entries[0].dict_refs.as_ref().unwrap();
     assert!(!refs.domain_ids.contains(&row.domain_id));
     assert!(refs.remote_ip_ids.contains(&remote_ip));
-    // A row count mismatch is detected only when the verified Parquet is decoded.
     manifest.generation += 1;
     manifest.entries[0].row_count += 1;
     crate::manifest::commit(engine.archive.directory(), &manifest).unwrap();
@@ -969,7 +966,6 @@ fn shrinking_session_retention_reclaims_cold_parts_without_a_new_hot_eviction_ru
     append(&mut backend, 1, BASE, 10);
     let mut end = batch(2, BASE, 0);
     end.flows[0].packets = 0;
-    // Hot retention considers the end time. The cold partition uses last-seen.
     end.flows[0].last_seen_unix_ms = now - HOUR;
     backend.append_batch(&end, &[], now - HOUR).unwrap();
     append(&mut backend, 3, now - 2 * HOUR, 20);
@@ -1073,7 +1069,6 @@ fn shrinking_retention_hides_hot_sessions_while_preserving_evidence_corrections(
     assert_corrected(&engine);
     engine.maintain_retention(now + 1, POLICY, 7).unwrap();
     assert_corrected(&engine);
-    // Disabling age-based retention does not advance or reset the committed cutoff.
     engine.maintain_retention(now + 2, POLICY, 0).unwrap();
     drop(engine);
     let reopened = TrafficEngine::open(dir.path()).unwrap();
@@ -1195,7 +1190,6 @@ fn cold_session_manifest_failure_keeps_hot_queries_available_and_allows_retry() 
     );
 
     fs::remove_dir(blocker).unwrap();
-    // Change the retry's contents in the same cold partition.
     append(&mut backend, 2, BASE + 1, 20);
     backend.maintain_retention(now, POLICY, 0).unwrap();
     let archive = backend.session_archive.as_ref().unwrap();
@@ -1363,8 +1357,6 @@ fn budget_allows_cold_archive_above_temp_limit() {
     append(&mut backend, 1, BASE, 10);
     backend.maintain_traffic(BASE + 120_000, POLICY).unwrap();
     let archive = backend.contrib_archive.directory();
-    // Simulate retained occupancy above both the legacy 64 MiB limit and
-    // the current temporary-file budget.
     File::create(archive.join("cpart-budget-fixture.parquet"))
         .unwrap()
         .set_len(DEFAULT_CONTRIB_TEMP_BUDGET + 1)
@@ -1447,8 +1439,6 @@ fn session_cow_reserves_cold_and_temp_output_before_publishing() {
         );
         assert_eq!(engine.sessions().unwrap().count(), 1);
 
-        // Retention PUT uses this maintenance entry point. A rejected rewrite
-        // must leave its watermark and archived row at the previous generation.
         let error = engine.maintain_retention(now, POLICY, 7).unwrap_err();
         assert_eq!(error.to_string(), capacity_exhausted(resource).to_string());
         assert_eq!(file_names(), before_files);
@@ -1652,7 +1642,6 @@ fn budget_cooling_checkpoint_failure_allows_append_retry_without_reopening() {
     let blocker = backend.archive.directory().join("manifest-1.json.tmp");
     fs::create_dir(&blocker).unwrap();
 
-    // Fail after the cold manifest has been written and before the traffic manifest commits.
     let error = backend.append_batch(&next, &[], now).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::IsADirectory);
     assert_eq!(backend.ingest.acknowledged_through(), before);
@@ -1661,7 +1650,6 @@ fn budget_cooling_checkpoint_failure_allows_append_retry_without_reopening() {
     assert!(backend.contrib_archive.pin_for_query().unwrap().is_none());
     fs::remove_dir(blocker).unwrap();
 
-    // The retry cools a different set of rows, so stale orphan files cannot be reused.
     assert_eq!(
         backend.append_batch(&next, &[], now + 2).unwrap(),
         PersistDisposition::Accepted
@@ -1838,4 +1826,64 @@ fn insight_journal_replay_matches_live_projection() {
     drop(backend);
     let reopened = TrafficEngine::open(dir.path()).unwrap();
     assert_eq!(reopened.projection().unwrap().insights.total_counts(), live);
+}
+
+#[test]
+fn deferred_projection_checkpoint_does_not_rearchive_cooled_sessions() {
+    const CHILD_ENV: &str = "NETQMON_DEFERRED_CHECKPOINT_TEST_DIR";
+    if let Some(path) = std::env::var_os(CHILD_ENV) {
+        let mut backend = TrafficEngine::open(Path::new(&path)).unwrap();
+        let now = BASE + 2 * DAY;
+        backend.maintain_retention(now, POLICY, 0).unwrap();
+        let baseline = backend
+            .session_archive
+            .as_ref()
+            .unwrap()
+            .total_rows()
+            .unwrap();
+        append(&mut backend, 2, now - 3 * HOUR, 10);
+        backend.maintain_retention(now + 60_000, POLICY, 0).unwrap();
+        let after_first = backend
+            .session_archive
+            .as_ref()
+            .unwrap()
+            .total_rows()
+            .unwrap();
+        backend
+            .maintain_retention(now + 120_000, POLICY, 7)
+            .unwrap();
+        let after_second = backend
+            .session_archive
+            .as_ref()
+            .unwrap()
+            .total_rows()
+            .unwrap();
+        assert_eq!(
+            after_first,
+            baseline + 1,
+            "deferred tick must archive the cooled session once"
+        );
+        assert_eq!(
+            after_second, after_first,
+            "a later tick must not re-archive the same session"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let test = format!(
+        "{}::deferred_projection_checkpoint_does_not_rearchive_cooled_sessions",
+        module_path!().split_once("::").unwrap().1
+    );
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test])
+        .env(CHILD_ENV, dir.path())
+        .env("NETQMON_PROJECTION_CHECKPOINT_INTERVAL_MS", "300000")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

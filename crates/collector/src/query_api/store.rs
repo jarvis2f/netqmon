@@ -1,5 +1,3 @@
-//! Traffic snapshots with the existing SQLite metadata and API identifiers.
-
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -30,7 +28,6 @@ pub(crate) use details::serve_result;
 pub(crate) struct StoreQueries {
     pub(crate) backend: TrafficEngine,
     engine: QueryEngine,
-    // Access is serialized by the traffic query mutex.
     overview_cache: RefCell<details::OverviewCache>,
     diagnostics_cache: RefCell<
         Option<(
@@ -53,10 +50,6 @@ impl StoreQueries {
         })
     }
 
-    /// Apply flow session and traffic retention immediately on the traffic engine.
-    ///
-    /// Callers must drop any `CollectorInner` mutex guard before acquiring the traffic
-    /// query mutex so lock order stays consistent with `CollectorInner` -> `traffic_store`.
     pub(crate) fn apply_flow_sessions_retention(
         &mut self,
         now_ms: u64,
@@ -387,13 +380,7 @@ impl StoreQueries {
                     .or_insert(ts);
             }
             let rows = json!(rows).to_string();
-            let (items, total) = query_clients(
-                connection,
-                page,
-                window,
-                Some(&rows),
-                Some(&last_traffic_seen),
-            )?;
+            let (items, total) = query_clients(connection, page, &rows, &last_traffic_seen)?;
             Ok(paged(items, page, total, &result.pruning, window))
         })())
     }
@@ -452,7 +439,6 @@ impl StoreQueries {
                     .iter()
                     .map(|((app_id, _), _)| app_id.as_str())
                     .collect();
-                // Match SQLite's session window independently of the traffic rollup's buckets.
                 let session_window = window.map(|(from_ms, to_ms)| TimeWindow { from_ms, to_ms });
                 let mut clients: HashMap<&str, HashSet<DeviceId>> = HashMap::new();
                 let mut resolved_apps = HashMap::new();

@@ -8,19 +8,13 @@ pub(super) struct Projection {
     pub(super) sessions_by_last_seen: BTreeMap<LastSeenKey, FlowSessionKey>,
     pub(super) device_last_traffic_seen: HashMap<DeviceId, u64>,
     pub(super) sessions_by_remote_ip: HashMap<IpAddr, Vec<FlowSessionKey>>,
-    /// Only un-ended sessions with a policy flow. Maintained on insertion,
-    /// end, eviction, and rebuild; never read via an O(N) session scan.
     pub(super) sessions_by_policy_flow: HashMap<PolicyLifecycleKey, FlowSessionKey>,
     pub(super) summaries: SessionSummaries,
     pub(super) has_archived_sessions: bool,
     pub(super) uncheckpointed_session_recalls: bool,
     pub(super) evidence_count: u64,
-    /// Legacy zero-traffic lifecycle events that matched zero or several
-    /// candidates and were dropped rather than guessing a session.
     pub(super) ambiguous_legacy_lifecycle_dropped: u64,
-    /// Hard cap, overridable in tests.
     pub(super) max_sessions: usize,
-    /// Stale-open grace, overridable in tests.
     pub(super) stale_open_grace_ms: u64,
 }
 
@@ -49,7 +43,6 @@ impl Default for Projection {
 pub(super) struct TrafficProjection {
     pub(super) layout: TierLayout,
     pub(super) aggregate: HotAggregator,
-    // Complete replacement buckets, rebuilt from the journal tail on reopen.
     pub(super) dirty_archive: BTreeSet<i64>,
     pub(super) next_correction_id: u64,
     pub(super) contribution_limit: NonZeroUsize,
@@ -163,6 +156,7 @@ impl TrafficProjection {
 
     pub(super) fn unload_archive(&mut self) {
         self.aggregate.unload_before(self.layout.hot_minute_from());
+        self.aggregate.clear_dirty();
         self.dirty_archive.clear();
     }
 
@@ -280,17 +274,8 @@ where
     }
 }
 
-/// Cold summary rows contributed by sessions that this checkpoint is evicting
-/// from the hot tier.
-///
-/// Overlaying them while serializing lets the checkpoint carry those rows
-/// without cloning the full cold indexes, which reach hundreds of thousands of
-/// entries in production. Overlay size is bounded by the number of excluded
-/// sessions, not by the size of the cold index.
 #[derive(Default)]
 pub(super) struct ColdOverlay {
-    pub(super) app: BTreeMap<SharedSessionId, AppClientLastSeen>,
-    pub(super) recognition: BTreeMap<SharedSessionId, ColdRecognitionData>,
     pub(super) devices: BTreeMap<DeviceId, BTreeSet<u64>>,
 }
 
@@ -298,19 +283,13 @@ impl ColdOverlay {
     pub(super) fn from_sessions(
         sessions: &HashMap<FlowSessionKey, Session>,
         excluded: &HashSet<FlowSessionKey>,
-        day_from: i64,
     ) -> Self {
         let mut overlay = Self::default();
-        let day_from = day_from.max(0) as u64;
         for key in excluded {
             let Some(session) = sessions.get(key) else {
                 continue;
             };
-            let Some(cursor_id) = session.cursor_id.as_ref() else {
-                continue;
-            };
-            let id = SharedSessionId::from_arc(Arc::clone(cursor_id));
-            if !session.has_traffic() {
+            if session.cursor_id.is_none() || !session.has_traffic() {
                 continue;
             }
             if session.fact.device_id != DeviceId::UNIDENTIFIED {
@@ -319,33 +298,13 @@ impl ColdOverlay {
                     .entry(session.fact.device_id)
                     .or_default()
                     .insert(session.fact.last_seen_at_ms);
-                if session.fact.last_seen_at_ms >= day_from {
-                    overlay.app.insert(
-                        id.clone(),
-                        SessionSummaryState::from_fact(&session.fact).into(),
-                    );
-                }
             }
-            let (has_domain_application_evidence, has_ndpi_application_evidence, unmatched_ndpi) =
-                extract_recognition_evidence(&session.attribution.evidence_json);
-            overlay.recognition.insert(
-                id,
-                ColdRecognitionData {
-                    last_seen_at_ms: session.fact.last_seen_at_ms,
-                    application_id: session.fact.application_id,
-                    protocol_id: session.fact.protocol_id,
-                    domain_id: session.fact.domain_id,
-                    has_domain_application_evidence,
-                    has_ndpi_application_evidence,
-                    unmatched_ndpi,
-                },
-            );
         }
         overlay
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.app.is_empty() && self.recognition.is_empty() && self.devices.is_empty()
+        self.devices.is_empty()
     }
 }
 
@@ -375,7 +334,7 @@ pub(super) struct SummariesView<'a> {
 impl Serialize for SummariesView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("SessionSummaries", 8)?;
+        let mut state = serializer.serialize_struct("SessionSummaries", 6)?;
         state.serialize_field("app_org", &self.base.app_org)?;
         state.serialize_field("dest_meta", &self.base.dest_meta)?;
         state.serialize_field("org_stats", &self.base.org_stats)?;
@@ -387,103 +346,8 @@ impl Serialize for SummariesView<'_> {
                 overlay: &self.overlay.devices,
             },
         )?;
-        state.serialize_field(
-            "app_clients",
-            &AppClientsView {
-                base: &self.base.app_clients,
-                overlay: &self.overlay.app,
-            },
-        )?;
         state.serialize_field("app_classification", &self.base.app_classification)?;
-        state.serialize_field(
-            "recent_recognition",
-            &RecognitionView {
-                base: &self.base.recent_recognition,
-                overlay: &self.overlay.recognition,
-            },
-        )?;
         state.end()
-    }
-}
-
-struct AppClientsView<'a> {
-    base: &'a AppClientSummary,
-    overlay: &'a BTreeMap<SharedSessionId, AppClientLastSeen>,
-}
-
-impl Serialize for AppClientsView<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("AppClientSummary", 1)?;
-        if self.base.cold.is_none() && self.overlay.is_empty() {
-            state.serialize_field("cold", &Option::<ColdAppClientSummary>::None)?;
-        } else {
-            state.serialize_field(
-                "cold",
-                &ColdAppClientView {
-                    base: self.base.cold.as_ref(),
-                    overlay: self.overlay,
-                },
-            )?;
-        }
-        state.end()
-    }
-}
-
-struct ColdAppClientView<'a> {
-    base: Option<&'a ColdAppClientSummary>,
-    overlay: &'a BTreeMap<SharedSessionId, AppClientLastSeen>,
-}
-
-impl Serialize for ColdAppClientView<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("ColdAppClientSummary", 1)?;
-        state.serialize_field(
-            "entries",
-            &AppEntriesView {
-                base: self.base,
-                overlay: self.overlay,
-            },
-        )?;
-        state.end()
-    }
-}
-
-enum AppEntry<'a> {
-    Base(&'a ColdAppClientLastSeen),
-    Overlay(ColdAppClientLastSeen),
-}
-
-impl Serialize for AppEntry<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Base(entry) => entry.serialize(serializer),
-            Self::Overlay(entry) => entry.serialize(serializer),
-        }
-    }
-}
-
-struct AppEntriesView<'a> {
-    base: Option<&'a ColdAppClientSummary>,
-    overlay: &'a BTreeMap<SharedSessionId, AppClientLastSeen>,
-}
-
-impl Serialize for AppEntriesView<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let base = self
-            .base
-            .into_iter()
-            .flat_map(|cold| cold.entries.iter())
-            .filter(|entry| !self.overlay.contains_key(&entry.session_id))
-            .map(AppEntry::Base);
-        let overlay = self.overlay.iter().map(|(id, observation)| {
-            AppEntry::Overlay(ColdAppClientLastSeen {
-                observation: *observation,
-                session_id: id.clone(),
-            })
-        });
-        serializer.collect_seq(base.chain(overlay))
     }
 }
 
@@ -531,70 +395,6 @@ impl Serialize for DeviceEntriesView<'_> {
             }
         }
         map.end()
-    }
-}
-
-struct RecognitionView<'a> {
-    base: &'a RecentRecognitionSummary,
-    overlay: &'a BTreeMap<SharedSessionId, ColdRecognitionData>,
-}
-
-impl Serialize for RecognitionView<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("RecentRecognitionSummary", 1)?;
-        if self.base.cold.is_none() && self.overlay.is_empty() {
-            state.serialize_field("cold", &Option::<ColdRecognitionSummary>::None)?;
-        } else {
-            state.serialize_field(
-                "cold",
-                &ColdRecognitionView {
-                    base: self.base.cold.as_ref(),
-                    overlay: self.overlay,
-                },
-            )?;
-        }
-        state.end()
-    }
-}
-
-struct ColdRecognitionView<'a> {
-    base: Option<&'a ColdRecognitionSummary>,
-    overlay: &'a BTreeMap<SharedSessionId, ColdRecognitionData>,
-}
-
-impl Serialize for ColdRecognitionView<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("ColdRecognitionSummary", 2)?;
-        state.serialize_field(
-            "entries",
-            &RecognitionEntriesView {
-                base: self.base.map(|cold| &cold.entries),
-                overlay: self.overlay,
-            },
-        )?;
-        let coverage = self.base.map_or(Some(0), |cold| cold.coverage_from);
-        state.serialize_field("coverage_from", &coverage)?;
-        state.end()
-    }
-}
-
-struct RecognitionEntriesView<'a> {
-    base: Option<&'a HashMap<SharedSessionId, ColdRecognitionData>>,
-    overlay: &'a BTreeMap<SharedSessionId, ColdRecognitionData>,
-}
-
-impl Serialize for RecognitionEntriesView<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let base = self
-            .base
-            .into_iter()
-            .flat_map(|entries| entries.iter())
-            .filter(|(id, _)| !self.overlay.contains_key(*id))
-            .map(|(id, data)| (id.as_str(), data));
-        let overlay = self.overlay.iter().map(|(id, data)| (id.as_str(), data));
-        serializer.collect_map(base.chain(overlay))
     }
 }
 
@@ -670,11 +470,7 @@ impl Projection {
                 let overlay = if excluded_sessions.is_empty() {
                     ColdOverlay::default()
                 } else {
-                    ColdOverlay::from_sessions(
-                        &self.sessions,
-                        excluded_sessions,
-                        min_minute_start_ms,
-                    )
+                    ColdOverlay::from_sessions(&self.sessions, excluded_sessions)
                 };
                 let summaries = if overlay.is_empty() {
                     SummariesRef::Plain(&self.summaries)
@@ -778,7 +574,6 @@ impl Projection {
                 total = total.saturating_add(len.saturating_sub(*peak) as u64);
                 *peak = (*peak).max(len);
             }
-            // clone_from may retain allocated capacity after a shorter update.
             total = total
                 .saturating_add(flow.source_segment.len().saturating_sub(*source_len) as u64)
                 .saturating_add(
@@ -865,11 +660,6 @@ impl Projection {
             .values()
             .map(|session| session.contributions.0.len() as u64)
             .sum::<u64>();
-        // Within a lifetime, add uses the session's dimensions. Attribution,
-        // device and scope changes rekey all its contributions together, so
-        // each incoming minute can add at most one entry. Only credit existing
-        // entries matching the session's current dimensions, since a legacy
-        // checkpoint can contain older dimensions that have yet to be rekeyed.
         let added = batch_entries
             .iter()
             .filter(|(key, minute)| {
@@ -915,7 +705,6 @@ impl Projection {
                     TrackedInsight::All => (value.total, true),
                     TrackedInsight::None => (value.total, false),
                     TrackedInsight::Partial(ref tracked) => {
-                        // Preserve both portions using the existing cold row format.
                         rows.push(contribution_to_cold_row(
                             &session_id,
                             session_key_hash,
@@ -960,9 +749,6 @@ impl Projection {
     }
 
     pub(super) fn prune_contributions(&mut self, day_from: i64, cool_before_ms: Option<i64>) {
-        self.summaries
-            .app_clients
-            .prune_cold(day_from.max(0) as u64);
         for session in self.sessions.values_mut() {
             session.contributions.0.retain(|key, value| {
                 key.minute_start_ms >= day_from
@@ -991,8 +777,6 @@ impl Projection {
             })
             .map_err(|error| invalid(&error.to_string()))?;
         de.end().map_err(|error| invalid(&error.to_string()))?;
-        // The visitor constructs only an unpublished in-memory value, so it is safe
-        // to validate the complete JSON/zstd stream before exposing it to the caller.
         Ok(projection)
     }
 
@@ -1001,13 +785,7 @@ impl Projection {
         ingest: &DurabilityPipeline,
         archive: Option<&SessionArchive>,
     ) -> io::Result<()> {
-        let needs_clients_backfill = self.summaries.app_clients.cold.is_none();
         let needs_class_backfill = !self.summaries.app_classification.authority_backfilled;
-        // Drop legacy checkpoint data: cold recognition now comes from the
-        // archive, and rebuilding this map would make heap use row-proportional.
-        self.summaries.recent_recognition.cold = None;
-        self.summaries.app_clients.cold.get_or_insert_default();
-        let day_from = self.traffic.layout.day_from();
         let snapshot = archive
             .map(SessionArchive::pin_for_query)
             .transpose()?
@@ -1015,24 +793,26 @@ impl Projection {
         let retained_from = snapshot.as_ref().map_or(0, |snapshot| {
             snapshot.manifest.state.sessions_retained_from_ms
         });
-        let cutoff = day_from.max(retained_from);
-        self.summaries.app_clients.prune_cold(cutoff.max(0) as u64);
-        if needs_class_backfill {
-            self.summaries.app_classification.entries.clear();
-            self.summaries.app_classification.order.clear();
-            self.summaries.app_classification.invalidated.clear();
-            for session in self.sessions.values() {
-                if !session.has_traffic()
-                    || last_seen_sort_value(session.fact.last_seen_at_ms) < retained_from
-                {
-                    continue;
-                }
-                self.summaries.app_classification.observe_fact(
-                    ingest,
-                    &session.fact,
-                    &session.attribution,
-                );
+        if let Some(snapshot) = snapshot.as_ref() {
+            self.has_archived_sessions = snapshot.manifest.total_rows > 0;
+        }
+        if !needs_class_backfill {
+            return Ok(());
+        }
+        self.summaries.app_classification.entries.clear();
+        self.summaries.app_classification.order.clear();
+        self.summaries.app_classification.invalidated.clear();
+        for session in self.sessions.values() {
+            if !session.has_traffic()
+                || last_seen_sort_value(session.fact.last_seen_at_ms) < retained_from
+            {
+                continue;
             }
+            self.summaries.app_classification.observe_fact(
+                ingest,
+                &session.fact,
+                &session.attribution,
+            );
         }
         let Some((archive, snapshot)) = archive.zip(snapshot) else {
             self.summaries.app_classification.authority_backfilled = true;
@@ -1040,25 +820,17 @@ impl Projection {
         };
         let manifest = &snapshot.manifest;
         self.has_archived_sessions = manifest.total_rows > 0;
-        if !needs_clients_backfill && !needs_class_backfill {
-            return Ok(());
-        }
-        let scan_cutoff = if needs_class_backfill {
-            retained_from
-        } else {
-            cutoff
-        };
         let hot_ids: HashSet<_> = self
             .sessions
             .values()
             .filter_map(|session| session.cursor_id.as_deref())
             .collect();
         for part in &manifest.entries {
-            if part.time_bounds().1 < scan_cutoff {
+            if part.time_bounds().1 < retained_from {
                 continue;
             }
             for row in archive.read_part_all(part)? {
-                if row.last_seen_at_ms < scan_cutoff
+                if row.last_seen_at_ms < retained_from
                     || !visible_cold_session_row(
                         &row,
                         part.seq,
@@ -1068,27 +840,8 @@ impl Projection {
                 {
                     continue;
                 }
-                let ls_u64 = u64::try_from(row.last_seen_at_ms).map_err(invalid)?;
-                if needs_class_backfill {
-                    let key = LatestAppClassification::cold_key(ingest, &row);
-                    self.summaries.app_classification.observe_cold(key, &row)?;
-                }
-                if needs_clients_backfill
-                    && row.last_seen_at_ms >= cutoff
-                    && row.device_id != DeviceId::UNIDENTIFIED.0
-                {
-                    self.summaries.app_clients.add_cold(
-                        &row.session_id,
-                        AppClientLastSeen {
-                            last_seen_at_ms: ls_u64,
-                            application_id: ApplicationId(row.application_id),
-                            protocol_id: ProtocolId(row.protocol_id),
-                            client_ip: crate::cold::bytes_to_ip(row.ip_version, &row.client_ip)?,
-                            device_id: DeviceId(row.device_id),
-                        },
-                        cutoff,
-                    );
-                }
+                let key = LatestAppClassification::cold_key(ingest, &row);
+                self.summaries.app_classification.observe_cold(key, &row)?;
             }
         }
         self.summaries.app_classification.authority_backfilled = true;
@@ -1138,7 +891,6 @@ impl Projection {
         }
         if let Some((archive, snapshot)) = archive.zip(snapshot) {
             let manifest = &snapshot.manifest;
-            // A hot lifetime shadows its cold row even when its classification key changed.
             let hot_ids = self
                 .sessions
                 .values()
@@ -1198,10 +950,20 @@ impl Projection {
         Ok(())
     }
 
+    pub(super) fn cached_app_client_entry(session: &Session) -> Option<CachedAppClient> {
+        if !session.has_traffic() || session.fact.device_id == DeviceId::UNIDENTIFIED {
+            return None;
+        }
+        let id = session.cursor_id.as_deref()?;
+        Some(CachedAppClient {
+            observation: SessionSummaryState::from_fact(&session.fact).into(),
+            id_hash: crate::cold::xxh3::xxh3_64(id.as_bytes()),
+        })
+    }
+
     pub(super) fn evict_hot_session_to_cold(&mut self, key: FlowSessionKey) -> bool {
         if let Some(session) = self.sessions.get(&key) {
-            self.summaries
-                .record_cold_session(session, self.traffic.layout.day_from());
+            self.summaries.record_cold_device_summary(session);
         }
         self.remove_session(key).is_some()
     }
@@ -1257,8 +1019,6 @@ impl Projection {
         self.summaries.org_stats.prune_before(cutoff_ms);
         self.summaries.proto_stats.prune_before(cutoff_ms);
         self.summaries.device_last_traffic.prune_before(cutoff_ms);
-        self.summaries.app_clients.prune_cold(cutoff_ms);
-        self.summaries.recent_recognition.prune_cold(cutoff_ms);
         for session in self.sessions.values() {
             if !session.has_traffic() || session.fact.last_seen_at_ms >= cutoff_ms {
                 continue;
@@ -1322,9 +1082,6 @@ impl Projection {
                 }
             }
         }
-        // Open sessions unseen for longer than the grace period are stale even
-        // when age-based retention is disabled. They are deleted rather than
-        // given a fabricated `ended_at_ms`.
         for (key, session) in &self.sessions {
             if session.fact.ended_at_ms.is_none()
                 && session.fact.last_seen_at_ms < stale_cutoff
@@ -1334,8 +1091,6 @@ impl Projection {
                 doomed.insert(*key);
             }
         }
-        // Hard cap: evict ended rows first, then the least recently seen open
-        // rows. Anything still inside the attribution window is protected.
         let remaining = self.sessions.len().saturating_sub(doomed.len());
         if remaining > self.max_sessions {
             let mut candidates: Vec<(bool, u64, FlowSessionKey)> = self
@@ -1369,9 +1124,15 @@ impl Projection {
         doomed: HashSet<FlowSessionKey>,
         archived_to_cold: &HashSet<FlowSessionKey>,
         mut backup: Option<&mut RetentionProjectionBackup>,
-    ) {
+    ) -> Vec<CachedAppClient> {
+        let mut app_clients = Vec::new();
         for key in doomed {
             if archived_to_cold.contains(&key) {
+                if let Some(session) = self.sessions.get(&key)
+                    && let Some(entry) = Self::cached_app_client_entry(session)
+                {
+                    app_clients.push(entry);
+                }
                 self.evict_hot_session_to_cold(key);
                 continue;
             }
@@ -1392,6 +1153,7 @@ impl Projection {
                 backup.sessions.push(session);
             }
         }
+        app_clients
     }
 
     pub(super) fn apply(
@@ -1421,10 +1183,6 @@ impl Projection {
                     let key = flow.key(gateway_id, received_at)?;
                     let delta_has_traffic =
                         has_traffic(flow.upload_bytes, flow.download_bytes, flow.packets);
-                    // Traffic always belongs to its exact lifetime key, and so
-                    // does any event whose exact key already exists. A
-                    // zero-traffic lifecycle event must never fabricate a
-                    // session; resolve it against a legacy lifetime or drop it.
                     let (target, recalled_for_traffic) = if self.sessions.contains_key(&key) {
                         (Some(key), false)
                     } else if delta_has_traffic {
@@ -1552,10 +1310,6 @@ impl Projection {
                             self.sessions_by_last_seen
                                 .insert(session.last_seen_key(), key);
                         }
-                        if let Some(id) = session.cursor_id.as_deref() {
-                            self.summaries.app_clients.remove_cold(id);
-                            self.summaries.recent_recognition.remove_cold(id);
-                        }
                         if session.fact.device_id != DeviceId::UNIDENTIFIED {
                             let entry = self
                                 .device_last_traffic_seen
@@ -1564,9 +1318,6 @@ impl Projection {
                             *entry = (*entry).max(session.fact.last_seen_at_ms);
                         }
                     }
-                    // Keep the policy-flow lifecycle index in sync with the
-                    // session's ended state. Field-disjoint borrows keep
-                    // `session` alive while touching the index.
                     match session.policy_lifecycle_key() {
                         Some(policy_key) if session.fact.ended_at_ms.is_some() => {
                             if self.sessions_by_policy_flow.get(&policy_key) == Some(&key) {
@@ -1681,7 +1432,6 @@ impl Projection {
             self.restore_cold_session(session);
             return Ok(Some(*key));
         }
-        // L2: the event names a policy flow, so match on that identity only.
         if !flow.policy_flow_id.is_empty() {
             let Some(flow_id) = ingest.dictionary_id(PolicyFlow, &flow.policy_flow_id) else {
                 return Ok(None);
@@ -1699,8 +1449,6 @@ impl Projection {
                     .is_some_and(|session| session.fact.ended_at_ms.is_none())
             }));
         }
-        // L3: no policy identity, so only an unambiguous legacy tuple match is
-        // safe.
         let mut matched = None;
         let mut candidates = 0usize;
         for candidate in self
@@ -1768,11 +1516,6 @@ impl Projection {
             && let Some(policy_key) = session.policy_lifecycle_key()
         {
             self.sessions_by_policy_flow.insert(policy_key, key);
-        }
-        // The other summaries already include this lifetime from before eviction.
-        if let Some(id) = session.cursor_id.as_deref() {
-            self.summaries.app_clients.remove_cold(id);
-            self.summaries.recent_recognition.remove_cold(id);
         }
         self.summaries
             .app_clients
@@ -1968,37 +1711,8 @@ impl<'de> serde::de::Visitor<'de> for ProjectionRestoreVisitor<'_> {
 mod overlay_tests {
     use super::*;
 
-    fn observation(last_seen_at_ms: u64, device_id: u64) -> AppClientLastSeen {
-        AppClientLastSeen {
-            last_seen_at_ms,
-            application_id: ApplicationId(7),
-            protocol_id: ProtocolId(6),
-            client_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            device_id: DeviceId(device_id),
-        }
-    }
-
-    fn recognition(last_seen_at_ms: u64) -> ColdRecognitionData {
-        ColdRecognitionData {
-            last_seen_at_ms,
-            application_id: ApplicationId(7),
-            protocol_id: ProtocolId(6),
-            domain_id: DomainId(3),
-            has_domain_application_evidence: true,
-            has_ndpi_application_evidence: false,
-            unmatched_ndpi: Vec::new(),
-        }
-    }
-
     fn seeded_base() -> SessionSummaries {
         let mut base = SessionSummaries::default();
-        base.app_clients.add_cold("s-old", observation(1_000, 1), 0);
-        base.app_clients
-            .add_cold("s-shared", observation(2_000, 1), 0);
-        base.recent_recognition
-            .add_cold("s-old", recognition(1_000));
-        base.recent_recognition
-            .add_cold("s-shared", recognition(2_000));
         base.device_last_traffic.record(DeviceId(1), 1_000);
         base.device_last_traffic.record(DeviceId(1), 2_000);
         base
@@ -2006,18 +1720,6 @@ mod overlay_tests {
 
     fn overlay_fixture() -> ColdOverlay {
         let mut overlay = ColdOverlay::default();
-        overlay
-            .app
-            .insert(SharedSessionId::new("s-new"), observation(3_000, 2));
-        overlay
-            .app
-            .insert(SharedSessionId::new("s-shared"), observation(3_500, 2));
-        overlay
-            .recognition
-            .insert(SharedSessionId::new("s-new"), recognition(3_000));
-        overlay
-            .recognition
-            .insert(SharedSessionId::new("s-shared"), recognition(3_500));
         overlay
             .devices
             .entry(DeviceId(1))
@@ -2050,14 +1752,6 @@ mod overlay_tests {
         let overlay = overlay_fixture();
 
         let mut expected = base.clone();
-        for (id, obs) in &overlay.app {
-            expected.app_clients.add_cold(id.as_str(), *obs, 0);
-        }
-        for (id, data) in &overlay.recognition {
-            expected
-                .recent_recognition
-                .add_cold(id.as_str(), data.clone());
-        }
         for (device, timestamps) in &overlay.devices {
             for ts in timestamps {
                 expected.device_last_traffic.record(*device, *ts);
@@ -2071,20 +1765,6 @@ mod overlay_tests {
         .unwrap();
         let mut got: SessionSummaries = serde_json::from_slice(&bytes).unwrap();
         got.rebuild_orders();
-
-        let got_app = got.app_clients.cold.as_ref().expect("cold app summary");
-        let want_app = expected.app_clients.cold.as_ref().unwrap();
-        assert_eq!(got_app.entries, want_app.entries);
-        assert_eq!(got_app.by_session, want_app.by_session);
-
-        let got_rec = got
-            .recent_recognition
-            .cold
-            .as_ref()
-            .expect("cold recognition summary");
-        let want_rec = expected.recent_recognition.cold.as_ref().unwrap();
-        assert_eq!(got_rec.entries, want_rec.entries);
-        assert_eq!(got_rec.coverage_from, want_rec.coverage_from);
 
         assert_eq!(
             got.device_last_traffic.entries,
@@ -2104,11 +1784,12 @@ mod overlay_tests {
         let mut got: SessionSummaries = serde_json::from_slice(&bytes).unwrap();
         got.rebuild_orders();
 
-        let app = got.app_clients.cold.expect("cold app summary");
-        assert_eq!(app.entries.len(), 2);
-        assert_eq!(app.by_session.len(), 2);
-        let recognition = got.recent_recognition.cold.expect("cold recognition");
-        assert_eq!(recognition.entries.len(), 2);
-        assert_eq!(recognition.coverage_from, Some(0));
+        assert!(
+            serde_json::to_value(&got)
+                .unwrap()
+                .get("app_clients")
+                .is_none()
+        );
+        assert_eq!(got.device_last_traffic.entries.len(), 2);
     }
 }

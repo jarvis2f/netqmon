@@ -25,7 +25,6 @@ pub struct ConntrackEntry {
     pub destination_nat: bool,
 }
 
-/// Thread-safe cumulative conntrack resolution statistics.
 #[derive(Debug, Default)]
 pub struct ConntrackStats {
     pub hits: AtomicU64,
@@ -183,7 +182,6 @@ fn parse_proc_address(value: &str, ipv6: bool) -> Option<(IpAddr, u16)> {
     Some((IpAddr::V4(word.swap_bytes().into()), port))
 }
 
-/// The conntrack snapshot shared by the flow observer and the policy receiver.
 pub(crate) type SharedConntrack = Arc<RwLock<Arc<ConntrackContext>>>;
 
 impl ConntrackContext {

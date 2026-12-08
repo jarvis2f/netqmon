@@ -19,7 +19,6 @@ def send_ip_traffic(source: str, destination: str) -> None:
         try:
             tcp.connect((destination, 18081))
         except OSError:
-            # A SYN to a closed port is sufficient for the TC parser fixture.
             pass
 
 

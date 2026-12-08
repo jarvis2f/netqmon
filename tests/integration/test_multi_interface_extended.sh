@@ -1,16 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Extended integration test for Netqmon multi-interface features:
-# - TOML interfaces order
-# - Repeated --interface CLI args
-# - NETQMON_INTERFACES env var
-# - Legacy single-interface fallback
-# - Validation errors: non-existent, duplicate, empty, >15 bytes
-# - Unmonitored WAN -> monitored LAN download capture
-# - Bridge member expansion without duplicate counting
-# - Agent SIGTERM hook clean detachment and restart re-attach
-
 if [[ ${EUID} -ne 0 ]]; then
   echo "test_multi_interface_extended.sh must run as root" >&2
   exit 1
@@ -58,7 +48,6 @@ trap cleanup EXIT INT TERM
 
 echo "=== 1. Configuration & Validation Tests ==="
 
-# 1.1 Non-existent interface doctor fails
 echo "Testing non-existent interface rejection..."
 set +e
 "${agent}" doctor --interface "nonexistent99" >"${tmp_dir}/out_missing.log" 2>&1
@@ -67,7 +56,6 @@ set -e
 [[ ${status} -ne 0 ]]
 grep -Eq "Interfaces[[:space:]]+FAIL" "${tmp_dir}/out_missing.log"
 
-# 1.2 Duplicate interface in NETQMON_INTERFACES
 echo "Testing duplicate interface rejection..."
 set +e
 NETQMON_INTERFACES="lo,lo" "${agent}" doctor >"${tmp_dir}/out_dup.log" 2>&1
@@ -76,7 +64,6 @@ set -e
 [[ ${status} -ne 0 ]]
 grep -Fq "interfaces must not contain duplicates" "${tmp_dir}/out_dup.log"
 
-# 1.3 Empty interface item in NETQMON_INTERFACES
 echo "Testing empty interface entry rejection..."
 set +e
 NETQMON_INTERFACES="lo,,lo" "${agent}" doctor >"${tmp_dir}/out_empty.log" 2>&1
@@ -85,7 +72,6 @@ set -e
 [[ ${status} -ne 0 ]]
 grep -Fq "NETQMON_INTERFACES must be a comma-separated list of interface names" "${tmp_dir}/out_empty.log"
 
-# 1.4 Interface name exceeding 15 bytes
 echo "Testing >15 bytes interface rejection..."
 set +e
 NETQMON_INTERFACES="interface_is_too_long_for_linux" "${agent}" doctor >"${tmp_dir}/out_len.log" 2>&1
@@ -94,7 +80,6 @@ set -e
 [[ ${status} -ne 0 ]]
 grep -Fq "interface must contain between 1 and 15 bytes" "${tmp_dir}/out_len.log"
 
-# 1.5 Legacy single interface fallback
 echo "Testing legacy interface configuration fallback..."
 cat << 'TOML' > "${tmp_dir}/legacy.toml"
 interface = "lo"
@@ -104,7 +89,6 @@ TOML
 "${agent}" doctor --config "${tmp_dir}/legacy.toml" >"${tmp_dir}/out_legacy.log" 2>&1
 grep -Eq "Interfaces[[:space:]]+OK[[:space:]]+lo \(ifindex [0-9]+\)" "${tmp_dir}/out_legacy.log"
 
-# 1.6 TOML interfaces order preservation
 echo "Testing TOML interfaces order preservation..."
 ip link add dummy_a type dummy 2>/dev/null || true
 ip link add dummy_b type dummy 2>/dev/null || true
@@ -119,7 +103,6 @@ grep -Fq "Capture interface: dummy_b, dummy_a" "${tmp_dir}/out_ordered.log"
 ip link delete dummy_a 2>/dev/null || true
 ip link delete dummy_b 2>/dev/null || true
 
-# 1.7 Repeated --interface CLI arguments
 echo "Testing repeated --interface CLI arguments..."
 ip link add dummy_x type dummy 2>/dev/null || true
 ip link add dummy_y type dummy 2>/dev/null || true

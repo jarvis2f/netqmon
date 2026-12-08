@@ -1,10 +1,3 @@
-//! Independent, pure-memory event-sourced Reference Model (Oracle).
-//!
-//! This module intentionally does NOT import or call any production aggregation,
-//! attribution merge, or SQLite/ClickHouse query code. Expected metrics are
-//! derived strictly from the canonical event stream according to
-//! `04-CORRECTNESS-CONTRACT.md` and `P00-C/REPORT.md` §5.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
@@ -13,7 +6,7 @@ pub const HOUR_MS: u64 = 60 * MINUTE_MS;
 pub const DAY_MS: u64 = 24 * HOUR_MS;
 
 /// Canonical base day aligned to UTC day/hour/5m/1m boundaries.
-pub const BASE_ALIGNED_MS: u64 = 19_676 * DAY_MS; // 1_700_006_400_000
+pub const BASE_ALIGNED_MS: u64 = 19_676 * DAY_MS;
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -133,6 +126,7 @@ pub struct CanonicalBatch {
     pub dns: Vec<CanonicalDnsObs>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct OracleRetentionPolicy {
     pub flow_sessions_days: u32,
@@ -163,9 +157,7 @@ pub enum OracleEvent {
         attribution: EvidenceAttribution,
         received_at: u64,
     },
-    RollUpHourAndDay {
-        now_ms: u64,
-    },
+    RollUpHourAndDay,
     RunRetention {
         now_ms: u64,
         policy: OracleRetentionPolicy,
@@ -368,13 +360,9 @@ impl OracleModel {
                 attribution,
                 ..
             } => self.apply_reclassify(gateway_id, flow, attribution),
-            OracleEvent::RollUpHourAndDay { .. }
+            OracleEvent::RollUpHourAndDay
             | OracleEvent::RunRetention { .. }
-            | OracleEvent::SimulateCrashRestart => {
-                // Reference model is eternal event-sourced truth: rollups, retention
-                // of minute tier, and collector restarts never lose/duplicate logical
-                // history or deduplication identity.
-            }
+            | OracleEvent::SimulateCrashRestart => {}
         }
     }
 
@@ -622,7 +610,6 @@ impl OracleModel {
     }
 }
 
-/// Structured mismatch diagnostic required by P03-B acceptance criteria.
 #[derive(Clone, Debug)]
 pub struct OracleMismatch {
     pub gate: &'static str,

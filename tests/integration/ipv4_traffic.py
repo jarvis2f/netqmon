@@ -29,7 +29,6 @@ def send_ip_traffic(source: str, destination: str) -> None:
         try:
             tcp.connect((destination, 18080))
         except OSError:
-            # A SYN to a closed port is sufficient for the TC parser fixture.
             pass
 
 
@@ -83,7 +82,6 @@ def send_counter_fixture(
     source_port: int,
     destination_port: int,
 ) -> None:
-    # Keep the Ethernet frame above the minimum size so skb->len is unambiguous.
     payload = b"C" * 32
     source_ip = socket.inet_aton(source_address)
     destination_ip = socket.inet_aton(destination_address)

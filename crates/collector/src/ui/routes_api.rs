@@ -61,7 +61,6 @@ async fn require_session(
     mut request: Request,
     next: Next,
 ) -> Response {
-    // Registered auth routes take precedence over the catch-all.
     let path = request.uri().path();
     if path == "/api/auth" || path.starts_with("/api/auth/") {
         return unknown_resource();
@@ -147,7 +146,6 @@ async fn dispatch(
         return unknown_resource();
     };
 
-    // A fresh request lets Axum populate path parameters for the internal route.
     let (incoming, body) = request.into_parts();
     let mut forwarded = Request::new(if matches!(method, Method::GET | Method::DELETE) {
         Body::empty()

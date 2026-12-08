@@ -1,4 +1,3 @@
-//! Discover actual LAN queue locations without assigning identity to proxy sockets.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,

@@ -125,8 +125,6 @@ fn infer_segments(
         .map(|route| route.interface.as_str())
         .collect::<Vec<_>>();
     let mut segments = Vec::new();
-    // Capture selection does not make a default-route interface a LAN. A
-    // One-arm router is the exception: its capture interface serves both roles.
     let is_wan = |name: &str| {
         default_interfaces.contains(&name)
             && !(snapshot.mode == TopologyMode::OneArmRouter && name == config.interface)

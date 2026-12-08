@@ -36,12 +36,18 @@ agent_version() {
 
 service_pid() {
     local pid
-    pid="$(pidof netqmon-agent 2>/dev/null | awk '{print $1; exit}')"
-    if [ -n "$pid" ]; then
-        printf '%s' "$pid"
-        return 0
-    fi
-    pgrep -x netqmon-agent 2>/dev/null | head -n 1
+    for name in netqmon-agent-priority netqmon-agent; do
+        pid="$(pidof "$name" 2>/dev/null | awk '{print $1; exit}')"
+        if [ -n "$pid" ]; then
+            printf '%s' "$pid"
+            return 0
+        fi
+        pid="$(pgrep -x "$name" 2>/dev/null | head -n 1)"
+        if [ -n "$pid" ]; then
+            printf '%s' "$pid"
+            return 0
+        fi
+    done
 }
 
 service_uptime() {

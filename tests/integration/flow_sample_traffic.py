@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Synthetic, non-sensitive, bidirectional IP packets for sample budget tests."""
 import socket
 import struct
 import sys

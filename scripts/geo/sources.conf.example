@@ -1,7 +1,5 @@
 # filename.mmdb URL SHA256
 #
-# Default GeoLite2 databases (provided via P3TERX/GeoLite.mmdb mirror):
-# update.sh and Collector will automatically download and install the latest MMDB databases.
 GeoLite2-City.mmdb https://raw.githubusercontent.com/P3TERX/GeoLite.mmdb/download/GeoLite2-City.mmdb -
 GeoLite2-ASN.mmdb https://raw.githubusercontent.com/P3TERX/GeoLite.mmdb/download/GeoLite2-ASN.mmdb -
 #

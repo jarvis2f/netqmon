@@ -152,8 +152,6 @@ export function DestinationsDashboard({
         const timeQuery = `from=${bounds.from}&to=${bounds.to}`;
         const offset = (initialPage - 1) * PAGE_SIZE;
 
-        // The table/map is usable as soon as destinations arrive. A slower
-        // country/ASN summary must not hold the entire page in its loading state.
         void (async () => {
           try {
             const response = await fetch(

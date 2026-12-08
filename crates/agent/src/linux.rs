@@ -65,6 +65,11 @@ const SAMPLE_BUDGET_GC_INTERVAL: Duration = Duration::from_secs(30);
 const SAMPLE_BUDGET_GC_MAX_ENTRIES: usize = 2048;
 const PENDING_SAMPLE_EVENT_CAPACITY: usize = 512;
 const SAMPLE_EVENT_HEADER_SIZE: usize = 80;
+const SAMPLE_COUNTER_SAMPLED_FLOWS: u32 = 0;
+const SAMPLE_COUNTER_SAMPLED_BYTES: u32 = 1;
+const SAMPLE_COUNTER_SAMPLE_DROPS: u32 = 2;
+const SAMPLE_COUNTER_DROPPED_SAMPLE_BYTES: u32 = 3;
+const SAMPLE_COUNTER_SUBMITTED_EVENTS: u32 = 4;
 const SAMPLE_EVENT_MAX_PAYLOAD_SIZE: usize = 4096;
 const FIREWALL_CONFIG_PATH: &str = "/etc/config/firewall";
 
@@ -191,8 +196,6 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         .map_err(|error| AgentError::Runtime(error.to_string()))?;
     let session_boot_id = session_boot_id();
     let flow_policy_boot_id = session_boot_id.clone();
-    // Track exact Flow IDs as soon as the BPF path is ready so the Collector can
-    // identify applications before it has an application policy to enforce.
     let policy_flows_enabled = Arc::new(AtomicBool::new(false));
     let flow_commands_enabled = Arc::new(AtomicBool::new(false));
     let flow_alias_cache = Arc::new(Mutex::new(PolicyFlowAliasCache::default()));
@@ -1239,10 +1242,6 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                                         }
                                     }
                                     if let Some(id) = delta.policy_flow_id.as_deref() {
-                                        // Legacy (non-priority) Agents also need the
-                                        // client-facing ifindex to verify download
-                                        // aliases. Fall back to the configured LAN
-                                        // interface when the priority runtime is absent.
                                         let client_delivery_ifindex = priority_delivery_ifindex
                                             .or_else(|| {
                                                 observation_interfaces
@@ -1388,12 +1387,18 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                 }
             }
             let sent_at = telemetry::unix_ms(SystemTime::now());
-            let sample_events = read_indexed_counter(&skeleton.maps.sample_counters, 4);
-            let sampled_flows = read_indexed_counter(&skeleton.maps.sample_counters, 0);
-            let sampled_bytes = read_indexed_counter(&skeleton.maps.sample_counters, 1);
-            let sample_drops = read_indexed_counter(&skeleton.maps.sample_counters, 2)
-                + sample_queue.drops().0
-                + pending_sample_events.drops().0;
+            let sample_events = read_indexed_counter(
+                &skeleton.maps.sample_counters,
+                SAMPLE_COUNTER_SUBMITTED_EVENTS,
+            );
+            let sampled_flows =
+                read_indexed_counter(&skeleton.maps.sample_counters, SAMPLE_COUNTER_SAMPLED_FLOWS);
+            let sampled_bytes =
+                read_indexed_counter(&skeleton.maps.sample_counters, SAMPLE_COUNTER_SAMPLED_BYTES);
+            let sample_drops =
+                read_indexed_counter(&skeleton.maps.sample_counters, SAMPLE_COUNTER_SAMPLE_DROPS)
+                    + sample_queue.drops().0
+                    + pending_sample_events.drops().0;
             diagnostics_hub.update_sampling(
                 last_sample_budget_entries,
                 sample_events,
@@ -1452,8 +1457,10 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                     sampled_flows,
                     sampled_bytes,
                     dropped_samples: sample_drops,
-                    dropped_sample_bytes: read_indexed_counter(&skeleton.maps.sample_counters, 3)
-                        + sample_queue.drops().1
+                    dropped_sample_bytes: read_indexed_counter(
+                        &skeleton.maps.sample_counters,
+                        SAMPLE_COUNTER_DROPPED_SAMPLE_BYTES,
+                    ) + sample_queue.drops().1
                         + pending_sample_events.drops().1,
                     sample_config: Some(netqmon_protocol::v1::SampleConfig {
                         enabled: config.sample_enabled,
@@ -1506,9 +1513,6 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         thread::sleep(SHUTDOWN_POLL_INTERVAL.min(next_wakeup.saturating_duration_since(now)));
     }
 
-    // Join snapshot/reconciliation work before exporting final map state or
-    // detaching classification and deleting owned queues. A pending policy
-    // command must not recreate resources while the data path is torn down.
     policy_receiver.stop();
     #[cfg(feature = "qos-client-priority")]
     let priority_shutdown_error = qos_priority_runtime.as_ref().and_then(|runtime| {
@@ -1563,8 +1567,6 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
 }
 
 fn observation_hooks() -> (bool, bool) {
-    // The dedicated egress program suppresses packets whose ingress interface
-    // is already observed while retaining host-originated proxy replies.
     (true, true)
 }
 
@@ -2187,8 +2189,6 @@ impl SampleBudgetGc {
             return 0;
         }
 
-        // A deleted/expired cursor means the next complete walk starts at the
-        // first key.  `lookup_into` reuses this value buffer for every entry.
         if let Some(cursor) = self.cursor.as_deref()
             && !map
                 .lookup_into(cursor, &mut vec![0; value_size], MapFlags::ANY)
@@ -2215,7 +2215,6 @@ impl SampleBudgetGc {
         let mut last_live = self.cursor.clone();
 
         loop {
-            // Capture the successor before possibly deleting `current`.
             let successor = next_map_key(map, Some(&current), key_size);
             let found = map
                 .lookup_into(&current, &mut value, MapFlags::ANY)
@@ -2242,9 +2241,6 @@ impl SampleBudgetGc {
             match successor {
                 Ok(Some(next)) if scanned < SAMPLE_BUDGET_GC_MAX_ENTRIES => current = next,
                 Ok(Some(_)) => {
-                    // Resume after a key that is still present.  If all keys
-                    // in this slice were stale, retaining the previous cursor
-                    // causes a bounded re-scan and the stale entries disappear.
                     self.cursor = last_live;
                     break;
                 }
@@ -2438,8 +2434,6 @@ fn process_flow_entry<M: MapCore + ?Sized>(
         tcp_idle_timeout_seconds,
         udp_idle_timeout_seconds,
     ) {
-        // Fetch the latest counters atomically with deletion so packets
-        // observed between the first lookup and cleanup are still emitted.
         match map.lookup_and_delete(raw_key) {
             Ok(Some(latest)) => {
                 if let Ok(latest) = FlowCounters::try_from(latest.as_slice()) {
@@ -2631,7 +2625,6 @@ fn resolve_interface(interface: &str) -> Result<i32, AgentError> {
 fn probe_map_creation() -> Result<(), AgentError> {
     let opts = map_options::map_create_options();
 
-    // 1. Probe BPF syscall & Hash map support (observed_ifindexes, sample_budgets)
     MapHandle::create(
         MapType::Hash,
         Some("nqm_hash_prb"),
@@ -2643,7 +2636,6 @@ fn probe_map_creation() -> Result<(), AgentError> {
     .map(drop)
     .map_err(|err| classify_map_error("Hash", err))?;
 
-    // 2. Probe LRU Hash map support (flow_map)
     MapHandle::create(
         MapType::LruHash,
         Some("nqm_lru_prb"),
@@ -2655,7 +2647,6 @@ fn probe_map_creation() -> Result<(), AgentError> {
     .map(drop)
     .map_err(|err| classify_map_error("LRU hash", err))?;
 
-    // 3. Probe Array map support (dns_drop_count, sample_counters)
     MapHandle::create(
         MapType::Array,
         Some("nqm_arr_prb"),
@@ -2667,7 +2658,6 @@ fn probe_map_creation() -> Result<(), AgentError> {
     .map(drop)
     .map_err(|err| classify_map_error("Array", err))?;
 
-    // 4. Probe Ringbuf support (required for DNS/DHCP/Discovery/Sample events, Linux >= 5.8)
     MapHandle::create(MapType::RingBuf, Some("nqm_rb_prb"), 0, 0, 4096, &opts)
         .map(drop)
         .map_err(|err| classify_map_error("Ringbuf (requires Linux >= 5.8)", err))?;

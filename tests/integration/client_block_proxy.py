@@ -128,8 +128,6 @@ def main(binary):
         for host in ('198.51.100.2', '2001:db8:2::2'):
             http(host, 8080, True, 'baseline direct ' + host)
             http(host, 8081, True, 'baseline proxy ' + host)
-        # Keep a download open so the post-NAT guard must block locally
-        # generated proxy replies, independently of dropping new connections.
         stream = subprocess.Popen(['ip', 'netns', 'exec', client, 'curl', '--noproxy', '*', '-sS',
                                    '--max-time', '10', 'http://198.51.100.2:8081/stream'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         processes.append(stream)

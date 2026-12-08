@@ -33,7 +33,7 @@ start_service() {
     config_get_bool enabled main enabled 1
     [ "$enabled" -eq 1 ] || return 0
 
-    local interface interfaces controller_url token policy_ws_url policy_client_total_enabled allow_insecure_policy_ws allow_insecure_policy_ws_bool poll_interval_ms batch_interval_ms max_flows retry_buffer_seconds telemetry_retry_buffer_bytes tcp_idle_timeout_seconds udp_idle_timeout_seconds sample_enabled sample_bool sample_max_packets_per_direction sample_max_bytes_per_packet sample_max_bytes_per_flow interface_counter_sanity_enabled interface_counter_sanity_bool interface_counter_min_bytes interface_counter_max_unaccounted_ratio log_level diagnostics_enabled diagnostics_bool
+    local interface interfaces controller_url token policy_ws_url policy_client_total_enabled allow_insecure_policy_ws allow_insecure_policy_ws_bool poll_interval_ms batch_interval_ms max_flows telemetry_retry_buffer_bytes tcp_idle_timeout_seconds udp_idle_timeout_seconds sample_enabled sample_bool sample_max_packets_per_direction sample_max_bytes_per_packet sample_max_bytes_per_flow interface_counter_sanity_enabled interface_counter_sanity_bool interface_counter_min_bytes interface_counter_max_unaccounted_ratio log_level diagnostics_enabled diagnostics_bool
     config_get interface main interface "br-lan"
     interfaces=
     config_list_foreach main interfaces append_capture_interface
@@ -67,7 +67,6 @@ start_service() {
     config_get poll_interval_ms main poll_interval_ms 1000
     config_get batch_interval_ms main batch_interval_ms 1000
     config_get max_flows main max_flows 65536
-    config_get retry_buffer_seconds main retry_buffer_seconds 60
     config_get telemetry_retry_buffer_bytes main telemetry_retry_buffer_bytes 8388608
     config_get tcp_idle_timeout_seconds main tcp_idle_timeout_seconds 120
     config_get udp_idle_timeout_seconds main udp_idle_timeout_seconds 30
@@ -115,7 +114,6 @@ start_service() {
         NETQMON_POLL_INTERVAL_MS="$poll_interval_ms" \
         NETQMON_BATCH_INTERVAL_MS="$batch_interval_ms" \
         NETQMON_MAX_FLOWS="$max_flows" \
-        NETQMON_RETRY_BUFFER_SECONDS="$retry_buffer_seconds" \
         NETQMON_TELEMETRY_RETRY_BUFFER_BYTES="$telemetry_retry_buffer_bytes" \
         NETQMON_TCP_IDLE_TIMEOUT_SECONDS="$tcp_idle_timeout_seconds" \
         NETQMON_UDP_IDLE_TIMEOUT_SECONDS="$udp_idle_timeout_seconds" \

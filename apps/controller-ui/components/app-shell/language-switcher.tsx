@@ -91,7 +91,6 @@ export function LanguageSwitcher({
     );
   }
 
-  // Default "header" variant
   return (
     <div className={cn("relative inline-flex items-center", className)}>
       <Select

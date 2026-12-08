@@ -8,6 +8,9 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fs2::FileExt;
@@ -17,6 +20,23 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const HOUR_MS: i64 = 3_600_000;
 const VERIFIED_FILE_CACHE_CAPACITY: usize = 4_096;
+const UNKNOWN_GENERATION: u64 = u64::MAX;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GenerationHint {
+    Known(u64),
+    Unknown,
+}
+
+impl GenerationHint {
+    fn from_raw(value: u64) -> Self {
+        if value == UNKNOWN_GENERATION {
+            Self::Unknown
+        } else {
+            Self::Known(value)
+        }
+    }
+}
 
 #[must_use]
 pub(crate) fn hour_floor(ts_ms: i64) -> i64 {
@@ -567,11 +587,6 @@ impl VerifiedFileCache {
             self.entries.pop_front();
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
 }
 
 /// Pinned immutable view of a cold manifest generation.
@@ -594,6 +609,9 @@ pub(crate) struct ColdManifestStore<S> {
     dir: PathBuf,
     verified_cache: Mutex<VerifiedFileCache>,
     manifest_cache: Mutex<Option<(FileIdentity, Arc<ColdManifest<S>>)>>,
+    generation_hint: AtomicU64,
+    #[cfg(test)]
+    fail_directory_sync: AtomicBool,
 }
 
 impl<S: ColdState> ColdManifestStore<S> {
@@ -608,9 +626,48 @@ impl<S: ColdState> ColdManifestStore<S> {
             dir,
             verified_cache: Mutex::new(VerifiedFileCache::default()),
             manifest_cache: Mutex::new(None),
+            generation_hint: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_directory_sync: AtomicBool::new(false),
         };
         let manifest = store.open_and_recover()?;
+        store.generation_hint.store(
+            manifest.as_ref().map_or(0, |manifest| manifest.generation),
+            Ordering::Release,
+        );
         Ok((store, manifest))
+    }
+
+    #[must_use]
+    pub(crate) fn generation_hint(&self) -> GenerationHint {
+        GenerationHint::from_raw(self.generation_hint.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn refresh_generation_hint(&self, generation: u64) {
+        let _ = self.generation_hint.compare_exchange(
+            UNKNOWN_GENERATION,
+            generation,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    fn invalidate_generation_hint(&self) {
+        self.generation_hint
+            .store(UNKNOWN_GENERATION, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_directory_sync(&self, fail: bool) {
+        self.fail_directory_sync.store(fail, Ordering::Release);
+    }
+
+    fn sync_directory(&self, directory: &File) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_directory_sync.load(Ordering::Acquire) {
+            return Err(io::Error::other("injected directory sync failure"));
+        }
+        directory.sync_all()
     }
 
     #[must_use]
@@ -618,18 +675,11 @@ impl<S: ColdState> ColdManifestStore<S> {
         &self.dir
     }
 
-    #[must_use]
-    pub(crate) fn verified_cache(&self) -> &Mutex<VerifiedFileCache> {
-        &self.verified_cache
-    }
-
     fn open_and_recover(&self) -> io::Result<Option<ColdManifest<S>>> {
         let lock = lock_exclusive(&self.dir, S::kind())?;
         File::open(&self.dir)?.sync_all()?;
         let inventory = Inventory::read(&self.dir, S::kind())?;
 
-        // Read all manifests to determine referenced files and fail-closed on
-        // corrupt/missing latest manifest or entries.
         let mut referenced_files = HashSet::new();
         let mut latest_manifest: Option<ColdManifest<S>> = None;
         let latest_gen = inventory.manifests.last_key_value().map(|(&g, _)| g);
@@ -646,8 +696,6 @@ impl<S: ColdState> ColdManifestStore<S> {
             }
         }
 
-        // Startup always starts with an empty VerifiedFileCache: verify every part
-        // and sidecar in the latest manifest with full SHA-256 + sidecar validation.
         if let Some(manifest) = &latest_manifest {
             let mut cache = self.verified_cache.lock().expect("verified cache poisoned");
             for entry in &manifest.entries {
@@ -656,7 +704,6 @@ impl<S: ColdState> ColdManifestStore<S> {
             }
         }
 
-        // Remove all `.tmp` files and unreferenced orphan parts/sidecars.
         let mut removed_any = false;
         for temp in inventory.temp_files {
             match fs::remove_file(temp) {
@@ -694,6 +741,21 @@ impl<S: ColdState> ColdManifestStore<S> {
     pub(crate) fn pin_for_query(&self) -> io::Result<Option<ColdQuerySnapshot<S>>> {
         let lock = open_lock(&self.dir.join(S::kind().lock_name()))?;
         FileExt::lock_shared(&lock)?;
+        if let GenerationHint::Known(generation) = self.generation_hint() {
+            let path = self.dir.join(format!("manifest-{generation}.json"));
+            if let Ok(pin) = File::open(&path)
+                && FileExt::try_lock_shared(&pin).is_ok()
+                && let Ok(metadata) = pin.metadata()
+                && let Ok(manifest) = self.load_manifest(generation, &pin, &metadata)
+                && manifest.generation == generation
+            {
+                return Ok(Some(ColdQuerySnapshot {
+                    manifest,
+                    manifest_bytes: metadata.len(),
+                    _pin: pin,
+                }));
+            }
+        }
         let inventory = Inventory::read(&self.dir, S::kind())?;
         let Some((&generation, path)) = inventory.manifests.last_key_value() else {
             *self.manifest_cache.lock().expect("manifest cache poisoned") = None;
@@ -703,6 +765,7 @@ impl<S: ColdState> ColdManifestStore<S> {
         FileExt::try_lock_shared(&pin)?;
         let metadata = pin.metadata()?;
         let manifest = self.load_manifest(generation, &pin, &metadata)?;
+        self.refresh_generation_hint(generation);
         Ok(Some(ColdQuerySnapshot {
             manifest,
             manifest_bytes: metadata.len(),
@@ -727,8 +790,6 @@ impl<S: ColdState> ColdManifestStore<S> {
             return Ok(Arc::clone(manifest));
         }
         let manifest = Arc::new(read_manifest(generation, file)?);
-        // Cache the parsed data only. Each snapshot must pin its own file so
-        // retaining this entry cannot block compaction or reclaim.
         *cache = Some((identity, Arc::clone(&manifest)));
         Ok(manifest)
     }
@@ -850,6 +911,8 @@ impl<S: ColdState> ColdManifestStore<S> {
 
         directory.sync_all()?;
         if retry {
+            self.generation_hint
+                .store(manifest.generation, Ordering::Release);
             return Ok(());
         }
 
@@ -861,7 +924,13 @@ impl<S: ColdState> ColdManifestStore<S> {
         writer.flush()?;
         temp.sync_all()?;
         fs::rename(temp_path, self.dir.join(final_name))?;
-        directory.sync_all()
+        if let Err(error) = self.sync_directory(&directory) {
+            self.invalidate_generation_hint();
+            return Err(error);
+        }
+        self.generation_hint
+            .store(manifest.generation, Ordering::Release);
+        Ok(())
     }
 
     /// Runs `action` only when no reader holds a shared pin on any retained manifest.
@@ -889,6 +958,15 @@ impl<S: ColdState> ColdManifestStore<S> {
     ///          `active_readers`, and any pinned generation) + `dir.sync_all()`.
     /// Phase 2: remove unreferenced `.parquet` and `.bin` files + `dir.sync_all()`.
     pub(crate) fn reclaim(&self, keep_generations: u64, active_readers: &[u64]) -> io::Result<()> {
+        self.reclaim_with(keep_generations, active_readers, |retired| retired.remove())
+    }
+
+    pub(super) fn reclaim_with(
+        &self,
+        keep_generations: u64,
+        active_readers: &[u64],
+        remove_data: impl FnOnce(RetiredData<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
         let _lock = lock_exclusive(&self.dir, S::kind())?;
         let inventory = Inventory::read(&self.dir, S::kind())?;
         if active_readers
@@ -933,18 +1011,34 @@ impl<S: ColdState> ColdManifestStore<S> {
         for path in retired_manifests {
             fs::remove_file(path)?;
         }
-        // Phase 1 sync ensures no manifest can ever point to a deleted part/sidecar.
         directory.sync_all()?;
-        for filename in retired_files {
-            if !kept_files.contains(&filename) {
-                match fs::remove_file(self.dir.join(filename)) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
+        remove_data(RetiredData {
+            root: &self.dir,
+            directory,
+            files: retired_files
+                .into_iter()
+                .filter(|name| !kept_files.contains(name))
+                .collect(),
+        })
+    }
+}
+
+pub(super) struct RetiredData<'a> {
+    root: &'a Path,
+    directory: File,
+    files: Vec<String>,
+}
+
+impl RetiredData<'_> {
+    fn remove(self) -> io::Result<()> {
+        for filename in self.files {
+            match fs::remove_file(self.root.join(filename)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
         }
-        directory.sync_all()
+        self.directory.sync_all()
     }
 }
 

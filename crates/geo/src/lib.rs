@@ -29,7 +29,6 @@ mod mapped {
     use maxminddb::{MaxMindDbError, Mmap, Reader};
 
     pub(super) fn open_mapped_reader(path: &Path) -> Result<Reader<Mmap>, MaxMindDbError> {
-        // Reject known non-regular paths before opening, including FIFOs.
         if !fs::metadata(path)?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -749,12 +748,10 @@ mod tests {
             russian: Some("США"),
         };
 
-        // Exact & prefix match for Chinese
         assert_eq!(super::resolve_names(&names, Some("zh-CN")), Some("美国"));
         assert_eq!(super::resolve_names(&names, Some("zh")), Some("美国"));
         assert_eq!(super::resolve_names(&names, Some("ZH-CN")), Some("美国"));
 
-        // English & German & other languages
         assert_eq!(
             super::resolve_names(&names, Some("en")),
             Some("United States")
@@ -772,14 +769,12 @@ mod tests {
             Some("アメリカ合衆国")
         );
 
-        // Fallback when requested language not found
         assert_eq!(
             super::resolve_names(&names, Some("ko")),
             Some("United States")
         );
         assert_eq!(super::resolve_names(&names, None), Some("United States"));
 
-        // Fallback when english is none
         let names_no_en = Names {
             english: None,
             simplified_chinese: Some("中国"),

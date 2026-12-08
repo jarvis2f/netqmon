@@ -22,11 +22,6 @@ pub(crate) const DEFAULT_POLICY_DATABASE_PATH: &str = "/data/netqmon-policies.db
 const PROJECTED_WINDOW_BYTES: u64 = 64;
 const MAX_AUDIT_EVENTS: u32 = 100;
 
-/// Identity of one authenticated Agent policy WebSocket session.
-///
-/// `connection_epoch` belongs to a single Collector process and
-/// `connection_id` increases for every accepted stream within that process, so
-/// the pair is unique for the lifetime of the persisted deployment row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SessionIdentity<'a> {
     connection_epoch: &'a str,
@@ -42,12 +37,9 @@ impl<'a> SessionIdentity<'a> {
     }
 }
 
-/// Outcome of a write that belongs to one authenticated Agent session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionWrite {
-    /// The write matched the current session and was committed.
     Applied,
-    /// A newer session (or newer persisted state) owns the row; nothing changed.
     Superseded,
 }
 
@@ -242,8 +234,6 @@ impl PolicyService {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(store_error)?;
         ensure_gateway(&transaction, gateway_id)?;
-        // Connection ids only increase within one Collector process. A different
-        // controller epoch always wins so a Collector restart can reclaim the row.
         let updated = transaction
             .execute(
                 "UPDATE policy_deployments SET agent_connected = 1,
@@ -302,8 +292,6 @@ impl PolicyService {
         connection_id: u64,
     ) -> Result<(), PolicyFailure> {
         let connection = self.repository.lock().map_err(PolicyFailure::Store)?;
-        // A superseded session must never clear the connected state of the
-        // session that replaced it.
         connection
             .execute(
                 "UPDATE policy_deployments SET agent_connected = 0,
@@ -410,8 +398,6 @@ impl PolicyService {
         ensure_gateway(&transaction, gateway_id)?;
         let desired_revision = read_revision(&transaction, gateway_id)?;
         let row = deployment_row(&transaction, gateway_id)?;
-        // A frame from a session that has already been replaced must never
-        // mutate the deployment row, even if its revision numbers look current.
         if row.agent_connection_epoch.as_deref() != Some(session.connection_epoch)
             || row.agent_connection_id != session.connection_id
             || config_revision < row.agent_applied_revision
@@ -481,8 +467,6 @@ impl PolicyService {
             )
             .map_err(store_error)?;
         if updated == 0 {
-            // Nothing matched the authenticated session; do not touch any
-            // dependent metric rows either.
             transaction.commit().map_err(store_error)?;
             return Ok(SessionWrite::Superseded);
         }
@@ -818,7 +802,6 @@ impl PolicyService {
         })
     }
 
-    /// Avoid loading every policy and its metrics for a capability check.
     pub(crate) fn gateway_capabilities(
         &self,
         gateway_id: &str,
@@ -1555,7 +1538,6 @@ fn bump_revision(transaction: &Transaction<'_>, gateway_id: &str) -> Result<u64,
     Ok(revision)
 }
 
-// Keep the values beside their matching SQL columns so audit writes stay reviewable.
 #[allow(clippy::too_many_arguments)]
 fn insert_event(
     transaction: &Transaction<'_>,
@@ -1691,7 +1673,6 @@ fn serialized_spec(spec: &PolicySpecV1) -> Result<String, PolicyFailure> {
     serde_json::to_string(spec).map_err(|error| PolicyFailure::Store(error.to_string()))
 }
 
-// `map_err` provides owned SQLite errors; this adapter converts each to a safe message.
 #[allow(clippy::needless_pass_by_value)]
 fn store_error(error: rusqlite::Error) -> PolicyFailure {
     PolicyFailure::Store(error.to_string())
@@ -2312,8 +2293,6 @@ mod tests {
             )
             .unwrap();
 
-        // Every late old-session write is rejected; none of them may clear or
-        // overwrite the deployment state owned by the replacement session.
         service
             .mark_agent_disconnected("gw-1", SESSION_EPOCH, 1)
             .unwrap();
@@ -2418,7 +2397,6 @@ mod tests {
         drop(before);
 
         let service = PolicyService::open(&path).unwrap();
-        // A new Collector epoch wins even though its first connection id is lower.
         let new = connect_with_epoch(&service, "gw-1", "collector-epoch-new", 1);
         assert_eq!(
             service

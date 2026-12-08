@@ -37,9 +37,7 @@ pub(crate) async fn agent_policy_stream(
         .max_message_size(netqmon_protocol::policy::POLICY_MAX_FRAME_BYTES)
         .max_frame_size(netqmon_protocol::policy::POLICY_MAX_FRAME_BYTES)
         .on_upgrade(move |mut socket| async move {
-            // Register only after the upgrade actually succeeded; a rejected or
-            // dropped handshake must not replace a live agent session.
-            let session = match state.policy_hub.register(&identity.gateway_id) {
+            let session = match state.policy_hub.replace_session_after_upgrade(&identity.gateway_id) {
                 Ok(session) => session,
                 Err(error) => {
                     tracing::error!(gateway_id = identity.gateway_id, %error, "could not register policy stream");
@@ -326,8 +324,6 @@ pub(crate) fn is_capacity_exhausted(error: &StorageError) -> bool {
     false
 }
 
-/// Maps ingestion failures into HTTP responses, turning traffic storage capacity
-/// backpressure into a retryable 503 without acknowledging unpersisted batches.
 pub(crate) fn telemetry_ingest_error_response(ingest_error: TelemetryIngestError) -> Response {
     match ingest_error {
         TelemetryIngestError::ClassifierUnavailable(classifier_error) => {
@@ -449,7 +445,7 @@ pub(crate) fn spawn_endpoint_evidence_maintenance(state: &CollectorState) {
 pub(crate) fn spawn_maintenance(
     state: CollectorState,
     interval: Duration,
-    retention: bool,
+    kind: MaintenanceKind,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
@@ -457,7 +453,6 @@ pub(crate) fn spawn_maintenance(
         loop {
             ticker.tick().await;
             let mut backoff = Duration::from_millis(250);
-            let mut dns_only = false;
             loop {
                 let retention_guard = state.retention_lock.clone().lock_owned().await;
                 let current = state.clone();
@@ -465,45 +460,34 @@ pub(crate) fn spawn_maintenance(
                 let result = tokio::task::spawn_blocking(move || {
                     let _retention_guard = retention_guard;
                     let now = unix_time_ms();
-                    let result = if dns_only {
-                        current.prune_expired_dns(now)
-                    } else {
-                        current.run_maintenance_locked(retention, now)
-                    };
-                    if matches!(&result, Ok(true)) || retention {
+                    let result = current.run_maintenance_locked(kind, now);
+                    if result.is_ok() || kind == MaintenanceKind::Retention {
                         current.maybe_checkpoint_sqlite_wal();
                     }
                     result
                 })
                 .await;
                 let retry = match result {
-                    Ok(Ok(complete)) => {
+                    Ok(Ok(compaction)) => {
                         tracing::info!(
-                            retention,
-                            dns_only,
-                            complete,
+                            ?kind,
+                            ?compaction,
                             elapsed_ms = started.elapsed().as_millis(),
                             "storage maintenance completed"
                         );
-                        if !complete {
-                            // Only bounded SQLite DNS cleanup returns incomplete
-                            // after the traffic maintenance successfully commits.
-                            dns_only = true;
-                            backoff = (backoff * 2).min(Duration::from_secs(2));
-                        }
-                        !complete
+                        false
                     }
                     Ok(Err(error)) => {
-                        let retry = should_retry_maintenance_after_error(retention, &error);
-                        tracing::error!(%error, retention, "storage maintenance failed");
+                        let retry = should_retry_maintenance_after_error(kind, &error);
+                        tracing::error!(%error, ?kind, "storage maintenance failed");
                         if retry {
                             backoff = (backoff * 2).min(Duration::from_secs(10));
                         }
                         retry
                     }
                     Err(error) => {
-                        tracing::error!(%error, retention, "storage maintenance task failed");
-                        retention
+                        tracing::error!(%error, ?kind, "storage maintenance task failed");
+                        kind == MaintenanceKind::Retention
                     }
                 };
                 // Large compaction/checkpoint buffers are freed but glibc can
@@ -514,53 +498,165 @@ pub(crate) fn spawn_maintenance(
                 if !retry {
                     break;
                 }
-                // Yield between bounded slices without delaying every 500
-                // expired flows by a full maintenance interval.
-                tokio::time::sleep(if retention {
-                    Duration::from_secs(60)
-                } else {
-                    backoff
-                })
-                .await;
+                tokio::time::sleep(backoff).await;
             }
         }
     })
 }
 
-pub(crate) fn schedule_retention_continuation(state: CollectorState, mut dns_only: bool) {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            let retention_guard = state.retention_lock.clone().lock_owned().await;
-            let current = state.clone();
-            match tokio::task::spawn_blocking(move || {
-                let _retention_guard = retention_guard;
-                let now = unix_time_ms();
-                if dns_only {
-                    current.prune_expired_dns(now)
-                } else {
-                    current.run_maintenance_locked(true, now)
-                }
-            })
-            .await
-            {
-                Ok(Ok(false)) => dns_only = true,
-                Ok(Ok(true)) => break,
-                Ok(Err(error)) => {
-                    tracing::error!(%error, "retention continuation failed");
-                    break;
-                }
-                Err(error) => {
-                    tracing::error!(%error, "retention continuation task failed");
-                    break;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DnsPruneRoundOutcome {
+    Drained,
+    BacklogPending,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DnsPruneRound {
+    pub(crate) deleted: usize,
+    pub(crate) outcome: DnsPruneRoundOutcome,
+}
+
+pub(crate) async fn run_dns_prune_round(
+    state: CollectorState,
+    budget: Duration,
+    batch_size: usize,
+) -> DnsPruneRound {
+    let deadline = std::time::Instant::now() + budget;
+    let mut deleted = 0usize;
+    let mut attempted = 0usize;
+    loop {
+        let retention_guard = match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            state.retention_lock.clone().lock_owned(),
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(_) => {
+                return DnsPruneRound {
+                    deleted,
+                    outcome: DnsPruneRoundOutcome::BacklogPending,
+                };
+            }
+        };
+        if attempted > 0 && std::time::Instant::now() >= deadline {
+            return DnsPruneRound {
+                deleted,
+                outcome: DnsPruneRoundOutcome::BacklogPending,
+            };
+        }
+        attempted += 1;
+        let current = state.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _retention_guard = retention_guard;
+            let now = unix_time_ms();
+            let result = current.prune_expired_dns(now, batch_size);
+            if result.is_ok() {
+                current.maybe_checkpoint_sqlite_wal();
+            }
+            result
+        })
+        .await;
+        match result {
+            Ok(Ok(batch)) => {
+                deleted = deleted.saturating_add(batch.deleted);
+                if batch.progress == DnsPruneProgress::Complete {
+                    return DnsPruneRound {
+                        deleted,
+                        outcome: DnsPruneRoundOutcome::Drained,
+                    };
                 }
             }
+            Ok(Err(error))
+                if should_retry_maintenance_after_error(MaintenanceKind::Rollup, &error) =>
+            {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "DNS expiry cleanup failed");
+                return DnsPruneRound {
+                    deleted,
+                    outcome: DnsPruneRoundOutcome::BacklogPending,
+                };
+            }
+            Err(error) => {
+                tracing::warn!(%error, "DNS expiry worker failed");
+                return DnsPruneRound {
+                    deleted,
+                    outcome: DnsPruneRoundOutcome::BacklogPending,
+                };
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return DnsPruneRound {
+                deleted,
+                outcome: DnsPruneRoundOutcome::BacklogPending,
+            };
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+pub(crate) fn spawn_dns_expiry_maintenance(state: CollectorState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let batch_size = crate::dns_prune_batch_rows();
+        let budget = std::env::var("NETQMON_DNS_PRUNE_BUDGET_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .map_or(Duration::from_secs(2), Duration::from_millis);
+        loop {
+            let started = std::time::Instant::now();
+            let round = run_dns_prune_round(state.clone(), budget, batch_size).await;
+            tracing::info!(
+                deleted = round.deleted,
+                outcome = ?round.outcome,
+                elapsed_ms = started.elapsed().as_millis(),
+                "DNS expiry round completed"
+            );
+            if round.deleted > 0 {
+                let checkpoint_state = state.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    checkpoint_state.force_checkpoint_sqlite_wal();
+                })
+                .await;
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    })
+}
+
+pub(crate) fn schedule_retention_continuation(state: CollectorState, dns_only: bool) {
+    tokio::spawn(async move {
+        let _ = run_dns_prune_round(
+            state.clone(),
+            Duration::from_secs(5),
+            crate::dns_prune_batch_rows(),
+        )
+        .await;
+        if dns_only {
+            return;
+        }
+        let retention_guard = state.retention_lock.clone().lock_owned().await;
+        let current = state.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _retention_guard = retention_guard;
+            current.run_maintenance_locked(MaintenanceKind::Retention, unix_time_ms())
+        })
+        .await;
+        match result {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::error!(%error, "retention continuation failed"),
+            Err(error) => tracing::error!(%error, "retention continuation task failed"),
         }
     });
 }
 
-pub(crate) fn should_retry_maintenance_after_error(retention: bool, error: &StorageError) -> bool {
-    retention
+pub(crate) fn should_retry_maintenance_after_error(
+    kind: MaintenanceKind,
+    error: &StorageError,
+) -> bool {
+    kind == MaintenanceKind::Retention
         || matches!(
             error,
             StorageError::Sqlite(rusqlite::Error::SqliteFailure(code, _))
@@ -571,10 +667,6 @@ pub(crate) fn should_retry_maintenance_after_error(retention: bool, error: &Stor
         )
 }
 
-/// Keeps a late-starting or restarted dynamically managed classifier visible
-/// without placing a health check on the ingestion path. The handle itself
-/// enforces the 1–30 second retry circuit; this task merely makes a probe when
-/// it becomes eligible and refreshes an existing entitlement after recovery.
 pub(crate) fn spawn_classifier_probe(
     classifier: ClassifierHandle,
     license: Arc<license::LicenseCoordinator>,

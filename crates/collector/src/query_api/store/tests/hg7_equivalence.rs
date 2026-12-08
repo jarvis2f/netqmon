@@ -180,8 +180,6 @@ fn hg7_f1_fixture() -> (tempfile::TempDir, CollectorState, Hg7F1Oracle) {
             } else {
                 right_bytes += bytes;
             }
-            // Zero-byte Ended control deltas set ended_at_ms without advancing
-            // traffic-bearing last_seen_at_ms, which governs [from, to) session scans.
             if (sub_from..sub_to).contains(&flow_end) {
                 sub_session_bytes += bytes;
                 sub_session_count += 1;
@@ -463,9 +461,6 @@ async fn hg7_http_f1_half_open_windows_match_oracle_and_storage() {
             false,
         ),
     ] {
-        // 1. Storage baseline: `query_window` filters minute facts by bucket_start_ms in
-        // [from, to), while `QueryEngine::execute_rollup` (used by HTTP) expands sub-minute
-        // bounds to overlapping minute buckets [effective_from, effective_to).
         let (effective_from, effective_to) = if aligned {
             (from, to)
         } else {
@@ -536,7 +531,6 @@ async fn hg7_http_f1_half_open_windows_match_oracle_and_storage() {
             );
         }
 
-        // 2. DestinationQuery (/internal/destinations)
         let dest = ok(
             &state,
             &format!("/internal/destinations?from={from}&to={to}&limit=200"),
@@ -549,7 +543,6 @@ async fn hg7_http_f1_half_open_windows_match_oracle_and_storage() {
         assert_eq!(dest_rows[0]["country_code"], "US", "{label}: geo enrich");
         assert_eq!(dest_rows[0]["asn"], 64_496, "{label}: asn enrich");
 
-        // 3. GeoQuery (/internal/geo)
         let geo = ok(&state, &format!("/internal/geo?from={from}&to={to}")).await;
         assert_eq!(geo["data"]["enabled"], true, "{label}");
         let geo_bytes = geo["data"]["top_countries"][0]["bytes"].as_u64().unwrap();
@@ -564,7 +557,6 @@ async fn hg7_http_f1_half_open_windows_match_oracle_and_storage() {
         assert_eq!(geo_asn_bytes, exp_bytes, "{label}: geo top_asns");
         assert_eq!(geo_dist_bytes, exp_bytes, "{label}: geo distribution");
 
-        // 4. TrafficQuery (/internal/traffic)
         let traffic = ok(&state, &format!("/internal/traffic?from={from}&to={to}")).await;
         let points = traffic["data"]["points"].as_array().unwrap();
         assert_eq!(points.len(), exp_points, "{label}: traffic points len");
@@ -579,7 +571,6 @@ async fn hg7_http_f1_half_open_windows_match_oracle_and_storage() {
             "{label}: traffic breakdown"
         );
 
-        // 5. Precision metadata parity across endpoints
         if aligned {
             assert!(dest.get("precision").is_none(), "{label}: dest precision");
             assert!(geo.get("precision").is_none(), "{label}: geo precision");
@@ -605,7 +596,6 @@ async fn hg7_http_f1_half_open_windows_match_oracle_and_storage() {
             assert_eq!(traffic["precision"], expected_precision, "{label}");
         }
 
-        // 6. InsightQuery (/internal/insights)
         let insights = ok(
             &state,
             &format!("/internal/insights?from={from}&to={to}&limit=200"),
@@ -622,7 +612,6 @@ async fn hg7_http_f1_half_open_windows_match_oracle_and_storage() {
         assert_eq!(unknown_ratio["evidence"]["window_from"], from, "{label}");
         assert_eq!(unknown_ratio["evidence"]["window_to"], to, "{label}");
 
-        // Devices & protocols first seen at t0 must appear iff t0 in [from, to).
         let expect_first_seen_at_t0 = from <= f1.t0 && f1.t0 < to;
         assert_eq!(
             insight_items
@@ -648,7 +637,6 @@ async fn hg7_http_f1_half_open_windows_match_oracle_and_storage() {
         ));
     }
 
-    // Partition additivity: [T0, T0+2m) + [T0+2m, T0+5m) == [T0, T0+5m) across all 4 endpoints.
     for idx in 1..=4 {
         let get_col = |row_idx: usize| match idx {
             1 => window_totals[row_idx].1,
@@ -664,7 +652,6 @@ async fn hg7_http_f1_half_open_windows_match_oracle_and_storage() {
         );
     }
 
-    // Sub-minute session boundary via HTTP (/internal/flows) vs independent F1 oracle & storage.
     let (http_sub_count, http_sub_bytes) =
         collect_flows_http(&state, f1.sub_from, f1.sub_to, "").await;
     assert_eq!(http_sub_count, f1.sub_session_count);
@@ -693,8 +680,6 @@ async fn hg7_http_f1_half_open_windows_match_oracle_and_storage() {
     assert_eq!(http_sub_count, storage_sub_count);
     assert_eq!(http_sub_bytes, storage_sub_bytes);
 
-    // Client-scoped session endpoints (/internal/clients & /internal/clients/{id}/flows)
-    // also enforce exact [sub_from, sub_to) on last_seen_at_ms.
     let sub_clients = ok(
         &state,
         &format!("/internal/clients?from={}&to={}", f1.sub_from, f1.sub_to),
@@ -729,7 +714,6 @@ async fn hg7_http_f1_half_open_windows_match_oracle_and_storage() {
         (f1.sub_from..f1.sub_to).contains(&ts)
     }));
 
-    // Exact 1-ms half-open boundary on a real F1 session (flow 0 last traffic at t0 + 1_500).
     let exact_ts = f1.t0 + 1_500;
     let before = ok(
         &state,
@@ -761,7 +745,6 @@ async fn hg7_http_f1_half_open_windows_match_oracle_and_storage() {
         "[exact_ts, exact_ts + 1) must include last_seen == exact_ts"
     );
 
-    // Non-overlapping valid future window must return 200 empty across all 4 endpoints.
     let empty_from = f1.end + MINUTE;
     let empty_to = empty_from + MINUTE;
     let dest_empty = ok(
@@ -825,7 +808,6 @@ async fn hg7_http_f8_scope_isolation_and_ipv6_uniformity() {
     assert_eq!(storage_inet, exp_inet);
     assert_eq!(storage_all, exp_all);
 
-    // DestinationQuery (Internet-scoped, includes IPv4 + IPv6 Internet, excludes Internal fd00::2)
     let dest = ok(
         &state,
         &format!("/internal/destinations?from={from}&to={to}&limit=50"),
@@ -845,12 +827,10 @@ async fn hg7_http_f8_scope_isolation_and_ipv6_uniformity() {
         "Internal IPv6 destination must be excluded"
     );
 
-    // GeoQuery (Internet-scoped)
     let geo = ok(&state, &format!("/internal/geo?from={from}&to={to}")).await;
     assert_eq!(geo["data"]["top_countries"][0]["bytes"], exp_inet);
     assert_eq!(geo["data"]["top_asns"][0]["bytes"], exp_inet);
 
-    // TrafficQuery (default internet vs scope=all vs scope=internal)
     let traffic_inet = ok(&state, &format!("/internal/traffic?from={from}&to={to}")).await;
     assert_eq!(
         sum_traffic_fields(traffic_inet["data"]["points"].as_array().unwrap()),
@@ -885,7 +865,6 @@ async fn hg7_http_f8_scope_isolation_and_ipv6_uniformity() {
         exp_all - exp_inet
     );
 
-    // InsightQuery (unscoped ApplicationProtocol rollup includes Internet + Internal)
     let insights = ok(
         &state,
         &format!("/internal/insights?from={from}&to={to}&limit=50"),
@@ -899,7 +878,6 @@ async fn hg7_http_f8_scope_isolation_and_ipv6_uniformity() {
         .unwrap();
     assert_eq!(unknown_ratio["evidence"]["total_bytes"], exp_all);
 
-    // Session HTTP isolation on F8 (/internal/flows)
     let (inet_flow_count, inet_flow_bytes) =
         collect_flows_http(&state, from, to, "&scope=internet").await;
     let (all_flow_count, all_flow_bytes) = collect_flows_http(&state, from, to, "").await;
@@ -943,8 +921,6 @@ async fn hg7_http_insights_sub_minute_and_minute_boundary_semantics() {
     ];
     let (_dir, state) = hg7_fixture("fixture-gateway", t0, &batches);
 
-    // Overlapping sub-minute window [T0+30s, T0+90s) expands uniformly to [T0, T0+2m)
-    // across insight_window minute rows and rollup insights, excluding minute 2.
     let sub_from = t0 + 30_000;
     let sub_to = t0 + 90_000;
     let sub_insights = ok(
@@ -979,7 +955,6 @@ async fn hg7_http_insights_sub_minute_and_minute_boundary_semantics() {
         .unwrap();
     assert_eq!(unknown_ratio["evidence"]["total_bytes"], 450);
 
-    // Exact adjacent half-open minute windows [T0+m, T0+2m) vs [T0+2m, T0+3m).
     for (from, to, exp_bytes) in [
         (t0 + MINUTE, t0 + 2 * MINUTE, 300_u64),
         (t0 + 2 * MINUTE, t0 + 3 * MINUTE, 600_u64),
@@ -1007,9 +982,7 @@ async fn hg7_http_empty_reversed_and_invalid_windows_return_expected_errors() {
     let split = f1.split;
     let overflow_to = (i64::MAX as u64) + 1;
 
-    // Empty [t0, t0), reversed [split, t0), single-sided, and i64-overflow windows.
     for (uri, expected_status, expected_code, expected_message) in [
-        // Empty windows
         (
             format!("/internal/destinations?from={t0}&to={t0}"),
             StatusCode::BAD_REQUEST,
@@ -1036,7 +1009,6 @@ async fn hg7_http_empty_reversed_and_invalid_windows_return_expected_errors() {
             "invalid_time_range",
             Some("insight range must be ordered and no longer than 30 days"),
         ),
-        // Reversed windows
         (
             format!("/internal/destinations?from={split}&to={t0}"),
             StatusCode::BAD_REQUEST,
@@ -1063,7 +1035,6 @@ async fn hg7_http_empty_reversed_and_invalid_windows_return_expected_errors() {
             "invalid_time_range",
             Some("insight range must be ordered and no longer than 30 days"),
         ),
-        // Single-sided windows on DestinationQuery & GeoQuery
         (
             format!("/internal/destinations?from={t0}"),
             StatusCode::BAD_REQUEST,
@@ -1088,7 +1059,6 @@ async fn hg7_http_empty_reversed_and_invalid_windows_return_expected_errors() {
             "invalid_time_range",
             Some("from and to must be supplied together"),
         ),
-        // Single-sided future `from` >= default `to = now_ms()` on TrafficQuery & InsightQuery
         (
             format!("/internal/traffic?from={}", i64::MAX),
             StatusCode::BAD_REQUEST,
@@ -1103,7 +1073,6 @@ async fn hg7_http_empty_reversed_and_invalid_windows_return_expected_errors() {
             "invalid_time_range",
             Some("insight range must be ordered and no longer than 30 days"),
         ),
-        // Overflow past i64::MAX / max insight span
         (
             format!("/internal/destinations?from=0&to={overflow_to}"),
             StatusCode::BAD_REQUEST,
@@ -1147,8 +1116,6 @@ async fn hg7_http_empty_reversed_and_invalid_windows_return_expected_errors() {
         assert!(body.get("pagination").is_some(), "{uri}: {body}");
     }
 
-    // A multi-day insights window answers from rollups plus the retained
-    // minute tail instead of failing with a budget error.
     let (status, body) = get(
         &state,
         &format!("/internal/insights?from={t0}&to={}", t0 + 2 * DAY),
@@ -1156,7 +1123,6 @@ async fn hg7_http_empty_reversed_and_invalid_windows_return_expected_errors() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    // Malformed / negative / unknown query fields across all 4 endpoints.
     for endpoint in ["destinations", "geo", "traffic", "insights"] {
         for query in [
             "from=-1&to=10",

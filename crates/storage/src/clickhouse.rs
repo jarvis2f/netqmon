@@ -12,8 +12,6 @@
     clippy::unreadable_literal
 )]
 
-pub mod traffic_store;
-
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -530,6 +528,13 @@ pub struct ClickHouseStorage {
     dns_cache: Arc<Mutex<HashMap<DnsLookupKey, Vec<CachedDnsObservation>>>>,
 }
 
+#[derive(Clone, Copy)]
+struct IngestBatchKey<'a> {
+    gateway_id: &'a str,
+    boot_id: &'a str,
+    sequence: u64,
+}
+
 impl ClickHouseStorage {
     pub(crate) fn query_reader(&self) -> Self {
         Self {
@@ -554,7 +559,10 @@ impl ClickHouseStorage {
             matched_active_flow = true;
             if attribution.protocol_confidence >= current.attribution.protocol_confidence {
                 let previous = current.attribution.clone();
-                crate::apply_late_protocol(current.attribution_mut(), attribution);
+                crate::apply_late_protocol_preserving_identity(
+                    current.attribution_mut(),
+                    attribution,
+                );
                 attribution_changed |= current.attribution != previous;
             }
         }
@@ -1130,43 +1138,6 @@ impl ClickHouseStorage {
             "gateway_status": gateway_status,
             "capture_warning": capture_warning,
         }))
-    }
-
-    /// Queries aggregated traffic series.
-    ///
-    /// # Errors
-    ///
-    /// Returns `StorageError` on query error.
-    pub fn query_traffic(
-        &self,
-        from_ms: u64,
-        to_ms: u64,
-        resolution: &str,
-    ) -> StorageResult<Vec<Value>> {
-        let table = match resolution {
-            "hour" => "traffic_total_hour",
-            "day" => "traffic_total_day",
-            _ => "traffic_total_minute",
-        };
-        let from = to_i64(from_ms);
-        let to = to_i64(to_ms);
-        let sql = format!(
-            "SELECT timestamp, sum(upload_bytes) AS up, sum(download_bytes) AS down, sum(packets) AS pkts, sum(flow_count) AS flows FROM {table} WHERE timestamp >= {from} AND timestamp < {to} GROUP BY timestamp ORDER BY timestamp ASC FORMAT JSON"
-        );
-        let res = self.client.query_json(&sql)?;
-        let mut items = Vec::new();
-        if let Some(rows) = res["data"].as_array() {
-            for r in rows {
-                items.push(json!({
-                    "timestamp": r["timestamp"].as_i64().or_else(|| r["timestamp"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                    "upload_bytes": r["up"].as_i64().or_else(|| r["up"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                    "download_bytes": r["down"].as_i64().or_else(|| r["down"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                    "packets": r["pkts"].as_i64().or_else(|| r["pkts"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                    "flow_count": r["flows"].as_i64().or_else(|| r["flows"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                }));
-            }
-        }
-        Ok(items)
     }
 
     /// Queries the dashboard traffic series and grouped breakdown in one response.
@@ -2494,46 +2465,6 @@ impl ClickHouseStorage {
         ))
     }
 
-    /// Queries applications summary.
-    ///
-    /// # Errors
-    ///
-    /// Returns `StorageError` on query error.
-    pub fn query_applications(&self, limit: u32, offset: u64) -> StorageResult<(Vec<Value>, u64)> {
-        let count_sql = "SELECT count(distinct application_id) AS c FROM traffic_application_minute FORMAT JSON";
-        let count_res = self.client.query_json(count_sql)?;
-        let total = count_res["data"]
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(|r| {
-                r["c"]
-                    .as_u64()
-                    .or_else(|| r["c"].as_str().and_then(|s| s.parse().ok()))
-            })
-            .unwrap_or(0);
-
-        let sql = format!(
-            "SELECT application_id, any(category_id) AS category_id, sum(upload_bytes) AS up, sum(download_bytes) AS down, sum(packets) AS pkts, sum(flow_count) AS flows FROM traffic_application_minute GROUP BY application_id ORDER BY down DESC LIMIT {limit} OFFSET {offset} FORMAT JSON"
-        );
-        let res = self.client.query_json(&sql)?;
-        let mut items = Vec::new();
-        if let Some(rows) = res["data"].as_array() {
-            for r in rows {
-                items.push(json!({
-                    "id": r["application_id"].as_str().unwrap_or(""),
-                    "name": r["application_id"].as_str().unwrap_or(""),
-                    "category_id": r["category_id"].as_str().unwrap_or("unknown"),
-                    "upload_bytes": r["up"].as_i64().or_else(|| r["up"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                    "download_bytes": r["down"].as_i64().or_else(|| r["down"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                    "packets": r["pkts"].as_i64().or_else(|| r["pkts"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                    "flow_count": r["flows"].as_i64().or_else(|| r["flows"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                    "client_count": 0,
-                }));
-            }
-        }
-        Ok((items, total))
-    }
-
     /// Queries domains summary.
     ///
     /// # Errors
@@ -2569,48 +2500,6 @@ impl ClickHouseStorage {
                     "packets": r["pkts"].as_i64().or_else(|| r["pkts"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
                     "flow_count": r["flows"].as_i64().or_else(|| r["flows"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
                     "last_seen": json_i64(&r["last_seen"]),
-                }));
-            }
-        }
-        Ok((items, total))
-    }
-
-    /// Queries destinations summary.
-    ///
-    /// # Errors
-    ///
-    /// Returns `StorageError` on query error.
-    pub fn query_destinations(&self, limit: u32, offset: u64) -> StorageResult<(Vec<Value>, u64)> {
-        let count_sql =
-            "SELECT count(distinct remote_ip) AS c FROM traffic_destination_minute FORMAT JSON";
-        let count_res = self.client.query_json(count_sql)?;
-        let total = count_res["data"]
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(|r| {
-                r["c"]
-                    .as_u64()
-                    .or_else(|| r["c"].as_str().and_then(|s| s.parse().ok()))
-            })
-            .unwrap_or(0);
-
-        let sql = format!(
-            "SELECT remote_ip, sum(upload_bytes) AS up, sum(download_bytes) AS down, sum(packets) AS pkts, sum(flow_count) AS flows FROM traffic_destination_minute GROUP BY remote_ip ORDER BY down DESC LIMIT {limit} OFFSET {offset} FORMAT JSON"
-        );
-        let res = self.client.query_json(&sql)?;
-        let mut items = Vec::new();
-        if let Some(rows) = res["data"].as_array() {
-            for r in rows {
-                let ip_hex = r["remote_ip"].as_str().unwrap_or("");
-                let ip_bytes = from_hex(ip_hex).unwrap_or_default();
-                let ip_str = format_ip_bytes(&ip_bytes);
-                items.push(json!({
-                    "remote_ip": ip_str,
-                    "upload_bytes": r["up"].as_i64().or_else(|| r["up"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                    "download_bytes": r["down"].as_i64().or_else(|| r["down"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                    "packets": r["pkts"].as_i64().or_else(|| r["pkts"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                    "flow_count": r["flows"].as_i64().or_else(|| r["flows"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                    "client_count": 0,
                 }));
             }
         }
@@ -2689,68 +2578,6 @@ impl ClickHouseStorage {
         Ok((items, total))
     }
 
-    /// Queries destination traffic pairs for Geo aggregation.
-    ///
-    /// # Errors
-    ///
-    /// Returns `StorageError` on query error.
-    pub fn query_geo_destinations(&self) -> StorageResult<Vec<(Vec<u8>, i64, i64)>> {
-        let sql = "SELECT remote_ip, sum(upload_bytes) AS up, sum(download_bytes) AS down FROM traffic_destination_minute GROUP BY remote_ip FORMAT JSON";
-        let res = self.client.query_json(sql)?;
-        let mut out = Vec::new();
-        if let Some(rows) = res["data"].as_array() {
-            for r in rows {
-                let ip_hex = r["remote_ip"].as_str().unwrap_or("");
-                if let Ok(ip_bytes) = from_hex(ip_hex) {
-                    let up = r["up"]
-                        .as_i64()
-                        .or_else(|| r["up"].as_str().and_then(|s| s.parse().ok()))
-                        .unwrap_or(0);
-                    let down = r["down"]
-                        .as_i64()
-                        .or_else(|| r["down"].as_str().and_then(|s| s.parse().ok()))
-                        .unwrap_or(0);
-                    out.push((ip_bytes, up, down));
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// Queries per-destination byte totals for the Geo summary API.
-    ///
-    /// # Errors
-    ///
-    /// Returns `StorageError` when ClickHouse cannot execute the query.
-    pub fn query_geo_traffic(
-        &self,
-        from_ms: Option<u64>,
-        to_ms: Option<u64>,
-    ) -> StorageResult<Vec<(Vec<u8>, i64)>> {
-        let time_filter = match (from_ms, to_ms) {
-            (Some(from), Some(to)) => format!(
-                " AND timestamp >= {} AND timestamp < {}",
-                to_i64(from),
-                to_i64(to)
-            ),
-            _ => String::new(),
-        };
-        let sql = format!(
-            "SELECT remote_ip, sum(upload_bytes + download_bytes) AS bytes
-             FROM traffic_scope_minute WHERE scope = 1{time_filter}
-             GROUP BY remote_ip FORMAT JSON"
-        );
-        let result = self.client.query_json(&sql)?;
-        let mut rows = Vec::new();
-        if let Some(items) = result["data"].as_array() {
-            for row in items {
-                let address = from_hex(row["remote_ip"].as_str().unwrap_or_default())?;
-                rows.push((address, json_i64(&row["bytes"])));
-            }
-        }
-        Ok(rows)
-    }
-
     /// Visits per-destination traffic without materializing the response.
     ///
     /// # Errors
@@ -2777,64 +2604,6 @@ impl ClickHouseStorage {
             let address = from_hex(row["remote_ip"].as_str().unwrap_or_default())?;
             visit(address, json_u64(&row["bytes"]))
         })
-    }
-
-    /// Queries paginated flows.
-    ///
-    /// # Errors
-    ///
-    /// Returns `StorageError` on query error.
-    pub fn query_flows(
-        &self,
-        limit: u32,
-        offset: u64,
-    ) -> StorageResult<(Vec<Value>, Option<String>)> {
-        let sql = format!(
-            "SELECT id, ip_version, protocol, client_ip, client_port, remote_ip, remote_port, direction, domain, organization_id, application_id, category_id, traffic_role, protocol_id, organization_confidence, application_confidence, protocol_confidence, classification_confidence, classification_reason, classification_evidence_json, upload_bytes, download_bytes, packets, started_at, last_seen_at, ended_at, device_id, scope, path_type, nat, source_segment, destination_segment FROM flow_sessions FINAL ORDER BY last_seen_at DESC LIMIT {limit} OFFSET {offset} FORMAT JSON"
-        );
-        let res = self.client.query_json(&sql)?;
-        let mut items = Vec::new();
-        if let Some(rows) = res["data"].as_array() {
-            for r in rows {
-                let client_ip = from_hex(r["client_ip"].as_str().unwrap_or("")).unwrap_or_default();
-                let remote_ip = from_hex(r["remote_ip"].as_str().unwrap_or("")).unwrap_or_default();
-                items.push(json!({
-                    "id": r["id"].as_str().unwrap_or(""),
-                    "client_ip": format_ip_bytes(&client_ip),
-                    "client_port": r["client_port"].as_i64().or_else(|| r["client_port"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                    "remote_ip": format_ip_bytes(&remote_ip),
-                    "remote_port": r["remote_port"].as_i64().or_else(|| r["remote_port"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                    "protocol": r["protocol"].as_i64().or_else(|| r["protocol"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                    "ip_version": r["ip_version"].as_i64().or_else(|| r["ip_version"].as_str().and_then(|s| s.parse().ok())).unwrap_or(4),
-                    "direction": r["direction"].as_i64().or_else(|| r["direction"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                    "domain": r["domain"].as_str(),
-                    "organization_id": r["organization_id"].as_str(),
-                    "application_id": r["application_id"].as_str(),
-                    "category_id": r["category_id"].as_str(),
-                    "traffic_role": r["traffic_role"].as_str(),
-                    "protocol_id": r["protocol_id"].as_str(),
-                    "organization_confidence": r["organization_confidence"].as_f64().or_else(|| r["organization_confidence"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0.0),
-                    "application_confidence": r["application_confidence"].as_f64().or_else(|| r["application_confidence"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0.0),
-                    "protocol_confidence": r["protocol_confidence"].as_f64().or_else(|| r["protocol_confidence"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0.0),
-                    "classification_confidence": r["classification_confidence"].as_f64().or_else(|| r["classification_confidence"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0.0),
-                    "classification_reason": r["classification_reason"].as_str(),
-                    "classification_evidence_json": r["classification_evidence_json"].as_str(),
-                    "scope": flow_scope_name(r["scope"].as_i64().unwrap_or(4) as i32),
-                    "path_type": flow_path_name(r["path_type"].as_i64().unwrap_or(4) as i32),
-                    "nat": flow_nat_name(r["nat"].as_i64().unwrap_or(5) as i32),
-                    "source_segment": r["source_segment"].as_str().unwrap_or(""),
-                    "destination_segment": r["destination_segment"].as_str().unwrap_or(""),
-                    "upload_bytes": r["upload_bytes"].as_i64().or_else(|| r["upload_bytes"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                    "download_bytes": r["download_bytes"].as_i64().or_else(|| r["download_bytes"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                    "packets": r["packets"].as_i64().or_else(|| r["packets"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                    "started_at": r["started_at"].as_i64().or_else(|| r["started_at"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                    "last_seen_at": r["last_seen_at"].as_i64().or_else(|| r["last_seen_at"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
-                    "ended_at": r["ended_at"].as_i64().or_else(|| r["ended_at"].as_str().and_then(|s| s.parse().ok())),
-                    "device_id": r["device_id"].as_i64().or_else(|| r["device_id"].as_str().and_then(|s| s.parse().ok())),
-                }));
-            }
-        }
-        Ok((items, None))
     }
 }
 
@@ -2938,9 +2707,6 @@ impl ClickHouseStorage {
                 .collect::<Vec<_>>()
                 .join(", ");
 
-            // Rebuild only complete buckets whose source period was touched by
-            // a new batch. This includes arbitrarily late data without scanning
-            // the entire retained history on every maintenance tick.
             self.execute_mutation(&format!(
                 "ALTER TABLE {target} DELETE WHERE gateway_id = '{gateway}'
                  AND timestamp IN ({bucket_list})"
@@ -2999,18 +2765,36 @@ impl ClickHouseStorage {
 
     fn insert_batch_rows(
         &self,
-        batch: &TelemetryBatch,
+        key: IngestBatchKey<'_>,
         table: &str,
         rows: &[Value],
     ) -> StorageResult<()> {
         let token = format!(
             "netqmon-{}-{}-{}-{table}",
-            to_hex(batch.gateway_id.as_bytes()),
-            to_hex(batch.boot_id.as_bytes()),
-            batch.sequence,
+            to_hex(key.gateway_id.as_bytes()),
+            to_hex(key.boot_id.as_bytes()),
+            key.sequence,
         );
         self.client
             .insert_json_each_row_with_token(table, rows, Some(&token))
+    }
+
+    fn commit_ingest_acceptance(
+        &mut self,
+        key: IngestBatchKey<'_>,
+        received_at: i64,
+        batch: &TelemetryBatch,
+        staged: HashMap<FlowKey, ActiveFlow>,
+    ) -> StorageResult<PersistDisposition> {
+        let record = json!({
+            "gateway_id": key.gateway_id,
+            "boot_id": key.boot_id,
+            "sequence": to_i64(key.sequence),
+            "received_at": received_at,
+        });
+        self.insert_batch_rows(key, "ingest_batches", &[record])?;
+        crate::commit_active_flows(&mut self.active_flows, batch, staged);
+        Ok(PersistDisposition::Accepted)
     }
 }
 
@@ -3262,12 +3046,16 @@ impl StorageBackend for ClickHouseStorage {
     ) -> StorageResult<PersistDisposition> {
         let received_at = to_i64(received_at_ms);
 
-        // Check if duplicate batch exists.
+        let key = IngestBatchKey {
+            gateway_id: &batch.gateway_id,
+            boot_id: &batch.boot_id,
+            sequence: batch.sequence,
+        };
         let dup_check = format!(
             "SELECT count() AS count FROM ingest_batches WHERE gateway_id = '{}' AND boot_id = '{}' AND sequence = {} FORMAT JSON",
-            escape_sql(&batch.gateway_id),
-            escape_sql(&batch.boot_id),
-            to_i64(batch.sequence)
+            escape_sql(key.gateway_id),
+            escape_sql(key.boot_id),
+            to_i64(key.sequence)
         );
         let dup_res = self.client.query_json(&dup_check)?;
         let count = dup_res["data"]
@@ -3283,14 +3071,6 @@ impl StorageBackend for ClickHouseStorage {
             return Ok(PersistDisposition::Duplicate);
         }
 
-        let ingest_record = json!({
-            "gateway_id": batch.gateway_id,
-            "boot_id": batch.boot_id,
-            "sequence": to_i64(batch.sequence),
-            "received_at": received_at,
-        });
-
-        // 1. Gateway record update
         let health = batch.health.as_ref();
         let agent_token_hash = self
             .gateway()?
@@ -3331,9 +3111,8 @@ impl StorageBackend for ClickHouseStorage {
             "created_at": existing_gateway
                 .map_or(received_at, |row| json_i64(&row["created_at"])),
         });
-        self.insert_batch_rows(batch, "gateways", &[gw_update])?;
+        self.insert_batch_rows(key, "gateways", &[gw_update])?;
 
-        // 3. Batch insert into devices & device_addresses
         let mut device_rows = Vec::new();
         let mut address_rows = Vec::new();
         let mac_values = batch
@@ -3466,8 +3245,8 @@ impl StorageBackend for ClickHouseStorage {
                 }));
             }
         }
-        self.insert_batch_rows(batch, "devices", &device_rows)?;
-        self.insert_batch_rows(batch, "device_addresses", &address_rows)?;
+        self.insert_batch_rows(key, "devices", &device_rows)?;
+        self.insert_batch_rows(key, "device_addresses", &address_rows)?;
 
         let newest_endpoint_seen = batch
             .flows
@@ -3606,7 +3385,7 @@ impl StorageBackend for ClickHouseStorage {
                 })
             })
             .collect::<Vec<_>>();
-        self.insert_batch_rows(batch, "self_host_endpoint_evidence", &endpoint_rows)?;
+        self.insert_batch_rows(key, "self_host_endpoint_evidence", &endpoint_rows)?;
 
         let mut affected_ips = affected_ips.into_iter().collect::<Vec<_>>();
         affected_ips.sort_unstable();
@@ -3673,9 +3452,8 @@ impl StorageBackend for ClickHouseStorage {
                 })
             }));
         }
-        self.insert_batch_rows(batch, "device_evidence", &evidence_rows)?;
+        self.insert_batch_rows(key, "device_evidence", &evidence_rows)?;
 
-        // 4. Batch insert into dns_observations
         let mut dns_rows = Vec::new();
         for (i, obs) in batch.dns_observations.iter().enumerate() {
             let observed_at = to_i64(obs.observed_at_unix_ms);
@@ -3692,10 +3470,9 @@ impl StorageBackend for ClickHouseStorage {
                 "expires_at": observed_at.saturating_add(ttl_ms),
             }));
         }
-        self.insert_batch_rows(batch, "dns_observations", &dns_rows)?;
+        self.insert_batch_rows(key, "dns_observations", &dns_rows)?;
         self.invalidate_dns_cache(batch);
 
-        // 5. Batch insert into traffic rollup minute tables
         let timestamp = to_i64(batch.sent_at) / MINUTE_MS * MINUTE_MS;
         let unknown = FlowAttribution::default();
         let mut total_rows = Vec::new();
@@ -3833,12 +3610,12 @@ impl StorageBackend for ClickHouseStorage {
             }));
         }
 
-        self.insert_batch_rows(batch, "traffic_total_minute", &total_rows)?;
-        self.insert_batch_rows(batch, "traffic_device_minute", &dev_rows)?;
-        self.insert_batch_rows(batch, "traffic_application_minute", &app_rows)?;
-        self.insert_batch_rows(batch, "traffic_domain_minute", &dom_rows)?;
-        self.insert_batch_rows(batch, "traffic_destination_minute", &dst_rows)?;
-        self.insert_batch_rows(batch, "traffic_scope_minute", &scope_rows)?;
+        self.insert_batch_rows(key, "traffic_total_minute", &total_rows)?;
+        self.insert_batch_rows(key, "traffic_device_minute", &dev_rows)?;
+        self.insert_batch_rows(key, "traffic_application_minute", &app_rows)?;
+        self.insert_batch_rows(key, "traffic_domain_minute", &dom_rows)?;
+        self.insert_batch_rows(key, "traffic_destination_minute", &dst_rows)?;
+        self.insert_batch_rows(key, "traffic_scope_minute", &scope_rows)?;
         if !batch.flows.is_empty() {
             let version = rollup_marker_version(batch, received_at);
             let dirty_rows = ["total", "device", "application", "domain", "destination"]
@@ -3853,10 +3630,9 @@ impl StorageBackend for ClickHouseStorage {
                     })
                 })
                 .collect::<Vec<_>>();
-            self.insert_batch_rows(batch, "traffic_rollup_dirty", &dirty_rows)?;
+            self.insert_batch_rows(key, "traffic_rollup_dirty", &dirty_rows)?;
         }
 
-        // 6. BATCH insert flow_sessions (Task 18.3: No single-row synchronous insert!)
         let mut session_rows = Vec::new();
         let mut staged_active_flows = crate::stage_active_flows(&self.active_flows, batch);
         for (index, flow) in batch.flows.iter().enumerate() {
@@ -3937,7 +3713,7 @@ impl StorageBackend for ClickHouseStorage {
             }
             let mut session_rows = latest_by_id.into_values().collect::<Vec<_>>();
             session_rows.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
-            self.insert_batch_rows(batch, "flow_sessions", &session_rows)?;
+            self.insert_batch_rows(key, "flow_sessions", &session_rows)?;
         }
 
         let mut active_device_ids = HashSet::new();
@@ -3973,16 +3749,10 @@ impl StorageBackend for ClickHouseStorage {
                     })
                 })
                 .collect::<Vec<_>>();
-            self.insert_batch_rows(batch, "device_traffic_activity", &activity_rows)?;
+            self.insert_batch_rows(key, "device_traffic_activity", &activity_rows)?;
         }
 
-        // Record acceptance last so a failed write can be replayed. Per-table
-        // insert tokens make those replays idempotent while their dedup windows
-        // retain the token.
-        self.insert_batch_rows(batch, "ingest_batches", &[ingest_record])?;
-        crate::commit_active_flows(&mut self.active_flows, batch, staged_active_flows);
-
-        Ok(PersistDisposition::Accepted)
+        self.commit_ingest_acceptance(key, received_at, batch, staged_active_flows)
     }
 
     fn resolve_domain(

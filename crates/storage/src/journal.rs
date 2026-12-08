@@ -74,6 +74,7 @@ pub struct JournalWriter {
 impl JournalWriter {
     /// Create the first segment or resume the last segment at `next_seq`.
     /// The journal directory must already exist and have a durable parent entry.
+    #[cfg(test)]
     pub fn open(dir: &Path, next_seq: u64) -> io::Result<Self> {
         let compression = Compression::new()?;
         let directory = File::open(dir)?;
@@ -180,7 +181,6 @@ impl JournalWriter {
             .write_all(&header[..body_offset + 16])
             .and_then(|()| self.file.write_all(payload));
         if let Err(err) = result {
-            // A short write may already have left part of the frame on disk.
             self.io_failed = true;
             return Err(err);
         }
@@ -234,6 +234,7 @@ impl JournalWriter {
     /// Seal the active segment through the last successful append. Linux uses
     /// `fsync` for both handles. Rust on macOS uses `F_FULLFSYNC` for `sync_all`.
     /// Filesystems that reject directory synchronization return an error.
+    #[cfg(test)]
     pub fn sync(&mut self) -> io::Result<()> {
         self.sync_inner(true)
     }
@@ -261,6 +262,7 @@ impl JournalWriter {
 
     /// Active segment length at this writer's last successful `sync`, or zero
     /// before the first sync. Recovery alone cannot reconstruct the sync boundary.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn sealed_len(&self) -> u64 {
         self.sealed_len
     }
@@ -316,6 +318,7 @@ impl JournalReader {
         Ok(Self::from_segments(segments))
     }
 
+    #[cfg(test)]
     pub fn open(dir: &Path) -> io::Result<Self> {
         let mut segments = Vec::new();
         for entry in fs::read_dir(dir)? {
@@ -365,7 +368,6 @@ impl JournalReader {
         segments.sort_unstable_by_key(|segment| {
             (segment.first_seq, std::cmp::Reverse(segment.last_seq))
         });
-        // A retired ingest segment can retain its original link while pinned.
         segments.dedup_by(|next, previous| {
             next.first_seq == previous.first_seq
                 && next.last_seq.is_none()
@@ -444,7 +446,6 @@ impl JournalReader {
                     self.stop_at(Damage::Incomplete);
                 }
                 Err(err) => {
-                    // Reopen at the last verified frame boundary on retry.
                     self.file = None;
                     return Err(err);
                 }

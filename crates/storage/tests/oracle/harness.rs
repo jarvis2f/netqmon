@@ -1,5 +1,3 @@
-//! Backend observations consumed by the shared oracle gates.
-
 use std::collections::BTreeMap;
 
 use netqmon_storage::PersistDisposition;
@@ -97,10 +95,7 @@ pub trait OracleHarness: Sized {
     }
 
     fn sum_table(&self, table: &str) -> Counters;
-    /// SQLite exposes its additive rollup counter to the legacy session-count check.
-    fn session_count_for_gate(&self) -> i128 {
-        self.sum_table("traffic_total_minute").flow_count
-    }
+    fn unique_session_count_for_gate(&self) -> i128;
     fn sum_flow_sessions(&self) -> Counters;
     fn flow_sessions(&self) -> Vec<FlowSessionRow>;
     fn bytes_by_application(

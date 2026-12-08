@@ -1,10 +1,8 @@
-//! Find a common queue for routed interfaces that share a physical link.
 use std::{collections::BTreeSet, fs, path::Path, process::Command};
 
 use serde_json::Value;
 
 pub(super) fn common_egress(wans: &[String]) -> Option<String> {
-    // Preserve the established queue placement for ordinary single-WAN setups.
     let root = Path::new("/sys/class/net");
     if wans.len() == 1 && !is_ppp(root, &wans[0]) {
         return None;
@@ -88,8 +86,6 @@ fn common_egress_at(
             if links.len() != 1 {
                 return None;
             }
-            // A lower link alone is not proof that encapsulation preserves
-            // skb marks. VLAN and PPPoE are the paths validated here.
             if !vlan_root.join(&current).is_file() {
                 return None;
             }
@@ -119,7 +115,6 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
 }
 
-/// Reject a WAN queue reachable through the managed LAN's bridge/lower links.
 pub(super) fn overlaps_lan(lan: &str, queue: &str) -> bool {
     overlaps_lan_at(Path::new("/sys/class/net"), lan, queue)
 }

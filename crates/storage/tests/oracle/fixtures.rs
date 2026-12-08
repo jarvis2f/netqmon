@@ -1,11 +1,3 @@
-//! Mandatory F1–F9 test fixtures derived from P00-C/REPORT.md §5.2.
-//!
-//! Each fixture declares canonical input events independently of any production
-//! storage helpers, covering short flows, long flows, 5-tuple reuse, OOO/late/
-//! duplicate batches + boot restart, crash recovery, shared CDN SNI/DNS,
-//! unknown vs `protocol:<id>`, IPv6 multi-address devices, and cross-retention
-//! attribution transfers.
-
 use crate::model::{
     BASE_ALIGNED_MS, CanonicalBatch, CanonicalDeviceObs, CanonicalDnsObs, CanonicalFlowDelta,
     DAY_MS, DirectionKind, EvidenceAttribution, LifecycleKind, MINUTE_MS, OracleEvent,
@@ -68,8 +60,6 @@ fn proto_only_attr(proto: &str, conf: f64) -> EvidenceAttribution {
     }
 }
 
-/// F1: 1,000 short flows (<5s, <5m checkpoint) across 5 minute boundaries,
-/// including zero-byte `Active`/`Idle`/`Ended` lifecycle control deltas.
 #[must_use]
 pub fn f1_short_flows_and_zero_byte_lifecycle() -> OracleScenario {
     let t0 = BASE_ALIGNED_MS;
@@ -221,8 +211,6 @@ pub fn f1_short_flows_and_zero_byte_lifecycle() -> OracleScenario {
     }
 }
 
-/// F2: Long flow (>90m) crossing CORRECTION_WINDOW_MS (30m) and hour boundary,
-/// with reclassification at minute 45 after earlier minutes expired correction window.
 #[must_use]
 pub fn f2_long_flow_across_correction_window() -> OracleScenario {
     let t0 = BASE_ALIGNED_MS;
@@ -304,9 +292,7 @@ pub fn f2_long_flow_across_correction_window() -> OracleScenario {
             });
         }
     }
-    events.push(OracleEvent::RollUpHourAndDay {
-        now_ms: t0 + 2 * DAY_MS,
-    });
+    events.push(OracleEvent::RollUpHourAndDay);
 
     OracleScenario {
         id: "F2",
@@ -317,8 +303,6 @@ pub fn f2_long_flow_across_correction_window() -> OracleScenario {
     }
 }
 
-/// F3: High-rate 5-tuple port reuse within 10 seconds where Flow B's `Ended` arrives late
-/// and only Flow B is reclassified.
 #[must_use]
 pub fn f3_high_rate_five_tuple_port_reuse() -> OracleScenario {
     let t0 = BASE_ALIGNED_MS;
@@ -460,8 +444,6 @@ pub fn f3_high_rate_five_tuple_port_reuse() -> OracleScenario {
     }
 }
 
-/// F4: Out-of-order seq (seq=3 before seq=2), 3x duplicate seq=2, 40m-late cached batch,
-/// and agent boot_id restart resetting sequence=1.
 #[must_use]
 pub fn f4_out_of_order_late_duplicate_and_boot_restart() -> OracleScenario {
     let t0 = BASE_ALIGNED_MS;
@@ -570,7 +552,6 @@ pub fn f4_out_of_order_late_duplicate_and_boot_restart() -> OracleScenario {
         dns: Vec::new(),
     };
 
-    // Cached for ~40 minutes (event at T0+3m, sent_at at T0+42m).
     let seq4_late = CanonicalBatch {
         gateway_id: "gw-1".to_owned(),
         boot_id: "boot-old".to_owned(),
@@ -600,7 +581,6 @@ pub fn f4_out_of_order_late_duplicate_and_boot_restart() -> OracleScenario {
         dns: Vec::new(),
     };
 
-    // New boot_id resets sequence = 1.
     let reboot_seq1 = CanonicalBatch {
         gateway_id: "gw-1".to_owned(),
         boot_id: "boot-new".to_owned(),
@@ -647,9 +627,6 @@ pub fn f4_out_of_order_late_duplicate_and_boot_restart() -> OracleScenario {
     }
 }
 
-/// F5: Crash recovery before 5m FLOW_CHECKPOINT_MS boundary, followed by replay & continuation.
-/// Uses current wall-clock minute so `SqliteStorage::open` startup pruning treats the
-/// session as genuinely active rather than 3-year-stale.
 #[must_use]
 pub fn f5_crash_recovery_before_checkpoint() -> OracleScenario {
     let wall_now_ms = u64::try_from(
@@ -748,7 +725,6 @@ pub fn f5_crash_recovery_before_checkpoint() -> OracleScenario {
     }
 }
 
-/// F6: Shared CDN anycast IP carrying 3 distinct SNI/DNS domains & apps concurrently.
 #[must_use]
 pub fn f6_shared_cdn_ip_multi_domain() -> OracleScenario {
     let t0 = BASE_ALIGNED_MS;
@@ -883,8 +859,6 @@ pub fn f6_shared_cdn_ip_multi_domain() -> OracleScenario {
     }
 }
 
-/// F7: Orthogonal `Unknown` vs `protocol:<id>` classification across (app+proto),
-/// (unknown+proto), and (unknown+unknown).
 #[must_use]
 pub fn f7_unknown_vs_protocol_orthogonal() -> OracleScenario {
     let t0 = BASE_ALIGNED_MS;
@@ -981,7 +955,6 @@ pub fn f7_unknown_vs_protocol_orthogonal() -> OracleScenario {
     }
 }
 
-/// F8: IPv6 dual-stack + temporary privacy address + multi-IP device + Internal scope + unidentified device.
 #[must_use]
 pub fn f8_ipv6_multi_addr_and_internal_scope() -> OracleScenario {
     let t0 = BASE_ALIGNED_MS;
@@ -1052,7 +1025,6 @@ pub fn f8_ipv6_multi_addr_and_internal_scope() -> OracleScenario {
             policy_flow_id: "pf-f8-v6-lan".to_owned(),
             attribution: attr_internal,
         },
-        // Unidentified client (no MAC / not in devices table -> device_id = 0)
         CanonicalFlowDelta {
             ip_version: 4,
             protocol: 6,
@@ -1111,8 +1083,6 @@ pub fn f8_ipv6_multi_addr_and_internal_scope() -> OracleScenario {
     }
 }
 
-/// F9: Progressive + 3x idempotent reclassification AND cross-retention tier transfer
-/// (late batch whose minute bucket is pruned while hour/day tiers still exist).
 #[must_use]
 pub fn f9_late_evidence_and_cross_retention_transfer() -> OracleScenario {
     let t0 = BASE_ALIGNED_MS + 10 * DAY_MS;
@@ -1120,7 +1090,6 @@ pub fn f9_late_evidence_and_cross_retention_transfer() -> OracleScenario {
     let mac1 = mac(0x81);
     let c1 = ipv4(10, 0, 9, 10);
 
-    // Part A: Recent flow at t0 undergoing Unknown -> DNS -> SNI -> 3x Manual override
     let flow_recent = CanonicalFlowDelta {
         ip_version: 4,
         protocol: 6,
@@ -1163,9 +1132,6 @@ pub fn f9_late_evidence_and_cross_retention_transfer() -> OracleScenario {
         0.99,
     );
 
-    // Part B: Late batch with sent_at = two_days_ago, ingested at received_at = t0.
-    // Minute bucket is expired when retention(minute_days=1) runs at t0+5_000,
-    // while flow_rollup_contributions (expires_at = t0+30m) and hour/day tiers persist!
     let flow_cross_tier = CanonicalFlowDelta {
         ip_version: 4,
         protocol: 6,
@@ -1217,11 +1183,7 @@ pub fn f9_late_evidence_and_cross_retention_transfer() -> OracleScenario {
                 devices: Vec::new(),
                 dns: Vec::new(),
             }),
-            // Materialize hour & day rollups for two_days_ago
-            OracleEvent::RollUpHourAndDay {
-                now_ms: t0 + DAY_MS,
-            },
-            // Expire minute tier (>1 day old) while contribution expires_at = t0+30m is still active
+            OracleEvent::RollUpHourAndDay,
             OracleEvent::RunRetention {
                 now_ms: t0 + 1_000,
                 policy: OracleRetentionPolicy {
@@ -1232,7 +1194,6 @@ pub fn f9_late_evidence_and_cross_retention_transfer() -> OracleScenario {
                     day_days: 365,
                 },
             },
-            // Progressive + 3x idempotent reclassify on recent flow
             OracleEvent::ReclassifyFlow {
                 gateway_id: "gw-1".to_owned(),
                 flow: flow_recent.clone(),
@@ -1263,16 +1224,13 @@ pub fn f9_late_evidence_and_cross_retention_transfer() -> OracleScenario {
                 attribution: step_manual.clone(),
                 received_at: t0 + 2_700,
             },
-            // Cross-retention reclassify on two_days_ago flow + subsequent rollup pass
             OracleEvent::ReclassifyFlow {
                 gateway_id: "gw-1".to_owned(),
                 flow: flow_cross_tier,
                 attribution: step_manual,
                 received_at: t0 + 3_000,
             },
-            OracleEvent::RollUpHourAndDay {
-                now_ms: t0 + DAY_MS,
-            },
+            OracleEvent::RollUpHourAndDay,
         ],
     }
 }

@@ -101,8 +101,6 @@ for manager in opkg apk; do
     rm "$work/priority-agent"
 done
 
-# An installed optional backend must be updated together, or neither package
-# should be installed and the service must not be stopped.
 cp "$work/agent" "$work/priority-agent"
 sed 's/netqmon-agent-priority/netqmon-priority-missing/g' "$work/manifest" > "$work/incomplete-manifest"
 cp "$work/manifest" "$work/complete-manifest"
@@ -159,7 +157,6 @@ assert_json "$result" ok false
 assert_json "$result" error 'downloaded package checksum mismatch'
 [ ! -e "$work/install-log" ] && [ ! -e "$work/service-log" ]
 
-# Exercise the installer's actual package selection without starting system services.
 printf 'test package\n' > "$work/package"
 cat > "$work/manifest" <<EOF
 {"channels":{"stable":{"version":"1.0.0","packages":[
@@ -203,7 +200,7 @@ for PACKAGE_MANAGER in opkg apk; do
     grep -q "luci.$PACKAGE_FORMAT" "$work/download-log"
 done
 unset NETQMON_RELEASE_TAG
-install_openwrt_packages >/dev/null # A direct beta release URL also works.
+install_openwrt_packages >/dev/null
 NETQMON_RELEASE_TAG=v1.1.1
 if install_openwrt_packages >/dev/null; then
     printf 'FAIL: stable tag unexpectedly accepted a beta-only manifest\n' >&2

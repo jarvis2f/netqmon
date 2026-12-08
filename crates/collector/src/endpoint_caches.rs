@@ -272,21 +272,12 @@ pub(crate) struct DnsDomainValue {
 
 pub(crate) const DNS_DOMAIN_CACHE_MAX_ENTRIES: usize = 100_000;
 
-/// Short-lived DNS history used only when an encrypted flow has no usable SNI.
-///
-/// A DNS answer may expire while a QUIC/TLS connection keeps its endpoint
-/// alive. Keeping the exact client/answer pair briefly gives the classifier a
-/// real domain without falling back to an IP-prefix or CDN-wide guess.
 #[derive(Debug)]
 pub(crate) struct DnsDomainCache {
     pub(crate) entries: HashMap<DnsDomainKey, DnsDomainValue>,
     pub(crate) ttl_ms: u64,
     pub(crate) max_entries: usize,
-    // Highest observation time removed under capacity pressure. While this
-    // window may still be live, cache misses must consult persisted history.
     pub(crate) evicted_until: Option<u64>,
-    // A conservative lower bound. Updating the oldest entry can leave it
-    // stale, but it must never exceed any live entry's observed_at.
     pub(crate) oldest_observed_at: Option<u64>,
 }
 
@@ -309,10 +300,6 @@ impl DnsDomainCache {
             if observation.domain.is_empty() || observation.answer_ip.is_empty() {
                 continue;
             }
-            // Every DNS observation in a batch belongs to the same Gateway.
-            // Share that identifier across its cache keys instead of
-            // allocating one owned String per client/answer pair. Allocate
-            // lazily because most telemetry batches have no DNS observations.
             let gateway_id =
                 Arc::clone(gateway_id.get_or_insert_with(|| Arc::from(batch.gateway_id.as_str())));
             let key = DnsDomainKey {

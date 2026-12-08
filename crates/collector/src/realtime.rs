@@ -154,8 +154,6 @@ impl RealtimeSnapshot {
         summary
     }
 
-    /// Overview metrics do not need the full flow list or per-application maps.
-    /// Overview queries can request the complete history or the newest point.
     pub(crate) fn summary(&self, include_history: bool) -> serde_json::Value {
         self.summary_with_points(include_history, 1)
     }
@@ -457,8 +455,6 @@ impl RealtimeEngine {
         self.publish_batch_events(batch, attributions, received_at);
     }
 
-    // Only the publisher assembles the complete snapshot. Readers may see data
-    // up to one publication interval (1 s) behind ingest under normal scheduling.
     pub(crate) fn publish_if_due(&mut self, now: tokio::time::Instant) {
         if self.last_publication.is_some_and(|previous| {
             now.saturating_duration_since(previous)

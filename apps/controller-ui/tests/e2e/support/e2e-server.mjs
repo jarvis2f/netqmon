@@ -294,9 +294,7 @@ async function handleAuthLogout(req, res) {
         method: "POST",
         headers: { authorization: `Bearer ${session.token}` },
       });
-    } catch {
-      // Clear cookie even when Collector is restarting.
-    }
+    } catch {}
   }
   res.writeHead(204, {
     "set-cookie": buildClearSessionCookie(requestUsesHttps(req)),

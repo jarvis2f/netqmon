@@ -203,7 +203,6 @@ fn first_start_creates_separate_traffic_data_dir() {
         "expected part-*.parquet in traffic-archive: {archive_entries:?}"
     );
 
-    // Also verify explicit NETQMON_TRAFFIC_DATA_DIR creates a separate nested data dir.
     let explicit_root = dir.path().join("local-explicit");
     let explicit_db = explicit_root.join("control.db");
     let explicit_traffic_dir = explicit_root.join("nested").join("traffic");
