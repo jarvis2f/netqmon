@@ -412,7 +412,7 @@ async fn settings_diagnostics_endpoint() {
     assert_eq!(response.status(), StatusCode::OK);
     let json = parse_json(response).await;
     assert_eq!(json["schema_version"], 1);
-    assert_eq!(json["data"]["db_backend"], "sqlite");
+    assert_eq!(json["data"]["db_backend"], "local");
     assert!(json["data"]["db_size_bytes"].as_i64().unwrap() > 0);
     assert!(json["data"]["sqlite"]["page_size_bytes"].as_i64().unwrap() > 0);
     assert!(json["data"]["sqlite"]["freelist_pages"].as_i64().unwrap() >= 0);

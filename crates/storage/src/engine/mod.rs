@@ -96,8 +96,6 @@ const DEFAULT_MAX_GROUP_SESSION_ENTRIES: usize = 4_096;
 const DEFAULT_MAX_SUMMARY_DEVICES_PER_KEY: usize = 4_096;
 const DEFAULT_MAX_DEVICE_TRAFFIC_TIMESTAMPS: usize = 65_536;
 const MAX_COLD_APP_CLIENT_LAST_SEEN: usize = 262_144;
-#[allow(dead_code)]
-const MAX_COLD_RECOGNITION_SESSIONS: usize = 524_288;
 const DEFAULT_MAX_TIMESTAMPS_PER_DEVICE: usize = 4_096;
 
 const HOT_CONTRIB_BUDGET_ENV: &str = "NETQMON_HOT_CONTRIB_MAX_BYTES";
@@ -937,7 +935,6 @@ impl TrafficEngine {
                 let name = name.strip_suffix(".tmp").unwrap_or(name);
                 let candidate = name
                     .strip_suffix(".json.zst")
-                    .or_else(|| name.strip_suffix(".json"))
                     .and_then(|name| name.parse::<u64>().ok());
                 if candidate.is_some() && (temporary || candidate != generation) {
                     fs::remove_file(entry.path())?;

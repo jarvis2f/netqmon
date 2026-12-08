@@ -126,6 +126,7 @@ pub struct CanonicalBatch {
     pub dns: Vec<CanonicalDnsObs>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct OracleRetentionPolicy {
     pub flow_sessions_days: u32,

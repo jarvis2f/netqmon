@@ -56,7 +56,6 @@ pub(crate) fn apply_retention_update_blocking(
                 %error,
                 "Traffic retention committed but trailing maintenance failed; preserving SQLite policy"
             );
-            state.summary_pages.invalidate();
             crate::schedule_retention_continuation(state.clone(), false);
             return PutRetentionOutcome::ApplyFailed { post_commit: true };
         }
@@ -71,10 +70,8 @@ pub(crate) fn apply_retention_update_blocking(
                 );
             }
         }
-        state.summary_pages.invalidate();
         return PutRetentionOutcome::ApplyFailed { post_commit: false };
     }
-    state.summary_pages.invalidate();
     PutRetentionOutcome::Ok
 }
 
@@ -313,7 +310,6 @@ pub(crate) async fn get_geo_settings(State(state): State<CollectorState>) -> Res
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(crate) struct GeoUpdateRequest {
     pub(crate) city_url: Option<String>,
-    pub(crate) country_url: Option<String>,
     pub(crate) asn_url: Option<String>,
 }
 
@@ -346,7 +342,6 @@ pub(crate) fn update_and_reload_geo(state: &CollectorState, payload: GeoUpdateRe
     let geo_directory = state.lock().geo_directory.clone();
     let city = payload
         .city_url
-        .or(payload.country_url)
         .unwrap_or_else(|| geo_updater::DEFAULT_CITY_SOURCE.to_owned());
     let asn = payload
         .asn_url

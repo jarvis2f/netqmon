@@ -83,7 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut child = None;
     if let Some(path) = active_path.as_deref() {
         if let Some(version) = installed_version(path) {
-            if let Ok(mut started) = spawn_classifier(path, &config).await {
+            if let Ok(mut started) = spawn_classifier(path, &config) {
                 match wait_ready(&mut started, &config, &version).await {
                     Ok(()) => child = Some(started),
                     Err(error) => {
@@ -173,7 +173,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if child.is_none() && tokio::time::Instant::now() >= restart_not_before {
                     if let Some(path) = active_path.as_deref() {
-                        match spawn_classifier(path, &config).await {
+                        match spawn_classifier(path, &config) {
                             Ok(mut started) => {
                                 let version = installed_version(path)
                                     .ok_or("installed classifier path has no version")?;
@@ -212,7 +212,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             stop_child(&mut child).await;
                             switch_current(&config.root, &path)?;
                             active_path = Some(path.clone());
-                            match spawn_classifier(&path, &config).await {
+                            match spawn_classifier(&path, &config) {
                                 Ok(mut started) => {
                                     match wait_ready(&mut started, &config, &version).await {
                                         Ok(()) => {
@@ -416,8 +416,7 @@ async fn preflight(path: &Path, config: &Config, expected: &str) -> Result<(), S
     result
 }
 
-#[allow(clippy::unused_async)]
-async fn spawn_classifier(path: &Path, config: &Config) -> Result<Child, String> {
+fn spawn_classifier(path: &Path, config: &Config) -> Result<Child, String> {
     if let Some(parent) = config.socket.parent() {
         fs::create_dir_all(parent).map_err(display)?;
     }
@@ -557,7 +556,7 @@ async fn rollback(
         return;
     }
     *active_path = Some(previous.clone());
-    *child = spawn_classifier(&previous, config).await.ok();
+    *child = spawn_classifier(&previous, config).ok();
 }
 
 fn installed_version(path: &Path) -> Option<String> {

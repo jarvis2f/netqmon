@@ -464,7 +464,6 @@ fn replay_batch(
             row.last,
             lifecycle,
             client_mac,
-            "",
         );
         delta.protocol = row.protocol as u32;
         delta.packets = row.packets;
@@ -783,7 +782,6 @@ fn add_pipeline_traffic(
         timestamp,
         lifecycle,
         Some([0x02, 0x00, 0x00, 0x00, 0x16, 0x01]),
-        "",
     ));
     flows.push(flow(
         ipv4(192, 0, 2, 10),
@@ -796,7 +794,6 @@ fn add_pipeline_traffic(
         timestamp,
         lifecycle,
         Some([0x02, 0x00, 0x00, 0x00, 0x16, 0x01]),
-        "",
     ));
 }
 
@@ -824,7 +821,6 @@ fn add_dns_classification_traffic(
         timestamp,
         lifecycle,
         Some([0x02, 0x00, 0x00, 0x00, 0x16, 0x01]),
-        "",
     ));
 }
 
@@ -854,7 +850,6 @@ fn add_ipv6_traffic(
         timestamp,
         lifecycle,
         Some([0x02, 0x00, 0x00, 0x00, 0x16, 0x02]),
-        "",
     ));
 }
 
@@ -891,7 +886,6 @@ fn flow(
     timestamp: u64,
     lifecycle: FlowLifecycle,
     client_mac: Option<[u8; 6]>,
-    _legacy_hint: &str,
 ) -> FlowDelta {
     FlowDelta {
         ip_version: if client_ip.len() == 16 { 6 } else { 4 },
@@ -1122,7 +1116,6 @@ mod replay_tests {
             2,
             FlowLifecycle::Ended,
             None,
-            "",
         );
         delta.protocol = 6;
         delta.packets = 3;

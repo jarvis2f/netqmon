@@ -33,11 +33,6 @@ impl DeviceIdentifier {
         self.mac_dataset = Arc::new(dataset);
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn mac_prefix_count(&self) -> usize {
-        self.mac_dataset.metadata.entry_count
-    }
-
     #[allow(clippy::if_not_else)]
     pub(crate) fn load(dataset_path: &Path) -> Self {
         let mac_dataset = if !dataset_path.exists() {

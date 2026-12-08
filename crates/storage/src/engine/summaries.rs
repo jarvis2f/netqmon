@@ -1,64 +1,4 @@
 use super::*;
-use std::borrow::Borrow;
-use std::fmt;
-use std::sync::Arc;
-#[cfg(test)]
-use std::sync::OnceLock;
-
-/// Session cursor identifier shared by every cold index that references it.
-///
-/// The cold summaries keep the same identifier in their ordered entry set and
-/// in the auxiliary lookup index, so a single `Arc<str>` allocation backs both.
-/// It serializes exactly like a plain string to keep checkpoint compatibility.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(super) struct SharedSessionId(Arc<str>);
-
-impl SharedSessionId {
-    #[cfg(test)]
-    pub(super) fn new(value: &str) -> Self {
-        Self(Arc::from(value))
-    }
-
-    /// Zero-allocation lower bound for ordered range scans.
-    #[cfg(test)]
-    pub(super) fn empty() -> Self {
-        static EMPTY: OnceLock<Arc<str>> = OnceLock::new();
-        Self(Arc::clone(EMPTY.get_or_init(|| Arc::from(""))))
-    }
-
-    /// Adopt an existing shared cursor id without allocating again.
-    pub(super) fn from_arc(value: Arc<str>) -> Self {
-        Self(value)
-    }
-
-    pub(super) fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Borrow<str> for SharedSessionId {
-    fn borrow(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for SharedSessionId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl Serialize for SharedSessionId {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for SharedSessionId {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer).map(|value| Self(Arc::from(value)))
-    }
-}
 
 /// Identity of an un-ended session's agent policy flow. Lifecycle events may
 /// carry a fresh `first_seen_unix_ms`, so this index is used before falling
@@ -835,9 +775,8 @@ impl AppClientLastSeen {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct AppClientSummary {
-    #[serde(skip)]
     pub(super) hot: BTreeMap<AppClientLastSeen, usize>,
 }
 
@@ -1232,127 +1171,6 @@ impl LatestAppClassification {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(super) struct ColdRecognitionData {
-    pub(super) last_seen_at_ms: u64,
-    pub(super) application_id: ApplicationId,
-    pub(super) protocol_id: ProtocolId,
-    pub(super) domain_id: DomainId,
-    pub(super) has_domain_application_evidence: bool,
-    pub(super) has_ndpi_application_evidence: bool,
-    pub(super) unmatched_ndpi: Vec<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct ColdRecognitionSummary {
-    pub(super) entries: HashMap<SharedSessionId, ColdRecognitionData>,
-    #[serde(default)]
-    pub(super) coverage_from: Option<u64>,
-    #[serde(skip)]
-    pub(super) order: BTreeSet<(u64, SharedSessionId)>,
-}
-
-impl Default for ColdRecognitionSummary {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            coverage_from: Some(0),
-            order: BTreeSet::new(),
-        }
-    }
-}
-
-impl ColdRecognitionSummary {
-    pub(super) fn rebuild_index(&mut self) {
-        self.order = self
-            .entries
-            .iter()
-            .map(|(id, data)| (data.last_seen_at_ms, id.clone()))
-            .collect();
-    }
-
-    pub(super) fn remove(&mut self, id: &str) {
-        if let Some((key, prev)) = self.entries.remove_entry(id) {
-            self.order.remove(&(prev.last_seen_at_ms, key));
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn add(&mut self, id: &str, data: ColdRecognitionData) {
-        self.remove(id);
-        let session_id = SharedSessionId::new(id);
-        self.order
-            .insert((data.last_seen_at_ms, session_id.clone()));
-        self.entries.insert(session_id, data);
-        while self.entries.len() > MAX_COLD_RECOGNITION_SESSIONS {
-            let Some((last_seen_at_ms, victim)) = self.order.pop_first() else {
-                break;
-            };
-            self.entries.remove(&victim);
-            self.coverage_from = Some(
-                self.coverage_from
-                    .unwrap_or_default()
-                    .max(last_seen_at_ms.saturating_add(1)),
-            );
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn range(
-        &self,
-        from_ms: u64,
-        to_ms: u64,
-    ) -> impl Iterator<Item = &ColdRecognitionData> {
-        self.order
-            .range((
-                Included((from_ms, SharedSessionId::empty())),
-                Excluded((to_ms, SharedSessionId::empty())),
-            ))
-            .filter_map(|(_, id)| self.entries.get(id))
-    }
-
-    pub(super) fn prune_before(&mut self, cutoff_ms: u64) {
-        while let Some(&(ls, _)) = self.order.first() {
-            if ls >= cutoff_ms {
-                break;
-            }
-            let Some((_, victim)) = self.order.pop_first() else {
-                break;
-            };
-            self.entries.remove(&victim);
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(super) struct RecentRecognitionSummary {
-    pub(super) cold: Option<ColdRecognitionSummary>,
-}
-
-impl RecentRecognitionSummary {
-    /// Drops the compatibility-only cold checkpoint; archive lookup is the
-    /// source of truth after restore.
-    pub(super) fn clear_legacy_cold_recognition_checkpoint(&mut self) {
-        self.cold = None;
-    }
-    pub(super) fn remove_cold(&mut self, id: &str) {
-        if let Some(cold) = &mut self.cold {
-            cold.remove(id);
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn add_cold(&mut self, id: &str, data: ColdRecognitionData) {
-        self.cold.get_or_insert_default().add(id, data);
-    }
-
-    pub(super) fn prune_cold(&mut self, cutoff_ms: u64) {
-        if let Some(cold) = &mut self.cold {
-            cold.prune_before(cutoff_ms);
-        }
-    }
-}
-
 pub(super) fn extract_recognition_evidence(evidence_json: &str) -> (bool, bool, Vec<String>) {
     if evidence_json.is_empty() || evidence_json == "[]" {
         return (false, false, Vec::new());
@@ -1390,12 +1208,10 @@ pub(super) struct SessionSummaries {
     pub(super) proto_stats: GroupSessionSummary,
     #[serde(default)]
     pub(super) device_last_traffic: DeviceLastTrafficSummary,
-    #[serde(default)]
+    #[serde(skip)]
     pub(super) app_clients: AppClientSummary,
     #[serde(default)]
     pub(super) app_classification: LatestAppClassification,
-    #[serde(default)]
-    pub(super) recent_recognition: RecentRecognitionSummary,
 }
 
 impl SessionSummaries {
@@ -1406,9 +1222,6 @@ impl SessionSummaries {
         self.proto_stats.rebuild_order();
         self.device_last_traffic.rebuild_order();
         self.app_classification.rebuild_order();
-        if let Some(cold) = &mut self.recent_recognition.cold {
-            cold.rebuild_index();
-        }
     }
 
     pub(super) fn record_cold_device_summary(&mut self, session: &Session) {
@@ -1718,101 +1531,5 @@ impl RetentionProjectionBackup {
             .extend(self.policy_flow_index);
         projection.summaries = self.summaries;
         projection.insights = self.insights;
-    }
-}
-
-#[cfg(test)]
-mod shared_session_id_tests {
-    use super::*;
-
-    fn recognition(last_seen_at_ms: u64) -> ColdRecognitionData {
-        ColdRecognitionData {
-            last_seen_at_ms,
-            application_id: ApplicationId(1),
-            protocol_id: ProtocolId(6),
-            domain_id: DomainId(0),
-            has_domain_application_evidence: false,
-            has_ndpi_application_evidence: false,
-            unmatched_ndpi: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn empty_lower_bound_reuses_one_allocation() {
-        assert!(Arc::ptr_eq(
-            &SharedSessionId::empty().0,
-            &SharedSessionId::empty().0
-        ));
-    }
-
-    #[test]
-    fn recognition_remove_keeps_order_in_sync() {
-        let mut summary = ColdRecognitionSummary::default();
-        summary.add("session-a", recognition(1_000));
-        summary.add("session-b", recognition(2_000));
-        summary.add("session-a", recognition(3_000));
-        assert_eq!(summary.entries.len(), 2);
-        assert_eq!(summary.order.len(), 2);
-        summary.remove("session-a");
-        assert_eq!(summary.entries.len(), 1);
-        assert_eq!(summary.order.len(), 1);
-        assert_eq!(
-            summary
-                .range(0, 10_000)
-                .map(|data| data.last_seen_at_ms)
-                .collect::<Vec<_>>(),
-            vec![2_000]
-        );
-        summary.remove("missing");
-        assert_eq!(summary.order.len(), 1);
-    }
-
-    #[test]
-    fn checkpoint_json_keeps_plain_string_session_ids() {
-        let mut summary = SessionSummaries::default();
-        summary
-            .recent_recognition
-            .add_cold("session-a", recognition(1_000));
-        let value = serde_json::to_value(&summary).unwrap();
-        assert!(
-            value["recent_recognition"]["cold"]["entries"]
-                .as_object()
-                .unwrap()
-                .contains_key("session-a")
-        );
-        assert!(value["app_clients"].get("cold").is_none());
-    }
-
-    #[test]
-    fn checkpoint_round_trip_rebuilds_indexes() {
-        let mut original = SessionSummaries::default();
-        for index in 0..8u64 {
-            let id = format!("session-{index}");
-            original
-                .recent_recognition
-                .add_cold(&id, recognition(1_000 + index));
-        }
-        let bytes = serde_json::to_vec(&original).unwrap();
-        let mut restored: SessionSummaries = serde_json::from_slice(&bytes).unwrap();
-        restored.rebuild_orders();
-
-        let original_recognition = original.recent_recognition.cold.as_ref().unwrap();
-        let restored_recognition = restored.recent_recognition.cold.as_ref().unwrap();
-        assert_eq!(restored_recognition.entries, original_recognition.entries);
-        assert_eq!(restored_recognition.order, original_recognition.order);
-    }
-
-    #[test]
-    fn recognition_range_includes_empty_lower_bound() {
-        let mut summary = ColdRecognitionSummary::default();
-        summary.add("", recognition(1_000));
-        summary.add("session-a", recognition(2_000));
-        assert_eq!(
-            summary
-                .range(1_000, 3_000)
-                .map(|data| data.last_seen_at_ms)
-                .collect::<Vec<_>>(),
-            vec![1_000, 2_000]
-        );
     }
 }

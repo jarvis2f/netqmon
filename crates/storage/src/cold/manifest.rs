@@ -587,11 +587,6 @@ impl VerifiedFileCache {
             self.entries.pop_front();
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
 }
 
 /// Pinned immutable view of a cold manifest generation.
@@ -678,11 +673,6 @@ impl<S: ColdState> ColdManifestStore<S> {
     #[must_use]
     pub(crate) fn directory(&self) -> &Path {
         &self.dir
-    }
-
-    #[must_use]
-    pub(crate) fn verified_cache(&self) -> &Mutex<VerifiedFileCache> {
-        &self.verified_cache
     }
 
     fn open_and_recover(&self) -> io::Result<Option<ColdManifest<S>>> {

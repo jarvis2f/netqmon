@@ -21,13 +21,6 @@ pub const GEOLITE_ATTRIBUTION: &str =
 pub const CITY_FILENAME: &str = "GeoLite2-City.mmdb";
 pub const ASN_FILENAME: &str = "GeoLite2-ASN.mmdb";
 
-#[allow(dead_code)]
-pub const DEFAULT_COUNTRY_SOURCE: &str = DEFAULT_CITY_SOURCE;
-#[allow(dead_code)]
-pub const COUNTRY_FILENAME: &str = CITY_FILENAME;
-#[allow(dead_code)]
-pub const DB_IP_ATTRIBUTION: &str = GEOLITE_ATTRIBUTION;
-
 const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 static UPDATE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -99,19 +92,9 @@ pub struct GeoStatusResponse {
     pub attribution: String,
 }
 
-#[allow(dead_code)]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct GeoUpdateResult {
-    pub success: bool,
-    pub message: String,
-    pub updated_files: Vec<String>,
-    pub status: GeoStatusResponse,
-}
-
 pub fn get_geo_status(directory: &Path, enabled: bool) -> GeoStatusResponse {
-    let city_source = std::env::var("NETQMON_GEO_CITY_URL")
-        .or_else(|_| std::env::var("NETQMON_GEO_COUNTRY_URL"))
-        .unwrap_or_else(|_| DEFAULT_CITY_SOURCE.to_owned());
+    let city_source =
+        std::env::var("NETQMON_GEO_CITY_URL").unwrap_or_else(|_| DEFAULT_CITY_SOURCE.to_owned());
     let asn_source =
         std::env::var("NETQMON_GEO_ASN_URL").unwrap_or_else(|_| DEFAULT_ASN_SOURCE.to_owned());
 
@@ -236,18 +219,6 @@ fn days_to_date(days_since_epoch: i64) -> (i32, u32, u32) {
         m,
         d,
     )
-}
-
-#[allow(dead_code)]
-pub fn update_geo_databases(directory: &Path) -> Result<(PathBuf, Vec<String>), String> {
-    let city_source = std::env::var("NETQMON_GEO_CITY_URL")
-        .or_else(|_| std::env::var("NETQMON_GEO_COUNTRY_URL"))
-        .unwrap_or_else(|_| DEFAULT_CITY_SOURCE.to_owned());
-    let asn_source =
-        std::env::var("NETQMON_GEO_ASN_URL").unwrap_or_else(|_| DEFAULT_ASN_SOURCE.to_owned());
-    let guard = GeoUpdateGuard::try_acquire().map_err(|error| error.to_string())?;
-    update_geo_databases_with_urls(directory, &city_source, &asn_source, &guard)
-        .map_err(|error| error.to_string())
 }
 
 pub(crate) fn update_geo_databases_with_urls(
@@ -402,15 +373,18 @@ fn download_and_install_db(
 }
 
 fn fetch_download(client: &Client, url: &str) -> Result<Response, reqwest::Error> {
-    client
-        .get(url)
-        .header("Referer", "https://db-ip.com/")
-        .header(
-            "Accept",
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        )
-        .send()?
-        .error_for_status()
+    let mut request = client.get(url).header(
+        "Accept",
+        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    );
+    if Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        .is_some_and(|host| host == "db-ip.com" || host.ends_with(".db-ip.com"))
+    {
+        request = request.header("Referer", "https://db-ip.com/");
+    }
+    request.send()?.error_for_status()
 }
 
 fn install_stream_to_db<R: Read>(
@@ -718,16 +692,6 @@ fn extract_mmdb_download_link(html: &str, kind: &str) -> Option<String> {
         search_idx = abs_idx + pattern.len();
     }
     None
-}
-
-#[allow(dead_code)]
-fn fallback_predicted_url(kind: &str) -> String {
-    let now = std::time::SystemTime::now();
-    let date: ChronoFreeFormat = now.into();
-    format!(
-        "https://download.db-ip.com/free/dbip-{kind}-lite-{:04}-{:02}.mmdb.gz",
-        date.year, date.month
-    )
 }
 
 fn has_mmdb_extension(url: &str) -> bool {
@@ -1275,7 +1239,16 @@ pub(crate) mod tests {
         let result = std::thread::scope(|scope| {
             let directory = dir.path();
             scope.spawn(move || {
-                let result = update_geo_databases(directory);
+                let result = GeoUpdateGuard::try_acquire()
+                    .and_then(|guard| {
+                        update_geo_databases_with_urls(
+                            directory,
+                            DEFAULT_CITY_SOURCE,
+                            DEFAULT_ASN_SOURCE,
+                            &guard,
+                        )
+                    })
+                    .map_err(|error| error.to_string());
                 sender.send(result).unwrap();
             });
             let result = receiver.recv_timeout(Duration::from_secs(5));

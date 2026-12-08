@@ -1492,7 +1492,7 @@ impl StoreQueries {
             budget.check_deadline()?;
             Ok(json!({
                 "collector_version": env!("CARGO_PKG_VERSION"),
-                "db_backend": inner.storage.backend_name(),
+                "db_backend": "local",
                 "db_size_bytes": db_size,
                 "sqlite": sqlite,
                 "gateway": gateway,

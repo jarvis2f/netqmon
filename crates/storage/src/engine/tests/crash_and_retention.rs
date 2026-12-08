@@ -211,8 +211,6 @@ fn crash_before_projection_rename_restores_previous_checkpoint_and_replays_tail(
     append(&mut engine, 2, NOW, 20);
     let next_checkpoint = dir.path().join("projection-2.json.zst");
     let temp = dir.path().join("projection-2.json.zst.tmp");
-    let legacy_temp = dir.path().join("projection-1.json.tmp");
-    fs::write(&legacy_temp, b"incomplete checkpoint").unwrap();
     fs::create_dir(&next_checkpoint).unwrap();
     assert_eq!(
         engine
@@ -242,7 +240,6 @@ fn crash_before_projection_rename_restores_previous_checkpoint_and_replays_tail(
     assert_eq!(fs::read(old_checkpoint).unwrap(), old_bytes);
     assert!(!next_checkpoint.exists());
     assert!(!temp.exists());
-    assert!(!legacy_temp.exists());
     assert_acknowledged_batches(&mut engine, &[(1, BASE, 10), (2, NOW, 20)]);
 
     engine.maintain_traffic(NOW + HOUR, POLICY).unwrap();

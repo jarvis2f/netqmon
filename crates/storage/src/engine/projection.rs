@@ -276,7 +276,6 @@ where
 
 #[derive(Default)]
 pub(super) struct ColdOverlay {
-    pub(super) recognition: BTreeMap<SharedSessionId, ColdRecognitionData>,
     pub(super) devices: BTreeMap<DeviceId, BTreeSet<u64>>,
 }
 
@@ -290,11 +289,7 @@ impl ColdOverlay {
             let Some(session) = sessions.get(key) else {
                 continue;
             };
-            let Some(cursor_id) = session.cursor_id.as_ref() else {
-                continue;
-            };
-            let id = SharedSessionId::from_arc(Arc::clone(cursor_id));
-            if !session.has_traffic() {
+            if session.cursor_id.is_none() || !session.has_traffic() {
                 continue;
             }
             if session.fact.device_id != DeviceId::UNIDENTIFIED {
@@ -304,26 +299,12 @@ impl ColdOverlay {
                     .or_default()
                     .insert(session.fact.last_seen_at_ms);
             }
-            let (has_domain_application_evidence, has_ndpi_application_evidence, unmatched_ndpi) =
-                extract_recognition_evidence(&session.attribution.evidence_json);
-            overlay.recognition.insert(
-                id,
-                ColdRecognitionData {
-                    last_seen_at_ms: session.fact.last_seen_at_ms,
-                    application_id: session.fact.application_id,
-                    protocol_id: session.fact.protocol_id,
-                    domain_id: session.fact.domain_id,
-                    has_domain_application_evidence,
-                    has_ndpi_application_evidence,
-                    unmatched_ndpi,
-                },
-            );
         }
         overlay
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.recognition.is_empty() && self.devices.is_empty()
+        self.devices.is_empty()
     }
 }
 
@@ -353,7 +334,7 @@ pub(super) struct SummariesView<'a> {
 impl Serialize for SummariesView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("SessionSummaries", 8)?;
+        let mut state = serializer.serialize_struct("SessionSummaries", 6)?;
         state.serialize_field("app_org", &self.base.app_org)?;
         state.serialize_field("dest_meta", &self.base.dest_meta)?;
         state.serialize_field("org_stats", &self.base.org_stats)?;
@@ -365,15 +346,7 @@ impl Serialize for SummariesView<'_> {
                 overlay: &self.overlay.devices,
             },
         )?;
-        state.serialize_field("app_clients", &self.base.app_clients)?;
         state.serialize_field("app_classification", &self.base.app_classification)?;
-        state.serialize_field(
-            "recent_recognition",
-            &RecognitionView {
-                base: &self.base.recent_recognition,
-                overlay: &self.overlay.recognition,
-            },
-        )?;
         state.end()
     }
 }
@@ -422,70 +395,6 @@ impl Serialize for DeviceEntriesView<'_> {
             }
         }
         map.end()
-    }
-}
-
-struct RecognitionView<'a> {
-    base: &'a RecentRecognitionSummary,
-    overlay: &'a BTreeMap<SharedSessionId, ColdRecognitionData>,
-}
-
-impl Serialize for RecognitionView<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("RecentRecognitionSummary", 1)?;
-        if self.base.cold.is_none() && self.overlay.is_empty() {
-            state.serialize_field("cold", &Option::<ColdRecognitionSummary>::None)?;
-        } else {
-            state.serialize_field(
-                "cold",
-                &ColdRecognitionView {
-                    base: self.base.cold.as_ref(),
-                    overlay: self.overlay,
-                },
-            )?;
-        }
-        state.end()
-    }
-}
-
-struct ColdRecognitionView<'a> {
-    base: Option<&'a ColdRecognitionSummary>,
-    overlay: &'a BTreeMap<SharedSessionId, ColdRecognitionData>,
-}
-
-impl Serialize for ColdRecognitionView<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("ColdRecognitionSummary", 2)?;
-        state.serialize_field(
-            "entries",
-            &RecognitionEntriesView {
-                base: self.base.map(|cold| &cold.entries),
-                overlay: self.overlay,
-            },
-        )?;
-        let coverage = self.base.map_or(Some(0), |cold| cold.coverage_from);
-        state.serialize_field("coverage_from", &coverage)?;
-        state.end()
-    }
-}
-
-struct RecognitionEntriesView<'a> {
-    base: Option<&'a HashMap<SharedSessionId, ColdRecognitionData>>,
-    overlay: &'a BTreeMap<SharedSessionId, ColdRecognitionData>,
-}
-
-impl Serialize for RecognitionEntriesView<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let base = self
-            .base
-            .into_iter()
-            .flat_map(|entries| entries.iter())
-            .filter(|(id, _)| !self.overlay.contains_key(*id))
-            .map(|(id, data)| (id.as_str(), data));
-        let overlay = self.overlay.iter().map(|(id, data)| (id.as_str(), data));
-        serializer.collect_map(base.chain(overlay))
     }
 }
 
@@ -877,9 +786,6 @@ impl Projection {
         archive: Option<&SessionArchive>,
     ) -> io::Result<()> {
         let needs_class_backfill = !self.summaries.app_classification.authority_backfilled;
-        self.summaries
-            .recent_recognition
-            .clear_legacy_cold_recognition_checkpoint();
         let snapshot = archive
             .map(SessionArchive::pin_for_query)
             .transpose()?
@@ -1113,7 +1019,6 @@ impl Projection {
         self.summaries.org_stats.prune_before(cutoff_ms);
         self.summaries.proto_stats.prune_before(cutoff_ms);
         self.summaries.device_last_traffic.prune_before(cutoff_ms);
-        self.summaries.recent_recognition.prune_cold(cutoff_ms);
         for session in self.sessions.values() {
             if !session.has_traffic() || session.fact.last_seen_at_ms >= cutoff_ms {
                 continue;
@@ -1405,9 +1310,6 @@ impl Projection {
                             self.sessions_by_last_seen
                                 .insert(session.last_seen_key(), key);
                         }
-                        if let Some(id) = session.cursor_id.as_deref() {
-                            self.summaries.recent_recognition.remove_cold(id);
-                        }
                         if session.fact.device_id != DeviceId::UNIDENTIFIED {
                             let entry = self
                                 .device_last_traffic_seen
@@ -1615,9 +1517,6 @@ impl Projection {
         {
             self.sessions_by_policy_flow.insert(policy_key, key);
         }
-        if let Some(id) = session.cursor_id.as_deref() {
-            self.summaries.recent_recognition.remove_cold(id);
-        }
         self.summaries
             .app_clients
             .add_hot(SessionSummaryState::from_fact(&session.fact).into());
@@ -1812,24 +1711,8 @@ impl<'de> serde::de::Visitor<'de> for ProjectionRestoreVisitor<'_> {
 mod overlay_tests {
     use super::*;
 
-    fn recognition(last_seen_at_ms: u64) -> ColdRecognitionData {
-        ColdRecognitionData {
-            last_seen_at_ms,
-            application_id: ApplicationId(7),
-            protocol_id: ProtocolId(6),
-            domain_id: DomainId(3),
-            has_domain_application_evidence: true,
-            has_ndpi_application_evidence: false,
-            unmatched_ndpi: Vec::new(),
-        }
-    }
-
     fn seeded_base() -> SessionSummaries {
         let mut base = SessionSummaries::default();
-        base.recent_recognition
-            .add_cold("s-old", recognition(1_000));
-        base.recent_recognition
-            .add_cold("s-shared", recognition(2_000));
         base.device_last_traffic.record(DeviceId(1), 1_000);
         base.device_last_traffic.record(DeviceId(1), 2_000);
         base
@@ -1837,12 +1720,6 @@ mod overlay_tests {
 
     fn overlay_fixture() -> ColdOverlay {
         let mut overlay = ColdOverlay::default();
-        overlay
-            .recognition
-            .insert(SharedSessionId::new("s-new"), recognition(3_000));
-        overlay
-            .recognition
-            .insert(SharedSessionId::new("s-shared"), recognition(3_500));
         overlay
             .devices
             .entry(DeviceId(1))
@@ -1875,11 +1752,6 @@ mod overlay_tests {
         let overlay = overlay_fixture();
 
         let mut expected = base.clone();
-        for (id, data) in &overlay.recognition {
-            expected
-                .recent_recognition
-                .add_cold(id.as_str(), data.clone());
-        }
         for (device, timestamps) in &overlay.devices {
             for ts in timestamps {
                 expected.device_last_traffic.record(*device, *ts);
@@ -1893,15 +1765,6 @@ mod overlay_tests {
         .unwrap();
         let mut got: SessionSummaries = serde_json::from_slice(&bytes).unwrap();
         got.rebuild_orders();
-
-        let got_rec = got
-            .recent_recognition
-            .cold
-            .as_ref()
-            .expect("cold recognition summary");
-        let want_rec = expected.recent_recognition.cold.as_ref().unwrap();
-        assert_eq!(got_rec.entries, want_rec.entries);
-        assert_eq!(got_rec.coverage_from, want_rec.coverage_from);
 
         assert_eq!(
             got.device_last_traffic.entries,
@@ -1922,12 +1785,11 @@ mod overlay_tests {
         got.rebuild_orders();
 
         assert!(
-            serde_json::to_value(&got).unwrap()["app_clients"]
-                .get("cold")
+            serde_json::to_value(&got)
+                .unwrap()
+                .get("app_clients")
                 .is_none()
         );
-        let recognition = got.recent_recognition.cold.expect("cold recognition");
-        assert_eq!(recognition.entries.len(), 2);
-        assert_eq!(recognition.coverage_from, Some(0));
+        assert_eq!(got.device_last_traffic.entries.len(), 2);
     }
 }

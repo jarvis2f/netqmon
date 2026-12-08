@@ -35,9 +35,7 @@ pub use crate::store::{FactDimension as Dimension, FactKey, FactRow, TimeWindow}
 
 const MIB: u64 = 1024 * 1024;
 const PART_CACHE_CAPACITY: usize = 4096;
-pub const DEFAULT_THREADS: u32 = 1;
 pub const DEFAULT_MEMORY_LIMIT_BYTES: u64 = 128 * MIB;
-pub const DEFAULT_TEMP_LIMIT_BYTES: u64 = 256 * MIB;
 pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_SCAN_BYTES: u64 = 1024 * MIB;
 pub const DEFAULT_SCAN_ROWS: u64 = 4_000_000;
@@ -67,12 +65,8 @@ impl GroupBudget {
 
 #[derive(Clone, Copy, Debug)]
 pub struct QueryLimits {
-    /// Retained for compatibility with existing query limit configurations.
-    pub threads: u32,
     /// Query aggregation memory budget, in bytes.
     pub memory_limit_bytes: u64,
-    /// Retained for compatibility. The executor does not spill to disk.
-    pub temp_limit_bytes: u64,
     pub timeout: Duration,
     pub scan_bytes: u64,
     pub scan_rows: u64,
@@ -87,9 +81,7 @@ impl Default for QueryLimits {
     /// records and cold Parquet reads, including prefetched batches.
     fn default() -> Self {
         Self {
-            threads: DEFAULT_THREADS,
             memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
-            temp_limit_bytes: DEFAULT_TEMP_LIMIT_BYTES,
             timeout: DEFAULT_QUERY_TIMEOUT,
             scan_bytes: DEFAULT_SCAN_BYTES,
             scan_rows: DEFAULT_SCAN_ROWS,
@@ -403,9 +395,9 @@ impl QueryEngine {
     /// # Errors
     /// Returns an error if the limits are invalid.
     pub fn new(limits: QueryLimits) -> Result<Self, QueryError> {
-        if limits.threads == 0 || limits.memory_limit_bytes == 0 || limits.timeout.is_zero() {
+        if limits.memory_limit_bytes == 0 || limits.timeout.is_zero() {
             return Err(QueryError::InvalidPlan(
-                "threads, memory and timeout must be positive".into(),
+                "memory and timeout must be positive".into(),
             ));
         }
         Ok(Self {

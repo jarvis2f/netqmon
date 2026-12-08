@@ -29,7 +29,6 @@ tempfile = "3.27.0"
 tracing = "0.1.44"
 
 [dev-dependencies]
-arrow-schema = "60.2.0"
 tracing-subscriber = "0.3.22"
 
 [lints]

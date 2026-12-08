@@ -781,7 +781,7 @@ fn option_applications(
 ) -> Result<Vec<Value>, String> {
     let clickhouse = storage
         .clickhouse_storage()
-        .ok_or_else(|| "traffic query engine required for SQLite policy options".to_owned())?;
+        .ok_or_else(|| "traffic query engine required for local policy options".to_owned())?;
     let filter = clickhouse_search("application_id", search);
     let ids: Vec<String> = clickhouse_rows(clickhouse, &format!(
         "SELECT application_id FROM (
@@ -809,7 +809,7 @@ fn option_categories(
 ) -> Result<Vec<Value>, String> {
     let clickhouse = storage
         .clickhouse_storage()
-        .ok_or_else(|| "traffic query engine required for SQLite policy options".to_owned())?;
+        .ok_or_else(|| "traffic query engine required for local policy options".to_owned())?;
     let filter = clickhouse_search("category_id", search);
     let ids: Vec<String> = clickhouse_rows(clickhouse, &format!(
         "SELECT category_id FROM (
@@ -841,7 +841,7 @@ fn items_total(
                 params![gateway_id, search], |row| row.get(0),
             ).map_err(|error| error.to_string())?,
             "applications" | "categories" => {
-                return Err("traffic query engine required for SQLite policy options".to_owned());
+                return Err("traffic query engine required for local policy options".to_owned());
             }
             _ => return Err("unsupported option kind".to_owned()),
         };
@@ -930,7 +930,7 @@ fn policy_catalog(
     }
     if inner.storage.sqlite_connection().is_some() {
         return Err(
-            "traffic query engine required for SQLite policy selector catalog"
+            "traffic query engine required for local policy selector catalog"
                 .to_owned()
                 .into(),
         );

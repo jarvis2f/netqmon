@@ -97,10 +97,10 @@ impl SqliteStorage {
         })?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "query_only", read_only)?;
-        // Bound SQLite's per-connection page cache (including read-only archive
-        // scans). Leave mmap unchanged: mmap affects the read path and its
-        // accounting differs from SQLite's cache; changing it risks performance
-        // and is not needed for correctness or bounded SQLite-managed memory.
+        // Bound SQLite's per-connection page cache. Leave mmap unchanged: mmap
+        // affects the read path and its accounting differs from SQLite's cache;
+        // changing it risks performance and is not needed for correctness or
+        // bounded SQLite-managed memory.
         connection.pragma_update(None, "cache_size", -4096)?;
         if read_only {
             connection.execute_batch("BEGIN DEFERRED")?;
@@ -199,7 +199,7 @@ impl SqliteStorage {
             .optional()
     }
 
-    /// Creates the v1 Gateway if none is enrolled.
+    /// Creates the Gateway if none is enrolled.
     ///
     /// # Errors
     ///

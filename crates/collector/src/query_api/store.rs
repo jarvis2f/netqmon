@@ -380,13 +380,7 @@ impl StoreQueries {
                     .or_insert(ts);
             }
             let rows = json!(rows).to_string();
-            let (items, total) = query_clients(
-                connection,
-                page,
-                window,
-                Some(&rows),
-                Some(&last_traffic_seen),
-            )?;
+            let (items, total) = query_clients(connection, page, &rows, &last_traffic_seen)?;
             Ok(paged(items, page, total, &result.pruning, window))
         })())
     }

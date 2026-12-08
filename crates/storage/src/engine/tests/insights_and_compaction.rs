@@ -520,15 +520,6 @@ fn old_v5_checkpoint_restores_classification_for_hot_and_cold_applications() {
             .sum::<u64>(),
         2
     );
-    assert!(
-        reopened
-            .projection()
-            .unwrap()
-            .summaries
-            .recent_recognition
-            .cold
-            .is_none()
-    );
 }
 
 #[test]
@@ -672,31 +663,6 @@ fn v5_classification_backfill_excludes_shadowed_cold_rows() {
         "hot reason"
     );
     assert_eq!(archived_reason(&reopened), "archived reason");
-}
-
-#[test]
-fn recognition_summary_does_not_use_or_populate_legacy_cold_index() {
-    let (_dir, engine) = setup();
-    assert!(
-        engine
-            .projection()
-            .unwrap()
-            .summaries
-            .recent_recognition
-            .cold
-            .is_none()
-    );
-    let summary = engine.recognition_session_summary(ALL).unwrap();
-    assert!(summary.groups.is_empty());
-    assert!(
-        engine
-            .projection()
-            .unwrap()
-            .summaries
-            .recent_recognition
-            .cold
-            .is_none()
-    );
 }
 
 #[test]

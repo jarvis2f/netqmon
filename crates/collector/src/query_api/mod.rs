@@ -54,7 +54,6 @@ pub(crate) fn effective_application_id<'a>(
 mod execution;
 mod geo_accumulator;
 pub(crate) mod store;
-pub(crate) mod summary_cache;
 
 mod flows;
 mod settings;
@@ -1736,13 +1735,12 @@ fn geo_summary_value(
 fn query_clients(
     connection: &Connection,
     page: Page,
-    _window: Option<(i64, i64)>,
-    projected_traffic: Option<&str>,
-    traffic_last_seen: Option<&HashMap<i64, i64>>,
+    projected_traffic: &str,
+    traffic_last_seen: &HashMap<i64, i64>,
 ) -> rusqlite::Result<(Vec<Value>, u64)> {
     let total: i64 = scalar(connection, "SELECT COUNT(*) FROM devices", [])?;
-    let traffic_json = projected_traffic.ok_or(rusqlite::Error::InvalidQuery)?;
-    let last_traffic_seen_map = traffic_last_seen.ok_or(rusqlite::Error::InvalidQuery)?;
+    let traffic_json = projected_traffic;
+    let last_traffic_seen_map = traffic_last_seen;
     let sql = "WITH client_page AS (
              SELECT d.id AS device_id,
                     COALESCE(SUM(t.upload_bytes), 0) AS upload_bytes,

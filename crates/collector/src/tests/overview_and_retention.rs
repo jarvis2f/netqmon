@@ -1229,7 +1229,6 @@ async fn put_retention_concurrent_short_long_ordering_and_traffic_failure_retry(
             let queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
             queries.backend.test_sessions_retained_from_ms().unwrap()
         };
-        let cache_gen_before = state.summary_pages.generation();
 
         {
             let mut queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
@@ -1265,7 +1264,6 @@ async fn put_retention_concurrent_short_long_ordering_and_traffic_failure_retry(
         let fail_json: serde_json::Value = serde_json::from_slice(&fail_bytes).unwrap();
         assert_eq!(fail_json["error"]["code"], "retention_apply_failed");
 
-        assert!(state.summary_pages.generation() > cache_gen_before);
         let (get_after_fail_status, get_after_fail) =
             get_internal_json(&int_router, "/internal/settings/retention").await;
         assert_eq!(get_after_fail_status, StatusCode::OK);
@@ -1417,7 +1415,6 @@ async fn put_retention_post_commit_faults_preserve_sqlite_and_retry_in_same_proc
             let queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
             queries.backend.test_sessions_retained_from_ms().unwrap()
         };
-        let cache_gen_before = state.summary_pages.generation();
 
         let blocker = {
             let mut queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
@@ -1468,7 +1465,6 @@ async fn put_retention_post_commit_faults_preserve_sqlite_and_retry_in_same_proc
         );
         let fail_bytes = to_bytes(fail_resp.into_body(), 16 * 1024).await.unwrap();
         let fail_json: serde_json::Value = serde_json::from_slice(&fail_bytes).unwrap();
-        assert!(state.summary_pages.generation() > cache_gen_before);
         {
             let queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
             assert!(queries.backend.test_has_projection());
@@ -1718,7 +1714,6 @@ async fn put_retention_cancellation_preserves_order_rollback_cache_and_periodic_
             let queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
             queries.backend.test_sessions_retained_from_ms().unwrap()
         };
-        let cache_gen_before = state.summary_pages.generation();
 
         let blocker = {
             let queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
@@ -1804,7 +1799,6 @@ async fn put_retention_cancellation_preserves_order_rollback_cache_and_periodic_
         let _ = maint_handle.await;
         std::fs::remove_dir(&blocker).unwrap();
 
-        assert!(state.summary_pages.generation() > cache_gen_before);
         let (get_status, get_body) =
             get_internal_json(&int_router, "/internal/settings/retention").await;
         assert_eq!(get_status, StatusCode::OK);

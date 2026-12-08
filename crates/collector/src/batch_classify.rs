@@ -208,8 +208,8 @@ pub(crate) fn classify_resolved_batch(
     recent_dns_domains: &[Option<String>],
     mut classification_cache: Option<&mut ClassificationCache>,
 ) -> Result<Vec<FlowAttribution>, TelemetryIngestError> {
-    // Requires classifierd protocol v2 with `domain_only` support (paired release
-    // with netqmon-cloud; no runtime downgrade). Calls `classify_many` /
+    // Requires classifierd with `classify_batch_v2` (`domain_only`) capability
+    // (paired release with netqmon-cloud; no runtime downgrade). Calls `classify_many` /
     // `classify_requests`, which chunk batches exceeding 1024 entries into
     // 1024-entry IPC requests to match classifierd's `MAX_BATCH_ENTRIES`.
     let flow_count = batch.flows.len();

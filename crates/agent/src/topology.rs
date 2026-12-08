@@ -67,9 +67,7 @@ impl FromStr for SegmentRole {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[allow(dead_code)]
 pub enum SegmentSource {
-    Inference,
     InterfaceAddress,
     KernelRoute,
     OpenWrt,
@@ -79,7 +77,6 @@ pub enum SegmentSource {
 impl fmt::Display for SegmentSource {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Self::Inference => "inference",
             Self::InterfaceAddress => "interface",
             Self::KernelRoute => "kernel-route",
             Self::OpenWrt => "openwrt",
@@ -276,7 +273,7 @@ pub struct TopologyContext {
 }
 
 impl TopologyContext {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn add_interface_address(
         &mut self,
         address: IpAddr,

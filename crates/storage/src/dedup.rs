@@ -121,6 +121,7 @@ impl DedupState {
     /// rule that rejects all future submissions for this gateway/boot and
     /// ensure no previously admitted submission can still reach `observe`.
     /// Apply that rule after restart, before using a reclaimed checkpoint.
+    #[cfg(test)]
     pub fn reclaim_expired_boots(
         &mut self,
         mut retries_expired: impl FnMut(&str, &str) -> bool,

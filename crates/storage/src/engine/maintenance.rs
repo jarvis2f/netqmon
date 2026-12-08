@@ -573,14 +573,9 @@ impl TrafficEngine {
             .compact_with(|bytes| reservation.reserve(bytes))
     }
 
-    /// Merges the multi-part / COW-delta session partitions of one hour.
-    ///
-    /// # Errors
-    ///
-    /// Returns `WouldBlock` while a generation is pinned, or an archive error.
-    /// Merge bounded contribution-archive partitions. This archive is read by
-    /// insight and rollup queries; leaving it at one part per ingest hour makes
-    /// every query reopen hundreds of Parquet files.
+    /// Merge bounded contribution-archive partitions. This archive is read
+    /// during late reattribution and session reclassification; leaving it at
+    /// one part per ingest hour makes lookups reopen hundreds of Parquet files.
     ///
     /// # Errors
     ///
@@ -589,6 +584,11 @@ impl TrafficEngine {
         self.contrib_archive.compact()
     }
 
+    /// Merges the multi-part / COW-delta session partitions of one hour.
+    ///
+    /// # Errors
+    ///
+    /// Returns `WouldBlock` while a generation is pinned, or an archive error.
     pub fn compact_sessions(&mut self) -> io::Result<bool> {
         let changed = match &self.session_archive {
             Some(archive) => archive.compact(),

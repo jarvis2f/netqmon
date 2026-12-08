@@ -383,7 +383,7 @@ pub(crate) struct LoadReport {
 }
 
 /// Pin the newest final manifest and report parts unreferenced by any retained generation.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn load_current(dir: &Path) -> io::Result<LoadReport> {
     load_current_inner(dir, None)
 }
@@ -458,7 +458,7 @@ fn load_current_inner(
 
 /// Use generation 1 for the initial snapshot and compare-and-swap subsequent generations.
 /// Retrying the identical current manifest is safe after an ambiguous commit.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn commit(dir: &Path, manifest: &Manifest) -> io::Result<()> {
     commit_inner(dir, manifest, false, None)
 }
@@ -469,11 +469,6 @@ pub(crate) fn commit_cached(
     cache: &Mutex<VerifiedPartCache>,
 ) -> io::Result<()> {
     commit_inner(dir, manifest, false, Some(cache))
-}
-
-#[allow(dead_code)]
-pub(crate) fn commit_unpinned(dir: &Path, manifest: &Manifest) -> io::Result<()> {
-    commit_inner(dir, manifest, true, None)
 }
 
 pub(crate) fn commit_unpinned_cached(

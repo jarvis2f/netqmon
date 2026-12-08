@@ -533,6 +533,7 @@ impl ContribArchive {
         Ok(manifest)
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_retention(
         &self,
         expected_generation: Option<u64>,
@@ -701,6 +702,7 @@ impl ContribArchive {
 
     /// Pulls back all cold contributions for `session_id` (filtered by `retained_from_ms` and
     /// optional `min_minute_ms`) using `.cidx` lookup and exact `session_id` filtering.
+    #[cfg(test)]
     pub(crate) fn pull_session_contributions(
         &self,
         session_id: &str,

@@ -16,7 +16,7 @@ netqmon-agent [OPTIONS] [COMMAND]
 
 | Option | Short | Description | Example |
 | :--- | :---: | :--- | :--- |
-| `--config <PATH>` | `-c` | Path to the TOML configuration file. Falls back to `NETQMON_CONFIG` if unset. | `-c /etc/netqmon/agent.toml` |
+| `--config <PATH>` | *(none)* | Path to the TOML configuration file. Falls back to `NETQMON_CONFIG` if unset. | `--config /etc/netqmon/agent.toml` |
 | `--interface <NAME>` | `-i` | Capture network interface name. **Can be specified multiple times** to attach to multiple interfaces (defaults to `br-lan`). | `-i br-lan -i eth1` |
 | `--help` | `-h` | Print help information. | `-h` |
 | `--version` | `-V` | Print current agent version. | `-V` |
@@ -181,9 +181,9 @@ limits use the managed LAN egress. A locally redirected proxy flow can bypass
 the WAN queue and is reported as partial when detected. Distinct physical WAN queues still require a
 shared aggregation mechanism and remain unsupported for aggregate shaping.
 
-### 2.4 `diagnostics` / `diag` (Runtime Diagnostics & Control)
+### 2.4 `diagnostics` (Runtime Diagnostics & Control)
 
-Connects to the running agent via its local Unix domain socket (default `/run/netqmon/agent.sock`) to inspect performance counters or adjust runtime collection.
+Connects to the running agent via its local Unix domain socket (default `/var/run/netqmon-agent.sock`) to inspect performance counters or adjust runtime collection.
 
 ```bash
 # Print a human-readable summary of runtime diagnostics
@@ -227,7 +227,6 @@ batch_interval_ms = 1000      # Interval for uploading telemetry batches to Cont
 max_flows = 65536             # Maximum tracked concurrent flows in BPF map
 
 # Buffering and retry
-retry_buffer_seconds = 60                   # Maximum buffer duration during network disconnection
 telemetry_retry_buffer_bytes = 8388608      # Maximum memory for retry buffer (bytes, default 8MB)
 
 # Idle connection timeouts
@@ -250,7 +249,7 @@ diagnostics_enabled = false
 backend = "auto"              # TC attachment backend: "auto", "tcx", or "netlink"
 tc_priority = 49152           # Classic TC filter priority
 tc_handle = 1313946881        # Classic TC filter handle (0x4e514d01)
-tcx_order = "first"           # TCX link ordering: "first" or "last"
+tcx_order = "last"            # TCX link ordering: "first" or "last" (default: "last")
 ```
 
 ---
@@ -272,7 +271,7 @@ Every configuration option can be overridden via environment variables:
 | `NETQMON_MAX_FLOWS` | `max_flows` | `65536` |
 | `NETQMON_SAMPLE_ENABLED` | `sample_enabled` | `true` |
 | `NETQMON_LOG_LEVEL` | `log_level` | `info` |
-| `NETQMON_SOCKET_PATH` | *(Diagnostics socket)* | `/run/netqmon/agent.sock` |
+| `NETQMON_SOCKET_PATH` | *(Diagnostics socket)* | `/var/run/netqmon-agent.sock` |
 
 ---
 

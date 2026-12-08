@@ -112,16 +112,14 @@ fn trim_allocator() {
     }
 }
 
-/// Fix the glibc thresholds that otherwise let RSS track the allocator
-/// high-water mark instead of live data.
+/// Fix glibc allocator thresholds for C FFI allocations (such as bundled
+/// `libsqlite3` and `libndpi`).
 ///
-/// The controller repeatedly allocates and frees multi-megabyte buffers
-/// (checkpoint JSON, Parquet row groups, archive compaction). glibc adapts by
-/// raising its mmap threshold up to 32 MiB and serving those sizes from
-/// per-thread arenas, so freed pages stay resident indefinitely. Pinning the
-/// mmap threshold to the default 128 KiB, lowering the trim threshold and
-/// capping arena count keeps transient buffers out of the arenas and returns
-/// them on free. Must run before the worker threads start allocating.
+/// Rust allocations use the global `MiMalloc` allocator (configured via
+/// `MIMALLOC_*` in the container entrypoint); glibc still serves C library
+/// buffers. Pinning the mmap threshold to 128 KiB, lowering the trim threshold
+/// and capping arena count keeps transient C buffers from lingering in arenas.
+/// Must run before worker threads start allocating.
 ///
 /// Set `NETQMON_DISABLE_ALLOCATOR_TUNING=1` to keep the platform defaults.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -259,14 +257,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_millis(25);
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
 pub(crate) fn dns_prune_batch_rows() -> usize {
-    let parse = |name: &str| {
-        std::env::var(name)
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|value| *value > 0)
-    };
-    parse("NETQMON_DNS_PRUNE_BATCH_ROWS")
-        .or_else(|| parse("NETQMON_SQLITE_RETENTION_BATCH_ROWS"))
+    std::env::var("NETQMON_DNS_PRUNE_BATCH_ROWS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
         .unwrap_or(2_000)
 }
 
@@ -761,7 +755,6 @@ struct CollectorState {
     traffic_queries: Option<Arc<Mutex<query_api::store::StoreQueries>>>,
     query_classifier: ClassifierHandle,
     query_geo: Arc<RwLock<Arc<dyn GeoProvider>>>,
-    summary_pages: query_api::summary_cache::SummaryPageCache,
     last_compaction_ms: Arc<std::sync::atomic::AtomicU64>,
     icon_service: Arc<IconService>,
     sampling: Arc<dpi::SamplingService>,
@@ -922,8 +915,6 @@ impl CollectorState {
         let callback_processing = Arc::clone(&processing);
         let weak = Arc::downgrade(&inner);
         let callback_policy_hub = policy_hub.clone();
-        let summary_pages = query_api::summary_cache::SummaryPageCache::new();
-        let callback_summary_pages = summary_pages.clone();
         let sampling = Arc::new(dpi::SamplingService::new(
             !cfg!(test) && flow_sample_matching_enabled,
             dpi::default_engine(),
@@ -933,8 +924,7 @@ impl CollectorState {
                     let processing_guard = callback_processing
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let result =
-                        process_sample(&inner, &cached, &processing_guard, &callback_summary_pages);
+                    let result = process_sample(&inner, &cached, &processing_guard);
                     if result.as_ref().is_ok_and(Vec::is_empty) {
                         inner
                             .lock()
@@ -966,7 +956,6 @@ impl CollectorState {
             traffic_queries: None,
             query_classifier,
             query_geo,
-            summary_pages,
             last_compaction_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             icon_service: Arc::new(IconService::new(icon_cache_config)),
             sampling,
@@ -1296,7 +1285,6 @@ impl CollectorState {
                 Ok(BatchDisposition::Duplicate)
             }
             PersistDisposition::Accepted => {
-                self.summary_pages.invalidate();
                 inner
                     .policy_flow_contexts
                     .observe(batch, std::time::Instant::now());
@@ -1335,7 +1323,7 @@ impl CollectorState {
         if matches!(&result, Ok(BatchDisposition::Accepted)) {
             drop(inner);
             for sample in ready_samples {
-                match process_sample(&self.inner, &sample, &processing_guard, &self.summary_pages) {
+                match process_sample(&self.inner, &sample, &processing_guard) {
                     Ok(mut decisions) => late_sample_decisions.append(&mut decisions),
                     Err(error) => {
                         tracing::warn!(%error, "deferred sample classification update failed");
@@ -1459,7 +1447,6 @@ impl CollectorState {
                     },
                     policy.flow_sessions_days,
                 );
-            self.summary_pages.invalidate();
             apply_res.map_err(StorageError::Traffic)?;
             let due = self
                 .last_compaction_ms
@@ -1592,7 +1579,6 @@ impl CollectorState {
         if kind == MaintenanceKind::Retention {
             let policy = inner.storage.load_retention_policy()?;
             inner.storage.run_retention(now, policy)?;
-            self.summary_pages.invalidate();
         } else {
             inner.storage.roll_up_hour_and_day(now)?;
         }

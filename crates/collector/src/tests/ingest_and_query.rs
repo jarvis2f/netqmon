@@ -1543,7 +1543,7 @@ async fn summary_page_cache_is_invalidated_after_accepted_file_ingest() {
 }
 
 #[tokio::test]
-async fn late_dpi_domain_reclassification_invalidates_cached_summary_pages() {
+async fn late_dpi_domain_reclassification_updates_domain_query_results() {
     let state = query_state();
     let router = internal_router(state.clone());
     let request = || {
@@ -1555,7 +1555,6 @@ async fn late_dpi_domain_reclassification_invalidates_cached_summary_pages() {
     let before = parse_json(router.clone().oneshot(request()).await.unwrap()).await;
     let previous_domain = before["data"][0]["domain"].as_str().unwrap();
     assert_ne!(previous_domain, "www.youtube.com");
-    let generation = state.summary_pages.generation();
     let gateway_id: String = state
         .lock()
         .storage
@@ -1586,9 +1585,8 @@ async fn late_dpi_domain_reclassification_invalidates_cached_summary_pages() {
         }),
     );
     let processing = state.processing.lock().unwrap();
-    process_sample(&state.inner, &sample, &processing, &state.summary_pages).unwrap();
+    process_sample(&state.inner, &sample, &processing).unwrap();
     drop(processing);
-    assert_eq!(state.summary_pages.generation(), generation + 1);
 
     let after = parse_json(router.oneshot(request()).await.unwrap()).await;
     assert_eq!(after["pagination"]["total"], 1);

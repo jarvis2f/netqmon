@@ -14,9 +14,9 @@ var zh = {
   "Maximum flows": "最大连接流数",
   "Maximum concurrent tracked network flows.":
     "可同时跟踪的最大网络连接流数量。",
-  "Retry buffer (seconds)": "重试缓冲（秒）",
-  "Bounded in-memory retry queue window while the Controller is unavailable.":
-    "Controller 不可用时内存重试队列保留窗口。",
+  "Retry buffer (bytes)": "重试缓冲（字节）",
+  "Maximum encoded telemetry bytes retained while the Controller is unavailable; oldest batches are dropped first.":
+    "Controller 不可用时保留的已编码遥测最大字节数；超出时优先丢弃最早批次。",
   "TCP idle timeout (seconds)": "TCP 空闲超时（秒）",
   "Idle timeout before completing TCP flows.":
     "TCP 连接流完成前的空闲超时时间。",
@@ -69,8 +69,8 @@ var zh = {
   "Update channel": "更新渠道",
   Stable: "稳定版",
   Beta: "测试版",
-  "Beta is reserved until beta release manifests are published.":
-    "Beta 渠道保留，直到发布 beta release manifest。",
+  "Select the release channel used when checking for Agent updates.":
+    "选择检查代理更新时使用的发布渠道。",
 };
 
 function isZh() {
@@ -129,14 +129,6 @@ return view.extend({
       t("Maximum flows"),
       t("Maximum concurrent tracked network flows."),
       65536,
-      1,
-    );
-    numberOption(
-      s,
-      "retry_buffer_seconds",
-      t("Retry buffer (seconds)"),
-      t("Legacy retry window retained for configuration compatibility."),
-      60,
       1,
     );
     numberOption(
@@ -297,7 +289,7 @@ return view.extend({
     o.default = "stable";
     o.rmempty = false;
     o.description = t(
-      "Beta is reserved until beta release manifests are published.",
+      "Select the release channel used when checking for Agent updates.",
     );
 
     return m.render();

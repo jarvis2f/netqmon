@@ -350,7 +350,6 @@ fn control_plane_tables_still_owned_by_sqlite() {
 #[test]
 fn dns_retention_slice_does_not_repeat_traffic_maintenance() {
     let (_dir, state, gateway) = setup();
-    let cache_generation = state.summary_pages.generation();
     {
         let inner = state.lock();
         inner
@@ -370,7 +369,6 @@ fn dns_retention_slice_does_not_repeat_traffic_maintenance() {
     let complete = batch.progress == crate::DnsPruneProgress::Complete;
     assert_eq!(deleted, 1);
     assert!(complete);
-    assert_eq!(state.summary_pages.generation(), cache_generation);
     let count: i64 = state
         .lock()
         .storage

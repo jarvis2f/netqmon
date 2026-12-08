@@ -68,7 +68,7 @@ pub struct TableImport {
     pub table: &'static str,
     /// Number of rows read from the source table.
     pub source_rows: u64,
-    /// Number of rows written to the target (`INSERT OR IGNORE` returned one change).
+    /// Number of rows written to the target.
     pub inserted: u64,
     /// Rows ignored because an equivalent row already existed in the target.
     pub skipped_existing: u64,

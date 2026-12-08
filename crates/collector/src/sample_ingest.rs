@@ -329,7 +329,6 @@ pub(crate) fn process_sample(
     shared: &Arc<Mutex<CollectorInner>>,
     cached: &dpi::CachedResult,
     processing_guard: &MutexGuard<'_, ClassificationWriter>,
-    summary_pages: &query_api::summary_cache::SummaryPageCache,
 ) -> Result<Vec<(TelemetryBatch, FlowAttribution)>, StorageError> {
     let batch = sample_batch(cached);
     let (mut work, domains, recent_dns_domains) = {
@@ -376,7 +375,6 @@ pub(crate) fn process_sample(
     match classified {
         Ok(attributions) => {
             let decisions = commit_sample_result(&mut inner, cached, &batch, &attributions)?;
-            summary_pages.invalidate();
             Ok(decisions)
         }
         Err(TelemetryIngestError::ClassifierUnavailable(error)) => {

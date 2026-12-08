@@ -9,8 +9,7 @@ pub mod model;
 pub(crate) use capture::query_capture_insights_with_received_at as detect_capture_clickhouse;
 pub(crate) use clickhouse::detect as detect_clickhouse;
 pub use model::{
-    AffectedClient, Insight, InsightCategory, InsightSeverity, InsightWindow, format_mac, to_i64,
-    to_u64,
+    AffectedClient, Insight, InsightSeverity, InsightWindow, format_mac, to_i64, to_u64,
 };
 
 const DEFAULT_HIGH_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024;

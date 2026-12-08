@@ -1,7 +1,7 @@
 # NetQmon Controller 配置与端口说明
 
 NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 Docker 容器部署。它整合了以下两个核心运行时进程：
-* **`netqmon-collector`**：高性能遥测数据接收与查询引擎（支持 SQLite 与 ClickHouse 存储、nDPI 深度报文解析、GeoIP 与 MAC 厂商解析），并内置 UI 监听器直接托管静态 `controller-ui` Web 控制台、Cookie 会话鉴权与 `/api/*` 接口。
+* **`netqmon-collector`**：高性能遥测数据接收与查询引擎（支持 `local` 本地 SQLite 控制面 + Journal/Parquet 流量存储以及可选 ClickHouse 后端、nDPI 深度报文解析、GeoIP 与 MAC 厂商解析），并内置 UI 监听器直接托管静态 `controller-ui` Web 控制台、Cookie 会话鉴权与 `/api/*` 接口。
 * **`netqmon-classifier-manager`**：分类守护进程与组件热更新管理器。
 
 ---

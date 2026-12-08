@@ -15,7 +15,6 @@ COLLECTOR_BIN="${NETQMON_COLLECTOR_BIN:-}"
 LOADGEN_BIN="${NETQMON_LOADGEN_BIN:-}"
 CLASSIFIER_MGR_BIN="${NETQMON_CLASSIFIER_MANAGER_BIN:-}"
 MOCK_CLASSIFIER_BIN="${NETQMON_MOCK_CLASSIFIER_BIN:-}"
-UI_SERVER_JS="${NETQMON_UI_SERVER_JS:-}"
 USE_MOCK_CLASSIFIER=0
 PUBLIC_ADDR="${NETQMON_BENCH_PUBLIC_ADDR:-127.0.0.1:18090}"
 INTERNAL_ADDR="${NETQMON_BENCH_INTERNAL_ADDR:-127.0.0.1:18091}"
@@ -42,7 +41,6 @@ Options:
   --classifier-mgr-bin PATH Path to netqmon-classifier-manager binary
   --mock-classifier-bin PATH Path to mock-classifierd binary (requires --use-mock-classifier)
   --use-mock-classifier     Use mock-classifierd instead of netqmon-classifier-manager
-  --ui-server-js PATH       Path to controller-ui server.js (optional)
   --dpi-enabled true|false  NETQMON_DPI_ENABLED value (default: false)
   --sample-interval SEC     Metrics polling interval (default: 0.2)
   -h, --help                Show help
@@ -64,7 +62,6 @@ while [[ $# -gt 0 ]]; do
     --classifier-mgr-bin) CLASSIFIER_MGR_BIN="$2"; shift 2 ;;
     --mock-classifier-bin) MOCK_CLASSIFIER_BIN="$2"; shift 2 ;;
     --use-mock-classifier) USE_MOCK_CLASSIFIER=1; shift ;;
-    --ui-server-js) UI_SERVER_JS="$2"; shift 2 ;;
     --dpi-enabled) DPI_ENABLED="$2"; shift 2 ;;
     --sample-interval) SAMPLE_INTERVAL="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -120,11 +117,6 @@ CLASSIFIER_MGR_BIN=$(resolve_bin "${CLASSIFIER_MGR_BIN}" "netqmon-classifier-man
 if [[ -z "${MOCK_CLASSIFIER_BIN}" && -x "${TARGET_ROOT}/release/examples/mock-classifierd" ]]; then
   MOCK_CLASSIFIER_BIN="${TARGET_ROOT}/release/examples/mock-classifierd"
 fi
-if [[ -z "${UI_SERVER_JS}" && -f "${REPO_ROOT}/apps/controller-ui/.next/standalone/apps/controller-ui/server.js" ]]; then
-  UI_SERVER_JS="${REPO_ROOT}/apps/controller-ui/.next/standalone/apps/controller-ui/server.js"
-elif [[ -z "${UI_SERVER_JS}" && -f "/app/apps/controller-ui/server.js" ]]; then
-  UI_SERVER_JS="/app/apps/controller-ui/server.js"
-fi
 
 if [[ -z "${COLLECTOR_BIN}" || ! -x "${COLLECTOR_BIN}" ]]; then
   echo "ERROR: netqmon-collector binary not found (set --collector-bin or CARGO_TARGET_DIR)" >&2
@@ -177,7 +169,6 @@ fi
   echo "storage_backend=local"
   echo "traffic_storage_root=${DATA_DIR}/netqmon.db.traffic"
   echo "use_mock_classifier=${USE_MOCK_CLASSIFIER}"
-  echo "ui_server_js=${UI_SERVER_JS:-none}"
   free -m || true
   df -h "${OUTPUT_DIR}" "${DATA_DIR}" || true
 } >> "${OUTPUT_DIR}/preflight.txt"
@@ -235,11 +226,10 @@ COLLECTOR_BIN="$8"
 USE_MOCK_CLASSIFIER="$9"
 CLASSIFIER_MGR_BIN="${10}"
 MOCK_CLASSIFIER_BIN="${11}"
-UI_SERVER_JS="${12}"
-PUBLIC_ADDR="${13}"
-INTERNAL_ADDR="${14}"
-ENROLLMENT_TOKEN="${15}"
-DPI_ENABLED="${16}"
+PUBLIC_ADDR="${12}"
+INTERNAL_ADDR="${13}"
+ENROLLMENT_TOKEN="${14}"
+DPI_ENABLED="${15}"
 
 rel_cg=$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup)
 echo "/sys/fs/cgroup${rel_cg}" > "${CGROUP_FILE}"
@@ -272,6 +262,7 @@ else
   p=$!; child_pids+=("$p"); echo "$p" >> "${PIDS_FILE}"
 fi
 
+NETQMON_UI_ADDR=off \
 NETQMON_STORAGE_BACKEND=local \
 NETQMON_TRAFFIC_DATA_DIR="${DATA_DIR}/netqmon.db.traffic" \
 NETQMON_COLLECTOR_PUBLIC_ADDR="${PUBLIC_ADDR}" \
@@ -284,14 +275,6 @@ NETQMON_LICENSE_STATE_PATH="${DATA_DIR}/license.json" \
 NETQMON_DPI_ENABLED="${DPI_ENABLED}" \
   "${COLLECTOR_BIN}" > "${OUTPUT_DIR}/collector.log" 2>&1 &
 p=$!; child_pids+=("$p"); echo "$p" >> "${PIDS_FILE}"
-
-if [[ -n "${UI_SERVER_JS}" && -f "${UI_SERVER_JS}" ]] && command -v node >/dev/null 2>&1; then
-  PORT="${NETQMON_UI_PORT:-13000}" \
-  HOSTNAME="127.0.0.1" \
-  NETQMON_COLLECTOR_INTERNAL_URL="http://${INTERNAL_ADDR}" \
-    node "${UI_SERVER_JS}" > "${OUTPUT_DIR}/controller-ui.log" 2>&1 &
-  p=$!; child_pids+=("$p"); echo "$p" >> "${PIDS_FILE}"
-fi
 
 while [[ ! -f "${STOP_CTRL_FILE}" ]]; do
   sleep 0.2
@@ -309,7 +292,7 @@ systemd-run \
   -- bash "${SCOPE_RUNNER}" \
     "${DATA_DIR}" "${OUTPUT_DIR}" "${RUN_TMP}" "${PIDS_FILE}" "${CGROUP_FILE}" "${STOP_CTRL_FILE}" \
     "${CLASSIFIER_SOCK}" "${COLLECTOR_BIN}" "${USE_MOCK_CLASSIFIER}" "${CLASSIFIER_MGR_BIN}" \
-    "${MOCK_CLASSIFIER_BIN}" "${UI_SERVER_JS}" "${PUBLIC_ADDR}" "${INTERNAL_ADDR}" \
+    "${MOCK_CLASSIFIER_BIN}" "${PUBLIC_ADDR}" "${INTERNAL_ADDR}" \
     "${ENROLLMENT_TOKEN}" "${DPI_ENABLED}" &
 SCOPE_PID=$!
 

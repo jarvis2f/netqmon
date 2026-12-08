@@ -16,27 +16,19 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 pub mod control_plane_import;
 pub mod insight_minutes;
 
-#[allow(dead_code)]
 mod aggregate;
 mod archive;
-#[allow(dead_code)]
 mod cold;
-#[allow(dead_code)]
 mod dedup;
-#[allow(dead_code)]
 mod dictionary;
 pub mod engine;
-#[allow(dead_code)]
 mod fact;
-#[allow(dead_code)]
 mod ingest;
-#[allow(dead_code)]
 mod journal;
 mod manifest;
 mod page_cache;
 pub mod query;
 mod seal;
-#[allow(dead_code)]
 mod store;
 
 mod sqlite;
@@ -360,25 +352,6 @@ impl Default for RetentionPolicy {
     }
 }
 
-/// Limits work per SQLite retention invocation. Transaction time is a target:
-/// an individual SQLite statement or trigger cannot be preempted safely here.
-#[derive(Clone, Copy, Debug)]
-pub struct RetentionBudget {
-    pub max_rows_per_batch: usize,
-    pub transaction_target: Duration,
-    pub total_budget: Duration,
-}
-
-impl Default for RetentionBudget {
-    fn default() -> Self {
-        Self {
-            max_rows_per_batch: 500,
-            transaction_target: Duration::from_millis(100),
-            total_budget: Duration::from_secs(5),
-        }
-    }
-}
-
 /// ClickHouse storage and HTTP client.
 pub mod clickhouse;
 pub use clickhouse::{ClickHouseClient, ClickHouseConfig, ClickHouseStorage, from_hex, to_hex};
@@ -434,7 +407,7 @@ pub trait StorageBackend {
     ///
     /// Returns an error when backend cannot execute or decode the query.
     fn gateway(&self) -> StorageResult<Option<GatewayRecord>>;
-    /// Creates the v1 Gateway if none is enrolled.
+    /// Creates the Gateway if none is enrolled.
     ///
     /// # Errors
     ///
@@ -693,23 +666,6 @@ impl Storage {
         gateway: &str,
         flow: &FlowDelta,
         attribution: &FlowAttribution,
-    ) -> StorageResult<()> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-            });
-        self.reclassify_flow_at(gateway, flow, attribution, now)
-    }
-
-    /// Applies late classification using collector receipt time for the bounded
-    /// correction window, independently of device packet timestamps.
-    pub fn reclassify_flow_at(
-        &mut self,
-        gateway: &str,
-        flow: &FlowDelta,
-        attribution: &FlowAttribution,
-        _received_at_ms: u64,
     ) -> StorageResult<()> {
         match self {
             Self::ClickHouse(storage) => storage.reclassify_flow(gateway, flow, attribution),

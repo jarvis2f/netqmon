@@ -972,8 +972,7 @@ impl TrafficEngine {
         if window.from_ms >= window.to_ms {
             return Ok((0, ColdUniqueCountStats::default()));
         }
-        let hot_count = count_sessions(window, projection.sessions.values().map(|s| &s.fact))
-            .map_err(io::Error::other)?;
+        let hot_count = count_sessions(window, projection.sessions.values().map(|s| &s.fact))?;
         let Some(archive) = &self.session_archive else {
             return Ok((hot_count, ColdUniqueCountStats::default()));
         };
@@ -1121,11 +1120,11 @@ impl TrafficEngine {
 
     /// Return deduplicated visible traffic-bearing session groups within
     /// `[window.from_ms, window.to_ms)` (clipped by `sessions_retained_from_ms`)
-    /// from in-memory hot sessions and the bounded cold recognition summary.
+    /// from in-memory hot sessions and the cold session archive.
     ///
     /// # Errors
     ///
-    /// Returns an error if recovery is required or cold coverage is incomplete.
+    /// Returns an error if recovery is required or scan coverage is incomplete.
     pub fn recognition_session_groups(
         &self,
         window: TimeWindow,
@@ -1140,8 +1139,8 @@ impl TrafficEngine {
         Ok(summary.groups)
     }
 
-    /// Summarize the fully covered portion of the requested recognition
-    /// window. Excluded timestamps may have lost cold entries to capacity.
+    /// Summarize the visible portion of the requested recognition window
+    /// across hot sessions and the cold session archive.
     ///
     /// # Errors
     /// Returns an error if recovery is required.
@@ -1585,22 +1584,6 @@ impl TrafficEngine {
         self.app_client_rebuilds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(entries)
-    }
-
-    /// Aggregate application organizations while visiting hot traffic-bearing
-    /// sessions for additional query-side statistics.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if recovery is required or the visitor returns an error.
-    pub fn application_organizations_with<E: From<io::Error>>(
-        &self,
-        mut visit: impl FnMut(&FlowSessionFact) -> Result<(), E>,
-    ) -> Result<HashMap<ApplicationId, OrganizationId>, E> {
-        for fact in self.sessions()? {
-            visit(fact)?;
-        }
-        self.application_organizations().map_err(E::from)
     }
 
     /// Aggregate unique traffic-bearing session counts, exact `last_seen_at_ms`,

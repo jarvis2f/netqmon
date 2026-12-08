@@ -218,11 +218,15 @@ pub(crate) struct SessionScanQuery {
     pub from_ms: i64,
     pub to_ms: i64,
     pub gateway_id: Option<u64>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub ascending: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub offset: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub limit: usize,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) struct SessionScanResult {
     pub rows: Vec<ColdSessionRow>,
@@ -1320,6 +1324,7 @@ impl SessionArchive {
 
     /// O(log N) point lookup by `session_id` via `.sidx` Bloom filter + binary search
     /// + single row-group / single-row Parquet decode.
+    #[cfg(test)]
     pub(crate) fn lookup_session(&self, session_id: &str) -> io::Result<Option<ColdSessionRow>> {
         self.lookup_session_for_gateway(session_id, None)
     }
@@ -1429,6 +1434,7 @@ impl SessionArchive {
 
     /// Scans sessions in `[from_ms, to_ms)` using Parquet row-group `last_seen_at_ms` Min/Max
     /// statistics pruning, deduplicating across COW parts, and sorting/paginating deterministically.
+    #[cfg(test)]
     pub(crate) fn scan_sessions(&self, query: SessionScanQuery) -> io::Result<SessionScanResult> {
         let Some(snapshot) = self.store.pin_for_query()? else {
             return Ok(SessionScanResult {
@@ -1546,6 +1552,7 @@ impl SessionArchive {
         Ok(stats)
     }
 
+    #[cfg(test)]
     pub(crate) fn scan_in_snapshot(
         dir: &Path,
         store: &ColdManifestStore<SessionArchiveState>,

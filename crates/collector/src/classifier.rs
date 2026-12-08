@@ -270,17 +270,7 @@ impl ClassifierHandle {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn classify(
-        &self,
-        input: &ClassificationInput<'_>,
-    ) -> Result<ClassificationResult, String> {
-        self.classify_many(std::slice::from_ref(input))
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| Err("classifier returned an empty result".to_owned()))
-    }
-
+    #[cfg(test)]
     pub fn classify_many(
         &self,
         inputs: &[ClassificationInput<'_>],
@@ -413,35 +403,6 @@ impl ClassifierHandle {
     pub(crate) fn match_samples_batch_call_count(&self) -> usize {
         self.test_match_samples_batch_calls
             .load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    #[allow(dead_code)]
-    pub fn classify_domain(&self, domain: &str) -> Result<ClassificationResult, String> {
-        #[cfg(test)]
-        if self.test_mode {
-            return Ok(fixture_classification(&ClassificationInput {
-                domain: Some(domain),
-                remote_ip: "0.0.0.0".parse().unwrap(),
-                remote_asn: None,
-                remote_port: 0,
-                protocol: 0,
-                dpi: None,
-                signatures: Vec::new(),
-            }));
-        }
-        self.classify_request(ClassificationRequest {
-            entry_id: "collector-domain".to_owned(),
-            domain_only: true,
-            domain: Some(domain.to_owned()),
-            remote_ip: None,
-            remote_asn: None,
-            remote_port: None,
-            protocol: None,
-            favicon_sha256: None,
-            dpi_evidence: None,
-            device_evidence: Vec::new(),
-            signature_evidence: Vec::new(),
-        })
     }
 
     pub fn health(&self) -> Result<(), String> {
@@ -853,12 +814,6 @@ impl ClassifierHandle {
         }
     }
 
-    #[allow(dead_code)]
-    #[allow(clippy::unused_self)]
-    pub fn ndpi_applications(&self) -> &HashMap<String, String> {
-        static EMPTY: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
-        EMPTY.get_or_init(HashMap::new)
-    }
     pub fn valid_icon_hostname_for_metadata(hostname: &str) -> bool {
         !hostname.is_empty()
             && hostname.len() <= 253
@@ -1471,8 +1426,8 @@ mod tests {
                             let resp = netqmon_classifier_client::ServerResponse::Handshake {
                                 request_id,
                                 handshake: netqmon_classifier_client::Handshake {
-                                    min_protocol_version: 2,
-                                    max_protocol_version: 2,
+                                    min_protocol_version: 1,
+                                    max_protocol_version: 1,
                                     capabilities: handshake.capabilities,
                                     max_frame_bytes: 4 * 1024 * 1024,
                                 },
