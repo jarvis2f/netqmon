@@ -193,6 +193,9 @@ impl PolicyReceiver {
                     #[cfg(feature = "qos-client-priority")]
                     priority_runtime,
                 ));
+                // Avoid blocking shutdown indefinitely on in-flight blocking tasks
+                // such as DNS resolution started during a cancelled WebSocket connect.
+                runtime.shutdown_background();
             })
             .expect("policy receiver thread must start");
         Self {
@@ -286,6 +289,7 @@ async fn run(
         let credential = credentials.borrow().clone();
         let Some(credential) = credential else {
             tokio::select! {
+                () = wait_for_shutdown(&shutdown) => break,
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {},
                 changed = credentials.changed() => if changed.is_err() { break; },
             }
@@ -339,6 +343,7 @@ async fn run(
                     }
                     let sleep_for = sleep_remaining.min(Duration::from_secs(1));
                     tokio::select! {
+                        () = wait_for_shutdown(&shutdown) => break 'retry_wait,
                         _ = tokio::time::sleep(sleep_for) => {},
                         changed = credentials.changed() => {
                             if changed.is_err() { return; }
@@ -415,12 +420,14 @@ async fn connect_and_run(
     let mut websocket_config = WebSocketConfig::default();
     websocket_config.max_message_size = Some(POLICY_MAX_FRAME_BYTES);
     websocket_config.max_frame_size = Some(POLICY_MAX_FRAME_BYTES);
-    let (mut socket, response) = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        connect_async_with_config(request, Some(websocket_config), false),
-    )
-    .await
-    .context("policy WebSocket connection timed out")??;
+    let connect = tokio::select! {
+        () = wait_for_shutdown(shutdown) => return Ok(()),
+        result = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            connect_async_with_config(request, Some(websocket_config), false),
+        ) => result,
+    };
+    let (mut socket, response) = connect.context("policy WebSocket connection timed out")??;
     stream_connected.store(true, Ordering::Release);
     #[cfg(feature = "qos-client-priority")]
     let priority_runtime_active = priority_runtime.is_some();
@@ -436,18 +443,23 @@ async fn connect_and_run(
         },
         "policy execution backend selected"
     );
-    send_frame(
+    let initial_health = health_frame_for_runtime(
+        config,
+        &credentials.gateway_id,
+        boot_id,
+        flow_bpf_ready.load(Ordering::Acquire),
+        priority_runtime_active,
+    );
+    if !send_frame_with_shutdown(
         &mut socket,
-        &health_frame_for_runtime(
-            config,
-            &credentials.gateway_id,
-            boot_id,
-            flow_bpf_ready.load(Ordering::Acquire),
-            priority_runtime_active,
-        ),
+        &initial_health,
         client_total_capability,
+        shutdown,
     )
-    .await?;
+    .await?
+    {
+        return Ok(());
+    }
 
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -462,18 +474,31 @@ async fn connect_and_run(
     loop {
         tokio::select! {
             changed = credentials_changed.changed() => {
+                if changed.is_err() && shutdown.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
                 if changed.is_err() || credentials_changed.borrow().as_ref().is_none_or(|next| next.gateway_id != credentials.gateway_id || next.agent_token != credentials.agent_token) {
                     return Err(anyhow!("enrollment credentials changed"));
                 }
             }
             _ = heartbeat.tick() => {
-                send_frame(&mut socket, &health_frame_for_runtime(
+                let frame = health_frame_for_runtime(
                     config,
                     &credentials.gateway_id,
                     boot_id,
                     flow_bpf_ready.load(Ordering::Acquire),
                     priority_runtime_active,
-                ), client_total_capability).await?;
+                );
+                if !send_frame_with_shutdown(
+                    &mut socket,
+                    &frame,
+                    client_total_capability,
+                    shutdown,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
             }
             _ = policy_tick.tick() => {
                 if let Some(acknowledgement) = reconcile_saved(
@@ -537,7 +562,16 @@ async fn connect_and_run(
                     }
                     if let Some(signature) = acknowledgement_signature(&acknowledgement) {
                         if last_reconcile_signature.as_ref() != Some(&signature) {
-                            send_frame(&mut socket, &acknowledgement, client_total_capability).await?;
+                            if !send_frame_with_shutdown(
+                                &mut socket,
+                                &acknowledgement,
+                                client_total_capability,
+                                shutdown,
+                            )
+                            .await?
+                            {
+                                return Ok(());
+                            }
                             last_reconcile_signature = Some(signature);
                         }
                     }
@@ -566,7 +600,16 @@ async fn connect_and_run(
                     flow_verdict_writer,
                 );
                 for metrics in metric_frames {
-                    send_frame(&mut socket, &metrics, client_total_capability).await?;
+                    if !send_frame_with_shutdown(
+                        &mut socket,
+                        &metrics,
+                        client_total_capability,
+                        shutdown,
+                    )
+                    .await?
+                    {
+                        return Ok(());
+                    }
                 }
             }
             _ = emergency_tick.tick() => {
@@ -591,9 +634,22 @@ async fn connect_and_run(
             message = socket.next() => {
                 let Some(message) = message else { return Err(anyhow!("policy WebSocket closed")); };
                 match message? {
-                    Message::Text(text) => handle_frame(&mut socket, text.as_bytes(), credentials, config, boot_id, policy_flows_enabled, flow_commands_enabled, flow_alias_cache, conntrack, topology, flow_verdict_writer, flow_bpf_ready, applied_flow_snapshot, &mut last_reconcile_signature, emergency_disable_applied, client_total_capability, #[cfg(feature = "qos-client-priority")] priority_runtime.as_ref()).await?,
-                    Message::Binary(bytes) => handle_frame(&mut socket, bytes.as_ref(), credentials, config, boot_id, policy_flows_enabled, flow_commands_enabled, flow_alias_cache, conntrack, topology, flow_verdict_writer, flow_bpf_ready, applied_flow_snapshot, &mut last_reconcile_signature, emergency_disable_applied, client_total_capability, #[cfg(feature = "qos-client-priority")] priority_runtime.as_ref()).await?,
-                    Message::Ping(payload) => socket.send(Message::Pong(payload)).await.context("reply to policy ping")?,
+                    Message::Text(text) => {
+                        handle_frame(&mut socket, text.as_bytes(), credentials, config, boot_id, policy_flows_enabled, flow_commands_enabled, flow_alias_cache, conntrack, topology, flow_verdict_writer, flow_bpf_ready, applied_flow_snapshot, &mut last_reconcile_signature, emergency_disable_applied, client_total_capability, shutdown, #[cfg(feature = "qos-client-priority")] priority_runtime.as_ref()).await?;
+                        if shutdown.load(Ordering::Relaxed) { return Ok(()); }
+                    }
+                    Message::Binary(bytes) => {
+                        handle_frame(&mut socket, bytes.as_ref(), credentials, config, boot_id, policy_flows_enabled, flow_commands_enabled, flow_alias_cache, conntrack, topology, flow_verdict_writer, flow_bpf_ready, applied_flow_snapshot, &mut last_reconcile_signature, emergency_disable_applied, client_total_capability, shutdown, #[cfg(feature = "qos-client-priority")] priority_runtime.as_ref()).await?;
+                        if shutdown.load(Ordering::Relaxed) { return Ok(()); }
+                    }
+                    Message::Ping(payload) => {
+                        tokio::select! {
+                            () = wait_for_shutdown(shutdown) => return Ok(()),
+                            result = socket.send(Message::Pong(payload)) => {
+                                result.context("reply to policy ping")?;
+                            }
+                        }
+                    }
                     Message::Pong(_) => {},
                     Message::Close(_) => return Err(anyhow!("Collector closed the policy WebSocket")),
                     _ => return Err(anyhow!("unsupported policy WebSocket frame")),
@@ -698,6 +754,7 @@ async fn handle_frame(
     last_reconcile_signature: &mut Option<String>,
     emergency_disable_applied: &AtomicBool,
     client_total_capability: Option<PolicyCapability>,
+    shutdown: &AtomicBool,
     #[cfg(feature = "qos-client-priority")] priority_runtime: Option<&Arc<Mutex<PriorityRuntime>>>,
 ) -> Result<()> {
     if std::path::Path::new(&config.policy_disabled_path).exists() {
@@ -849,7 +906,16 @@ async fn handle_frame(
                     aliases.clear();
                 }
             }
-            send_frame(socket, &acknowledgement, client_total_capability).await?;
+            if !send_frame_with_shutdown(
+                socket,
+                &acknowledgement,
+                client_total_capability,
+                shutdown,
+            )
+            .await?
+            {
+                return Ok(());
+            }
             *last_reconcile_signature = acknowledgement_signature(&acknowledgement);
         }
         command @ PolicyWireFrame::FlowCommand { .. } => {
@@ -867,7 +933,13 @@ async fn handle_frame(
                 #[cfg(feature = "qos-client-priority")]
                 priority_runtime,
             );
-            send_frame(socket, &acknowledgement, client_total_capability).await?;
+            let _ = send_frame_with_shutdown(
+                socket,
+                &acknowledgement,
+                client_total_capability,
+                shutdown,
+            )
+            .await?;
         }
         _ => return Err(anyhow!("Collector may only send policy_snapshot frames")),
     }
@@ -1944,6 +2016,18 @@ fn flow_command_policy_references_valid(
     })
 }
 
+async fn send_frame_with_shutdown(
+    socket: &mut WebSocketStream<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>,
+    frame: &PolicyWireFrame,
+    client_total_capability: Option<PolicyCapability>,
+    shutdown: &AtomicBool,
+) -> Result<bool> {
+    tokio::select! {
+        () = wait_for_shutdown(shutdown) => Ok(false),
+        result = send_frame(socket, frame, client_total_capability) => result.map(|()| true),
+    }
+}
+
 async fn send_frame(
     socket: &mut WebSocketStream<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>,
     frame: &PolicyWireFrame,
@@ -2561,5 +2645,105 @@ mod tests {
         let (status, reason) = shape_coverage_status(true);
         assert_eq!(status, FlowAckStatus::Partial);
         assert_eq!(reason.as_deref(), Some("partial_alias_coverage"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn policy_receiver_stop_exits_promptly_during_hung_websocket_handshake() {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = accepted_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(15));
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentConfig {
+            controller_url: format!("http://{address}"),
+            policy_ws_url: Some(format!("ws://{address}/v1/agent/policies/stream")),
+            policy_state_path: dir.path().join("policy.json"),
+            policy_disabled_path: dir.path().join("disabled"),
+            ..AgentConfig::default()
+        };
+        let (_tx, credentials) = watch::channel(Some(Credentials {
+            gateway_id: "gw-test".into(),
+            agent_token: "token-test".into(),
+        }));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let receiver = PolicyReceiver::spawn(
+            config,
+            "boot-test".into(),
+            credentials,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(PolicyFlowAliasCache::default())),
+            Arc::new(std::sync::RwLock::new(Arc::new(
+                crate::conntrack::ConntrackContext::default(),
+            ))),
+            Arc::new(TopologyContext::default()),
+            FlowVerdictWriter::unavailable(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&shutdown),
+            #[cfg(feature = "qos-client-priority")]
+            None,
+        );
+
+        accepted_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("policy receiver should connect to mock hung WebSocket server");
+
+        let started = Instant::now();
+        receiver.stop();
+        let elapsed = started.elapsed();
+
+        let _ = release_tx.send(());
+        let _ = server.join();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "PolicyReceiver::stop took {elapsed:?} during hung WebSocket handshake"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn send_frame_with_shutdown_returns_false_immediately_when_shutdown_is_set() {
+        use netqmon_protocol::policy::{POLICY_WIRE_VERSION, PolicyCapabilities};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(async {
+            let (client_io, _server_io) = tokio::io::duplex(64);
+            let mut socket = WebSocketStream::from_raw_socket(
+                client_io,
+                tokio_tungstenite::tungstenite::protocol::Role::Client,
+                None,
+            )
+            .await;
+            let frame = PolicyWireFrame::PolicyHealth {
+                wire_version: POLICY_WIRE_VERSION,
+                gateway_id: "gw-1".into(),
+                boot_id: "boot-1".into(),
+                last_applied_revision: 0,
+                controller_epoch: None,
+                bundle_generation: None,
+                checksum: None,
+                capabilities: PolicyCapabilities::unsupported(),
+                reported_at_ms: 1,
+                emergency_disabled: false,
+            };
+            let shutdown = AtomicBool::new(true);
+            send_frame_with_shutdown(&mut socket, &frame, None, &shutdown)
+                .await
+                .unwrap()
+        });
+        assert!(!result);
     }
 }
