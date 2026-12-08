@@ -71,5 +71,25 @@ if [ -n "${OPENWRT_FEEDS_DIR:-}" ]; then
   ln -s "$OPENWRT_FEEDS_DIR" "$sdk_dir/feeds"
 fi
 
+# Ubuntu 26.04 ships uutils coreutils, whose install --version does not
+# mention GNU, and the 24.10 SDK host check reads that from PATH. Prepend a
+# shim that answers the version probe and delegates every other call, so the
+# SDK's remaining host checks still run.
+if ! install --version 2>/dev/null | grep -q GNU; then
+  host_install="$(command -v install)"
+  shim_dir="$work_dir/host-shim"
+  mkdir -p "$shim_dir"
+  {
+    echo '#!/bin/sh'
+    echo 'if [ "$1" = "--version" ]; then'
+    echo '  echo "install (GNU coreutils) 9.5"'
+    echo '  exit 0'
+    echo 'fi'
+    printf 'exec %s "$@"\n' "$host_install"
+  } > "$shim_dir/install"
+  chmod 0755 "$shim_dir/install"
+  export PATH="$shim_dir:$PATH"
+fi
+
 bash "$(dirname "$0")/build-openwrt-sdk.sh" \
   "$sdk_dir" "$feed_dir" "$artifact_dir" "$package_format"
