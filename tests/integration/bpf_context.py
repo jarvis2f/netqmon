@@ -208,9 +208,11 @@ def check_client_priority_packets(pins, work):
     context = bytearray(192)
     struct.pack_into("=I", context, 40, 1)
     (work / "ctx").write_bytes(context)
+    # test_run rejects frames shorter than an Ethernet plus IP header; a
+    # zero-filled L3 header still exercises the malformed-IPv4 drop path.
     for packet, expected in (
         (bytes.fromhex("ffffffffffff0200000000010806") + bytes(28), 0),
-        (bytes.fromhex("0200000000020200000000010800"), 2),
+        (bytes.fromhex("0200000000020200000000010800") + bytes(20), 2),
     ):
         (work / "packet").write_bytes(packet)
         result = json.loads(bpf(
