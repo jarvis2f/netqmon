@@ -253,26 +253,25 @@ impl TrafficEngine {
                     && self.ingest.acknowledged_through()
                         > Self::checkpoint_through(&self.archive)
                             .map_err(|error| wrap_err(committed, error))?);
-            let checkpoint_interval = projection_checkpoint_interval_ms();
-            let checkpoint_due = checkpoint_interval == 0
-                || self
-                    .last_projection_checkpoint_ms
-                    .is_none_or(|last| now_ms.saturating_sub(last) >= checkpoint_interval)
-                || committed
-                || layout != current
-                || rotate_needed
-                || self.pending_retention_checkpoint
-                || self.pending_retention_rotate;
-            if checkpoint_needed && !checkpoint_due {
+            let urgency = projection_checkpoint_urgency(
+                checkpoint_needed,
+                projection_checkpoint_interval_ms(),
+                self.last_projection_checkpoint_ms,
+                now_ms,
+                committed
+                    || layout != current
+                    || rotate_needed
+                    || self.pending_retention_checkpoint
+                    || self.pending_retention_rotate,
+            );
+            if urgency == CheckpointUrgency::DeferredByInterval {
                 tracing::debug!(
                     target: "netqmon::maintenance",
                     tick_id,
                     "projection checkpoint deferred by interval"
                 );
             }
-            let checkpoint_needed = checkpoint_needed && checkpoint_due;
-
-            if checkpoint_needed {
+            if urgency == CheckpointUrgency::Immediate {
                 let stage_started = Instant::now();
                 let pre_checkpoint = self
                     .archive
@@ -599,5 +598,60 @@ impl TrafficEngine {
             self.merge_app_client_cache(Vec::new());
         }
         Ok(changed)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CheckpointUrgency {
+    NotNeeded,
+    DeferredByInterval,
+    Immediate,
+}
+
+fn projection_checkpoint_urgency(
+    checkpoint_needed: bool,
+    interval_ms: u64,
+    last_checkpoint_ms: Option<u64>,
+    now_ms: u64,
+    must_checkpoint_immediately: bool,
+) -> CheckpointUrgency {
+    if !checkpoint_needed {
+        return CheckpointUrgency::NotNeeded;
+    }
+    let interval_elapsed = interval_ms == 0
+        || last_checkpoint_ms.is_none_or(|last| now_ms.saturating_sub(last) >= interval_ms);
+    if must_checkpoint_immediately || interval_elapsed {
+        CheckpointUrgency::Immediate
+    } else {
+        CheckpointUrgency::DeferredByInterval
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_urgency_defers_within_interval_unless_retention_committed() {
+        assert_eq!(
+            projection_checkpoint_urgency(false, 60_000, Some(10_000), 20_000, false),
+            CheckpointUrgency::NotNeeded
+        );
+        assert_eq!(
+            projection_checkpoint_urgency(true, 60_000, Some(10_000), 20_000, false),
+            CheckpointUrgency::DeferredByInterval
+        );
+        assert_eq!(
+            projection_checkpoint_urgency(true, 60_000, Some(10_000), 20_000, true),
+            CheckpointUrgency::Immediate
+        );
+        assert_eq!(
+            projection_checkpoint_urgency(true, 60_000, Some(10_000), 70_000, false),
+            CheckpointUrgency::Immediate
+        );
+        assert_eq!(
+            projection_checkpoint_urgency(true, 0, Some(10_000), 10_001, false),
+            CheckpointUrgency::Immediate
+        );
     }
 }

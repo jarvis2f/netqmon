@@ -614,3 +614,59 @@ fn with_traffic_store_rejects_database_path_and_non_directory() {
     };
     assert!(file_err.to_string().contains("not a directory"));
 }
+
+#[tokio::test]
+async fn dns_prune_round_reports_backlog_when_lock_times_out_and_drains_multi_batch_ttl() {
+    let (_dir, state, gateway) = setup();
+    let now = crate::http_ingest::unix_time_ms();
+    {
+        let inner = state.lock();
+        for index in 0..7_u64 {
+            inner
+                .storage
+                .connection()
+                .execute(
+                    "INSERT INTO dns_observations
+                        (gateway_id, client_ip, domain, answer_ip, record_type, ttl, observed_at, expires_at)
+                     VALUES (?1, X'C0000201', ?2, X'C0000202', 1, 1, ?3, ?4)",
+                    rusqlite::params![
+                        gateway.gateway_id,
+                        format!("expired-{index}.test"),
+                        (now - 5_000) as i64,
+                        (now - 1_000 - index) as i64
+                    ],
+                )
+                .unwrap();
+        }
+    }
+
+    let held_guard = state.retention_lock.clone().lock_owned().await;
+    let blocked = crate::http_ingest::run_dns_prune_round(
+        state.clone(),
+        std::time::Duration::from_millis(25),
+        4,
+    )
+    .await;
+    assert_eq!(
+        blocked,
+        crate::http_ingest::DnsPruneRound {
+            deleted: 0,
+            outcome: crate::http_ingest::DnsPruneRoundOutcome::BacklogPending,
+        }
+    );
+    drop(held_guard);
+
+    let drained = crate::http_ingest::run_dns_prune_round(
+        state.clone(),
+        std::time::Duration::from_secs(2),
+        4,
+    )
+    .await;
+    assert_eq!(
+        drained,
+        crate::http_ingest::DnsPruneRound {
+            deleted: 7,
+            outcome: crate::http_ingest::DnsPruneRoundOutcome::Drained,
+        }
+    );
+}

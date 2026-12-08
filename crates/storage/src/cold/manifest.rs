@@ -22,6 +22,22 @@ pub(crate) const HOUR_MS: i64 = 3_600_000;
 const VERIFIED_FILE_CACHE_CAPACITY: usize = 4_096;
 const UNKNOWN_GENERATION: u64 = u64::MAX;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GenerationHint {
+    Known(u64),
+    Unknown,
+}
+
+impl GenerationHint {
+    fn from_raw(value: u64) -> Self {
+        if value == UNKNOWN_GENERATION {
+            Self::Unknown
+        } else {
+            Self::Known(value)
+        }
+    }
+}
+
 #[must_use]
 pub(crate) fn hour_floor(ts_ms: i64) -> i64 {
     ts_ms - ts_ms.rem_euclid(HOUR_MS)
@@ -628,9 +644,8 @@ impl<S: ColdState> ColdManifestStore<S> {
     }
 
     #[must_use]
-    pub(crate) fn generation_hint(&self) -> Option<u64> {
-        let value = self.generation_hint.load(Ordering::Acquire);
-        (value != UNKNOWN_GENERATION).then_some(value)
+    pub(crate) fn generation_hint(&self) -> GenerationHint {
+        GenerationHint::from_raw(self.generation_hint.load(Ordering::Acquire))
     }
 
     pub(crate) fn refresh_generation_hint(&self, generation: u64) {
@@ -640,6 +655,11 @@ impl<S: ColdState> ColdManifestStore<S> {
             Ordering::AcqRel,
             Ordering::Acquire,
         );
+    }
+
+    fn invalidate_generation_hint(&self) {
+        self.generation_hint
+            .store(UNKNOWN_GENERATION, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -731,7 +751,7 @@ impl<S: ColdState> ColdManifestStore<S> {
     pub(crate) fn pin_for_query(&self) -> io::Result<Option<ColdQuerySnapshot<S>>> {
         let lock = open_lock(&self.dir.join(S::kind().lock_name()))?;
         FileExt::lock_shared(&lock)?;
-        if let Some(generation) = self.generation_hint() {
+        if let GenerationHint::Known(generation) = self.generation_hint() {
             let path = self.dir.join(format!("manifest-{generation}.json"));
             if let Ok(pin) = File::open(&path)
                 && FileExt::try_lock_shared(&pin).is_ok()
@@ -915,8 +935,7 @@ impl<S: ColdState> ColdManifestStore<S> {
         temp.sync_all()?;
         fs::rename(temp_path, self.dir.join(final_name))?;
         if let Err(error) = self.sync_directory(&directory) {
-            self.generation_hint
-                .store(UNKNOWN_GENERATION, Ordering::Release);
+            self.invalidate_generation_hint();
             return Err(error);
         }
         self.generation_hint

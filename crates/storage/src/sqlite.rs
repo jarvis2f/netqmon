@@ -567,21 +567,15 @@ impl SqliteStorage {
         max_rows: usize,
     ) -> rusqlite::Result<(usize, bool)> {
         let now = to_i64(now_ms);
-        let max_rows = max_rows.max(if dns_days == 0 { 1 } else { 2 });
-        let limit = i64::try_from(max_rows).unwrap_or(i64::MAX);
-        let ttl_limit = if dns_days == 0 {
-            limit
-        } else {
-            i64::try_from((max_rows / 2).max(1)).unwrap_or(limit)
-        };
+        let budget = DnsPruneBudget::new(dns_days, max_rows);
         let ttl_deleted = self.connection.execute(
             "DELETE FROM dns_observations WHERE rowid IN (
                 SELECT rowid FROM dns_observations
                 WHERE expires_at < ?1 ORDER BY expires_at LIMIT ?2
             )",
-            params![now, ttl_limit],
+            params![now, budget.ttl],
         )?;
-        let age_limit = limit - ttl_deleted as i64;
+        let age_limit = budget.age_limit(ttl_deleted);
         let age_deleted = if dns_days == 0 || age_limit <= 0 {
             0
         } else {
@@ -595,9 +589,8 @@ impl SqliteStorage {
             )?
         };
         let total = ttl_deleted + age_deleted;
-        let ttl_complete = (ttl_deleted as i64) < ttl_limit;
-        let age_complete = dns_days == 0 || (age_deleted as i64) < age_limit;
-        Ok((total, ttl_complete && age_complete))
+        let complete = budget.is_complete(dns_days, ttl_deleted, age_deleted);
+        Ok((total, complete))
     }
 
     /// Loads the accumulated identity evidence for one device.
@@ -1422,5 +1415,54 @@ fn ip_version(ip: &[u8]) -> Option<i64> {
         4 => Some(4),
         16 => Some(6),
         _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DnsPruneBudget {
+    total: i64,
+    ttl: i64,
+}
+
+impl DnsPruneBudget {
+    fn new(dns_days: u32, max_rows: usize) -> Self {
+        let clamped = max_rows.max(if dns_days == 0 { 1 } else { 2 });
+        let total = i64::try_from(clamped).unwrap_or(i64::MAX);
+        let ttl = if dns_days == 0 {
+            total
+        } else {
+            i64::try_from((clamped / 2).max(1)).unwrap_or(total)
+        };
+        Self { total, ttl }
+    }
+
+    fn age_limit(self, ttl_deleted: usize) -> i64 {
+        self.total.saturating_sub(ttl_deleted as i64)
+    }
+
+    fn is_complete(self, dns_days: u32, ttl_deleted: usize, age_deleted: usize) -> bool {
+        let ttl_complete = (ttl_deleted as i64) < self.ttl;
+        let age_complete = dns_days == 0 || (age_deleted as i64) < self.age_limit(ttl_deleted);
+        ttl_complete && age_complete
+    }
+}
+
+#[cfg(test)]
+mod dns_prune_budget_tests {
+    use super::DnsPruneBudget;
+
+    #[test]
+    fn half_budget_ttl_exhaustion_is_never_reported_complete() {
+        let budget = DnsPruneBudget::new(7, 10);
+        assert_eq!(budget, DnsPruneBudget { total: 10, ttl: 5 });
+        assert_eq!(budget.age_limit(5), 5);
+        assert!(!budget.is_complete(7, 5, 0));
+        assert!(budget.is_complete(7, 4, 5));
+        assert!(!budget.is_complete(7, 4, 6));
+
+        let ttl_only = DnsPruneBudget::new(0, 10);
+        assert_eq!(ttl_only, DnsPruneBudget { total: 10, ttl: 10 });
+        assert!(!ttl_only.is_complete(0, 10, 0));
+        assert!(ttl_only.is_complete(0, 9, 0));
     }
 }

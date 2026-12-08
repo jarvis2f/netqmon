@@ -504,11 +504,23 @@ pub(crate) fn spawn_maintenance(
     })
 }
 
-async fn run_dns_prune_round(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DnsPruneRoundOutcome {
+    Drained,
+    BacklogPending,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DnsPruneRound {
+    pub(crate) deleted: usize,
+    pub(crate) outcome: DnsPruneRoundOutcome,
+}
+
+pub(crate) async fn run_dns_prune_round(
     state: CollectorState,
     budget: Duration,
     batch_size: usize,
-) -> (usize, bool) {
+) -> DnsPruneRound {
     let deadline = std::time::Instant::now() + budget;
     let mut deleted = 0usize;
     let mut attempted = 0usize;
@@ -520,10 +532,18 @@ async fn run_dns_prune_round(
         .await
         {
             Ok(guard) => guard,
-            Err(_) => return (deleted, false),
+            Err(_) => {
+                return DnsPruneRound {
+                    deleted,
+                    outcome: DnsPruneRoundOutcome::BacklogPending,
+                };
+            }
         };
         if attempted > 0 && std::time::Instant::now() >= deadline {
-            return (deleted, false);
+            return DnsPruneRound {
+                deleted,
+                outcome: DnsPruneRoundOutcome::BacklogPending,
+            };
         }
         attempted += 1;
         let current = state.clone();
@@ -541,7 +561,10 @@ async fn run_dns_prune_round(
             Ok(Ok(batch)) => {
                 deleted = deleted.saturating_add(batch.deleted);
                 if batch.progress == DnsPruneProgress::Complete {
-                    return (deleted, true);
+                    return DnsPruneRound {
+                        deleted,
+                        outcome: DnsPruneRoundOutcome::Drained,
+                    };
                 }
             }
             Ok(Err(error))
@@ -551,15 +574,24 @@ async fn run_dns_prune_round(
             }
             Ok(Err(error)) => {
                 tracing::warn!(%error, "DNS expiry cleanup failed");
-                return (deleted, false);
+                return DnsPruneRound {
+                    deleted,
+                    outcome: DnsPruneRoundOutcome::BacklogPending,
+                };
             }
             Err(error) => {
                 tracing::warn!(%error, "DNS expiry worker failed");
-                return (deleted, false);
+                return DnsPruneRound {
+                    deleted,
+                    outcome: DnsPruneRoundOutcome::BacklogPending,
+                };
             }
         }
         if std::time::Instant::now() >= deadline {
-            return (deleted, false);
+            return DnsPruneRound {
+                deleted,
+                outcome: DnsPruneRoundOutcome::BacklogPending,
+            };
         }
         tokio::task::yield_now().await;
     }
@@ -575,14 +607,14 @@ pub(crate) fn spawn_dns_expiry_maintenance(state: CollectorState) -> tokio::task
             .map_or(Duration::from_secs(2), Duration::from_millis);
         loop {
             let started = std::time::Instant::now();
-            let (deleted, complete) = run_dns_prune_round(state.clone(), budget, batch_size).await;
+            let round = run_dns_prune_round(state.clone(), budget, batch_size).await;
             tracing::info!(
-                deleted,
-                complete,
+                deleted = round.deleted,
+                outcome = ?round.outcome,
                 elapsed_ms = started.elapsed().as_millis(),
                 "DNS expiry round completed"
             );
-            if deleted > 0 {
+            if round.deleted > 0 {
                 let checkpoint_state = state.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     checkpoint_state.force_checkpoint_sqlite_wal();

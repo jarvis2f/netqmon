@@ -218,11 +218,26 @@ struct CachedAppClient {
     id_hash: u64,
 }
 
-struct AppClientColdCache {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ColdAppClientCacheKey {
     generation: u64,
     day_from: i64,
     retained_from: i64,
+}
+
+struct AppClientColdCache {
+    key: ColdAppClientCacheKey,
     entries: std::sync::Arc<Vec<CachedAppClient>>,
+}
+
+impl AppClientColdCache {
+    fn matches_hint(&self, generation: u64, day_from: i64) -> bool {
+        self.key.generation == generation && self.key.day_from == day_from
+    }
+
+    fn matches_snapshot(&self, key: ColdAppClientCacheKey) -> bool {
+        self.key == key
+    }
 }
 
 pub struct TrafficEngine {

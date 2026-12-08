@@ -501,7 +501,7 @@ pub(crate) struct SessionArchive {
 }
 
 impl SessionArchive {
-    pub(crate) fn generation_hint(&self) -> Option<u64> {
+    pub(crate) fn generation_hint(&self) -> crate::cold::manifest::GenerationHint {
         self.store.generation_hint()
     }
 

@@ -1391,13 +1391,7 @@ impl TrafficEngine {
             visit(entry)?;
         }
         let cold = self.app_client_cold().map_err(E::from)?;
-        let hot_hashes: HashSet<u64> = projection
-            .sessions
-            .values()
-            .filter(|session| session.has_traffic())
-            .filter_map(|session| session.cursor_id.as_deref())
-            .map(|id| crate::cold::xxh3::xxh3_64(id.as_bytes()))
-            .collect();
+        let hot_hashes = hot_session_id_hashes(projection);
         let from = window.map_or(0, |w| w.from_ms).max(day_from).max(0) as u64;
         let to = window.map(|w| (w.to_ms.max(0) as u64).max(from));
         let start = cold.partition_point(|entry| entry.observation.last_seen_at_ms < from);
@@ -1435,6 +1429,11 @@ impl TrafficEngine {
             )
         });
         drop(snapshot);
+        let key = ColdAppClientCacheKey {
+            generation,
+            day_from,
+            retained_from,
+        };
         let mut cache = self
             .app_client_cold
             .lock()
@@ -1442,19 +1441,17 @@ impl TrafficEngine {
         let Some(cache) = cache.as_mut() else {
             return;
         };
-        if cache.day_from != day_from {
+        if cache.key.day_from != day_from {
             return;
         }
-        if new.is_empty() && cache.generation == generation && cache.retained_from == retained_from
-        {
+        if new.is_empty() && cache.matches_snapshot(key) {
             return;
         }
         let old = std::mem::replace(&mut cache.entries, std::sync::Arc::new(Vec::new()));
         let entries = std::sync::Arc::try_unwrap(old).unwrap_or_else(|entries| (*entries).clone());
         let cutoff = retained_from.max(day_from).max(0) as u64;
         cache.entries = std::sync::Arc::new(merge_cached_app_clients(entries, new, cutoff));
-        cache.generation = generation;
-        cache.retained_from = retained_from;
+        cache.key = key;
     }
 
     fn app_client_cold(&self) -> io::Result<std::sync::Arc<Vec<CachedAppClient>>> {
@@ -1463,14 +1460,15 @@ impl TrafficEngine {
         let Some(archive) = self.session_archive.as_ref() else {
             return Ok(std::sync::Arc::new(Vec::new()));
         };
-        if let Some(generation_hint) = archive.generation_hint() {
+        if let crate::cold::manifest::GenerationHint::Known(generation_hint) =
+            archive.generation_hint()
+        {
             let cache = self
                 .app_client_cold
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(cache) = cache.as_ref()
-                && cache.generation == generation_hint
-                && cache.day_from == day_from
+                && cache.matches_hint(generation_hint, day_from)
             {
                 return Ok(std::sync::Arc::clone(&cache.entries));
             }
@@ -1481,14 +1479,15 @@ impl TrafficEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let projection = self.projection()?;
         let day_from = projection.traffic.layout.day_from();
-        if let Some(generation_hint) = archive.generation_hint() {
+        if let crate::cold::manifest::GenerationHint::Known(generation_hint) =
+            archive.generation_hint()
+        {
             let cache = self
                 .app_client_cold
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(cache) = cache.as_ref()
-                && cache.generation == generation_hint
-                && cache.day_from == day_from
+                && cache.matches_hint(generation_hint, day_from)
             {
                 return Ok(std::sync::Arc::clone(&cache.entries));
             }
@@ -1502,15 +1501,18 @@ impl TrafficEngine {
         });
         drop(snapshot);
         archive.refresh_generation_hint(generation);
+        let key = ColdAppClientCacheKey {
+            generation,
+            day_from,
+            retained_from,
+        };
         {
             let cache = self
                 .app_client_cold
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(cache) = cache.as_ref()
-                && cache.generation == generation
-                && cache.day_from == day_from
-                && cache.retained_from == retained_from
+                && cache.matches_snapshot(key)
             {
                 return Ok(std::sync::Arc::clone(&cache.entries));
             }
@@ -1566,9 +1568,11 @@ impl TrafficEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *cache = Some(AppClientColdCache {
-            generation,
-            day_from,
-            retained_from,
+            key: ColdAppClientCacheKey {
+                generation,
+                day_from,
+                retained_from,
+            },
             entries: std::sync::Arc::clone(&entries),
         });
         tracing::info!(
@@ -1937,6 +1941,16 @@ fn merge_cached_app_clients(
         entries.drain(0..drop);
     }
     entries
+}
+
+fn hot_session_id_hashes(projection: &Projection) -> HashSet<u64> {
+    projection
+        .sessions
+        .values()
+        .filter(|session| session.has_traffic())
+        .filter_map(|session| session.cursor_id.as_deref())
+        .map(|id| crate::cold::xxh3::xxh3_64(id.as_bytes()))
+        .collect()
 }
 
 fn cap_cold_app_clients(mut collected: Vec<(AppClientLastSeen, u64)>) -> Vec<CachedAppClient> {
