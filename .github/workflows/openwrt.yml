@@ -365,6 +365,7 @@ jobs:
           archive: ${{ matrix.archive }}
           sha256: ${{ matrix.sha256 }}
           format: ${{ matrix.format }}
+          sdk-base-url: ${{ vars.OPENWRT_SDK_BASE_URL }}
 
       - name: Process and Rename Artifacts
         run: |
@@ -463,6 +464,7 @@ jobs:
           archive: ${{ matrix.archive }}
           sha256: ${{ matrix.sha256 }}
           format: ${{ matrix.format }}
+          sdk-base-url: ${{ vars.OPENWRT_SDK_BASE_URL }}
 
       - name: Process and Rename Artifacts
         run: |
