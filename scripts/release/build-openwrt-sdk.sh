@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ "$#" -ne 3 ]; then
-  echo "Usage: $0 SDK_DIRECTORY FEED_DIRECTORY ARTIFACT_DIRECTORY" >&2
+if [ "$#" -ne 4 ]; then
+  echo "Usage: $0 SDK_DIRECTORY FEED_DIRECTORY ARTIFACT_DIRECTORY PACKAGE_FORMAT" >&2
+  echo "PACKAGE_FORMAT must be ipk or apk" >&2
   exit 2
 fi
 
@@ -10,6 +11,14 @@ sdk_dir="$(realpath "$1")"
 feed_dir="$(realpath "$2")"
 mkdir -p "$3"
 artifact_dir="$(realpath "$3")"
+package_format="$4"
+case "$package_format" in
+  ipk|apk) ;;
+  *)
+    echo "Unsupported package format: $package_format" >&2
+    exit 2
+    ;;
+esac
 test -x "$sdk_dir/scripts/feeds"
 test -f "$feed_dir/netqmon/Makefile"
 test -f "$feed_dir/luci-app-netqmon/Makefile"
@@ -32,8 +41,9 @@ make -j"${BUILD_JOBS:-$(nproc)}" V=s \
   package/netqmon/compile package/luci-app-netqmon/compile
 
 for package in netqmon-agent netqmon-agent-priority luci-app-netqmon; do
-  test -n "$(find bin/packages -type f -name "$package-[0-9]*.apk" -print -quit)" || {
-    echo "Missing APK for $package" >&2
+  test -n "$(find bin/packages -type f \( -name "$package-[0-9]*.$package_format" \
+    -o -name "${package}_[0-9]*.$package_format" \) -print -quit)" || {
+    echo "Missing ${package_format} for $package" >&2
     exit 1
   }
 done
