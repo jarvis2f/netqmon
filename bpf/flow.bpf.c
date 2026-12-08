@@ -923,6 +923,30 @@ static __always_inline int parse_ipv4(struct __sk_buff *skb, __u8 *cursor,
     return TC_ACT_OK;
 }
 
+enum {
+    IPV6_EXTENSION_LENGTH_MASK = 0xfff,
+    IPV6_EXTENSION_NONFIRST_FRAGMENT = 0x1000,
+};
+
+/* A global scalar-only helper lets the verifier check header kinds once,
+ * independently of the packet pointer and policy state at each unrolled step.
+ * The MIPS32 build inlines it to keep its stages free of BPF-to-BPF calls. */
+NETQMON_BPF_SUBPROGRAM __u32 ipv6_extension_step(__u32 protocol, __u32 length,
+                                                 __u32 fragment_offset)
+{
+    if (protocol == IPPROTO_FRAGMENT)
+        return sizeof(struct ipv6_fragment_header) |
+            ((fragment_offset & IPV6_FRAGMENT_OFFSET_MASK)
+                ? IPV6_EXTENSION_NONFIRST_FRAGMENT : 0);
+    if (protocol == IPPROTO_HOPOPTS ||
+        protocol == IPPROTO_ROUTING ||
+        protocol == IPPROTO_DSTOPTS)
+        return (length + 1) * 8;
+    if (protocol == IPPROTO_AH)
+        return (length + 2) * 4;
+    return 0;
+}
+
 static __always_inline int parse_ipv6(struct __sk_buff *skb, __u8 *cursor,
                                 void *data_end, __u32 ifindex,
                                 __u32 packet_length, __u32 network_offset,
@@ -953,9 +977,6 @@ static __always_inline int parse_ipv6(struct __sk_buff *skb, __u8 *cursor,
 
 #pragma unroll
     for (int index = 0; index < IPV6_MAX_EXTENSION_HEADERS; index++) {
-        struct ipv6_extension_header *extension;
-        __u32 extension_length;
-
         if (next_header == IPPROTO_TCP || next_header == IPPROTO_UDP) {
             struct transport_ports *ports = (void *)cursor;
 
@@ -1009,41 +1030,22 @@ static __always_inline int parse_ipv6(struct __sk_buff *skb, __u8 *cursor,
             return TC_ACT_OK;
         }
 
-        extension = (void *)cursor;
-        if ((void *)(extension + 1) > data_end)
+        /* All supported headers are at least eight bytes. The first four
+         * supply the next protocol, length and optional fragment offset. */
+        if (cursor + 4 > (__u8 *)data_end)
             break;
-
-        if (next_header == IPPROTO_FRAGMENT) {
-            struct ipv6_fragment_header *fragment = (void *)cursor;
-
-            if ((void *)(fragment + 1) > data_end)
-                break;
-            next_header = fragment->next_header;
-            cursor += sizeof(*fragment);
-            transport_offset += sizeof(*fragment);
-            if ((netqmon_ntohs(fragment->fragment_offset) &
-                 IPV6_FRAGMENT_OFFSET_MASK) != 0) {
-                can_parse_transport = 0;
-                break;
-            }
-            continue;
-        }
-
-        if (next_header == IPPROTO_HOPOPTS ||
-            next_header == IPPROTO_ROUTING ||
-            next_header == IPPROTO_DSTOPTS) {
-            extension_length = ((__u32)extension->length + 1) * 8;
-        } else if (next_header == IPPROTO_AH) {
-            extension_length = ((__u32)extension->length + 2) * 4;
-        } else {
+        __u32 step = ipv6_extension_step(next_header, cursor[1],
+                                         ((__u16)cursor[2] << 8) | cursor[3]);
+        __u32 extension_length = step & IPV6_EXTENSION_LENGTH_MASK;
+        if (!extension_length || cursor + extension_length > (__u8 *)data_end)
             break;
-        }
-
-        if (cursor + extension_length > (__u8 *)data_end)
-            break;
-        next_header = extension->next_header;
+        next_header = cursor[0];
         cursor += extension_length;
         transport_offset += extension_length;
+        if (step & IPV6_EXTENSION_NONFIRST_FRAGMENT) {
+            can_parse_transport = 0;
+            break;
+        }
     }
 
     if (NETQMON_POLICY_ONLY(policy_only))

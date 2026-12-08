@@ -161,11 +161,6 @@ struct ipv6_header {
     __u8 destination[16];
 } __attribute__((packed));
 
-struct ipv6_extension_header {
-    __u8 next_header;
-    __u8 length;
-} __attribute__((packed));
-
 struct ipv6_fragment_header {
     __u8 next_header;
     __u8 reserved;

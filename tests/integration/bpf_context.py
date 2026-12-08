@@ -196,6 +196,55 @@ def check_raw_ip(pins, work):
     assert lookup_u64(maps / "sample_counters", struct.pack("=I", 1)) == 456
 
 
+def check_ipv6_extensions(pins, work):
+    maps = pins / "maps"
+    ifindex = struct.pack("=I", 1)
+    bpf("map", "delete", "pinned", maps / "l3_ifindexes", "key", "hex",
+        *ifindex.hex(" ").split())
+    context = work / "ipv6-ctx"
+    context.write_bytes(bytes(192))
+    packet = work / "ipv6-packet"
+    destination = ipaddress.IPv6Address("2001:db8:2::1").packed
+    source_base = int(ipaddress.IPv6Address("2001:db8:3::"))
+    udp = struct.pack("!HHHH", 443, 12345, 8, 0)
+    # Hop-by-hop, routing, destination options, AH, then a first fragment.
+    mixed_extensions = (bytes([43, 0]) + bytes(6) + bytes([60, 0]) + bytes(6)
+                        + bytes([51, 0]) + bytes(6) + bytes([44, 1]) + bytes(10)
+                        + struct.pack("!BBHI", 17, 0, 1, 0))
+    six_extensions = (bytes([0, 0]) + bytes(6)) * 5 + bytes([17, 0]) + bytes(6)
+    cases = (
+        # name, next header, extension bytes, payload, flow protocol, ports, verdict
+        ("mixed five headers", 0, mixed_extensions, udp, 17, udp[:4], 2),
+        ("six headers reach accounting fallback", 0, six_extensions, udp, 17, udp[:4], 0),
+        ("non-first fragment", 44, struct.pack("!BBHI", 17, 0, 8, 0),
+         udp, 17, bytes(4), 0),
+        ("short extension prefix", 0, bytes([17, 0, 0]), b"", 0, bytes(4), 0),
+        ("truncated options", 0, bytes([17, 0]) + bytes(5), b"", 0, bytes(4), 0),
+    )
+    for raw in (False, True):
+        ethernet = CLIENT_MAC + REMOTE_MAC + bytes.fromhex("86dd")
+        if raw:
+            update(maps / "l3_ifindexes", ifindex, bytes([1]))
+            ethernet = b""
+        for index, case in enumerate(cases, 1):
+            name, next_header, extensions, payload, protocol, ports, action = case
+            source = ipaddress.IPv6Address(source_base + index + raw * len(cases)).packed
+            network = struct.pack("!IHBB16s16s", 6 << 28, len(extensions) + len(payload),
+                                  next_header, 64, source, destination)
+            packet.write_bytes(ethernet + network + extensions + payload)
+            addresses = source + destination
+            verdict_key = struct.pack("=BBBBI", 6, 17, 0, 2, 1) + addresses + udp[:4]
+            flow_key = struct.pack("=BBBBI", 6, protocol, 0, 2, 1) + addresses + ports
+            update(maps / "flow_verdict_map", verdict_key, verdict(1))
+            result = json.loads(bpf(
+                "-j", "prog", "run", "pinned", pins / "progs" / "netqmon_egress",
+                "data_in", packet, "ctx_in", context))
+            assert result["retval"] == action, (raw, name, result)
+            assert lookup_u64(maps / "flow_map", flow_key) == 1, (raw, name)
+            bpf("map", "delete", "pinned", maps / "flow_verdict_map", "key", "hex",
+                *verdict_key.hex(" ").split())
+
+
 def check_client_priority_packets(pins, work):
     maps = pins / "maps"
     client_map = maps / "qos_clients_empty"
@@ -297,13 +346,15 @@ def main():
                     if "NETQMON_QOS_PRIORITY" in defines:
                         check_client_priority_packets(pins, work)
                     check_raw_ip(pins, work)
+                    check_ipv6_extensions(pins, work)
                     if (pins / "maps" / "packet_stages").exists():
                         check_missing_continuation(pins, work)
                 finally:
                     # bpffs files must be unlinked before removing their directories.
                     shutil.rmtree(pins / "progs", ignore_errors=True)
                     shutil.rmtree(pins / "maps", ignore_errors=True)
-            print(f"{name}: context-independent loading, policy, and RAW IP checks passed", flush=True)
+            print(f"{name}: context-independent loading, policy, RAW IP, and IPv6 checks passed",
+                  flush=True)
 
 
 if __name__ == "__main__":
