@@ -106,6 +106,11 @@ fn table_exists_and_owned() -> Result<bool, String> {
 }
 
 fn validate_interfaces(topology: &PolicyTopology) -> Result<(), String> {
+    if !topology.supported {
+        return Err(
+            "refusing to install policy rules on an unsupported policy topology".to_owned(),
+        );
+    }
     for name in topology
         .lan_interfaces
         .iter()
@@ -125,6 +130,11 @@ fn validate_interfaces(topology: &PolicyTopology) -> Result<(), String> {
     if topology.lan_interfaces.is_empty() || topology.wan_interfaces.is_empty() {
         return Err(
             "refusing to install policy rules without verified LAN and WAN interfaces".to_owned(),
+        );
+    }
+    if topology.internal_networks.is_empty() {
+        return Err(
+            "refusing to install policy rules without verified internal networks".to_owned(),
         );
     }
     Ok(())
@@ -579,5 +589,22 @@ mod tests {
             }
             other => panic!("NETQMON_POLICY_NETNS_ACTION must be replace or clear, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn refuses_unsupported_topology_or_empty_internal_networks_even_with_interfaces() {
+        let mut unsupported = PolicyTopology::unsupported(
+            "unsupported_offload",
+            "software or hardware flow offloading is enabled",
+        );
+        unsupported.lan_interfaces = vec!["eth1".to_owned(), "eth2".to_owned()];
+        unsupported.wan_interfaces = vec!["eth7".to_owned()];
+        let err = validate_interfaces(&unsupported).unwrap_err();
+        assert!(err.contains("unsupported policy topology"), "got: {err}");
+
+        let mut no_internal = topology();
+        no_internal.internal_networks.clear();
+        let err = validate_interfaces(&no_internal).unwrap_err();
+        assert!(err.contains("internal networks"), "got: {err}");
     }
 }
