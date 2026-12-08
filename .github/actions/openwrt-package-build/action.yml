@@ -30,6 +30,10 @@ inputs:
     description: Artifact directory relative to the workspace
     required: false
     default: .
+  sdk-base-url:
+    description: Optional SDK download base URL; the pinned digest is enforced either way
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -60,9 +64,7 @@ runs:
       continue-on-error: true
       env:
         OPENWRT_FEEDS_DIR: ${{ runner.temp }}/openwrt-sdk-feeds/${{ inputs.sdk-version }}
-        # Optional repository variable to point the download at a mirror; the
-        # script verifies the same pinned digest either way.
-        OPENWRT_SDK_BASE_URL: ${{ vars.OPENWRT_SDK_BASE_URL }}
+        OPENWRT_SDK_BASE_URL: ${{ inputs.sdk-base-url }}
       run: |
         bash scripts/release/build-pinned-openwrt-package.sh \
           --sdk-version "${{ inputs.sdk-version }}" \
@@ -79,9 +81,7 @@ runs:
       shell: bash
       env:
         OPENWRT_FEEDS_DIR: ${{ runner.temp }}/openwrt-sdk-feeds/${{ inputs.sdk-version }}
-        # Optional repository variable to point the download at a mirror; the
-        # script verifies the same pinned digest either way.
-        OPENWRT_SDK_BASE_URL: ${{ vars.OPENWRT_SDK_BASE_URL }}
+        OPENWRT_SDK_BASE_URL: ${{ inputs.sdk-base-url }}
       run: |
         echo "First SDK attempt failed; retrying once with the restored archive." >&2
         bash scripts/release/build-pinned-openwrt-package.sh \
