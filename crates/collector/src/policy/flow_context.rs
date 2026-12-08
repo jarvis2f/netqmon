@@ -11,6 +11,16 @@ const PENDING_SAMPLE_CAPACITY: usize = 1_024;
 const PENDING_SAMPLE_TTL: Duration = Duration::from_secs(5);
 type Key = (String, String, String);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ContextMatchPriority {
+    ExplicitSampleId,
+    NormalizedTuple,
+}
+
+fn is_synthetic_lifecycle_update(flow: &FlowDelta) -> bool {
+    flow.packets == 0 && flow.upload_bytes == 0 && flow.download_bytes == 0
+}
+
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct FlowIdentity {
     gateway: String,
@@ -127,11 +137,10 @@ impl FlowContextCache {
         for flow in &batch.flows {
             let identity = FlowIdentity::from_flow(&batch.gateway_id, &batch.boot_id, flow);
             let anonymous_key = (identity.clone(), flow.first_seen_unix_ms);
-            let has_counters =
-                flow.packets != 0 || flow.upload_bytes != 0 || flow.download_bytes != 0;
+            let synthetic_lifecycle = is_synthetic_lifecycle_update(flow);
             let ended = flow.lifecycle == FlowLifecycle::Ended as i32;
             if flow.policy_flow_id.is_empty() {
-                if !has_counters {
+                if synthetic_lifecycle {
                     if ended
                         && let Some((_, context)) = self.anonymous_entries.get_mut(&anonymous_key)
                     {
@@ -147,9 +156,7 @@ impl FlowContextCache {
                 batch.boot_id.clone(),
                 flow.policy_flow_id.clone(),
             );
-            // Synthetic lifecycle timestamps do not describe the sampled
-            // lifetime. Keep the actual packet interval and client metadata.
-            if !has_counters {
+            if synthetic_lifecycle {
                 if ended && let Some((_, context)) = self.entries.get_mut(&key) {
                     context.lifecycle = FlowLifecycle::Ended as i32;
                 }
@@ -250,6 +257,11 @@ impl FlowContextCache {
     }
 
     pub(crate) fn matching(&self, sample: &CachedResult, now: Instant) -> Vec<FlowDelta> {
+        let priority = if sample.policy_flow_ids.is_empty() {
+            ContextMatchPriority::NormalizedTuple
+        } else {
+            ContextMatchPriority::ExplicitSampleId
+        };
         let exact = sample
             .policy_flow_ids
             .iter()
@@ -265,7 +277,7 @@ impl FlowContextCache {
         // their normalized five-tuple and packet lifetime also match. Passwall2
         // can expose one client connection as multiple raw TC keys; a proxy-
         // rebuilt upstream connection has a different tuple and stays separate.
-        if !sample.policy_flow_ids.is_empty() && exact.is_empty() {
+        if priority == ContextMatchPriority::ExplicitSampleId && exact.is_empty() {
             return Vec::new();
         }
 
@@ -275,7 +287,6 @@ impl FlowContextCache {
         // This preserves REDIRECT/TPROXY attribution when the kernel path omits
         // the optional ID without joining a proxy-rebuilt upstream connection.
         let identity = FlowIdentity::from_sample(sample);
-        let explicit_ids = !sample.policy_flow_ids.is_empty();
         let mut candidates = BTreeMap::<String, FlowDelta>::new();
         for flow in exact {
             candidates.insert(flow.policy_flow_id.clone(), flow);
@@ -288,7 +299,7 @@ impl FlowContextCache {
                 candidates.insert(flow.policy_flow_id.clone(), flow.clone());
             }
         }
-        if !explicit_ids {
+        if priority == ContextMatchPriority::NormalizedTuple {
             for key in self
                 .anonymous_identities
                 .get(&identity)

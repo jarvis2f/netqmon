@@ -154,6 +154,21 @@ struct flow_policy_packet {
     __u8 ethernet_addresses[12];
 };
 
+static __always_inline void apply_fallback_shape_mark(struct flow_policy_packet *packet, __u32 tag)
+{
+    if (tag > 0 && tag <= NETQMON_APPLICATION_MARK_MAX_TAG)
+        packet->mark = (packet->mark & ~NETQMON_APPLICATION_MARK_MASK) |
+                       ((tag << NETQMON_APPLICATION_MARK_SHIFT) & NETQMON_APPLICATION_MARK_MASK);
+}
+
+static __always_inline int record_blocked_flow(struct flow_key *key,
+                                              struct flow_verdict *verdict, __u32 length)
+{
+    record_flow(key, length, 0);
+    record_policy_drop(verdict->policy_identity_hash, verdict->policy_client_mac, length);
+    return TC_ACT_SHOT;
+}
+
 /* Keep policy verification independent of the parser's branches, but pass only
  * ordinary memory. Global skb arguments require kernel BTF context metadata
  * that is absent on some OpenWrt kernels ("btf_vmlinux is malformed"). */
@@ -211,28 +226,16 @@ NETQMON_BPF_SUBPROGRAM int evaluate_flow_policy(
                     minor <= NETQMON_QOS_APPLICATION_LAST)
                     packet->priority = verdict->policy_tag;
             }
-        } else if (verdict->policy_tag > 0 &&
-                   verdict->policy_tag <= NETQMON_APPLICATION_MARK_MAX_TAG) {
-            packet->mark = (packet->mark & ~NETQMON_APPLICATION_MARK_MASK) |
-                        ((verdict->policy_tag << NETQMON_APPLICATION_MARK_SHIFT) &
-                         NETQMON_APPLICATION_MARK_MASK);
-        }
-#else
-        if (verdict->policy_tag > 0 &&
-            verdict->policy_tag <= NETQMON_APPLICATION_MARK_MAX_TAG) {
-            packet->mark = (packet->mark & ~NETQMON_APPLICATION_MARK_MASK) |
-                        ((verdict->policy_tag << NETQMON_APPLICATION_MARK_SHIFT) &
-                         NETQMON_APPLICATION_MARK_MASK);
+            return TC_ACT_OK;
         }
 #endif
+        apply_fallback_shape_mark(packet, verdict->policy_tag);
         return TC_ACT_OK;
     }
     if (verdict->verdict != NETQMON_VERDICT_BLOCK)
         return TC_ACT_OK;
 
-    record_flow(key, packet->length, 0);
-    record_policy_drop(verdict->policy_identity_hash, verdict->policy_client_mac, packet->length);
-    return TC_ACT_SHOT;
+    return record_blocked_flow(key, verdict, packet->length);
 }
 
 /* Static preserves the caller's skb type without kernel BTF; noinline keeps

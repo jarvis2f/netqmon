@@ -365,7 +365,9 @@ fn dns_retention_slice_does_not_repeat_traffic_maintenance() {
             .unwrap();
     }
 
-    let (deleted, complete) = state.prune_expired_dns(START + 2_000, 500).unwrap();
+    let batch = state.prune_expired_dns(START + 2_000, 500).unwrap();
+    let deleted = batch.deleted;
+    let complete = batch.progress == crate::DnsPruneProgress::Complete;
     assert_eq!(deleted, 1);
     assert!(complete);
     assert_eq!(state.summary_pages.generation(), cache_generation);
@@ -544,4 +546,71 @@ fn startup_recovers_control_plane_wal() {
         )
         .unwrap();
     assert_eq!(value, "wal");
+}
+
+#[test]
+fn compaction_outcome_respects_interval_between_ticks() {
+    let dir = tempdir().unwrap();
+    let control_db = dir.path().join("compaction.db");
+    let traffic_dir = dir.path().join("compaction.traffic");
+    let state =
+        CollectorState::open_with_traffic_dir(ENROLLMENT_TOKEN, &control_db, &traffic_dir).unwrap();
+
+    let first = state
+        .run_maintenance_locked(
+            crate::MaintenanceKind::Rollup,
+            crate::COMPACTION_INTERVAL_MS,
+        )
+        .unwrap();
+    assert_eq!(first, crate::CompactionOutcome::Completed);
+
+    let within_window = state
+        .run_maintenance_locked(
+            crate::MaintenanceKind::Rollup,
+            crate::COMPACTION_INTERVAL_MS + 60_000,
+        )
+        .unwrap();
+    assert_eq!(within_window, crate::CompactionOutcome::NotDue);
+
+    let after_window = state
+        .run_maintenance_locked(
+            crate::MaintenanceKind::Rollup,
+            crate::COMPACTION_INTERVAL_MS * 2,
+        )
+        .unwrap();
+    assert_eq!(after_window, crate::CompactionOutcome::Completed);
+}
+
+#[test]
+fn with_traffic_store_rejects_database_path_and_non_directory() {
+    let dir = tempdir().unwrap();
+    let control_db = dir.path().join("control.db");
+    let regular_file = dir.path().join("not-a-dir");
+    std::fs::write(&regular_file, b"file").unwrap();
+
+    let storage = crate::open_sqlite_for_collector(&control_db).unwrap();
+    let state = CollectorState::with_storage(
+        ENROLLMENT_TOKEN,
+        storage,
+        crate::classifier::ClassifierHandle::test_default(),
+    )
+    .unwrap();
+    let same_path_err = match state.with_traffic_store(&control_db) {
+        Ok(_) => panic!("must reject traffic directory equal to sqlite database path"),
+        Err(err) => err,
+    };
+    assert!(same_path_err.to_string().contains("separate directory"));
+
+    let storage = crate::open_sqlite_for_collector(&control_db).unwrap();
+    let state = CollectorState::with_storage(
+        ENROLLMENT_TOKEN,
+        storage,
+        crate::classifier::ClassifierHandle::test_default(),
+    )
+    .unwrap();
+    let file_err = match state.with_traffic_store(&regular_file) {
+        Ok(_) => panic!("must reject existing non-directory traffic path"),
+        Err(err) => err,
+    };
+    assert!(file_err.to_string().contains("not a directory"));
 }

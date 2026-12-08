@@ -72,14 +72,20 @@ static __always_inline int qos_poc_equal(const __u8 *a, const __u8 *b, int size)
     return left[0] == right[0] && left[1] == right[1];
 }
 
-static __always_inline int qos_poc_direction(struct __sk_buff *skb,
+enum qos_poc_direction {
+    QOS_POC_BYPASS,
+    QOS_POC_UPLOAD,
+    QOS_POC_DOWNLOAD,
+};
+
+static __always_inline enum qos_poc_direction qos_poc_direction(struct __sk_buff *skb,
                                              struct qos_poc_config *config)
 {
     void *data = (void *)(long)skb->data;
     void *end = (void *)(long)skb->data_end;
     struct ethernet_header *eth = data;
     if ((void *)(eth + 1) > end)
-        return 0;
+        return QOS_POC_BYPASS;
     __u8 *cursor = data + sizeof(*eth);
     __u16 protocol = netqmon_ntohs(eth->protocol);
 #pragma unroll
@@ -88,39 +94,39 @@ static __always_inline int qos_poc_direction(struct __sk_buff *skb,
             break;
         struct vlan_header *vlan = (void *)cursor;
         if ((void *)(vlan + 1) > end)
-            return 0;
+            return QOS_POC_BYPASS;
         protocol = netqmon_ntohs(vlan->encapsulated_protocol);
         cursor += sizeof(*vlan);
     }
     if (protocol == ETH_P_IP) {
         struct ipv4_header *ip = (void *)cursor;
         if ((void *)(ip + 1) > end)
-            return 0;
+            return QOS_POC_BYPASS;
         if (qos_poc_equal((__u8 *)&ip->source, config->client_v4, 4) &&
             qos_poc_equal((__u8 *)&ip->destination, config->remote_v4, 4))
-            return 1;
+            return QOS_POC_UPLOAD;
         if (qos_poc_equal((__u8 *)&ip->destination, config->client_v4, 4) &&
             qos_poc_equal((__u8 *)&ip->source, config->remote_v4, 4))
-            return 2;
+            return QOS_POC_DOWNLOAD;
     } else if (protocol == ETH_P_IPV6) {
         struct ipv6_header *ip = (void *)cursor;
         if ((void *)(ip + 1) > end)
-            return 0;
+            return QOS_POC_BYPASS;
         if (qos_poc_equal(ip->source, config->client_v6, 16) &&
             qos_poc_equal(ip->destination, config->remote_v6, 16))
-            return 1;
+            return QOS_POC_UPLOAD;
         if (qos_poc_equal(ip->destination, config->client_v6, 16) &&
             qos_poc_equal(ip->source, config->remote_v6, 16))
-            return 2;
+            return QOS_POC_DOWNLOAD;
     }
-    return 0;
+    return QOS_POC_BYPASS;
 }
 
 static NETQMON_BPF_SUBPROGRAM int qos_poc_ingress(struct __sk_buff *skb)
 {
     struct qos_poc_config *config = qos_poc_config();
     if (!config || skb->ifindex != config->ingress_ifindex ||
-        qos_poc_direction(skb, config) != 1)
+        qos_poc_direction(skb, config) != QOS_POC_UPLOAD)
         return TC_ACT_OK;
     qos_poc_observe(skb, 0);
     skb->priority = NETQMON_QOS_CLASSID(NETQMON_QOS_UPLOAD_MAJOR,
@@ -134,9 +140,9 @@ static NETQMON_BPF_SUBPROGRAM void qos_poc_egress(struct __sk_buff *skb)
     struct qos_poc_config *config = qos_poc_config();
     if (!config || skb->ifindex != config->lan_ifindex)
         return;
-    int direction = qos_poc_direction(skb, config);
+    enum qos_poc_direction direction = qos_poc_direction(skb, config);
     qos_poc_observe(skb, 3);
-    if (direction == 2)
+    if (direction == QOS_POC_DOWNLOAD)
         skb->priority = NETQMON_QOS_CLASSID(NETQMON_QOS_DOWNLOAD_MAJOR,
                                           NETQMON_QOS_POC_LEAF_MINOR);
     else
@@ -152,7 +158,7 @@ int netqmon_qos_poc_match(struct __sk_buff *skb)
     if (!config || skb->ifindex != config->ingress_ifindex ||
         skb->priority != NETQMON_QOS_CLASSID(NETQMON_QOS_UPLOAD_MAJOR,
                                             NETQMON_QOS_POC_LEAF_MINOR) ||
-        qos_poc_direction(skb, config) != 1)
+        qos_poc_direction(skb, config) != QOS_POC_UPLOAD)
         return 0;
     qos_poc_observe(skb, 5);
     return -1;

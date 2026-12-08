@@ -52,7 +52,28 @@ struct GatewayState {
     flow_attempts: HashMap<String, u8>,
     flow_partial_retries: HashMap<String, DelayedPartialRetry>,
     flow_notify: Arc<Notify>,
-    flow_capabilities: Option<(u64, bool, bool)>,
+    flow_capabilities: Option<SessionFlowCapabilities>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SessionFlowCapabilities {
+    session_id: u64,
+    revision: u64,
+    block_supported: bool,
+    limit_supported: bool,
+}
+
+impl SessionFlowCapabilities {
+    fn applies_to(self, active_session_id: Option<u64>, revision: Option<u64>) -> bool {
+        active_session_id == Some(self.session_id) && revision == Some(self.revision)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AgentBootLatch {
+    StaleSession,
+    Unchanged,
+    Changed,
 }
 
 #[derive(Clone)]
@@ -237,19 +258,23 @@ impl PolicyHub {
         })
     }
 
-    pub(crate) fn latch_agent_boot(&self, session: &AgentSession, boot_id: &str) -> bool {
+    pub(crate) fn latch_agent_boot_result(
+        &self,
+        session: &AgentSession,
+        boot_id: &str,
+    ) -> AgentBootLatch {
         let Ok(mut gateways) = self.inner.gateways.lock() else {
-            return false;
+            return AgentBootLatch::StaleSession;
         };
         let Some(state) = gateways.get_mut(&session.gateway_id) else {
-            return false;
+            return AgentBootLatch::StaleSession;
         };
         if !state
             .session
             .as_ref()
             .is_some_and(|active| active.id == session.id)
         {
-            return false;
+            return AgentBootLatch::StaleSession;
         }
         let first_latch = state.session_boot_id.is_none();
         let boot_changed = state.flow_boot_id.as_deref() != Some(boot_id);
@@ -262,7 +287,18 @@ impl PolicyHub {
         if first_latch && !boot_changed {
             state.requeue_flow_states(now_ms());
         }
-        boot_changed
+        if boot_changed {
+            AgentBootLatch::Changed
+        } else {
+            AgentBootLatch::Unchanged
+        }
+    }
+
+    pub(crate) fn latch_agent_boot(&self, session: &AgentSession, boot_id: &str) -> bool {
+        matches!(
+            self.latch_agent_boot_result(session, boot_id),
+            AgentBootLatch::Changed
+        )
     }
 
     /// Refresh still-active flow verdicts before their short BPF expiry.
@@ -295,16 +331,13 @@ impl PolicyHub {
             let Some(bundle) = state.bundle.clone() else {
                 return;
             };
-            let Some((revision, block_supported, limit_supported)) = state.flow_capabilities else {
+            let revision = bundle.frame.snapshot_identity().map(|identity| identity.2);
+            let Some(capabilities) = state
+                .flow_capabilities
+                .filter(|capabilities| capabilities.applies_to(Some(session.id), revision))
+            else {
                 return;
             };
-            if !bundle
-                .frame
-                .snapshot_identity()
-                .is_some_and(|identity| identity.2 == revision)
-            {
-                return;
-            }
             (
                 bundle,
                 state
@@ -312,8 +345,8 @@ impl PolicyHub {
                     .values()
                     .cloned()
                     .collect::<Vec<_>>(),
-                block_supported,
-                limit_supported,
+                capabilities.block_supported,
+                capabilities.limit_supported,
             )
         };
 
@@ -379,7 +412,12 @@ impl PolicyHub {
             }) else {
                 return;
             };
-            state.flow_capabilities = Some((revision, block_supported, limit_supported));
+            state.flow_capabilities = Some(SessionFlowCapabilities {
+                session_id: session.id,
+                revision,
+                block_supported,
+                limit_supported,
+            });
             (
                 bundle,
                 state
@@ -462,9 +500,7 @@ impl PolicyHub {
             return None;
         };
         let state = gateway_state(&mut gateways, gateway_id);
-        if let Some(current_boot) = state.session_boot_id.as_deref()
-            && current_boot != boot_id
-        {
+        if is_stale_flow_command_boot(state, &boot_id) {
             return None;
         }
         if state
@@ -526,10 +562,13 @@ impl PolicyHub {
             .as_ref()
             .and_then(|bundle| bundle.frame.snapshot_identity())
             .map(|identity| identity.2);
+        let active_session_id = state.session.as_ref().map(|session| session.id);
         state
             .flow_capabilities
-            .filter(|(capability_revision, _, _)| Some(*capability_revision) == revision)
-            .map_or((false, false), |(_, block, limit)| (block, limit))
+            .filter(|capabilities| capabilities.applies_to(active_session_id, revision))
+            .map_or((false, false), |capabilities| {
+                (capabilities.block_supported, capabilities.limit_supported)
+            })
     }
 
     pub(crate) fn queue_flow_command(&self, mut frame: PolicyWireFrame) -> Result<(), String> {
@@ -586,9 +625,7 @@ impl PolicyHub {
             .lock()
             .map_err(|_| "policy hub is unavailable".to_owned())?;
         let state = gateway_state(&mut gateways, &gateway_id);
-        if let Some(current_boot) = state.session_boot_id.as_deref()
-            && current_boot != boot_id
-        {
+        if is_stale_flow_command_boot(state, &boot_id) {
             return Ok(());
         }
         if let Some(bundle) = &state.bundle {
@@ -605,13 +642,7 @@ impl PolicyHub {
             }
         }
         if let Some(generation) = expected_context_generation {
-            if state.flow_boot_id.as_deref() != Some(boot_id.as_str())
-                || state
-                    .flow_evaluation_contexts
-                    .get(&key)
-                    .map(|context| context.generation)
-                    != Some(generation)
-            {
+            if is_stale_flow_context(state, &key, &boot_id, generation) {
                 return Ok(());
             }
         }
@@ -1110,6 +1141,36 @@ fn gateway_state<'a>(
     })
 }
 
+fn is_stale_flow_command_boot(state: &GatewayState, boot_id: &str) -> bool {
+    state
+        .session_boot_id
+        .as_deref()
+        .is_some_and(|current| current != boot_id)
+}
+
+fn is_stale_flow_context(state: &GatewayState, key: &str, boot_id: &str, generation: u64) -> bool {
+    state.flow_boot_id.as_deref() != Some(boot_id)
+        || state
+            .flow_evaluation_contexts
+            .get(key)
+            .map(|context| context.generation)
+            != Some(generation)
+}
+
+fn command_is_expired_or_stale(
+    frame: &PolicyWireFrame,
+    now: i64,
+    current_revision: Option<u64>,
+) -> bool {
+    flow_command_expires_at(frame).is_none_or(|expires| expires <= now)
+        || current_revision
+            .is_some_and(|current| flow_command_revision(frame).is_none_or(|value| value < current))
+}
+
+fn command_is_current(frame: &PolicyWireFrame, current_revision: Option<u64>) -> bool {
+    current_revision.is_none_or(|current| flow_command_revision(frame) == Some(current))
+}
+
 impl GatewayState {
     fn clear_flow_delivery(&mut self) {
         self.flow_pending.clear();
@@ -1118,6 +1179,7 @@ impl GatewayState {
         self.flow_in_flight.clear();
         self.flow_attempts.clear();
         self.flow_partial_retries.clear();
+        self.flow_capabilities = None;
     }
 
     fn clear_flow_commands(&mut self) {
@@ -1141,21 +1203,12 @@ impl GatewayState {
         let discarded = self
             .flow_pending
             .values()
-            .filter(|frame| {
-                flow_command_expires_at(frame).is_none_or(|expires| expires <= now)
-                    || revision.is_some_and(|current| {
-                        flow_command_revision(frame).is_none_or(|value| value < current)
-                    })
-            })
+            .filter(|frame| command_is_expired_or_stale(frame, now, revision))
             .filter_map(flow_command_id)
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        self.flow_pending.retain(|_, frame| {
-            flow_command_expires_at(frame).is_some_and(|expires| expires > now)
-                && revision.is_none_or(|current| {
-                    flow_command_revision(frame).is_some_and(|value| value >= current)
-                })
-        });
+        self.flow_pending
+            .retain(|_, frame| !command_is_expired_or_stale(frame, now, revision));
         if !discarded.is_empty() {
             let delayed_ids = self
                 .flow_partial_retries
@@ -1171,9 +1224,9 @@ impl GatewayState {
         self.flow_states
             .retain(|_, frame| flow_command_expires_at(frame).is_some_and(|expires| expires > now));
         self.flow_queue.retain(|key| {
-            self.flow_pending.get(key).is_some_and(|frame| {
-                revision.is_none_or(|current| flow_command_revision(frame) == Some(current))
-            })
+            self.flow_pending
+                .get(key)
+                .is_some_and(|frame| command_is_current(frame, revision))
         });
         self.flow_queued = self.flow_queue.iter().cloned().collect();
         if self.flow_queue.len() >= FLOW_COMMAND_QUEUE_CAPACITY {
@@ -1184,8 +1237,7 @@ impl GatewayState {
             .flow_pending
             .iter()
             .filter(|(key, frame)| {
-                !self.flow_queued.contains(*key)
-                    && revision.is_none_or(|current| flow_command_revision(frame) == Some(current))
+                !self.flow_queued.contains(*key) && command_is_current(frame, revision)
             })
             .take(available)
             .map(|(key, _)| key.clone())
@@ -2074,6 +2126,45 @@ mod tests {
             issued_at_ms: now_ms(),
             expires_at_ms: now_ms() + 30_000,
         }
+    }
+
+    #[test]
+    fn stale_session_capabilities_and_boot_frames_cannot_replace_current_session() {
+        let service = PolicyService::open_in_memory().unwrap();
+        let hub = PolicyHub::new();
+        hub.refresh_gateway(&service, "gw-test", false).unwrap();
+        let revision = hub
+            .current_bundle("gw-test")
+            .unwrap()
+            .frame
+            .snapshot_identity()
+            .unwrap()
+            .2;
+        let old = hub.replace_session_after_upgrade("gw-test").unwrap();
+        let mut capabilities = netqmon_protocol::policy::PolicyCapabilities::unsupported();
+        capabilities.application_block = netqmon_protocol::policy::PolicyCapability::Supported;
+        assert_eq!(
+            hub.latch_agent_boot_result(&old, "boot-test"),
+            AgentBootLatch::Changed
+        );
+        hub.record_flow_capabilities(&old, revision, &capabilities);
+        assert_eq!(hub.flow_capabilities("gw-test"), (true, false));
+
+        let current = hub.replace_session_after_upgrade("gw-test").unwrap();
+        assert_eq!(hub.flow_capabilities("gw-test"), (false, false));
+        assert_eq!(
+            hub.latch_agent_boot_result(&old, "boot-stale"),
+            AgentBootLatch::StaleSession
+        );
+        hub.record_flow_capabilities(&old, revision, &capabilities);
+        assert_eq!(hub.flow_capabilities("gw-test"), (false, false));
+
+        assert_eq!(
+            hub.latch_agent_boot_result(&current, "boot-test"),
+            AgentBootLatch::Unchanged
+        );
+        hub.record_flow_capabilities(&current, revision, &capabilities);
+        assert_eq!(hub.flow_capabilities("gw-test"), (true, false));
     }
 
     #[test]

@@ -33,6 +33,7 @@ pub(crate) enum PutRetentionOutcome {
 
 pub(crate) fn apply_retention_update_blocking(
     state: &CollectorState,
+    retention_guard: tokio::sync::OwnedMutexGuard<()>,
     policy: &netqmon_storage::RetentionPolicy,
     now: u64,
 ) -> PutRetentionOutcome {
@@ -47,44 +48,31 @@ pub(crate) fn apply_retention_update_blocking(
         }
         previous
     };
-    if let Some(traffic_queries) = state.traffic_queries.clone() {
-        let (apply_error, post_commit) = {
-            let mut queries = traffic_queries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match queries.apply_flow_sessions_retention(now, policy) {
-                Ok(()) => (None, false),
-                Err(error) => (
-                    Some(error),
-                    queries.backend.last_retention_error_was_post_commit(),
-                ),
-            }
-        };
-        if let Some(error) = apply_error {
-            if post_commit {
-                tracing::error!(
-                    %error,
-                    "Traffic retention committed but trailing maintenance failed; preserving SQLite policy"
-                );
-                state.summary_pages.invalidate();
-                crate::schedule_retention_continuation(state.clone(), false);
-                return PutRetentionOutcome::ApplyFailed { post_commit: true };
-            }
-            tracing::error!(%error, "failed to apply local flow session retention; rolling back SQLite");
-            {
-                let mut inner = state.lock();
-                if let Err(rollback_error) =
-                    inner.storage.save_retention_policy(&previous_policy, now)
-                {
-                    tracing::error!(
-                        %rollback_error,
-                        "failed to roll back SQLite retention policy after traffic retention failed"
-                    );
-                }
-            }
+    if let Err(crate::TrafficRetentionFailure { error, post_commit }) =
+        state.apply_traffic_retention(&retention_guard, now, policy)
+    {
+        if post_commit {
+            tracing::error!(
+                %error,
+                "Traffic retention committed but trailing maintenance failed; preserving SQLite policy"
+            );
             state.summary_pages.invalidate();
-            return PutRetentionOutcome::ApplyFailed { post_commit: false };
+            crate::schedule_retention_continuation(state.clone(), false);
+            return PutRetentionOutcome::ApplyFailed { post_commit: true };
         }
+        tracing::error!(%error, "failed to apply local flow session retention; rolling back SQLite");
+        {
+            let mut inner = state.lock();
+            if let Err(rollback_error) = inner.storage.save_retention_policy(&previous_policy, now)
+            {
+                tracing::error!(
+                    %rollback_error,
+                    "failed to roll back SQLite retention policy after traffic retention failed"
+                );
+            }
+        }
+        state.summary_pages.invalidate();
+        return PutRetentionOutcome::ApplyFailed { post_commit: false };
     }
     state.summary_pages.invalidate();
     PutRetentionOutcome::Ok
@@ -134,8 +122,7 @@ pub(crate) async fn put_retention(State(state): State<CollectorState>, body: Byt
     let task_state = state.clone();
     let task_policy = policy.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        let _retention_guard = retention_guard;
-        apply_retention_update_blocking(&task_state, &task_policy, now)
+        apply_retention_update_blocking(&task_state, retention_guard, &task_policy, now)
     })
     .await;
     let outcome = match outcome {
@@ -182,12 +169,13 @@ pub(crate) async fn run_retention(State(state): State<CollectorState>) -> Respon
     let result = tokio::task::spawn_blocking(move || {
         let _retention_guard = retention_guard;
         let now = now_ms();
-        task_state.run_maintenance_locked(true, now)?;
+        task_state.run_maintenance_locked(crate::MaintenanceKind::Retention, now)?;
         task_state.prune_expired_dns(now, crate::dns_prune_batch_rows())
     })
     .await;
     match result {
-        Ok(Ok((deleted, complete))) => {
+        Ok(Ok(crate::DnsPruneBatch { deleted, progress })) => {
+            let complete = progress == crate::DnsPruneProgress::Complete;
             if !complete {
                 crate::schedule_retention_continuation(state, true);
             }
@@ -425,15 +413,10 @@ pub(crate) struct ReportingUpdate {
     pub(crate) enabled: bool,
 }
 
-fn reporting_coordinator(
-    state: &CollectorState,
-) -> std::sync::Arc<crate::cloud_reporting::scheduler::ReportingCoordinator> {
-    crate::cloud_reporting::scheduler::coordinator()
-        .unwrap_or_else(|| crate::cloud_reporting::scheduler::install(state))
-}
-
 pub(crate) async fn get_reporting(State(state): State<CollectorState>) -> Response {
-    match reporting_coordinator(&state).status(&state) {
+    match crate::cloud_reporting::scheduler::install(&state)
+        .and_then(|coordinator| coordinator.status(&state))
+    {
         Ok(status) => api_ok(status),
         Err(error) => storage_error(error),
     }
@@ -443,14 +426,19 @@ pub(crate) async fn put_reporting(
     State(state): State<CollectorState>,
     Json(update): Json<ReportingUpdate>,
 ) -> Response {
-    match reporting_coordinator(&state).set_enabled(&state, update.enabled) {
+    match crate::cloud_reporting::scheduler::install(&state)
+        .and_then(|coordinator| coordinator.set_enabled(&state, update.enabled))
+    {
         Ok(()) => api_ok(json!({ "enabled": update.enabled })),
         Err(error) => storage_error(error),
     }
 }
 
 pub(crate) async fn post_reporting_run(State(state): State<CollectorState>) -> Response {
-    let coordinator = reporting_coordinator(&state);
+    let coordinator = match crate::cloud_reporting::scheduler::install(&state) {
+        Ok(coordinator) => coordinator,
+        Err(error) => return storage_error(error),
+    };
     match coordinator.start_manual(&state).await {
         Ok(report_id) => (
             StatusCode::ACCEPTED,

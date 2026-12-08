@@ -1,7 +1,9 @@
 use super::*;
 use std::borrow::Borrow;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::OnceLock;
 
 /// Session cursor identifier shared by every cold index that references it.
 ///
@@ -12,11 +14,13 @@ use std::sync::{Arc, OnceLock};
 pub(super) struct SharedSessionId(Arc<str>);
 
 impl SharedSessionId {
+    #[cfg(test)]
     pub(super) fn new(value: &str) -> Self {
         Self(Arc::from(value))
     }
 
     /// Zero-allocation lower bound for ordered range scans.
+    #[cfg(test)]
     pub(super) fn empty() -> Self {
         static EMPTY: OnceLock<Arc<str>> = OnceLock::new();
         Self(Arc::clone(EMPTY.get_or_init(|| Arc::from(""))))
@@ -1273,7 +1277,7 @@ impl ColdRecognitionSummary {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn add(&mut self, id: &str, data: ColdRecognitionData) {
         self.remove(id);
         let session_id = SharedSessionId::new(id);
@@ -1293,19 +1297,7 @@ impl ColdRecognitionSummary {
         }
     }
 
-    pub(super) fn prune_before(&mut self, cutoff_ms: u64) {
-        while let Some(&(ls, _)) = self.order.first() {
-            if ls >= cutoff_ms {
-                break;
-            }
-            let Some((_, victim)) = self.order.pop_first() else {
-                break;
-            };
-            self.entries.remove(&victim);
-        }
-    }
-
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn range(
         &self,
         from_ms: u64,
@@ -1318,6 +1310,18 @@ impl ColdRecognitionSummary {
             ))
             .filter_map(|(_, id)| self.entries.get(id))
     }
+
+    pub(super) fn prune_before(&mut self, cutoff_ms: u64) {
+        while let Some(&(ls, _)) = self.order.first() {
+            if ls >= cutoff_ms {
+                break;
+            }
+            let Some((_, victim)) = self.order.pop_first() else {
+                break;
+            };
+            self.entries.remove(&victim);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1326,13 +1330,18 @@ pub(super) struct RecentRecognitionSummary {
 }
 
 impl RecentRecognitionSummary {
+    /// Drops the compatibility-only cold checkpoint; archive lookup is the
+    /// source of truth after restore.
+    pub(super) fn clear_legacy_cold_recognition_checkpoint(&mut self) {
+        self.cold = None;
+    }
     pub(super) fn remove_cold(&mut self, id: &str) {
         if let Some(cold) = &mut self.cold {
             cold.remove(id);
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn add_cold(&mut self, id: &str, data: ColdRecognitionData) {
         self.cold.get_or_insert_default().add(id, data);
     }
@@ -1341,17 +1350,6 @@ impl RecentRecognitionSummary {
         if let Some(cold) = &mut self.cold {
             cold.prune_before(cutoff_ms);
         }
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn range(
-        &self,
-        from_ms: u64,
-        to_ms: u64,
-    ) -> impl Iterator<Item = &ColdRecognitionData> {
-        self.cold
-            .iter()
-            .flat_map(move |cold| cold.range(from_ms, to_ms))
     }
 }
 
@@ -1413,7 +1411,7 @@ impl SessionSummaries {
         }
     }
 
-    pub(super) fn record_cold_session(&mut self, session: &Session) {
+    pub(super) fn record_cold_device_summary(&mut self, session: &Session) {
         if session.has_traffic() && session.fact.device_id != DeviceId::UNIDENTIFIED {
             self.device_last_traffic
                 .record(session.fact.device_id, session.fact.last_seen_at_ms);

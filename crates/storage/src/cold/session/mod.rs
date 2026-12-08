@@ -37,7 +37,7 @@ use crate::query::{QueryError, SessionScanBudget};
 pub(crate) const SESSION_ROW_GROUP_ROWS: usize = 16_384;
 pub(crate) const SESSION_BATCH_ROWS: usize = 4_096;
 pub(crate) const DEFAULT_SESSION_COW_THRESHOLD: usize = 32_768;
-pub(crate) const MAX_COMPACTED_SESSION_ROWS: u64 = SESSION_ROW_GROUP_ROWS as u64;
+pub(crate) const MAX_COMPACTION_WORKING_SET_ROWS: u64 = SESSION_ROW_GROUP_ROWS as u64;
 
 const SIDX_MAGIC: [u8; 4] = *b"NQSX";
 const SIDX_VERSION: u32 = 1;
@@ -842,7 +842,7 @@ impl SessionArchive {
         self.cow_replace(expected_generation, &[], &BTreeSet::new(), state)
     }
 
-    /// Merges multi-part / COW-delta partitions whose combined row count <= `MAX_COMPACTED_SESSION_ROWS`.
+    /// Merges multi-part / COW-delta partitions within the compaction working-set bound.
     pub(crate) fn compact(&self) -> io::Result<bool> {
         let Some(snapshot) = self.store.pin_for_query()? else {
             return Ok(false);
@@ -859,7 +859,7 @@ impl SessionArchive {
         let target = by_part.into_iter().find(|(_, parts)| {
             let has_delta = parts.iter().any(|p| p.is_cow_delta);
             let total_rows: u64 = parts.iter().map(|p| p.row_count).sum();
-            (parts.len() > 1 || has_delta) && total_rows <= MAX_COMPACTED_SESSION_ROWS
+            (parts.len() > 1 || has_delta) && total_rows <= MAX_COMPACTION_WORKING_SET_ROWS
         });
 
         let Some(((gw, hour), mut parts)) = target else {
@@ -1440,7 +1440,7 @@ impl SessionArchive {
         Self::scan_in_snapshot(self.directory(), &self.store, &snapshot, query)
     }
 
-    pub(crate) fn visit_window(
+    pub(crate) fn visit_window_unordered(
         &self,
         query: SessionScanQuery,
         visit: &mut impl FnMut(&ColdSessionRow) -> io::Result<()>,

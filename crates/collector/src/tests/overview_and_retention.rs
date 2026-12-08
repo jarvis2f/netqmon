@@ -1770,8 +1770,11 @@ async fn put_retention_cancellation_preserves_order_rollback_cache_and_periodic_
         short_task.abort();
         let _ = short_task.await;
 
-        let maint_handle =
-            super::spawn_maintenance(state.clone(), std::time::Duration::from_millis(10), true);
+        let maint_handle = super::spawn_maintenance(
+            state.clone(),
+            std::time::Duration::from_millis(10),
+            crate::MaintenanceKind::Retention,
+        );
         let run_router = int_router.clone();
         let run_task = tokio::spawn(async move {
             run_router

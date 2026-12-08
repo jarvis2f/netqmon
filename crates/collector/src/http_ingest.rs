@@ -445,7 +445,7 @@ pub(crate) fn spawn_endpoint_evidence_maintenance(state: &CollectorState) {
 pub(crate) fn spawn_maintenance(
     state: CollectorState,
     interval: Duration,
-    retention: bool,
+    kind: MaintenanceKind,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
@@ -460,34 +460,34 @@ pub(crate) fn spawn_maintenance(
                 let result = tokio::task::spawn_blocking(move || {
                     let _retention_guard = retention_guard;
                     let now = unix_time_ms();
-                    let result = current.run_maintenance_locked(retention, now);
-                    if matches!(&result, Ok(true)) || retention {
+                    let result = current.run_maintenance_locked(kind, now);
+                    if result.is_ok() || kind == MaintenanceKind::Retention {
                         current.maybe_checkpoint_sqlite_wal();
                     }
                     result
                 })
                 .await;
                 let retry = match result {
-                    Ok(Ok(complete)) => {
+                    Ok(Ok(compaction)) => {
                         tracing::info!(
-                            retention,
-                            complete,
+                            ?kind,
+                            ?compaction,
                             elapsed_ms = started.elapsed().as_millis(),
                             "storage maintenance completed"
                         );
                         false
                     }
                     Ok(Err(error)) => {
-                        let retry = should_retry_maintenance_after_error(retention, &error);
-                        tracing::error!(%error, retention, "storage maintenance failed");
+                        let retry = should_retry_maintenance_after_error(kind, &error);
+                        tracing::error!(%error, ?kind, "storage maintenance failed");
                         if retry {
                             backoff = (backoff * 2).min(Duration::from_secs(10));
                         }
                         retry
                     }
                     Err(error) => {
-                        tracing::error!(%error, retention, "storage maintenance task failed");
-                        retention
+                        tracing::error!(%error, ?kind, "storage maintenance task failed");
+                        kind == MaintenanceKind::Retention
                     }
                 };
                 // Large compaction/checkpoint buffers are freed but glibc can
@@ -531,20 +531,22 @@ async fn run_dns_prune_round(
             let _retention_guard = retention_guard;
             let now = unix_time_ms();
             let result = current.prune_expired_dns(now, batch_size);
-            if matches!(&result, Ok((_, _))) {
+            if result.is_ok() {
                 current.maybe_checkpoint_sqlite_wal();
             }
             result
         })
         .await;
         match result {
-            Ok(Ok((count, complete))) => {
-                deleted = deleted.saturating_add(count);
-                if complete {
+            Ok(Ok(batch)) => {
+                deleted = deleted.saturating_add(batch.deleted);
+                if batch.progress == DnsPruneProgress::Complete {
                     return (deleted, true);
                 }
             }
-            Ok(Err(error)) if should_retry_maintenance_after_error(false, &error) => {
+            Ok(Err(error))
+                if should_retry_maintenance_after_error(MaintenanceKind::Rollup, &error) =>
+            {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
             Ok(Err(error)) => {
@@ -607,7 +609,7 @@ pub(crate) fn schedule_retention_continuation(state: CollectorState, dns_only: b
         let current = state.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _retention_guard = retention_guard;
-            current.run_maintenance_locked(true, unix_time_ms())
+            current.run_maintenance_locked(MaintenanceKind::Retention, unix_time_ms())
         })
         .await;
         match result {
@@ -618,8 +620,11 @@ pub(crate) fn schedule_retention_continuation(state: CollectorState, dns_only: b
     });
 }
 
-pub(crate) fn should_retry_maintenance_after_error(retention: bool, error: &StorageError) -> bool {
-    retention
+pub(crate) fn should_retry_maintenance_after_error(
+    kind: MaintenanceKind,
+    error: &StorageError,
+) -> bool {
+    kind == MaintenanceKind::Retention
         || matches!(
             error,
             StorageError::Sqlite(rusqlite::Error::SqliteFailure(code, _))

@@ -48,6 +48,23 @@ pub const MAX_PAGE_END: u32 = 10_000;
 /// How long a query waits for the shared engine lock before reporting `Busy`.
 pub const QUERY_LOCK_WAIT: Duration = Duration::from_secs(30);
 
+/// Complete grouping budget used by the non-paged rollup executor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct GroupBudget(usize);
+
+impl GroupBudget {
+    pub(crate) const COMPLETE_ROLLUP: Self = Self(262_144);
+
+    #[cfg(test)]
+    pub(crate) const fn new(max_groups: usize) -> Self {
+        Self(max_groups)
+    }
+
+    pub(crate) const fn max_groups(self) -> usize {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct QueryLimits {
     /// Retained for compatibility with existing query limit configurations.
@@ -447,6 +464,7 @@ impl QueryEngine {
                 rust_exec::execute_rollup(
                     parts,
                     plan,
+                    GroupBudget::COMPLETE_ROLLUP,
                     projection,
                     &sources.pruning.tiers,
                     input,

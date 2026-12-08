@@ -28,6 +28,23 @@ tokio::task_local! {
     static INSIGHTS_CACHE: Cache<InsightsCacheKey, Bytes>;
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QueryLane {
+    Interactive,
+    Analysis,
+    Status,
+}
+
+fn lane_for_path(path: &str) -> QueryLane {
+    match path {
+        "/internal/insights" | "/internal/settings/diagnostics" => QueryLane::Analysis,
+        "/internal/overview" | "/internal/overview/status" | "/internal/settings/license" => {
+            QueryLane::Status
+        }
+        _ => QueryLane::Interactive,
+    }
+}
+
 pub(super) fn cached_insights<T: serde::Serialize>(
     key: InsightsCacheKey,
     build: impl FnOnce() -> Result<T, Response>,
@@ -86,12 +103,10 @@ fn wrap_with_parallelism(
         .time_to_live(Duration::from_secs(30))
         .build();
     router.route_layer(from_fn(move |request: Request, next: Next| {
-        let permits = Arc::clone(match request.uri().path() {
-            "/internal/insights" | "/internal/settings/diagnostics" => &analysis_permits,
-            "/internal/overview" | "/internal/overview/status" | "/internal/settings/license" => {
-                &status_permits
-            }
-            _ => &interactive_permits,
+        let permits = Arc::clone(match lane_for_path(request.uri().path()) {
+            QueryLane::Analysis => &analysis_permits,
+            QueryLane::Status => &status_permits,
+            QueryLane::Interactive => &interactive_permits,
         });
         let insights = insights.clone();
         async move {
@@ -123,14 +138,14 @@ async fn read(
     insights: Option<InsightsRead>,
 ) -> Response {
     let started = Instant::now();
-    let path = request.uri().path().to_owned();
-    let Ok(permit) = permits.acquire_owned().await else {
+    let path_without_query = request.uri().path().to_owned();
+    let Ok(lane_permit) = permits.acquire_owned().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let queue_wait = started.elapsed();
     let runtime = tokio::runtime::Handle::current();
     let response = match tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+        let _lane_permit = lane_permit;
         runtime.block_on(async move {
             let Some(insights) = insights else {
                 return next.run(request).await;
@@ -159,7 +174,7 @@ async fn read(
     let elapsed = started.elapsed();
     if elapsed >= Duration::from_secs(1) {
         tracing::warn!(
-            path = %path,
+            path = %path_without_query,
             queue_wait_ms = u64::try_from(queue_wait.as_millis()).unwrap_or(u64::MAX),
             elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             status = response.status().as_u16(),
@@ -420,5 +435,43 @@ mod tests {
         assert!(!heavy.is_finished());
         resume.send(()).unwrap();
         assert_eq!(heavy.await.unwrap().unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn panicking_handler_releases_lane_permit_for_subsequent_requests() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let router = wrap_with_parallelism(
+            Router::new().route(
+                "/internal/insights",
+                get(move || {
+                    let count = Arc::clone(&count);
+                    async move {
+                        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                            panic!("simulated query worker panic");
+                        }
+                        StatusCode::OK
+                    }
+                }),
+            ),
+            2,
+        )
+        .with_state(CollectorState::new("test"));
+
+        let failed = router
+            .clone()
+            .oneshot(request("/internal/insights?secret=should_not_leak"))
+            .await
+            .unwrap();
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let recovered = tokio::time::timeout(
+            Duration::from_secs(1),
+            router.oneshot(request("/internal/insights")),
+        )
+        .await
+        .expect("analysis lane permit must be released after worker panic")
+        .unwrap();
+        assert_eq!(recovered.status(), StatusCode::OK);
     }
 }

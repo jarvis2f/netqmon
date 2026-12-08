@@ -328,7 +328,7 @@ pub(crate) fn sample_batch(cached: &dpi::CachedResult) -> TelemetryBatch {
 pub(crate) fn process_sample(
     shared: &Arc<Mutex<CollectorInner>>,
     cached: &dpi::CachedResult,
-    _processing_guard: &MutexGuard<'_, ()>,
+    processing_guard: &MutexGuard<'_, ClassificationWriter>,
     summary_pages: &query_api::summary_cache::SummaryPageCache,
 ) -> Result<Vec<(TelemetryBatch, FlowAttribution)>, StorageError> {
     let batch = sample_batch(cached);
@@ -348,7 +348,7 @@ pub(crate) fn process_sample(
             &domains,
         )?;
         (
-            ClassificationWork::take(&mut inner),
+            processing_guard.take_work(&mut inner),
             domains,
             recent_dns_domains,
         )

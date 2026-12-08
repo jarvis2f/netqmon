@@ -998,7 +998,7 @@ impl TrafficEngine {
             let Ok(st) = i64::try_from(session.fact.key.started_at_ms) else {
                 continue;
             };
-            if st < window.to_ms {
+            if Self::hot_session_shadows_cold_window(st, window) {
                 let id_ref = if let Some(id) = session.cursor_id.as_deref() {
                     CandidateId::Borrowed(id)
                 } else {
@@ -1026,6 +1026,10 @@ impl TrafficEngine {
         let (cold_count, stats) =
             archive.count_unique_sessions(window.from_ms, window.to_ms, &hot_candidates, budget)?;
         Ok((hot_count.saturating_add(cold_count), stats))
+    }
+
+    fn hot_session_shadows_cold_window(started_at_ms: i64, window: TimeWindow) -> bool {
+        started_at_ms < window.to_ms
     }
 
     /// Count observed gateway/MAC pairs.
@@ -1234,7 +1238,7 @@ impl TrafficEngine {
                 offset: 0,
                 limit: usize::MAX,
             };
-            match archive.visit_window(query, &mut |row| {
+            match archive.visit_window_unordered(query, &mut |row| {
                 if hot_ids.contains(row.session_id.as_str()) {
                     return Ok(());
                 }

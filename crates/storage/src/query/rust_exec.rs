@@ -690,12 +690,12 @@ fn collect_rollup_groups(
 pub(super) fn execute_rollup(
     part_cache: &mut PartCache,
     plan: QueryPlan,
+    group_budget: super::GroupBudget,
     projection: RollupProjection,
     tiers: &[TierSlice],
     input: RustQueryInput<'_>,
     deadline: Instant,
 ) -> Result<Vec<RollupRow>, QueryError> {
-    const MAX_CHART_GROUPS: usize = 262_144;
     let groups = collect_rollup_groups(
         part_cache,
         plan,
@@ -703,7 +703,7 @@ pub(super) fn execute_rollup(
         tiers,
         input,
         None,
-        Some(MAX_CHART_GROUPS),
+        Some(group_budget.max_groups()),
         deadline,
     )?;
     check_deadline(deadline)?;

@@ -15,10 +15,22 @@ fn rollup_maintenance_retries_only_transient_sqlite_lock_errors() {
         None,
     ));
 
-    assert!(super::should_retry_maintenance_after_error(false, &busy));
-    assert!(super::should_retry_maintenance_after_error(false, &locked));
-    assert!(!super::should_retry_maintenance_after_error(false, &io));
-    assert!(super::should_retry_maintenance_after_error(true, &io));
+    assert!(super::should_retry_maintenance_after_error(
+        MaintenanceKind::Rollup,
+        &busy
+    ));
+    assert!(super::should_retry_maintenance_after_error(
+        MaintenanceKind::Rollup,
+        &locked
+    ));
+    assert!(!super::should_retry_maintenance_after_error(
+        MaintenanceKind::Rollup,
+        &io
+    ));
+    assert!(super::should_retry_maintenance_after_error(
+        MaintenanceKind::Retention,
+        &io
+    ));
 }
 
 #[cfg(feature = "rust-heap-meter")]

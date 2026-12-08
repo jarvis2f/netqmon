@@ -27,7 +27,7 @@ use crate::cold::xxh3::xxh3_64;
 pub(crate) const CONTRIB_ROW_GROUP_ROWS: usize = 16_384;
 pub(crate) const CONTRIB_BATCH_ROWS: usize = 4_096;
 pub(crate) const DEFAULT_CONTRIB_COW_THRESHOLD: usize = 32_768;
-pub(crate) const MAX_COMPACTED_CONTRIB_ROWS: u64 = CONTRIB_ROW_GROUP_ROWS as u64;
+pub(crate) const MAX_COMPACTION_WORKING_SET_ROWS: u64 = CONTRIB_ROW_GROUP_ROWS as u64;
 
 const CIDX_MAGIC: [u8; 4] = *b"NQCX";
 const CIDX_VERSION: u32 = 1;
@@ -589,7 +589,7 @@ impl ContribArchive {
         let target = by_part.into_iter().find(|(_, parts)| {
             let has_delta = parts.iter().any(|p| p.is_cow_delta);
             let total_rows: u64 = parts.iter().map(|p| p.row_count).sum();
-            (parts.len() > 1 || has_delta) && total_rows <= MAX_COMPACTED_CONTRIB_ROWS
+            (parts.len() > 1 || has_delta) && total_rows <= MAX_COMPACTION_WORKING_SET_ROWS
         });
         let Some(((gw, hour), mut parts)) = target else {
             return Ok(false);

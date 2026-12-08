@@ -877,7 +877,9 @@ impl Projection {
         archive: Option<&SessionArchive>,
     ) -> io::Result<()> {
         let needs_class_backfill = !self.summaries.app_classification.authority_backfilled;
-        self.summaries.recent_recognition.cold = None;
+        self.summaries
+            .recent_recognition
+            .clear_legacy_cold_recognition_checkpoint();
         let snapshot = archive
             .map(SessionArchive::pin_for_query)
             .transpose()?
@@ -1055,7 +1057,7 @@ impl Projection {
 
     pub(super) fn evict_hot_session_to_cold(&mut self, key: FlowSessionKey) -> bool {
         if let Some(session) = self.sessions.get(&key) {
-            self.summaries.record_cold_session(session);
+            self.summaries.record_cold_device_summary(session);
         }
         self.remove_session(key).is_some()
     }

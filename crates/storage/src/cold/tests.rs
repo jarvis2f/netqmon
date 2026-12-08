@@ -319,7 +319,7 @@ fn visit_window_streams_pruned_rows_without_global_map() {
     let to = hour + 35_000 * 100;
     let mut seen = Vec::new();
     let stats = archive
-        .visit_window(
+        .visit_window_unordered(
             SessionScanQuery {
                 from_ms: from,
                 to_ms: to,
@@ -343,7 +343,7 @@ fn visit_window_streams_pruned_rows_without_global_map() {
 
     let mut mismatched = 0usize;
     let stats = archive
-        .visit_window(
+        .visit_window_unordered(
             SessionScanQuery {
                 from_ms: from,
                 to_ms: to,
@@ -630,7 +630,7 @@ fn session_cow_small_and_large_pin_isolation_cas_and_two_phase_reclaim() {
             .unwrap();
         let mut visited = Vec::new();
         let stats = archive
-            .visit_window(
+            .visit_window_unordered(
                 SessionScanQuery {
                     from_ms,
                     to_ms,

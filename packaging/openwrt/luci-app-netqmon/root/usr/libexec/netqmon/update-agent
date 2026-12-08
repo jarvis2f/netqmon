@@ -208,6 +208,38 @@ validate_package_url() {
     esac
 }
 
+compare_package_revision() {
+    installed_package="$(apk list --installed netqmon-agent 2>/dev/null | awk '$1 ~ /^netqmon-agent-/ {sub(/^netqmon-agent-/, "", $1); print $1; exit}')"
+    case "$installed_package" in
+        "${installed_comparable}"-r*)
+            package_comparison="$(apk version -t "$latest_package_version" "$installed_package" 2>/dev/null)" || fail "failed to compare agent package versions"
+            case "$package_comparison" in '<'|'='|'>') ;; *) fail "failed to compare agent package versions" ;; esac
+            [ "$package_comparison" = ">" ] && update_available=true || update_available=false
+            ;;
+        *) update_available=false ;;
+    esac
+}
+
+compare_apk_channel_version() {
+    if [ -x "$AGENT" ]; then
+        installed_release="$("$AGENT" --version 2>/dev/null | awk '{print $2; exit}')"
+    else
+        installed_release=
+    fi
+    [ -n "$installed_release" ] || fail "cannot determine installed agent release version"
+    latest_comparable="$(apk_release_version "$latest_version")" || fail "unsupported manifest release version"
+    installed_comparable="$(apk_release_version "$installed_release")" || fail "unsupported installed agent release version"
+    comparison="$(apk version -t "$latest_comparable" "$installed_comparable" 2>/dev/null)" || fail "failed to compare agent release versions"
+    case "$comparison" in '<'|'='|'>') ;; *) fail "failed to compare agent release versions" ;; esac
+    if [ "$comparison" = ">" ]; then
+        update_available=true
+    elif [ "$comparison" = "=" ]; then
+        compare_package_revision
+    else
+        update_available=false
+    fi
+}
+
 resolve_update() {
     channel="$(update_channel)"
     format="$(package_format)" || fail "no supported OpenWrt package manager was found"
@@ -237,31 +269,7 @@ resolve_update() {
             fi
             ;;
         apk)
-            if [ -x "$AGENT" ]; then
-                installed_release="$("$AGENT" --version 2>/dev/null | awk '{print $2; exit}')"
-            else
-                installed_release=
-            fi
-            [ -n "$installed_release" ] || fail "cannot determine installed agent release version"
-            latest_comparable="$(apk_release_version "$latest_version")" || fail "unsupported manifest release version"
-            installed_comparable="$(apk_release_version "$installed_release")" || fail "unsupported installed agent release version"
-            comparison="$(apk version -t "$latest_comparable" "$installed_comparable" 2>/dev/null)" || fail "failed to compare agent release versions"
-            case "$comparison" in '<'|'='|'>') ;; *) fail "failed to compare agent release versions" ;; esac
-            if [ "$comparison" = ">" ]; then
-                update_available=true
-            elif [ "$comparison" = "=" ]; then
-                installed_package="$(apk list --installed netqmon-agent 2>/dev/null | awk '$1 ~ /^netqmon-agent-/ {sub(/^netqmon-agent-/, "", $1); print $1; exit}')"
-                case "$installed_package" in
-                    "${installed_comparable}"-r*)
-                        package_comparison="$(apk version -t "$latest_package_version" "$installed_package" 2>/dev/null)" || fail "failed to compare agent package versions"
-                        case "$package_comparison" in '<'|'='|'>') ;; *) fail "failed to compare agent package versions" ;; esac
-                        [ "$package_comparison" = ">" ] && update_available=true || update_available=false
-                        ;;
-                    *) update_available=false ;;
-                esac
-            else
-                update_available=false
-            fi
+            compare_apk_channel_version
             ;;
     esac
 }

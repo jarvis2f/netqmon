@@ -218,6 +218,37 @@ pub fn process_rss_bytes() -> Option<u64> {
 }
 
 const ROLLUP_INTERVAL: Duration = Duration::from_secs(60);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaintenanceKind {
+    Rollup,
+    Retention,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CompactionOutcome {
+    NotApplicable,
+    NotDue,
+    Completed,
+    RetryNextTick,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DnsPruneBatch {
+    deleted: usize,
+    progress: DnsPruneProgress,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DnsPruneProgress {
+    Complete,
+    MorePending,
+}
+
+pub(crate) struct TrafficRetentionFailure {
+    pub(crate) error: std::io::Error,
+    pub(crate) post_commit: bool,
+}
+
 const COMPACTION_INTERVAL_MS: u64 = 5 * 60 * 1000;
 const RETENTION_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAC_DATASET_UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -320,8 +351,12 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
 
     spawn_realtime_publisher(&state);
     spawn_endpoint_evidence_maintenance(&state);
-    spawn_maintenance(state.clone(), ROLLUP_INTERVAL, false);
-    spawn_maintenance(state.clone(), RETENTION_INTERVAL, true);
+    spawn_maintenance(state.clone(), ROLLUP_INTERVAL, MaintenanceKind::Rollup);
+    spawn_maintenance(
+        state.clone(),
+        RETENTION_INTERVAL,
+        MaintenanceKind::Retention,
+    );
     spawn_dns_expiry_maintenance(state.clone());
     spawn_mac_dataset_updates(
         state.clone(),
@@ -611,21 +646,7 @@ fn open_configured_storage(config: &CollectorConfig) -> Result<Storage, Box<dyn 
         }
         StorageBackendMode::Local => {
             let traffic_dir = config.resolved_traffic_data_dir();
-            if traffic_dir == config.database_path {
-                return Err(ConfigError(format!(
-                    "{TRAFFIC_DATA_DIR_ENV} ({}) must be a separate directory from NETQMON_COLLECTOR_DATABASE_PATH ({})",
-                    traffic_dir.display(),
-                    config.database_path.display()
-                ))
-                .into());
-            }
-            if traffic_dir.exists() && !traffic_dir.is_dir() {
-                return Err(ConfigError(format!(
-                    "{TRAFFIC_DATA_DIR_ENV} ({}) exists and is not a directory",
-                    traffic_dir.display()
-                ))
-                .into());
-            }
+            TrafficDirectory::validate(&traffic_dir, Some(&config.database_path))?;
             Storage::sqlite(open_sqlite_for_collector(&config.database_path)?)
         }
     };
@@ -667,6 +688,27 @@ fn initialize_collector_state(
     };
 
     Ok(state)
+}
+
+struct TrafficDirectory<'a>(&'a Path);
+
+impl<'a> TrafficDirectory<'a> {
+    fn validate(traffic_dir: &'a Path, database_path: Option<&Path>) -> Result<Self, ConfigError> {
+        if Some(traffic_dir) == database_path {
+            return Err(ConfigError(format!(
+                "{TRAFFIC_DATA_DIR_ENV} ({}) must be a separate directory from NETQMON_COLLECTOR_DATABASE_PATH ({})",
+                traffic_dir.display(),
+                traffic_dir.display()
+            )));
+        }
+        if traffic_dir.exists() && !traffic_dir.is_dir() {
+            return Err(ConfigError(format!(
+                "{TRAFFIC_DATA_DIR_ENV} ({}) exists and is not a directory",
+                traffic_dir.display()
+            )));
+        }
+        Ok(Self(traffic_dir))
+    }
 }
 
 fn open_sqlite_for_collector(database_path: &Path) -> Result<SqliteStorage, ConfigError> {
@@ -713,7 +755,7 @@ async fn bind_listeners(
 struct CollectorState {
     enrollment_token_hash: [u8; 32],
     inner: Arc<Mutex<CollectorInner>>,
-    processing: Arc<Mutex<()>>,
+    processing: Arc<Mutex<ClassificationWriter>>,
     retention_lock: Arc<tokio::sync::Mutex<()>>,
     query_storage: Option<Arc<Mutex<Storage>>>,
     traffic_queries: Option<Arc<Mutex<query_api::store::StoreQueries>>>,
@@ -726,6 +768,7 @@ struct CollectorState {
     license: Arc<license::LicenseCoordinator>,
     policy_service: Arc<PolicyService>,
     policy_hub: PolicyHub,
+    reporting: Arc<cloud_reporting::scheduler::CoordinatorSlot>,
     #[cfg(test)]
     _test_traffic_dir: Option<Arc<tempfile::TempDir>>,
 }
@@ -875,7 +918,7 @@ impl CollectorState {
             traffic_bytes: 0,
         }));
         let policy_hub = PolicyHub::new();
-        let processing = Arc::new(Mutex::new(()));
+        let processing = Arc::new(Mutex::new(ClassificationWriter));
         let callback_processing = Arc::clone(&processing);
         let weak = Arc::downgrade(&inner);
         let callback_policy_hub = policy_hub.clone();
@@ -930,12 +973,21 @@ impl CollectorState {
             license,
             policy_service,
             policy_hub,
+            reporting: Arc::default(),
             #[cfg(test)]
             _test_traffic_dir: None,
         })
     }
 
-    fn with_traffic_store(mut self, dir: &Path) -> Result<Self, Box<dyn Error>> {
+    fn with_traffic_store(self, dir: &Path) -> Result<Self, Box<dyn Error>> {
+        let db = self.lock().storage.database_file_path();
+        self.attach_traffic_store(TrafficDirectory::validate(dir, db.as_deref())?)
+    }
+
+    fn attach_traffic_store(
+        mut self,
+        TrafficDirectory(dir): TrafficDirectory<'_>,
+    ) -> Result<Self, Box<dyn Error>> {
         std::fs::create_dir_all(dir)?;
         let parent = dir
             .parent()
@@ -1097,7 +1149,7 @@ impl CollectorState {
             let mut inner = self.lock();
             inner.dns_domains.observe(batch);
             let domains = resolve_batch_domains(&inner.storage, batch)?;
-            (ClassificationWork::take(&mut inner), domains)
+            (processing_guard.take_work(&mut inner), domains)
         };
         let analyses = self.sampling.lookup_batch(batch);
         let prepared = (|| -> Result<_, TelemetryIngestError> {
@@ -1311,31 +1363,81 @@ impl CollectorState {
         std::mem::take(&mut self.lock().pending_probe_requests)
     }
 
+    fn apply_traffic_retention(
+        &self,
+        _retention_guard: &tokio::sync::OwnedMutexGuard<()>,
+        now: u64,
+        policy: &netqmon_storage::RetentionPolicy,
+    ) -> Result<(), TrafficRetentionFailure> {
+        let Some(traffic_queries) = self.traffic_queries.clone() else {
+            return Ok(());
+        };
+        let mut queries = traffic_queries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queries
+            .apply_flow_sessions_retention(now, policy)
+            .map_err(|error| TrafficRetentionFailure {
+                error,
+                post_commit: queries.backend.last_retention_error_was_post_commit(),
+            })
+    }
+
     #[cfg(test)]
     fn run_maintenance_at(&self, retention: bool, now: u64) -> Result<bool, StorageError> {
         if tokio::runtime::Handle::try_current().is_err() {
             let _guard = self.retention_lock.blocking_lock();
-            return self.run_maintenance_locked(retention, now);
+            return self
+                .run_maintenance_locked(
+                    if retention {
+                        MaintenanceKind::Retention
+                    } else {
+                        MaintenanceKind::Rollup
+                    },
+                    now,
+                )
+                .map(|_| true);
         }
         if let Ok(_guard) = self.retention_lock.try_lock() {
-            return self.run_maintenance_locked(retention, now);
+            return self
+                .run_maintenance_locked(
+                    if retention {
+                        MaintenanceKind::Retention
+                    } else {
+                        MaintenanceKind::Rollup
+                    },
+                    now,
+                )
+                .map(|_| true);
         }
         std::thread::scope(|scope| {
             scope
                 .spawn(|| {
                     let _guard = self.retention_lock.blocking_lock();
-                    self.run_maintenance_locked(retention, now)
+                    self.run_maintenance_locked(
+                        if retention {
+                            MaintenanceKind::Retention
+                        } else {
+                            MaintenanceKind::Rollup
+                        },
+                        now,
+                    )
+                    .map(|_| true)
                 })
                 .join()
                 .expect("maintenance worker thread must not panic")
         })
     }
 
-    fn run_maintenance_locked(&self, retention: bool, now: u64) -> Result<bool, StorageError> {
+    fn run_maintenance_locked(
+        &self,
+        kind: MaintenanceKind,
+        now: u64,
+    ) -> Result<CompactionOutcome, StorageError> {
         let (policy, traffic_store) = {
             let inner = self.lock();
             let traffic_store = inner.traffic_store.clone();
-            let policy = if traffic_store.is_some() || retention {
+            let policy = if traffic_store.is_some() || kind == MaintenanceKind::Retention {
                 Some(inner.storage.load_retention_policy()?)
             } else {
                 None
@@ -1362,15 +1464,16 @@ impl CollectorState {
             let due = self
                 .last_compaction_ms
                 .load(std::sync::atomic::Ordering::Relaxed);
+            let mut compaction = CompactionOutcome::NotDue;
             if now.saturating_sub(due) >= COMPACTION_INTERVAL_MS {
-                self.last_compaction_ms
-                    .store(now, std::sync::atomic::Ordering::Relaxed);
+                compaction = CompactionOutcome::Completed;
                 if let Err(error) = traffic
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .backend
                     .compact_archive()
                 {
+                    compaction = CompactionOutcome::RetryNextTick;
                     tracing::warn!(%error, "traffic archive compaction failed");
                 }
                 if let Err(error) = traffic
@@ -1379,6 +1482,7 @@ impl CollectorState {
                     .backend
                     .compact_sessions()
                 {
+                    compaction = CompactionOutcome::RetryNextTick;
                     tracing::warn!(%error, "session archive compaction failed");
                 }
                 if let Err(error) = traffic
@@ -1387,7 +1491,12 @@ impl CollectorState {
                     .backend
                     .compact_contrib()
                 {
+                    compaction = CompactionOutcome::RetryNextTick;
                     tracing::warn!(%error, "contribution archive compaction failed");
+                }
+                if compaction == CompactionOutcome::Completed {
+                    self.last_compaction_ms
+                        .store(now, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             match traffic
@@ -1477,34 +1586,48 @@ impl CollectorState {
                     "glibc heap composition"
                 );
             }
-            return Ok(true);
+            return Ok(compaction);
         }
         let mut inner = self.lock();
-        if retention {
+        if kind == MaintenanceKind::Retention {
             let policy = inner.storage.load_retention_policy()?;
             inner.storage.run_retention(now, policy)?;
             self.summary_pages.invalidate();
         } else {
             inner.storage.roll_up_hour_and_day(now)?;
         }
-        Ok(true)
+        Ok(CompactionOutcome::NotApplicable)
     }
 
     fn prune_expired_dns(
         &self,
         now: u64,
         batch_size: usize,
-    ) -> Result<(usize, bool), StorageError> {
+    ) -> Result<DnsPruneBatch, StorageError> {
         let mut inner = self.lock();
         if !matches!(&inner.storage, Storage::Sqlite(_)) {
-            return Ok((0, true));
+            return Ok(DnsPruneBatch {
+                deleted: 0,
+                progress: DnsPruneProgress::Complete,
+            });
         }
         let policy = inner.storage.load_retention_policy()?;
         match &mut inner.storage {
             Storage::Sqlite(sqlite) => sqlite
                 .prune_dns_observations(now, policy.dns_days, batch_size)
+                .map(|(deleted, complete)| DnsPruneBatch {
+                    deleted,
+                    progress: if complete {
+                        DnsPruneProgress::Complete
+                    } else {
+                        DnsPruneProgress::MorePending
+                    },
+                })
                 .map_err(Into::into),
-            Storage::ClickHouse(_) => Ok((0, true)),
+            Storage::ClickHouse(_) => Ok(DnsPruneBatch {
+                deleted: 0,
+                progress: DnsPruneProgress::Complete,
+            }),
         }
     }
 
@@ -1523,11 +1646,18 @@ impl CollectorState {
         if threshold_bytes == 0 {
             return;
         }
-        let path = { self.lock().storage.database_file_path() };
-        let Some(path) = path else {
+        let Some(path) = self.sqlite_checkpoint_path() else {
             return;
         };
-        match SqliteStorage::checkpoint_wal_if_larger_than(&path, threshold_bytes) {
+        Self::checkpoint_sqlite_path(&path, threshold_bytes);
+    }
+
+    fn sqlite_checkpoint_path(&self) -> Option<PathBuf> {
+        self.lock().storage.database_file_path()
+    }
+
+    fn checkpoint_sqlite_path(path: &Path, threshold_bytes: u64) {
+        match SqliteStorage::checkpoint_wal_if_larger_than(path, threshold_bytes) {
             Ok(Some(stats)) if stats.busy == 0 => tracing::info!(
                 threshold_bytes,
                 wal_bytes_before = stats.wal_bytes_before,
@@ -1637,9 +1767,11 @@ struct ClassificationWork {
     favicon_endpoints: FaviconEndpointCache,
 }
 
-impl ClassificationWork {
-    fn take(inner: &mut CollectorInner) -> Self {
-        Self {
+struct ClassificationWriter;
+
+impl ClassificationWriter {
+    fn take_work(&self, inner: &mut CollectorInner) -> ClassificationWork {
+        ClassificationWork {
             classifier: inner.classifier.clone(),
             geo_provider: Arc::clone(&inner.geo_provider),
             device_identifier: inner.device_identifier.clone(),
@@ -1649,7 +1781,9 @@ impl ClassificationWork {
             favicon_endpoints: std::mem::take(&mut inner.favicon_endpoints),
         }
     }
+}
 
+impl ClassificationWork {
     fn restore(self, inner: &mut CollectorInner) {
         inner.classification_cache = self.classification_cache;
         inner.service_bindings = self.service_bindings;

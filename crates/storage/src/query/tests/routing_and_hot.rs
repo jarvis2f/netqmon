@@ -965,6 +965,7 @@ fn rust_rollup_groups_100000_hot_rows_and_groups() {
         let result = rust_exec::execute_rollup(
             &mut cache,
             plan,
+            GroupBudget::COMPLETE_ROLLUP,
             projection,
             &[],
             hot_query_input(&hot, plan.window),
@@ -977,6 +978,21 @@ fn rust_rollup_groups_100000_hot_rows_and_groups() {
             100_000
         );
     }
+
+    let overflow = rust_exec::execute_rollup(
+        &mut cache,
+        QueryPlan {
+            dimension: Dimension::Application,
+            limit: 4096,
+            ..plan(DAY, 2 * DAY)
+        },
+        GroupBudget::new(10),
+        RollupProjection::default(),
+        &[],
+        hot_query_input(&hot, plan(DAY, 2 * DAY).window),
+        deadline,
+    );
+    assert!(matches!(overflow, Err(QueryError::ScanBudget(_))));
 }
 
 #[test]
