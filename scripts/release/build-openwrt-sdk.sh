@@ -24,6 +24,13 @@ test -f "$feed_dir/netqmon/Makefile"
 test -f "$feed_dir/luci-app-netqmon/Makefile"
 
 cd "$sdk_dir"
+# Retain the release SDK's pinned feed revisions, using GitHub mirrors just as
+# openwrt/gh-action-sdk does. Mixing snapshot feeds back in defeats the pin.
+sed \
+  -e 's,https://git.openwrt.org/feed/,https://github.com/openwrt/,' \
+  -e 's,https://git.openwrt.org/openwrt/,https://github.com/openwrt/,' \
+  -e 's,https://git.openwrt.org/project/,https://github.com/openwrt/,' \
+  feeds.conf.default > feeds.conf
 printf '\nsrc-link action %s\n' "$feed_dir" >> feeds.conf
 ./scripts/feeds update -a
 ./scripts/feeds install -p base ethtool
