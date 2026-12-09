@@ -1,9 +1,4 @@
 /**
- * netqmon standard formatting utilities
- * Compliant with docs/UI_DESIGN_SPEC.md Section 58 & 59
- */
-
-/**
  * Format raw bytes into human-readable binary units (B, KB, MB, GB, TB, PB)
  */
 export function formatBytes(bytes: number, decimals = 1): string {
@@ -231,17 +226,11 @@ export function formatTimestamp(
   return date.toLocaleString(loc);
 }
 
-/**
- * Generate Cloudflare Radar domain URL
- */
 export function cloudflareDomainUrl(domain?: string | null): string {
   const clean = domain ? domain.trim() : "";
   return `https://radar.cloudflare.com/zh-cn/domains/domain/${encodeURIComponent(clean)}`;
 }
 
-/**
- * Generate Cloudflare Radar ASN URL
- */
 export function cloudflareAsnUrl(asn: number | string): string {
   const cleanAsn = String(asn).replace(/^as/i, "").trim();
   return `https://radar.cloudflare.com/zh-cn/routing/as${cleanAsn}`;
@@ -260,64 +249,44 @@ export function isLocalIp(rawIp?: string | null): boolean {
   let ip = rawIp.trim();
   if (!ip || ip.toLowerCase() === "localhost") return true;
 
-  // Handle bracketed IPv6 with port like [::1]:8080
   if (ip.startsWith("[") && ip.includes("]")) {
     const end = ip.indexOf("]");
     ip = ip.slice(1, end);
   } else if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}:\d+$/.test(ip)) {
-    // IPv4 with port like 192.168.1.1:80
     ip = ip.split(":")[0];
   }
 
-  // Handle IPv4-mapped IPv6, e.g., ::ffff:192.168.1.1
   const ipv4Mapped = ip.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i);
   const targetIp = ipv4Mapped ? ipv4Mapped[1] : ip;
 
-  // IPv4 check
   const v4Parts = targetIp.split(".").map(Number);
   if (
     v4Parts.length === 4 &&
     v4Parts.every((p) => !isNaN(p) && p >= 0 && p <= 255)
   ) {
     const [a, b] = v4Parts;
-    // 10.0.0.0/8
     if (a === 10) return true;
-    // 172.16.0.0/12 (172.16.0.0 - 172.31.255.255)
     if (a === 172 && b >= 16 && b <= 31) return true;
-    // 192.168.0.0/16
     if (a === 192 && b === 168) return true;
-    // 127.0.0.0/8 (Loopback)
     if (a === 127) return true;
-    // 169.254.0.0/16 (Link-local)
     if (a === 169 && b === 254) return true;
-    // 100.64.0.0/10 (Carrier Grade NAT: 100.64.0.0 - 100.127.255.255)
     if (a === 100 && b >= 64 && b <= 127) return true;
-    // 0.0.0.0/8 (Current network / unspecified)
     if (a === 0) return true;
-    // Multicast (224.0.0.0/4: 224 - 239)
     if (a >= 224 && a <= 239) return true;
-    // Broadcast / Reserved (240.0.0.0/4: 240 - 255)
     if (a >= 240) return true;
 
     return false;
   }
 
-  // IPv6 check
   const lower = targetIp.toLowerCase();
   if (lower === "::1" || lower === "::") return true;
-  // Link-local: fe80::/10 (fe80... to febf...)
   if (/^fe[89ab]/i.test(lower)) return true;
-  // Unique local: fc00::/7 (fc00... to fdff...)
   if (/^f[cd]/i.test(lower)) return true;
-  // Multicast: ff00::/8
   if (/^ff/i.test(lower)) return true;
 
   return false;
 }
 
-/**
- * Generate ipinfo.io URL
- */
 export function ipInfoUrl(ip?: string | null): string {
   const clean = ip ? ip.trim() : "";
   return `https://ipinfo.io/${encodeURIComponent(clean)}`;

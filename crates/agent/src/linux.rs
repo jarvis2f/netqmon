@@ -12,7 +12,7 @@ use portable_atomic::AtomicU64;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use libbpf_rs::skel::{OpenSkel as _, SkelBuilder as _};
+use libbpf_rs::skel::SkelBuilder as _;
 use libbpf_rs::{ErrorKind, MapCore, MapFlags, MapHandle, MapType, RingBufferBuilder};
 use netqmon_protocol::PROTOCOL_VERSION;
 use netqmon_protocol::v1::{
@@ -41,6 +41,8 @@ use crate::telemetry;
 use crate::topology::TopologyContext;
 use crate::transport::{self, SampleQueue, TelemetryQueue};
 
+#[allow(unsafe_code)]
+mod bpf_token;
 mod capabilities;
 mod map_options;
 pub(crate) mod neighbor;
@@ -63,6 +65,11 @@ const SAMPLE_BUDGET_GC_INTERVAL: Duration = Duration::from_secs(30);
 const SAMPLE_BUDGET_GC_MAX_ENTRIES: usize = 2048;
 const PENDING_SAMPLE_EVENT_CAPACITY: usize = 512;
 const SAMPLE_EVENT_HEADER_SIZE: usize = 80;
+const SAMPLE_COUNTER_SAMPLED_FLOWS: u32 = 0;
+const SAMPLE_COUNTER_SAMPLED_BYTES: u32 = 1;
+const SAMPLE_COUNTER_SAMPLE_DROPS: u32 = 2;
+const SAMPLE_COUNTER_DROPPED_SAMPLE_BYTES: u32 = 3;
+const SAMPLE_COUNTER_SUBMITTED_EVENTS: u32 = 4;
 const SAMPLE_EVENT_MAX_PAYLOAD_SIZE: usize = 4096;
 const FIREWALL_CONFIG_PATH: &str = "/etc/config/firewall";
 
@@ -166,6 +173,15 @@ impl Error for AgentError {}
 pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
     let interface = config.interface.clone();
     let log_level = config.log_level;
+    #[cfg(not(feature = "qos-client-priority"))]
+    if config.policy_client_total_enabled {
+        log_warn(
+            log_level,
+            format_args!(
+                "client-total backend was requested but is not included in this Agent build"
+            ),
+        );
+    }
     let configured_interfaces = config
         .interfaces
         .iter()
@@ -180,8 +196,6 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         .map_err(|error| AgentError::Runtime(error.to_string()))?;
     let session_boot_id = session_boot_id();
     let flow_policy_boot_id = session_boot_id.clone();
-    // Track exact Flow IDs as soon as the BPF path is ready so the Collector can
-    // identify applications before it has an application policy to enforce.
     let policy_flows_enabled = Arc::new(AtomicBool::new(false));
     let flow_commands_enabled = Arc::new(AtomicBool::new(false));
     let flow_alias_cache = Arc::new(Mutex::new(PolicyFlowAliasCache::default()));
@@ -199,24 +213,6 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
     let devices = Arc::new(Mutex::new(DeviceObservationCache::default()));
     let conntrack = Arc::new(RwLock::new(Arc::new(ConntrackContext::discover())));
     let conntrack_stats = Arc::new(ConntrackStats::default());
-    let priority_config_requested = {
-        #[cfg(feature = "qos-client-priority")]
-        {
-            std::env::var_os("NETQMON_QOS_PRIORITY_CONFIG").is_some_and(|value| !value.is_empty())
-        }
-        #[cfg(not(feature = "qos-client-priority"))]
-        {
-            false
-        }
-    };
-    let tcx_supported = if config.attach_backend == crate::config::AttachBackend::Netlink
-        || priority_config_requested
-    {
-        false
-    } else {
-        capabilities::probe_tcx_backend(&config).is_ok()
-    };
-    let selected_backend = tc::requested_backend(config.attach_backend, tcx_supported);
     let capture_is_bridge = network
         .snapshot
         .interfaces
@@ -256,8 +252,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         rodata.sample_max_bytes_per_flow =
             u32::try_from(config.sample_max_bytes_per_flow).unwrap_or(4096);
     }
-    let skeleton = open_skeleton
-        .load()
+    let skeleton = bpf_token::load(open_skeleton)
         .map_err(|error| classify_bpf_error(BpfStage::Load, error))?;
     #[cfg(feature = "qos-client-priority")]
     let priority_maps = Arc::new(Mutex::new(
@@ -276,15 +271,47 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         .map_err(|error| AgentError::Runtime(format!("QoS priority map gate: {error:#}")))?,
     ));
     #[cfg(feature = "qos-client-priority")]
-    let qos_priority_runtime = crate::linux::qos_priority_runtime::PriorityRuntime::prepare(
+    let qos_priority_runtime = match crate::linux::qos_priority_runtime::PriorityRuntime::prepare(
         &config,
         &observation_interfaces,
         Arc::clone(&priority_maps),
-    )
-    .map_err(|error| AgentError::Runtime(format!("QoS priority runtime gate: {error:#}")))?
-    .map(|runtime| Arc::new(Mutex::new(runtime)));
+    ) {
+        Ok(runtime) => runtime.map(|runtime| Arc::new(Mutex::new(runtime))),
+        Err(error)
+            if config.policy_client_total_enabled
+                && !std::env::var_os("NETQMON_QOS_PRIORITY_CONFIG")
+                    .is_some_and(|value| !value.is_empty())
+                && error.is::<qos_priority_runtime::PriorityPreflightError>()
+                && qos_priority_runtime::safe_preflight_fallback(&config).unwrap_or(false) =>
+        {
+            log_warn(
+                log_level,
+                format_args!(
+                    "QoS priority preflight unavailable; retaining the existing policy backend: {error:#}"
+                ),
+            );
+            None
+        }
+        Err(error) => {
+            return Err(AgentError::Runtime(format!(
+                "QoS priority runtime gate: {error:#}"
+            )));
+        }
+    };
     #[cfg(feature = "qos-client-priority")]
     eprintln!("QoS priority BPF maps verified");
+    #[cfg(feature = "qos-client-priority")]
+    let priority_runtime_active = qos_priority_runtime.is_some();
+    #[cfg(not(feature = "qos-client-priority"))]
+    let priority_runtime_active = false;
+    let tcx_supported = if config.attach_backend == crate::config::AttachBackend::Netlink
+        || priority_runtime_active
+    {
+        false
+    } else {
+        capabilities::probe_tcx_backend(&config).is_ok()
+    };
+    let selected_backend = tc::requested_backend(config.attach_backend, tcx_supported);
     #[cfg(feature = "qos-client-path-probe")]
     let mut qos_path_probe = (|| -> anyhow::Result<_> {
         qos_path_probe::prepare(
@@ -326,6 +353,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
             .update(&key, &[1], MapFlags::ANY)
             .map_err(|error| AgentError::Runtime(error.to_string()))?;
     }
+    publish_l3_ifindices(&skeleton.maps.l3_ifindexes, &observation_interfaces)?;
     let attach_tcx = |targets: &[(String, i32)]| {
         targets
             .iter()
@@ -768,7 +796,6 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                         if interfaces_changed {
                             hooks.clear();
                             hooks_attached = false;
-                            observation_interfaces = refreshed_observation.clone();
                             if let Ok(mut aliases) = flow_alias_cache.lock() {
                                 aliases.clear();
                             }
@@ -783,11 +810,14 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                                     }
                                 }
                             }
-                            let observed_ifindex_keys =
-                                skeleton.maps.observed_ifindexes.keys().collect::<Vec<_>>();
-                            for key in observed_ifindex_keys {
-                                if let Err(error) = skeleton.maps.observed_ifindexes.delete(&key) {
-                                    cleanup_errors.push(error.to_string());
+                            for map in [
+                                &skeleton.maps.observed_ifindexes,
+                                &skeleton.maps.l3_ifindexes,
+                            ] {
+                                for key in map.keys().collect::<Vec<_>>() {
+                                    if let Err(error) = map.delete(&key) {
+                                        cleanup_errors.push(error.to_string());
+                                    }
                                 }
                             }
                             if !cleanup_errors.is_empty() {
@@ -801,6 +831,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                                 last_interface_reconcile_error = Some(detail);
                                 continue;
                             }
+                            observation_interfaces = refreshed_observation.clone();
                         }
                         if !refreshed_observation.is_empty() {
                             observation_interfaces = refreshed_observation;
@@ -828,6 +859,18 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                                     }
                                     last_interface_reconcile_error = Some(detail);
                                 }
+                            }
+                            if let Err(error) = publish_l3_ifindices(
+                                &skeleton.maps.l3_ifindexes,
+                                &observation_interfaces,
+                            ) {
+                                observed_map_ready = false;
+                                let detail =
+                                    format!("could not refresh L3 interface indices: {error}");
+                                if last_interface_reconcile_error.as_ref() != Some(&detail) {
+                                    log_warn(log_level, format_args!("{detail}"));
+                                }
+                                last_interface_reconcile_error = Some(detail);
                             }
                             if observed_map_ready {
                                 let attached = match active_backend {
@@ -1199,10 +1242,6 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                                         }
                                     }
                                     if let Some(id) = delta.policy_flow_id.as_deref() {
-                                        // Legacy (non-priority) Agents also need the
-                                        // client-facing ifindex to verify download
-                                        // aliases. Fall back to the configured LAN
-                                        // interface when the priority runtime is absent.
                                         let client_delivery_ifindex = priority_delivery_ifindex
                                             .or_else(|| {
                                                 observation_interfaces
@@ -1316,6 +1355,8 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                                         FlowState::Idle => WireFlowLifecycle::Idle,
                                         FlowState::End => WireFlowLifecycle::Ended,
                                     },
+                                    boot_epoch_ms,
+                                    event.first_seen_ns,
                                     telemetry::unix_ms(SystemTime::now()),
                                     event.policy_flow_id.as_deref(),
                                 ));
@@ -1346,12 +1387,18 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                 }
             }
             let sent_at = telemetry::unix_ms(SystemTime::now());
-            let sample_events = read_indexed_counter(&skeleton.maps.sample_counters, 4);
-            let sampled_flows = read_indexed_counter(&skeleton.maps.sample_counters, 0);
-            let sampled_bytes = read_indexed_counter(&skeleton.maps.sample_counters, 1);
-            let sample_drops = read_indexed_counter(&skeleton.maps.sample_counters, 2)
-                + sample_queue.drops().0
-                + pending_sample_events.drops().0;
+            let sample_events = read_indexed_counter(
+                &skeleton.maps.sample_counters,
+                SAMPLE_COUNTER_SUBMITTED_EVENTS,
+            );
+            let sampled_flows =
+                read_indexed_counter(&skeleton.maps.sample_counters, SAMPLE_COUNTER_SAMPLED_FLOWS);
+            let sampled_bytes =
+                read_indexed_counter(&skeleton.maps.sample_counters, SAMPLE_COUNTER_SAMPLED_BYTES);
+            let sample_drops =
+                read_indexed_counter(&skeleton.maps.sample_counters, SAMPLE_COUNTER_SAMPLE_DROPS)
+                    + sample_queue.drops().0
+                    + pending_sample_events.drops().0;
             diagnostics_hub.update_sampling(
                 last_sample_budget_entries,
                 sample_events,
@@ -1410,8 +1457,10 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                     sampled_flows,
                     sampled_bytes,
                     dropped_samples: sample_drops,
-                    dropped_sample_bytes: read_indexed_counter(&skeleton.maps.sample_counters, 3)
-                        + sample_queue.drops().1
+                    dropped_sample_bytes: read_indexed_counter(
+                        &skeleton.maps.sample_counters,
+                        SAMPLE_COUNTER_DROPPED_SAMPLE_BYTES,
+                    ) + sample_queue.drops().1
                         + pending_sample_events.drops().1,
                     sample_config: Some(netqmon_protocol::v1::SampleConfig {
                         enabled: config.sample_enabled,
@@ -1464,9 +1513,6 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         thread::sleep(SHUTDOWN_POLL_INTERVAL.min(next_wakeup.saturating_duration_since(now)));
     }
 
-    // Join snapshot/reconciliation work before exporting final map state or
-    // detaching classification and deleting owned queues. A pending policy
-    // command must not recreate resources while the data path is torn down.
     policy_receiver.stop();
     #[cfg(feature = "qos-client-priority")]
     let priority_shutdown_error = qos_priority_runtime.as_ref().and_then(|runtime| {
@@ -1521,9 +1567,27 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
 }
 
 fn observation_hooks() -> (bool, bool) {
-    // The dedicated egress program suppresses packets whose ingress interface
-    // is already observed while retaining host-originated proxy replies.
     (true, true)
+}
+
+fn publish_l3_ifindices<M: MapCore>(map: &M, targets: &[(String, i32)]) -> Result<(), AgentError> {
+    // ARPHRD_NONE (65534) covers TUN and WireGuard RAW IP interfaces.
+    for (name, ifindex) in targets {
+        let path = Path::new("/sys/class/net").join(name).join("type");
+        let kind = fs::read_to_string(&path).map_err(|error| {
+            AgentError::MissingInterface(format!("could not read link type for {name}: {error}"))
+        })?;
+        if kind.trim() != "65534" {
+            continue;
+        }
+        let key = u32::try_from(*ifindex)
+            .map_err(|_| AgentError::Runtime("interface index overflow".to_owned()))?
+            .to_ne_bytes();
+        map.update(&key, &[1], MapFlags::ANY).map_err(|error| {
+            AgentError::Runtime(format!("could not mark {name} as L3: {error}"))
+        })?;
+    }
+    Ok(())
 }
 
 fn resolve_observation_interfaces(
@@ -2125,8 +2189,6 @@ impl SampleBudgetGc {
             return 0;
         }
 
-        // A deleted/expired cursor means the next complete walk starts at the
-        // first key.  `lookup_into` reuses this value buffer for every entry.
         if let Some(cursor) = self.cursor.as_deref()
             && !map
                 .lookup_into(cursor, &mut vec![0; value_size], MapFlags::ANY)
@@ -2153,7 +2215,6 @@ impl SampleBudgetGc {
         let mut last_live = self.cursor.clone();
 
         loop {
-            // Capture the successor before possibly deleting `current`.
             let successor = next_map_key(map, Some(&current), key_size);
             let found = map
                 .lookup_into(&current, &mut value, MapFlags::ANY)
@@ -2180,9 +2241,6 @@ impl SampleBudgetGc {
             match successor {
                 Ok(Some(next)) if scanned < SAMPLE_BUDGET_GC_MAX_ENTRIES => current = next,
                 Ok(Some(_)) => {
-                    // Resume after a key that is still present.  If all keys
-                    // in this slice were stale, retaining the previous cursor
-                    // causes a bounded re-scan and the stale entries disappear.
                     self.cursor = last_live;
                     break;
                 }
@@ -2376,8 +2434,6 @@ fn process_flow_entry<M: MapCore + ?Sized>(
         tcp_idle_timeout_seconds,
         udp_idle_timeout_seconds,
     ) {
-        // Fetch the latest counters atomically with deletion so packets
-        // observed between the first lookup and cleanup are still emitted.
         match map.lookup_and_delete(raw_key) {
             Ok(Some(latest)) => {
                 if let Ok(latest) = FlowCounters::try_from(latest.as_slice()) {
@@ -2569,7 +2625,6 @@ fn resolve_interface(interface: &str) -> Result<i32, AgentError> {
 fn probe_map_creation() -> Result<(), AgentError> {
     let opts = map_options::map_create_options();
 
-    // 1. Probe BPF syscall & Hash map support (observed_ifindexes, sample_budgets)
     MapHandle::create(
         MapType::Hash,
         Some("nqm_hash_prb"),
@@ -2581,7 +2636,6 @@ fn probe_map_creation() -> Result<(), AgentError> {
     .map(drop)
     .map_err(|err| classify_map_error("Hash", err))?;
 
-    // 2. Probe LRU Hash map support (flow_map)
     MapHandle::create(
         MapType::LruHash,
         Some("nqm_lru_prb"),
@@ -2593,7 +2647,6 @@ fn probe_map_creation() -> Result<(), AgentError> {
     .map(drop)
     .map_err(|err| classify_map_error("LRU hash", err))?;
 
-    // 3. Probe Array map support (dns_drop_count, sample_counters)
     MapHandle::create(
         MapType::Array,
         Some("nqm_arr_prb"),
@@ -2605,7 +2658,6 @@ fn probe_map_creation() -> Result<(), AgentError> {
     .map(drop)
     .map_err(|err| classify_map_error("Array", err))?;
 
-    // 4. Probe Ringbuf support (required for DNS/DHCP/Discovery/Sample events, Linux >= 5.8)
     MapHandle::create(MapType::RingBuf, Some("nqm_rb_prb"), 0, 0, 4096, &opts)
         .map(drop)
         .map_err(|err| classify_map_error("Ringbuf (requires Linux >= 5.8)", err))?;
@@ -2631,7 +2683,7 @@ enum BpfStage {
 fn classify_bpf_error(stage: BpfStage, error: libbpf_rs::Error) -> AgentError {
     let detail = match stage {
         BpfStage::Open => format!("could not open embedded object ({error})"),
-        BpfStage::Load => format!("could not load classifier ({error})"),
+        BpfStage::Load => format!("could not load classifier ({error:#})"),
     };
 
     match error.kind() {

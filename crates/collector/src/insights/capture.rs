@@ -3,7 +3,8 @@ use serde_json::json;
 
 use crate::realtime::{GatewayHealthSnapshot, RealtimeSnapshot};
 
-use super::model::{Insight, InsightSeverity, InsightWindow, to_i64, to_u64};
+use super::model::to_u64;
+use super::model::{Insight, InsightSeverity, InsightWindow, to_i64};
 
 pub(crate) fn query_capture_insights(
     connection: &Connection,

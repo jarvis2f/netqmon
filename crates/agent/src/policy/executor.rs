@@ -135,8 +135,12 @@ fn runtime_topology(config: &AgentConfig, flow_bpf_ready: bool) -> PolicyTopolog
             && topology
                 .lan_interfaces
                 .iter()
-                .chain(&topology.wan_interfaces)
                 .all(|interface| config.interfaces.contains(interface))
+            && (topology.wan_shaping_interface.is_some()
+                || topology
+                    .wan_interfaces
+                    .iter()
+                    .all(|interface| config.interfaces.contains(interface)))
             && qdisc::application_shaping_supported().is_ok()
         {
             topology.capabilities.application_limit = PolicyCapability::Supported;
@@ -156,9 +160,10 @@ pub(crate) fn priority_runtime_capabilities(
     };
     PolicyCapabilities {
         client_block,
-        client_limit: PolicyCapability::Supported,
+        client_limit: PolicyCapability::Unsupported,
         application_block: application_capability,
         application_limit: application_capability,
+        client_total_limit: None,
     }
 }
 
@@ -239,6 +244,9 @@ impl NftRunner for SystemNftRunner {
             .iter()
             .chain(topology.wan_interfaces.iter())
             .cloned()
+            .chain(topology.shaping_wan().map(str::to_owned))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect::<Vec<_>>();
         mark::inspect_conflicts(&interfaces, owned)
     }
@@ -1121,20 +1129,23 @@ pub(crate) fn status_json(config: &AgentConfig) -> serde_json::Value {
     let state = state::load_any(&config.policy_state_path).ok().flatten();
     let topology = capabilities::inspect(config);
     #[cfg(feature = "qos-client-priority")]
-    let policy_backend = match std::env::var_os("NETQMON_QOS_PRIORITY_CONFIG") {
-        None => "legacy",
-        Some(_) => "priority",
+    let policy_backend = if config.policy_client_total_enabled
+        || std::env::var_os("NETQMON_QOS_PRIORITY_CONFIG").is_some_and(|value| !value.is_empty())
+    {
+        "priority"
+    } else {
+        "legacy"
     };
     #[cfg(not(feature = "qos-client-priority"))]
-    let policy_backend = if std::env::var_os("NETQMON_QOS_PRIORITY_CONFIG").is_some() {
+    let policy_backend = if config.policy_client_total_enabled
+        || std::env::var_os("NETQMON_QOS_PRIORITY_CONFIG").is_some_and(|value| !value.is_empty())
+    {
         "unavailable"
     } else {
         "legacy"
     };
     serde_json::json!({
         "policy_backend": policy_backend,
-        // This command runs in a new process. Its environment cannot attest
-        // to the backend selected by an already-running Agent.
         "policy_backend_status_source": "cli_process_environment",
         "policy_backend_runtime_verified": false,
         "gateway_id": state.as_ref().map(|state| state.gateway_id.as_str()),
@@ -1146,7 +1157,8 @@ pub(crate) fn status_json(config: &AgentConfig) -> serde_json::Value {
         "client_limit_reason_code": topology.client_limit_reason_code,
         "client_limit_reason": topology.client_limit_reason,
         "one_arm_return_path_verified": config.policy_one_arm_return_path_verified,
-        "interface_capacities": topology.lan_interfaces.iter().chain(topology.wan_interfaces.iter()).collect::<std::collections::BTreeSet<_>>().into_iter().map(|interface| {
+        "wan_shaping_interface": topology.shaping_wan(),
+        "interface_capacities": topology.lan_interfaces.iter().chain(topology.wan_interfaces.iter()).map(String::as_str).chain(topology.shaping_wan()).collect::<std::collections::BTreeSet<_>>().into_iter().map(|interface| {
             let capacity = super::capacity::effective(interface, config.policy_interface_capacity_bps.get(interface).copied());
             let measured = capacity.as_ref().ok();
             serde_json::json!({"interface": interface, "capacity_bps": measured.map(|capacity| capacity.bps), "source": measured.map(|capacity| capacity.source), "link_interfaces": measured.map(|capacity| &capacity.link_interfaces), "reason": capacity.as_ref().err()})
@@ -1168,6 +1180,11 @@ pub(crate) fn status_json(config: &AgentConfig) -> serde_json::Value {
     })
 }
 
+fn has_enabled_application_policy(snapshot: &PolicyWireFrame) -> bool {
+    matches!(snapshot, PolicyWireFrame::PolicySnapshot { policies, .. }
+        if policies.iter().any(|policy| policy.spec.enabled && is_application_policy(policy)))
+}
+
 pub(crate) fn restore_command(config: &AgentConfig) -> Result<(), String> {
     if !is_root() {
         return Err("policy resume must run as root".to_owned());
@@ -1175,13 +1192,7 @@ pub(crate) fn restore_command(config: &AgentConfig) -> Result<(), String> {
     let saved = state::load_any(&config.policy_state_path)?
         .ok_or_else(|| "no valid local policy snapshot is available".to_owned())?;
     state::remove_disabled_marker(&config.policy_disabled_path)?;
-    // The CLI has no handle to the running Agent's exact-flow BPF maps.
-    // Re-enable application snapshots for its next reconciliation tick (or
-    // startup), which checks the real map readiness and reinstalls the tree.
-    // Processing them here as BPF-unavailable would erase their saved classes.
-    if matches!(&saved.snapshot, PolicyWireFrame::PolicySnapshot { policies, .. }
-        if policies.iter().any(|policy| policy.spec.enabled && is_application_policy(policy)))
-    {
+    if has_enabled_application_policy(&saved.snapshot) {
         return Ok(());
     }
     let acknowledgement =
@@ -1722,9 +1733,9 @@ fn build_plan(
             if clients
                 .iter()
                 .any(|client| client.effective_upload_bps.is_some())
-                && let Some(interface) = topology.wan_interfaces.first()
+                && let Some(interface) = topology.shaping_wan()
             {
-                interfaces.insert(interface.clone());
+                interfaces.insert(interface.to_owned());
             }
             if clients
                 .iter()
@@ -1814,7 +1825,7 @@ fn build_shaping_state(
         Some(wan_capacity),
     ) = (
         topology.lan_interfaces.first(),
-        topology.wan_interfaces.first(),
+        topology.shaping_wan(),
         topology.lan_ifindex,
         topology.wan_ifindex,
         topology.lan_capacity_bps,
@@ -2068,10 +2079,14 @@ fn compile_shaping_plan(
     let Some(lan) = topology.lan_interfaces.first() else {
         return Err("unsupported_multi_egress: no verified LAN interface is available".to_owned());
     };
-    let Some(wan) = topology.wan_interfaces.first() else {
+    if topology.wan_interfaces.is_empty() {
         return Err("unsupported_multi_egress: no verified WAN interface is available".to_owned());
-    };
-    plan.mark_rules = mark::rules_for_clients(upload, download, &plan.client_addresses, lan, wan);
+    }
+    plan.mark_rules = topology
+        .wan_interfaces
+        .iter()
+        .flat_map(|wan| mark::rules_for_clients(upload, download, &plan.client_addresses, lan, wan))
+        .collect();
     if let Some(shared) = &state.shared_egress {
         let upload = shared
             .clients
@@ -2085,8 +2100,13 @@ fn compile_shaping_plan(
             .filter(|client| client.direction == Direction::Download)
             .cloned()
             .collect::<Vec<_>>();
-        plan.mark_rules =
-            mark::rules_for_clients(&upload, &download, &plan.client_addresses, lan, wan);
+        plan.mark_rules = topology
+            .wan_interfaces
+            .iter()
+            .flat_map(|wan| {
+                mark::rules_for_clients(&upload, &download, &plan.client_addresses, lan, wan)
+            })
+            .collect();
     }
     plan.shaping_state = Some(state);
     Ok(())
@@ -2307,6 +2327,7 @@ pub(crate) fn priority_failure_ack(
             client_limit: PolicyCapability::Unsupported,
             application_block: PolicyCapability::Unsupported,
             application_limit: PolicyCapability::Unsupported,
+            client_total_limit: None,
         },
         PolicyAckStatus::Failed,
         snapshot_results(
@@ -2383,11 +2404,12 @@ fn now_ms() -> Option<i64> {
 
 fn topology_fingerprint(topology: &PolicyTopology) -> String {
     let bytes = serde_json::to_vec(&(
-        // Force reconciliation after upgrades that change the owned rules,
-        // even when the saved snapshot and network topology are unchanged.
         super::nft::RULESET_VERSION,
         &topology.lan_interfaces,
         &topology.wan_interfaces,
+        topology.shaping_wan(),
+        topology.lan_ifindex,
+        topology.wan_ifindex,
         &topology.internal_networks,
         topology.ipv6_coverage,
     ))
@@ -2439,7 +2461,7 @@ mod tests {
 
         assert_eq!(supported.application_block, PolicyCapability::Supported);
         assert_eq!(supported.application_limit, PolicyCapability::Supported);
-        assert_eq!(supported.client_limit, PolicyCapability::Supported);
+        assert_eq!(supported.client_limit, PolicyCapability::Unsupported);
         assert_eq!(unsupported.application_block, PolicyCapability::Unsupported);
         assert_eq!(unsupported.application_limit, PolicyCapability::Unsupported);
         assert_eq!(unsupported.client_block, PolicyCapability::Degraded);
@@ -2700,6 +2722,7 @@ mod tests {
             client_limit_reason: Some("limit capability is disabled in this fixture".to_owned()),
             lan_interfaces: vec!["br-lan".to_owned()],
             wan_interfaces: vec!["eth0".to_owned()],
+            wan_shaping_interface: None,
             lan_ifindex: Some(1),
             wan_ifindex: Some(2),
             lan_capacity_bps: Some(100_000_000),
@@ -2708,6 +2731,62 @@ mod tests {
             neighbor_bindings,
             ipv6_coverage,
         }
+    }
+
+    #[test]
+    fn common_queue_keeps_one_budget_and_marks_each_routed_wan() {
+        let mac = "aa:bb:cc:dd:ee:ff".to_owned();
+        let mut topology = topology(Vec::new(), true);
+        topology.wan_interfaces = vec!["eth0".into(), "pppoe-wan".into()];
+        topology.wan_shaping_interface = Some("eth0".into());
+        let mut plan = BuiltPlan {
+            blocked_v4: BTreeSet::new(),
+            blocked_v6: BTreeSet::new(),
+            results: Vec::new(),
+            ack_status: PolicyAckStatus::Applied,
+            has_supported_policy: true,
+            client_rates: BTreeMap::from([(
+                mac.clone(),
+                ClientRates {
+                    upload_bps: Some(1_000_000),
+                    download_bps: Some(2_000_000),
+                },
+            )]),
+            application_rates: BTreeMap::new(),
+            client_addresses: vec![(mac, "192.168.1.42".parse().unwrap())],
+            mark_rules: Vec::new(),
+            shaping_state: None,
+        };
+        compile_shaping_plan("gw", &topology, None, &mut plan).unwrap();
+        let state = plan.shaping_state.unwrap();
+        assert_eq!(state.upload_interface.unwrap().name, "eth0");
+        assert_eq!(state.download_interface.unwrap().name, "br-lan");
+        assert_eq!(plan.mark_rules.len(), 4);
+        for wan in ["eth0", "pppoe-wan"] {
+            assert!(
+                plan.mark_rules
+                    .iter()
+                    .any(|rule| rule.interface_in == "br-lan" && rule.interface_out == wan)
+            );
+            assert!(
+                plan.mark_rules
+                    .iter()
+                    .any(|rule| rule.interface_in == wan && rule.interface_out == "br-lan")
+            );
+        }
+    }
+
+    #[test]
+    fn changing_the_common_queue_invalidates_the_topology_fingerprint() {
+        let mut topology = topology(Vec::new(), true);
+        topology.wan_interfaces = vec!["eth0".into(), "pppoe-wan".into()];
+        topology.wan_shaping_interface = Some("eth0".into());
+        let original = topology_fingerprint(&topology);
+        topology.wan_shaping_interface = Some("eth1".into());
+        assert_ne!(original, topology_fingerprint(&topology));
+        let moved = topology_fingerprint(&topology);
+        topology.wan_ifindex = Some(42);
+        assert_ne!(moved, topology_fingerprint(&topology));
     }
 
     #[test]

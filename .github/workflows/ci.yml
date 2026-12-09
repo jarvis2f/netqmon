@@ -74,21 +74,21 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
 
+      - name: Test OpenWrt release manifest
+        run: python3 -m unittest discover -s tests/release -v
+
+      - name: Test OpenWrt priority service selection
+        run: bash tests/integration/openwrt_priority_service.sh
+
+      - name: Check OpenWrt LuCI packaging
+        run: bash tests/integration/openwrt_luci_packaging.sh
+
       - name: Validate workspace and package versions
         shell: bash
         run: |
           set -euo pipefail
           cargo metadata --locked --no-deps --format-version 1 >/dev/null
-          workspace_version="$(awk -F'"' '/^\[workspace.package\]/{in_workspace=1; next} in_workspace && /^version = /{print $2; exit}' Cargo.toml)"
-          test -n "${workspace_version}"
-          for makefile in packaging/openwrt/netqmon/Makefile packaging/openwrt/luci-app-netqmon/Makefile; do
-            package_version="$(sed -n 's/^PKG_VERSION:=//p' "${makefile}")"
-            test "${package_version}" = "${workspace_version}" \
-              || { echo "${makefile} has ${package_version}, expected ${workspace_version}" >&2; exit 1; }
-          done
-          ui_version="$(sed -n 's/^  "version": "\([^"]*\)",$/\1/p' apps/controller-ui/package.json)"
-          test "${ui_version}" = "${workspace_version}" \
-            || { echo "controller UI has ${ui_version}, expected ${workspace_version}" >&2; exit 1; }
+          python3 scripts/checks/contracts.py versions
 
   rust:
     name: Rust
@@ -96,6 +96,21 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+
+      - name: Guard controller runtime image against Node.js regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          final_stage="$(awk '/^[[:space:]]*[Ff][Rr][Oo][Mm][[:space:]]/{buf=""} {buf=buf $0 ORS} END{printf "%s", buf}' deploy/docker/Dockerfile.controller)"
+          test -n "${final_stage}"
+          if printf '%s' "${final_stage}" | grep -En '(^|[^[:alnum:]])(node|nodejs)([^[:alnum:]]|$)|server\.js|\.next|NODE_ENV'; then
+            echo "Final stage of deploy/docker/Dockerfile.controller must not reference node, server.js, .next, or NODE_ENV" >&2
+            exit 1
+          fi
+          if grep -En '(^|[^[:alnum:]])(node|nodejs)([^[:alnum:]]|$)|server\.js|\.next|NODE_ENV' deploy/docker/controller-entrypoint.sh; then
+            echo "deploy/docker/controller-entrypoint.sh must not reference node, server.js, .next, or NODE_ENV" >&2
+            exit 1
+          fi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -107,10 +122,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends --yes \
             clang \
+            llvm \
             autoconf automake libtool pkg-config \
-            bpftool iproute2 iperf3 jq netcat-openbsd nftables ripgrep \
+            ethtool iproute2 iperf3 jq netcat-openbsd nftables ripgrep \
             libelf-dev \
-            linux-tools-generic \
+            linux-tools-common linux-tools-generic \
             zlib1g-dev
 
       - name: Build pinned nDPI
@@ -125,8 +141,43 @@ jobs:
       - name: Build agent and eBPF object
         run: cargo build --package netqmon-agent
 
+      - name: Test BPF context compatibility and MIPS32 call-free stages
+        run: sudo python3 tests/integration/bpf_context.py
+
+      - name: Test restricted BPF token loader regressions
+        run: bash tests/integration/bpf_token.sh
+
       - name: Check Clippy
         run: cargo clippy --workspace --all-targets --all-features
+
+      - name: Test client-total priority backend
+        run: |
+          cargo test --package netqmon-agent --features qos-client-priority
+          test_binary=$(cargo test -p netqmon-agent --features qos-client-priority --no-run --message-format=json | jq -r 'select(.profile.test == true) | .executable // empty' | head -1)
+          test -n "$test_binary"
+          sudo "$test_binary" --exact policy::flow_verdict::tests::directional_shape_owners_survive_each_others_revoke --ignored --nocapture
+          sudo "$test_binary" --exact policy::flow_verdict::tests::overlapping_directional_blocks_transfer_only_to_live_compatible_owners --ignored --nocapture
+
+      - name: Test client-total opt-in on direct and bridged LANs
+        run: |
+          cargo build --package netqmon-agent --features qos-client-priority
+          sudo bash tests/integration/client_total_opt_in.sh target/debug/netqmon-agent direct
+          sudo bash tests/integration/client_total_opt_in.sh target/debug/netqmon-agent one-arm
+          sudo bash tests/integration/client_total_opt_in.sh target/debug/netqmon-agent dual-wan
+          sudo bash tests/integration/client_total_opt_in.sh target/debug/netqmon-agent bridge
+          sudo bash tests/integration/client_total_opt_in.sh target/debug/netqmon-agent foreign-filter
+          sudo bash tests/integration/client_total_opt_in.sh target/debug/netqmon-agent bridge-foreign-filter
+          sudo bash tests/integration/client_total_opt_in.sh target/debug/netqmon-agent foreign-qdisc
+          sudo bash tests/integration/client_total_opt_in.sh target/debug/netqmon-agent offload-unknown
+          sudo bash tests/integration/client_total_opt_in.sh target/debug/netqmon-agent offload-enabled
+          sudo bash tests/integration/client_total_opt_in.sh target/debug/netqmon-agent legacy-policy
+          sudo bash tests/integration/client_total_opt_in.sh target/debug/netqmon-agent legacy-saved
+          sudo bash tests/integration/client_total_opt_in.sh target/debug/netqmon-agent legacy-journal
+          sudo bash tests/integration/client_total_opt_in.sh target/debug/netqmon-agent stale-journal
+          cargo build --package netqmon-agent --no-default-features
+          legacy_test_binary=$(cargo test -p netqmon-agent --no-default-features --no-run --message-format=json | jq -r 'select(.profile.test == true) | .executable // empty' | head -1)
+          test -n "$legacy_test_binary"
+          sudo "$legacy_test_binary" --exact policy::flow_verdict::tests::overlapping_directional_blocks_transfer_only_to_live_compatible_owners --ignored --nocapture
 
       - name: Test shared egress application lifecycle on Linux
         run: |
@@ -135,6 +186,7 @@ jobs:
           sudo unshare -n "$test_binary" --exact policy::qdisc::tests::live_shared_application_classes_update_replace_and_remove --ignored --nocapture
           sudo unshare -n "$test_binary" --exact policy::qdisc::tests::live_router_client_to_application_migration_preserves_queues_and_rolls_back --ignored --nocapture
           sudo unshare -n "$test_binary" --exact policy::qdisc::tests::live_shared_egress_updates_rolls_back_and_recovers_one_root --ignored --nocapture
+          sudo unshare -m -n "$test_binary" ifb_fallback_ --ignored --nocapture --test-threads=1
 
       - name: Test bounded bidirectional packet sampling
         run: sudo bash tests/integration/flow_sample.sh target/debug/netqmon-agent
@@ -145,8 +197,18 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace
 
-      - name: Test SQLite migrations and persistence
-        run: cargo test --package netqmon-storage
+      - name: Test Collector UI listener, auth, and API
+        run: cargo test --package netqmon-collector ui_
+
+      - name: Check and test Collector without the local traffic backend
+        run: |
+          cargo check --locked -p netqmon-collector --no-default-features
+          cargo test --locked -p netqmon-collector --no-default-features --lib
+
+      - name: Check and test storage
+        run: |
+          cargo check --locked -p netqmon-storage
+          cargo test --locked -p netqmon-storage
 
       - name: Test classifier IPC integration and DNS attribution
         run: cargo test --package netqmon-classifier-client --package netqmon-collector
@@ -257,6 +319,6 @@ jobs:
         env:
           NETQMON_TEST_CLICKHOUSE_URL: http://127.0.0.1:8123
           NETQMON_TEST_CLICKHOUSE_DATABASE: default
-        # Both ignored tests share the disposable database; serialize them so
-        # ClickHouse schema migrations cannot race with each other.
+        # Run the complete suite on one server. Each test owns its database,
+        # including across backend reopenings, so fixtures cannot leak state.
         run: cargo test -p netqmon-storage --test late_dpi_clickhouse -- --ignored --test-threads=1

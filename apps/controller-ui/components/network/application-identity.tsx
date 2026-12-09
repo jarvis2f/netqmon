@@ -1,4 +1,4 @@
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import { ProtocolIcon } from "@/components/icons/protocol-icon";
 import { ApplicationIcon } from "@/components/icons/application-icon";
 import {

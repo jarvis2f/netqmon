@@ -383,6 +383,40 @@ function flowRows(now) {
   }));
 }
 
+function overviewSnapshot(
+  snapshot,
+  includeHistory = true,
+  includeClients = false,
+) {
+  const summary = {
+    generated_at: snapshot.generated_at,
+    total: snapshot.total,
+    internet: snapshot.internet,
+    internal: snapshot.internal,
+    tunnel: snapshot.tunnel,
+    unknown: snapshot.unknown,
+    active_client_count: Object.keys(snapshot.clients).length,
+    active_internet_flow_count: snapshot.active_flows.filter(
+      (flow) => flow.scope === "internet",
+    ).length,
+    history: includeHistory ? snapshot.history : snapshot.history.slice(-1),
+    history_complete: includeHistory,
+    gateway_health: snapshot.gateway_health,
+  };
+  if (includeClients) {
+    summary.clients = snapshot.clients;
+    summary.client_scopes = snapshot.client_scopes;
+    summary.active_flow_counts = {};
+    for (const flow of snapshot.active_flows) {
+      const scopes = (summary.active_flow_counts[flow.client_ip] ??= {});
+      const scope = flow.scope ?? "unknown";
+      scopes[scope] = (scopes[scope] ?? 0) + 1;
+      scopes.all = (scopes.all ?? 0) + 1;
+    }
+  }
+  return summary;
+}
+
 function realtimeSnapshot(now, scenario) {
   const offline = scenario === "offline";
   const hfo = scenario === "hfo";
@@ -639,13 +673,64 @@ function handleInternal(request, response, pathname, params, state) {
     return handlePolicies(request, response, path, params, state);
   }
 
+  const geoStatus = {
+    enabled: false,
+    directory: "/data/geo",
+    attribution: "GeoLite2 data by MaxMind",
+    databases: ["GeoLite2-City.mmdb", "GeoLite2-ASN.mmdb"].map((filename) => ({
+      filename,
+      installed: false,
+      file_size_bytes: 0,
+      source_url: `https://example.com/${filename}`,
+    })),
+  };
+  if (path === "settings/geo" && request.method === "GET") {
+    json(response, 200, envelope(geoStatus));
+    return true;
+  }
+  if (path === "settings/geo/update" && request.method === "POST") {
+    textBody(request).then((raw) => {
+      // Match Collector's JSON extractor: application/json with an empty body
+      // is rejected as text before the update handler can run.
+      try {
+        JSON.parse(raw);
+      } catch {
+        response.writeHead(400, { "content-type": "text/plain" });
+        response.end(
+          "Failed to parse the request body as JSON: EOF while parsing a value",
+        );
+        return;
+      }
+      json(
+        response,
+        200,
+        envelope({
+          success: true,
+          updated_files: geoStatus.databases.map(
+            (database) => database.filename,
+          ),
+          status: {
+            ...geoStatus,
+            enabled: true,
+            databases: geoStatus.databases.map((database) => ({
+              ...database,
+              installed: true,
+              file_size_bytes: 1024,
+            })),
+          },
+        }),
+      );
+    });
+    return true;
+  }
+
   if (path === "settings/diagnostics" && request.method === "GET") {
     json(
       response,
       200,
       envelope({
-        collector_version: "0.1.0-beta.4",
-        db_backend: "sqlite",
+        collector_version: "1.2.0-beta.3",
+        db_backend: "local",
         db_size_bytes: 1048576,
         gateway: null,
         active_flows: 4,
@@ -776,13 +861,16 @@ function handleInternal(request, response, pathname, params, state) {
   }
   if (path === "auth/verify" && request.method === "POST") {
     const authorized = request.headers.authorization === `Bearer ${token}`;
-    json(
-      response,
-      authorized ? 200 : 401,
-      authorized
-        ? envelope({ user: { id: "admin", username: "admin" } })
-        : { schema_version: 1, error: { message: "unauthorized" } },
-    );
+    const respond = () =>
+      json(
+        response,
+        authorized ? 200 : 401,
+        authorized
+          ? envelope({ user: { id: "admin", username: "admin" } })
+          : { schema_version: 1, error: { message: "unauthorized" } },
+      );
+    if (state.authDelayMs) setTimeout(respond, state.authDelayMs);
+    else respond();
     return true;
   }
   if (path === "auth/logout" && request.method === "POST") {
@@ -791,26 +879,58 @@ function handleInternal(request, response, pathname, params, state) {
     return true;
   }
   if (path === "realtime/stream" && request.method === "GET") {
+    const statusOnly = params.get("status_only") === "true";
+    const summary = params.get("summary") === "true";
+    let initial = true;
+    const writeSnapshot = () => {
+      const snapshot = realtimeSnapshot(Date.now(), state.scenario);
+      writeSse(
+        response,
+        "snapshot",
+        statusOnly
+          ? {
+              generated_at: snapshot.generated_at,
+              gateway_health: {
+                observed_at: snapshot.gateway_health.observed_at,
+              },
+            }
+          : summary
+            ? overviewSnapshot(
+                snapshot,
+                initial,
+                params.get("clients") === "true",
+              )
+            : snapshot,
+      );
+      initial = false;
+    };
     response.writeHead(200, {
       "content-type": "text/event-stream",
       "cache-control": "no-cache",
       connection: "keep-alive",
     });
-    writeSse(response, "snapshot", realtimeSnapshot(now, scenario));
+    writeSnapshot();
     writeSse(response, "gateway_status", {
       status: scenario === "offline" ? "offline" : "online",
       gateway_id: gatewayId,
     });
-    const timer = setInterval(
-      () =>
-        writeSse(
-          response,
-          "snapshot",
-          realtimeSnapshot(Date.now(), state.scenario),
-        ),
-      1_000,
-    );
+    const timer = setInterval(writeSnapshot, 1_000);
     request.on("close", () => clearInterval(timer));
+    return true;
+  }
+  if (path === "overview/status" && request.method === "GET") {
+    const { id, name, last_seen, offline_after_ms, status, agent_version } =
+      gateway(now, scenario);
+    json(
+      response,
+      200,
+      envelope({
+        gateway_status: status,
+        controller_version: "1.1.0-beta.5",
+        gateway: { id, name, last_seen, offline_after_ms, agent_version },
+        topology: realtimeSnapshot(now, scenario).gateway_health.topology,
+      }),
+    );
     return true;
   }
   if (path === "overview" && request.method === "GET") {
@@ -819,7 +939,10 @@ function handleInternal(request, response, pathname, params, state) {
       200,
       envelope({
         gateway_status: scenario === "offline" ? "offline" : "online",
-        realtime: realtimeSnapshot(now, scenario),
+        realtime:
+          params.get("summary") === "true"
+            ? overviewSnapshot(realtimeSnapshot(now, scenario))
+            : realtimeSnapshot(now, scenario),
         device_count: clientRows(now, scenario).length,
         gateway: gateway(now, scenario),
       }),
@@ -1464,12 +1587,18 @@ function handlePolicies(request, response, path, params, state) {
 export function createMockCollectorServer() {
   const state = {
     scenario: "live",
+    authDelayMs: 0,
     policies: [],
     policyEvents: [],
     policyRevision: 0,
   };
   return http.createServer((request, response) => {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    if (url.pathname === "/__auth-delay" && request.method === "POST") {
+      state.authDelayMs = Number(url.searchParams.get("ms")) || 0;
+      json(response, 200, envelope({ delay: state.authDelayMs }));
+      return;
+    }
     if (url.pathname.startsWith("/__scenario/") && request.method === "POST") {
       const scenario = url.pathname.split("/").pop();
       state.scenario = ["live", "offline", "hfo"].includes(scenario)

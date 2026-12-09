@@ -10,7 +10,6 @@ pub struct DpiResult {
     pub source: String,
 }
 
-/// Per-flow state contains only the engine's analysis state, never a sample queue.
 pub trait DpiFlow: Send {
     fn classify(&mut self, packets: &[SamplePacket]) -> Option<DpiResult>;
     fn finish(&mut self) -> Option<DpiResult> {

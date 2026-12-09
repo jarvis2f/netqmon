@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useMemo, useId } from "react";
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import { formatBitrate, formatTimestamp } from "@/lib/formatters";
 import { cn } from "@/lib/utils";
 
@@ -103,7 +103,6 @@ export function TrafficChart({
     [data, maxPoints],
   );
 
-  // Calculate chart bounds and paths
   const chartLayout = useMemo(() => {
     if (boundedData.length === 0) return null;
 
@@ -112,8 +111,7 @@ export function TrafficChart({
     const chartWidth = plotWidth;
     const chartHeight = Math.max(height - 42, 60);
 
-    // Max value calculation
-    let rawPeak = 1000; // minimum scale 1 Kbps
+    let rawPeak = 1000;
     for (const d of boundedData) {
       if (seriesVisible.download && Number.isFinite(d.downloadBps)) {
         rawPeak = Math.max(rawPeak, d.downloadBps);
@@ -141,7 +139,6 @@ export function TrafficChart({
     const getY = (val: number) =>
       padding.top + chartHeight - (val / maxVal) * chartHeight;
 
-    // Generate paths
     const downloadPoints: [number, number][] = [];
     const uploadPoints: [number, number][] = [];
     const totalPoints: [number, number][] = [];
@@ -173,14 +170,12 @@ export function TrafficChart({
       return `${linePath} L ${lastX.toFixed(1)} ${baseLineY} L ${firstX.toFixed(1)} ${baseLineY} Z`;
     };
 
-    // Generate Y-axis ticks with nice scale
     const yTicks = yTickValues.map((val) => ({
       val,
       y: getY(val),
       label: formatTickBitrate(val),
     }));
 
-    // Generate 4-6 X-axis ticks
     const xTickCount = Math.min(
       Math.max(Math.floor(chartWidth / 100), 2),
       numPoints,
@@ -300,7 +295,6 @@ export function TrafficChart({
         className,
       )}
     >
-      {/* Header with Title and Interactive Series Legend */}
       <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
         {title && (
           <h3 className="text-xs font-semibold text-foreground tracking-tight">
@@ -373,7 +367,6 @@ export function TrafficChart({
         )}
       </div>
 
-      {/* SVG Interactive Chart Canvas */}
       <div
         className="relative w-full min-w-0 overflow-hidden pl-[5.25rem] pr-2"
         style={{ height }}
@@ -549,7 +542,6 @@ export function TrafficChart({
           ))}
         </div>
 
-        {/* Floating Tooltip Box */}
         {activePoint && hoverIndex !== null && chartLayout && (
           <div
             className="pointer-events-none absolute z-30 flex flex-col gap-1 rounded-md border border-border bg-surface/95 p-2 shadow-md backdrop-blur-xs text-xs animate-in fade-in-50 duration-75"

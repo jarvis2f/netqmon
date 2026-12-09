@@ -22,11 +22,6 @@ pub(crate) const DEFAULT_POLICY_DATABASE_PATH: &str = "/data/netqmon-policies.db
 const PROJECTED_WINDOW_BYTES: u64 = 64;
 const MAX_AUDIT_EVENTS: u32 = 100;
 
-/// Identity of one authenticated Agent policy WebSocket session.
-///
-/// `connection_epoch` belongs to a single Collector process and
-/// `connection_id` increases for every accepted stream within that process, so
-/// the pair is unique for the lifetime of the persisted deployment row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SessionIdentity<'a> {
     connection_epoch: &'a str,
@@ -42,12 +37,9 @@ impl<'a> SessionIdentity<'a> {
     }
 }
 
-/// Outcome of a write that belongs to one authenticated Agent session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionWrite {
-    /// The write matched the current session and was committed.
     Applied,
-    /// A newer session (or newer persisted state) owns the row; nothing changed.
     Superseded,
 }
 
@@ -87,6 +79,7 @@ pub(crate) struct PolicyCapabilities {
     pub reason: String,
     pub client_block: String,
     pub client_limit: String,
+    pub client_total_limit: String,
     pub application_block: String,
     pub application_limit: String,
 }
@@ -240,11 +233,14 @@ impl PolicyService {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(store_error)?;
         ensure_gateway(&transaction, gateway_id)?;
-        // Connection ids only increase within one Collector process. A different
-        // controller epoch always wins so a Collector restart can reclaim the row.
         let updated = transaction
             .execute(
                 "UPDATE policy_deployments SET agent_connected = 1,
+                 capabilities_json = CASE
+                     WHEN (agent_connection_epoch IS NOT ?2 OR agent_connection_id IS NOT ?3)
+                          AND json_valid(capabilities_json)
+                     THEN json_remove(capabilities_json, '$.client_total_limit')
+                     ELSE capabilities_json END,
                  agent_connection_epoch = ?2, agent_connection_id = ?3,
                  delivered_revision = 0, delivered_at_ms = NULL,
                  status = CASE WHEN desired_revision > reported_revision THEN 'pending' ELSE status END
@@ -295,8 +291,6 @@ impl PolicyService {
         connection_id: u64,
     ) -> Result<(), PolicyFailure> {
         let connection = self.repository.lock().map_err(PolicyFailure::Store)?;
-        // A superseded session must never clear the connected state of the
-        // session that replaced it.
         connection
             .execute(
                 "UPDATE policy_deployments SET agent_connected = 0,
@@ -403,8 +397,6 @@ impl PolicyService {
         ensure_gateway(&transaction, gateway_id)?;
         let desired_revision = read_revision(&transaction, gateway_id)?;
         let row = deployment_row(&transaction, gateway_id)?;
-        // A frame from a session that has already been replaced must never
-        // mutate the deployment row, even if its revision numbers look current.
         if row.agent_connection_epoch.as_deref() != Some(session.connection_epoch)
             || row.agent_connection_id != session.connection_id
             || config_revision < row.agent_applied_revision
@@ -474,8 +466,6 @@ impl PolicyService {
             )
             .map_err(store_error)?;
         if updated == 0 {
-            // Nothing matched the authenticated session; do not touch any
-            // dependent metric rows either.
             transaction.commit().map_err(store_error)?;
             return Ok(SessionWrite::Superseded);
         }
@@ -809,6 +799,18 @@ impl PolicyService {
             capabilities: capabilities(deployment_row.as_ref()),
             policies,
         })
+    }
+
+    pub(crate) fn gateway_capabilities(
+        &self,
+        gateway_id: &str,
+    ) -> Result<(bool, PolicyCapabilities), PolicyFailure> {
+        let connection = self.repository.lock().map_err(PolicyFailure::Store)?;
+        let (_, _, row) = read_deployment(&connection, gateway_id)?;
+        Ok((
+            row.as_ref().is_some_and(|row| row.agent_connected),
+            capabilities(row.as_ref()),
+        ))
     }
 
     pub(crate) fn create(
@@ -1348,6 +1350,7 @@ fn policy_execution_from_values(
 }
 
 fn capabilities(row: Option<&DeploymentRow>) -> PolicyCapabilities {
+    let connected = row.is_some_and(|value| value.agent_connected);
     let wire = row
         .and_then(|value| value.capabilities_json.as_deref())
         .and_then(|json| serde_json::from_str::<WireCapabilities>(json).ok());
@@ -1362,13 +1365,19 @@ fn capabilities(row: Option<&DeploymentRow>) -> PolicyCapabilities {
     let client_limit = wire
         .as_ref()
         .map_or("unsupported", |caps| capability_name(caps.client_limit));
+    let client_total_limit = if connected {
+        wire.as_ref()
+            .and_then(|caps| caps.client_total_limit)
+            .map_or("unknown", capability_name)
+    } else {
+        "unknown"
+    };
     let application_block = wire.as_ref().map_or("unsupported", |caps| {
         capability_name(caps.application_block)
     });
     let application_limit = wire.as_ref().map_or("unsupported", |caps| {
         capability_name(caps.application_limit)
     });
-    let connected = row.is_some_and(|value| value.agent_connected);
     let (status, reason) = if !connected {
         ("unsupported", "agent_offline")
     } else if client_block == "supported" {
@@ -1384,6 +1393,7 @@ fn capabilities(row: Option<&DeploymentRow>) -> PolicyCapabilities {
         reason: reason.to_owned(),
         client_block: client_block.to_owned(),
         client_limit: client_limit.to_owned(),
+        client_total_limit: client_total_limit.to_owned(),
         application_block: application_block.to_owned(),
         application_limit: application_limit.to_owned(),
     }
@@ -1527,7 +1537,6 @@ fn bump_revision(transaction: &Transaction<'_>, gateway_id: &str) -> Result<u64,
     Ok(revision)
 }
 
-// Keep the values beside their matching SQL columns so audit writes stay reviewable.
 #[allow(clippy::too_many_arguments)]
 fn insert_event(
     transaction: &Transaction<'_>,
@@ -1663,7 +1672,6 @@ fn serialized_spec(spec: &PolicySpecV1) -> Result<String, PolicyFailure> {
     serde_json::to_string(spec).map_err(|error| PolicyFailure::Store(error.to_string()))
 }
 
-// `map_err` provides owned SQLite errors; this adapter converts each to a safe message.
 #[allow(clippy::needless_pass_by_value)]
 fn store_error(error: rusqlite::Error) -> PolicyFailure {
     PolicyFailure::Store(error.to_string())
@@ -1921,6 +1929,58 @@ mod tests {
     }
 
     #[test]
+    fn client_total_capability_is_unknown_until_current_session_reports_it() {
+        use netqmon_protocol::policy::PolicyCapability;
+        let service = PolicyService::open_in_memory().unwrap();
+        let old = connect(&service, "gw-1", 1);
+        let mut caps = WireCapabilities::unsupported();
+        caps.client_total_limit = Some(PolicyCapability::Supported);
+        service
+            .record_health("gw-1", old, "boot-1", "controller-1", 0, &caps, false, 100)
+            .unwrap();
+        assert_eq!(
+            service
+                .deployment("gw-1")
+                .unwrap()
+                .capabilities
+                .client_total_limit,
+            "supported"
+        );
+        service
+            .mark_agent_disconnected("gw-1", SESSION_EPOCH, 1)
+            .unwrap();
+        assert_eq!(
+            service
+                .deployment("gw-1")
+                .unwrap()
+                .capabilities
+                .client_total_limit,
+            "unknown"
+        );
+        let new = connect(&service, "gw-1", 2);
+        assert_eq!(
+            service
+                .deployment("gw-1")
+                .unwrap()
+                .capabilities
+                .client_total_limit,
+            "unknown"
+        );
+        caps.client_total_limit = Some(PolicyCapability::Unsupported);
+        service
+            .record_health("gw-1", new, "boot-2", "controller-1", 0, &caps, false, 200)
+            .unwrap();
+        assert_eq!(
+            service
+                .deployment("gw-1")
+                .unwrap()
+                .capabilities
+                .client_total_limit,
+            "unsupported"
+        );
+    }
+
+    #[test]
     fn late_health_from_a_superseded_session_cannot_overwrite_the_new_session() {
         let service = PolicyService::open_in_memory().unwrap();
         let capabilities = WireCapabilities::unsupported();
@@ -1947,6 +2007,7 @@ mod tests {
             client_limit: netqmon_protocol::policy::PolicyCapability::Supported,
             application_block: netqmon_protocol::policy::PolicyCapability::Supported,
             application_limit: netqmon_protocol::policy::PolicyCapability::Supported,
+            client_total_limit: None,
         };
         assert_eq!(
             service
@@ -2231,8 +2292,6 @@ mod tests {
             )
             .unwrap();
 
-        // Every late old-session write is rejected; none of them may clear or
-        // overwrite the deployment state owned by the replacement session.
         service
             .mark_agent_disconnected("gw-1", SESSION_EPOCH, 1)
             .unwrap();
@@ -2337,7 +2396,6 @@ mod tests {
         drop(before);
 
         let service = PolicyService::open(&path).unwrap();
-        // A new Collector epoch wins even though its first connection id is lower.
         let new = connect_with_epoch(&service, "gw-1", "collector-epoch-new", 1);
         assert_eq!(
             service
@@ -2641,6 +2699,7 @@ mod tests {
             client_limit: netqmon_protocol::policy::PolicyCapability::Supported,
             application_block: netqmon_protocol::policy::PolicyCapability::Supported,
             application_limit: netqmon_protocol::policy::PolicyCapability::Supported,
+            client_total_limit: None,
         };
         service
             .record_ack(

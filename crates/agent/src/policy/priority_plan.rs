@@ -1,4 +1,3 @@
-//! Queue layout for client totals. Independent of legacy mark rules and state.
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,7 +52,6 @@ pub(crate) struct ApplicationClass {
 pub(crate) struct QueueTree {
     pub port: QueuePort,
     pub major: u32,
-    /// Verified structural ceiling, not a client policy or WAN bandwidth guess.
     pub capacity_bps: u64,
     pub clients: Vec<BudgetClass>,
     pub applications: Vec<ApplicationClass>,
@@ -156,8 +154,6 @@ pub(crate) struct PriorityPlan {
 }
 
 impl PriorityPlan {
-    /// Every selected download budget exists on exactly one verified delivery
-    /// port. All other port trees contain only the independent bypass branch.
     pub(crate) fn build(
         layout: &DeliveryLayout,
         ifb: QueuePort,

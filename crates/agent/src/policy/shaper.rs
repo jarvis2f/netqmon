@@ -16,8 +16,6 @@ pub(super) const CLIENT_MARK_SHIFT: u32 = 16;
 pub(super) const CLIENT_MARK_MASK: u32 = 0x01ff_0000;
 pub(super) const APPLICATION_MARK_SHIFT: u32 = 25;
 pub(super) const APPLICATION_MARK_MASK: u32 = 0xfe00_0000;
-// Shared egress retains the existing high-16-bit reservation. Bit 24 is
-// direction, bits 16..23 are client identity; zero is each direction's fallback.
 pub(super) const SHARED_DIRECTION_TAG: u16 = 0x100;
 pub(super) const MAX_SHARED_CLIENTS_PER_DIRECTION: usize = 255;
 
@@ -53,7 +51,6 @@ pub(super) struct ClientClass {
     pub direction: Direction,
     pub interface: String,
     pub ifindex: u32,
-    /// The tag occupies the lower 9 bits of NetQmon's reserved high 16 mark bits.
     pub tag: u16,
     pub class_minor: u16,
     pub leaf_minor: u16,
@@ -75,7 +72,6 @@ pub(super) struct ApplicationClass {
     pub direction: Direction,
     pub interface: String,
     pub ifindex: u32,
-    /// The tag occupies the upper 7 bits of NetQmon's reserved high 16 mark bits.
     pub tag: u16,
     pub class_minor: u16,
     pub parent_class_minor: u16,
@@ -96,7 +92,6 @@ pub(super) struct ManagedInterface {
     pub application_classes: Vec<ApplicationClass>,
 }
 
-// serde's skip_serializing_if hook requires a reference argument.
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_dedicated_egress(shared: &bool) -> bool {
     !shared
@@ -166,7 +161,7 @@ impl ShapingState {
                     .contains(&interface.capacity_bps)
                 || !matches!(
                     interface.original_root_kind.as_str(),
-                    "" | "fq_codel" | "pfifo_fast" | "noqueue"
+                    "" | "fq_codel" | "pfifo_fast" | "noqueue" | "ifb"
                 )
                 || !names.insert(interface.name.as_str())
                 || interface.clients.len()

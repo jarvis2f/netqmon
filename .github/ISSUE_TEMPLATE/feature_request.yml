@@ -35,3 +35,8 @@ body:
       description: Add any other context, mockups, or screenshots about the feature request.
     validations:
       required: false
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance and compatibility
+      description: Describe the observable result, affected agents or data formats and an example an independent reviewer can verify.

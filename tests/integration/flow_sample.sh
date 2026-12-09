@@ -56,8 +56,6 @@ raw=lambda values:bytes(int(v,16) if isinstance(v,str) else v for v in values)
 counts={int.from_bytes(raw(e["key"]),sys.byteorder):int.from_bytes(raw(e["value"]),sys.byteorder) for e in json.load(sys.stdin)}
 if sys.argv[1]=="false": assert counts[0]==counts[1]==0,counts
 else:
-    # The runner can emit IPv6 neighbour/router-control traffic on a new veth.
-    # It is valid for those flows to consume their own bounded sample budgets.
     assert counts[0]>=2,counts
     assert 0<counts[1]<=counts[0]*4096,counts
 ' "$enabled"

@@ -18,8 +18,6 @@ struct {
     __type(value, struct flow_value);
 } flow_map SEC(".maps");
 
-/* Exact on-wire verdicts only. The Agent updates this bounded map after the
- * target kernel accepts the program and both observation hooks are attached. */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, MAX_FLOW_VERDICT_ENTRIES);
@@ -27,8 +25,6 @@ struct {
     __type(value, struct flow_verdict);
 } flow_verdict_map SEC(".maps");
 
-/* Bounded learned endpoint leases. Only a validated application Block may
- * populate this map; packet hits never refresh its expiry. */
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 8192);
@@ -36,7 +32,6 @@ struct {
     __type(value, struct flow_verdict);
 } endpoint_blocks SEC(".maps");
 
-/* Per-policy, per-client drop totals; LRU eviction can affect reporting only. */
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 4096);
@@ -44,13 +39,20 @@ struct {
     __type(value, struct policy_drop_value);
 } policy_drop_counters SEC(".maps");
 
-/* Observation points used to suppress a forwarded packet at its second hook. */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 256);
     __type(key, __u32);
     __type(value, __u8);
 } observed_ifindexes SEC(".maps");
+
+/* TC sees an IP header rather than an Ethernet header on RAW IP devices. */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 256);
+    __type(key, __u32);
+    __type(value, __u8);
+} l3_ifindexes SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -79,7 +81,6 @@ struct {
     __uint(max_entries, SAMPLE_RING_BUFFER_SIZE);
 } sample_events SEC(".maps");
 
-/* No LRU eviction: an evicted budget could resample a still-active flow. */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 65536);
@@ -89,8 +90,6 @@ struct {
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    /* 0=sampled flows, 1=captured bytes, 2=drops, 3=dropped bytes,
-     * 4=successfully submitted ring-buffer events. */
     __uint(max_entries, 5);
     __type(key, __u32);
     __type(value, __u64);
@@ -147,15 +146,39 @@ static __always_inline void record_policy_drop(const __u8 policy_identity_hash[1
     }
 }
 
-/* Verify this subprogram independently: inlining the endpoint lookup into all
- * IPv4/IPv6 parser paths exceeds the supported kernel's verifier state budget. */
-__attribute__((noinline)) int apply_flow_policy(struct __sk_buff *skb,
-                                               struct flow_key *key)
+struct flow_policy_packet {
+    __u32 length;
+    __u32 ifindex;
+    __u32 mark;
+    __u32 priority;
+    __u8 ethernet_addresses[12];
+};
+
+static __always_inline void apply_fallback_shape_mark(struct flow_policy_packet *packet, __u32 tag)
+{
+    if (tag > 0 && tag <= NETQMON_APPLICATION_MARK_MAX_TAG)
+        packet->mark = (packet->mark & ~NETQMON_APPLICATION_MARK_MASK) |
+                       ((tag << NETQMON_APPLICATION_MARK_SHIFT) & NETQMON_APPLICATION_MARK_MASK);
+}
+
+static __always_inline int record_blocked_flow(struct flow_key *key,
+                                              struct flow_verdict *verdict, __u32 length)
+{
+    record_flow(key, length, 0);
+    record_policy_drop(verdict->policy_identity_hash, verdict->policy_client_mac, length);
+    return TC_ACT_SHOT;
+}
+
+/* Keep policy verification independent of the parser's branches, but pass only
+ * ordinary memory. Global skb arguments require kernel BTF context metadata
+ * that is absent on some OpenWrt kernels ("btf_vmlinux is malformed"). */
+NETQMON_BPF_SUBPROGRAM int evaluate_flow_policy(
+    struct flow_policy_packet *packet, struct flow_key *key)
 {
     /* Older verifiers do not accept a global subprogram's generic memory
      * argument as a map key. Copy the bounded BTF argument onto our stack. */
     struct flow_key local_key;
-    if (!key)
+    if (!packet || !key)
         return TC_ACT_OK;
     __builtin_memcpy(&local_key, key, sizeof(local_key));
     key = &local_key;
@@ -163,21 +186,18 @@ __attribute__((noinline)) int apply_flow_policy(struct __sk_buff *skb,
 
     if (!verdict) {
         struct endpoint_block_key endpoint = {};
-        __u8 ethernet_addresses[12];
-        if (bpf_skb_load_bytes(skb, 0, ethernet_addresses, sizeof(ethernet_addresses)) != 0)
-            return TC_ACT_OK;
         endpoint.ip_version = key->ip_version;
         endpoint.protocol = key->protocol;
         if (key->hook == NETQMON_HOOK_INGRESS) {
             endpoint.remote_port = key->destination_port;
             __builtin_memcpy(endpoint.client_address, key->source_address, 16);
             __builtin_memcpy(endpoint.remote_address, key->destination_address, 16);
-            __builtin_memcpy(endpoint.client_mac, ethernet_addresses + 6, 6);
+            __builtin_memcpy(endpoint.client_mac, packet->ethernet_addresses + 6, 6);
         } else {
             endpoint.remote_port = key->source_port;
             __builtin_memcpy(endpoint.client_address, key->destination_address, 16);
             __builtin_memcpy(endpoint.remote_address, key->source_address, 16);
-            __builtin_memcpy(endpoint.client_mac, ethernet_addresses, 6);
+            __builtin_memcpy(endpoint.client_mac, packet->ethernet_addresses, 6);
         }
         verdict = bpf_map_lookup_elem(&endpoint_blocks, &endpoint);
         if (!verdict)
@@ -191,7 +211,7 @@ __attribute__((noinline)) int apply_flow_policy(struct __sk_buff *skb,
 
     if (verdict->verdict == NETQMON_VERDICT_SHAPE) {
 #ifdef NETQMON_QOS_PRIORITY
-        __u32 ifindex = skb->ifindex;
+        __u32 ifindex = packet->ifindex;
         __u32 zero = 0;
         __u32 *priority_ifb = bpf_map_lookup_elem(&qos_priority_ifb, &zero);
         if (priority_ifb && *priority_ifb) {
@@ -204,38 +224,39 @@ __attribute__((noinline)) int apply_flow_policy(struct __sk_buff *skb,
                       major == NETQMON_QOS_DOWNLOAD_MAJOR)) &&
                     minor >= NETQMON_QOS_APPLICATION_FIRST &&
                     minor <= NETQMON_QOS_APPLICATION_LAST)
-                    skb->priority = verdict->policy_tag;
+                    packet->priority = verdict->policy_tag;
             }
-        } else if (key->hook == NETQMON_HOOK_EGRESS &&
-                   verdict->policy_tag > 0 &&
-                   verdict->policy_tag <= NETQMON_APPLICATION_MARK_MAX_TAG) {
-            /* The priority feature can still be built into a Legacy-mode
-             * Agent. Marks are available only when the priority runtime has
-             * not published its active IFB configuration. */
-            skb->mark = (skb->mark & ~NETQMON_APPLICATION_MARK_MASK) |
-                        ((verdict->policy_tag << NETQMON_APPLICATION_MARK_SHIFT) &
-                         NETQMON_APPLICATION_MARK_MASK);
-        }
-#else
-        if (key->hook == NETQMON_HOOK_EGRESS &&
-            verdict->policy_tag > 0 &&
-            verdict->policy_tag <= NETQMON_APPLICATION_MARK_MAX_TAG) {
-            skb->mark = (skb->mark & ~NETQMON_APPLICATION_MARK_MASK) |
-                        ((verdict->policy_tag << NETQMON_APPLICATION_MARK_SHIFT) &
-                         NETQMON_APPLICATION_MARK_MASK);
+            return TC_ACT_OK;
         }
 #endif
+        apply_fallback_shape_mark(packet, verdict->policy_tag);
         return TC_ACT_OK;
     }
     if (verdict->verdict != NETQMON_VERDICT_BLOCK)
         return TC_ACT_OK;
 
-    /* Keep accounting blocked packets so the Agent can report continued flow
-     * activity and refresh the bounded verdict lease. Do not run the normal
-     * packet path, which can capture sample or discovery payloads. */
-    record_flow(key, skb->len, 0);
-    record_policy_drop(verdict->policy_identity_hash, verdict->policy_client_mac, skb->len);
-    return TC_ACT_SHOT;
+    return record_blocked_flow(key, verdict, packet->length);
+}
+
+/* Static preserves the caller's skb type without kernel BTF; noinline keeps
+ * the packet snapshot off the parser's already crowded stack. */
+static NETQMON_BPF_SUBPROGRAM int apply_flow_policy(
+    struct __sk_buff *skb, struct flow_key *key, const __u8 *source_mac)
+{
+    struct flow_policy_packet packet = {
+        .length = skb->len,
+        .ifindex = skb->ifindex,
+        .mark = skb->mark,
+        .priority = skb->priority,
+    };
+    /* The parser supplies a verified Ethernet address pair, or zeroes for
+     * RAW IP. Copy it so the global helper never receives a packet pointer. */
+    __builtin_memcpy(packet.ethernet_addresses, source_mac - 6,
+                     sizeof(packet.ethernet_addresses));
+    int action = evaluate_flow_policy(&packet, key);
+    skb->mark = packet.mark;
+    skb->priority = packet.priority;
+    return action;
 }
 
 static __always_inline void record_dns_drop(void)
@@ -256,7 +277,7 @@ static __always_inline void sample_count(__u32 index, __u64 amount)
 
 /* Keep this helper static so the verifier propagates the caller's skb context
    without kernel BTF; retain noinline to limit the inlined parser stack. */
-static __attribute__((noinline)) int maybe_capture_sample(struct __sk_buff *skb,
+static NETQMON_BPF_SUBPROGRAM int NETQMON_SAMPLE_BODY(struct __sk_buff *skb,
                                       struct flow_key *key, __u32 network_offset,
                                       __u32 original_length)
 {
@@ -275,9 +296,7 @@ static __attribute__((noinline)) int maybe_capture_sample(struct __sk_buff *skb,
     if (!key)
         return 0;
     canonical = *key;
-    /* A flow may use different observation interfaces in each direction. */
     canonical.ifindex = 0;
-    /* Disabled means no packet payload reads or sample map operations. */
     if (!sample_enabled || !length)
         return 0;
     if (!max_bytes || max_bytes > SAMPLE_MAX_BYTES_PER_FLOW ||
@@ -290,7 +309,6 @@ static __attribute__((noinline)) int maybe_capture_sample(struct __sk_buff *skb,
     if (!length)
         return 0;
 
-    /* Stable endpoint ordering shares one byte budget across both directions. */
 #pragma unroll
     for (int i = 0; i < 16; i++) {
         if (key->source_address[i] < key->destination_address[i])
@@ -317,8 +335,8 @@ static __attribute__((noinline)) int maybe_capture_sample(struct __sk_buff *skb,
         bpf_map_update_elem(&sample_budgets, &canonical, &initial, BPF_NOEXIST);
         budget = bpf_map_lookup_elem(&sample_budgets, &canonical);
         if (!budget) {
-            sample_count(2, 1);
-            sample_count(3, length);
+            sample_count(NETQMON_SAMPLE_COUNTER_SAMPLE_DROPS, 1);
+            sample_count(NETQMON_SAMPLE_COUNTER_DROPPED_SAMPLE_BYTES, length);
             return 0;
         }
     }
@@ -338,11 +356,10 @@ static __attribute__((noinline)) int maybe_capture_sample(struct __sk_buff *skb,
         return 0;
     /* Preserve the checked range explicitly for older BPF verifiers. */
     length = ((length - 1) & (SAMPLE_MAX_PAYLOAD_LENGTH - 1)) + 1;
-    /* Charge attempted samples too: queue pressure never restarts capture. */
     event = bpf_ringbuf_reserve(&sample_events, sizeof(*event), 0);
     if (!event) {
-        sample_count(2, 1);
-        sample_count(3, length);
+        sample_count(NETQMON_SAMPLE_COUNTER_SAMPLE_DROPS, 1);
+        sample_count(NETQMON_SAMPLE_COUNTER_DROPPED_SAMPLE_BYTES, length);
         return 0;
     }
     event->key = *key;
@@ -363,19 +380,84 @@ static __attribute__((noinline)) int maybe_capture_sample(struct __sk_buff *skb,
     }
     if (bpf_skb_load_bytes(skb, network_offset, event->payload, read_length) != 0) {
         bpf_ringbuf_discard(event, 0);
-        sample_count(2, 1);
-        sample_count(3, length);
+        sample_count(NETQMON_SAMPLE_COUNTER_SAMPLE_DROPS, 1);
+        sample_count(NETQMON_SAMPLE_COUNTER_DROPPED_SAMPLE_BYTES, length);
         return 0;
     }
     if (__sync_val_compare_and_swap(&budget->sampled, 0, 1) == 0)
-        sample_count(0, 1);
-    sample_count(1, length);
-    sample_count(4, 1);
+        sample_count(NETQMON_SAMPLE_COUNTER_SAMPLED_FLOWS, 1);
+    sample_count(NETQMON_SAMPLE_COUNTER_SAMPLED_BYTES, length);
+    sample_count(NETQMON_SAMPLE_COUNTER_SUBMITTED_EVENTS, 1);
     bpf_ringbuf_submit(event, 0);
     return 0;
 }
 
-static __attribute__((noinline)) void maybe_capture_dns(struct __sk_buff *skb,
+#ifdef NETQMON_BPF_NO_SUBPROGRAMS
+/* MIPS32 JITs cannot compile BPF-to-BPF calls. Tail calls keep policy,
+ * observation, sampling and QoS verification independent without disabling
+ * any packet features. This scratch value is private to the current CPU. */
+enum packet_stage {
+    STAGE_SAMPLE_INGRESS,
+    STAGE_SAMPLE_EGRESS,
+    STAGE_OBSERVE_INGRESS,
+    STAGE_OBSERVE_EGRESS,
+    STAGE_FINISH_INGRESS,
+    STAGE_FINISH_EGRESS,
+    STAGE_COUNT,
+};
+int netqmon_observe_ingress(struct __sk_buff *skb);
+int netqmon_observe_egress(struct __sk_buff *skb);
+int netqmon_finish_ingress(struct __sk_buff *skb);
+int netqmon_finish_egress(struct __sk_buff *skb);
+int netqmon_sample_ingress(struct __sk_buff *skb);
+int netqmon_sample_egress(struct __sk_buff *skb);
+struct packet_stage_context {
+    struct flow_key key;
+    __u32 network_offset;
+    __u32 original_length;
+    __u32 policy_only;
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct packet_stage_context);
+} packet_context SEC(".maps");
+struct {
+    __uint(type, BPF_MAP_TYPE_PROG_ARRAY);
+    __uint(max_entries, STAGE_COUNT);
+    __type(value, __u32);
+    __type(key, __u32);
+    __array(values, int (void *));
+} packet_stages SEC(".maps") = {
+    .values = {[STAGE_SAMPLE_INGRESS] = (void *)&netqmon_sample_ingress,
+               [STAGE_SAMPLE_EGRESS] = (void *)&netqmon_sample_egress,
+               [STAGE_OBSERVE_INGRESS] = (void *)&netqmon_observe_ingress,
+               [STAGE_OBSERVE_EGRESS] = (void *)&netqmon_observe_egress,
+               [STAGE_FINISH_INGRESS] = (void *)&netqmon_finish_ingress,
+               [STAGE_FINISH_EGRESS] = (void *)&netqmon_finish_egress},
+};
+static void (*bpf_tail_call)(void *ctx, void *map, __u32 index) = (void *)12;
+static __always_inline int maybe_capture_sample(struct __sk_buff *skb,
+    struct flow_key *key, __u32 network_offset, __u32 original_length)
+{
+    if (!sample_enabled)
+        return 0;
+    __u32 zero = 0;
+    struct packet_stage_context *ctx = bpf_map_lookup_elem(&packet_context, &zero);
+    if (!ctx)
+        return 0;
+    ctx->key = *key;
+    ctx->network_offset = network_offset;
+    ctx->original_length = original_length;
+    bpf_tail_call(skb, &packet_stages, key->hook == NETQMON_HOOK_EGRESS
+                  ? STAGE_SAMPLE_EGRESS : STAGE_SAMPLE_INGRESS);
+    return 0;
+}
+
+#endif
+
+static NETQMON_BPF_SUBPROGRAM void maybe_capture_dns(struct __sk_buff *skb,
                                                         struct udp_header *udp,
                                                         const __u8 *client_address,
                                                         __u8 ip_version,
@@ -497,8 +579,6 @@ static __always_inline void maybe_capture_dhcp(struct __sk_buff *skb,
     if (capture_length > DHCP_MAX_PAYLOAD_LENGTH)
         capture_length = DHCP_MAX_PAYLOAD_LENGTH;
 
-    /* Keep option 61 and other tail options: rounding down to 240/300 bytes
-       silently discarded valid DHCP options on short datagrams. */
     SUBMIT_DHCP_EVENT(capture_length);
 }
 
@@ -578,11 +658,6 @@ static __always_inline struct http_capture_ctx *http_capture_context(
     return ctx;
 }
 
-/* Same ring layout as SUBMIT_DISCOVERY_EVENT but for TCP captures: the
-   original payload length is bounded by the packet itself because a TCP
-   segment cannot be longer than the frame that carries it. The submit body
-   runs inside the noinline helper below, so it reads packet metadata from
-   the per-CPU context instead of caller locals. */
 #define SUBMIT_DISCOVERY_TCP_EVENT(LEN, TCP)                                  \
     do {                                                                      \
         struct discovery_event *event =                                       \
@@ -649,17 +724,10 @@ static __always_inline void maybe_capture_discovery(struct __sk_buff *skb,
         return;
     if (capture_length > DISCOVERY_MAX_PAYLOAD_LENGTH)
         capture_length = DISCOVERY_MAX_PAYLOAD_LENGTH;
-    /* Preserve exact datagram length: rounding down breaks DNS record parsing. */
     SUBMIT_DISCOVERY_EVENT(capture_length);
 }
 
-/* Capture the first TCP segment of plaintext HTTP requests so the agent
-   can lift the User-Agent header as device evidence. Filtered to port 80
-   and to well-known request-method prefixes to keep the ring buffer quiet;
-   TLS on port 80 and every other binary fails the prefix check. Marked
-   noinline like maybe_capture_sample so the inlined ingress stack stays
-   within the 512-byte verifier limit. */
-__attribute__((noinline)) static void maybe_capture_http_discovery(
+NETQMON_BPF_SUBPROGRAM static void maybe_capture_http_discovery(
     struct __sk_buff *skb, struct tcp_header_prefix *tcp,
     struct http_capture_ctx *ctx)
 {
@@ -789,7 +857,7 @@ static __always_inline int parse_ipv4(struct __sk_buff *skb, __u8 *cursor,
     fragment_offset = netqmon_ntohs(ipv4->fragment_offset);
     if ((fragment_offset & IPV4_FRAGMENT_OFFSET_MASK) == 0) {
         if (key.protocol == IPPROTO_ESP || key.protocol == IPPROTO_GRE) {
-            if (policy_only)
+            if (NETQMON_POLICY_ONLY(policy_only))
                 return TC_ACT_OK;
             __u64 flow_packets = record_flow(&key, packet_length, 0);
             if (sample_enabled &&
@@ -803,13 +871,13 @@ static __always_inline int parse_ipv4(struct __sk_buff *skb, __u8 *cursor,
             return TC_ACT_OK;
         key.source_port = ports->source;
         key.destination_port = ports->destination;
-        if (flow_policy_state.enabled) {
-            int action = apply_flow_policy(skb, &key);
+        if (NETQMON_CHECK_POLICY(policy_only)) {
+            int action = apply_flow_policy(skb, &key, source_mac);
             if (action != TC_ACT_OK) {
                 return action;
             }
         }
-        if (policy_only)
+        if (NETQMON_POLICY_ONLY(policy_only))
             return TC_ACT_OK;
         if (key.protocol == IPPROTO_TCP) {
             tcp_flags = read_tcp_flags(cursor + ihl, data_end);
@@ -843,7 +911,7 @@ static __always_inline int parse_ipv4(struct __sk_buff *skb, __u8 *cursor,
         }
     }
 
-    if (policy_only)
+    if (NETQMON_POLICY_ONLY(policy_only))
         return TC_ACT_OK;
 
     __u64 flow_packets = record_flow(&key, packet_length, tcp_flags);
@@ -853,6 +921,30 @@ static __always_inline int parse_ipv4(struct __sk_buff *skb, __u8 *cursor,
         netqmon_ntohs(ipv4->total_length) >= ihl)
         maybe_capture_sample(skb, &key, network_offset, netqmon_ntohs(ipv4->total_length));
     return TC_ACT_OK;
+}
+
+enum {
+    IPV6_EXTENSION_LENGTH_MASK = 0xfff,
+    IPV6_EXTENSION_NONFIRST_FRAGMENT = 0x1000,
+};
+
+/* A global scalar-only helper lets the verifier check header kinds once,
+ * independently of the packet pointer and policy state at each unrolled step.
+ * The MIPS32 build inlines it to keep its stages free of BPF-to-BPF calls. */
+NETQMON_BPF_SUBPROGRAM __u32 ipv6_extension_step(__u32 protocol, __u32 length,
+                                                 __u32 fragment_offset)
+{
+    if (protocol == IPPROTO_FRAGMENT)
+        return sizeof(struct ipv6_fragment_header) |
+            ((fragment_offset & IPV6_FRAGMENT_OFFSET_MASK)
+                ? IPV6_EXTENSION_NONFIRST_FRAGMENT : 0);
+    if (protocol == IPPROTO_HOPOPTS ||
+        protocol == IPPROTO_ROUTING ||
+        protocol == IPPROTO_DSTOPTS)
+        return (length + 1) * 8;
+    if (protocol == IPPROTO_AH)
+        return (length + 2) * 4;
+    return 0;
 }
 
 static __always_inline int parse_ipv6(struct __sk_buff *skb, __u8 *cursor,
@@ -885,9 +977,6 @@ static __always_inline int parse_ipv6(struct __sk_buff *skb, __u8 *cursor,
 
 #pragma unroll
     for (int index = 0; index < IPV6_MAX_EXTENSION_HEADERS; index++) {
-        struct ipv6_extension_header *extension;
-        __u32 extension_length;
-
         if (next_header == IPPROTO_TCP || next_header == IPPROTO_UDP) {
             struct transport_ports *ports = (void *)cursor;
 
@@ -895,13 +984,13 @@ static __always_inline int parse_ipv6(struct __sk_buff *skb, __u8 *cursor,
             if ((void *)(ports + 1) <= data_end) {
                 key.source_port = ports->source;
                 key.destination_port = ports->destination;
-                if (flow_policy_state.enabled) {
-                    int action = apply_flow_policy(skb, &key);
+                if (NETQMON_CHECK_POLICY(policy_only)) {
+                    int action = apply_flow_policy(skb, &key, source_mac);
                     if (action != TC_ACT_OK) {
                         return action;
                     }
                 }
-                if (policy_only)
+                if (NETQMON_POLICY_ONLY(policy_only))
                     return TC_ACT_OK;
             }
             if (next_header == IPPROTO_UDP) {
@@ -941,44 +1030,25 @@ static __always_inline int parse_ipv6(struct __sk_buff *skb, __u8 *cursor,
             return TC_ACT_OK;
         }
 
-        extension = (void *)cursor;
-        if ((void *)(extension + 1) > data_end)
+        /* All supported headers are at least eight bytes. The first four
+         * supply the next protocol, length and optional fragment offset. */
+        if (cursor + 4 > (__u8 *)data_end)
             break;
-
-        if (next_header == IPPROTO_FRAGMENT) {
-            struct ipv6_fragment_header *fragment = (void *)cursor;
-
-            if ((void *)(fragment + 1) > data_end)
-                break;
-            next_header = fragment->next_header;
-            cursor += sizeof(*fragment);
-            transport_offset += sizeof(*fragment);
-            if ((netqmon_ntohs(fragment->fragment_offset) &
-                 IPV6_FRAGMENT_OFFSET_MASK) != 0) {
-                can_parse_transport = 0;
-                break;
-            }
-            continue;
-        }
-
-        if (next_header == IPPROTO_HOPOPTS ||
-            next_header == IPPROTO_ROUTING ||
-            next_header == IPPROTO_DSTOPTS) {
-            extension_length = ((__u32)extension->length + 1) * 8;
-        } else if (next_header == IPPROTO_AH) {
-            extension_length = ((__u32)extension->length + 2) * 4;
-        } else {
+        __u32 step = ipv6_extension_step(next_header, cursor[1],
+                                         ((__u16)cursor[2] << 8) | cursor[3]);
+        __u32 extension_length = step & IPV6_EXTENSION_LENGTH_MASK;
+        if (!extension_length || cursor + extension_length > (__u8 *)data_end)
             break;
-        }
-
-        if (cursor + extension_length > (__u8 *)data_end)
-            break;
-        next_header = extension->next_header;
+        next_header = cursor[0];
         cursor += extension_length;
         transport_offset += extension_length;
+        if (step & IPV6_EXTENSION_NONFIRST_FRAGMENT) {
+            can_parse_transport = 0;
+            break;
+        }
     }
 
-    if (policy_only)
+    if (NETQMON_POLICY_ONLY(policy_only))
         return TC_ACT_OK;
 
     key.protocol = next_header;
@@ -1011,6 +1081,21 @@ static __always_inline int parse_packet(struct __sk_buff *skb, void *data,
     __u8 *cursor;
     __u32 cursor_offset;
     __u16 ethernet_protocol;
+
+    if (bpf_map_lookup_elem(&l3_ifindexes, &ifindex)) {
+        __u8 *ip = data;
+        __u8 ethernet_addresses[12] = {};
+
+        if (ip + 1 > (__u8 *)data_end)
+            return TC_ACT_OK;
+        if ((*ip >> 4) == 4)
+            return parse_ipv4(skb, ip, data_end, ifindex, packet_length,
+                              0, hook, ethernet_addresses + 6, policy_only);
+        if ((*ip >> 4) == 6)
+            return parse_ipv6(skb, ip, data_end, ifindex, packet_length,
+                              0, hook, ethernet_addresses + 6, policy_only);
+        return TC_ACT_OK;
+    }
 
     if ((void *)(ethernet + 1) > data_end)
         return TC_ACT_OK;
@@ -1048,12 +1133,9 @@ static __always_inline int parse_packet(struct __sk_buff *skb, void *data,
 }
 
 #ifdef NETQMON_QOS_PRIORITY
-/* A global BPF subprogram is verified independently of all IPv4/IPv6 parser
- * branches. Inlining this continuation multiplies those states through the
- * map-in-map classifier and path observer, exceeding the verifier complexity
- * bound on the supported 6.1 test kernel. Keep the ordering explicit: policy
- * verdict first, priority only for accepted packets, then one observation. */
-__attribute__((noinline)) int qos_priority_finish_egress(struct __sk_buff *skb, int action)
+/* Keep skb helpers static so context verification does not require kernel BTF.
+ * Policy verdict first, priority only for accepted packets, then observation. */
+static NETQMON_BPF_SUBPROGRAM int qos_priority_finish_egress(struct __sk_buff *skb, int action)
 {
     if (action == TC_ACT_OK) {
 #ifdef NETQMON_QOS_POC
@@ -1066,17 +1148,18 @@ __attribute__((noinline)) int qos_priority_finish_egress(struct __sk_buff *skb, 
 }
 #endif
 
-SEC("tc")
-int netqmon_ingress(struct __sk_buff *skb)
+#ifdef NETQMON_BPF_NO_SUBPROGRAMS
+static __always_inline int tail_call_or_drop(struct __sk_buff *skb, int action, __u32 slot)
 {
-#ifdef NETQMON_QOS_PATH_PROBE
-    qos_path_observe(skb, NETQMON_HOOK_INGRESS);
+    if (action != TC_ACT_OK)
+        return action;
+    bpf_tail_call(skb, &packet_stages, slot);
+    return TC_ACT_SHOT;
+}
 #endif
-    void *data = (void *)(long)skb->data;
-    void *data_end = (void *)(long)skb->data_end;
 
-    int action = parse_packet(skb, data, data_end, skb->ifindex, skb->len,
-                              NETQMON_HOOK_INGRESS, 0);
+static __always_inline int finish_ingress(struct __sk_buff *skb, int action)
+{
 #ifdef NETQMON_QOS_PRIORITY
     if (action == TC_ACT_OK) {
         int priority_action = qos_priority_ingress(skb);
@@ -1091,47 +1174,78 @@ int netqmon_ingress(struct __sk_buff *skb)
     return action;
 }
 
+SEC("tc")
+int netqmon_ingress(struct __sk_buff *skb)
+{
+#ifdef NETQMON_QOS_PATH_PROBE
+    qos_path_observe(skb, NETQMON_HOOK_INGRESS);
+#endif
+    void *data = (void *)(long)skb->data;
+    void *data_end = (void *)(long)skb->data_end;
+
+#ifdef NETQMON_BPF_NO_SUBPROGRAMS
+    int action = parse_packet(skb, data, data_end, skb->ifindex, skb->len,
+                              NETQMON_HOOK_INGRESS, NETQMON_PARSE_POLICY);
+    if (action == TC_ACT_OK)
+        bpf_tail_call(skb, &packet_stages, STAGE_OBSERVE_INGRESS);
+    return tail_call_or_drop(skb, action, STAGE_FINISH_INGRESS);
+#else
+    int action = parse_packet(skb, data, data_end, skb->ifindex, skb->len,
+                              NETQMON_HOOK_INGRESS, 0);
+    return finish_ingress(skb, action);
+#endif
+}
+
+static __always_inline int should_account_egress(struct __sk_buff *skb)
+{
+    __u32 ingress_ifindex = skb->ingress_ifindex;
+    return !ingress_ifindex ||
+        !bpf_map_lookup_elem(&observed_ifindexes, &ingress_ifindex);
+}
+
 #ifdef NETQMON_QOS_PRIORITY
-__attribute__((noinline))
-int netqmon_policy_account_egress(struct __sk_buff *skb)
+NETQMON_BPF_SUBPROGRAM
+static int apply_policy_egress(struct __sk_buff *skb)
 #else
 SEC("tc")
 int netqmon_egress(struct __sk_buff *skb)
 #endif
 {
 #if defined(NETQMON_QOS_POC) && !defined(NETQMON_QOS_PRIORITY)
-    /* Classification must run even if accounting is suppressed at this hook. */
     qos_poc_egress(skb);
 #endif
 #if defined(NETQMON_QOS_PATH_PROBE) && !defined(NETQMON_QOS_PRIORITY)
     qos_path_observe(skb, NETQMON_HOOK_EGRESS);
 #endif
-    __u32 ingress_ifindex = skb->ingress_ifindex;
-    int policy_only = 0;
-
-    /* If this packet already crossed a selected ingress hook, accounting it
-     * again at egress would double count selected-to-selected paths. Still
-     * inspect the exact flow key when policy execution is active. */
-    if (ingress_ifindex &&
-        bpf_map_lookup_elem(&observed_ifindexes, &ingress_ifindex)) {
+    int policy_only = !should_account_egress(skb);
+    if (policy_only) {
+        if (!flow_policy_state.enabled)
+            return TC_ACT_OK;
 #ifdef NETQMON_QOS_PRIORITY
-        if (!flow_policy_state.enabled ||
-            qos_priority_upload_classid_valid(skb->priority)) {
+        if (qos_priority_upload_classid_valid(skb->priority))
             return TC_ACT_OK;
-        }
-#else
-        if (!flow_policy_state.enabled) {
-            return TC_ACT_OK;
-        }
 #endif
-        policy_only = 1;
     }
 
+#ifdef NETQMON_BPF_NO_SUBPROGRAMS
+    __u32 zero = 0;
+    struct packet_stage_context *ctx = bpf_map_lookup_elem(&packet_context, &zero);
+    if (!ctx)
+        return TC_ACT_SHOT;
+    ctx->policy_only = policy_only;
+#endif
     void *data = (void *)(long)skb->data;
     void *data_end = (void *)(long)skb->data_end;
 
+#ifdef NETQMON_BPF_NO_SUBPROGRAMS
+    int action = parse_packet(skb, data, data_end, skb->ifindex, skb->len,
+                              NETQMON_HOOK_EGRESS, NETQMON_PARSE_POLICY);
+    if (action == TC_ACT_OK && !ctx->policy_only)
+        bpf_tail_call(skb, &packet_stages, STAGE_OBSERVE_EGRESS);
+#else
     int action = parse_packet(skb, data, data_end, skb->ifindex, skb->len,
                               NETQMON_HOOK_EGRESS, policy_only);
+#endif
     return action;
 }
 
@@ -1139,8 +1253,74 @@ int netqmon_egress(struct __sk_buff *skb)
 SEC("tc")
 int netqmon_egress(struct __sk_buff *skb)
 {
-    int action = netqmon_policy_account_egress(skb);
+    int action = apply_policy_egress(skb);
+#ifdef NETQMON_BPF_NO_SUBPROGRAMS
+    return tail_call_or_drop(skb, action, STAGE_FINISH_EGRESS);
+#else
     return qos_priority_finish_egress(skb, action);
+#endif
+}
+#endif
+
+#ifdef NETQMON_BPF_NO_SUBPROGRAMS
+SEC("tc")
+int netqmon_observe_ingress(struct __sk_buff *skb)
+{
+    int action = parse_packet(skb, (void *)(long)skb->data, (void *)(long)skb->data_end,
+                             skb->ifindex, skb->len, NETQMON_HOOK_INGRESS, NETQMON_PARSE_OBSERVE);
+    return tail_call_or_drop(skb, action, STAGE_FINISH_INGRESS);
+}
+
+SEC("tc")
+int netqmon_observe_egress(struct __sk_buff *skb)
+{
+    int action = parse_packet(skb, (void *)(long)skb->data, (void *)(long)skb->data_end,
+                             skb->ifindex, skb->len, NETQMON_HOOK_EGRESS, NETQMON_PARSE_OBSERVE);
+#ifdef NETQMON_QOS_PRIORITY
+    return tail_call_or_drop(skb, action, STAGE_FINISH_EGRESS);
+#else
+    return action;
+#endif
+}
+
+SEC("tc")
+int netqmon_sample_ingress(struct __sk_buff *skb)
+{
+    __u32 zero = 0;
+    struct packet_stage_context *ctx = bpf_map_lookup_elem(&packet_context, &zero);
+    if (ctx)
+        capture_sample_body(skb, &ctx->key, ctx->network_offset, ctx->original_length);
+    return tail_call_or_drop(skb, TC_ACT_OK, STAGE_FINISH_INGRESS);
+}
+
+SEC("tc")
+int netqmon_sample_egress(struct __sk_buff *skb)
+{
+    __u32 zero = 0;
+    struct packet_stage_context *ctx = bpf_map_lookup_elem(&packet_context, &zero);
+    if (ctx)
+        capture_sample_body(skb, &ctx->key, ctx->network_offset, ctx->original_length);
+#ifdef NETQMON_QOS_PRIORITY
+    return tail_call_or_drop(skb, TC_ACT_OK, STAGE_FINISH_EGRESS);
+#else
+    return TC_ACT_OK;
+#endif
+}
+
+SEC("tc")
+int netqmon_finish_ingress(struct __sk_buff *skb)
+{
+    return finish_ingress(skb, TC_ACT_OK);
+}
+
+SEC("tc")
+int netqmon_finish_egress(struct __sk_buff *skb)
+{
+#ifdef NETQMON_QOS_PRIORITY
+    return qos_priority_finish_egress(skb, TC_ACT_OK);
+#else
+    return TC_ACT_OK;
+#endif
 }
 #endif
 

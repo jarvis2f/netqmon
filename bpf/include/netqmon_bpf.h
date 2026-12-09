@@ -10,6 +10,22 @@
 #define SEC(name) __attribute__((section(name), used))
 #define __always_inline inline __attribute__((always_inline))
 
+#ifdef NETQMON_BPF_NO_SUBPROGRAMS
+#define NETQMON_BPF_SUBPROGRAM __always_inline
+#define NETQMON_SAMPLE_BODY capture_sample_body
+#define NETQMON_POLICY_ONLY(mode) ((mode) == NETQMON_PARSE_POLICY)
+#define NETQMON_CHECK_POLICY(mode) ((mode) != NETQMON_PARSE_OBSERVE && flow_policy_state.enabled)
+#else
+#define NETQMON_BPF_SUBPROGRAM __attribute__((noinline))
+#define NETQMON_SAMPLE_BODY maybe_capture_sample
+#define NETQMON_POLICY_ONLY(mode) (mode)
+#define NETQMON_CHECK_POLICY(mode) (flow_policy_state.enabled)
+#endif
+
+#define NETQMON_PARSE_POLICY 1
+#define NETQMON_PARSE_OBSERVE 2
+
+#define BPF_MAP_TYPE_PROG_ARRAY 3
 #define BPF_MAP_TYPE_LRU_HASH 9
 #define BPF_MAP_TYPE_ARRAY 2
 #define BPF_MAP_TYPE_ARRAY_OF_MAPS 12
@@ -21,12 +37,19 @@
 #define BPF_F_NO_PREALLOC 1
 #define MAX_FLOW_VERDICT_ENTRIES 16384
 
+enum netqmon_sample_counter {
+    NETQMON_SAMPLE_COUNTER_SAMPLED_FLOWS = 0,
+    NETQMON_SAMPLE_COUNTER_SAMPLED_BYTES = 1,
+    NETQMON_SAMPLE_COUNTER_SAMPLE_DROPS = 2,
+    NETQMON_SAMPLE_COUNTER_DROPPED_SAMPLE_BYTES = 3,
+    NETQMON_SAMPLE_COUNTER_SUBMITTED_EVENTS = 4,
+};
+
 #define TC_ACT_OK 0
 #define TC_ACT_SHOT 2
 
 #define NETQMON_HOOK_INGRESS 1
 #define NETQMON_HOOK_EGRESS 2
-/* Read-only observation immediately before the QoS egress class rewrite. */
 #define NETQMON_HOOK_QOS_EGRESS_PRE 3
 #define NETQMON_VERDICT_BLOCK 1
 #define NETQMON_VERDICT_SHAPE 2
@@ -138,11 +161,6 @@ struct ipv6_header {
     __u8 destination[16];
 } __attribute__((packed));
 
-struct ipv6_extension_header {
-    __u8 next_header;
-    __u8 length;
-} __attribute__((packed));
-
 struct ipv6_fragment_header {
     __u8 next_header;
     __u8 reserved;
@@ -196,8 +214,6 @@ struct flow_verdict {
     __u8 reserved[3];
 };
 
-/* Original client -> remote endpoint, independent of the ephemeral port,
- * interface and flow lifetime. MAC binding prevents address-reuse spillover. */
 struct endpoint_block_key {
     __u8 ip_version;
     __u8 protocol;
@@ -329,4 +345,4 @@ static __always_inline __u16 netqmon_ntohs(__be16 value)
     return __builtin_bswap16(value);
 }
 
-#endif /* NETQMON_BPF_H */
+#endif

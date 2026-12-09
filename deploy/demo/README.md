@@ -2,17 +2,17 @@
 
 This directory contains configuration, deployment files, and instructions for running `netqmon-controller` in **Demo Mode**.
 
-Demo Mode transforms the Netqmon Controller into a secure, read-only public demonstration website:
+Demo Mode runs `netqmon-collector` as a single self-contained, read-only Rust service (serving both the static Vite UI bundle and internal APIs):
 - **No Agent Required**: Works independently without connecting real OpenWrt/Linux agents.
-- **No Classifier Daemon**: Runs without `classifier-manager` or `classifierd`.
-- **Pre-seeded SQLite Data**: Populates dashboards using a 100% synthetic SQLite database generated from code.
-- **Built-in Time Freshness**: `netqmon-collector` automatically shifts historical database timestamps on startup and periodically in the background so the most recent data is always fresh in the current window.
-- **Realtime Simulation**: Generates live SSE throughput snapshots and 15-minute history curves without modifying the database.
-- **Full Read-Only Protection**: Blocks changes (`POST`, `PUT`, `DELETE`, `PATCH`) with HTTP 403 `demo_read_only` at both the Next.js proxy and internal API. The only POST exception is `/policies/preview`, a bounded, side-effect-free policy evaluation; the public proxy also requires a same-origin request.
-- **Traffic Policy Examples**: Shows device rate limits, application blocking, application allow rules and a disabled client block in an isolated in-memory policy store. Visitors can inspect rules and preview decisions; create, edit, toggle, delete and republish actions are disabled. Status is explicitly marked Demo, with no fabricated Agent connection, delivery or ACK. `NETQMON_POLICY_DATABASE_PATH` is ignored in Demo Mode.
-- **Demo Metadata**: Application names, icons and organization labels are provided locally for synthetic data, without classifier IPC or changes to live-mode metadata lookup.
-- **Bypassed Auth**: Visitors access the dashboard immediately without login; settings navigation and mutating pages are hidden and redirected.
-- **Isolated Network Footprint**: Exposes only port `3000` (Next.js). Ingestion listener port `8090` is disabled.
+- **No Classifier Daemon & Offline Self-Contained**: Runs without `classifier-manager`, `classifierd`, License checks, Cloud recognition reporting, GeoIP downloads, MAC dataset downloads, or GitHub release checks.
+- **Built-in Synthetic 7-Day Storage Engine**: On startup, `netqmon-collector` resets the runtime demo directory and synthesizes 7 days of realistic traffic across `internet`, `internal`, and `tunnel` scopes into SQLite (control plane) + local `TrafficEngine` (journal + Parquet cold archive + projections).
+- **Continuous Runtime Freshness**: A background task appends 1 minute of synthetic traffic every minute and runs periodic 7-day rolling retention so charts and flows stay live and bounded in memory/disk.
+- **Offline GeoIP & Metadata**: Built-in `DemoGeoProvider` supplies deterministic country/city/coordinate/ASN records for all synthetic public destinations so the Destinations world map renders immediately without outbound network access.
+- **Realtime Simulation**: Generates smooth multi-octave live SSE throughput snapshots and 15-minute history curves across all traffic scopes.
+- **Full Read-Only Protection**: Blocks changes (`POST`, `PUT`, `DELETE`, `PATCH`) with HTTP 403 `demo_read_only` at both the public UI router and internal API. The only POST exception is `/api/policies/preview`, a bounded, side-effect-free policy evaluation requiring a same-origin request.
+- **Traffic Policy Examples**: Shows device total rate limits (`client_total_limit`), application blocking, application allow rules, and a disabled client block in an isolated in-memory policy store. Visitors can inspect rules and preview decisions; create, edit, toggle, delete, and republish actions are disabled. `NETQMON_POLICY_DATABASE_PATH` is ignored in Demo Mode.
+- **Bypassed Auth**: `/api/auth/me` returns an anonymous Demo user with `demo_mode: true`; `/settings`, `/login`, and `/setup` redirect to `/netqmon`, and `/api/settings/*` returns HTTP 404.
+- **Isolated Network Footprint**: Exposes only port `3000` (Axum UI + API). Ingestion listener port `8090` is disabled.
 
 ---
 
@@ -21,34 +21,17 @@ Demo Mode transforms the Netqmon Controller into a secure, read-only public demo
 ```text
 Internet / Cloudflare Reverse Proxy
                  ↓
-      Port 3000 (Next.js Server)
+   Port 3000 (Axum UI + Public API)
                  ↓
-     127.0.0.1:8091 (Internal API)
+   127.0.0.1:8091 (Internal API)
                  ↓
-   Runtime SQLite DB (/data/netqmon.db)
+ SQLite Control Plane (/data/netqmon-demo.db)
+ + Local TrafficEngine (/data/traffic)
 ```
-
-At container launch:
-1. A fresh runtime database is created on every start. Existing runtime data is never trusted or reused.
-2. If `/demo/netqmon-demo.db` is mounted, it is validated before being copied; otherwise a fresh synthetic database is generated automatically.
-3. `netqmon-collector` starts with `NETQMON_DEMO_MODE=true` and automatically shifts timestamps to the current time.
-4. Next.js UI starts with Demo mode active.
 
 ---
 
 ## Quick Start (Docker Compose)
-
-### 1. (Optional) Generate a Custom Template
-
-Optionally generate a validated synthetic template for local testing:
-
-```bash
-python3 tools/demo-db/generate_demo_db.py --output deploy/demo/netqmon-demo.db
-```
-
-*(Note: The container automatically generates a fresh synthetic database when no template is mounted.)*
-
-### 2. Start the Demo Service
 
 From `deploy/demo`:
 
@@ -65,39 +48,32 @@ Access the UI at `http://localhost:3000`.
 | Variable | Default | Description |
 |---|---|---|
 | `NETQMON_DEMO_MODE` | `false` | Set to `true` or `1` to activate Demo Mode. |
-| `NETQMON_DEMO_DATABASE_TEMPLATE` | `/demo/netqmon-demo.db` | Path to the read-only template database (optional). |
-| `NETQMON_COLLECTOR_DATABASE_PATH` | `/data/netqmon.db` | Path where the runtime database is stored. |
+| `NETQMON_UI_ADDR` | `0.0.0.0:3000` | Public address for the static Vite UI and `/api/*` endpoints (`off` disables UI listener). |
+| `NETQMON_UI_DIST_DIR` | `/app/ui` | Directory containing the built Vite UI bundle (`apps/controller-ui/dist`). |
 | `NETQMON_COLLECTOR_INTERNAL_ADDR` | `127.0.0.1:8091` | Loopback address for the internal query API. |
-| `NETQMON_SESSION_SECRET` | *(Random/Configured)* | Secret used for cookie sessions (at least 32 characters). |
+| `NETQMON_COLLECTOR_DATABASE_PATH` | `/data/netqmon-demo.db` | Runtime SQLite control-plane database (reset on every start). |
+| `NETQMON_TRAFFIC_DATA_DIR` | `/data/traffic` | Runtime local `TrafficEngine` directory (reset on every start). |
 
 ---
 
-## Local Development & Testing
+## Local Development & Regression Verification
 
-To run `netqmon-collector` locally in Demo Mode:
+To run the full Demo server locally (serving the built Vite bundle directly from Rust):
 
 ```bash
-export NETQMON_DEMO_MODE=true
-export NETQMON_COLLECTOR_DATABASE_PATH=./netqmon-demo-template.db
+pnpm --filter @netqmon/controller-ui build
+NETQMON_DEMO_MODE=true \
+NETQMON_UI_ADDR=127.0.0.1:3000 \
+NETQMON_UI_DIST_DIR=./apps/controller-ui/dist \
+NETQMON_COLLECTOR_DATABASE_PATH=./target/netqmon-demo.db \
+NETQMON_TRAFFIC_DATA_DIR=./target/netqmon-demo-traffic \
 cargo run --package netqmon-collector
 ```
 
-## Regression verification
-
-The dedicated demo browser suite uses the real Collector, a newly generated synthetic
-SQLite database and a standalone Next.js build. It runs on loopback ports 3101/8101,
-uses `.next-demo` instead of a running development build, and cleans up its own
-processes and temporary database. Existing local databases are never loaded.
-
-From the repository root:
+To run the dedicated Demo Playwright browser suite against the real Rust Collector + Vite bundle:
 
 ```bash
-# On macOS, prefix this command with NETQMON_DEMO_LIBRARY_PATH=/opt/homebrew/lib
+# On macOS, prefix with NETQMON_DEMO_LIBRARY_PATH=/opt/homebrew/lib
 # when required by the local nDPI installation.
 pnpm --filter @netqmon/controller-ui e2e:demo
 ```
-
-This verifies anonymous policy reads, detail inspection, disabled mutation controls,
-same-origin preview evaluation, rejected writes/cross-origin previews and Chinese
-read-only messaging. Collector unit tests also cover direct internal API requests,
-idempotent example initialization and unchanged policy revisions after preview.

@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { login, setCollectorScenario } from "./support/session";
-import { sealSession, SESSION_COOKIE } from "../../lib/session-token";
+import { sealSession, SESSION_COOKIE } from "./support/bff-session.mjs";
 
 test.beforeEach(async ({ request }) => {
   await setCollectorScenario(request, "live");

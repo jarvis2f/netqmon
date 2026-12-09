@@ -8,7 +8,7 @@ import {
   ChevronLeft,
   ChevronRight,
 } from "lucide-react";
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import { cn } from "@/lib/utils";
 
 export interface ColumnDef<T> {
@@ -122,10 +122,8 @@ export function DataTable<T>({
         className,
       )}
     >
-      {/* Table Container with Horizontal Scroll Support */}
       <div className="w-full overflow-x-auto">
         <table className="w-full text-left border-collapse text-xs">
-          {/* Header Row (36px height) */}
           <thead className="border-b border-border bg-surface-subtle/50 text-[11px] font-semibold text-foreground-muted uppercase tracking-wider">
             <tr className="h-9">
               {columns.map((col) => {
@@ -182,10 +180,8 @@ export function DataTable<T>({
             </tr>
           </thead>
 
-          {/* Table Body (40-44px row height) */}
           <tbody className="divide-y divide-border">
             {loading ? (
-              // Loading Skeleton Rows
               Array.from({ length: 6 }).map((_, rIdx) => (
                 <tr key={rIdx} className="h-11">
                   {columns.map((col, cIdx) => (
@@ -201,7 +197,6 @@ export function DataTable<T>({
                 </tr>
               ))
             ) : data.length === 0 ? (
-              // Empty State
               <tr>
                 <td
                   colSpan={columns.length}
@@ -220,7 +215,6 @@ export function DataTable<T>({
                 </td>
               </tr>
             ) : (
-              // Data Rows
               data.map((row, rIdx) => {
                 const key = keyExtractor(row, rIdx);
                 const rowKey = `${key}-${rIdx}`;
@@ -277,7 +271,6 @@ export function DataTable<T>({
         </table>
       </div>
 
-      {/* Pagination Footer */}
       {pagination && (
         <div className="flex items-center justify-between border-t border-border bg-surface-subtle/30 px-3.5 py-2 text-xs text-foreground-muted">
           <div>

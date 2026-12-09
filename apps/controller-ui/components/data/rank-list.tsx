@@ -1,9 +1,9 @@
 "use client";
 
 import React from "react";
-import Link from "next/link";
+import { Link } from "@/lib/navigation";
 import { ChevronRight } from "lucide-react";
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import { formatBytes, formatBitrate, formatPercent } from "@/lib/formatters";
 import { Card } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
@@ -94,7 +94,6 @@ export function RankList({
         className,
       )}
     >
-      {/* Header */}
       <div
         className={cn(
           "flex items-center justify-between",
@@ -115,7 +114,6 @@ export function RankList({
         )}
       </div>
 
-      {/* Item List */}
       {displayedItems.length === 0 ? (
         <div
           className={cn(
@@ -178,7 +176,6 @@ export function RankList({
                   </div>
                 </div>
 
-                {/* Progress Bar (2px height) */}
                 <div className="h-1 w-full rounded-full bg-surface-subtle overflow-hidden">
                   <div
                     style={{ width: `${Math.min(pct, 100)}%` }}

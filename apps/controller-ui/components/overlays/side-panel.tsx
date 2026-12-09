@@ -2,7 +2,7 @@
 
 import React, { useEffect, useEffectEvent, useId, useRef } from "react";
 import { X, Copy, Check, ExternalLink } from "lucide-react";
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import { cn } from "@/lib/utils";
 
 interface SidePanelProps {
@@ -35,8 +35,6 @@ export function SidePanel({
   const titleId = useId();
   const closeFromKeyboard = useEffectEvent(() => onClose());
 
-  // Trap focus, support Escape, and restore focus when the sheet closes.
-  // Changing the close callback during a refresh must not reset input focus.
   useEffect(() => {
     if (!open || activeModal) return;
 
@@ -47,7 +45,6 @@ export function SidePanel({
     panel?.querySelector<HTMLElement>(focusableSelector)?.focus();
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Portalled confirmation dialogs own their keyboard events.
       if (
         e.defaultPrevented ||
         !(e.target instanceof Node) ||
@@ -87,7 +84,6 @@ export function SidePanel({
     };
   }, [open, activeModal]);
 
-  // Prevent background scrolling when panel is open
   useEffect(() => {
     if (open) {
       document.body.style.overflow = "hidden";
@@ -115,14 +111,12 @@ export function SidePanel({
       aria-modal="true"
       aria-labelledby={titleId}
     >
-      {/* Backdrop */}
       <div
         className="fixed inset-0 bg-black/40 backdrop-blur-xs transition-opacity duration-200 animate-in fade-in"
         onClick={onClose}
         aria-hidden="true"
       />
 
-      {/* Slide-over Drawer Panel */}
       <div className="fixed inset-y-0 right-0 flex max-w-full sm:pl-10">
         <div
           ref={panelRef}
@@ -133,7 +127,6 @@ export function SidePanel({
             className,
           )}
         >
-          {/* Header */}
           <div className="flex h-[52px] items-center justify-between border-b border-border px-5 shrink-0 bg-surface/90 backdrop-blur-xs">
             <div className="flex items-center gap-2.5 min-w-0">
               <div className="flex flex-col min-w-0">
@@ -163,12 +156,10 @@ export function SidePanel({
             </button>
           </div>
 
-          {/* Scrollable Content Body */}
           <div className="flex-1 overflow-y-auto p-5 space-y-5 text-xs text-foreground">
             {children}
           </div>
 
-          {/* Footer Actions */}
           {footerActions && (
             <div className="flex items-center justify-between border-t border-border bg-surface-subtle/50 px-5 py-3 shrink-0">
               {footerActions}
@@ -180,9 +171,6 @@ export function SidePanel({
   );
 }
 
-/**
- * Property Row Helper for Side Panel
- */
 export function PropertyRow({
   label,
   value,

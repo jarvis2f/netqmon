@@ -6,19 +6,22 @@ services:
       dockerfile: deploy/docker/Dockerfile.controller
     image: ${NETQMON_CONTROLLER_IMAGE:-ghcr.io/jarvis2f/netqmon:latest}
     environment:
-      - NETQMON_STORAGE_BACKEND=${NETQMON_STORAGE_BACKEND:-sqlite}
+      - NETQMON_STORAGE_BACKEND=${NETQMON_STORAGE_BACKEND:-local}
       - NETQMON_COLLECTOR_DATABASE_PATH=/data/netqmon.db
       - NETQMON_COLLECTOR_MAC_DATASET_PATH=/data/mac-prefixes.json
       - NETQMON_COLLECTOR_ENROLLMENT_TOKEN=${NETQMON_COLLECTOR_ENROLLMENT_TOKEN:-netqmon-dev-enrollment-token}
       - NETQMON_COLLECTOR_PUBLIC_ADDR=0.0.0.0:8090
       - NETQMON_COLLECTOR_INTERNAL_ADDR=127.0.0.1:8091
-      - NETQMON_COLLECTOR_INTERNAL_URL=http://127.0.0.1:8091
+      - NETQMON_UI_ADDR=${NETQMON_UI_ADDR:-0.0.0.0:3000}
+      - NETQMON_UI_DIST_DIR=${NETQMON_UI_DIST_DIR:-/app/ui}
       - NETQMON_COMPONENT_API_URL=${NETQMON_COMPONENT_API_URL:-https://netqmon.com}
       - NETQMON_CLASSIFIER_MANAGED=${NETQMON_CLASSIFIER_MANAGED:-true}
       - NETQMON_CLASSIFIER_UPDATE_CHANNEL=${NETQMON_CLASSIFIER_UPDATE_CHANNEL:-stable}
       - NETQMON_CLASSIFIER_UPDATE_INTERVAL_SECONDS=${NETQMON_CLASSIFIER_UPDATE_INTERVAL_SECONDS:-300}
       - NETQMON_CLICKHOUSE_URL=http://clickhouse:8123
       - NETQMON_CLICKHOUSE_DATABASE=${NETQMON_CLICKHOUSE_DATABASE:-default}
+      # Required (>= 32 bytes) when NETQMON_UI_ADDR is enabled; image sets no default.
+      # Override in production (e.g. openssl rand -base64 32).
       - NETQMON_SESSION_SECRET=${NETQMON_SESSION_SECRET:-netqmon-dev-session-secret-change-me-32}
       - RUST_LOG=info
     volumes:

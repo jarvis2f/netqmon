@@ -5,6 +5,10 @@ set -eu
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 
+if [ "$(git config --bool --get netqmon.requireWorktree)" = true ]; then
+    make check-worktree
+fi
+
 echo "Checking Rust formatting (cargo fmt)..."
 if ! cargo fmt --all --check; then
     echo >&2
@@ -14,7 +18,6 @@ if ! cargo fmt --all --check; then
 fi
 
 echo "Checking Web staged formatting..."
-# Evidence JSON is a byte-for-byte capture; do not rewrite or lint it as Web source.
 staged_web_files=$(git diff --cached --name-only --diff-filter=d | grep -E '\.(ts|tsx|js|jsx|json|mjs)$' | grep -v '^docs/evidence/' || true)
 if [ -n "$staged_web_files" ]; then
     echo "Running prettier check on staged Web files..."

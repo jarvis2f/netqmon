@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import {
   Dialog,
   DialogContent,
@@ -64,7 +64,7 @@ function EditClientForm({
   showToast,
 }: EditClientFormProps) {
   const t = useTranslations("clients");
-  const initialExplicitType = client.identity?.device_type;
+  const initialExplicitType = client.identity?.device_type_override;
   const [name, setName] = useState(client.name || "");
   const [deviceType, setDeviceType] = useState(
     initialExplicitType

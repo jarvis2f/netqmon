@@ -1,8 +1,3 @@
-//! Deterministic classifierd stand-in for integration and CI tests.
-//!
-//! This is deliberately an example rather than a production binary: it speaks
-//! the public NDJSON socket protocol without shipping any rule material.
-
 use std::{
     collections::BTreeMap,
     env,
@@ -18,8 +13,8 @@ use std::{
 use netqmon_classifier_client::{
     ClassificationBatchResult, ClassificationEvidence, ClassificationResult, ClassifiedEntity,
     ClassifierEntitlement, ClassifierHealth, ClassifierVersion, ClientRequest,
-    DeviceEvidenceResult, EntityKind, EntityMetadata, FlowSampleMatchResult, RuleStats,
-    RuleVersion, ServerResponse,
+    DeviceEvidenceResult, EntityKind, EntityMetadata, FlowSampleMatchBatchResult,
+    FlowSampleMatchResult, MetadataBatchResult, RuleStats, RuleVersion, ServerResponse,
 };
 
 const MOCK_CLASSIFIER_VERSION: &str = "mock-1.0.0";
@@ -116,6 +111,47 @@ fn response_for(request: ClientRequest, state: &Arc<Mutex<MockState>>) -> Server
             request_id,
             result: ClassificationBatchResult {
                 entries: request.entries.iter().map(classify).collect(),
+                rule_context: None,
+            },
+        },
+        ClientRequest::Handshake {
+            request_id,
+            handshake,
+        } => ServerResponse::Handshake {
+            request_id,
+            handshake,
+            accepted: true,
+            error: None,
+        },
+        ClientRequest::MatchFlowSamplesBatch {
+            request_id,
+            request,
+        } => ServerResponse::MatchFlowSamplesBatch {
+            request_id,
+            result: FlowSampleMatchBatchResult {
+                entries: request
+                    .entries
+                    .iter()
+                    .map(|entry| FlowSampleMatchResult {
+                        matches: mock_signature_matches(entry),
+                    })
+                    .collect(),
+                errors: Vec::new(),
+                rule_context: None,
+            },
+        },
+        ClientRequest::MetadataBatch {
+            request_id,
+            request,
+        } => ServerResponse::MetadataBatch {
+            request_id,
+            result: MetadataBatchResult {
+                entries: request
+                    .ids
+                    .iter()
+                    .map(|id| metadata(request.kind, id))
+                    .collect(),
+                rule_context: None,
             },
         },
         ClientRequest::MatchFlowSamples {
@@ -140,6 +176,7 @@ fn response_for(request: ClientRequest, state: &Arc<Mutex<MockState>>) -> Server
                 version: MOCK_CLASSIFIER_VERSION.to_owned(),
                 build: Some("ci-fixture".to_owned()),
             },
+            rule_context: None,
         },
         ClientRequest::RuleVersion { request_id } => ServerResponse::RuleVersion {
             request_id,
@@ -452,7 +489,6 @@ fn community_entitlement() -> ClassifierEntitlement {
     }
 }
 
-/// Deterministic rule statistics mirroring the mock's mini rule tables.
 fn mock_stats(state: &Arc<Mutex<MockState>>) -> RuleStats {
     RuleStats {
         application_count: 3,

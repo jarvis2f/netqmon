@@ -59,6 +59,8 @@ pub(super) fn lifecycle_delta(
     client_mac: Option<MacAddress>,
     protocol: u8,
     lifecycle: FlowLifecycle,
+    boot_epoch_ms: u64,
+    first_seen_ns: u64,
     observed_at_ms: u64,
     policy_flow_id: Option<&str>,
 ) -> WireFlowDelta {
@@ -70,7 +72,7 @@ pub(super) fn lifecycle_delta(
         remote_ip: ip_bytes(flow.remote_addr),
         remote_port: u32::from(flow.remote_port),
         direction: wire_direction(flow.direction) as i32,
-        first_seen_unix_ms: observed_at_ms,
+        first_seen_unix_ms: boot_epoch_ms.saturating_add(first_seen_ns / 1_000_000),
         last_seen_unix_ms: observed_at_ms,
         lifecycle: lifecycle as i32,
         client_mac: client_mac.map_or_else(Vec::new, |mac| mac.octets().to_vec()),
@@ -222,6 +224,70 @@ mod tests {
         assert_eq!(wire.last_seen_unix_ms, 1_700_000_000_003);
         assert_eq!(wire.direction, WireDirection::Download as i32);
         assert!(wire.protocol_hint.is_empty());
+    }
+
+    #[test]
+    fn lifecycle_events_carry_the_same_first_seen_as_flow_deltas() {
+        let delta = FlowDelta {
+            key: FlowKey {
+                ip_version: 4,
+                protocol: 6,
+                direction: 0,
+                hook: 1,
+                ifindex: 1,
+                source_address: [0; 16],
+                destination_address: [0; 16],
+                source_port: 443,
+                destination_port: 50_000,
+            },
+            policy_flow_id: Some("0123456789abcdef0123456789abcdef".to_owned()),
+            packets: 3,
+            bytes: 512,
+            counters: FlowCounters {
+                first_seen_ns: 2_000_000,
+                last_seen_ns: 3_000_000,
+                tcp_flags: 0x12,
+                ..FlowCounters::default()
+            },
+        };
+        let normalized = NormalizedFlow {
+            client_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+            client_port: 50_000,
+            remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            remote_port: 443,
+            direction: Direction::Download,
+            scope: FlowScope::Client,
+            source_segment: None,
+            destination_segment: None,
+            path_type: crate::normalization::PathType::Forwarded,
+            nat: crate::normalization::NatInfo::default(),
+        };
+        let boot_epoch_ms = 1_700_000_000_000;
+        let observed_at_ms = 1_700_000_100_000;
+
+        let flow_wire = flow_delta(&delta, &normalized, None, boot_epoch_ms);
+        for lifecycle in [
+            FlowLifecycle::Active,
+            FlowLifecycle::Idle,
+            FlowLifecycle::Ended,
+        ] {
+            let lifecycle_wire = lifecycle_delta(
+                &normalized,
+                None,
+                delta.key.protocol,
+                lifecycle,
+                boot_epoch_ms,
+                delta.counters.first_seen_ns,
+                observed_at_ms,
+                delta.policy_flow_id.as_deref(),
+            );
+            assert_eq!(
+                lifecycle_wire.first_seen_unix_ms, flow_wire.first_seen_unix_ms,
+                "lifecycle {lifecycle:?} must reuse the flow first_seen"
+            );
+            assert_eq!(lifecycle_wire.first_seen_unix_ms, 1_700_000_000_002);
+            assert_eq!(lifecycle_wire.last_seen_unix_ms, observed_at_ms);
+        }
     }
 
     #[test]

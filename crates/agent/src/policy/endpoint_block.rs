@@ -1,17 +1,58 @@
-//! Client-side endpoint blocks deliberately omit the client's ephemeral port.
-//! These leases outlive exact flow verdicts, but remain bounded by the current
-//! policy snapshot and schedule. Only a validated Block command may create one.
-
 use crate::flow::FlowKey;
-use netqmon_protocol::policy::{PolicyActionKind, PolicyWireFrame};
+use netqmon_protocol::policy::{
+    PolicyActionKind, PolicyScheduleIntervals, PolicySnapshotEntry, PolicyWireFrame,
+};
 
 pub(crate) const KEY_SIZE: usize = 44;
 pub(crate) const MAX_ENTRIES: usize = 8_192;
 pub(crate) const CACHE_TTL_MS: i64 = 5 * 60 * 1_000;
 
-/// Called only after validating the command's gateway, boot, revision and short
-/// flow lease. The accepted snapshot authorizes this independent endpoint cache;
-/// stale commands or cache hits cannot extend it on their own.
+enum NextScheduleBoundary {
+    Boundary(i64),
+    None,
+    MissingIntervals,
+}
+
+fn next_schedule_boundary_ms(
+    policies: &[PolicySnapshotEntry],
+    schedule_intervals: &[PolicyScheduleIntervals],
+    client_mac: &str,
+    now_ms: i64,
+) -> NextScheduleBoundary {
+    let mut next = None;
+    for policy in policies.iter().filter(|policy| {
+        policy.spec.enabled
+            && policy.spec.schedule.is_some()
+            && (!policy.spec.selectors.applications.is_empty()
+                || !policy.spec.selectors.categories.is_empty())
+            && policy
+                .spec
+                .selectors
+                .clients
+                .iter()
+                .any(|mac| mac.eq_ignore_ascii_case(client_mac))
+    }) {
+        let Some(intervals) = schedule_intervals
+            .iter()
+            .find(|entry| entry.policy_id == policy.id)
+        else {
+            return NextScheduleBoundary::MissingIntervals;
+        };
+        for boundary in intervals
+            .intervals
+            .iter()
+            .flat_map(|interval| [interval.start_ms, interval.end_ms])
+            .filter(|boundary| *boundary > now_ms)
+        {
+            next = Some(next.map_or(boundary, |current: i64| current.min(boundary)));
+        }
+    }
+    match next {
+        Some(boundary) => NextScheduleBoundary::Boundary(boundary),
+        None => NextScheduleBoundary::None,
+    }
+}
+
 pub(crate) fn expires_at_ms(
     snapshot: &PolicyWireFrame,
     policy_ids: &[String],
@@ -60,37 +101,14 @@ pub(crate) fn expires_at_ms(
             expiry = expiry.min(active.end_ms);
         }
     }
-    // Another matching rule (including Allow) can change the winning verdict
-    // at its next schedule transition. Do not carry a cached block across it.
-    for policy in policies.iter().filter(|policy| {
-        policy.spec.enabled
-            && policy.spec.schedule.is_some()
-            && (!policy.spec.selectors.applications.is_empty()
-                || !policy.spec.selectors.categories.is_empty())
-            && policy
-                .spec
-                .selectors
-                .clients
-                .iter()
-                .any(|mac| mac.eq_ignore_ascii_case(client_mac))
-    }) {
-        let intervals = schedule_intervals
-            .iter()
-            .find(|entry| entry.policy_id == policy.id)?;
-        for boundary in intervals
-            .intervals
-            .iter()
-            .flat_map(|interval| [interval.start_ms, interval.end_ms])
-            .filter(|boundary| *boundary > now_ms)
-        {
-            expiry = expiry.min(boundary);
-        }
+    match next_schedule_boundary_ms(policies, schedule_intervals, client_mac, now_ms) {
+        NextScheduleBoundary::Boundary(boundary) => expiry = expiry.min(boundary),
+        NextScheduleBoundary::None => {}
+        NextScheduleBoundary::MissingIntervals => return None,
     }
     (expiry > now_ms).then_some(expiry)
 }
 
-/// Canonical client -> remote key, matching `endpoint_block_key` in the BPF ABI.
-/// Only verified client-ingress aliases may be used to learn these keys.
 pub(crate) fn key(alias: &FlowKey, client_mac: [u8; 6]) -> [u8; KEY_SIZE] {
     let mut bytes = [0; KEY_SIZE];
     bytes[0] = alias.ip_version;
@@ -143,8 +161,6 @@ mod tests {
             expires_at_ms(&snapshot, &ids, MAC, NOW, NOW),
             Some(NOW + 300_000)
         );
-        // Reconnection after the UDP flow's 30-second lease has ended still
-        // falls within the endpoint lease. Time passing cannot renew the lease.
         assert_eq!(
             expires_at_ms(&snapshot, &ids, MAC, NOW, NOW + 45_000),
             Some(NOW + 300_000)

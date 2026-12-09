@@ -22,6 +22,7 @@ pub(crate) struct PolicyTopology {
     pub client_limit_reason: Option<String>,
     pub lan_interfaces: Vec<String>,
     pub wan_interfaces: Vec<String>,
+    pub wan_shaping_interface: Option<String>,
     pub lan_ifindex: Option<u32>,
     pub wan_ifindex: Option<u32>,
     pub lan_capacity_bps: Option<u64>,
@@ -32,6 +33,15 @@ pub(crate) struct PolicyTopology {
 }
 
 impl PolicyTopology {
+    pub(crate) fn shaping_wan(&self) -> Option<&str> {
+        if !self.supported {
+            return None;
+        }
+        self.wan_shaping_interface
+            .as_deref()
+            .or_else(|| (self.wan_interfaces.len() == 1).then(|| self.wan_interfaces[0].as_str()))
+    }
+
     pub(crate) fn is_one_arm_router(&self) -> bool {
         self.supported
             && self.lan_interfaces.len() == 1
@@ -50,6 +60,7 @@ impl PolicyTopology {
             client_limit_reason: Some(reason),
             lan_interfaces: Vec::new(),
             wan_interfaces: Vec::new(),
+            wan_shaping_interface: None,
             lan_ifindex: None,
             wan_ifindex: None,
             lan_capacity_bps: None,
@@ -82,278 +93,296 @@ pub(crate) fn inspect(config: &AgentConfig) -> PolicyTopology {
                 );
             }
         };
-        let snapshot = &topology.snapshot;
-        let one_arm_router = snapshot.mode == TopologyMode::OneArmRouter;
-        if !matches!(
-            snapshot.mode,
-            TopologyMode::Router | TopologyMode::OneArmRouter
+        inspect_snapshot(config, &topology.snapshot)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_snapshot(
+    config: &AgentConfig,
+    snapshot: &crate::topology::TopologySnapshot,
+) -> PolicyTopology {
+    let lan_interfaces = snapshot
+        .segments
+        .iter()
+        .filter(|segment| segment.role == SegmentRole::Lan)
+        .filter_map(|segment| segment.interface.clone())
+        .collect::<BTreeSet<_>>();
+    let wan_interfaces = snapshot
+        .routes
+        .iter()
+        .filter(|route| route.destination.prefix_length == 0)
+        .map(|route| route.interface.clone())
+        .collect::<BTreeSet<_>>();
+    let unsupported = |reason_code: &str, reason: String| {
+        let mut report = PolicyTopology::unsupported(reason_code, reason);
+        report.lan_interfaces = lan_interfaces.iter().cloned().collect();
+        report.wan_interfaces = wan_interfaces.iter().cloned().collect();
+        report
+    };
+    let one_arm_router = snapshot.mode == TopologyMode::OneArmRouter;
+    if !matches!(
+        snapshot.mode,
+        TopologyMode::Router | TopologyMode::OneArmRouter
+    ) {
+        return unsupported(
+            "unsupported_topology",
+            format!(
+                "client Internet blocking requires Router or verified One-arm Router topology; found {}",
+                snapshot.mode
+            ),
+        );
+    }
+    if !snapshot.ipv4_forwarding || !snapshot.ipv4_default_route {
+        return unsupported(
+            "unsupported_topology",
+            "IPv4 forwarding and a default WAN route are both required".to_owned(),
+        );
+    }
+    if let Some((reason_code, reason)) =
+        offload_reason(snapshot.flow_offloading, snapshot.flow_offloading_hw)
+    {
+        return unsupported(reason_code, reason.to_owned());
+    }
+    if lan_interfaces.is_empty() || wan_interfaces.is_empty() {
+        return unsupported(
+            "unsupported_topology",
+            "could not identify both managed LAN ingress and WAN egress interfaces".to_owned(),
+        );
+    }
+    if one_arm_router {
+        let capture_interface = config.interface.as_str();
+        let expected_lan_wan = lan_interfaces.len() == 1
+            && lan_interfaces.contains(capture_interface)
+            && wan_interfaces.len() == 1
+            && wan_interfaces.contains(capture_interface);
+        let default_gateway_on_capture_lan = snapshot.routes.iter().any(|route| {
+            route.destination.prefix_length == 0
+                && route.interface == capture_interface
+                && route.gateway.is_some_and(|gateway| {
+                    snapshot.segments.iter().any(|segment| {
+                        segment.role == SegmentRole::Lan
+                            && segment.interface.as_deref() == Some(capture_interface)
+                            && segment.subnet.contains(gateway)
+                    })
+                })
+        });
+        if !expected_lan_wan || !default_gateway_on_capture_lan {
+            return unsupported(
+                "unsupported_topology",
+                "One-arm Router blocking requires the capture interface to be both the verified LAN and default-route interface, with its gateway inside the LAN prefix".to_owned(),
+            );
+        }
+    } else if lan_interfaces
+        .iter()
+        .any(|interface| wan_interfaces.contains(interface))
+    {
+        return unsupported(
+            "unsupported_topology",
+            "LAN and default-route WAN interfaces overlap".to_owned(),
+        );
+    }
+    let internal_networks = snapshot
+        .segments
+        .iter()
+        .filter(|segment| {
+            matches!(
+                segment.role,
+                SegmentRole::Lan | SegmentRole::RoutedLan | SegmentRole::Tunnel
+            )
+        })
+        .map(|segment| segment.subnet.to_string())
+        .collect::<BTreeSet<_>>();
+    if internal_networks.is_empty() {
+        return unsupported(
+            "unsupported_topology",
+            "no verified LAN, routed-LAN, or tunnel destination networks are known".to_owned(),
+        );
+    }
+    let v6_default = snapshot.ipv6_default_route;
+    let has_internal_v4 = internal_networks.iter().any(|value| value.contains('.'));
+    let has_internal_v6 = internal_networks.iter().any(|value| value.contains(':'));
+    if v6_default && (!snapshot.ipv6_forwarding || !has_internal_v6) {
+        return unsupported(
+            "unsupported_topology",
+            "IPv6 default routing exists but verified IPv6 forwarding and LAN prefixes are incomplete".to_owned(),
+        );
+    }
+    if !has_internal_v4 {
+        return unsupported(
+            "unsupported_topology",
+            "no verified IPv4 LAN destination network is known".to_owned(),
+        );
+    }
+    let lan_ifindices = lan_interfaces
+        .iter()
+        .filter_map(|interface| {
+            nix::net::if_::if_nametoindex(interface.as_str())
+                .ok()
+                .map(|index| (interface, index))
+        })
+        .collect::<BTreeSet<_>>();
+    if lan_ifindices.is_empty() {
+        return unsupported(
+            "unsupported_topology",
+            "managed LAN interface indexes could not be resolved".to_owned(),
+        );
+    }
+    let neighbor_bindings = crate::linux::neighbor::discover_all()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| {
+            lan_ifindices.iter().any(|(interface, ifindex)| {
+                *ifindex == entry.ifindex
+                    && snapshot.segments.iter().any(|segment| {
+                        segment.role == SegmentRole::Lan
+                            && segment.interface.as_deref() == Some(interface.as_str())
+                            && segment.subnet.contains(entry.ip)
+                    })
+            })
+        })
+        .map(|entry| (entry.mac.to_string(), entry.ip))
+        .collect::<Vec<_>>();
+    if neighbor_bindings.len() > MAX_POLICY_NEIGHBOR_BINDINGS {
+        return unsupported(
+            "identity_limit_exceeded",
+            "current LAN neighbor bindings exceed the safe policy-resolution limit".to_owned(),
+        );
+    }
+    let nft = Command::new("nft").arg("--version").output();
+    if nft.is_err() || !nft.is_ok_and(|output| output.status.success()) {
+        return unsupported(
+            "nft_unavailable",
+            "the nft command is missing or did not run successfully".to_owned(),
+        );
+    }
+    match nft_ruleset_has_flowtable() {
+        Ok(false) => {}
+        Ok(true) => {
+            return unsupported(
+                "unsupported_offload",
+                "an nftables flowtable is configured and may bypass policy enforcement".to_owned(),
+            );
+        }
+        Err(_) => {
+            return unsupported(
+                "offload_unknown",
+                "could not verify whether nftables flow offload is configured".to_owned(),
+            );
+        }
+    }
+
+    let mut report = PolicyTopology {
+        supported: true,
+        reason_code: None,
+        reason: None,
+        capabilities: PolicyCapabilities {
+            client_block: client_block_capability(one_arm_router, v6_default),
+            client_limit: PolicyCapability::Unsupported,
+            application_block: PolicyCapability::Unsupported,
+            application_limit: PolicyCapability::Unsupported,
+            client_total_limit: None,
+        },
+        client_limit_reason_code: None,
+        client_limit_reason: None,
+        lan_interfaces: lan_interfaces.into_iter().collect(),
+        wan_interfaces: wan_interfaces.into_iter().collect(),
+        wan_shaping_interface: None,
+        lan_ifindex: None,
+        wan_ifindex: None,
+        lan_capacity_bps: None,
+        wan_capacity_bps: None,
+        internal_networks: internal_networks.into_iter().collect(),
+        neighbor_bindings,
+        ipv6_coverage: v6_default,
+    };
+    if report.lan_interfaces.len() == 1 {
+        let interface = &report.lan_interfaces[0];
+        report.lan_ifindex = nix::net::if_::if_nametoindex(interface.as_str())
+            .ok()
+            .filter(|index| *index > 0);
+        report.lan_capacity_bps = super::capacity::effective(
+            interface,
+            config.policy_interface_capacity_bps.get(interface).copied(),
+        )
+        .ok()
+        .map(|capacity| capacity.bps);
+    }
+    if !one_arm_router {
+        report.wan_shaping_interface = super::egress::common_egress(&report.wan_interfaces);
+    }
+    if let Some(interface) = report.shaping_wan().map(str::to_owned) {
+        report.wan_ifindex = nix::net::if_::if_nametoindex(interface.as_str())
+            .ok()
+            .filter(|index| *index > 0);
+        report.wan_capacity_bps = super::capacity::effective(
+            &interface,
+            config
+                .policy_interface_capacity_bps
+                .get(&interface)
+                .copied(),
+        )
+        .ok()
+        .map(|capacity| capacity.bps);
+    }
+    if one_arm_router {
+        let (reason_code, reason) = one_arm_client_block_reason(
+            snapshot.icmp_redirects,
+            config.policy_one_arm_return_path_verified,
+        );
+        report.reason_code = Some(reason_code.to_owned());
+        report.reason = Some(reason.to_owned());
+    } else if !v6_default {
+        report.reason_code = Some("ipv6_unavailable".to_owned());
+        report.reason = Some(
+            "IPv6 has no default route; enforcement covers IPv4 Internet traffic only".to_owned(),
+        );
+    }
+    if one_arm_router {
+        if let Some((code, reason)) = one_arm_shaping_reason(
+            config.policy_one_arm_return_path_verified,
+            snapshot.icmp_redirects,
         ) {
-            return PolicyTopology::unsupported(
-                "unsupported_topology",
-                format!(
-                    "client Internet blocking requires Router or verified One-arm Router topology; found {}",
-                    snapshot.mode
-                ),
-            );
+            report.client_limit_reason_code = Some(code.to_owned());
+            report.client_limit_reason = Some(reason.to_owned());
+            return report;
         }
-        if !snapshot.ipv4_forwarding || !snapshot.ipv4_default_route {
-            return PolicyTopology::unsupported(
-                "unsupported_topology",
-                "IPv4 forwarding and a default WAN route are both required",
-            );
-        }
-        if let Some((reason_code, reason)) =
-            offload_reason(snapshot.flow_offloading, snapshot.flow_offloading_hw)
-        {
-            return PolicyTopology::unsupported(reason_code, reason);
-        }
-        let lan_interfaces = snapshot
-            .segments
-            .iter()
-            .filter(|segment| segment.role == SegmentRole::Lan)
-            .filter_map(|segment| segment.interface.clone())
-            .collect::<BTreeSet<_>>();
-        let wan_interfaces = snapshot
-            .routes
-            .iter()
-            .filter(|route| route.destination.prefix_length == 0)
-            .map(|route| route.interface.clone())
-            .collect::<BTreeSet<_>>();
-        if lan_interfaces.is_empty() || wan_interfaces.is_empty() {
-            return PolicyTopology::unsupported(
-                "unsupported_topology",
-                "could not identify both managed LAN ingress and WAN egress interfaces",
-            );
-        }
-        if one_arm_router {
-            let capture_interface = config.interface.as_str();
-            let expected_lan_wan = lan_interfaces.len() == 1
-                && lan_interfaces.contains(capture_interface)
-                && wan_interfaces.len() == 1
-                && wan_interfaces.contains(capture_interface);
-            let default_gateway_on_capture_lan = snapshot.routes.iter().any(|route| {
+        if v6_default
+            && !snapshot.routes.iter().any(|route| {
                 route.destination.prefix_length == 0
-                    && route.interface == capture_interface
+                    && route.destination.network.is_ipv6()
+                    && route.interface == config.interface
                     && route.gateway.is_some_and(|gateway| {
                         snapshot.segments.iter().any(|segment| {
                             segment.role == SegmentRole::Lan
-                                && segment.interface.as_deref() == Some(capture_interface)
+                                && segment.interface.as_deref() == Some(config.interface.as_str())
                                 && segment.subnet.contains(gateway)
                         })
                     })
-            });
-            if !expected_lan_wan || !default_gateway_on_capture_lan {
-                return PolicyTopology::unsupported(
-                    "unsupported_topology",
-                    "One-arm Router blocking requires the capture interface to be both the verified LAN and default-route interface, with its gateway inside the LAN prefix",
-                );
-            }
-        } else if lan_interfaces
-            .iter()
-            .any(|interface| wan_interfaces.contains(interface))
+            })
         {
-            return PolicyTopology::unsupported(
-                "unsupported_topology",
-                "LAN and default-route WAN interfaces overlap",
-            );
+            report.client_limit_reason_code = Some("one_arm_ipv6_path_unverified".to_owned());
+            report.client_limit_reason =
+                Some("the IPv6 default gateway must be on the shared LAN interface".to_owned());
+            return report;
         }
-        let internal_networks = snapshot
-            .segments
-            .iter()
-            .filter(|segment| {
-                matches!(
-                    segment.role,
-                    SegmentRole::Lan | SegmentRole::RoutedLan | SegmentRole::Tunnel
-                )
-            })
-            .map(|segment| segment.subnet.to_string())
-            .collect::<BTreeSet<_>>();
-        if internal_networks.is_empty() {
-            return PolicyTopology::unsupported(
-                "unsupported_topology",
-                "no verified LAN, routed-LAN, or tunnel destination networks are known",
-            );
-        }
-        let v6_default = snapshot.ipv6_default_route;
-        let has_internal_v4 = internal_networks.iter().any(|value| value.contains('.'));
-        let has_internal_v6 = internal_networks.iter().any(|value| value.contains(':'));
-        if v6_default && (!snapshot.ipv6_forwarding || !has_internal_v6) {
-            return PolicyTopology::unsupported(
-                "unsupported_topology",
-                "IPv6 default routing exists but verified IPv6 forwarding and LAN prefixes are incomplete",
-            );
-        }
-        if !has_internal_v4 {
-            return PolicyTopology::unsupported(
-                "unsupported_topology",
-                "no verified IPv4 LAN destination network is known",
-            );
-        }
-        let lan_ifindices = lan_interfaces
-            .iter()
-            .filter_map(|interface| {
-                nix::net::if_::if_nametoindex(interface.as_str())
-                    .ok()
-                    .map(|index| (interface, index))
-            })
-            .collect::<BTreeSet<_>>();
-        if lan_ifindices.is_empty() {
-            return PolicyTopology::unsupported(
-                "unsupported_topology",
-                "managed LAN interface indexes could not be resolved",
-            );
-        }
-        let neighbor_bindings = crate::linux::neighbor::discover_all()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|entry| {
-                lan_ifindices.iter().any(|(interface, ifindex)| {
-                    *ifindex == entry.ifindex
-                        && snapshot.segments.iter().any(|segment| {
-                            segment.role == SegmentRole::Lan
-                                && segment.interface.as_deref() == Some(interface.as_str())
-                                && segment.subnet.contains(entry.ip)
-                        })
-                })
-            })
-            .map(|entry| (entry.mac.to_string(), entry.ip))
-            .collect::<Vec<_>>();
-        if neighbor_bindings.len() > MAX_POLICY_NEIGHBOR_BINDINGS {
-            return PolicyTopology::unsupported(
-                "identity_limit_exceeded",
-                "current LAN neighbor bindings exceed the safe policy-resolution limit",
-            );
-        }
-        let nft = Command::new("nft").arg("--version").output();
-        if nft.is_err() || !nft.is_ok_and(|output| output.status.success()) {
-            return PolicyTopology::unsupported(
-                "nft_unavailable",
-                "the nft command is missing or did not run successfully",
-            );
-        }
-        match nft_ruleset_has_flowtable() {
-            Ok(false) => {}
-            Ok(true) => {
-                return PolicyTopology::unsupported(
-                    "unsupported_offload",
-                    "an nftables flowtable is configured and may bypass policy enforcement",
-                );
-            }
-            Err(_) => {
-                return PolicyTopology::unsupported(
-                    "offload_unknown",
-                    "could not verify whether nftables flow offload is configured",
-                );
-            }
-        }
-
-        let mut report = PolicyTopology {
-            supported: true,
-            reason_code: None,
-            reason: None,
-            capabilities: PolicyCapabilities {
-                client_block: client_block_capability(one_arm_router, v6_default),
-                client_limit: PolicyCapability::Unsupported,
-                application_block: PolicyCapability::Unsupported,
-                application_limit: PolicyCapability::Unsupported,
-            },
-            client_limit_reason_code: None,
-            client_limit_reason: None,
-            lan_interfaces: lan_interfaces.into_iter().collect(),
-            wan_interfaces: wan_interfaces.into_iter().collect(),
-            lan_ifindex: None,
-            wan_ifindex: None,
-            lan_capacity_bps: None,
-            wan_capacity_bps: None,
-            internal_networks: internal_networks.into_iter().collect(),
-            neighbor_bindings,
-            ipv6_coverage: v6_default,
-        };
-        if report.lan_interfaces.len() == 1 {
-            let interface = &report.lan_interfaces[0];
-            report.lan_ifindex = nix::net::if_::if_nametoindex(interface.as_str())
-                .ok()
-                .filter(|index| *index > 0);
-            report.lan_capacity_bps = super::capacity::effective(
-                interface,
-                config.policy_interface_capacity_bps.get(interface).copied(),
-            )
-            .ok()
-            .map(|capacity| capacity.bps);
-        }
-        if report.wan_interfaces.len() == 1 {
-            let interface = &report.wan_interfaces[0];
-            report.wan_ifindex = nix::net::if_::if_nametoindex(interface.as_str())
-                .ok()
-                .filter(|index| *index > 0);
-            report.wan_capacity_bps = super::capacity::effective(
-                interface,
-                config.policy_interface_capacity_bps.get(interface).copied(),
-            )
-            .ok()
-            .map(|capacity| capacity.bps);
-        }
-        if one_arm_router {
-            let (reason_code, reason) = one_arm_client_block_reason(
-                snapshot.icmp_redirects,
-                config.policy_one_arm_return_path_verified,
-            );
-            report.reason_code = Some(reason_code.to_owned());
-            report.reason = Some(reason.to_owned());
-        } else if !v6_default {
-            report.reason_code = Some("ipv6_unavailable".to_owned());
-            report.reason = Some(
-                "IPv6 has no default route; enforcement covers IPv4 Internet traffic only"
-                    .to_owned(),
-            );
-        }
-        if one_arm_router {
-            if let Some((code, reason)) = one_arm_shaping_reason(
-                config.policy_one_arm_return_path_verified,
-                snapshot.icmp_redirects,
-            ) {
-                report.client_limit_reason_code = Some(code.to_owned());
-                report.client_limit_reason = Some(reason.to_owned());
-                return report;
-            }
-            if v6_default
-                && !snapshot.routes.iter().any(|route| {
-                    route.destination.prefix_length == 0
-                        && route.destination.network.is_ipv6()
-                        && route.interface == config.interface
-                        && route.gateway.is_some_and(|gateway| {
-                            snapshot.segments.iter().any(|segment| {
-                                segment.role == SegmentRole::Lan
-                                    && segment.interface.as_deref()
-                                        == Some(config.interface.as_str())
-                                    && segment.subnet.contains(gateway)
-                            })
-                        })
-                })
-            {
-                report.client_limit_reason_code = Some("one_arm_ipv6_path_unverified".to_owned());
-                report.client_limit_reason =
-                    Some("the IPv6 default gateway must be on the shared LAN interface".to_owned());
-                return report;
-            }
-        }
-        let mut shaping = super::qdisc::inspect_capability(&report);
-        if shaping.supported {
-            shaping = super::qdisc::inspect_ownership(&report, &config.policy_state_path);
-        }
-        report.capabilities.client_limit = if shaping.supported {
-            if report.ipv6_coverage {
-                PolicyCapability::Supported
-            } else {
-                PolicyCapability::Degraded
-            }
-        } else {
-            report.client_limit_reason_code = shaping.reason_code;
-            report.client_limit_reason = shaping.reason;
-            PolicyCapability::Unsupported
-        };
-        report
     }
+    let mut shaping = super::qdisc::inspect_capability(&report);
+    if shaping.supported {
+        shaping = super::qdisc::inspect_ownership(&report, &config.policy_state_path);
+    }
+    report.capabilities.client_limit = if shaping.supported {
+        if report.ipv6_coverage {
+            PolicyCapability::Supported
+        } else {
+            PolicyCapability::Degraded
+        }
+    } else {
+        report.client_limit_reason_code = shaping.reason_code;
+        report.client_limit_reason = shaping.reason;
+        PolicyCapability::Unsupported
+    };
+    report
 }
 
 #[cfg(target_os = "linux")]
@@ -446,7 +475,10 @@ fn nft_ruleset_has_flowtable() -> Result<bool, String> {
 }
 
 pub(crate) fn report_text(config: &AgentConfig) -> String {
-    let report = inspect(config);
+    format_report(&inspect(config))
+}
+
+fn format_report(report: &PolicyTopology) -> String {
     let default_topology_reason = if report.is_one_arm_router() {
         "verified One-arm Router path; LAN and WAN share the capture interface"
     } else {
@@ -563,5 +595,106 @@ mod tests {
             client_block_capability(false, false),
             PolicyCapability::Degraded
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn flow_offload_unsupported_report_preserves_detected_lan_and_wan_interfaces() {
+        use crate::config::AgentConfig;
+        use crate::topology::{
+            NetworkSegment, RouteInfo, SegmentRole, SegmentSource, TopologyMode, TopologySnapshot,
+        };
+
+        let config = AgentConfig {
+            interface: "eth1".to_owned(),
+            interfaces: vec![
+                "eth1".to_owned(),
+                "eth2".to_owned(),
+                "eth3".to_owned(),
+                "eth4".to_owned(),
+            ],
+            ..AgentConfig::default()
+        };
+        let snapshot = TopologySnapshot {
+            mode: TopologyMode::Router,
+            ipv4_forwarding: true,
+            ipv4_default_route: true,
+            flow_offloading: Some(true),
+            flow_offloading_hw: Some(true),
+            routes: vec![RouteInfo {
+                destination: "0.0.0.0/0".parse().unwrap(),
+                gateway: Some("203.0.113.1".parse().unwrap()),
+                interface: "eth7".to_owned(),
+            }],
+            segments: vec![
+                NetworkSegment {
+                    subnet: "192.168.0.0/22".parse().unwrap(),
+                    interface: Some("eth1".to_owned()),
+                    role: SegmentRole::Lan,
+                    source: SegmentSource::InterfaceAddress,
+                    confidence: 70,
+                },
+                NetworkSegment {
+                    subnet: "192.168.68.0/23".parse().unwrap(),
+                    interface: Some("eth2".to_owned()),
+                    role: SegmentRole::Lan,
+                    source: SegmentSource::InterfaceAddress,
+                    confidence: 70,
+                },
+                NetworkSegment {
+                    subnet: "192.168.12.0/23".parse().unwrap(),
+                    interface: Some("eth3".to_owned()),
+                    role: SegmentRole::Lan,
+                    source: SegmentSource::InterfaceAddress,
+                    confidence: 70,
+                },
+                NetworkSegment {
+                    subnet: "192.168.18.0/23".parse().unwrap(),
+                    interface: Some("eth4".to_owned()),
+                    role: SegmentRole::Lan,
+                    source: SegmentSource::InterfaceAddress,
+                    confidence: 70,
+                },
+            ],
+            ..TopologySnapshot::default()
+        };
+
+        let report = super::inspect_snapshot(&config, &snapshot);
+        assert!(!report.supported);
+        assert_eq!(report.reason_code.as_deref(), Some("unsupported_offload"));
+        assert_eq!(
+            report.capabilities.client_block,
+            PolicyCapability::Unsupported
+        );
+        assert_eq!(
+            report.capabilities.client_limit,
+            PolicyCapability::Unsupported
+        );
+        assert_eq!(report.lan_interfaces, vec!["eth1", "eth2", "eth3", "eth4"]);
+        assert_eq!(report.wan_interfaces, vec!["eth7"]);
+        assert!(report.shaping_wan().is_none());
+        assert!(!report.is_one_arm_router());
+
+        let text = super::format_report(&report);
+        assert!(
+            text.contains("LAN interfaces: eth1,eth2,eth3,eth4\n"),
+            "unexpected doctor policy report:\n{text}"
+        );
+        assert!(
+            text.contains("WAN interfaces: eth7\n"),
+            "unexpected doctor policy report:\n{text}"
+        );
+
+        let host_report = super::inspect_snapshot(
+            &config,
+            &TopologySnapshot {
+                mode: TopologyMode::Host,
+                ..TopologySnapshot::default()
+            },
+        );
+        assert!(!host_report.supported);
+        assert_eq!(host_report.lan_interfaces, Vec::<String>::new());
+        assert_eq!(host_report.wan_interfaces, Vec::<String>::new());
+        assert!(super::format_report(&host_report).contains("LAN interfaces: none\n"));
     }
 }

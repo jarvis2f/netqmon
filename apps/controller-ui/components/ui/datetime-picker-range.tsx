@@ -30,8 +30,6 @@ import {
 } from "@/components/ui/select";
 import type { Locale } from "date-fns";
 
-// ─── Shared helpers ────────────────────────────────────────────
-
 const TIMEZONE_GROUPS: Record<string, string[]> = {
   "North America": [
     "America/New_York",
@@ -146,8 +144,6 @@ function applyTime(date: Date, timeStr: string): Date {
   return d;
 }
 
-// ─── Types ─────────────────────────────────────────────────────
-
 export interface DateTimeRange {
   from?: Date;
   to?: Date;
@@ -185,8 +181,6 @@ export interface DateTimePickerRangeProps {
   locale?: Locale;
 }
 
-// ─── Single side picker (from / to) ───────────────────────────
-
 interface SidePickerProps {
   label: string;
   date: Date | undefined;
@@ -223,7 +217,6 @@ function SidePicker({
 }: SidePickerProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  // Scroll to selected time
   useEffect(() => {
     const selectedIndex = timeSlots.indexOf(time);
     if (selectedIndex === -1) return;
@@ -288,8 +281,6 @@ function SidePicker({
   );
 }
 
-// ─── Main Component ──────────────────────────────────────────
-
 export const DateTimePickerRange = forwardRef<
   HTMLInputElement,
   DateTimePickerRangeProps
@@ -342,10 +333,8 @@ export const DateTimePickerRange = forwardRef<
         : "UTC"),
   );
   const [isMobile, setIsMobile] = useState(false);
-  // Track which side is active: "from" or "to"
   const [activeSide, setActiveSide] = useState<"from" | "to">("from");
 
-  // Sync controlled value if prop changes
   const [prevValue, setPrevValue] = useState(value);
   if (value !== prevValue) {
     setPrevValue(value);
@@ -363,7 +352,6 @@ export const DateTimePickerRange = forwardRef<
     }
   }
 
-  // SSR-safe mobile detection
   useEffect(() => {
     const check = () => setIsMobile(window.innerWidth < 768);
     check();
@@ -371,7 +359,6 @@ export const DateTimePickerRange = forwardRef<
     return () => window.removeEventListener("resize", check);
   }, []);
 
-  // Time slots
   const timeSlots = useMemo(() => {
     const slots: string[] = [];
     const slotsPerHour = 60 / timeInterval;
@@ -389,7 +376,6 @@ export const DateTimePickerRange = forwardRef<
     return slots;
   }, [timeInterval, hourFormat, minTime, maxTime]);
 
-  // Past time check
   const isTimePast = (timeValue: string): boolean => {
     const dateToCheck =
       activeSide === "from" ? fromDate || new Date() : toDate || new Date();
@@ -416,8 +402,6 @@ export const DateTimePickerRange = forwardRef<
     onChange?.({ from, to });
   };
 
-  // ─── From handlers ─────────────────────────────────────────
-
   const handleFromDateSelect = (date: Date | undefined) => {
     if (!date) {
       setFromDate(undefined);
@@ -437,8 +421,6 @@ export const DateTimePickerRange = forwardRef<
     setFromDate(combined);
     emitChange(combined, toDate);
   };
-
-  // ─── To handlers ───────────────────────────────────────────
 
   const handleToDateSelect = (date: Date | undefined) => {
     if (!date) {
@@ -467,8 +449,6 @@ export const DateTimePickerRange = forwardRef<
     setSelectedTimezone(tz);
     onTimezoneChange?.(tz);
   };
-
-  // ─── Display ───────────────────────────────────────────────
 
   const hasSelection = Boolean(fromDate || toDate);
 
@@ -499,11 +479,8 @@ export const DateTimePickerRange = forwardRef<
     <span>{placeholder}</span>
   );
 
-  // ─── Picker Content ────────────────────────────────────────
-
   const pickerContent = (
     <div className="flex flex-col bg-surface rounded-lg">
-      {/* Tabs */}
       <div className="flex border-b border-border">
         <button
           type="button"
@@ -541,7 +518,6 @@ export const DateTimePickerRange = forwardRef<
         </button>
       </div>
 
-      {/* Active side picker */}
       {activeSide === "from" ? (
         <SidePicker
           label="Start date & time"
@@ -585,7 +561,6 @@ export const DateTimePickerRange = forwardRef<
         />
       )}
 
-      {/* Timezone */}
       {showTimezone && (
         <div className="border-t border-border px-3 py-2">
           <Select value={selectedTimezone} onValueChange={handleTimezoneChange}>
@@ -613,7 +588,6 @@ export const DateTimePickerRange = forwardRef<
         </div>
       )}
 
-      {/* Optional Apply button footer */}
       {applyLabel && (
         <div className="flex items-center justify-end gap-2 border-t border-border p-2.5 bg-surface-subtle/50 rounded-b-lg">
           <Button

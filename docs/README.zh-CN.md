@@ -29,6 +29,9 @@ NetQmon 是一个面向 OpenWrt 的自托管网络可观测与流量策略管理
 <p align="center">
   <img src="./netqmon-controller-screenshot-01.png" width="49%" alt="NetQmon Controller Overview">
   <img src="./netqmon-controller-screenshot-02.png" width="49%" alt="NetQmon Controller Clients">
+  <img src="./netqmon-controller-screenshot-03.png" width="49%" alt="NetQmon Controller Applications">
+  <img src="./netqmon-controller-screenshot-04.png" width="49%" alt="NetQmon Controller Destinations">
+  <img src="./netqmon-controller-screenshot-05.png" width="49%" alt="NetQmon Controller Traffic Policies">
 </p>
 
 ## 核心能力
@@ -43,7 +46,7 @@ NetQmon 是一个面向 OpenWrt 的自托管网络可观测与流量策略管理
 | **实时与历史** | 在同一个界面观察当前网络活动，并查询不同时间范围的历史数据。 |
 | **仿真与生命周期** | 支持下发前预览判决仿真评估，端到端追踪期望、发送、确认与生效（Desired → Applied）4 阶段状态。 |
 | **OpenWrt 原生体验** | TC eBPF 数据面、`procd` 服务、UCI 配置、诊断与紧急避险命令，以及可选的 LuCI 界面。 |
-| **自托管 Controller** | 通过 Docker 部署；默认使用 SQLite，也可以选择 ClickHouse 承载更大规模的数据。 |
+| **自托管 Controller** | 通过 Docker 部署；默认使用本地 Journal/Parquet 流量存储，也可以选择 ClickHouse 承载更大规模的数据。 |
 
 ## 工作方式
 
@@ -61,8 +64,8 @@ flowchart LR
     Agent -->|"Flow / DNS / 设备遥测"| Collector["Collector & 策略引擎"]
     Collector -->|"策略下发 (WebSocket)"| Agent
     Collector --> Classifier["Classifier"]
-    Collector --> Storage[("SQLite / ClickHouse")]
-    Collector <--> UI["Next.js Web UI (监控图表与策略控制台)"]
+    Collector --> Storage[("Journal + Parquet / ClickHouse")]
+    Collector <--> UI["Vite Web UI (监控图表与策略控制台)"]
     Cloud["NetQmon Cloud (规则与更新服务)"] -. "可选" .-> Classifier
 ```
 
@@ -109,7 +112,7 @@ docker compose up -d
 2. 登录后前往 **「设置」** 页面，点击执行 **「更新地理位置与 ASN 数据库」**，以启用目标国家/地区与 ASN 归属分析。
 3. 确认你在 `docker-compose.yml`（或环境变量）中配置的接入令牌（**Enrollment Token**），后续配置 OpenWrt Agent 接入时将用到此令牌。
 
-默认使用 SQLite 作为存储后端。在需要更高写入吞吐或更长数据保留期时，可以启用 ClickHouse。详细环境变量、端口与存储配置见 [Controller 配置与端口说明](controller-configuration.zh-CN.md)。
+默认使用本地 Journal/Parquet 流量存储 作为存储后端。在需要更高写入吞吐或更长数据保留期时，可以启用 ClickHouse。详细环境变量、端口与存储配置见 [Controller 配置与端口说明](controller-configuration.zh-CN.md)。
 
 ### OpenWrt Agent
 
@@ -157,7 +160,7 @@ NetQmon 的目标是网络可观测与受控治理，而不是内容审查。协
 
 标准部署方式下，Controller 与流量数据库运行在你自己管理的设备或服务器上。
 
-具体实现与采样限制见 [Privacy](docs/PRIVACY.md)。
+具体实现与采样限制见 [Agent 采样选项](agent-cli-reference.zh-CN.md)。
 
 ## 项目结构
 
@@ -167,8 +170,8 @@ crates/agent/                OpenWrt userspace Agent（遥测采集与策略执�
 crates/collector/            数据接收、DPI、策略引擎、实时与查询管线
 crates/classifier-client/    分类客户端
 crates/classifier-manager/   规则生命周期与更新
-crates/storage/              SQLite / ClickHouse 存储
-apps/controller-ui/          Next.js Controller UI 与策略管理控制台
+crates/storage/              Journal + Parquet / ClickHouse 存储
+apps/controller-ui/          Vite Controller UI 与策略管理控制台
 packaging/openwrt/           OpenWrt 软件包与 LuCI 应用
 deploy/docker/               Controller 容器构建
 docs/                        架构、部署、CLI 与协议文档
@@ -194,7 +197,7 @@ pnpm e2e
 
 ## License
 
-NetQmon 使用 [Apache License 2.0](LICENSE)。
+NetQmon 使用 [Apache License 2.0](../LICENSE)。
 
 ---
 

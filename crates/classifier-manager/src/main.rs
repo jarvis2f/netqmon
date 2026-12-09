@@ -23,7 +23,13 @@ use tokio::process::{Child, Command};
 const DEFAULT_COMPONENT_ROOT: &str = "/data/components/classifierd";
 const DEFAULT_SOCKET: &str = "/run/netqmon/classifierd.sock";
 const DEFAULT_COMPONENT_API_URL: &str = "https://netqmon.com";
-const DEFAULT_UPDATE_CHANNEL: &str = "stable";
+fn default_update_channel() -> &'static str {
+    if env!("CARGO_PKG_VERSION").contains('-') {
+        "beta"
+    } else {
+        "stable"
+    }
+}
 const DEFAULT_UPDATE_SECONDS: u64 = 5 * 60;
 const DEFAULT_TRUSTED_KEY_ID: &str = "production-classifier-component";
 const DEFAULT_TRUSTED_KEY_VERSION: u32 = 1;
@@ -77,7 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut child = None;
     if let Some(path) = active_path.as_deref() {
         if let Some(version) = installed_version(path) {
-            if let Ok(mut started) = spawn_classifier(path, &config).await {
+            if let Ok(mut started) = spawn_classifier(path, &config) {
                 match wait_ready(&mut started, &config, &version).await {
                     Ok(()) => child = Some(started),
                     Err(error) => {
@@ -167,7 +173,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if child.is_none() && tokio::time::Instant::now() >= restart_not_before {
                     if let Some(path) = active_path.as_deref() {
-                        match spawn_classifier(path, &config).await {
+                        match spawn_classifier(path, &config) {
                             Ok(mut started) => {
                                 let version = installed_version(path)
                                     .ok_or("installed classifier path has no version")?;
@@ -206,7 +212,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             stop_child(&mut child).await;
                             switch_current(&config.root, &path)?;
                             active_path = Some(path.clone());
-                            match spawn_classifier(&path, &config).await {
+                            match spawn_classifier(&path, &config) {
                                 Ok(mut started) => {
                                     match wait_ready(&mut started, &config, &version).await {
                                         Ok(()) => {
@@ -284,7 +290,7 @@ impl Config {
         Ok(Self {
             api_url,
             channel: env::var("NETQMON_CLASSIFIER_UPDATE_CHANNEL")
-                .unwrap_or_else(|_| DEFAULT_UPDATE_CHANNEL.into()),
+                .unwrap_or_else(|_| default_update_channel().into()),
             root: env::var_os("NETQMON_CLASSIFIER_COMPONENT_DIR")
                 .map_or_else(|| PathBuf::from(DEFAULT_COMPONENT_ROOT), PathBuf::from),
             socket: env::var_os("NETQMON_CLASSIFIER_SOCKET")
@@ -357,8 +363,14 @@ async fn update(
     } else {
         format!("{}{}", config.api_url, manifest.download_url)
     };
+    let client_version = env!("CARGO_PKG_VERSION");
     let mut response = client
         .get(download_url)
+        .header(
+            reqwest::header::USER_AGENT,
+            format!("NetQmon-Classifier-Manager/{client_version}"),
+        )
+        .header("X-NetQmon-Version", client_version)
         .send()
         .await
         .map_err(display)?
@@ -404,8 +416,7 @@ async fn preflight(path: &Path, config: &Config, expected: &str) -> Result<(), S
     result
 }
 
-#[allow(clippy::unused_async)]
-async fn spawn_classifier(path: &Path, config: &Config) -> Result<Child, String> {
+fn spawn_classifier(path: &Path, config: &Config) -> Result<Child, String> {
     if let Some(parent) = config.socket.parent() {
         fs::create_dir_all(parent).map_err(display)?;
     }
@@ -545,7 +556,7 @@ async fn rollback(
         return;
     }
     *active_path = Some(previous.clone());
-    *child = spawn_classifier(&previous, config).await.ok();
+    *child = spawn_classifier(&previous, config).ok();
 }
 
 fn installed_version(path: &Path) -> Option<String> {

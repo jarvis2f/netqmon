@@ -1,5 +1,3 @@
-/* Construct discovery traffic on a disposable OpenWrt test interface.
- * No captured packets are read, saved, or printed. */
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <stdio.h>
@@ -39,7 +37,6 @@ int main(int argc, char **argv) {
     if (argc != 2) return 2;
     unsigned index = if_nametoindex(argv[1]);
     if (!index) return 2;
-    /* One complete TXT RR: instance and model are sufficient mDNS evidence. */
     u16(0); u16(0x8400); u16(0); u16(1); u16(0); u16(0);
     dns_name("Netqmon HP LaserJet._ipp._tcp.local");
     u16(16); u16(1); u16(0); u16(120);

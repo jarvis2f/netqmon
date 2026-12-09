@@ -14,9 +14,9 @@ var zh = {
   "Maximum flows": "最大连接流数",
   "Maximum concurrent tracked network flows.":
     "可同时跟踪的最大网络连接流数量。",
-  "Retry buffer (seconds)": "重试缓冲（秒）",
-  "Bounded in-memory retry queue window while the Controller is unavailable.":
-    "Controller 不可用时内存重试队列保留窗口。",
+  "Retry buffer (bytes)": "重试缓冲（字节）",
+  "Maximum encoded telemetry bytes retained while the Controller is unavailable; oldest batches are dropped first.":
+    "Controller 不可用时保留的已编码遥测最大字节数；超出时优先丢弃最早批次。",
   "TCP idle timeout (seconds)": "TCP 空闲超时（秒）",
   "Idle timeout before completing TCP flows.":
     "TCP 连接流完成前的空闲超时时间。",
@@ -44,6 +44,18 @@ var zh = {
   "Warn when interface bytes exceed captured flow bytes by more than this ratio.":
     "当接口字节数超过已采集连接流字节数且比例高于此值时告警。",
   "Agent diagnostics": "代理诊断",
+  "Policy WebSocket URL": "策略 WebSocket 地址",
+  "Optional override for the policy connection; leave empty to derive it from the Controller address.":
+    "可选的策略连接地址；留空时根据 Controller 地址自动生成。",
+  "Allow unencrypted policy WebSocket": "允许未加密的策略 WebSocket",
+  "Allow ws:// only for loopback or private IP addresses. Disable this when the Controller provides wss://.":
+    "仅允许回环或私有 IP 地址使用 ws://。Controller 提供 wss:// 时可关闭。",
+  "Client total limit backend": "客户端总限速后端",
+  "Cache blocked application endpoints": "缓存被阻止的应用端点",
+  "Blocks reconnects before identification, but may also block other applications using the same destination IP and port.":
+    "可在识别前阻止重连，但也可能误阻止使用相同目标 IP 和端口的其他应用。",
+  "Requires the matching netqmon-agent-priority package. The Agent checks topology and existing rules before enabling this backend.":
+    "需要安装与代理版本匹配的 netqmon-agent-priority 软件包。启用前代理会检查拓扑和现有规则。",
   "Expose internal agent diagnostics for troubleshooting.":
     "暴露代理内部诊断信息以便排障。",
   "Log level": "日志级别",
@@ -57,8 +69,8 @@ var zh = {
   "Update channel": "更新渠道",
   Stable: "稳定版",
   Beta: "测试版",
-  "Beta is reserved until beta release manifests are published.":
-    "Beta 渠道保留，直到发布 beta release manifest。",
+  "Select the release channel used when checking for Agent updates.":
+    "选择检查代理更新时使用的发布渠道。",
 };
 
 function isZh() {
@@ -117,14 +129,6 @@ return view.extend({
       t("Maximum flows"),
       t("Maximum concurrent tracked network flows."),
       65536,
-      1,
-    );
-    numberOption(
-      s,
-      "retry_buffer_seconds",
-      t("Retry buffer (seconds)"),
-      t("Legacy retry window retained for configuration compatibility."),
-      60,
       1,
     );
     numberOption(
@@ -222,6 +226,46 @@ return view.extend({
       1,
     );
 
+    o = s.option(form.Value, "policy_ws_url", t("Policy WebSocket URL"));
+    o.rmempty = true;
+    o.placeholder = "wss://controller.example/v1/agent/policies/stream";
+    o.description = t(
+      "Optional override for the policy connection; leave empty to derive it from the Controller address.",
+    );
+
+    o = s.option(
+      form.Flag,
+      "allow_insecure_policy_ws",
+      t("Allow unencrypted policy WebSocket"),
+    );
+    o.default = "1";
+    o.rmempty = false;
+    o.description = t(
+      "Allow ws:// only for loopback or private IP addresses. Disable this when the Controller provides wss://.",
+    );
+
+    o = s.option(
+      form.Flag,
+      "policy_client_total_enabled",
+      t("Client total limit backend"),
+    );
+    o.default = "0";
+    o.rmempty = false;
+    o.description = t(
+      "Requires the matching netqmon-agent-priority package. The Agent checks topology and existing rules before enabling this backend.",
+    );
+
+    o = s.option(
+      form.Flag,
+      "policy_application_endpoint_cache_enabled",
+      t("Cache blocked application endpoints"),
+    );
+    o.default = "0";
+    o.rmempty = false;
+    o.description = t(
+      "Blocks reconnects before identification, but may also block other applications using the same destination IP and port.",
+    );
+
     o = s.option(form.Flag, "diagnostics_enabled", t("Agent diagnostics"));
     o.default = "0";
     o.rmempty = false;
@@ -245,7 +289,7 @@ return view.extend({
     o.default = "stable";
     o.rmempty = false;
     o.description = t(
-      "Beta is reserved until beta release manifests are published.",
+      "Select the release channel used when checking for Agent updates.",
     );
 
     return m.render();

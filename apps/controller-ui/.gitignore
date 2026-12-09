@@ -13,13 +13,10 @@
 # testing
 /coverage
 
-# next.js
-/.next/
-/.next-demo/
+# build output
+/dist
 /out/
-
-# production
-/build
+/build/
 
 # misc
 .DS_Store
@@ -35,11 +32,7 @@ yarn-error.log*
 .env*
 !.env.example
 
-# vercel
-.vercel
-
 # typescript
 *.tsbuildinfo
-next-env.d.ts
 
 /test-results-demo/

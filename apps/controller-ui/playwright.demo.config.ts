@@ -19,7 +19,6 @@ export default defineConfig({
     reuseExistingServer: false,
     env: {
       PLAYWRIGHT_DEMO_PORT: String(port),
-      NETQMON_NEXT_DIST_DIR: ".next-demo",
     },
   },
 });

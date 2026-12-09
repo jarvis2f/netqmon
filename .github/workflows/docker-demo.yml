@@ -6,7 +6,7 @@ on:
       tag:
         description: 'Demo image version tag'
         required: false
-        default: '0.1.0-demo'
+        default: '1.2.0-demo'
 
 permissions:
   contents: read
@@ -31,7 +31,7 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          docker build --build-arg "NETQMON_DEMO_VERSION=${INPUT_TAG:-0.1.0-demo}" -f deploy/demo/Dockerfile -t netqmon-demo:smoke .
+          docker build --build-arg "NETQMON_DEMO_VERSION=${INPUT_TAG:-1.2.0-demo}" -f deploy/demo/Dockerfile -t netqmon-demo:smoke .
 
       - name: Smoke test Demo container startup
         run: |
@@ -50,11 +50,21 @@ jobs:
 
       - name: Smoke test public read-only boundary
         run: |
-          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/api/overview)" = "200"
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/)" = "200"
+          curl -fsS http://127.0.0.1:3000/api/auth/me > /tmp/netqmon-demo-me.json
+          python3 -c 'import json; d=json.load(open("/tmp/netqmon-demo-me.json")); assert d["demo_mode"] is True; assert d["user"]["username"] == "Demo"'
+          curl -fsS http://127.0.0.1:3000/api/overview > /tmp/netqmon-demo-overview.json
+          python3 -c 'import json; d=json.load(open("/tmp/netqmon-demo-overview.json"))["data"]; assert d["gateway_status"] == "online"; assert d["device_count"] >= 12'
+          now_ms=$(python3 -c 'import time; print(int(time.time()*1000))')
+          from_ms=$((now_ms - 7*86400*1000))
+          curl -fsS "http://127.0.0.1:3000/api/destinations?from=${from_ms}&to=$((now_ms + 60000))" > /tmp/netqmon-demo-dest.json
+          python3 -c 'import json; items=json.load(open("/tmp/netqmon-demo-dest.json"))["data"]; assert len(items) > 0 and any(isinstance(i.get("latitude"), (int, float)) for i in items)'
+          curl -fsS http://127.0.0.1:3000/api/system/releases > /tmp/netqmon-demo-releases.json
+          python3 -c 'import json; assert json.load(open("/tmp/netqmon-demo-releases.json"))["data"]["releases"] == []'
           test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/api/settings/diagnostics)" = "404"
           test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:3000/api/overview)" = "403"
           curl -fsS 'http://127.0.0.1:3000/api/policies?gateway_id=demo-gateway' > /tmp/netqmon-demo-policies.json
-          python3 -c 'import json; d=json.load(open("/tmp/netqmon-demo-policies.json"))["data"]; assert d["total"] == 4; assert d["capabilities"]["status"] == "demo"'
+          python3 -c 'import json; d=json.load(open("/tmp/netqmon-demo-policies.json"))["data"]; assert d["total"] == 4; assert d["capabilities"]["status"] == "demo"; assert d["capabilities"]["client_total_limit"] == "demo"'
           python3 -c 'import json,time; p=next(p for p in json.load(open("/tmp/netqmon-demo-policies.json"))["data"]["items"] if p["spec"]["selectors"]["applications"] == ["youtube"]); print(json.dumps(dict(gateway_id="demo-gateway",client_mac=p["spec"]["selectors"]["clients"][0],application_id="youtube",category_id="streaming",application_confidence=0.99,scope="internet",at_ms=int(time.time()*1000))))' > /tmp/netqmon-demo-preview.json
           curl -fsS -H 'Origin: http://127.0.0.1:3000' -H 'Content-Type: application/json' --data-binary @/tmp/netqmon-demo-preview.json http://127.0.0.1:3000/api/policies/preview > /tmp/netqmon-demo-preview-result.json
           python3 -c 'import json; assert json.load(open("/tmp/netqmon-demo-preview-result.json"))["data"]["selected_block_verdict"] == "block"'

@@ -15,6 +15,7 @@ log_file=${temporary_directory}/collector.log
 mock_log_file=${temporary_directory}/mock-classifierd.log
 database_path=${temporary_directory}/netqmon.db
 classifier_socket=${temporary_directory}/classifierd.sock
+start_ms="$(( $(date +%s) * 1000 ))"
 collector_pid=
 mock_classifier_pid=
 
@@ -38,10 +39,15 @@ fail() {
 }
 
 start_collector() {
+  NETQMON_UI_ADDR=off \
+  NETQMON_STORAGE_BACKEND=local \
+  NETQMON_FLOW_SAMPLE_MATCHING_ENABLED=true \
+  NETQMON_COLLECTOR_MAC_DATASET_SOURCE_URL=http://127.0.0.1:1 \
   NETQMON_COLLECTOR_PUBLIC_ADDR=${public_address} \
   NETQMON_COLLECTOR_INTERNAL_ADDR=${internal_address} \
   NETQMON_COLLECTOR_ENROLLMENT_TOKEN=${enrollment_token} \
   NETQMON_COLLECTOR_DATABASE_PATH=${database_path} \
+  NETQMON_COLLECTOR_POLICY_DB_PATH=${temporary_directory}/netqmon-policies.db \
   NETQMON_CLASSIFIER_SOCKET=${classifier_socket} \
   NETQMON_LICENSE_STATE_PATH=${temporary_directory}/license.json \
     "${collector}" >>"${log_file}" 2>&1 &
@@ -91,12 +97,16 @@ start_mock_classifier || fail "mock classifierd did not start"
 start_collector
 wait_for_collector
 
+ingest_fixture() {
 "${loadgen}" "${public_address}" "${enrollment_token}" 4 \
-  --scenario all \
+  --scenario all --verify-replay \
   --boot-id phase22-e2e \
-  --gateway-name phase22-loadgen || fail "loadgen failed"
+  --gateway-name phase22-loadgen --start-ms "${start_ms}" || fail "loadgen failed"
+}
 
-python3 - "${internal_address}" <<'PY'
+assert_api() {
+python3 - "${internal_address}" "${start_ms}" <<'PY'
+import ipaddress
 import json
 import sys
 import urllib.request
@@ -110,7 +120,8 @@ def get(path):
     return payload["data"]
 
 overview = get("/internal/overview?limit=10&offset=0")
-traffic = get("/internal/traffic?from=0&to=9223372036854775807&limit=10&offset=0")
+minute = int(sys.argv[2]) // 60000 * 60000
+traffic = get(f"/internal/traffic?scope=all&from={minute}&to={minute + 120000}")
 clients = get("/internal/clients?limit=10&offset=0")
 applications = get("/internal/applications?limit=20&offset=0")
 domains = get("/internal/domains?limit=20&offset=0")
@@ -142,7 +153,17 @@ for expected in [
 
 assert "2001:db8:22::10" in text or "20010db8002200000000000000000010" in text, text
 assert "2001:db8:22::443" in text or "20010db8002200000000000000000443" in text, text
+assert overview["gateway"] is not None, overview
+assert len(flows) == 4, flows
+assert sum(p["upload_bytes"] + p["download_bytes"] for p in traffic["points"]) == 132900, traffic
+assert {"youtube", "github"}.issubset({row["application"] for row in flows}), flows
+assert "bittorrent" in {row["protocol_id"] for row in flows}, flows
+assert sum(ipaddress.ip_address(row["remote_ip"]).version == 6 for row in flows) == 1, flows
 PY
+}
+
+ingest_fixture
+assert_api
 
 python3 - "${database_path}" <<'PY'
 import sqlite3
@@ -152,58 +173,22 @@ connection = sqlite3.connect(sys.argv[1])
 gateway_count = connection.execute("SELECT COUNT(*) FROM gateways").fetchone()[0]
 device_count = connection.execute("SELECT COUNT(*) FROM devices").fetchone()[0]
 dns_count = connection.execute("SELECT COUNT(*) FROM dns_observations").fetchone()[0]
-flow_count = connection.execute("SELECT COUNT(*) FROM flow_sessions").fetchone()[0]
-traffic_bytes = connection.execute(
-    "SELECT SUM(upload_bytes + download_bytes) FROM traffic_total_minute"
-).fetchone()[0]
-applications = {
-    row[0] for row in connection.execute(
-        "SELECT DISTINCT application_id FROM flow_sessions WHERE application_id IS NOT NULL"
-    )
-}
-protocols = {
-    row[0] for row in connection.execute(
-        "SELECT DISTINCT protocol_id FROM flow_sessions WHERE protocol_id IS NOT NULL"
-    )
-}
 domains = {
     row[0] for row in connection.execute(
         "SELECT DISTINCT domain FROM dns_observations WHERE domain IS NOT NULL"
     )
 }
-ipv6_flows = connection.execute(
-    "SELECT COUNT(*) FROM flow_sessions WHERE ip_version = 6"
-).fetchone()[0]
-
 assert gateway_count == 1, f"gateway_count={gateway_count}"
 assert device_count >= 2, f"device_count={device_count}"
 assert dns_count >= 12, f"dns_count={dns_count}"
-assert flow_count == 4, f"flow_count={flow_count}"
-assert traffic_bytes == 132900, f"traffic_bytes={traffic_bytes}"
-assert {"youtube", "github"}.issubset(applications), f"applications={sorted(applications)}"
-assert "bittorrent" in protocols, f"protocols={sorted(protocols)}"
 assert {"www.youtube.com", "github.com", "claude.ai"}.issubset(domains), f"domains={sorted(domains)}"
-assert ipv6_flows == 1, f"ipv6_flows={ipv6_flows}"
 PY
 
 stop_collector
 start_collector
 wait_for_collector
 
-python3 - "${database_path}" <<'PY'
-import sqlite3
-import sys
-
-connection = sqlite3.connect(sys.argv[1])
-gateway_count = connection.execute("SELECT COUNT(*) FROM gateways").fetchone()[0]
-flow_count = connection.execute("SELECT COUNT(*) FROM flow_sessions").fetchone()[0]
-traffic_bytes = connection.execute(
-    "SELECT SUM(upload_bytes + download_bytes) FROM traffic_total_minute"
-).fetchone()[0]
-assert gateway_count == 1, f"gateway_count={gateway_count}"
-assert flow_count == 4, f"flow_count={flow_count}"
-assert traffic_bytes == 132900, f"traffic_bytes={traffic_bytes}"
-PY
+assert_api
 
 if [[ -n "${agent}" && ${EUID} -eq 0 ]]; then
   bash tests/integration/tc_hook.sh "${agent}"

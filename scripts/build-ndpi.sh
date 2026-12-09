@@ -1,5 +1,4 @@
 #!/usr/bin/env sh
-# Build the pinned LGPL nDPI shared library. Build tools must already be installed.
 set -eu
 prefix=${1:-/usr/local}
 source_dir=$(mktemp -d)

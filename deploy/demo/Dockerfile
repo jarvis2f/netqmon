@@ -1,11 +1,12 @@
-FROM rust:alpine AS collector-builder
+FROM rust:bookworm AS collector-builder
 
-RUN apk add --no-cache musl-dev protobuf-dev make gcc autoconf automake libtool pkgconf git
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates protobuf-compiler make gcc autoconf automake libtool pkg-config git \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY scripts/build-ndpi.sh /tmp/build-ndpi.sh
 RUN /tmp/build-ndpi.sh /usr/local
 ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig
-ENV RUSTFLAGS="-C target-feature=-crt-static"
 
 WORKDIR /usr/src/netqmon
 
@@ -18,11 +19,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/usr/src/netqmon/target \
     CARGO_TARGET_DIR="/usr/src/netqmon/target/${TARGETARCH:-local}" \
-    cargo build --release --bin netqmon-collector && \
+    cargo build --release --bin netqmon-collector --locked && \
     cp "/usr/src/netqmon/target/${TARGETARCH:-local}/release/netqmon-collector" /netqmon-collector
 
 
-FROM node:22-alpine AS ui-builder
+FROM node:22-bookworm-slim AS ui-builder
 
 WORKDIR /usr/src/netqmon
 
@@ -39,49 +40,44 @@ COPY apps/controller-ui ./apps/controller-ui
 RUN pnpm --filter @netqmon/controller-ui build
 
 
-FROM node:22-alpine
+FROM debian:bookworm-slim
 
-ARG NETQMON_DEMO_VERSION=0.1.0-demo
+ARG NETQMON_DEMO_VERSION=1.2.0-demo
 LABEL org.opencontainers.image.source=https://github.com/jarvis2f/netqmon
-LABEL org.opencontainers.image.description="Netqmon Controller Demo"
+LABEL org.opencontainers.image.description="Netqmon Controller Demo (Read-Only, Self-Contained)"
 LABEL org.opencontainers.image.version="${NETQMON_DEMO_VERSION}"
 
-RUN apk add --no-cache ca-certificates tini tzdata wget libgcc python3 sqlite
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates tini tzdata wget libstdc++6 \
+    && rm -rf /var/lib/apt/lists/*
 
-COPY --from=collector-builder /usr/local/lib/libndpi.so* /usr/local/lib/
+COPY --from=collector-builder /usr/local/lib/libndpi.so.*.*.* /usr/local/lib/
 COPY --from=collector-builder /usr/local/share/licenses/ndpi /usr/local/share/licenses/ndpi
-ENV LD_LIBRARY_PATH=/usr/local/lib
+RUN ldconfig
 
 WORKDIR /app
 
 COPY --from=collector-builder /netqmon-collector /usr/local/bin/netqmon-collector
 COPY --from=collector-builder /usr/src/netqmon/migrations /app/migrations
-COPY --from=ui-builder /usr/src/netqmon/apps/controller-ui/public /app/apps/controller-ui/public
-COPY --from=ui-builder /usr/src/netqmon/apps/controller-ui/.next/standalone /app
-COPY --from=ui-builder /usr/src/netqmon/apps/controller-ui/.next/static /app/apps/controller-ui/.next/static
+COPY --from=ui-builder /usr/src/netqmon/apps/controller-ui/dist /app/ui
 COPY deploy/demo/entrypoint.sh /usr/local/bin/netqmon-demo-entrypoint
-COPY tools/demo-db/generate_demo_db.py /usr/local/bin/generate-demo-db.py
-COPY tools/demo-db/validate_demo_db.py /usr/local/bin/validate-demo-db.py
 
-RUN chmod +x /usr/local/bin/netqmon-collector /usr/local/bin/netqmon-demo-entrypoint /usr/local/bin/generate-demo-db.py /usr/local/bin/validate-demo-db.py
+RUN chmod +x /usr/local/bin/netqmon-collector /usr/local/bin/netqmon-demo-entrypoint
 
-ENV NODE_ENV=production
-ENV HOSTNAME=0.0.0.0
-ENV PORT=3000
 ENV NETQMON_DEMO_MODE=true
+ENV NETQMON_STORAGE_BACKEND=local
+ENV NETQMON_UI_ADDR=0.0.0.0:3000
+ENV NETQMON_UI_DIST_DIR=/app/ui
 ENV NETQMON_COLLECTOR_INTERNAL_ADDR=127.0.0.1:8091
-ENV NETQMON_COLLECTOR_INTERNAL_URL=http://127.0.0.1:8091
-ENV NETQMON_STORAGE_BACKEND=sqlite
-ENV NETQMON_COLLECTOR_DATABASE_PATH=/data/netqmon.db
-ENV NETQMON_DEMO_DATABASE_TEMPLATE=/demo/netqmon-demo.db
-ENV NETQMON_MIGRATIONS_DIR=/app/migrations/sqlite
+ENV NETQMON_COLLECTOR_DATABASE_PATH=/data/netqmon-demo.db
+ENV NETQMON_TRAFFIC_DATA_DIR=/data/traffic
 ENV NETQMON_COLLECTOR_GEO_DIR=/data/geo
-ENV NETQMON_COLLECTOR_MAC_DATASET_PATH=/data/mac-prefixes.json
+ENV NETQMON_DPI_ENABLED=false
 
-VOLUME ["/data", "/demo"]
+VOLUME ["/data"]
 EXPOSE 3000
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=5 \
     CMD wget -q -O - http://127.0.0.1:8091/internal/health | grep -q "ok" || exit 1
 
-ENTRYPOINT ["/sbin/tini", "--", "netqmon-demo-entrypoint"]
+ENTRYPOINT ["/usr/bin/tini", "--", "netqmon-demo-entrypoint"]

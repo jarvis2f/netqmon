@@ -38,6 +38,7 @@ const CASCADE_LETTER_VARIANTS: Variants = {
     opacity: 1,
     y: "0%",
     filter: "blur(0px)",
+    transitionEnd: { filter: "none" },
     transition: { ...SPRING_SWAP, delay },
   }),
   exit: (delay: number = 0) => ({
@@ -49,14 +50,13 @@ const CASCADE_LETTER_VARIANTS: Variants = {
 };
 
 const ICON_VARIANTS: Variants = {
-  // Width collapses too, so the icon adds/removes its own space smoothly
-  // instead of popping the row width in a single frame.
   initial: { opacity: 0, width: 0, scale: 0.7, filter: ROLL_BLUR },
   animate: {
     opacity: 1,
     width: "1.5rem",
     scale: 1,
     filter: "blur(0px)",
+    transitionEnd: { filter: "none" },
     transition: SPRING_SWAP,
   },
   exit: {
@@ -92,9 +92,6 @@ function TextSlot({ value, children }: { value: string; children: ReactNode }) {
   const label = typeof children === "string" ? children : null;
   const cascade = label !== null && !reduce;
 
-  // Measure strings with the same per-letter layout as the cascade. Measuring
-  // the whole string preserves kerning, which can make it narrower than the
-  // inline-block letters and clip the final glyph during the width animation.
   useLayoutEffect(() => {
     const nextWidth = measureRef.current?.offsetWidth;
     if (!nextWidth) return;
@@ -115,11 +112,7 @@ function TextSlot({ value, children }: { value: string; children: ReactNode }) {
       >
         {cascade
           ? label.split("").map((char, index) => (
-              <span
-                // biome-ignore lint/suspicious/noArrayIndexKey: position is the slot identity.
-                key={index}
-                className="inline-block whitespace-pre"
-              >
+              <span key={index} className="inline-block whitespace-pre">
                 {char}
               </span>
             ))
@@ -140,11 +133,10 @@ function TextSlot({ value, children }: { value: string; children: ReactNode }) {
             >
               {label.split("").map((char, index) => (
                 <motion.span
-                  // biome-ignore lint/suspicious/noArrayIndexKey: position is the slot identity.
                   key={index}
                   custom={index * CASCADE_STAGGER}
                   variants={CASCADE_LETTER_VARIANTS}
-                  className="inline-block whitespace-pre will-change-[opacity,filter,transform]"
+                  className="inline-block whitespace-pre"
                 >
                   {char}
                 </motion.span>
@@ -162,7 +154,12 @@ function TextSlot({ value, children }: { value: string; children: ReactNode }) {
             animate={
               reduce
                 ? { opacity: 1 }
-                : { opacity: 1, y: 0, filter: "blur(0px)" }
+                : {
+                    opacity: 1,
+                    y: 0,
+                    filter: "blur(0px)",
+                    transitionEnd: { filter: "none" },
+                  }
             }
             exit={
               reduce
@@ -170,7 +167,7 @@ function TextSlot({ value, children }: { value: string; children: ReactNode }) {
                 : { opacity: 0, y: -14, filter: ROLL_BLUR }
             }
             transition={reduce ? { duration: 0.15 } : SPRING_SWAP}
-            className="absolute left-0 top-0 inline-block will-change-[opacity,filter,transform]"
+            className="absolute left-0 top-0 inline-block"
           >
             {children}
           </motion.span>

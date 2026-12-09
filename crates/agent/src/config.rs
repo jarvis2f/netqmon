@@ -16,7 +16,6 @@ pub const DEFAULT_POLICY_DISABLED_PATH: &str = "/etc/netqmon/policies-disabled";
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 1_000;
 pub const DEFAULT_BATCH_INTERVAL_MS: u64 = 1_000;
 pub const DEFAULT_MAX_FLOWS: u32 = 65_536;
-pub const DEFAULT_RETRY_BUFFER_SECONDS: u64 = 60;
 pub const DEFAULT_TELEMETRY_RETRY_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_TCP_IDLE_TIMEOUT_SECONDS: u64 = 120;
 pub const DEFAULT_UDP_IDLE_TIMEOUT_SECONDS: u64 = 30;
@@ -33,8 +32,6 @@ pub const DEFAULT_TC_PRIORITY: u32 = 49_152;
 pub const DEFAULT_TC_HANDLE: u32 = 0x4e51_4d01;
 pub const MAX_INTERFACES: usize = 32;
 pub(crate) const MIN_POLICY_CAPACITY_BPS: u64 = 64_000;
-// Keep capacities exactly representable in JSON diagnostics and bounded for
-// aggregate class arithmetic, independently of explicit policy rate limits.
 pub(crate) const MAX_POLICY_CAPACITY_BPS: u64 = netqmon_protocol::policy::MAX_SAFE_JSON_INTEGER;
 
 #[derive(Debug, Parser)]
@@ -117,11 +114,15 @@ pub struct AgentConfig {
     /// Permit plain policy WebSockets only for loopback or RFC 1918/ULA IP addresses.
     pub allow_insecure_policy_ws: bool,
     pub policy_interface_capacity_bps: BTreeMap<String, u64>,
+    /// Explicitly enable the client-total QoS backend when it is compiled in.
+    pub policy_client_total_enabled: bool,
+    /// Permit endpoint-wide application block leases across new connections.
+    /// This can block unrelated applications sharing an IP address and port.
+    pub policy_application_endpoint_cache_enabled: bool,
     pub policy_one_arm_return_path_verified: bool,
     pub poll_interval_ms: u64,
     pub batch_interval_ms: u64,
     pub max_flows: u32,
-    pub retry_buffer_seconds: u64,
     pub telemetry_retry_buffer_bytes: usize,
     pub tcp_idle_timeout_seconds: u64,
     pub udp_idle_timeout_seconds: u64,
@@ -191,7 +192,7 @@ pub enum LogLevel {
 }
 
 impl LogLevel {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Error => "error",
@@ -230,11 +231,12 @@ impl Default for AgentConfig {
             policy_disabled_path: PathBuf::from(DEFAULT_POLICY_DISABLED_PATH),
             allow_insecure_policy_ws: true,
             policy_interface_capacity_bps: BTreeMap::new(),
+            policy_client_total_enabled: false,
+            policy_application_endpoint_cache_enabled: false,
             policy_one_arm_return_path_verified: true,
             poll_interval_ms: DEFAULT_POLL_INTERVAL_MS,
             batch_interval_ms: DEFAULT_BATCH_INTERVAL_MS,
             max_flows: DEFAULT_MAX_FLOWS,
-            retry_buffer_seconds: DEFAULT_RETRY_BUFFER_SECONDS,
             telemetry_retry_buffer_bytes: DEFAULT_TELEMETRY_RETRY_BUFFER_BYTES,
             tcp_idle_timeout_seconds: DEFAULT_TCP_IDLE_TIMEOUT_SECONDS,
             udp_idle_timeout_seconds: DEFAULT_UDP_IDLE_TIMEOUT_SECONDS,
@@ -274,11 +276,12 @@ struct PartialConfig {
     policy_disabled_path: Option<PathBuf>,
     allow_insecure_policy_ws: Option<bool>,
     policy_interface_capacity_bps: Option<BTreeMap<String, u64>>,
+    policy_client_total_enabled: Option<bool>,
+    policy_application_endpoint_cache_enabled: Option<bool>,
     policy_one_arm_return_path_verified: Option<bool>,
     poll_interval_ms: Option<u64>,
     batch_interval_ms: Option<u64>,
     max_flows: Option<u32>,
-    retry_buffer_seconds: Option<u64>,
     telemetry_retry_buffer_bytes: Option<usize>,
     tcp_idle_timeout_seconds: Option<u64>,
     udp_idle_timeout_seconds: Option<u64>,
@@ -358,11 +361,15 @@ impl AgentConfig {
             policy_interface_capacity_bps: env_string(&get_env, "NETQMON_POLICY_INTERFACE_CAPACITY_BPS")?
                 .map(|value| serde_json::from_str(&value).context("NETQMON_POLICY_INTERFACE_CAPACITY_BPS must be a JSON object of interface capacities"))
                 .transpose()?,
+            policy_client_total_enabled: env_bool(&get_env, "NETQMON_POLICY_CLIENT_TOTAL_ENABLED")?,
+            policy_application_endpoint_cache_enabled: env_bool(
+                &get_env,
+                "NETQMON_POLICY_APPLICATION_ENDPOINT_CACHE_ENABLED",
+            )?,
             policy_one_arm_return_path_verified: None,
             poll_interval_ms: env_number(&get_env, "NETQMON_POLL_INTERVAL_MS")?,
             batch_interval_ms: env_number(&get_env, "NETQMON_BATCH_INTERVAL_MS")?,
             max_flows: env_number(&get_env, "NETQMON_MAX_FLOWS")?,
-            retry_buffer_seconds: env_number(&get_env, "NETQMON_RETRY_BUFFER_SECONDS")?,
             telemetry_retry_buffer_bytes: env_number(
                 &get_env,
                 "NETQMON_TELEMETRY_RETRY_BUFFER_BYTES",
@@ -463,6 +470,12 @@ impl AgentConfig {
         if let Some(value) = partial.policy_interface_capacity_bps {
             self.policy_interface_capacity_bps = value;
         }
+        if let Some(value) = partial.policy_client_total_enabled {
+            self.policy_client_total_enabled = value;
+        }
+        if let Some(value) = partial.policy_application_endpoint_cache_enabled {
+            self.policy_application_endpoint_cache_enabled = value;
+        }
         if let Some(value) = partial.policy_one_arm_return_path_verified {
             self.policy_one_arm_return_path_verified = value;
         }
@@ -474,9 +487,6 @@ impl AgentConfig {
         }
         if let Some(value) = partial.max_flows {
             self.max_flows = value;
-        }
-        if let Some(value) = partial.retry_buffer_seconds {
-            self.retry_buffer_seconds = value;
         }
         if let Some(value) = partial.telemetry_retry_buffer_bytes {
             self.telemetry_retry_buffer_bytes = value;
@@ -585,9 +595,6 @@ impl AgentConfig {
         }
         if self.max_flows == 0 {
             bail!("max_flows must be greater than zero");
-        }
-        if self.retry_buffer_seconds == 0 {
-            bail!("retry_buffer_seconds must be greater than zero");
         }
         if self.telemetry_retry_buffer_bytes == 0 {
             bail!("telemetry_retry_buffer_bytes must be greater than zero");
@@ -749,13 +756,76 @@ mod tests {
         AgentConfig, Cli, DEFAULT_BATCH_INTERVAL_MS, DEFAULT_CONTROLLER_URL, DEFAULT_INTERFACE,
         DEFAULT_INTERFACE_COUNTER_MAX_UNACCOUNTED_RATIO, DEFAULT_INTERFACE_COUNTER_MIN_BYTES,
         DEFAULT_LOG_LEVEL, DEFAULT_MAX_FLOWS, DEFAULT_POLL_INTERVAL_MS,
-        DEFAULT_RETRY_BUFFER_SECONDS, DEFAULT_TCP_IDLE_TIMEOUT_SECONDS,
-        DEFAULT_UDP_IDLE_TIMEOUT_SECONDS, LogLevel,
+        DEFAULT_TCP_IDLE_TIMEOUT_SECONDS, DEFAULT_UDP_IDLE_TIMEOUT_SECONDS, LogLevel,
     };
     use clap::{CommandFactory as _, Parser as _};
     use std::collections::HashMap;
     use std::ffi::OsString;
     use std::fs;
+
+    #[test]
+    fn client_total_backend_requires_an_explicit_configuration() {
+        assert!(
+            !AgentConfig::load_with_env(&cli(&[]), |_| None)
+                .unwrap()
+                .policy_client_total_enabled
+        );
+        let enabled = AgentConfig::load_with_env(&cli(&[]), |key| {
+            (key == "NETQMON_POLICY_CLIENT_TOTAL_ENABLED").then(|| OsString::from("1"))
+        })
+        .unwrap();
+        assert!(enabled.policy_client_total_enabled);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        fs::write(&path, "policy_client_total_enabled = true\n").unwrap();
+        let from_file =
+            AgentConfig::load_with_env(&cli(&["--config", path.to_str().unwrap()]), |_| None)
+                .unwrap();
+        assert!(from_file.policy_client_total_enabled);
+        let overridden =
+            AgentConfig::load_with_env(&cli(&["--config", path.to_str().unwrap()]), |key| {
+                (key == "NETQMON_POLICY_CLIENT_TOTAL_ENABLED").then(|| OsString::from("false"))
+            })
+            .unwrap();
+        assert!(!overridden.policy_client_total_enabled);
+        assert!(
+            AgentConfig::load_with_env(&cli(&[]), |key| {
+                (key == "NETQMON_POLICY_CLIENT_TOTAL_ENABLED").then(|| OsString::from("invalid"))
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn application_endpoint_cache_requires_explicit_opt_in() {
+        assert!(
+            !AgentConfig::load_with_env(&cli(&[]), |_| None)
+                .unwrap()
+                .policy_application_endpoint_cache_enabled
+        );
+        let enabled = AgentConfig::load_with_env(&cli(&[]), |key| {
+            (key == "NETQMON_POLICY_APPLICATION_ENDPOINT_CACHE_ENABLED")
+                .then(|| OsString::from("1"))
+        })
+        .unwrap();
+        assert!(enabled.policy_application_endpoint_cache_enabled);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        fs::write(&path, "policy_application_endpoint_cache_enabled = true\n").unwrap();
+        assert!(
+            AgentConfig::load_with_env(&cli(&["--config", path.to_str().unwrap()]), |_| None)
+                .unwrap()
+                .policy_application_endpoint_cache_enabled
+        );
+        assert!(
+            !AgentConfig::load_with_env(&cli(&["--config", path.to_str().unwrap()]), |key| {
+                (key == "NETQMON_POLICY_APPLICATION_ENDPOINT_CACHE_ENABLED")
+                    .then(|| OsString::from("0"))
+            })
+            .unwrap()
+            .policy_application_endpoint_cache_enabled
+        );
+    }
 
     #[test]
     fn nested_sample_config_and_hard_limits() {
@@ -828,7 +898,6 @@ interface = "tun0"
         assert_eq!(config.poll_interval_ms, DEFAULT_POLL_INTERVAL_MS);
         assert_eq!(config.batch_interval_ms, DEFAULT_BATCH_INTERVAL_MS);
         assert_eq!(config.max_flows, DEFAULT_MAX_FLOWS);
-        assert_eq!(config.retry_buffer_seconds, DEFAULT_RETRY_BUFFER_SECONDS);
         assert_eq!(
             config.tcp_idle_timeout_seconds,
             DEFAULT_TCP_IDLE_TIMEOUT_SECONDS
@@ -923,7 +992,6 @@ token = "file-token"
 poll_interval_ms = 2000
 batch_interval_ms = 3000
 max_flows = 1234
-retry_buffer_seconds = 90
 tcp_idle_timeout_seconds = 150
 udp_idle_timeout_seconds = 45
 interface_counter_sanity_enabled = true
@@ -960,7 +1028,6 @@ log_level = "debug"
         assert_eq!(config.poll_interval_ms, 4000);
         assert_eq!(config.batch_interval_ms, 3000);
         assert_eq!(config.max_flows, 1234);
-        assert_eq!(config.retry_buffer_seconds, 90);
         assert_eq!(config.tcp_idle_timeout_seconds, 150);
         assert_eq!(config.udp_idle_timeout_seconds, 50);
         assert!(config.interface_counter_sanity_enabled);

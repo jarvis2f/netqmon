@@ -1,5 +1,3 @@
-//! Pure validation and ordering for removing unused NetQmon HTB classes.
-
 use std::collections::BTreeSet;
 
 use anyhow::{Context as _, Result, bail};
@@ -37,8 +35,6 @@ fn dynamic_class_parent(major: u32, minor: u32) -> Option<(u32, bool)> {
     None
 }
 
-/// Select only unused class IDs in the Agent's reserved dynamic ranges and
-/// reject unexpected ownership edges before the caller issues any `tc del`.
 pub(crate) fn unused_priority_classes(
     class_dump: &Value,
     major: u32,

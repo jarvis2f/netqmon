@@ -50,8 +50,30 @@ struct GatewayState {
     flow_evaluation_contexts: HashMap<String, FlowEvaluationContext>,
     flow_in_flight: HashMap<String, InFlightFlowCommand>,
     flow_attempts: HashMap<String, u8>,
+    flow_partial_retries: HashMap<String, DelayedPartialRetry>,
     flow_notify: Arc<Notify>,
-    flow_capabilities: Option<(u64, bool, bool)>,
+    flow_capabilities: Option<SessionFlowCapabilities>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SessionFlowCapabilities {
+    session_id: u64,
+    revision: u64,
+    block_supported: bool,
+    limit_supported: bool,
+}
+
+impl SessionFlowCapabilities {
+    fn applies_to(self, active_session_id: Option<u64>, revision: Option<u64>) -> bool {
+        active_session_id == Some(self.session_id) && revision == Some(self.revision)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AgentBootLatch {
+    StaleSession,
+    Unchanged,
+    Changed,
 }
 
 #[derive(Clone)]
@@ -69,6 +91,11 @@ struct InFlightFlowCommand {
     frame: PolicyWireFrame,
     sent_at: Instant,
     attempts: u8,
+}
+
+struct DelayedPartialRetry {
+    command_id: String,
+    retry_at: Instant,
 }
 
 struct ActiveSession {
@@ -199,25 +226,26 @@ impl PolicyHub {
         Ok(bundle)
     }
 
-    pub(crate) fn register(&self, gateway_id: &str) -> Result<AgentSession, String> {
-        let id = self.inner.next_session_id.fetch_add(1, Ordering::Relaxed);
-        if id == u64::MAX {
-            return Err("policy connection id exhausted".to_owned());
-        }
+    pub(crate) fn replace_session_after_upgrade(
+        &self,
+        gateway_id: &str,
+    ) -> Result<AgentSession, String> {
         let mut gateways = self
             .inner
             .gateways
             .lock()
             .map_err(|_| "policy hub is unavailable".to_owned())?;
+        let id = self.inner.next_session_id.load(Ordering::Relaxed);
+        if id > i64::MAX as u64 {
+            return Err("policy connection id exhausted".to_owned());
+        }
+        self.inner.next_session_id.store(id + 1, Ordering::Relaxed);
         let state = gateway_state(&mut gateways, gateway_id);
         if let Some(old) = state.session.take() {
             old.cancelled.send_replace(true);
         }
         let (cancelled, cancel_receiver) = watch::channel(false);
         state.session = Some(ActiveSession { id, cancelled });
-        // A new transport does not prove a new boot yet. Hold flow delivery
-        // until the authenticated health frame latches its boot id, then
-        // requeue only the state that matches that boot.
         state.session_boot_id = None;
         state.clear_flow_delivery();
         Ok(AgentSession {
@@ -230,37 +258,47 @@ impl PolicyHub {
         })
     }
 
-    pub(crate) fn latch_agent_boot(&self, session: &AgentSession, boot_id: &str) -> bool {
+    pub(crate) fn latch_agent_boot_result(
+        &self,
+        session: &AgentSession,
+        boot_id: &str,
+    ) -> AgentBootLatch {
         let Ok(mut gateways) = self.inner.gateways.lock() else {
-            return false;
+            return AgentBootLatch::StaleSession;
         };
         let Some(state) = gateways.get_mut(&session.gateway_id) else {
-            return false;
+            return AgentBootLatch::StaleSession;
         };
-        // Boot state belongs to the transport session that reported it. A late
-        // frame from a replaced socket must not latch a boot for its successor.
         if !state
             .session
             .as_ref()
             .is_some_and(|active| active.id == session.id)
         {
-            return false;
+            return AgentBootLatch::StaleSession;
         }
         let first_latch = state.session_boot_id.is_none();
         let boot_changed = state.flow_boot_id.as_deref() != Some(boot_id);
         if boot_changed {
-            // Never keep pending commands, contexts, or capability claims from
-            // a previous Agent boot.
             state.clear_flow_commands();
             state.flow_capabilities = None;
         }
         state.session_boot_id = Some(boot_id.to_owned());
         state.flow_boot_id = Some(boot_id.to_owned());
         if first_latch && !boot_changed {
-            // Same boot reconnecting: re-deliver only the retained commands.
             state.requeue_flow_states(now_ms());
         }
-        boot_changed
+        if boot_changed {
+            AgentBootLatch::Changed
+        } else {
+            AgentBootLatch::Unchanged
+        }
+    }
+
+    pub(crate) fn latch_agent_boot(&self, session: &AgentSession, boot_id: &str) -> bool {
+        matches!(
+            self.latch_agent_boot_result(session, boot_id),
+            AgentBootLatch::Changed
+        )
     }
 
     /// Refresh still-active flow verdicts before their short BPF expiry.
@@ -293,16 +331,13 @@ impl PolicyHub {
             let Some(bundle) = state.bundle.clone() else {
                 return;
             };
-            let Some((revision, block_supported, limit_supported)) = state.flow_capabilities else {
+            let revision = bundle.frame.snapshot_identity().map(|identity| identity.2);
+            let Some(capabilities) = state
+                .flow_capabilities
+                .filter(|capabilities| capabilities.applies_to(Some(session.id), revision))
+            else {
                 return;
             };
-            if !bundle
-                .frame
-                .snapshot_identity()
-                .is_some_and(|identity| identity.2 == revision)
-            {
-                return;
-            }
             (
                 bundle,
                 state
@@ -310,8 +345,8 @@ impl PolicyHub {
                     .values()
                     .cloned()
                     .collect::<Vec<_>>(),
-                block_supported,
-                limit_supported,
+                capabilities.block_supported,
+                capabilities.limit_supported,
             )
         };
 
@@ -355,8 +390,6 @@ impl PolicyHub {
             let Some(state) = gateways.get_mut(&session.gateway_id) else {
                 return;
             };
-            // Capability claims are owned by the live session; a replaced
-            // socket must not publish capabilities for its successor.
             if !state
                 .session
                 .as_ref()
@@ -379,7 +412,12 @@ impl PolicyHub {
             }) else {
                 return;
             };
-            state.flow_capabilities = Some((revision, block_supported, limit_supported));
+            state.flow_capabilities = Some(SessionFlowCapabilities {
+                session_id: session.id,
+                revision,
+                block_supported,
+                limit_supported,
+            });
             (
                 bundle,
                 state
@@ -462,9 +500,7 @@ impl PolicyHub {
             return None;
         };
         let state = gateway_state(&mut gateways, gateway_id);
-        if let Some(current_boot) = state.session_boot_id.as_deref()
-            && current_boot != boot_id
-        {
+        if is_stale_flow_command_boot(state, &boot_id) {
             return None;
         }
         if state
@@ -526,10 +562,13 @@ impl PolicyHub {
             .as_ref()
             .and_then(|bundle| bundle.frame.snapshot_identity())
             .map(|identity| identity.2);
+        let active_session_id = state.session.as_ref().map(|session| session.id);
         state
             .flow_capabilities
-            .filter(|(capability_revision, _, _)| Some(*capability_revision) == revision)
-            .map_or((false, false), |(_, block, limit)| (block, limit))
+            .filter(|capabilities| capabilities.applies_to(active_session_id, revision))
+            .map_or((false, false), |capabilities| {
+                (capabilities.block_supported, capabilities.limit_supported)
+            })
     }
 
     pub(crate) fn queue_flow_command(&self, mut frame: PolicyWireFrame) -> Result<(), String> {
@@ -586,11 +625,7 @@ impl PolicyHub {
             .lock()
             .map_err(|_| "policy hub is unavailable".to_owned())?;
         let state = gateway_state(&mut gateways, &gateway_id);
-        if let Some(current_boot) = state.session_boot_id.as_deref()
-            && current_boot != boot_id
-        {
-            // A decision produced from an older Agent boot must never replace
-            // the current boot's flow state.
+        if is_stale_flow_command_boot(state, &boot_id) {
             return Ok(());
         }
         if let Some(bundle) = &state.bundle {
@@ -607,15 +642,7 @@ impl PolicyHub {
             }
         }
         if let Some(generation) = expected_context_generation {
-            if state.flow_boot_id.as_deref() != Some(boot_id.as_str())
-                || state
-                    .flow_evaluation_contexts
-                    .get(&key)
-                    .map(|context| context.generation)
-                    != Some(generation)
-            {
-                // A newer packet, agent boot, or snapshot has superseded this
-                // asynchronous decision; it must not replace current flow state.
+            if is_stale_flow_context(state, &key, &boot_id, generation) {
                 return Ok(());
             }
         }
@@ -655,8 +682,17 @@ impl PolicyHub {
             tracing::warn!(gateway_id, policy_flow_id, "flow command state is full");
             return Err("flow_command_backpressure".to_owned());
         }
+        if let Some(retry) = state.flow_partial_retries.remove(&key) {
+            state.flow_attempts.remove(&retry.command_id);
+        }
         state.flow_states.insert(key.clone(), frame.clone());
-        state.flow_pending.insert(key.clone(), frame.clone());
+        if let Some(previous) = state.flow_pending.insert(key.clone(), frame.clone())
+            && let Some(previous_id) = flow_command_id(&previous)
+            && Some(previous_id) != flow_command_id(frame)
+            && !state.flow_in_flight.contains_key(previous_id)
+        {
+            state.flow_attempts.remove(previous_id);
+        }
         state.fill_flow_queue();
         let notify = Arc::clone(&state.flow_notify);
         drop(gateways);
@@ -759,8 +795,6 @@ impl PolicyHub {
                 continue;
             }
             if flow_command_boot(&frame) != Some(current_boot_id) {
-                // Old-boot commands are dropped instead of being requeued, so
-                // they cannot crowd out commands for the current boot.
                 continue;
             }
             state.fill_flow_queue();
@@ -893,6 +927,24 @@ impl PolicyHub {
         {
             return;
         }
+        let ready = state
+            .flow_partial_retries
+            .iter()
+            .filter(|(_, retry)| retry.retry_at <= Instant::now())
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in ready {
+            if let Some(retry) = state.flow_partial_retries.remove(&key) {
+                if let Some(frame) = state.flow_states.get(&key).filter(|frame| {
+                    flow_command_id(frame) == Some(retry.command_id.as_str())
+                        && flow_command_expires_at(frame).is_some_and(|expiry| expiry > now_ms())
+                }) {
+                    state.flow_pending.insert(key, frame.clone());
+                } else {
+                    state.flow_attempts.remove(&retry.command_id);
+                }
+            }
+        }
         let due = state
             .flow_in_flight
             .iter()
@@ -944,6 +996,7 @@ impl PolicyHub {
         policy_flow_id: &str,
         config_revision: u64,
         status: FlowAckStatus,
+        reason_code: Option<&str>,
     ) -> bool {
         if gateway_id != session.gateway_id || !self.is_active(session) {
             return false;
@@ -971,7 +1024,37 @@ impl PolicyHub {
             state.flow_in_flight.insert(command_id.to_owned(), sent);
             return false;
         }
-        state.flow_attempts.remove(command_id);
+        let retry_partial = status == FlowAckStatus::Partial
+            && reason_code == Some("partial_alias_coverage")
+            && matches!(
+                sent.frame,
+                PolicyWireFrame::FlowCommand {
+                    operation: FlowCommandOperation::Upsert,
+                    verdict: Some(netqmon_protocol::policy::FlowVerdict::Shape),
+                    ..
+                }
+            )
+            && sent.attempts < FLOW_COMMAND_MAX_ATTEMPTS
+            && (state.flow_partial_retries.len() < FLOW_COMMAND_STATE_CAPACITY
+                || state.flow_partial_retries.contains_key(&expected_key))
+            && state.flow_states.get(&expected_key).is_some_and(|current| {
+                flow_command_id(current) == Some(command_id)
+                    && flow_command_expires_at(current).is_some_and(|expiry| expiry > now_ms())
+            });
+        if retry_partial {
+            if let Some(previous) = state.flow_partial_retries.insert(
+                expected_key.clone(),
+                DelayedPartialRetry {
+                    command_id: command_id.to_owned(),
+                    retry_at: Instant::now() + FLOW_COMMAND_RETRY_AFTER,
+                },
+            ) && previous.command_id != command_id
+            {
+                state.flow_attempts.remove(&previous.command_id);
+            }
+        } else {
+            state.flow_attempts.remove(command_id);
+        }
         if matches!(
             sent.frame,
             PolicyWireFrame::FlowCommand {
@@ -1051,10 +1134,41 @@ fn gateway_state<'a>(
             flow_evaluation_contexts: HashMap::new(),
             flow_in_flight: HashMap::new(),
             flow_attempts: HashMap::new(),
+            flow_partial_retries: HashMap::new(),
             flow_notify: Arc::new(Notify::new()),
             flow_capabilities: None,
         }
     })
+}
+
+fn is_stale_flow_command_boot(state: &GatewayState, boot_id: &str) -> bool {
+    state
+        .session_boot_id
+        .as_deref()
+        .is_some_and(|current| current != boot_id)
+}
+
+fn is_stale_flow_context(state: &GatewayState, key: &str, boot_id: &str, generation: u64) -> bool {
+    state.flow_boot_id.as_deref() != Some(boot_id)
+        || state
+            .flow_evaluation_contexts
+            .get(key)
+            .map(|context| context.generation)
+            != Some(generation)
+}
+
+fn command_is_expired_or_stale(
+    frame: &PolicyWireFrame,
+    now: i64,
+    current_revision: Option<u64>,
+) -> bool {
+    flow_command_expires_at(frame).is_none_or(|expires| expires <= now)
+        || current_revision
+            .is_some_and(|current| flow_command_revision(frame).is_none_or(|value| value < current))
+}
+
+fn command_is_current(frame: &PolicyWireFrame, current_revision: Option<u64>) -> bool {
+    current_revision.is_none_or(|current| flow_command_revision(frame) == Some(current))
 }
 
 impl GatewayState {
@@ -1064,6 +1178,8 @@ impl GatewayState {
         self.flow_queued.clear();
         self.flow_in_flight.clear();
         self.flow_attempts.clear();
+        self.flow_partial_retries.clear();
+        self.flow_capabilities = None;
     }
 
     fn clear_flow_commands(&mut self) {
@@ -1074,6 +1190,7 @@ impl GatewayState {
         self.flow_evaluation_contexts.clear();
         self.flow_in_flight.clear();
         self.flow_attempts.clear();
+        self.flow_partial_retries.clear();
     }
 
     fn fill_flow_queue(&mut self) {
@@ -1083,20 +1200,33 @@ impl GatewayState {
             .as_ref()
             .and_then(|bundle| bundle.frame.snapshot_identity())
             .map(|identity| identity.2);
-        // A previous revision can never be sent after the new snapshot.
-        // Keeping it in the bounded queue can indefinitely hide current flows.
-        self.flow_pending.retain(|_, frame| {
-            flow_command_expires_at(frame).is_some_and(|expires| expires > now)
-                && revision.is_none_or(|current| {
-                    flow_command_revision(frame).is_some_and(|value| value >= current)
-                })
-        });
+        let discarded = self
+            .flow_pending
+            .values()
+            .filter(|frame| command_is_expired_or_stale(frame, now, revision))
+            .filter_map(flow_command_id)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        self.flow_pending
+            .retain(|_, frame| !command_is_expired_or_stale(frame, now, revision));
+        if !discarded.is_empty() {
+            let delayed_ids = self
+                .flow_partial_retries
+                .values()
+                .map(|retry| retry.command_id.as_str())
+                .collect::<HashSet<_>>();
+            for id in discarded {
+                if !self.flow_in_flight.contains_key(&id) && !delayed_ids.contains(id.as_str()) {
+                    self.flow_attempts.remove(&id);
+                }
+            }
+        }
         self.flow_states
             .retain(|_, frame| flow_command_expires_at(frame).is_some_and(|expires| expires > now));
         self.flow_queue.retain(|key| {
-            self.flow_pending.get(key).is_some_and(|frame| {
-                revision.is_none_or(|current| flow_command_revision(frame) == Some(current))
-            })
+            self.flow_pending
+                .get(key)
+                .is_some_and(|frame| command_is_current(frame, revision))
         });
         self.flow_queued = self.flow_queue.iter().cloned().collect();
         if self.flow_queue.len() >= FLOW_COMMAND_QUEUE_CAPACITY {
@@ -1107,8 +1237,7 @@ impl GatewayState {
             .flow_pending
             .iter()
             .filter(|(key, frame)| {
-                !self.flow_queued.contains(*key)
-                    && revision.is_none_or(|current| flow_command_revision(frame) == Some(current))
+                !self.flow_queued.contains(*key) && command_is_current(frame, revision)
             })
             .take(available)
             .map(|(key, _)| key.clone())
@@ -1121,6 +1250,8 @@ impl GatewayState {
 
     fn requeue_flow_states(&mut self, now: i64) {
         self.flow_in_flight.clear();
+        self.flow_attempts.clear();
+        self.flow_partial_retries.clear();
         for (key, frame) in &self.flow_states {
             if flow_command_expires_at(frame).is_some_and(|expires| expires > now) {
                 self.flow_pending.insert(key.clone(), frame.clone());
@@ -1719,8 +1850,6 @@ fn handle_agent_frame(
                     return FrameOutcome::CLOSE;
                 }
             }
-            // Latch boot state only after the persisted session check accepted
-            // the frame, so a replaced socket cannot reset its successor.
             let _ = hub.latch_agent_boot(session, &boot_id);
             *agent_boot_id = Some(boot_id);
             if boot_switched {
@@ -1918,6 +2047,7 @@ fn handle_agent_frame(
                 &policy_flow_id,
                 config_revision,
                 status,
+                reason_code.as_deref(),
             ) {
                 tracing::warn!(
                     gateway_id = session.gateway_id,
@@ -1999,9 +2129,48 @@ mod tests {
     }
 
     #[test]
+    fn stale_session_capabilities_and_boot_frames_cannot_replace_current_session() {
+        let service = PolicyService::open_in_memory().unwrap();
+        let hub = PolicyHub::new();
+        hub.refresh_gateway(&service, "gw-test", false).unwrap();
+        let revision = hub
+            .current_bundle("gw-test")
+            .unwrap()
+            .frame
+            .snapshot_identity()
+            .unwrap()
+            .2;
+        let old = hub.replace_session_after_upgrade("gw-test").unwrap();
+        let mut capabilities = netqmon_protocol::policy::PolicyCapabilities::unsupported();
+        capabilities.application_block = netqmon_protocol::policy::PolicyCapability::Supported;
+        assert_eq!(
+            hub.latch_agent_boot_result(&old, "boot-test"),
+            AgentBootLatch::Changed
+        );
+        hub.record_flow_capabilities(&old, revision, &capabilities);
+        assert_eq!(hub.flow_capabilities("gw-test"), (true, false));
+
+        let current = hub.replace_session_after_upgrade("gw-test").unwrap();
+        assert_eq!(hub.flow_capabilities("gw-test"), (false, false));
+        assert_eq!(
+            hub.latch_agent_boot_result(&old, "boot-stale"),
+            AgentBootLatch::StaleSession
+        );
+        hub.record_flow_capabilities(&old, revision, &capabilities);
+        assert_eq!(hub.flow_capabilities("gw-test"), (false, false));
+
+        assert_eq!(
+            hub.latch_agent_boot_result(&current, "boot-test"),
+            AgentBootLatch::Unchanged
+        );
+        hub.record_flow_capabilities(&current, revision, &capabilities);
+        assert_eq!(hub.flow_capabilities("gw-test"), (true, false));
+    }
+
+    #[test]
     fn old_and_future_revisions_cannot_starve_current_flow_commands() {
         let hub = PolicyHub::new();
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         for number in 0..128 {
             hub.queue_flow_command(flow_command(&hub, number, 0, true))
                 .unwrap();
@@ -2072,7 +2241,7 @@ mod tests {
                 now + 1,
             )
             .unwrap();
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         let old = flow_command(&hub, 1, 0, false);
         hub.queue_flow_command_for_context(old, old_generation)
             .unwrap();
@@ -2132,7 +2301,7 @@ mod tests {
     #[test]
     fn retry_and_unsent_commands_cannot_overwrite_a_newer_decision() {
         let hub = PolicyHub::new();
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         let old = flow_command(&hub, 1, 0, false);
         hub.queue_flow_command(old.clone()).unwrap();
         let old = hub
@@ -2160,10 +2329,258 @@ mod tests {
     }
 
     #[test]
+    fn partial_shape_ack_retries_later_without_occupying_the_send_window() {
+        let hub = PolicyHub::new();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
+        let frame = flow_command(&hub, 1, 0, false);
+        hub.queue_flow_command(frame).unwrap();
+        for attempt in 1..=FLOW_COMMAND_MAX_ATTEMPTS {
+            let sent = hub
+                .take_flow_command(&session, 0, Some("boot-test"))
+                .unwrap();
+            hub.mark_flow_command_sent(&session, sent.clone());
+            let PolicyWireFrame::FlowCommand {
+                command_id,
+                policy_flow_id,
+                ..
+            } = &sent
+            else {
+                unreachable!()
+            };
+            assert!(hub.acknowledge_flow_command(
+                &session,
+                "gw-test",
+                "boot-test",
+                &hub.inner.controller_epoch,
+                command_id,
+                policy_flow_id,
+                0,
+                FlowAckStatus::Partial,
+                Some("partial_alias_coverage")
+            ));
+            assert!(
+                hub.take_flow_command(&session, 0, Some("boot-test"))
+                    .is_none()
+            );
+            let mut states = hub.inner.gateways.lock().unwrap();
+            let state = states.get_mut("gw-test").unwrap();
+            assert!(state.flow_in_flight.is_empty());
+            if attempt < FLOW_COMMAND_MAX_ATTEMPTS {
+                state
+                    .flow_partial_retries
+                    .get_mut(&flow_command_key("boot-test", policy_flow_id))
+                    .unwrap()
+                    .retry_at = Instant::now();
+            } else {
+                assert!(state.flow_partial_retries.is_empty());
+                assert!(state.flow_attempts.is_empty());
+            }
+            drop(states);
+            hub.retry_flow_commands(&session);
+        }
+        assert!(
+            hub.take_flow_command(&session, 0, Some("boot-test"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn delayed_partial_retry_cannot_restore_a_superseded_policy() {
+        let hub = PolicyHub::new();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
+        hub.queue_flow_command(flow_command(&hub, 1, 0, false))
+            .unwrap();
+        let sent = hub
+            .take_flow_command(&session, 0, Some("boot-test"))
+            .unwrap();
+        hub.mark_flow_command_sent(&session, sent.clone());
+        let PolicyWireFrame::FlowCommand {
+            command_id,
+            policy_flow_id,
+            ..
+        } = &sent
+        else {
+            unreachable!()
+        };
+        assert!(hub.acknowledge_flow_command(
+            &session,
+            "gw-test",
+            "boot-test",
+            &hub.inner.controller_epoch,
+            command_id,
+            policy_flow_id,
+            0,
+            FlowAckStatus::Partial,
+            Some("partial_alias_coverage")
+        ));
+        let newer = flow_command(&hub, 1, 0, true);
+        hub.queue_flow_command(newer.clone()).unwrap();
+        assert!(
+            hub.inner.gateways.lock().unwrap()["gw-test"]
+                .flow_partial_retries
+                .is_empty()
+        );
+        hub.retry_flow_commands(&session);
+        let delivered = hub
+            .take_flow_command(&session, 0, Some("boot-test"))
+            .unwrap();
+        assert_eq!(flow_command_id(&delivered), flow_command_id(&newer));
+        assert!(
+            hub.take_flow_command(&session, 0, Some("boot-test"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn only_partial_shape_alias_coverage_is_retried() {
+        let hub = PolicyHub::new();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
+        for (number, reason, revoke) in [
+            (1, "proxy_return_path_unresolved", false),
+            (2, "partial_alias_coverage", true),
+        ] {
+            hub.queue_flow_command(flow_command(&hub, number, 0, revoke))
+                .unwrap();
+            let sent = hub
+                .take_flow_command(&session, 0, Some("boot-test"))
+                .unwrap();
+            hub.mark_flow_command_sent(&session, sent.clone());
+            let PolicyWireFrame::FlowCommand {
+                command_id,
+                policy_flow_id,
+                ..
+            } = &sent
+            else {
+                unreachable!()
+            };
+            assert!(hub.acknowledge_flow_command(
+                &session,
+                "gw-test",
+                "boot-test",
+                &hub.inner.controller_epoch,
+                command_id,
+                policy_flow_id,
+                0,
+                FlowAckStatus::Partial,
+                Some(reason)
+            ));
+        }
+        let states = hub.inner.gateways.lock().unwrap();
+        assert!(states["gw-test"].flow_partial_retries.is_empty());
+        assert!(states["gw-test"].flow_attempts.is_empty());
+    }
+
+    #[test]
+    fn delayed_partial_retry_does_not_requeue_expired_commands() {
+        let hub = PolicyHub::new();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
+        let frame = flow_command(&hub, 1, 0, false);
+        hub.queue_flow_command(frame).unwrap();
+        let sent = hub
+            .take_flow_command(&session, 0, Some("boot-test"))
+            .unwrap();
+        hub.mark_flow_command_sent(&session, sent.clone());
+        let PolicyWireFrame::FlowCommand {
+            command_id,
+            policy_flow_id,
+            ..
+        } = &sent
+        else {
+            unreachable!()
+        };
+        assert!(hub.acknowledge_flow_command(
+            &session,
+            "gw-test",
+            "boot-test",
+            &hub.inner.controller_epoch,
+            command_id,
+            policy_flow_id,
+            0,
+            FlowAckStatus::Partial,
+            Some("partial_alias_coverage")
+        ));
+        let key = flow_command_key("boot-test", policy_flow_id);
+        let mut states = hub.inner.gateways.lock().unwrap();
+        let state = states.get_mut("gw-test").unwrap();
+        state.flow_partial_retries.get_mut(&key).unwrap().retry_at = Instant::now();
+        if let PolicyWireFrame::FlowCommand { expires_at_ms, .. } =
+            state.flow_states.get_mut(&key).unwrap()
+        {
+            *expires_at_ms = now_ms() - 1;
+        } else {
+            unreachable!()
+        }
+        drop(states);
+        hub.retry_flow_commands(&session);
+        assert!(
+            hub.take_flow_command(&session, 0, Some("boot-test"))
+                .is_none()
+        );
+        let states = hub.inner.gateways.lock().unwrap();
+        assert!(states["gw-test"].flow_partial_retries.is_empty());
+        assert!(states["gw-test"].flow_attempts.is_empty());
+    }
+
+    #[test]
+    fn expired_retry_waiting_for_send_releases_attempt_tracking() {
+        let hub = PolicyHub::new();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
+        hub.queue_flow_command(flow_command(&hub, 1, 0, false))
+            .unwrap();
+        let sent = hub
+            .take_flow_command(&session, 0, Some("boot-test"))
+            .unwrap();
+        hub.mark_flow_command_sent(&session, sent.clone());
+        let PolicyWireFrame::FlowCommand {
+            command_id,
+            policy_flow_id,
+            ..
+        } = &sent
+        else {
+            unreachable!()
+        };
+        assert!(hub.acknowledge_flow_command(
+            &session,
+            "gw-test",
+            "boot-test",
+            &hub.inner.controller_epoch,
+            command_id,
+            policy_flow_id,
+            0,
+            FlowAckStatus::Partial,
+            Some("partial_alias_coverage")
+        ));
+        let key = flow_command_key("boot-test", policy_flow_id);
+        {
+            let mut states = hub.inner.gateways.lock().unwrap();
+            states
+                .get_mut("gw-test")
+                .unwrap()
+                .flow_partial_retries
+                .get_mut(&key)
+                .unwrap()
+                .retry_at = Instant::now();
+        }
+        hub.retry_flow_commands(&session);
+        let mut states = hub.inner.gateways.lock().unwrap();
+        let state = states.get_mut("gw-test").unwrap();
+        if let PolicyWireFrame::FlowCommand { expires_at_ms, .. } =
+            state.flow_pending.get_mut(&key).unwrap()
+        {
+            *expires_at_ms = now_ms() - 1;
+        } else {
+            unreachable!()
+        }
+        state.fill_flow_queue();
+        assert!(state.flow_pending.is_empty());
+        assert!(state.flow_attempts.is_empty());
+    }
+
+    #[test]
     fn acknowledgement_reopens_a_full_window_and_keeps_a_newer_decision() {
         use futures_util::FutureExt as _;
         let hub = PolicyHub::new();
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         for number in 0..=FLOW_COMMAND_IN_FLIGHT_CAPACITY as u64 {
             hub.queue_flow_command(flow_command(&hub, number, 0, true))
                 .unwrap();
@@ -2201,7 +2618,8 @@ mod tests {
             command_id,
             policy_flow_id,
             0,
-            FlowAckStatus::Applied
+            FlowAckStatus::Applied,
+            None,
         ));
         assert!(session.flow_notify.notified().now_or_never().is_some());
         let states = hub.inner.gateways.lock().unwrap();
@@ -2218,7 +2636,7 @@ mod tests {
         hub.refresh_gateway(&service, "gw-test", false).unwrap();
         let mut capabilities = PolicyCapabilities::unsupported();
         capabilities.application_block = PolicyCapability::Degraded;
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         hub.record_flow_capabilities(&session, 0, &capabilities);
         assert_eq!(hub.flow_capabilities("gw-test"), (true, false));
         hub.record_flow_capabilities(&session, 1, &capabilities);
@@ -2236,7 +2654,7 @@ mod tests {
         let same = hub.refresh_gateway(&service, "gw-test", false).unwrap();
         assert!(Arc::ptr_eq(&first, &same));
         assert_eq!(first.bytes(), same.bytes());
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         assert_eq!(
             session.updates.borrow().as_ref().unwrap().bytes(),
             first.bytes()
@@ -2246,10 +2664,43 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_session_ids_preserve_the_active_socket() {
+        let hub = PolicyHub::new();
+        let active = hub.replace_session_after_upgrade("gw-test").unwrap();
+        hub.inner.next_session_id.store(u64::MAX, Ordering::Relaxed);
+        for _ in 0..2 {
+            assert!(hub.replace_session_after_upgrade("gw-test").is_err());
+            assert!(hub.is_active(&active));
+        }
+    }
+
+    #[test]
+    fn concurrent_upgrades_leave_the_latest_connection_active() {
+        let hub = PolicyHub::new();
+        let start = std::sync::Barrier::new(2);
+        let connect = || {
+            start.wait();
+            hub.replace_session_after_upgrade("gw-test").unwrap()
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let peer = scope.spawn(connect);
+            (connect(), peer.join().unwrap())
+        });
+        let (old, current) = if first.id < second.id {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert!(*old.cancelled.borrow());
+        assert!(!hub.unregister(&old));
+        assert!(hub.is_active(&current));
+    }
+
+    #[test]
     fn new_authenticated_session_invalidates_the_previous_connection() {
         let hub = PolicyHub::new();
-        let old = hub.register("gw-test").unwrap();
-        let current = hub.register("gw-test").unwrap();
+        let old = hub.replace_session_after_upgrade("gw-test").unwrap();
+        let current = hub.replace_session_after_upgrade("gw-test").unwrap();
         assert!(!hub.is_active(&old));
         assert!(hub.is_active(&current));
         assert!(*old.cancelled.borrow());
@@ -2260,7 +2711,7 @@ mod tests {
         let hub = PolicyHub::new();
         hub.refresh_gateway(&PolicyService::open_in_memory().unwrap(), "gw-test", false)
             .unwrap();
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         hub.latch_agent_boot(&session, "boot-new");
 
         let old = flow_command_for_boot(&hub, 1, 0, false, "boot-old");
@@ -2285,7 +2736,7 @@ mod tests {
         let service = PolicyService::open_in_memory().unwrap();
         let hub = PolicyHub::new();
         hub.refresh_gateway(&service, "gw-test", false).unwrap();
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         hub.latch_agent_boot(&session, "boot-old");
         let capabilities = PolicyCapabilities {
             application_block: PolicyCapability::Degraded,
@@ -2332,7 +2783,7 @@ mod tests {
     }
 
     fn connect_session(service: &PolicyService, hub: &PolicyHub) -> AgentSession {
-        let session = hub.register("gw-test").unwrap();
+        let session = hub.replace_session_after_upgrade("gw-test").unwrap();
         assert_eq!(
             service
                 .mark_agent_connected(&session.gateway_id, hub.controller_epoch(), session.id)
@@ -2568,7 +3019,6 @@ mod tests {
                     .is_none()
             );
 
-            // A command produced for the previous boot is never delivered.
             hub.queue_flow_command(flow_command_for_boot(&hub, 2, revision, false, previous))
                 .unwrap();
             assert!(

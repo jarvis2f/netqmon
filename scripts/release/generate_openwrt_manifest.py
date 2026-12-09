@@ -13,7 +13,14 @@ from pathlib import Path
 
 
 MANIFEST_NAME = "openwrt-agent-manifest.json"
-PACKAGE_NAMES = {"netqmon-agent", "luci-app-netqmon"}
+PACKAGE_NAMES = {"netqmon-agent", "netqmon-agent-priority", "luci-app-netqmon"}
+
+
+def release_asset_url(repository: str, tag: str, filename: str) -> str:
+    # GitHub replaces '~' in uploaded asset names with '.'. Package versions
+    # still retain '~' so APK prereleases sort before the corresponding stable.
+    filename = filename.replace("~", ".")
+    return f"https://github.com/{repository}/releases/download/{tag}/{filename}"
 
 
 def read_control(path: Path) -> dict[str, str]:
@@ -66,7 +73,7 @@ def ipk_package_record(path: Path, repository: str, tag: str) -> dict[str, str] 
         "openwrt_arch": architecture,
         "package_format": "ipk",
         "version": version,
-        "url": f"https://github.com/{repository}/releases/download/{tag}/{path.name}",
+        "url": release_asset_url(repository, tag, path.name),
         "sha256": digest,
     }
 
@@ -102,7 +109,7 @@ def apk_package_record(path: Path, repository: str, tag: str) -> dict[str, str] 
         "openwrt_arch": architecture,
         "package_format": "apk",
         "version": version,
-        "url": f"https://github.com/{repository}/releases/download/{tag}/{path.name}",
+        "url": release_asset_url(repository, tag, path.name),
         "sha256": digest,
     }
 
@@ -160,8 +167,6 @@ def create_manifest(repository: str, releases: list[str]) -> dict[str, object]:
 
         channels[channel] = {
             "version": tag[1:],
-            # Keep every IPK record before every APK record so format-unaware
-            # v1 updaters continue to select an IPK agent by architecture.
             "packages": sorted(
                 packages.values(),
                 key=lambda record: (

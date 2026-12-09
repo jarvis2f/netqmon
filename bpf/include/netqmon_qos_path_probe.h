@@ -1,6 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0
- * Read-only Stage 2 path evidence in the real Agent. No policy attribution.
- */
+/* SPDX-License-Identifier: Apache-2.0 */
 #ifndef NETQMON_QOS_PATH_PROBE_H
 #define NETQMON_QOS_PATH_PROBE_H
 struct qos_path_key {
@@ -40,7 +38,7 @@ struct {
     __type(value, __u64);
 } qos_path_overflow SEC(".maps");
 
-static __attribute__((noinline)) void qos_path_observe_record(struct __sk_buff *skb, __u32 hook)
+static NETQMON_BPF_SUBPROGRAM void qos_path_observe_record(struct __sk_buff *skb, __u32 hook)
 {
     __u32 zero = 0;
     void *data = (void *)(long)skb->data;
@@ -102,6 +100,6 @@ SEC("tc")
 int netqmon_qos_path_egress(struct __sk_buff *skb)
 {
     qos_path_observe(skb, NETQMON_HOOK_EGRESS);
-    return -1; /* Read-only observer: continue existing classification. */
+    return -1;
 }
 #endif

@@ -35,7 +35,6 @@ ENV RUSTFLAGS="-C link-arg=-static"
 
 
 
-# Ensure standard ld-musl symlink exists in /lib and /lib64
 RUN ARCH=$(uname -m) && \
     MUSL_SO=$(ls /lib/ld-musl-*.so.1 2>/dev/null | head -n 1) && \
     if [ -n "$MUSL_SO" ]; then \
@@ -46,19 +45,24 @@ RUN ARCH=$(uname -m) && \
 WORKDIR /usr/src/netqmon
 
 ARG NETQMON_AGENT_FEATURES=""
+ARG NETQMON_BUILD_PRIORITY_BINARY="0"
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY bpf ./bpf
 
-# Native build without --target flag
 RUN if [ -n "$NETQMON_AGENT_FEATURES" ]; then \
         cargo build --release --package netqmon-agent --features "$NETQMON_AGENT_FEATURES"; \
     else \
         cargo build --release --package netqmon-agent; \
     fi && \
     cp /tmp/target/release/netqmon-agent /netqmon-agent && \
-    file /netqmon-agent
+    file /netqmon-agent && \
+    if [ "$NETQMON_BUILD_PRIORITY_BINARY" = "1" ]; then \
+        cargo build --release --package netqmon-agent --features qos-client-priority && \
+        cp /tmp/target/release/netqmon-agent /netqmon-agent-priority && \
+        file /netqmon-agent-priority; \
+    fi
 
 
 FROM scratch

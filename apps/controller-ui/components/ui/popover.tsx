@@ -66,7 +66,6 @@ function Popover({
     [isControlled, onOpenChange],
   );
 
-  // Click outside and escape key handling
   React.useEffect(() => {
     if (!open) return;
 

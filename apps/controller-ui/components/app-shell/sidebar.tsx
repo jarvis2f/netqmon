@@ -1,9 +1,9 @@
 "use client";
 
 import React, { useEffect, useRef, useSyncExternalStore } from "react";
-import Link from "next/link";
-import { usePathname } from "next/navigation";
-import { useTranslations } from "next-intl";
+import { useNavigation } from "react-router";
+import { Link, usePathname } from "@/lib/navigation";
+import { useTranslations } from "use-intl";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   LayoutDashboard,
@@ -18,6 +18,7 @@ import {
   X,
   ChevronLeft,
   ChevronRight,
+  LoaderCircle,
 } from "lucide-react";
 import { NetqmonLogo, NetqmonBrandText } from "@/components/brand/logo";
 import {
@@ -28,6 +29,7 @@ import {
 } from "@/lib/ease";
 import { cn } from "@/lib/utils";
 import { useRuntimeMode } from "@/components/runtime-mode-provider";
+import { SystemVersions } from "@/components/app-shell/system-versions";
 
 export interface NavItem {
   key:
@@ -65,6 +67,18 @@ interface SidebarProps {
 
 const SIDEBAR_COLLAPSED_KEY = "netqmon_sidebar_collapsed";
 const SIDEBAR_CHANGE_EVENT = "netqmon-sidebar-change";
+
+function NavigationPending({ href }: { href: string }) {
+  const navigation = useNavigation();
+  const pending =
+    navigation.state !== "idle" && navigation.location?.pathname === href;
+  return pending ? (
+    <LoaderCircle
+      aria-hidden="true"
+      className="pointer-events-none absolute right-1 z-10 size-3.5 animate-spin"
+    />
+  ) : null;
+}
 
 function readCollapsedPreference() {
   try {
@@ -146,9 +160,7 @@ export function Sidebar({
     try {
       localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(next));
       window.dispatchEvent(new Event(SIDEBAR_CHANGE_EVENT));
-    } catch {
-      // ignore
-    }
+    } catch {}
   };
 
   const isExpanded = !collapsed || mobileOpen;
@@ -212,13 +224,14 @@ export function Sidebar({
             {item.badge}
           </span>
         )}
+        <NavigationPending href={item.href} />
       </Link>
     );
   };
 
   const statusColor =
     gatewayStatus === "loading"
-      ? "bg-foreground-muted animate-pulse shadow-[0_0_8px_rgba(150,150,150,0.4)]"
+      ? "bg-foreground-muted"
       : gatewayStatus === "online"
         ? "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.4)]"
         : gatewayStatus === "degraded"
@@ -244,10 +257,8 @@ export function Sidebar({
           : t("statusOfflineDesc");
 
   const sidebarContent = (
-    <div className="flex h-full flex-col justify-between p-2.5">
-      {/* Top Branding and Navigation */}
-      <div>
-        {/* Top Header: Logo (Centered) */}
+    <div className="flex h-full flex-col justify-between gap-5 overflow-y-auto overscroll-contain p-2.5">
+      <div className="shrink-0">
         {isExpanded ? (
           <div className="relative flex h-10 items-center justify-center mb-3">
             <Link
@@ -283,29 +294,30 @@ export function Sidebar({
           </div>
         )}
 
-        {/* Navigation List: all menu items with beUI active indicator */}
         <nav className="space-y-1" aria-label={t("mainNavigation")}>
           {visibleNavItems.map(renderNavItem)}
         </nav>
       </div>
 
-      {/* Bottom Section: System Status */}
-      <div className="pt-2.5">
+      <div className="shrink-0 pt-2.5">
         {isExpanded ? (
-          <div className="rounded-xl border border-border/60 bg-surface-subtle/50 p-2.5 shadow-2xs">
-            <div className="flex items-center gap-1.5 text-xs font-medium text-foreground-muted mb-1">
+          <section
+            aria-label={t("systemStatus")}
+            className="overflow-hidden rounded-xl border border-border/70 bg-surface-subtle/40"
+          >
+            <div
+              className="flex items-center gap-2 px-3 py-3"
+              title={`${t("systemStatus")}: ${statusDesc}`}
+            >
               <span
-                className={cn("size-2 rounded-full shrink-0", statusColor)}
+                className={cn("size-1.5 shrink-0 rounded-full", statusColor)}
               />
-              <span>{t("systemStatus")}</span>
+              <span className="text-[11px] font-semibold leading-none text-foreground">
+                {statusTitle}
+              </span>
             </div>
-            <div className="text-xs font-bold text-foreground">
-              {statusTitle}
-            </div>
-            <div className="text-[10px] text-foreground-muted mt-0.5 leading-snug">
-              {statusDesc}
-            </div>
-          </div>
+            <SystemVersions />
+          </section>
         ) : (
           <div
             className="flex flex-col items-center justify-center p-2 rounded-lg border border-border/60 bg-surface-subtle/50 text-center"
@@ -320,7 +332,6 @@ export function Sidebar({
 
   return (
     <>
-      {/* Desktop Fixed Sidebar with Spring-animated width */}
       <motion.aside
         aria-label={t("primaryNavigationSidebar")}
         initial={false}
@@ -332,7 +343,6 @@ export function Sidebar({
         }
         className="relative hidden md:flex flex-col shrink-0 border-r border-border bg-surface select-none will-change-[width] z-20 h-screen sticky top-0 overflow-visible"
       >
-        {/* Subtle border collapse/expand button */}
         <motion.button
           onClick={toggleCollapsed}
           whileTap={reduce ? undefined : { scale: 0.9 }}
@@ -357,7 +367,6 @@ export function Sidebar({
         {sidebarContent}
       </motion.aside>
 
-      {/* Mobile Drawer with Backdrop and Spring Slide-in */}
       <AnimatePresence>
         {mobileOpen && (
           <>

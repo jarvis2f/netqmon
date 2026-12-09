@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import { formatBytes, formatPercent } from "@/lib/formatters";
 import { cn } from "@/lib/utils";
 import { CategoryIcon } from "@/components/icons/category-icon";
@@ -145,7 +145,6 @@ export function CategoryDistribution({
       )}
       aria-label={`Category distribution. ${summary}`}
     >
-      {/* Header */}
       <div className="flex items-center justify-between pb-2 border-b border-border/60 shrink-0">
         <h3 className="text-xs font-semibold tracking-tight text-foreground">
           {displayTitle}
@@ -158,14 +157,12 @@ export function CategoryDistribution({
         </span>
       </div>
 
-      {/* Main Content: Left-Right Layout */}
       <div
         className={cn(
           "flex flex-1 flex-col sm:flex-row items-center mt-3 min-h-0",
           compact ? "gap-3 sm:gap-4" : "gap-5",
         )}
       >
-        {/* Left: Donut Chart Centered */}
         <div className="flex items-center justify-center shrink-0 my-auto">
           <div
             className="relative shrink-0"
@@ -226,7 +223,6 @@ export function CategoryDistribution({
           </div>
         </div>
 
-        {/* Right: Detailed Distribution List */}
         <ol className="flex flex-1 flex-col justify-center space-y-2 w-full min-w-0 my-auto">
           {segments.map((item) => {
             const isCountry = variant === "country";
@@ -276,7 +272,6 @@ export function CategoryDistribution({
                     </span>
                   </div>
                 </div>
-                {/* Progress track */}
                 <div className="h-1 w-full rounded-full bg-surface-subtle overflow-hidden">
                   <div
                     className="h-full rounded-full transition-all duration-300"

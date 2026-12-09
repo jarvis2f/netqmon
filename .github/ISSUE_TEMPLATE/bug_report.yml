@@ -75,3 +75,8 @@ body:
       render: shell
     validations:
       required: false
+  - type: textarea
+    id: baseline
+    attributes:
+      label: Regression range and acceptance case
+      description: Give the last known working version, a sanitized minimal sample and the observable result that would confirm a fix.

@@ -1,4 +1,3 @@
-//! Resolve physical link capacity without trusting virtual bridge/veth speeds.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::IpAddr;
@@ -8,13 +7,13 @@ use crate::config::{MAX_POLICY_CAPACITY_BPS, MIN_POLICY_CAPACITY_BPS};
 use crate::linux::neighbor::{self, BridgeFdbEntry, NeighborEntry};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Capacity {
+pub(crate) struct Capacity {
     pub bps: u64,
     pub source: &'static str,
     pub link_interfaces: Vec<String>,
 }
 
-pub(super) fn effective(interface: &str, configured: Option<u64>) -> Result<Capacity, String> {
+pub(crate) fn effective(interface: &str, configured: Option<u64>) -> Result<Capacity, String> {
     let root = Path::new("/sys/class/net");
     let bridge = root.join(interface).join("bridge").exists();
     let neighbors = if bridge {
@@ -121,9 +120,6 @@ fn detect(
                 .collect::<Result<Vec<_>, _>>()?;
             return combine(links, "bridge_gateway");
         }
-        // A LAN bridge without a routed next hop may still have one physical
-        // attachment. Ignore virtual members; multiple links are ambiguous,
-        // rather than summing speeds or choosing the bridge's synthetic speed.
         let links = members
             .iter()
             .filter_map(|name| detect(root, name, &[], neighbors, fdb, depth + 1).ok())

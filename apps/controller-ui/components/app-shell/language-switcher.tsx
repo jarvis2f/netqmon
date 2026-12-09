@@ -1,15 +1,10 @@
 "use client";
 
-import React, { useTransition } from "react";
-import { useRouter } from "next/navigation";
-import { useLocale, useTranslations } from "next-intl";
+import React from "react";
+import { useLocale, useTranslations } from "use-intl";
 import { Globe } from "lucide-react";
-import {
-  locales,
-  localeLabels,
-  LOCALE_COOKIE,
-  type AppLocale,
-} from "@/i18n/config";
+import { locales, localeLabels, type AppLocale } from "@/i18n/config";
+import { useLocalePreference } from "@/components/locale-provider";
 import { cn } from "@/lib/utils";
 import {
   Select,
@@ -24,30 +19,17 @@ interface LanguageSwitcherProps {
   className?: string;
 }
 
-function setLocalePreference(newLocale: AppLocale) {
-  if (typeof document !== "undefined") {
-    document.cookie = `${LOCALE_COOKIE}=${newLocale};path=/;max-age=31536000;SameSite=Lax`;
-    document.documentElement.lang = newLocale;
-  }
-}
-
 export function LanguageSwitcher({
   variant = "header",
   className,
 }: LanguageSwitcherProps) {
   const currentLocale = useLocale() as AppLocale;
   const t = useTranslations("common.language");
-  const router = useRouter();
-  const [isPending, startTransition] = useTransition();
+  const { setLocale } = useLocalePreference();
 
   const handleLocaleChange = (newLocale: AppLocale) => {
     if (!newLocale || newLocale === currentLocale) return;
-
-    setLocalePreference(newLocale);
-
-    startTransition(() => {
-      router.refresh();
-    });
+    setLocale(newLocale);
   };
 
   if (variant === "select") {
@@ -55,7 +37,6 @@ export function LanguageSwitcher({
       <div className={cn("inline-flex items-center gap-2", className)}>
         <Select
           value={currentLocale}
-          disabled={isPending}
           onValueChange={(val) => handleLocaleChange(val as AppLocale)}
         >
           <SelectTrigger
@@ -93,7 +74,6 @@ export function LanguageSwitcher({
               <button
                 type="button"
                 onClick={() => handleLocaleChange(loc)}
-                disabled={isPending}
                 className={cn(
                   "px-1 py-0.5 rounded transition-colors text-xs font-medium cursor-pointer",
                   currentLocale === loc
@@ -111,12 +91,10 @@ export function LanguageSwitcher({
     );
   }
 
-  // Default "header" variant
   return (
     <div className={cn("relative inline-flex items-center", className)}>
       <Select
         value={currentLocale}
-        disabled={isPending}
         onValueChange={(val) => handleLocaleChange(val as AppLocale)}
       >
         <SelectTrigger

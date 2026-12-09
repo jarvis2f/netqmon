@@ -36,12 +36,18 @@ agent_version() {
 
 service_pid() {
     local pid
-    pid="$(pidof netqmon-agent 2>/dev/null | awk '{print $1; exit}')"
-    if [ -n "$pid" ]; then
-        printf '%s' "$pid"
-        return 0
-    fi
-    pgrep -x netqmon-agent 2>/dev/null | head -n 1
+    for name in netqmon-agent-priority netqmon-agent; do
+        pid="$(pidof "$name" 2>/dev/null | awk '{print $1; exit}')"
+        if [ -n "$pid" ]; then
+            printf '%s' "$pid"
+            return 0
+        fi
+        pid="$(pgrep -x "$name" 2>/dev/null | head -n 1)"
+        if [ -n "$pid" ]; then
+            printf '%s' "$pid"
+            return 0
+        fi
+    done
 }
 
 service_uptime() {
@@ -120,9 +126,68 @@ status_call() {
     printf '}\n'
 }
 
+doctor_append_interface() {
+    [ -n "$1" ] || return 0
+    [ -z "$DOCTOR_INTERFACES" ] || DOCTOR_INTERFACES="${DOCTOR_INTERFACES},"
+    DOCTOR_INTERFACES="${DOCTOR_INTERFACES}$1"
+}
+
+uci_bool_value() {
+    case "$1" in
+        1|true|TRUE|on|ON|yes|YES) printf 'true' ;;
+        0|false|FALSE|off|OFF|no|NO) printf 'false' ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
 doctor_call() {
-    local output rc
-    output="$("$AGENT" doctor 2>&1)"
+    local interface primary_interface interfaces max_flows sample_enabled sample_bool sample_max_packets_per_direction sample_max_bytes_per_packet sample_max_bytes_per_flow output rc
+    interface="br-lan"
+    interfaces=
+    max_flows=65536
+    sample_enabled=1
+    sample_max_packets_per_direction=4
+    sample_max_bytes_per_packet=1024
+    sample_max_bytes_per_flow=4096
+    if command -v config_load >/dev/null 2>&1 && command -v config_get >/dev/null 2>&1; then
+        config_load netqmon 2>/dev/null || true
+        config_get interface main interface "br-lan"
+        if command -v config_list_foreach >/dev/null 2>&1; then
+            DOCTOR_INTERFACES=
+            config_list_foreach main interfaces doctor_append_interface
+            interfaces="$DOCTOR_INTERFACES"
+            unset DOCTOR_INTERFACES
+        fi
+        config_get max_flows main max_flows 65536
+        config_get sample_enabled main sample_enabled 1
+        config_get sample_max_packets_per_direction main sample_max_packets_per_direction 4
+        config_get sample_max_bytes_per_packet main sample_max_bytes_per_packet 1024
+        config_get sample_max_bytes_per_flow main sample_max_bytes_per_flow 4096
+    fi
+    [ -n "$interface" ] || interface="br-lan"
+    if [ -n "$interfaces" ]; then
+        primary_interface="${interfaces%%,*}"
+    else
+        interfaces="$interface"
+        primary_interface="$interface"
+    fi
+    [ -n "$max_flows" ] || max_flows=65536
+    [ -n "$sample_enabled" ] || sample_enabled=1
+    [ -n "$sample_max_packets_per_direction" ] || sample_max_packets_per_direction=4
+    [ -n "$sample_max_bytes_per_packet" ] || sample_max_bytes_per_packet=1024
+    [ -n "$sample_max_bytes_per_flow" ] || sample_max_bytes_per_flow=4096
+    sample_bool="$(uci_bool_value "$sample_enabled")"
+
+    output="$(
+        NETQMON_INTERFACE="$primary_interface" \
+        NETQMON_INTERFACES="$interfaces" \
+        NETQMON_MAX_FLOWS="$max_flows" \
+        NETQMON_SAMPLE_ENABLED="$sample_bool" \
+        NETQMON_SAMPLE_MAX_PACKETS_PER_DIRECTION="$sample_max_packets_per_direction" \
+        NETQMON_SAMPLE_MAX_BYTES_PER_PACKET="$sample_max_bytes_per_packet" \
+        NETQMON_SAMPLE_MAX_BYTES_PER_FLOW="$sample_max_bytes_per_flow" \
+        "$AGENT" doctor 2>&1
+    )"
     rc=$?
     if [ "$rc" -eq 0 ]; then
         output="$(printf '%s\n' "$output" | sed '/^libbpf: Kernel error message: Exclusivity flag on, cannot modify$/d')"

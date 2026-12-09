@@ -1,5 +1,7 @@
 # NetQmon Agent CLI & Configuration Reference
 
+For unprivileged Incus/LXC containers, see [BPF token delegation](bpf-token-containers.md).
+
 `netqmon-agent` is a lightweight network telemetry daemon designed for OpenWrt routers and Linux gateways. Leveraging the kernel **TC eBPF** subsystem, it captures flow metrics, DNS query events, connection lifecycles, and bounded packet samples without modifying or intercepting user payloads, streaming batches reliably to the NetQmon Controller.
 
 ---
@@ -14,7 +16,7 @@ netqmon-agent [OPTIONS] [COMMAND]
 
 | Option | Short | Description | Example |
 | :--- | :---: | :--- | :--- |
-| `--config <PATH>` | `-c` | Path to the TOML configuration file (defaults to `/etc/netqmon/agent.toml`). | `-c /etc/netqmon/custom.toml` |
+| `--config <PATH>` | *(none)* | Path to the TOML configuration file. Falls back to `NETQMON_CONFIG` if unset. | `--config /etc/netqmon/agent.toml` |
 | `--interface <NAME>` | `-i` | Capture network interface name. **Can be specified multiple times** to attach to multiple interfaces (defaults to `br-lan`). | `-i br-lan -i eth1` |
 | `--help` | `-h` | Print help information. | `-h` |
 | `--version` | `-V` | Print current agent version. | `-V` |
@@ -64,6 +66,16 @@ netqmon-agent doctor
 The report also includes policy enforcement eligibility. Client aggregate shaping
 is only reported as supported when the Agent verifies its LAN/WAN path, link
 capacity, qdisc ownership, packet-mark availability, and disabled flow offload.
+The isolated shaping feature probe needs an `ip` implementation and kernel
+that support veth devices; on OpenWrt check `ip-full` and `kmod-veth` if veth
+creation fails. The running Agent must be restarted after installing missing
+probe dependencies, because the probe result is cached for that process.
+When an existing egress root cannot be safely owned, the Agent can instead
+redirect egress through its own IFB shaping queue without replacing that root.
+This requires IFB, matchall and mirred support (`kmod-ifb` and `tc-full` on
+OpenWrt). Existing egress classifiers or unverified TCX programs are treated
+as conflicts. IFB resources are journaled so interrupted changes can be
+recovered; the Agent removes only resources whose ownership it can verify.
 
 ### 2.3 `policies` (Local Policy Status and Recovery)
 
@@ -108,6 +120,35 @@ smaller value is used. `policies status --json` reports capacity, its source and
 the physical link interfaces. Link capacity is distinct from the application's
 configured policy limit and is not an Internet bandwidth measurement.
 
+The client-total backend is available only in Agent builds compiled with
+`--features qos-client-priority` and remains disabled by default. To opt in,
+install the matching optional `netqmon-agent-priority` OpenWrt package and enable
+the setting in LuCI or UCI. The service uses the ordinary Agent if the optional
+binary is missing or its version differs. The page updater upgrades both when
+the optional backend is installed; other update methods must keep them matched. For a
+custom build, set `policy_client_total_enabled = true` in TOML or set
+`NETQMON_POLICY_CLIENT_TOTAL_ENABLED=1`. The backend checks LAN ports, queue ownership,
+capacity, hardware offload and filter order. A failed preflight retains the
+legacy backend when no priority resources remain; an incomplete transaction or
+uncertain ownership can prevent startup. Internet-only client limits are not
+supported in the same snapshot, and enabling this backend does not migrate
+existing legacy rules, saved state or incomplete transactions. Bidirectional
+application-flow correlation still needs validation on the target network;
+incomplete alias coverage is reported as partial. Check the Agent log and
+capability status. Traffic
+switched outside the Agent's hooks cannot be controlled by this backend.
+
+For partial application shaping, temporarily set `log_level = "debug"`. The
+`application shape coverage incomplete` Agent log distinguishes missing
+direction, class, unverified tuples and incomplete alias coverage.
+
+Application blocks apply to identified flows by default. New connections may
+pass some data before identification, avoiding blocks on unrelated applications
+sharing the destination IP and port. To block reconnects before identification,
+explicitly enable `policy_application_endpoint_cache_enabled` in LuCI or TOML,
+or set `NETQMON_POLICY_APPLICATION_ENDPOINT_CACHE_ENABLED=1`; this can also
+block other applications using the same destination IP and port.
+
 One-arm policy enforcement is enabled by default, assuming both directions of
 every enabled address family traverse the Agent. Configure and verify this
 routing externally; the Agent cannot independently verify the upstream return
@@ -126,9 +167,23 @@ For Router application shaping, include both LAN and WAN in `interfaces` so
 the Agent can mark the exact egress tuples in both directions. The capability
 check rejects application shaping when a shaping interface is not observed.
 
-### 2.4 `diagnostics` / `diag` (Runtime Diagnostics & Control)
+For client aggregate shaping, multiple routed WAN interfaces can share one
+upload queue when the Agent verifies that all of them lead to the same Ethernet
+interface. This includes VLAN lower links and OpenWrt PPPoE sessions whose
+active `ubus` interface status and kernel PPPoE session agree on the underlying
+device. The Agent marks traffic for each routed WAN and shapes it once on the
+common queue. The common queue must not also be part of the managed LAN, and
+its capacity and qdisc ownership must be verifiable. `policies status --json`
+reports it as `wan_shaping_interface`. Application upload limits use the
+verified LAN ingress flow tuple before encapsulation; the application mark is
+preserved through forwarding into the common WAN queue. Download application
+limits use the managed LAN egress. A locally redirected proxy flow can bypass
+the WAN queue and is reported as partial when detected. Distinct physical WAN queues still require a
+shared aggregation mechanism and remain unsupported for aggregate shaping.
 
-Connects to the running agent via its local Unix domain socket (default `/run/netqmon/agent.sock`) to inspect performance counters or adjust runtime collection.
+### 2.4 `diagnostics` (Runtime Diagnostics & Control)
+
+Connects to the running agent via its local Unix domain socket (default `/var/run/netqmon-agent.sock`) to inspect performance counters or adjust runtime collection.
 
 ```bash
 # Print a human-readable summary of runtime diagnostics
@@ -150,7 +205,7 @@ netqmon-agent diagnostics --json
 
 ## 3. Configuration File Reference (`agent.toml`)
 
-The default configuration file path is `/etc/netqmon/agent.toml`. Complete options and default values are documented below:
+To load `/etc/netqmon/agent.toml`, pass `--config /etc/netqmon/agent.toml` or set `NETQMON_CONFIG` to that path.
 
 ```toml
 # Network capture interfaces (single string or array)
@@ -172,7 +227,6 @@ batch_interval_ms = 1000      # Interval for uploading telemetry batches to Cont
 max_flows = 65536             # Maximum tracked concurrent flows in BPF map
 
 # Buffering and retry
-retry_buffer_seconds = 60                   # Maximum buffer duration during network disconnection
 telemetry_retry_buffer_bytes = 8388608      # Maximum memory for retry buffer (bytes, default 8MB)
 
 # Idle connection timeouts
@@ -195,7 +249,7 @@ diagnostics_enabled = false
 backend = "auto"              # TC attachment backend: "auto", "tcx", or "netlink"
 tc_priority = 49152           # Classic TC filter priority
 tc_handle = 1313946881        # Classic TC filter handle (0x4e514d01)
-tcx_order = "first"           # TCX link ordering: "first" or "last"
+tcx_order = "last"            # TCX link ordering: "first" or "last" (default: "last")
 ```
 
 ---
@@ -217,7 +271,7 @@ Every configuration option can be overridden via environment variables:
 | `NETQMON_MAX_FLOWS` | `max_flows` | `65536` |
 | `NETQMON_SAMPLE_ENABLED` | `sample_enabled` | `true` |
 | `NETQMON_LOG_LEVEL` | `log_level` | `info` |
-| `NETQMON_SOCKET_PATH` | *(Diagnostics socket)* | `/run/netqmon/agent.sock` |
+| `NETQMON_SOCKET_PATH` | *(Diagnostics socket)* | `/var/run/netqmon-agent.sock` |
 
 ---
 

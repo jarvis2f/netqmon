@@ -10,7 +10,7 @@ use axum::body::Bytes;
 use super::cache::IconCache;
 use super::provider::{RemoteIcon, RemoteIconProvider};
 use super::resolver::application_candidates;
-use super::{CachedIcon, IconCacheConfig, IconService};
+use super::{CachedIcon, IconCacheConfig, IconCacheStats, IconService};
 
 #[derive(Default)]
 struct MockProvider {
@@ -202,4 +202,96 @@ fn repository_xiaohongshu_icon_metadata_keeps_remote_candidate() {
         application_candidates(&application, Some(&organization)),
         vec!["xiaohongshu.com".to_owned()]
     );
+}
+
+#[tokio::test]
+#[ignore = "manual p2a-4 measurement"]
+async fn p2a4_measure_icon_cache() {
+    use std::mem::size_of;
+    eprintln!(
+        "ICON_SIZES config={}B cached_icon={}B stats={}B",
+        size_of::<IconCacheConfig>(),
+        size_of::<CachedIcon>(),
+        size_of::<IconCacheStats>()
+    );
+
+    let provider = Arc::new(MockProvider::default());
+    let payload = Box::leak(vec![0xABu8; 8192].into_boxed_slice());
+    for i in 0..100 {
+        provider.hit(&format!("hit-{i:04}.example"), payload);
+    }
+    for i in 0..1000 {
+        provider.miss(&format!("miss-{i:04}.example"));
+    }
+    let cache = IconCache::new(IconCacheConfig::default());
+    let mut est_heap = 0usize;
+    for i in 0..100 {
+        let host = format!("hit-{i:04}.example");
+        let _ = cache
+            .get_or_fetch("favicon-im", &host, provider.clone())
+            .await;
+        est_heap += ("favicon-im:".len() + host.len())
+            + "image/png".len()
+            + 8192
+            + size_of::<String>() * 2
+            + size_of::<CachedIcon>();
+    }
+    let stats_hits = cache.stats().await;
+    for i in 0..1000 {
+        let host = format!("miss-{i:04}.example");
+        let _ = cache
+            .get_or_fetch("favicon-im", &host, provider.clone())
+            .await;
+        est_heap +=
+            ("favicon-im:".len() + host.len()) + size_of::<String>() + size_of::<CachedIcon>();
+    }
+    let stats_all = cache.stats().await;
+    eprintln!(
+        "ICON_MIXED hits_only=(entries={}, weighted={}B, cap={}B) with_1000_misses=(entries={}, weighted={}B, est_heap={}B, overhead_unweighed={}B)",
+        stats_hits.entry_count,
+        stats_hits.weighted_size_bytes,
+        stats_hits.capacity_bytes,
+        stats_all.entry_count,
+        stats_all.weighted_size_bytes,
+        est_heap,
+        est_heap.saturating_sub(stats_all.weighted_size_bytes as usize)
+    );
+
+    let icon_16k = Box::leak(vec![0xCDu8; 16384].into_boxed_slice());
+    let ws_provider = Arc::new(MockProvider::default());
+    for i in 0..500 {
+        ws_provider.hit(&format!("app-{i:04}.example"), icon_16k);
+    }
+    for cap_mib in [2u64, 4, 8, 16, 32] {
+        let c = IconCache::new(IconCacheConfig {
+            max_bytes: cap_mib * 1024 * 1024,
+            ..IconCacheConfig::default()
+        });
+        let p = Arc::new(MockProvider::default());
+        for i in 0..500 {
+            p.hit(&format!("app-{i:04}.example"), icon_16k);
+        }
+        let mut total_reqs = 0usize;
+        for step in 0..2000usize {
+            let idx = if step % 5 != 0 {
+                (step * 37) % 100
+            } else {
+                100 + ((step * 73) % 400)
+            };
+            let host = format!("app-{idx:04}.example");
+            let _ = c.get_or_fetch("favicon-im", &host, p.clone()).await;
+            total_reqs += 1;
+        }
+        let st = c.stats().await;
+        let misses: usize = (0..500)
+            .map(|i| p.count(&format!("app-{i:04}.example")))
+            .sum();
+        let hits = total_reqs - misses;
+        eprintln!(
+            "ICON_CAP_{cap_mib}MiB reqs={total_reqs} hits={hits} misses={misses} hit_rate={:.2}% entries={} weighted={}B",
+            (hits as f64 / total_reqs as f64) * 100.0,
+            st.entry_count,
+            st.weighted_size_bytes
+        );
+    }
 }

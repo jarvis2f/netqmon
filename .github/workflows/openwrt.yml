@@ -2,6 +2,11 @@ name: OpenWrt Packages
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing version tag to publish packages to
+        required: false
+        type: string
   push:
     tags:
       - 'v*'
@@ -13,10 +18,52 @@ concurrency:
   group: openwrt-packages-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
+
 jobs:
+  detect-changes:
+    name: Check agent and OpenWrt package changes
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') && 'true' || steps.changes.outputs.build }}
+      build_packages: ${{ steps.matrix.outputs.build_packages }}
+      experimental_packages: ${{ steps.matrix.outputs.experimental_packages }}
+    steps:
+      - name: Check out repository and release history
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Validate requested release tag
+        if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+        run: git show-ref --verify --quiet "refs/tags/${RELEASE_TAG}"
+
+      - name: Detect relevant changes since the previous release in this channel
+        id: changes
+        run: python3 scripts/release/detect_openwrt_changes.py
+
+      - name: Render pinned SDK matrix
+        id: matrix
+        run: |
+          python3 scripts/release/gen_openwrt_matrix.py --set blocking --output-key build_packages
+          python3 scripts/release/gen_openwrt_matrix.py --set experimental --output-key experimental_packages
+
+      # Advisory only: a warm archive cache can build while the mirror is down,
+      # and a stale digest is rejected by the build's own sha256 check.
+      - name: Report pinned SDK availability
+        continue-on-error: true
+        run: |
+          python3 scripts/release/verify_openwrt_sdk_matrix.py --remote --summary \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+
   # 1. Official Release Blocking Native Agent Builds
   build-agent-binaries:
     name: Build Agent Binary (${{ matrix.arch }}) [Official]
+    needs: detect-changes
+    if: needs.detect-changes.outputs.build == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -29,14 +76,16 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
 
       - name: Validate release version
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
         shell: bash
         run: |
           set -euo pipefail
           cargo_version="$(awk -F'"' '/^\[workspace.package\]/{in_workspace=1; next} in_workspace && /^version = /{print $2; exit}' Cargo.toml)"
-          release_version="${GITHUB_REF_NAME#v}"
+          release_version="${RELEASE_TAG#v}"
           test "${cargo_version}" = "${release_version}" \
             || { echo "Cargo workspace version ${cargo_version} does not match tag ${release_version}" >&2; exit 1; }
 
@@ -47,14 +96,16 @@ jobs:
         run: |
           docker build \
             --target builder \
+            --build-arg NETQMON_BUILD_PRIORITY_BINARY=1 \
             -f deploy/docker/Dockerfile.agent \
             -t netqmon-agent-builder:${{ matrix.arch }} \
             .
           mkdir -p dist
           id=$(docker create netqmon-agent-builder:${{ matrix.arch }})
           docker cp "$id:/netqmon-agent" "dist/netqmon-agent_${{ matrix.arch }}"
+          docker cp "$id:/netqmon-agent-priority" "dist/netqmon-agent-priority_${{ matrix.arch }}"
           docker rm "$id"
-          chmod 0755 "dist/netqmon-agent_${{ matrix.arch }}"
+          chmod 0755 dist/netqmon-agent*_${{ matrix.arch }}
           file "dist/netqmon-agent_${{ matrix.arch }}"
 
       - name: Smoke test agent version
@@ -63,28 +114,33 @@ jobs:
           set -euo pipefail
           expected="$(awk -F'"' '/^\[workspace.package\]/{in_workspace=1; next} in_workspace && /^version = /{print $2; exit}' Cargo.toml)"
           test "$("dist/netqmon-agent_${{ matrix.arch }}" --version)" = "netqmon-agent ${expected}"
+          test "$("dist/netqmon-agent-priority_${{ matrix.arch }}" --version)" = "netqmon-agent ${expected}"
 
       - name: Upload agent binary artifact
         uses: actions/upload-artifact@v4
         with:
           name: agent-binaries-${{ matrix.arch }}
-          path: dist/netqmon-agent_${{ matrix.arch }}
+          path: dist/netqmon-agent*_${{ matrix.arch }}
 
   # 2. Official Cross-Compilation for armv7hf (Release Blocking)
   build-agent-armv7hf:
     name: Build Agent Binary (armv7hf) [Official]
+    needs: detect-changes
+    if: needs.detect-changes.outputs.build == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
 
       - name: Validate release version
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
         shell: bash
         run: |
           set -euo pipefail
           cargo_version="$(awk -F'"' '/^\[workspace.package\]/{in_workspace=1; next} in_workspace && /^version = /{print $2; exit}' Cargo.toml)"
-          release_version="${GITHUB_REF_NAME#v}"
+          release_version="${RELEASE_TAG#v}"
           test "${cargo_version}" = "${release_version}" \
             || { echo "Cargo workspace version ${cargo_version} does not match tag ${release_version}" >&2; exit 1; }
 
@@ -101,7 +157,9 @@ jobs:
           cross build --release --package netqmon-agent --target armv7-unknown-linux-musleabihf
           mkdir -p dist
           cp target/armv7-unknown-linux-musleabihf/release/netqmon-agent dist/netqmon-agent_armv7hf
-          chmod 0755 dist/netqmon-agent_armv7hf
+          cross build --release --package netqmon-agent --features qos-client-priority --target armv7-unknown-linux-musleabihf
+          cp target/armv7-unknown-linux-musleabihf/release/netqmon-agent dist/netqmon-agent-priority_armv7hf
+          chmod 0755 dist/netqmon-agent*_armv7hf
 
       - name: Smoke test binary metadata
         run: |
@@ -111,32 +169,37 @@ jobs:
 
       - name: Smoke test execution via QEMU user
         run: |
-          sudo apt-get update && sudo apt-get install -y qemu-user-static
+          sudo apt-get update && sudo apt-get install -y qemu-user
           expected="$(awk -F'"' '/^\[workspace.package\]/{in_workspace=1; next} in_workspace && /^version = /{print $2; exit}' Cargo.toml)"
-          test "$(qemu-arm-static dist/netqmon-agent_armv7hf --version)" = "netqmon-agent ${expected}"
+          test "$(qemu-arm dist/netqmon-agent_armv7hf --version)" = "netqmon-agent ${expected}"
+          test "$(qemu-arm dist/netqmon-agent-priority_armv7hf --version)" = "netqmon-agent ${expected}"
 
       - name: Upload agent binary artifact
         uses: actions/upload-artifact@v4
         with:
           name: agent-binaries-armv7hf
-          path: dist/netqmon-agent_armv7hf
+          path: dist/netqmon-agent*_armv7hf
 
   # 3. Candidate Official Cross-Compilation for RISC-V64 (Non-blocking)
   build-agent-riscv64:
     name: Build Agent Binary (riscv64) [Candidate Official]
+    needs: detect-changes
+    if: needs.detect-changes.outputs.build == 'true'
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
 
       - name: Validate release version
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
         shell: bash
         run: |
           set -euo pipefail
           cargo_version="$(awk -F'"' '/^\[workspace.package\]/{in_workspace=1; next} in_workspace && /^version = /{print $2; exit}' Cargo.toml)"
-          release_version="${GITHUB_REF_NAME#v}"
+          release_version="${RELEASE_TAG#v}"
           test "${cargo_version}" = "${release_version}" \
             || { echo "Cargo workspace version ${cargo_version} does not match tag ${release_version}" >&2; exit 1; }
 
@@ -153,7 +216,9 @@ jobs:
           RUSTFLAGS="-C target-feature=+crt-static" cross build --release --package netqmon-agent --target riscv64gc-unknown-linux-musl
           mkdir -p dist
           cp target/riscv64gc-unknown-linux-musl/release/netqmon-agent dist/netqmon-agent_riscv64
-          chmod 0755 dist/netqmon-agent_riscv64
+          RUSTFLAGS="-C target-feature=+crt-static" cross build --release --package netqmon-agent --features qos-client-priority --target riscv64gc-unknown-linux-musl
+          cp target/riscv64gc-unknown-linux-musl/release/netqmon-agent dist/netqmon-agent-priority_riscv64
+          chmod 0755 dist/netqmon-agent*_riscv64
 
       - name: Verify riscv64 artifact
         run: |
@@ -166,32 +231,37 @@ jobs:
           readelf -h dist/netqmon-agent_riscv64 | grep -q "RISC-V"
 
           # Smoke test execution via QEMU user
-          sudo apt-get update && sudo apt-get install -y qemu-user-static
+          sudo apt-get update && sudo apt-get install -y qemu-user
           expected="$(awk -F'"' '/^\[workspace.package\]/{in_workspace=1; next} in_workspace && /^version = /{print $2; exit}' Cargo.toml)"
-          test "$(qemu-riscv64-static dist/netqmon-agent_riscv64 --version)" = "netqmon-agent ${expected}"
+          test "$(qemu-riscv64 dist/netqmon-agent_riscv64 --version)" = "netqmon-agent ${expected}"
+          test "$(qemu-riscv64 dist/netqmon-agent-priority_riscv64 --version)" = "netqmon-agent ${expected}"
 
       - name: Upload agent binary artifact
         uses: actions/upload-artifact@v4
         with:
           name: agent-binaries-riscv64
-          path: dist/netqmon-agent_riscv64
+          path: dist/netqmon-agent*_riscv64
 
   # 3b. Experimental: MIPSEL (MIPS32r2 little-endian, soft-float)
   build-agent-mipsel:
     name: Build Agent [mipsel-unknown-linux-musl] (Experimental)
+    needs: detect-changes
+    if: needs.detect-changes.outputs.build == 'true'
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
 
       - name: Validate release version
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
         shell: bash
         run: |
           set -euo pipefail
           cargo_version="$(awk -F'"' '/^\[workspace.package\]/{in_workspace=1; next} in_workspace && /^version = /{print $2; exit}' Cargo.toml)"
-          release_version="${GITHUB_REF_NAME#v}"
+          release_version="${RELEASE_TAG#v}"
           test "${cargo_version}" = "${release_version}" \
             || { echo "Cargo workspace version ${cargo_version} does not match tag ${release_version}" >&2; exit 1; }
 
@@ -208,7 +278,9 @@ jobs:
           RUSTFLAGS="-C target-feature=+crt-static" cross build --release --package netqmon-agent --target mipsel-unknown-linux-musl
           mkdir -p dist
           cp target/mipsel-unknown-linux-musl/release/netqmon-agent dist/netqmon-agent_mipsel32r2
-          chmod 0755 dist/netqmon-agent_mipsel32r2
+          RUSTFLAGS="-C target-feature=+crt-static" cross build --release --package netqmon-agent --features qos-client-priority --target mipsel-unknown-linux-musl
+          cp target/mipsel-unknown-linux-musl/release/netqmon-agent dist/netqmon-agent-priority_mipsel32r2
+          chmod 0755 dist/netqmon-agent*_mipsel32r2
 
       - name: Verify mipsel artifact
         run: |
@@ -217,137 +289,45 @@ jobs:
           readelf -A dist/netqmon-agent_mipsel32r2
           readelf -d dist/netqmon-agent_mipsel32r2 || true
 
-          # Check static linkage and architecture
-          file dist/netqmon-agent_mipsel32r2 | grep -q "statically linked"
+          # Check static linkage and architecture. mipsel links as static-pie,
+          # so prove it has no dynamic loader (INTERP) and no shared-library
+          # dependencies (NEEDED) instead of matching `file` wording.
+          file dist/netqmon-agent_mipsel32r2
+          ! readelf -l dist/netqmon-agent_mipsel32r2 | grep -q INTERP
+          ! readelf -d dist/netqmon-agent_mipsel32r2 | grep -q NEEDED
           readelf -h dist/netqmon-agent_mipsel32r2 | grep -q "MIPS"
           readelf -A dist/netqmon-agent_mipsel32r2 | grep -i "soft float"
 
           # Smoke test execution via QEMU user
-          sudo apt-get update && sudo apt-get install -y qemu-user-static
+          sudo apt-get update && sudo apt-get install -y qemu-user
           expected="$(awk -F'"' '/^\[workspace.package\]/{in_workspace=1; next} in_workspace && /^version = /{print $2; exit}' Cargo.toml)"
-          test "$(qemu-mipsel-static dist/netqmon-agent_mipsel32r2 --version)" = "netqmon-agent ${expected}"
+          test "$(qemu-mipsel dist/netqmon-agent_mipsel32r2 --version)" = "netqmon-agent ${expected}"
+          test "$(qemu-mipsel dist/netqmon-agent-priority_mipsel32r2 --version)" = "netqmon-agent ${expected}"
 
       - name: Upload agent binary artifact
         uses: actions/upload-artifact@v4
         with:
           name: agent-binaries-mipsel32r2
-          path: dist/netqmon-agent_mipsel32r2
+          path: dist/netqmon-agent*_mipsel32r2
 
   # 4. Official OpenWrt Packages (Blocking: x86_64, aarch64, and armv7hf)
   job_build:
-    name: Build OpenWrt Package [${{ matrix.platform }}-${{ matrix.ver }}]
-    needs: [build-agent-binaries, build-agent-armv7hf]
+    name: Build OpenWrt Package [${{ matrix.platform }}-${{ matrix.format }}]
+    needs: [detect-changes, build-agent-binaries, build-agent-armv7hf]
+    if: needs.detect-changes.outputs.build == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: write
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          # --- 24.10.2 (ipk) ---
-          - platform: x86_64
-            sdk_ver: 24.10.2
-            ver: "ipk"
-            arch: x86_64
-          - platform: aarch64_generic
-            sdk_ver: 24.10.2
-            ver: "ipk"
-            arch: aarch64
-          - platform: aarch64_cortex-a53
-            sdk_ver: 24.10.2
-            ver: "ipk"
-            arch: aarch64
-          - platform: aarch64_cortex-a72
-            sdk_ver: 24.10.2
-            ver: "ipk"
-            arch: aarch64
-          - platform: aarch64_cortex-a76
-            sdk_ver: 24.10.2
-            ver: "ipk"
-            arch: aarch64
-          - platform: arm_cortex-a7_vfpv4
-            sdk_ver: 24.10.2
-            ver: "ipk"
-            arch: armv7hf
-          - platform: arm_cortex-a7_neon-vfpv4
-            sdk_ver: 24.10.2
-            ver: "ipk"
-            arch: armv7hf
-          - platform: arm_cortex-a9_neon
-            sdk_ver: 24.10.2
-            ver: "ipk"
-            arch: armv7hf
-          - platform: arm_cortex-a9_vfpv3-d16
-            sdk_ver: 24.10.2
-            ver: "ipk"
-            arch: armv7hf
-          - platform: arm_cortex-a15_neon-vfpv4
-            sdk_ver: 24.10.2
-            ver: "ipk"
-            arch: armv7hf
-          - platform: arm_cortex-a5_vfpv4
-            sdk_ver: 24.10.2
-            ver: "ipk"
-            arch: armv7hf
-          - platform: arm_cortex-a8_vfpv3
-            sdk_ver: 24.10.2
-            ver: "ipk"
-            arch: armv7hf
-
-          # --- snapshots (apk) ---
-          - platform: x86_64
-            sdk_ver: snapshots
-            ver: "apk"
-            arch: x86_64
-          - platform: aarch64_generic
-            sdk_ver: snapshots
-            ver: "apk"
-            arch: aarch64
-          - platform: aarch64_cortex-a53
-            sdk_ver: snapshots
-            ver: "apk"
-            arch: aarch64
-          - platform: aarch64_cortex-a72
-            sdk_ver: snapshots
-            ver: "apk"
-            arch: aarch64
-          - platform: aarch64_cortex-a76
-            sdk_ver: snapshots
-            ver: "apk"
-            arch: aarch64
-          - platform: arm_cortex-a7_vfpv4
-            sdk_ver: snapshots
-            ver: "apk"
-            arch: armv7hf
-          - platform: arm_cortex-a7_neon-vfpv4
-            sdk_ver: snapshots
-            ver: "apk"
-            arch: armv7hf
-          - platform: arm_cortex-a9_neon
-            sdk_ver: snapshots
-            ver: "apk"
-            arch: armv7hf
-          - platform: arm_cortex-a9_vfpv3-d16
-            sdk_ver: snapshots
-            ver: "apk"
-            arch: armv7hf
-          - platform: arm_cortex-a15_neon-vfpv4
-            sdk_ver: snapshots
-            ver: "apk"
-            arch: armv7hf
-          - platform: arm_cortex-a5_vfpv4
-            sdk_ver: snapshots
-            ver: "apk"
-            arch: armv7hf
-          - platform: arm_cortex-a8_vfpv3
-            sdk_ver: snapshots
-            ver: "apk"
-            arch: armv7hf
+      matrix: ${{ fromJSON(needs.detect-changes.outputs.build_packages) }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.release_tag || github.ref }}
           fetch-depth: 0
 
       - name: Download agent binary
@@ -362,59 +342,32 @@ jobs:
           mkdir -p packaging/openwrt/bin
           cp -r packaging/openwrt/netqmon/bin/* packaging/openwrt/bin/
           echo "CONFIG_PACKAGE_netqmon-agent=m" > .config
+          echo "CONFIG_PACKAGE_netqmon-agent-priority=m" >> .config
           echo "CONFIG_PACKAGE_luci-app-netqmon=m" >> .config
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            version="${GITHUB_REF_NAME#v}"
-            cargo_version="$(awk -F'"' '/^\[workspace.package\]/{in_workspace=1; next} in_workspace && /^version = /{print $2; exit}' Cargo.toml)"
-            test "${version}" = "${cargo_version}"
-            package_version="${version}"
-            if [ "${{ matrix.ver }}" = "apk" ] && [[ "${version}" == *-* ]]; then
-              # apk accepts a numeric release version with an optional commit hash suffix.
-              # Keep IPK metadata identical to the Cargo/tag version, but make prereleases
-              # valid APK versions that sort before the corresponding final release.
-              package_version="${version%%-*}~${GITHUB_SHA}"
-            fi
-            sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=${package_version}/" packaging/openwrt/netqmon/Makefile
-            sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=${package_version}/" packaging/openwrt/luci-app-netqmon/Makefile
+          version="$(awk -F'"' '/^\[workspace.package\]/{in_workspace=1; next} in_workspace && /^version = /{print $2; exit}' Cargo.toml)"
+          if [ -n "${RELEASE_TAG}" ]; then
+            test "${RELEASE_TAG#v}" = "${version}"
           fi
+          package_version="${version}"
+          if [ "${{ matrix.format }}" = "apk" ] && [[ "${version}" == *-* ]]; then
+            # APK prerelease numbers must sort by release, not by Git hash.
+            package_version="$(python3 scripts/release/openwrt_apk_version.py "$version")"
+          fi
+          sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=${package_version}/" packaging/openwrt/netqmon/Makefile
+          sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=${package_version}/" packaging/openwrt/luci-app-netqmon/Makefile
 
-      - name: Build with OpenWrt SDK
-        if: matrix.sdk_ver != 'snapshots'
-        uses: openwrt/gh-action-sdk@main
-        env:
-          ARCH: ${{ matrix.sdk_ver == 'snapshots' && matrix.platform || format('{0}-{1}', matrix.platform, matrix.sdk_ver) }}
-          FEED_DIR: ${{ github.workspace }}/packaging/openwrt
-          PACKAGES: netqmon luci-app-netqmon
-          NO_SHFMT_CHECK: "1"
-          NO_REFRESH_CHECK: "1"
-          V: s
-
-      - name: Build with OpenWrt snapshot SDK (attempt 1)
-        if: matrix.sdk_ver == 'snapshots'
-        id: build_snapshot_sdk
-        continue-on-error: true
-        uses: openwrt/gh-action-sdk@main
-        env:
-          ARCH: ${{ matrix.platform }}
-          FEED_DIR: ${{ github.workspace }}/packaging/openwrt
-          PACKAGES: netqmon luci-app-netqmon
-          NO_SHFMT_CHECK: "1"
-          NO_REFRESH_CHECK: "1"
-          V: s
-
-      - name: Retry OpenWrt snapshot SDK after a rolling snapshot update
-        if: matrix.sdk_ver == 'snapshots' && steps.build_snapshot_sdk.outcome == 'failure'
-        uses: openwrt/gh-action-sdk@main
-        env:
-          ARCH: ${{ matrix.platform }}
-          FEED_DIR: ${{ github.workspace }}/packaging/openwrt
-          PACKAGES: netqmon luci-app-netqmon
-          NO_SHFMT_CHECK: "1"
-          NO_REFRESH_CHECK: "1"
-          V: s
+      - name: Build pinned OpenWrt packages
+        uses: ./.github/actions/openwrt-package-build
+        with:
+          sdk-version: ${{ matrix.sdk_version }}
+          target: ${{ matrix.target }}
+          subtarget: ${{ matrix.subtarget }}
+          archive: ${{ matrix.archive }}
+          sha256: ${{ matrix.sha256 }}
+          format: ${{ matrix.format }}
+          sdk-base-url: ${{ vars.OPENWRT_SDK_BASE_URL }}
 
       - name: Process and Rename Artifacts
-        id: compile
         run: |
           mkdir -p ${{ github.workspace }}/upload
 
@@ -451,69 +404,29 @@ jobs:
       - name: Upload OpenWrt artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: openwrt-${{ matrix.platform }}-${{ matrix.ver }}
+          name: openwrt-${{ matrix.platform }}-${{ matrix.format }}
           path: upload/
+
 
   # 5. Experimental OpenWrt Packages (Non-blocking: RISC-V64 & MIPSEL)
   job_build_experimental:
-    name: Build OpenWrt Package [${{ matrix.platform }}-${{ matrix.ver }}] [${{ matrix.status }}]
-    needs: [build-agent-riscv64, build-agent-mipsel]
+    name: Build OpenWrt Package [${{ matrix.platform }}-${{ matrix.format }}] [Experimental]
+    needs: [detect-changes, build-agent-riscv64, build-agent-mipsel]
+    if: needs.detect-changes.outputs.build == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: write
     continue-on-error: true
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          # --- 24.10.2 (ipk) ---
-          - platform: riscv64_riscv64
-            sdk_ver: 24.10.2
-            ver: "ipk"
-            arch: riscv64
-            status: "Candidate Official"
-          - platform: mipsel_24kc
-            sdk_ver: 24.10.2
-            ver: "ipk"
-            arch: mipsel32r2
-            status: "Experimental"
-          - platform: mipsel_74kc
-            sdk_ver: 24.10.2
-            ver: "ipk"
-            arch: mipsel32r2
-            status: "Experimental"
-          - platform: mipsel_24kc_24kf
-            sdk_ver: 24.10.2
-            ver: "ipk"
-            arch: mipsel32r2
-            status: "Compatibility Test"
-
-          # --- snapshots (apk) ---
-          - platform: riscv64_riscv64
-            sdk_ver: snapshots
-            ver: "apk"
-            arch: riscv64
-            status: "Candidate Official"
-          - platform: mipsel_24kc
-            sdk_ver: snapshots
-            ver: "apk"
-            arch: mipsel32r2
-            status: "Experimental"
-          - platform: mipsel_74kc
-            sdk_ver: snapshots
-            ver: "apk"
-            arch: mipsel32r2
-            status: "Experimental"
-          - platform: mipsel_24kc_24kf
-            sdk_ver: snapshots
-            ver: "apk"
-            arch: mipsel32r2
-            status: "Compatibility Test"
+      matrix: ${{ fromJSON(needs.detect-changes.outputs.experimental_packages) }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.release_tag || github.ref }}
           fetch-depth: 0
 
       - name: Download agent binary
@@ -528,59 +441,32 @@ jobs:
           mkdir -p packaging/openwrt/bin
           cp -r packaging/openwrt/netqmon/bin/* packaging/openwrt/bin/
           echo "CONFIG_PACKAGE_netqmon-agent=m" > .config
+          echo "CONFIG_PACKAGE_netqmon-agent-priority=m" >> .config
           echo "CONFIG_PACKAGE_luci-app-netqmon=m" >> .config
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            version="${GITHUB_REF_NAME#v}"
-            cargo_version="$(awk -F'"' '/^\[workspace.package\]/{in_workspace=1; next} in_workspace && /^version = /{print $2; exit}' Cargo.toml)"
-            test "${version}" = "${cargo_version}"
-            package_version="${version}"
-            if [ "${{ matrix.ver }}" = "apk" ] && [[ "${version}" == *-* ]]; then
-              # apk accepts a numeric release version with an optional commit hash suffix.
-              # Keep IPK metadata identical to the Cargo/tag version, but make prereleases
-              # valid APK versions that sort before the corresponding final release.
-              package_version="${version%%-*}~${GITHUB_SHA}"
-            fi
-            sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=${package_version}/" packaging/openwrt/netqmon/Makefile
-            sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=${package_version}/" packaging/openwrt/luci-app-netqmon/Makefile
+          version="$(awk -F'"' '/^\[workspace.package\]/{in_workspace=1; next} in_workspace && /^version = /{print $2; exit}' Cargo.toml)"
+          if [ -n "${RELEASE_TAG}" ]; then
+            test "${RELEASE_TAG#v}" = "${version}"
           fi
+          package_version="${version}"
+          if [ "${{ matrix.format }}" = "apk" ] && [[ "${version}" == *-* ]]; then
+            # APK prerelease numbers must sort by release, not by Git hash.
+            package_version="$(python3 scripts/release/openwrt_apk_version.py "$version")"
+          fi
+          sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=${package_version}/" packaging/openwrt/netqmon/Makefile
+          sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=${package_version}/" packaging/openwrt/luci-app-netqmon/Makefile
 
-      - name: Build with OpenWrt SDK
-        if: matrix.sdk_ver != 'snapshots'
-        uses: openwrt/gh-action-sdk@main
-        env:
-          ARCH: ${{ matrix.sdk_ver == 'snapshots' && matrix.platform || format('{0}-{1}', matrix.platform, matrix.sdk_ver) }}
-          FEED_DIR: ${{ github.workspace }}/packaging/openwrt
-          PACKAGES: netqmon luci-app-netqmon
-          NO_SHFMT_CHECK: "1"
-          NO_REFRESH_CHECK: "1"
-          V: s
-
-      - name: Build with OpenWrt snapshot SDK (attempt 1)
-        if: matrix.sdk_ver == 'snapshots'
-        id: build_snapshot_sdk
-        continue-on-error: true
-        uses: openwrt/gh-action-sdk@main
-        env:
-          ARCH: ${{ matrix.platform }}
-          FEED_DIR: ${{ github.workspace }}/packaging/openwrt
-          PACKAGES: netqmon luci-app-netqmon
-          NO_SHFMT_CHECK: "1"
-          NO_REFRESH_CHECK: "1"
-          V: s
-
-      - name: Retry OpenWrt snapshot SDK after a rolling snapshot update
-        if: matrix.sdk_ver == 'snapshots' && steps.build_snapshot_sdk.outcome == 'failure'
-        uses: openwrt/gh-action-sdk@main
-        env:
-          ARCH: ${{ matrix.platform }}
-          FEED_DIR: ${{ github.workspace }}/packaging/openwrt
-          PACKAGES: netqmon luci-app-netqmon
-          NO_SHFMT_CHECK: "1"
-          NO_REFRESH_CHECK: "1"
-          V: s
+      - name: Build pinned OpenWrt packages
+        uses: ./.github/actions/openwrt-package-build
+        with:
+          sdk-version: ${{ matrix.sdk_version }}
+          target: ${{ matrix.target }}
+          subtarget: ${{ matrix.subtarget }}
+          archive: ${{ matrix.archive }}
+          sha256: ${{ matrix.sha256 }}
+          format: ${{ matrix.format }}
+          sdk-base-url: ${{ vars.OPENWRT_SDK_BASE_URL }}
 
       - name: Process and Rename Artifacts
-        id: compile
         run: |
           mkdir -p ${{ github.workspace }}/upload
 
@@ -617,20 +503,22 @@ jobs:
       - name: Upload OpenWrt artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: openwrt-${{ matrix.platform }}-${{ matrix.ver }}
+          name: openwrt-${{ matrix.platform }}-${{ matrix.format }}
           path: upload/
 
 
   publish-release-assets:
     name: Publish OpenWrt packages and manifest
-    needs: [job_build, job_build_experimental]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [detect-changes, job_build, job_build_experimental]
+    if: needs.detect-changes.outputs.build == 'true' && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
 
       - name: Download package artifacts
         uses: actions/download-artifact@v4
@@ -652,7 +540,8 @@ jobs:
             fi
           done < <(find "$package_root" -type f \( -name '*.ipk' -o -name '*.apk' \) -print0 | sort -z)
 
-          version="${GITHUB_REF_NAME#v}"
+          release_tag="${RELEASE_TAG}"
+          version="${release_tag#v}"
           if [[ "$version" == *-* ]]; then
             channel=beta
           else
@@ -660,7 +549,7 @@ jobs:
           fi
           python3 scripts/release/generate_openwrt_manifest.py \
             --repository "$GITHUB_REPOSITORY" \
-            --release "$channel:$GITHUB_REF_NAME:$package_root" \
+            --release "$channel:$release_tag:$package_root" \
             --output "$release_assets/openwrt-agent-manifest.json"
 
       - name: Publish packages and manifest to GitHub Release
@@ -668,5 +557,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
           files: ${{ runner.temp }}/openwrt-release-assets/*

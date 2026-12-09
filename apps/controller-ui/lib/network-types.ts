@@ -50,6 +50,7 @@ export interface SelfHostApplication {
 export interface DeviceIdentity {
   vendor: string | null;
   device_type: string | null;
+  device_type_override?: string | null;
   os_family: string | null;
   model: string | null;
   confidence: "unknown" | "low" | "medium" | "high" | (string & {});
@@ -353,6 +354,7 @@ export interface PolicyCapabilities {
   reason: string;
   client_block: string;
   client_limit: string;
+  client_total_limit?: string;
   application_block: string;
   application_limit: string;
 }
@@ -528,4 +530,23 @@ export interface SamplingDiagnostics {
   traffic_ratio: number | null;
   theoretical_max_kbps: number;
   impact: "Low" | "Moderate" | "High" | null;
+}
+
+export interface RecognitionReportingStatus {
+  enabled: boolean;
+  last_attempt_at: number;
+  last_success_at: number;
+  last_result: "never" | "sent" | "empty" | "error" | "disabled";
+  last_error: string | null;
+  last_window_start: number;
+  last_window_end: number;
+  next_run_at: number;
+  running: boolean;
+  reported_domains: number;
+  reported_ndpi: number;
+}
+
+export interface RecognitionReportRunResponse {
+  status: "running" | "completed";
+  report_id?: string;
 }

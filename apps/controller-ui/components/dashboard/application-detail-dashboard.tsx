@@ -1,8 +1,7 @@
 "use client";
 
-import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
+import { Link, useRouter } from "@/lib/navigation";
 import {
   ArrowDown,
   ArrowLeft,
@@ -12,7 +11,7 @@ import {
   Users,
   ExternalLink,
 } from "lucide-react";
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
 import { ClientDeviceIcon } from "@/components/icons/client-device-icon";
 import { DataTable, type ColumnDef } from "@/components/data/data-table";

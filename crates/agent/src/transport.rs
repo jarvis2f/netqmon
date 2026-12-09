@@ -1,12 +1,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::{Read as _, Write as _};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs as _};
+use std::io::Write as _;
+use std::net::{SocketAddr, ToSocketAddrs as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use portable_atomic::AtomicU64;
 use std::thread::{self, JoinHandle};
@@ -28,17 +28,18 @@ pub(super) const DEFAULT_CREDENTIAL_PATH: &str = "/etc/netqmon/credentials.toml"
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_ENROLL_RETRY_DELAY: Duration = Duration::from_secs(30);
 const COMPRESSION_THRESHOLD_BYTES: usize = 1_024;
 
 pub(super) struct TelemetryQueue {
     buffer: Option<Arc<TelemetryBuffer>>,
+    shutdown: Arc<AtomicBool>,
     stats: Arc<TransportStats>,
     worker: Option<JoinHandle<()>>,
     policy_credentials: watch::Receiver<Option<Credentials>>,
 }
 
-/// Cumulative transport-level statistics shared between producer and sender.
 #[derive(Debug, Default)]
 pub(crate) struct TransportStats {
     pub sent_batches: AtomicU64,
@@ -119,6 +120,12 @@ struct TelemetryBuffer {
     stats: Arc<TransportStats>,
 }
 
+enum PopBatch {
+    Batch(TelemetryBatch),
+    Timeout,
+    Closed,
+}
+
 impl TelemetryBuffer {
     fn new(capacity_bytes: usize, stats: Arc<TransportStats>) -> Self {
         Self {
@@ -160,21 +167,27 @@ impl TelemetryBuffer {
         self.available.notify_one();
     }
 
-    fn pop_timeout(&self, timeout: Duration) -> Option<TelemetryBatch> {
-        let state = self.state.lock().ok()?;
-        let (mut state, _) = self
-            .available
-            .wait_timeout_while(state, timeout, |state| {
-                state.batches.is_empty() && !state.closed
-            })
-            .ok()?;
-        let queued = state.batches.pop_front()?;
+    fn pop_timeout(&self, timeout: Duration) -> PopBatch {
+        let Ok(state) = self.state.lock() else {
+            return PopBatch::Closed;
+        };
+        let Ok((mut state, _)) = self.available.wait_timeout_while(state, timeout, |state| {
+            state.batches.is_empty() && !state.closed
+        }) else {
+            return PopBatch::Closed;
+        };
+        if state.closed {
+            return PopBatch::Closed;
+        }
+        let Some(queued) = state.batches.pop_front() else {
+            return PopBatch::Timeout;
+        };
         state.bytes = state.bytes.saturating_sub(queued.encoded_bytes);
         self.stats.update_queue(
             state.batches.len() as u64,
             u64::try_from(state.bytes).unwrap_or(u64::MAX),
         );
-        Some(queued.batch)
+        PopBatch::Batch(queued.batch)
     }
 
     fn close(&self) {
@@ -193,6 +206,7 @@ impl TelemetryQueue {
             Arc::clone(&stats),
         ));
         let worker_buffer = Arc::clone(&buffer);
+        let worker_shutdown = Arc::clone(&shutdown);
         let worker_stats = Arc::clone(&stats);
         let (credentials_tx, policy_credentials) = watch::channel(None);
         let settings = SenderSettings {
@@ -208,7 +222,7 @@ impl TelemetryQueue {
                 sender_loop(
                     settings,
                     worker_buffer,
-                    shutdown,
+                    worker_shutdown,
                     worker_stats,
                     credentials_tx,
                 );
@@ -216,6 +230,7 @@ impl TelemetryQueue {
             .expect("telemetry sender thread must start");
         Self {
             buffer: Some(buffer),
+            shutdown,
             stats,
             worker: Some(worker),
             policy_credentials,
@@ -242,6 +257,7 @@ impl TelemetryQueue {
     }
 
     pub(super) fn stop(mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
         if let Some(buffer) = self.buffer.take() {
             buffer.close();
         }
@@ -302,10 +318,14 @@ fn sender_loop(
     let mut probe_results = Vec::<ProbeResult>::new();
     let mut enroll_retry_delay = RETRY_DELAY;
     loop {
-        let mut batch = match buffer.pop_timeout(RETRY_DELAY) {
-            Some(batch) => batch,
-            None if shutdown.load(Ordering::Relaxed) => break,
-            None => continue,
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut batch = match buffer.pop_timeout(SHUTDOWN_POLL_INTERVAL) {
+            PopBatch::Batch(batch) => batch,
+            PopBatch::Closed => break,
+            PopBatch::Timeout if shutdown.load(Ordering::Relaxed) => break,
+            PopBatch::Timeout => continue,
         };
         sequence = sequence.saturating_add(1);
         batch.boot_id.clone_from(&settings.boot_id);
@@ -319,8 +339,11 @@ fn sender_loop(
         });
 
         loop {
+            if shutdown.load(Ordering::Relaxed) {
+                return;
+            }
             if credentials.is_none() {
-                match enroll(&settings) {
+                match enroll(&settings, &shutdown) {
                     Ok(enrolled) => {
                         if let Err(error) = save_credentials(&settings.credential_path, &enrolled) {
                             eprintln!("telemetry credentials could not be persisted: {error:#}");
@@ -330,6 +353,9 @@ fn sender_loop(
                         enroll_retry_delay = RETRY_DELAY;
                     }
                     Err(error) => {
+                        if shutdown.load(Ordering::Relaxed) {
+                            return;
+                        }
                         eprintln!("agent enrollment failed: {error:#}");
                         let delay = if settings.enrollment_token.is_empty() {
                             MAX_ENROLL_RETRY_DELAY
@@ -346,12 +372,20 @@ fn sender_loop(
                     }
                 }
             }
+            if shutdown.load(Ordering::Relaxed) {
+                return;
+            }
             let credential = credentials.as_ref().expect("credentials initialized");
             batch.gateway_id.clone_from(&credential.gateway_id);
-            match send_batch(&settings.controller_url, credential, &batch) {
+            match send_batch(&settings.controller_url, credential, &batch, &shutdown) {
                 Ok(requests) => {
                     stats.record_sent(batch_flow_count, batch_byte_count);
-                    probe_results.extend(requests.iter().map(crate::probe::execute));
+                    for request in &requests {
+                        if shutdown.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        probe_results.push(crate::probe::execute_with_shutdown(request, &shutdown));
+                    }
                     break;
                 }
                 Err(SendError::Unauthorized) => {
@@ -361,6 +395,9 @@ fn sender_loop(
                     enroll_retry_delay = RETRY_DELAY;
                 }
                 Err(SendError::Other(error)) => {
+                    if shutdown.load(Ordering::Relaxed) {
+                        return;
+                    }
                     eprintln!("telemetry upload failed: {error:#}");
                 }
             }
@@ -385,7 +422,7 @@ fn should_stop(shutdown: &AtomicBool, delay: Duration) -> bool {
     shutdown.load(Ordering::Relaxed)
 }
 
-fn enroll(settings: &SenderSettings) -> Result<Credentials> {
+fn enroll(settings: &SenderSettings, shutdown: &AtomicBool) -> Result<Credentials> {
     if settings.enrollment_token.is_empty() {
         bail!("NETQMON_TOKEN is empty");
     }
@@ -396,11 +433,12 @@ fn enroll(settings: &SenderSettings) -> Result<Credentials> {
         boot_id: settings.boot_id.clone(),
         gateway_name: settings.gateway_name.clone(),
     };
-    let response = post(
+    let response = post_with_shutdown(
         &settings.controller_url,
         "/v1/ingest/enroll",
         &[("Content-Type", "application/x-protobuf".to_owned())],
         &request.encode_to_vec(),
+        shutdown,
     )?;
     if response.status != 200 {
         bail!("collector returned HTTP {}", response.status);
@@ -432,6 +470,7 @@ fn send_batch(
     controller_url: &str,
     credentials: &Credentials,
     batch: &TelemetryBatch,
+    shutdown: &AtomicBool,
 ) -> Result<Vec<netqmon_protocol::v1::ProbeRequest>, SendError> {
     let encoded = encode_telemetry_batch(batch, COMPRESSION_THRESHOLD_BYTES)
         .map_err(|error| SendError::Other(error.into()))?;
@@ -445,11 +484,12 @@ fn send_batch(
     if let Some(encoding) = encoded.encoding.http_value() {
         headers.push(("Content-Encoding", encoding.to_owned()));
     }
-    let response = post(
+    let response = post_with_shutdown(
         controller_url,
         "/v1/ingest/telemetry",
         &headers,
         &encoded.body,
+        shutdown,
     )
     .map_err(SendError::Other)?;
     match response.status {
@@ -469,64 +509,95 @@ struct HttpResponse {
     body: Vec<u8>,
 }
 
+pub(super) fn http_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .thread_name("netqmon-http")
+            .build()
+            .expect("static telemetry HTTP runtime must start")
+    })
+}
+
+pub(super) async fn wait_for_shutdown(shutdown: &AtomicBool) {
+    while !shutdown.load(Ordering::Relaxed) {
+        tokio::time::sleep(SHUTDOWN_POLL_INTERVAL).await;
+    }
+}
+
+#[cfg(test)]
 fn post(
     base_url: &str,
     endpoint: &str,
     headers: &[(&str, String)],
     body: &[u8],
 ) -> Result<HttpResponse> {
+    post_with_shutdown(base_url, endpoint, headers, body, &AtomicBool::new(false))
+}
+
+fn post_with_shutdown(
+    base_url: &str,
+    endpoint: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+    shutdown: &AtomicBool,
+) -> Result<HttpResponse> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if shutdown.load(Ordering::Relaxed) {
+        bail!("controller HTTP request cancelled during shutdown");
+    }
     let uri: Uri = base_url.parse().context("invalid controller URL")?;
     if uri.scheme_str() != Some("http") {
         bail!("HTTPS transport is not available in this agent build");
     }
     let authority = uri.authority().context("controller URL has no authority")?;
-    let host = authority.host();
-    let port = authority.port_u16().unwrap_or(80);
-    let address = (host, port)
-        .to_socket_addrs()
-        .context("could not resolve controller address")?
-        .next()
-        .context("controller address did not resolve")?;
-    let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
-        .context("could not connect to controller")?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let base_path = uri.path().trim_end_matches('/');
-    let path = format!("{base_path}{endpoint}");
-    let mut request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        body.len()
-    );
+    let url = format!("http://{authority}{base_path}{endpoint}");
+    let runtime = http_runtime();
+    let _guard = runtime.enter();
+    let client = CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(IO_TIMEOUT)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("static telemetry HTTP client configuration is valid")
+    });
+    let mut request = client.post(url).body(body.to_vec());
     for (name, value) in headers {
-        request.push_str(name);
-        request.push_str(": ");
-        request.push_str(value);
-        request.push_str("\r\n");
+        request = request.header(*name, value);
     }
-    request.push_str("\r\n");
-    stream.write_all(request.as_bytes())?;
-    stream.write_all(body)?;
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response)?;
-    parse_response(&response)
-}
-
-fn parse_response(response: &[u8]) -> Result<HttpResponse> {
-    let separator = response
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .context("HTTP response has no header terminator")?;
-    let headers = std::str::from_utf8(&response[..separator]).context("invalid HTTP headers")?;
-    let status = headers
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .context("HTTP response has no status")?
-        .parse()
-        .context("invalid HTTP status")?;
-    Ok(HttpResponse {
-        status,
-        body: response[separator + 4..].to_vec(),
+    runtime.block_on(async move {
+        let send_future = async {
+            let response = request.send().await.map_err(|error| {
+                let context = if error.is_connect() && error.is_timeout() {
+                    "controller connection timed out"
+                } else if error.is_connect() {
+                    "could not connect to controller"
+                } else if error.is_timeout() {
+                    "controller HTTP request timed out while sending or waiting for response"
+                } else {
+                    "controller HTTP request failed"
+                };
+                anyhow::Error::new(error).context(context)
+            })?;
+            let status = response.status().as_u16();
+            let body = response
+                .bytes()
+                .await
+                .context("could not read controller HTTP response body")?
+                .to_vec();
+            Ok(HttpResponse { status, body })
+        };
+        tokio::select! {
+            () = wait_for_shutdown(shutdown) => {
+                bail!("controller HTTP request cancelled during shutdown")
+            }
+            result = send_future => result,
+        }
     })
 }
 
@@ -608,18 +679,70 @@ mod tests {
         buffer.push(second);
 
         assert_eq!(
-            buffer.pop_timeout(Duration::ZERO).unwrap().gateway_id,
+            match buffer.pop_timeout(Duration::ZERO) {
+                PopBatch::Batch(batch) => batch.gateway_id,
+                _ => panic!("expected queued batch"),
+            },
             "second"
         );
         assert_eq!(stats.dropped_batches.load(Ordering::Relaxed), 1);
         assert_eq!(stats.queue_bytes.load(Ordering::Relaxed), 0);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn parses_protobuf_http_response_body() {
-        let response = parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc").unwrap();
+    fn complete_http_response_does_not_wait_for_connection_close() {
+        use std::io::Read as _;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done, wait) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            stream.read(&mut request).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")
+                .unwrap();
+            wait.recv_timeout(Duration::from_secs(3)).is_ok()
+        });
+        let response = post(&format!("http://{address}"), "/test", &[], b"").unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(response.body, b"abc");
+        done.send(()).unwrap();
+        assert!(
+            server.join().unwrap(),
+            "client waited for the server to close the connection"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn chunked_http_response_is_decoded_before_connection_close() {
+        use std::io::Read as _;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done, wait) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            stream.read(&mut request).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+                )
+                .unwrap();
+            wait.recv_timeout(Duration::from_secs(3)).is_ok()
+        });
+        let response = post(&format!("http://{address}"), "/test", &[], b"").unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"abc");
+        done.send(()).unwrap();
+        assert!(
+            server.join().unwrap(),
+            "client waited for the server to close the connection"
+        );
     }
 
     #[test]
@@ -629,11 +752,110 @@ mod tests {
             vec!["192.0.2.10:8090".parse().unwrap()]
         );
     }
+
+    #[test]
+    fn telemetry_buffer_close_stops_draining_queued_batches() {
+        let stats = Arc::new(TransportStats::default());
+        let buffer = TelemetryBuffer::new(64 * 1024, stats);
+        buffer.push(TelemetryBatch {
+            gateway_id: "queued-1".into(),
+            ..TelemetryBatch::default()
+        });
+        buffer.push(TelemetryBatch {
+            gateway_id: "queued-2".into(),
+            ..TelemetryBatch::default()
+        });
+
+        buffer.close();
+        assert!(
+            matches!(
+                buffer.pop_timeout(Duration::from_millis(50)),
+                PopBatch::Closed
+            ),
+            "closed telemetry buffer must not keep draining batches during shutdown"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sender_loop_exits_promptly_on_shutdown_during_hung_controller_request() {
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = accepted_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(15));
+        });
+
+        let dir = tempdir().unwrap();
+        let credential_path = dir.path().join("credentials.toml");
+        save_credentials(
+            &credential_path,
+            &Credentials {
+                gateway_id: "gw-test".into(),
+                agent_token: "token-test".into(),
+            },
+        )
+        .unwrap();
+
+        let stats = Arc::new(TransportStats::default());
+        let buffer = Arc::new(TelemetryBuffer::new(64 * 1024, Arc::clone(&stats)));
+        buffer.push(TelemetryBatch {
+            gateway_id: "gw-test".into(),
+            ..TelemetryBatch::default()
+        });
+        buffer.push(TelemetryBatch {
+            gateway_id: "gw-test".into(),
+            ..TelemetryBatch::default()
+        });
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (credentials_tx, _credentials_rx) = watch::channel(None);
+        let settings = SenderSettings {
+            controller_url: format!("http://{address}"),
+            enrollment_token: String::new(),
+            credential_path,
+            boot_id: "boot-test".into(),
+            gateway_name: "gw-test".into(),
+        };
+        let worker_buffer = Arc::clone(&buffer);
+        let worker_shutdown = Arc::clone(&shutdown);
+        let worker = thread::spawn(move || {
+            sender_loop(
+                settings,
+                worker_buffer,
+                worker_shutdown,
+                stats,
+                credentials_tx,
+            );
+        });
+
+        accepted_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("telemetry sender should connect to mock hung controller");
+
+        let started = Instant::now();
+        shutdown.store(true, Ordering::Relaxed);
+        buffer.close();
+        worker.join().unwrap();
+        let elapsed = started.elapsed();
+
+        let _ = release_tx.send(());
+        let _ = server.join();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "sender_loop took {elapsed:?} to exit after shutdown during hung controller request"
+        );
+    }
 }
 
-/// Independent best-effort queue: samples never wait behind telemetry retries.
 pub(super) struct SampleQueue {
     sender: Option<SyncSender<netqmon_protocol::v1::FlowSample>>,
+    shutdown: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
     dropped_bytes: Arc<AtomicU64>,
     queued_items: Arc<AtomicU64>,
@@ -644,6 +866,7 @@ pub(super) struct SampleQueue {
 impl SampleQueue {
     pub(super) fn spawn(config: &AgentConfig, shutdown: Arc<AtomicBool>, boot_id: String) -> Self {
         let (sender, receiver) = mpsc::sync_channel::<netqmon_protocol::v1::FlowSample>(256);
+        let worker_shutdown = Arc::clone(&shutdown);
         let dropped = Arc::new(AtomicU64::new(0));
         let dropped_bytes = Arc::new(AtomicU64::new(0));
         let worker_dropped = Arc::clone(&dropped);
@@ -657,12 +880,15 @@ impl SampleQueue {
             .name("netqmon-samples".into())
             .spawn(move || {
                 let mut sequence = 0u64;
-                while !shutdown.load(Ordering::Relaxed) {
-                    let first = match receiver.recv_timeout(Duration::from_millis(100)) {
+                while !worker_shutdown.load(Ordering::Relaxed) {
+                    let first = match receiver.recv_timeout(SHUTDOWN_POLL_INTERVAL) {
                         Ok(sample) => sample,
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
+                    if worker_shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let mut pending = vec![first];
                     pending.extend(receiver.try_iter().take(127));
                     let drained_bytes = pending
@@ -671,7 +897,6 @@ impl SampleQueue {
                         .sum::<usize>();
                     worker_queued_items.fetch_sub(pending.len() as u64, Ordering::Relaxed);
                     worker_queued_bytes.fetch_sub(drained_bytes as u64, Ordering::Relaxed);
-                    // Merge fragments of one flow, preserving each packet boundary.
                     let samples = merge_samples(pending);
                     let packet_count = samples.iter().map(|s| s.packets.len() as u64).sum::<u64>();
                     let byte_count = samples
@@ -679,7 +904,6 @@ impl SampleQueue {
                         .map(|s| u64::from(s.total_captured_bytes))
                         .sum::<u64>();
                     sequence = sequence.saturating_add(1);
-                    // Enrollment belongs to telemetry. Never race its credential writer.
                     let sent = load_credentials(Path::new(DEFAULT_CREDENTIAL_PATH))
                         .ok()
                         .flatten()
@@ -693,9 +917,9 @@ impl SampleQueue {
                                 protocol_version: PROTOCOL_VERSION,
                                 samples,
                             };
-                            send_samples(&url, &credentials, &batch).is_ok()
+                            send_samples(&url, &credentials, &batch, &worker_shutdown).is_ok()
                         });
-                    if !sent {
+                    if !sent && !worker_shutdown.load(Ordering::Relaxed) {
                         worker_dropped.fetch_add(packet_count, Ordering::Relaxed);
                         worker_bytes.fetch_add(byte_count, Ordering::Relaxed);
                     }
@@ -704,6 +928,7 @@ impl SampleQueue {
             .expect("sample sender thread must start");
         Self {
             sender: Some(sender),
+            shutdown,
             dropped,
             dropped_bytes,
             queued_items,
@@ -744,6 +969,7 @@ impl SampleQueue {
         )
     }
     pub(super) fn stop(mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
         self.sender.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -773,6 +999,7 @@ fn send_samples(
     url: &str,
     credentials: &Credentials,
     batch: &netqmon_protocol::v1::FlowSampleBatch,
+    shutdown: &AtomicBool,
 ) -> Result<()> {
     netqmon_protocol::validate_flow_sample_batch(batch)?;
     let encoded = netqmon_protocol::encode_flow_sample_batch(batch, COMPRESSION_THRESHOLD_BYTES)?;
@@ -786,7 +1013,8 @@ fn send_samples(
     if let Some(encoding) = encoded.encoding.http_value() {
         headers.push(("Content-Encoding", encoding.into()));
     }
-    let response = post(url, "/v1/ingest/samples", &headers, &encoded.body)?;
+    let response =
+        post_with_shutdown(url, "/v1/ingest/samples", &headers, &encoded.body, shutdown)?;
     if response.status != 204 && response.status != 200 {
         bail!("sample upload rejected: {}", response.status);
     }
@@ -801,6 +1029,7 @@ mod sample_queue_tests {
         let (sender, _receiver) = mpsc::sync_channel(1);
         let queue = SampleQueue {
             sender: Some(sender),
+            shutdown: Arc::new(AtomicBool::new(false)),
             dropped: Arc::new(AtomicU64::new(0)),
             dropped_bytes: Arc::new(AtomicU64::new(0)),
             queued_items: Arc::new(AtomicU64::new(0)),
@@ -819,6 +1048,7 @@ mod sample_queue_tests {
         let buffer = Arc::new(TelemetryBuffer::new(1024, Arc::clone(&stats)));
         let telemetry = TelemetryQueue {
             buffer: Some(buffer),
+            shutdown: Arc::new(AtomicBool::new(false)),
             stats,
             worker: None,
             policy_credentials: watch::channel(None).1,
@@ -868,5 +1098,79 @@ mod sample_queue_tests {
         );
         assert_eq!(samples[1].flow_id, "second");
         assert_eq!(samples[1].total_captured_bytes, 20);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn send_samples_exits_promptly_on_shutdown_during_hung_controller_request() {
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = accepted_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(15));
+        });
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = Arc::clone(&shutdown);
+        let url = format!("http://{address}");
+        let worker = thread::spawn(move || {
+            let credentials = Credentials {
+                gateway_id: "gw-test".into(),
+                agent_token: "token-test".into(),
+            };
+            let batch = netqmon_protocol::v1::FlowSampleBatch {
+                gateway_id: credentials.gateway_id.clone(),
+                boot_id: "boot-test".into(),
+                sequence: 1,
+                sent_at: 1_700_000_000_000,
+                agent_version: env!("CARGO_PKG_VERSION").into(),
+                protocol_version: PROTOCOL_VERSION,
+                samples: vec![netqmon_protocol::v1::FlowSample {
+                    flow_id: "flow-1".into(),
+                    policy_flow_id: String::new(),
+                    key: Some(netqmon_protocol::v1::FlowSampleKey {
+                        ip_version: 4,
+                        protocol: 6,
+                        client_ip: vec![192, 168, 68, 10],
+                        client_port: 50_000,
+                        remote_ip: vec![1, 1, 1, 1],
+                        remote_port: 443,
+                        first_seen_unix_ms: 1_700_000_000_000,
+                    }),
+                    total_captured_bytes: 4,
+                    packets: vec![netqmon_protocol::v1::SamplePacket {
+                        direction: netqmon_protocol::v1::Direction::Upload.into(),
+                        payload: vec![0x45, 0, 0, 20],
+                        captured_length: 4,
+                        original_length: 4,
+                        timestamp_unix_ms: 1_700_000_000_000,
+                    }],
+                }],
+            };
+            send_samples(&url, &credentials, &batch, &worker_shutdown)
+        });
+
+        accepted_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("sample sender should connect to mock hung controller");
+
+        let started = Instant::now();
+        shutdown.store(true, Ordering::Relaxed);
+        let result = worker.join().unwrap();
+        let elapsed = started.elapsed();
+
+        let _ = release_tx.send(());
+        let _ = server.join();
+        assert!(result.is_err());
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "send_samples took {elapsed:?} to exit after shutdown during hung controller request"
+        );
     }
 }

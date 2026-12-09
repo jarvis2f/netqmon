@@ -1,4 +1,3 @@
-//! Read-only client-path evidence. Never advertises policy support or shapes packets.
 use std::{collections::BTreeSet, fs, path::PathBuf, process::Command};
 
 use anyhow::{Context as _, Result, bail};
@@ -70,10 +69,6 @@ pub(super) fn prepare(
         .iter()
         .map(|(name, _)| name.as_str())
         .collect::<BTreeSet<_>>();
-    // A regular Agent observation hook and this probe write to different BPF
-    // maps. An interface being sampled already does not make it visible to the
-    // path probe, so explicitly requested egress devices must still get the
-    // read-only probe program.
     let mut extra_interfaces = requested_egress;
     if !observed.contains(config.interface.as_str()) {
         extra_interfaces.insert(config.interface.clone());

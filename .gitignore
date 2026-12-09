@@ -38,3 +38,8 @@ test-results/
 
 .omo
 .codegraph
+
+__pycache__/
+
+# Deployment staging tarballs
+.deploy-*.tgz

@@ -1,11 +1,12 @@
-//! Independent bounded DPI worker and payload-free, gateway-scoped diagnostics.
+mod accumulation;
 pub mod engine;
 mod ndpi;
 mod sni;
 
+use accumulation::{AccumulatedSample, AccumulationKey, SignatureAccumulations, accumulation_key};
 use engine::{DpiEngine, DpiFlow, DpiResult};
 use netqmon_protocol::v1::{
-    FlowSampleBatch, FlowSampleKey, SampleConfig, SamplePacket, TelemetryBatch,
+    FlowSample, FlowSampleBatch, FlowSampleKey, SampleConfig, SamplePacket, TelemetryBatch,
 };
 use serde_json::{Value, json};
 use std::{
@@ -22,6 +23,10 @@ const SEEN_FLOWS_CAPACITY: usize = 65_536;
 const SEEN_FLOWS_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
 const ENDING_DELAY: Duration = Duration::from_secs(1);
 const WINDOW: Duration = Duration::from_secs(3600);
+const SIGNATURE_MICROBATCH_LIMIT: usize = 32;
+// Allow one more bounded flow at this threshold. This keeps the JSON
+// byte arrays, packet metadata and envelope within the 4 MiB IPC frame.
+const SIGNATURE_MICROBATCH_PAYLOAD_THRESHOLD: usize = 512 * 1024;
 type CacheKey = (String, String, String);
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -108,29 +113,50 @@ struct EndingWindow {
     expires: Instant,
 }
 
-/// One application matched from sampled packet payloads by classifierd.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SignatureApplicationMatch {
     pub application_id: String,
     pub confidence: f64,
-    /// Independent signatures that matched this application. Older
-    /// classifierd responses omit it and leave the wire default of one.
     pub signature_hits: u32,
 }
 
-/// Matches the bounded packets of a flow sample against Pro payload
-/// signatures. Implementations must never block the DPI worker: a missing
-/// classifier yields no matches.
+fn merge_overlapping_snapshot_matches(
+    signatures: &mut Vec<SignatureApplicationMatch>,
+    matches: impl IntoIterator<Item = SignatureApplicationMatch>,
+) {
+    for matched in matches {
+        if let Some(existing) = signatures
+            .iter_mut()
+            .find(|existing| existing.application_id == matched.application_id)
+        {
+            existing.confidence = existing.confidence.max(matched.confidence);
+            // Classifierd counts independent rules in each snapshot. Snapshots
+            // overlap and the response does not identify the individual rules.
+            existing.signature_hits = existing.signature_hits.max(matched.signature_hits);
+        } else {
+            signatures.push(matched);
+        }
+    }
+}
+
 pub trait SignatureMatcher: Send + Sync {
     fn match_sample(
         &self,
         key: &FlowSampleKey,
         packets: &[SamplePacket],
     ) -> Vec<SignatureApplicationMatch>;
+
+    fn match_samples_batch(
+        &self,
+        samples: &[(&FlowSampleKey, &[SamplePacket])],
+    ) -> Vec<Vec<SignatureApplicationMatch>> {
+        samples
+            .iter()
+            .map(|(key, packets)| self.match_sample(key, packets))
+            .collect()
+    }
 }
 
-/// Cached sample analysis for one flow: the nDPI result, the payload
-/// signature matches, or both.
 #[derive(Clone)]
 pub struct CachedResult {
     pub gateway: String,
@@ -167,7 +193,6 @@ impl CachedResult {
     }
 }
 
-/// Everything the attribution pipeline needs for one analysed flow.
 #[derive(Clone, Default)]
 pub struct SampleAnalysis {
     pub dpi: Option<DpiResult>,
@@ -196,7 +221,6 @@ struct MinuteStats {
     network_bytes: u64,
     new_flows: u64,
     theoretical_bytes: u64,
-    // Exact bounded histogram of received FlowSample message sizes (0..65536).
     sizes: HashMap<u32, u64>,
 }
 struct Stats {
@@ -263,7 +287,6 @@ impl Stats {
         }
     }
 
-    /// Records a flow observation and returns true when it is a new flow.
     fn record_seen_flow(&mut self, id: String, now: Instant) -> bool {
         let existing = self
             .seen_flows
@@ -280,8 +303,6 @@ impl Stats {
         }
 
         if is_new && self.seen_flows.len() >= SEEN_FLOWS_CAPACITY {
-            // At capacity, reclaim expired entries immediately before rejecting
-            // a new flow instead of waiting for the periodic sweep.
             self.expire_seen_flows(now);
         }
         if is_new && self.seen_flows.len() >= SEEN_FLOWS_CAPACITY {
@@ -495,17 +516,10 @@ impl Stats {
         for result in overlapping {
             combined.expires = combined.expires.min(result.expires);
             policy_ids.extend(result.policy_flow_ids.iter().cloned());
-            for signature in &result.signatures {
-                if let Some(existing) = combined
-                    .signatures
-                    .iter_mut()
-                    .find(|s| s.application_id == signature.application_id)
-                {
-                    existing.confidence = existing.confidence.max(signature.confidence);
-                } else {
-                    combined.signatures.push(signature.clone());
-                }
-            }
+            merge_overlapping_snapshot_matches(
+                &mut combined.signatures,
+                result.signatures.iter().cloned(),
+            );
         }
         combined.policy_flow_ids = policy_ids
             .into_iter()
@@ -521,8 +535,6 @@ impl Stats {
             cached.last_packet_ms,
             now,
         )?;
-        // Preserve the identity/interval of the completion event even when its
-        // classification includes evidence from another observation point.
         combined.key.clone_from(&cached.key);
         combined.last_packet_ms = cached.last_packet_ms;
         Some(combined)
@@ -575,9 +587,7 @@ fn matching_flows_for_endings(
             let Some(entry) = flows.get(id) else {
                 continue;
             };
-            if entry.engine.is_some()
-                && endings.overlaps(entry.key.first_seen_unix_ms, entry.last_packet_ms)
-            {
+            if endings.overlaps(entry.key.first_seen_unix_ms, entry.last_packet_ms) {
                 matching.insert(id.clone());
             }
         }
@@ -657,6 +667,71 @@ fn expire_sequences(sequences: &mut HashMap<(String, String), (u64, Instant)>, n
     sequences.retain(|_, (_, expires)| *expires > now);
 }
 
+struct PendingSignatureSample {
+    id: CacheKey,
+    key: FlowSampleKey,
+    accumulation_key: AccumulationKey,
+    sample: AccumulatedSample,
+    retain: bool,
+}
+
+fn enqueue_sample_batch(
+    batch: FlowSampleBatch,
+    now: Instant,
+    sequences: &mut HashMap<(String, String), (u64, Instant)>,
+    ready_samples: &mut VecDeque<(String, String, FlowSample)>,
+) {
+    let sequence_key = (batch.gateway_id.clone(), batch.boot_id.clone());
+    if sequences
+        .get(&sequence_key)
+        .is_some_and(|(sequence, expires)| *expires > now && *sequence >= batch.sequence)
+    {
+        return;
+    }
+    if sequences.len() >= CACHE_CAPACITY && !sequences.contains_key(&sequence_key) {
+        expire_sequences(sequences, now);
+    }
+    if sequences.len() >= CACHE_CAPACITY && !sequences.contains_key(&sequence_key) {
+        return;
+    }
+    sequences.insert(sequence_key, (batch.sequence, now + CACHE_TTL));
+    for sample in batch.samples {
+        ready_samples.push_back((batch.gateway_id.clone(), batch.boot_id.clone(), sample));
+    }
+}
+
+fn record_flow_completion<F: Fn(CachedResult)>(
+    id: &CacheKey,
+    entry: &FlowState,
+    stats: &Mutex<Stats>,
+    completed: &F,
+    now: Instant,
+) {
+    if entry.result.is_none() && entry.signatures.is_empty() {
+        return;
+    }
+    let cached = CachedResult {
+        gateway: id.0.clone(),
+        boot: id.1.clone(),
+        key: entry.key.clone(),
+        last_packet_ms: entry.last_packet_ms,
+        result: entry.result.clone(),
+        signatures: entry.signatures.clone(),
+        policy_flow_ids: entry.policy_flow_ids.iter().cloned().collect(),
+        expires: entry.expires,
+    };
+    let combined = {
+        let mut stats = stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        stats.insert_result(id.clone(), cached.clone(), now);
+        stats.completion_result(&cached, now)
+    };
+    if let Some(combined) = combined {
+        completed(combined);
+    }
+}
+
 pub struct SamplingService {
     sender: mpsc::SyncSender<FlowSampleBatch>,
     stats: Arc<Mutex<Stats>>,
@@ -681,9 +756,11 @@ impl SamplingService {
                 let mut flows: HashMap<CacheKey, FlowState> = HashMap::new();
                 let mut flow_index = FlowIndex::new();
                 let mut sequences: HashMap<(String, String), (u64, Instant)> = HashMap::new();
+                let mut ready_samples: VecDeque<(String, String, FlowSample)> = VecDeque::new();
                 let mut ending_deadlines = BinaryHeap::<Reverse<(Instant, FlowIdentity)>>::new();
                 let mut ready_endings: HashMap<FlowIdentity, EndingIntervalIndex> = HashMap::new();
                 let mut dirty_flow_identities = HashSet::new();
+                let mut accumulations = SignatureAccumulations::default();
                 let mut next_cleanup = Instant::now() + CACHE_MAINTENANCE_INTERVAL;
                 loop {
                     let now = Instant::now();
@@ -700,6 +777,7 @@ impl SamplingService {
                                 .cloned(),
                         );
                         expire_sequences(&mut sequences, now);
+                        accumulations.expire(now);
                         next_cleanup = now + CACHE_MAINTENANCE_INTERVAL;
                         expired
                     } else {
@@ -713,8 +791,6 @@ impl SamplingService {
                         if now >= stats.next_cleanup {
                             stats.cleanup_if_due(now);
                         } else {
-                            // Expire ready ending windows from the local interval index
-                            // without walking the full ending cache on every batch.
                             stats.expire_endings(now);
                         }
                         let (deadlines, mut refresh_identities, rebuild_all) =
@@ -749,46 +825,69 @@ impl SamplingService {
                             ready_endings.remove(&identity);
                         }
                     }
-                    finalizable.extend(matching_flows_for_endings(
-                        &identities,
-                        &ready_endings,
-                        &flow_index,
-                        &flows,
-                    ));
+                    for id in
+                        matching_flows_for_endings(&identities, &ready_endings, &flow_index, &flows)
+                    {
+                        let entry = &flows[&id];
+                        accumulations.take(&accumulation_key(&id.0, &id.1, &entry.key));
+                        if entry.engine.is_some() {
+                            finalizable.insert(id);
+                        }
+                    }
 
                     finish_flows(&finalizable, &mut flows, &worker_stats, &completed, now);
                     if cleanup_due {
                         remove_flows(&expired_flows, &mut flows, &mut flow_index);
                     }
 
-                    let batch = match receiver.recv_timeout(Duration::from_secs(1)) {
-                        Ok(batch) => batch,
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    };
-                    let sequence_key = (batch.gateway_id.clone(), batch.boot_id.clone());
-                    if sequences
-                        .get(&sequence_key)
-                        .is_some_and(|(sequence, expires)| {
-                            *expires > now && *sequence >= batch.sequence
-                        })
+                    if ready_samples.is_empty() {
+                        let batch = match receiver.recv_timeout(Duration::from_secs(1)) {
+                            Ok(batch) => batch,
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        };
+                        enqueue_sample_batch(batch, now, &mut sequences, &mut ready_samples);
+                    }
+
+                    let mut pending_sig: Vec<PendingSignatureSample> = Vec::new();
+                    let mut pending_sig_ids = HashSet::new();
+                    let mut pending_sig_bytes = 0;
+                    while pending_sig.len() < SIGNATURE_MICROBATCH_LIMIT
+                        && pending_sig_bytes < SIGNATURE_MICROBATCH_PAYLOAD_THRESHOLD
                     {
-                        continue;
-                    }
-                    if sequences.len() >= CACHE_CAPACITY && !sequences.contains_key(&sequence_key) {
-                        expire_sequences(&mut sequences, now);
-                    }
-                    if sequences.len() >= CACHE_CAPACITY && !sequences.contains_key(&sequence_key) {
-                        continue;
-                    }
-                    sequences.insert(sequence_key, (batch.sequence, now + CACHE_TTL));
-                    for sample in batch.samples {
-                        let policy_flow_id = sample.policy_flow_id;
-                        let id = (
-                            batch.gateway_id.clone(),
-                            batch.boot_id.clone(),
-                            sample.flow_id,
+                        if ready_samples.is_empty() {
+                            match receiver.try_recv() {
+                                Ok(batch) => {
+                                    enqueue_sample_batch(
+                                        batch,
+                                        now,
+                                        &mut sequences,
+                                        &mut ready_samples,
+                                    );
+                                    if ready_samples.is_empty() {
+                                        continue;
+                                    }
+                                }
+                                Err(
+                                    mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected,
+                                ) => break,
+                            }
+                        }
+                        let Some(front) = ready_samples.front() else {
+                            break;
+                        };
+                        let sample_key = accumulation_key(
+                            &front.0,
+                            &front.1,
+                            front.2.key.as_ref().expect("validated sample"),
                         );
+                        if pending_sig_ids.contains(&sample_key) {
+                            break;
+                        }
+                        let (gateway_id, boot_id, sample) =
+                            ready_samples.pop_front().expect("checked front");
+                        let policy_flow_id = sample.policy_flow_id;
+                        let id = (gateway_id, boot_id, sample.flow_id);
                         let key = sample.key.expect("validated sample");
                         let identity = FlowIdentity::from_sample(&id.0, &id.1, &key);
                         let mut stats = worker_stats
@@ -871,7 +970,6 @@ impl SamplingService {
                         {
                             entry.policy_flow_ids.insert(policy_flow_id);
                         }
-                        dirty_flow_identities.insert(identity);
                         let mut counts = entry.packets;
                         for packet in &sample.packets {
                             counts[usize::from(packet.direction == 2)] += 1;
@@ -890,6 +988,8 @@ impl SamplingService {
                             );
                             continue;
                         }
+                        let previous_bytes = entry.bytes;
+                        let previous_packets = entry.packets;
                         entry.bytes += sample.total_captured_bytes;
                         entry.packets = counts;
                         entry.last_packet_ms = entry.last_packet_ms.max(
@@ -917,10 +1017,6 @@ impl SamplingService {
                             }
                             entry.result = Some(result);
                         }
-                        if entry.signatures.is_empty() {
-                            entry.signatures =
-                                signature_matcher.match_sample(&key, &sample.packets);
-                        }
                         let config = worker_stats
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -935,8 +1031,11 @@ impl SamplingService {
                             netqmon_protocol::DEFAULT_SAMPLE_PACKETS_PER_DIRECTION,
                             |c| c.max_packets_per_direction,
                         ) as usize;
-                        let exhausted = entry.bytes >= byte_budget
-                            || entry.packets.iter().all(|count| *count >= packet_budget);
+                        let exhausts_budget = |bytes, packets: [usize; 2]| {
+                            bytes >= byte_budget
+                                || packets.iter().all(|count| *count >= packet_budget)
+                        };
+                        let exhausted = exhausts_budget(entry.bytes, entry.packets);
                         if exhausted {
                             if let Some(result) =
                                 entry.engine.as_mut().and_then(|engine| engine.finish())
@@ -957,27 +1056,54 @@ impl SamplingService {
                                 .bucket()
                                 .identified += 1;
                         }
-                        // The raw packet Vec is released here, after this call only metadata remains.
-                        drop(sample.packets);
-                        let mut stats = worker_stats
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if entry.result.is_some() || !entry.signatures.is_empty() {
-                            let cached = CachedResult {
-                                gateway: id.0.clone(),
-                                boot: id.1.clone(),
-                                key: key.clone(),
-                                last_packet_ms: entry.last_packet_ms,
-                                result: entry.result.clone(),
-                                signatures: entry.signatures.clone(),
-                                policy_flow_ids: entry.policy_flow_ids.iter().cloned().collect(),
-                                expires: entry.expires,
-                            };
-                            stats.insert_result(id.clone(), cached.clone(), now);
-                            let combined = stats.completion_result(&cached, now);
-                            drop(stats);
-                            if let Some(combined) = combined {
-                                completed(combined);
+                        let ended = ready_endings.get(&identity).is_some_and(|ending| {
+                            ending.overlaps(entry.key.first_seen_unix_ms, entry.last_packet_ms)
+                        });
+                        dirty_flow_identities.insert(identity);
+                        // A match response reports observations, without any indication
+                        // that later packets cannot add hits or competing applications.
+                        if !sample.packets.is_empty()
+                            && !exhausts_budget(previous_bytes, previous_packets)
+                        {
+                            let mut accumulated = accumulations.resume(&sample_key, now);
+                            accumulated.append(sample.packets);
+                            pending_sig_bytes += accumulated.bytes;
+                            pending_sig_ids.insert(sample_key);
+                            pending_sig.push(PendingSignatureSample {
+                                id,
+                                key,
+                                accumulation_key: sample_key,
+                                sample: accumulated,
+                                retain: !ended && !exhausted,
+                            });
+                        } else {
+                            accumulations.take(&sample_key);
+                            record_flow_completion(&id, entry, &worker_stats, &completed, now);
+                        }
+                    }
+
+                    if !pending_sig.is_empty() {
+                        let batch_inputs = pending_sig
+                            .iter()
+                            .map(|item| (&item.key, item.sample.packets.as_slice()))
+                            .collect::<Vec<_>>();
+                        let mut batch_matches = signature_matcher
+                            .match_samples_batch(&batch_inputs)
+                            .into_iter();
+                        for item in pending_sig {
+                            let matches = batch_matches.next().unwrap_or_default();
+                            if item.retain {
+                                accumulations.store(item.accumulation_key, item.sample);
+                            }
+                            if let Some(entry) = flows.get_mut(&item.id) {
+                                merge_overlapping_snapshot_matches(&mut entry.signatures, matches);
+                                record_flow_completion(
+                                    &item.id,
+                                    entry,
+                                    &worker_stats,
+                                    &completed,
+                                    now,
+                                );
                             }
                         }
                     }
@@ -1102,7 +1228,6 @@ impl SamplingService {
             .map(|f| f.upload_bytes.saturating_add(f.download_bytes))
             .sum::<u64>();
     }
-    // Ratios and bandwidth are deliberately approximate floating-point metrics.
     #[allow(clippy::cast_precision_loss)]
     pub fn diagnostics(&self) -> Value {
         let mut stats = self

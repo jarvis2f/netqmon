@@ -115,4 +115,34 @@ test("demo proxy rejects mutations and cross-origin previews in both locales", a
   ).toBeDisabled();
   await page.goto("/settings");
   await expect(page).toHaveURL(/\/netqmon$/);
+  await page.goto("/login");
+  await expect(page).toHaveURL(/\/netqmon$/);
+});
+
+test("demo renders 7-day synthetic traffic, clients without write controls, and offline geo destinations", async ({
+  page,
+  request,
+}) => {
+  const overview = await (await request.get("/api/overview")).json();
+  expect(overview.data.gateway_status).toBe("online");
+  expect(overview.data.device_count).toBeGreaterThanOrEqual(12);
+
+  const now = Date.now();
+  const destinations = await (
+    await request.get(
+      `/api/destinations?from=${now - 7 * 86_400_000}&to=${now + 60_000}`,
+    )
+  ).json();
+  expect(destinations.data.length).toBeGreaterThan(0);
+  expect(
+    destinations.data.some(
+      (item: { latitude?: number }) => typeof item.latitude === "number",
+    ),
+  ).toBe(true);
+
+  await page.goto("/clients");
+  await expect(page.getByText("MacBook Pro 16")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Bulk edit names" }),
+  ).toHaveCount(0);
 });

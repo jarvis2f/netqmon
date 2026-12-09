@@ -1,10 +1,3 @@
-//! Opt-in, netlink-only client total budget runtime.
-//!
-//! Activation requires an explicit runtime config. Using real interfaces in
-//! the initial network namespace additionally requires an explicit config
-//! opt-in. It owns IFB 52:, LAN egress 51: roots, the client map publication,
-//! and the independent priority state/journal.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
@@ -56,6 +49,90 @@ struct RuntimeConfig {
     output: PathBuf,
     #[serde(default)]
     allow_initial_namespace: bool,
+}
+
+impl RuntimeConfig {
+    fn automatic(ifindex: u32, namespace: &str) -> Result<Self> {
+        let inode = namespace
+            .strip_prefix("net:[")
+            .and_then(|value| value.strip_suffix(']'))
+            .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+            .context("priority_namespace_unknown: cannot identify network namespace")?;
+        if ifindex == 0 {
+            bail!("priority_delivery_unknown: capture interface has no index");
+        }
+        Ok(Self {
+            ifb: format!("nqt{ifindex:x}"),
+            output: PathBuf::from(format!("/tmp/netqmon-priority-{inode}-{ifindex}/evidence")),
+            allow_initial_namespace: true,
+        })
+    }
+}
+
+fn ensure_private_runtime_directory(output: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+    let directory = output
+        .parent()
+        .context("priority evidence directory is missing")?;
+    match fs::DirBuilder::new().mode(0o700).create(directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error).context("cannot create priority evidence directory"),
+    }
+    let metadata = fs::symlink_metadata(directory)?;
+    if !metadata.file_type().is_dir()
+        || metadata.uid() != nix::unistd::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+    {
+        bail!(
+            "priority_evidence_path_invalid: runtime directory must be private and owned by the Agent user"
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub(super) struct PriorityPreflightError(String);
+
+impl std::fmt::Display for PriorityPreflightError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PriorityPreflightError {}
+
+pub(super) fn safe_preflight_fallback(agent: &AgentConfig) -> Result<bool> {
+    let ifindex = nix::net::if_::if_nametoindex(agent.interface.as_str())?;
+    let namespace = fs::read_link("/proc/self/ns/net")?;
+    let config = RuntimeConfig::automatic(ifindex, &namespace.to_string_lossy())?;
+    let state = &agent.policy_state_path;
+    for path in [
+        state.with_extension("priority-state.json"),
+        state.with_extension("priority-journal.json"),
+        config.output.with_extension("priority-runtime.json"),
+        config.output.with_extension("priority-recovery.json"),
+    ] {
+        match fs::symlink_metadata(path) {
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let layout = priority_delivery::inspect(&agent.interface, &BTreeSet::new())
+        .map_err(anyhow::Error::msg)?;
+    let mut interfaces = agent.interfaces.clone();
+    interfaces.extend(layout.egress_ports.iter().map(|port| port.name.clone()));
+    interfaces.sort();
+    interfaces.dedup();
+    Ok(inspect_owned_priority_resources(
+        &layout,
+        &config.ifb,
+        &interfaces,
+        agent.attach_order.tc_handle,
+        &RecoveryEvidence::default(),
+    )?
+    .is_empty())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -183,22 +260,30 @@ fn ensure_no_hw_tc_offload(dev: &str, is_ifb: bool) -> Result<()> {
                     String::from_utf8_lossy(&output.stderr).trim()
                 );
             }
-            let offload = String::from_utf8(output.stdout)?;
-            if offload
-                .lines()
-                .any(|line| line.starts_with("hw-tc-offload:") && line.contains(": on"))
-            {
-                if is_ifb {
-                    bail!("priority_offload_conflict: IFB hw-tc-offload is enabled");
-                }
-                bail!("priority_offload_conflict: hw-tc-offload is enabled on {dev}");
-            }
-            Ok(())
+            verify_hw_tc_offload(&String::from_utf8(output.stdout)?, dev, is_ifb)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            bail!("priority_offload_unknown: ethtool is required to verify {dev}")
+        }
         Err(error) => {
             Err(error).context("priority_offload_unknown: ethtool feature inspection is required")
         }
+    }
+}
+
+fn verify_hw_tc_offload(output: &str, dev: &str, is_ifb: bool) -> Result<()> {
+    let mut states = output.lines().filter_map(|line| {
+        line.trim()
+            .strip_prefix("hw-tc-offload:")
+            .and_then(|value| value.split_whitespace().next())
+    });
+    match (states.next(), states.next()) {
+        (Some("off"), None) => Ok(()),
+        (Some("on"), None) if is_ifb => {
+            bail!("priority_offload_conflict: IFB hw-tc-offload is enabled")
+        }
+        (Some("on"), None) => bail!("priority_offload_conflict: hw-tc-offload is enabled on {dev}"),
+        _ => bail!("priority_offload_unknown: ethtool did not report hw-tc-offload for {dev}"),
     }
 }
 
@@ -306,18 +391,23 @@ fn incompatible_nft(value: &Value) -> bool {
     }
 }
 
-fn has_legacy_netqmon_mark_rule(value: &Value) -> bool {
+fn has_legacy_netqmon_policy(value: &Value) -> bool {
     match value {
-        Value::Array(values) => values.iter().any(has_legacy_netqmon_mark_rule),
+        Value::Array(values) => values.iter().any(has_legacy_netqmon_policy),
         Value::Object(object) => {
-            object
-                .get("comment")
-                .and_then(Value::as_str)
-                .is_some_and(|comment| {
-                    comment.starts_with("netqmon:traffic-limit:")
-                        || comment.starts_with("netqmon:shared:")
-                })
-                || object.values().any(has_legacy_netqmon_mark_rule)
+            object.get("table").is_some_and(|table| {
+                table.get("family").and_then(Value::as_str) == Some("inet")
+                    && table.get("name").and_then(Value::as_str) == Some("netqmon_policy")
+            }) || (object.get("family").and_then(Value::as_str) == Some("inet")
+                && object.get("table").and_then(Value::as_str) == Some("netqmon_policy"))
+                || object
+                    .get("comment")
+                    .and_then(Value::as_str)
+                    .is_some_and(|comment| {
+                        comment.starts_with("netqmon:traffic-limit:")
+                            || comment.starts_with("netqmon:shared:")
+                    })
+                || object.values().any(has_legacy_netqmon_policy)
         }
         _ => false,
     }
@@ -837,10 +927,6 @@ fn canonical_class_parent(minor: u32, parent: Option<(u32, u32)>, major: u32) ->
     }
 }
 
-/// Verify the exact HTB skeleton this runtime installs. Client and application
-/// leaves may be missing after a crash, but anything that is present must sit
-/// in a canonical NetQMon class slot. A partial or foreign tree is never
-/// adopted because deleting it could remove another writer's qdisc.
 fn verify_owned_htb_layout(qdiscs: &Value, classes: &Value, major: u32) -> Result<()> {
     let class_entries = classes
         .as_array()
@@ -1038,17 +1124,11 @@ fn classify_pin_owner(
     owner: Option<&RecoveryOwner>,
 ) -> PinOwnerState {
     if pid == current_pid {
-        // A PID-named directory matching the current process can only be stale:
-        // this process has not created its pins yet.
         return PinOwnerState::Stale;
     }
     if !comm.is_some_and(|comm| comm.trim() == AGENT_COMM) {
-        // A missing /proc entry is a dead process; a reused PID with a different
-        // command name means the original Agent is dead.
         return PinOwnerState::Stale;
     }
-    // When evidence records the old process start time, a PID reuse with the
-    // Agent command name is still not the owner.
     if let Some(owner) = owner
         && owner.pid == pid
         && let Some(expected) = owner.starttime
@@ -1170,8 +1250,6 @@ fn inspect_owned_priority_resources(
         }
     }
     for port in &layout.egress_ports {
-        // A recreated interface has a different ifindex; its qdiscs cannot be
-        // the ones our evidence describes.
         if !evidence_interface_ifindex_matches(evidence, &port.name) {
             continue;
         }
@@ -1383,9 +1461,6 @@ fn read_recovery_evidence(path: &Path) -> RecoveryEvidence {
 }
 
 fn plan_recovery(resources: &OwnedPriorityResources, evidence: &RecoveryEvidence) -> RecoveryPlan {
-    // Remove the previous Agent hook filters first. They are not policy
-    // matchers, but they occupy the fixed Agent handle and would otherwise
-    // trip the later foreign-filter gate.
     let mut filters = resources.agent_hook_filters.clone();
     filters.extend(resources.filters.iter().cloned());
     if let Some(filter) = &resources.ifb_filter {
@@ -1443,8 +1518,6 @@ fn expected_filter_program(hook: &str, handle_id: u32) -> Option<&'static str> {
     match handle_id {
         MATCHER_HANDLE_ID => Some(MATCHER_PROGRAM),
         IFB_OBSERVER_HANDLE_ID => Some(IFB_OBSERVER_PROGRAM),
-        // Agent hook filters use the configured bpf.tc_handle. Their program
-        // name depends on the hook, not on the handle value.
         _ => match hook {
             "ingress" => Some("netqmon_ingress"),
             "egress" => Some("netqmon_egress"),
@@ -1474,8 +1547,6 @@ fn remove_owned_filter_filtered(
     if let Err(error) = tc(&[
         "filter", "del", "dev", dev, hook, "prio", &pref, "handle", &handle, "bpf",
     ]) {
-        // A concurrent or already completed removal is success; only report the
-        // command failure when the owned filter is still attached.
         if let Some(dump) = dump_filters(dev, hook)?
             && matches!(
                 classify_owned_filter_with_id(&dump, handle_id, expected, expected_program_id)?,
@@ -1517,11 +1588,8 @@ fn remove_stale_pin_dir(path: &Path) -> Result<()> {
     }
 }
 
-/// A missing resource is success. This makes a partially completed recovery
-/// converge on the next start.
 fn delete_owned_root(dev: &str, major: u32, original: Option<&OriginalQueueRoot>) -> Result<()> {
     if nix::net::if_::if_nametoindex(dev).is_err() {
-        // The interface disappeared after inspection; its qdisc is gone too.
         return Ok(());
     }
     let qdiscs = parse_json(&tc(&["-j", "qdisc", "show", "dev", dev])?, "qdisc dump")?;
@@ -1602,8 +1670,6 @@ fn execute_recovery_plan(
     plan: &RecoveryPlan,
     evidence: &RecoveryEvidence,
 ) -> Result<RecoveryOutcome> {
-    // Re-check immediately before mutating anything. A process that is still
-    // alive may be recreating or using these exact resources.
     ensure_recovery_owner_exited(evidence)?;
     for filter in &plan.filters {
         remove_owned_filter_filtered(
@@ -1629,8 +1695,6 @@ fn execute_recovery_plan(
                 .is_none_or(|entries| entries.is_empty())
         };
         if !empty(&ingress) || !empty(&egress) {
-            // Foreign filters are not ours to remove. Leave the shared clsact
-            // in place and continue reclaiming the owned qdiscs and IFB.
             continue;
         }
         tc(&["qdisc", "del", "dev", name, "clsact"])?;
@@ -1675,8 +1739,6 @@ fn recover_stale_priority_resources(
     let boot_id = current_boot_id();
     let netns = current_netns();
     if !recovery_scope_matches(&evidence, boot_id.as_deref(), netns.as_deref()) {
-        // Different boot or network namespace: these objects are not provably
-        // ours, so leave them untouched.
         return Ok(RecoveryOutcome::default());
     }
     ensure_recovery_owner_exited(&evidence)?;
@@ -1838,9 +1900,6 @@ fn current_process_owner() -> RecoveryOwner {
     }
 }
 
-/// A matching starttime proves the recorded process is still the one that owns
-/// the resources. Without starttime evidence, a matching Agent command name is
-/// treated as live and therefore fail-closed.
 fn recovery_owner_is_live(owner: &RecoveryOwner) -> bool {
     if owner.pid == 0 {
         return false;
@@ -1869,8 +1928,6 @@ fn ensure_recovery_owner_exited(evidence: &RecoveryEvidence) -> Result<()> {
     Ok(())
 }
 
-/// Recovery is only allowed in the same boot and network namespace that wrote
-/// the evidence. Anything else may belong to a different namespace or boot.
 fn recovery_scope_matches(
     evidence: &RecoveryEvidence,
     boot_id: Option<&str>,
@@ -1905,9 +1962,6 @@ fn recovery_marker(path: &Path, boot_id: &str) -> Option<Value> {
     .then_some(value)
 }
 
-/// A crash between deleting the owned IFB root and the link itself leaves an
-/// IFB without the 52: tree. The started marker is same-boot ownership proof,
-/// so finish that one step only when the link is still an empty IFB.
 fn recover_resumed_ifb(marker: &Value, ifb_name: &str) -> Result<()> {
     if marker.get("ifb").and_then(Value::as_str) != Some(ifb_name) {
         return Ok(());
@@ -2058,9 +2112,13 @@ impl PriorityRuntime {
         observation_interfaces: &[(String, i32)],
         maps: Arc<Mutex<PriorityMaps>>,
     ) -> Result<Option<Self>> {
-        let Some(path) = std::env::var_os("NETQMON_QOS_PRIORITY_CONFIG") else {
+        let path =
+            std::env::var_os("NETQMON_QOS_PRIORITY_CONFIG").filter(|value| !value.is_empty());
+        if path.is_none() && !agent.policy_client_total_enabled {
             return Ok(None);
-        };
+        }
+        let automatic = path.is_none();
+        let (config, layout, priority) = (|| -> Result<_> {
         if std::env::var_os("NETQMON_QOS_POC_CONFIG").is_some() {
             bail!(
                 "priority_backend_conflict: compatibility PoC and client runtime cannot run together"
@@ -2071,10 +2129,28 @@ impl PriorityRuntime {
                 "priority_order_unverified: the client runtime currently requires explicit netlink attachment"
             );
         }
+        for path in [
+            agent.policy_state_path.clone(),
+            agent.policy_state_path.with_extension("shaping-journal.json"),
+        ] {
+            match fs::symlink_metadata(&path) {
+                Ok(_) => bail!("priority_conflict: legacy policy state or transaction exists at {}", path.display()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                Err(error) => return Err(error.into()),
+            }
+        }
         if super::hardware_flow_offload_status() != netqmon_protocol::v1::OffloadStatus::Disabled {
             bail!("priority_offload_unknown: hardware flow offload is enabled or unspecified");
         }
-        let config: RuntimeConfig = serde_json::from_slice(&fs::read(path)?)?;
+        let config: RuntimeConfig = if let Some(path) = path {
+            serde_json::from_slice(&fs::read(path)?)?
+        } else {
+            let ifindex = nix::net::if_::if_nametoindex(agent.interface.as_str())?;
+            let namespace = fs::read_link("/proc/self/ns/net")?;
+            let config = RuntimeConfig::automatic(ifindex, &namespace.to_string_lossy())?;
+            ensure_private_runtime_directory(&config.output)?;
+            config
+        };
         let initial_namespace =
             fs::read_link("/proc/self/ns/net")? == fs::read_link("/proc/1/ns/net")?;
         require_namespace_opt_in(initial_namespace, config.allow_initial_namespace)?;
@@ -2123,22 +2199,38 @@ impl PriorityRuntime {
         {
             bail!("priority_delivery_unknown: Agent hooks do not cover every actual LAN port");
         }
-        if agent.policy_interface_capacity_bps.is_empty()
-            || layout
-                .egress_ports
-                .iter()
-                .any(|port| !agent.policy_interface_capacity_bps.contains_key(&port.name))
-        {
-            bail!("priority_capacity_unknown: configure capacity for every actual LAN egress port");
+        for port in &layout.egress_ports {
+            crate::policy::capacity::effective(
+                &port.name,
+                agent.policy_interface_capacity_bps.get(&port.name).copied(),
+            )
+            .map_err(|reason| anyhow!("priority_capacity_unknown: {}: {reason}", port.name))?;
         }
-        let policy_state_path = Path::new(&agent.policy_state_path);
+            if automatic && safe_preflight_fallback(agent).unwrap_or(false) {
+                for port in &layout.egress_ports {
+                    if has_tcx_attachment(port.ifindex) {
+                        bail!("priority_attach_order_unverified: a TCX program is attached to {}", port.name);
+                    }
+                    let qdiscs = parse_json(&tc(&["-j", "qdisc", "show", "dev", &port.name])?, "qdisc dump")?;
+                    let _ = capture_original_root(&qdiscs)?;
+                    ensure_no_hw_tc_offload(&port.name, false)?;
+                    if !tc(&["filter", "show", "dev", &port.name, "ingress"])?.trim().is_empty()
+                        || !tc(&["filter", "show", "dev", &port.name, "egress"])?.trim().is_empty()
+                    {
+                        bail!("priority_tc_conflict: foreign filter exists on {}", port.name);
+                    }
+                }
+            }
         let nft = parse_json(&run("nft", &["-j", "list", "ruleset"])?, "nft ruleset")?;
-        if has_legacy_netqmon_mark_rule(&nft) {
-            bail!("priority_conflict: legacy NetQmon mark rules remain in nftables");
+        if has_legacy_netqmon_policy(&nft) {
+            bail!("priority_conflict: legacy NetQmon policy rules remain in nftables");
         }
         if incompatible_nft(&nft) {
             bail!("priority_conflict: nft priority writer or flowtable/offload is present");
         }
+        Ok((config, layout, priority))
+        })().map_err(|error| PriorityPreflightError(format!("{error:#}")))?;
+        let policy_state_path = Path::new(&agent.policy_state_path);
         let evidence_path = config.output.with_extension("priority-runtime.json");
         let recovery = recover_stale_priority_resources(
             &layout,
@@ -2231,9 +2323,6 @@ impl PriorityRuntime {
             emergency_disabled: false,
             shutdown_done: false,
         };
-        // Record process identity, boot/netns and the captured original roots
-        // before any qdisc/filter/pin is created. A SIGKILL during setup then
-        // still leaves ownership evidence behind.
         if let Err(error) = runtime.write_evidence("prepared") {
             eprintln!("priority runtime evidence could not be written at startup: {error:#}");
         }
@@ -2379,10 +2468,6 @@ impl PriorityRuntime {
         }
     }
 
-    /// Return the class leaf only when the exact FlowCommand names an active
-    /// application policy for this client and the alias is on that direction's
-    /// client-side shaping hook. Proxy-created upstream connections therefore
-    /// cannot inherit a source flow's application class.
     pub(crate) fn application_classid(
         &self,
         policy_ids: &[String],
@@ -2826,8 +2911,6 @@ impl PriorityRuntime {
 
     fn ensure_leaf_qdisc(&self, dev: &str, major: u32, minor: u32) -> Result<()> {
         let parent = format!("{major:x}:{minor:x}");
-        // Use the full minor so application qdisc handles remain unique across
-        // client slots whose application classids share a low byte.
         let handle = format!("{minor:x}:");
         let qdiscs = parse_json(&tc(&["-j", "qdisc", "show", "dev", dev])?, "qdisc dump")?;
         let existing = qdiscs.as_array().is_some_and(|entries| {
@@ -3287,12 +3370,17 @@ impl PriorityRuntime {
             .ports
             .iter()
             .map(|owned| {
-                self.agent
-                    .policy_interface_capacity_bps
-                    .get(&owned.port.name)
-                    .copied()
-                    .map(|capacity| (owned.port.ifindex, capacity))
-                    .ok_or_else(|| anyhow!("priority_capacity_unknown: {}", owned.port.name))
+                crate::policy::capacity::effective(
+                    &owned.port.name,
+                    self.agent
+                        .policy_interface_capacity_bps
+                        .get(&owned.port.name)
+                        .copied(),
+                )
+                .map(|capacity| (owned.port.ifindex, capacity.bps))
+                .map_err(|reason| {
+                    anyhow!("priority_capacity_unknown: {}: {reason}", owned.port.name)
+                })
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
         let budgets = active_leases
@@ -3603,10 +3691,6 @@ impl PriorityRuntime {
         Ok(())
     }
 
-    /// Remove stale Agent-owned classes only after the receiver has reset the
-    /// exact-flow verdict map for the newly applied policy revision. Shape
-    /// entries contain class IDs, so pruning before that reset can leave an
-    /// existing flow pointing at a class that has already been deleted.
     pub(crate) fn prune_unused_classes_after_flow_reset(&self) -> Result<()> {
         let Some(plan) = self.active_plan.as_ref() else {
             return Ok(());
@@ -3705,9 +3789,6 @@ impl PriorityRuntime {
             return Ok(None);
         };
         if state.gateway_id != gateway {
-            // A state file from another Controller/gateway is stale for the
-            // current snapshot. Do not fail the new snapshot; it will replace
-            // this file when applied.
             return Ok(None);
         }
         Ok(Some(state))
@@ -4259,12 +4340,61 @@ fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod priority_recovery_gate_tests {
+    #[test]
+    fn automatic_runtime_names_are_stable_and_scope_the_network_namespace() {
+        let first = super::RuntimeConfig::automatic(12, "net:[4026531840]").unwrap();
+        let same = super::RuntimeConfig::automatic(12, "net:[4026531840]").unwrap();
+        let other = super::RuntimeConfig::automatic(12, "net:[4026531841]").unwrap();
+        assert_eq!(first.ifb, same.ifb);
+        assert_eq!(first.output, same.output);
+        assert_ne!(first.output, other.output);
+        assert!(first.allow_initial_namespace);
+        assert!(super::RuntimeConfig::automatic(0, "net:[42]").is_err());
+        assert!(super::RuntimeConfig::automatic(12, "net:[../../x]").is_err());
+    }
+
+    #[test]
+    fn automatic_runtime_directory_rejects_symlinks_and_public_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("private");
+        let output = directory.join("evidence");
+        super::ensure_private_runtime_directory(&output).unwrap();
+        super::ensure_private_runtime_directory(&output).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(super::ensure_private_runtime_directory(&output).is_err());
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&directory, &link).unwrap();
+        assert!(super::ensure_private_runtime_directory(&link.join("evidence")).is_err());
+    }
+    #[test]
+    fn hw_tc_offload_must_be_unambiguously_disabled() {
+        assert!(super::verify_hw_tc_offload("hw-tc-offload: off [fixed]\n", "eth0", false).is_ok());
+        assert!(
+            super::verify_hw_tc_offload("hw-tc-offload: on\n", "eth0", false)
+                .unwrap_err()
+                .to_string()
+                .contains("priority_offload_conflict")
+        );
+        for unknown in [
+            "",
+            "hw-tc-offload: unknown",
+            "hw-tc-offload: off\nhw-tc-offload: on",
+        ] {
+            assert!(
+                super::verify_hw_tc_offload(unknown, "eth0", false)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("priority_offload_unknown")
+            );
+        }
+    }
     use super::{
         MATCHER_HANDLE_ID, MATCHER_PROGRAM, OriginalQueueRoot, OwnedFilter, OwnedPriorityResources,
         PinOwnerState, QdiscOwnership, RecoveryEvidence, RecoveryOutcome, RecoveryOwner,
         RuntimeConfig, StalePinDir, capture_original_root, classify_owned_filter,
         classify_owned_filter_with_id, classify_owned_root, classify_pin_owner,
-        current_process_owner, fq_codel_options, has_legacy_netqmon_mark_rule, parse_class_dump,
+        current_process_owner, fq_codel_options, has_legacy_netqmon_policy, parse_class_dump,
         parse_proc_stat, plan_recovery, program_name_matches, recovery_owner_is_live,
         recovery_scope_matches, require_namespace_opt_in, require_priority_transaction_recovered,
         valid_pin_dir_entries, valid_runtime_name,
@@ -4337,7 +4467,6 @@ mod priority_recovery_gate_tests {
             classify_owned_root(&foreign, &serde_json::json!([]), 0x51).expect("foreign root"),
             QdiscOwnership::Foreign
         );
-        // A tree for the other direction's major is not an owned tree either.
         assert_eq!(
             classify_owned_root(&foreign, &serde_json::json!([]), 0x52).expect("foreign root"),
             QdiscOwnership::Foreign
@@ -4398,7 +4527,6 @@ mod priority_recovery_gate_tests {
             classify_pin_owner(4242, 7, Some("unrelated-daemon\n"), None),
             PinOwnerState::Stale
         );
-        // A PID-named directory for the current process predates its own pins.
         assert_eq!(
             classify_pin_owner(7, 7, Some("netqmon-agent\n"), None),
             PinOwnerState::Stale
@@ -4709,8 +4837,6 @@ mod priority_recovery_gate_tests {
             Some("boot-a"),
             Some("net:[2]")
         ));
-        // Missing evidence cannot prove a foreign owner, so the existing
-        // per-object ownership checks remain authoritative.
         assert!(recovery_scope_matches(
             &RecoveryEvidence::default(),
             Some("boot-a"),
@@ -4818,9 +4944,13 @@ mod priority_recovery_gate_tests {
         require_priority_transaction_recovered(&state).expect("no unfinished journal");
 
         let passwall = serde_json::json!({"expr":[{"mangle":{"key":{"meta":{"key":"mark"}},"value":1_347_637_042}}]});
-        assert!(!has_legacy_netqmon_mark_rule(&passwall));
+        assert!(!has_legacy_netqmon_policy(&passwall));
 
         let owned = serde_json::json!({"comment":"netqmon:shared:upload"});
-        assert!(has_legacy_netqmon_mark_rule(&owned));
+        assert!(has_legacy_netqmon_policy(&owned));
+        let old_block_only = serde_json::json!({"nftables":[{"table":{"family":"inet","name":"netqmon_policy"}},{"set":{"family":"inet","table":"netqmon_policy","name":"blocked_clients_v4"}}]});
+        assert!(has_legacy_netqmon_policy(&old_block_only));
+        let other_table = serde_json::json!({"table":{"family":"ip","name":"netqmon_policy"}});
+        assert!(!has_legacy_netqmon_policy(&other_table));
     }
 }

@@ -1,8 +1,8 @@
 "use client";
 
-import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
+import { Link, useRouter } from "@/lib/navigation";
+import { subscribeVisibleEventSource } from "@/lib/visible-event-source";
 import {
   Activity,
   ArrowDown,
@@ -12,7 +12,7 @@ import {
   ExternalLink,
   Pencil,
 } from "lucide-react";
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import { useRuntimeMode } from "@/components/runtime-mode-provider";
 import { AppLayout } from "@/components/app-shell/app-layout";
 import { EditClientDialog } from "@/components/dashboard/edit-client-dialog";
@@ -105,7 +105,11 @@ interface RealtimeSnapshot {
   internet?: Throughput;
   clients: Record<string, Throughput>;
   client_scopes?: Record<string, ScopedThroughput>;
-  active_flows: RealtimeFlow[];
+  active_flows?: RealtimeFlow[];
+  active_flow_counts?: Record<
+    string,
+    Partial<Record<Scope | "unknown", number>>
+  >;
   history?: ThroughputPoint[];
 }
 interface DetailData {
@@ -230,8 +234,13 @@ export function ClientDetailDashboard({
   ];
 
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
+    const tick = () => setNow(Date.now());
+    const first = window.setTimeout(tick, 0);
+    const timer = window.setInterval(tick, 5_000);
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(timer);
+    };
   }, []);
 
   useEffect(() => {
@@ -317,12 +326,18 @@ export function ClientDetailDashboard({
       const addresses = new Set(
         data.detail.addresses.map((address) => address.ip),
       );
-      const matchingFlows = snapshot.active_flows.filter(
-        (flow) =>
-          addresses.has(flow.client_ip) &&
-          (scope === "all" || flow.scope === scope),
-      );
-      setActiveFlows(matchingFlows.length);
+      const count = snapshot.active_flow_counts
+        ? Array.from(addresses).reduce(
+            (total, address) =>
+              total + (snapshot.active_flow_counts?.[address]?.[scope] ?? 0),
+            0,
+          )
+        : (snapshot.active_flows?.filter(
+            (flow) =>
+              addresses.has(flow.client_ip) &&
+              (scope === "all" || flow.scope === scope),
+          ).length ?? 0);
+      setActiveFlows(count);
       const hasTraffic =
         (clientTraffic?.upload_bytes_per_second ?? 0) > 0 ||
         (clientTraffic?.download_bytes_per_second ?? 0) > 0;
@@ -420,17 +435,20 @@ export function ClientDetailDashboard({
 
   useEffect(() => {
     if (!data) return;
-    const events = new EventSource("/api/realtime");
-    events.onopen = () => setStreamConnected(true);
-    events.addEventListener("snapshot", (event) => {
-      try {
-        applySnapshot(JSON.parse(event.data) as RealtimeSnapshot);
-      } catch {
-        setStreamConnected(false);
-      }
-    });
-    events.onerror = () => setStreamConnected(false);
-    return () => events.close();
+    return subscribeVisibleEventSource(
+      "/api/realtime?summary=true&clients=true",
+      (events) => {
+        events.onopen = () => setStreamConnected(true);
+        events.addEventListener("snapshot", (event) => {
+          try {
+            applySnapshot(JSON.parse(event.data) as RealtimeSnapshot);
+          } catch {
+            setStreamConnected(false);
+          }
+        });
+        events.onerror = () => setStreamConnected(false);
+      },
+    );
   }, [applySnapshot, data]);
 
   const client = data?.detail.client;

@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
@@ -349,26 +349,6 @@ pub fn prune_releases(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Reads a component body without permitting unbounded allocation.
-///
-/// # Errors
-/// Returns an error for invalid declared sizes, oversized bodies, or I/O failures.
-pub fn read_bounded(mut response: impl Read, expected: u64) -> Result<Vec<u8>, String> {
-    if expected == 0 || expected > MAX_BINARY_BYTES {
-        return Err("component download size is outside the accepted range".into());
-    }
-    let mut bytes = Vec::with_capacity(usize::try_from(expected).map_err(display)?);
-    response
-        .by_ref()
-        .take(MAX_BINARY_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(display)?;
-    if u64::try_from(bytes.len()).map_err(display)? > MAX_BINARY_BYTES {
-        return Err("component download exceeded maximum size".into());
-    }
-    Ok(bytes)
-}
-
 fn replace_symlink(path: &Path, target: &Path) -> Result<(), String> {
     let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
     match fs::remove_file(&temporary) {
@@ -572,7 +552,6 @@ mod tests {
         switch_current(root.path(), &bin1).unwrap();
         assert_eq!(current_binary(root.path()), Some(bin1.clone()));
 
-        // Upgrade to v2
         let mut m2 = manifest(b"v2");
         m2.version = "1.2.4".into();
         let seed: [u8; 32] =
@@ -591,7 +570,6 @@ mod tests {
         assert_eq!(current_binary(root.path()), Some(bin2.clone()));
         assert_eq!(previous_binary(root.path()), Some(bin1.clone()));
 
-        // Rollback: switch back to previous
         let prev = previous_binary(root.path()).unwrap();
         switch_current(root.path(), &prev).unwrap();
         assert_eq!(current_binary(root.path()), Some(bin1.clone()));

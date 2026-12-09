@@ -107,6 +107,9 @@ pub(crate) fn router() -> Router<CollectorState> {
 }
 
 async fn application_icon(State(state): State<CollectorState>, Path(id): Path<String>) -> Response {
+    if state.is_demo() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let (application, organization) = state.icon_application_context(&id);
     let Some(application) = application else {
         return StatusCode::NOT_FOUND.into_response();
@@ -119,6 +122,9 @@ async fn organization_icon(
     State(state): State<CollectorState>,
     Path(id): Path<String>,
 ) -> Response {
+    if state.is_demo() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let Some(organization) = state.icon_organization_context(&id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -129,6 +135,9 @@ async fn domain_icon(
     State(state): State<CollectorState>,
     Path(hostname): Path<String>,
 ) -> Response {
+    if state.is_demo() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let normalized = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
     if !ClassifierHandle::valid_icon_hostname_for_metadata(&normalized) {
         return StatusCode::BAD_REQUEST.into_response();

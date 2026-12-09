@@ -1,71 +1,29 @@
 #!/bin/sh
+# On an approved, idle OpenWrt test router with an enrolled test configuration.
 set -eu
-
-# NetQmon Agent Hardware Validation & Smoke Test Script
-# Usage on target router: sh validate-hardware.sh [AGENT_BIN_OR_IPK]
-
-echo "========================================================"
-echo " NetQmon Agent Hardware Capability & Validation Script"
-echo "========================================================"
-
-# 1. System Architecture & Kernel Information
-echo "[1/6] Inspecting Target System Architecture..."
+: "${NQM_INTERFACE:?select an isolated test interface}"
+[ "${NQM_HARDWARE_APPROVED:-}" = 1 ] || { echo 'Hardware approval required' >&2; exit 2; }
+agent=${1:-netqmon-agent}
 uname -a
-echo "Architecture: $(uname -m)"
-if [ -f /etc/openwrt_release ]; then
-    cat /etc/openwrt_release
-fi
-
-# 2. Kernel Module & BPF Subsystem Requirements
-echo ""
-echo "[2/6] Checking Required Kernel Modules..."
-check_kmod() {
-    mod="$1"
-    if lsmod | grep -q "^$mod"; then
-        echo "  - Module $mod: Loaded [OK]"
-    else
-        echo "  - Module $mod: NOT loaded [WARN]"
+cat /etc/openwrt_release
+"$agent" --version
+"$agent" doctor --interface "$NQM_INTERFACE"
+"$agent" run --interface "$NQM_INTERFACE" &
+pid=$!
+trap 'kill -TERM "$pid" 2>/dev/null || : ' EXIT
+trap 'exit 1' INT TERM
+sleep 5
+kill -TERM "$pid"
+remaining=10
+while kill -0 "$pid" 2>/dev/null; do
+    if [ "$remaining" -eq 0 ]; then
+        kill -KILL "$pid"
+        echo "Smoke process did not stop after SIGTERM" >&2
+        exit 1
     fi
-}
-check_kmod "act_bpf" || true
-check_kmod "cls_bpf" || true
-check_kmod "sch_ingress" || true
-
-# 3. Mounts & BPF Filesystem
-echo ""
-echo "[3/6] Checking BPF Filesystem..."
-if mount | grep -q "type bpf"; then
-    echo "  - /sys/fs/bpf: Mounted [OK]"
-else
-    echo "  - /sys/fs/bpf: Not mounted, attempting to mount..."
-    mount -t bpf bpf /sys/fs/bpf || echo "  - Warning: Failed to mount bpffs"
-fi
-
-# 4. Agent Binary Verification (if binary provided)
-AGENT_BIN="${1:-netqmon-agent}"
-if command -v "$AGENT_BIN" >/dev/null 2>&1; then
-    echo ""
-    echo "[4/6] Checking Agent Binary & Static Linkage..."
-    "$AGENT_BIN" --version || { echo "Failed to execute $AGENT_BIN --version"; exit 1; }
-
-    # 5. Doctor Capability Probe
-    echo ""
-    echo "[5/6] Executing Agent Doctor Capability Probe..."
-    "$AGENT_BIN" doctor || echo "  - Notice: Doctor reported issues (see output above)"
-
-    # 6. Minimal Smoke Run (5 seconds)
-    echo ""
-    echo "[6/6] Executing Non-Destructive Smoke Run (5s timeout)..."
-    timeout 5 "$AGENT_BIN" run --interfaces br-lan --log-level debug || true
-    echo "Smoke run completed without kernel panic or unhandled abort."
-else
-    echo ""
-    echo "[INFO] '$AGENT_BIN' not found in PATH or arguments. Install IPK/APK first:"
-    echo "  opkg install netqmon-agent_*.ipk"
-    echo "Then re-run this validation script."
-fi
-
-echo ""
-echo "========================================================"
-echo " Validation Script Finished."
-echo "========================================================"
+    remaining=$((remaining - 1))
+    sleep 1
+done
+wait "$pid"
+trap - EXIT INT TERM
+echo 'Agent survived the smoke interval and shut down successfully.'

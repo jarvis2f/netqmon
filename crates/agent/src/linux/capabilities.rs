@@ -3,7 +3,7 @@ use std::fs;
 use std::mem::MaybeUninit;
 use std::os::fd::AsFd as _;
 
-use libbpf_rs::skel::{OpenSkel as _, SkelBuilder as _};
+use libbpf_rs::skel::SkelBuilder as _;
 use libbpf_rs::{MapHandle, MapType};
 use nix::net::if_::if_nametoindex;
 
@@ -141,24 +141,52 @@ impl fmt::Display for CapabilityReport {
 pub(super) fn probe(config: &AgentConfig) -> CapabilityReport {
     let interface = interfaces_check(&config.interfaces);
     let interface_available = interface.status == Status::Ok;
-    let mut checks = vec![architecture_check(), kernel_check(), interface];
-    checks.push(map_check("BPF syscall", MapType::Hash, 4, 4, 1));
-    checks.push(map_check("BPF_MAP_TYPE_HASH", MapType::Hash, 4, 4, 1));
-    checks.push(map_check(
-        "BPF_MAP_TYPE_LRU_HASH",
-        MapType::LruHash,
-        4,
-        8,
-        1,
-    ));
-    checks.push(map_check("BPF_MAP_TYPE_ARRAY", MapType::Array, 4, 8, 1));
-    checks.push(map_check(
-        "BPF_MAP_TYPE_RINGBUF",
-        MapType::RingBuf,
-        0,
-        0,
-        4096,
-    ));
+    let mut checks = vec![
+        architecture_check(),
+        kernel_check(),
+        kernel_btf_check(),
+        interface,
+    ];
+    let token = super::bpf_token::BpfToken::discover();
+    checks.push(Check {
+        name: "BPF token",
+        status: if token.is_ok() {
+            Status::Ok
+        } else {
+            Status::Fail
+        },
+        detail: match &token {
+            Ok(Some(_)) => "delegated bpffs token enabled".into(),
+            Ok(None) => "disabled or no delegated bpffs; using system capabilities".into(),
+            Err(error) => format!("{error:#}"),
+        },
+        required: true,
+    });
+    let options = token.as_ref().map(|token| {
+        token.as_ref().map_or_else(
+            super::map_options::map_create_options,
+            super::bpf_token::BpfToken::map_options,
+        )
+    });
+    for (name, map_type, key_size, value_size, max_entries) in [
+        ("BPF syscall", MapType::Hash, 4, 4, 1),
+        ("BPF_MAP_TYPE_HASH", MapType::Hash, 4, 4, 1),
+        ("BPF_MAP_TYPE_LRU_HASH", MapType::LruHash, 4, 8, 1),
+        ("BPF_MAP_TYPE_ARRAY", MapType::Array, 4, 8, 1),
+        ("BPF_MAP_TYPE_PERCPU_ARRAY", MapType::PercpuArray, 4, 8, 1),
+        ("BPF_MAP_TYPE_PROG_ARRAY", MapType::ProgArray, 4, 4, 1),
+        ("BPF_MAP_TYPE_RINGBUF", MapType::RingBuf, 0, 0, 4096),
+    ] {
+        checks.push(map_check(
+            name,
+            map_type,
+            key_size,
+            value_size,
+            max_entries,
+            &options,
+        ));
+    }
+    checks.push(program_load_check(config));
     let (attach_check, attach_backend, attach_detail) = if interface_available {
         attach_check(config)
     } else {
@@ -251,7 +279,7 @@ fn attach_check(config: &AgentConfig) -> (Check, Option<tc::ActiveBackend>, Stri
                 "unknown"
             };
             let detail = format!(
-                "backend={backend}; attach=failed; order={}; conflict={conflict}; error={error}",
+                "backend={backend}; attach=failed; order={}; conflict={conflict}; error={error:#}",
                 attach_order(config, backend)
             );
             (
@@ -291,7 +319,7 @@ pub(super) fn probe_tcx_backend(config: &AgentConfig) -> libbpf_rs::Result<()> {
         .maps
         .flow_map
         .set_max_entries(config.max_flows)?;
-    let skeleton = open_skeleton.load()?;
+    let skeleton = super::bpf_token::load(open_skeleton)?;
     let mut links = Vec::new();
     for ifindex in ifindices {
         links.push(TcxLinks::attach(
@@ -321,7 +349,7 @@ fn probe_netlink_backend(config: &AgentConfig) -> libbpf_rs::Result<()> {
         .maps
         .flow_map
         .set_max_entries(config.max_flows)?;
-    let skeleton = open_skeleton.load()?;
+    let skeleton = super::bpf_token::load(open_skeleton)?;
     let mut hooks = Vec::new();
     for ifindex in ifindices {
         hooks.push(NetlinkHooks::attach_probe(
@@ -374,6 +402,73 @@ fn kernel_check() -> Check {
     }
 }
 
+fn kernel_btf_check() -> Check {
+    kernel_btf_check_at(std::path::Path::new("/sys/kernel/btf/vmlinux"))
+}
+
+fn kernel_btf_check_at(path: &std::path::Path) -> Check {
+    match fs::File::open(path) {
+        Ok(_) => Check {
+            name: "Kernel BTF",
+            status: Status::Ok,
+            detail: path.display().to_string(),
+            required: false,
+        },
+        Err(error) => Check {
+            name: "Kernel BTF",
+            status: Status::Warn,
+            detail: format!(
+                "{}: {error}; static skb helpers support kernels without BTF; see BPF program load result",
+                path.display()
+            ),
+            required: false,
+        },
+    }
+}
+
+// A minimal attach probe cannot detect verifier failures in the real packet
+// parser. Load the actual programs without attaching them to live traffic.
+fn program_load_check(config: &AgentConfig) -> Check {
+    let result = (|| -> libbpf_rs::Result<()> {
+        let mut object = MaybeUninit::uninit();
+        let mut skeleton = FlowSkelBuilder::default().open(&mut object)?;
+        skeleton.progs.netqmon_attach_probe.set_autoload(false);
+        skeleton.maps.flow_map.set_max_entries(config.max_flows)?;
+        skeleton
+            .maps
+            .sample_budgets
+            .set_max_entries(if config.sample_enabled {
+                config.max_flows
+            } else {
+                1
+            })?;
+        if let Some(rodata) = skeleton.maps.rodata_data.as_deref_mut() {
+            rodata.sample_enabled = u8::from(config.sample_enabled);
+            rodata.sample_max_packets_per_direction =
+                u32::from(config.sample_max_packets_per_direction);
+            rodata.sample_max_bytes_per_packet =
+                u32::try_from(config.sample_max_bytes_per_packet).unwrap_or(1024);
+            rodata.sample_max_bytes_per_flow =
+                u32::try_from(config.sample_max_bytes_per_flow).unwrap_or(4096);
+        }
+        let _loaded = super::bpf_token::load(skeleton)?;
+        Ok(())
+    })();
+    Check {
+        name: "BPF program",
+        status: if result.is_ok() {
+            Status::Ok
+        } else {
+            Status::Fail
+        },
+        detail: result.map_or_else(
+            |error| format!("ingress/egress load failed: {error:#}; see verifier log above"),
+            |()| "full ingress/egress programs loaded; no traffic hooks changed".into(),
+        ),
+        required: true,
+    }
+}
+
 fn interfaces_check(interfaces: &[String]) -> Check {
     let resolved = interfaces
         .iter()
@@ -404,16 +499,23 @@ fn map_check(
     key_size: u32,
     value_size: u32,
     max_entries: u32,
+    options: &Result<libbpf_rs::libbpf_sys::bpf_map_create_opts, &libbpf_rs::Error>,
 ) -> Check {
-    let options = super::map_options::map_create_options();
-    match MapHandle::create(
-        map_type,
-        Some("nqm_doctor"),
-        key_size,
-        value_size,
-        max_entries,
-        &options,
-    ) {
+    let result = options
+        .as_ref()
+        .map_err(|error| format!("BPF token unavailable: {error:#}"))
+        .and_then(|options| {
+            MapHandle::create(
+                map_type,
+                Some("nqm_doctor"),
+                key_size,
+                value_size,
+                max_entries,
+                options,
+            )
+            .map_err(|error| error.to_string())
+        });
+    match result {
         Ok(map) => {
             drop(map);
             Check {
@@ -426,7 +528,7 @@ fn map_check(
         Err(error) => Check {
             name,
             status: Status::Fail,
-            detail: error.to_string(),
+            detail: error,
             required: true,
         },
     }
@@ -477,7 +579,21 @@ fn firewall_hw_flow_offload_enabled(firewall: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{CapabilityReport, Check, Status, firewall_hw_flow_offload_enabled};
+    use super::{
+        CapabilityReport, Check, Status, firewall_hw_flow_offload_enabled, kernel_btf_check_at,
+    };
+
+    #[test]
+    fn missing_kernel_btf_is_reported_without_rejecting_compatible_kernels() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("vmlinux");
+        let check = kernel_btf_check_at(&path);
+        assert_eq!(check.status, Status::Warn);
+        assert!(!check.required);
+        assert!(check.detail.contains("BPF program load result"));
+        std::fs::write(&path, []).unwrap();
+        assert_eq!(kernel_btf_check_at(&path).status, Status::Ok);
+    }
 
     #[test]
     fn required_failure_controls_health_and_report_is_tabular() {

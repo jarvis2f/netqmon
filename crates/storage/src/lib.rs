@@ -1,64 +1,44 @@
-//! SQLite-backed persistence and aggregation for netqmon.
+//! SQLite control-plane, journal/Parquet traffic engine, and ClickHouse persistence for netqmon.
 
-use std::collections::HashMap;
-use std::path::Path;
-use std::time::Duration;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use netqmon_protocol::v1::{FlowDelta, FlowLifecycle, TelemetryBatch};
+use netqmon_protocol::v1::{FlowDelta, TelemetryBatch};
+use rusqlite::Transaction;
 use rusqlite::types::{Type, Value};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
-mod attribution;
+pub mod control_plane_import;
+pub mod insight_minutes;
 
-const INITIAL_MIGRATION: &str = include_str!("../../../migrations/sqlite/0001_initial.sql");
-const PROTOCOL_MIGRATION: &str =
-    include_str!("../../../migrations/sqlite/0002_traffic_scope_protocol.sql");
-const SCOPE_TIMESTAMP_MIGRATION: &str =
-    include_str!("../../../migrations/sqlite/0003_traffic_scope_timestamp.sql");
-const PROTOCOL_ONLY_APPLICATION_MIGRATION: &str =
-    include_str!("../../../migrations/sqlite/0004_protocol_only_app_rollup.sql");
-const PROTOCOL_APPLICATION_ROLLUP_MIGRATION: &str =
-    include_str!("../../../migrations/sqlite/0005_protocol_application_rollup.sql");
-const MIGRATIONS: [(i64, &str); 7] = [
-    (1, INITIAL_MIGRATION),
-    (2, PROTOCOL_MIGRATION),
-    (3, SCOPE_TIMESTAMP_MIGRATION),
-    (4, PROTOCOL_ONLY_APPLICATION_MIGRATION),
-    (5, PROTOCOL_APPLICATION_ROLLUP_MIGRATION),
-    (
-        6,
-        include_str!("../../../migrations/sqlite/0006_flow_rollup_contributions.sql"),
-    ),
-    (
-        7,
-        include_str!("../../../migrations/sqlite/0007_dns_answer_lookup.sql"),
-    ),
-];
-const SAME_DEVICE_DNS_QUERY: &str =
-    "SELECT dns.domain FROM device_addresses client
-     JOIN devices d ON d.id=client.device_id
-     JOIN device_addresses source ON source.device_id=d.id
-     JOIN dns_observations dns ON dns.gateway_id=d.gateway_id AND dns.client_ip=source.ip
-     WHERE d.gateway_id=?1 AND client.ip=?2 AND dns.answer_ip = ?3
-       AND dns.observed_at <= ?4 AND dns.expires_at > ?4
-       AND client.first_seen<=?4 AND client.last_seen>=?4-300000
-           AND source.first_seen<=dns.observed_at AND source.last_seen>=dns.observed_at-300000
-           AND NOT EXISTS (
-             SELECT 1 FROM device_addresses other JOIN devices od ON od.id=other.device_id
-             WHERE od.gateway_id=?1 AND other.device_id!=d.id AND (
-               (other.ip=?2 AND other.first_seen<=?4 AND other.last_seen>=?4-300000) OR
-               (other.ip=dns.client_ip AND other.first_seen<=dns.observed_at AND other.last_seen>=dns.observed_at-300000)
-             )
-           )
-     ORDER BY dns.observed_at DESC, dns.id DESC LIMIT 1";
-pub(crate) const PROTOCOL_APPLICATION_PREFIX: &str = "protocol:";
-const MINUTE_MS: i64 = 60 * 1_000;
-const HOUR_MS: i64 = 60 * MINUTE_MS;
-const DAY_MS: i64 = 24 * HOUR_MS;
-const FLOW_CHECKPOINT_MS: i64 = 5 * MINUTE_MS;
-const DIMENSIONS: [&str; 5] = ["total", "device", "application", "domain", "destination"];
+mod aggregate;
+mod archive;
+mod cold;
+mod dedup;
+mod dictionary;
+pub mod engine;
+mod fact;
+mod ingest;
+mod journal;
+mod manifest;
+mod page_cache;
+pub mod query;
+mod seal;
+mod store;
+
+mod sqlite;
+#[cfg(test)]
+use sqlite::SAME_DEVICE_DNS_QUERY;
+pub use sqlite::{SqliteStorage, WalCheckpointStats};
+pub(crate) use sqlite::{
+    attribution_evidence_type, control_plane_migrate, sqlite_traffic_removed_error,
+    wal_sidecar_path,
+};
 
 /// Default database location for the single-container deployment.
 pub const DEFAULT_DATABASE_PATH: &str = "/data/netqmon.db";
@@ -68,6 +48,27 @@ pub struct GatewayRecord {
     pub id: String,
     pub agent_token_hash: [u8; 32],
     pub last_seen_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TiePreference {
+    KeepExisting,
+    PreferIncoming,
+}
+
+impl TiePreference {
+    fn prefers_incoming(self) -> bool {
+        matches!(self, Self::PreferIncoming)
+    }
+}
+
+/// One client-scoped DNS history lookup with a caller-bounded time window.
+#[derive(Clone, Copy, Debug)]
+pub struct RecentDomainLookup<'a> {
+    pub client_ip: &'a [u8],
+    pub answer_ip: &'a [u8],
+    pub at_ms: u64,
+    pub not_before_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,6 +110,148 @@ pub struct FlowAttribution {
     pub evidence_json: String,
 }
 
+impl FlowAttribution {
+    pub(crate) fn known_dimension(id: &str) -> bool {
+        !id.is_empty() && id != "unknown"
+    }
+
+    fn improves_dimension(
+        old: &str,
+        old_score: f64,
+        new: &str,
+        new_score: f64,
+        tie: TiePreference,
+    ) -> bool {
+        Self::known_dimension(new)
+            && (!Self::known_dimension(old)
+                || new_score > old_score
+                || (tie.prefers_incoming() && new != old && new_score == old_score))
+    }
+
+    /// Merges incoming dimension-level classification evidence into `self`,
+    /// returning `true` when any field changed.
+    pub fn merge(&mut self, incoming: &Self) -> bool {
+        self.merge_with_tie_preference(incoming, TiePreference::KeepExisting)
+    }
+
+    pub(crate) fn merge_prefer_incoming(&mut self, incoming: &Self) -> bool {
+        self.merge_with_tie_preference(incoming, TiePreference::PreferIncoming)
+    }
+
+    fn should_update_fallback_classification(
+        application_id: &str,
+        existing: &str,
+        incoming: &str,
+        improved_non_application: bool,
+    ) -> bool {
+        !Self::known_dimension(application_id)
+            && Self::known_dimension(incoming)
+            && (!Self::known_dimension(existing) || improved_non_application)
+    }
+
+    fn merge_with_tie_preference(&mut self, incoming: &Self, tie: TiePreference) -> bool {
+        let app = Self::improves_dimension(
+            &self.application_id,
+            self.application_confidence,
+            &incoming.application_id,
+            incoming.application_confidence,
+            tie,
+        );
+        let org = Self::improves_dimension(
+            &self.organization_id,
+            self.organization_confidence,
+            &incoming.organization_id,
+            incoming.organization_confidence,
+            tie,
+        );
+        let protocol = Self::improves_dimension(
+            &self.protocol_id,
+            self.protocol_confidence,
+            &incoming.protocol_id,
+            incoming.protocol_confidence,
+            tie,
+        );
+        if app {
+            self.application_id.clone_from(&incoming.application_id);
+            self.application_confidence = incoming.application_confidence;
+        }
+        if org {
+            self.organization_id.clone_from(&incoming.organization_id);
+            self.organization_confidence = incoming.organization_confidence;
+        }
+        if protocol {
+            self.protocol_id.clone_from(&incoming.protocol_id);
+            self.protocol_confidence = incoming.protocol_confidence;
+        }
+        let category = Self::should_update_fallback_classification(
+            &self.application_id,
+            &self.category_id,
+            &incoming.category_id,
+            protocol || org,
+        );
+        let role = Self::should_update_fallback_classification(
+            &self.application_id,
+            &self.traffic_role,
+            &incoming.traffic_role,
+            protocol || org,
+        );
+        if app {
+            self.category_id.clone_from(&incoming.category_id);
+            self.traffic_role.clone_from(&incoming.traffic_role);
+        } else {
+            if category {
+                self.category_id.clone_from(&incoming.category_id);
+            }
+            if role {
+                self.traffic_role.clone_from(&incoming.traffic_role);
+            }
+        }
+        let domain = incoming.domain.is_some() && (self.domain.is_none() || app);
+        if domain {
+            self.domain.clone_from(&incoming.domain);
+        }
+        if app || org || protocol || category || role {
+            let mut evidence: Vec<serde_json::Value> =
+                serde_json::from_str(&self.evidence_json).unwrap_or_default();
+            for item in serde_json::from_str::<Vec<serde_json::Value>>(&incoming.evidence_json)
+                .unwrap_or_default()
+            {
+                if !evidence.contains(&item) {
+                    evidence.push(item);
+                }
+            }
+            self.evidence_json =
+                serde_json::to_string(&evidence).unwrap_or_else(|_| "[]".to_owned());
+            if app || !Self::known_dimension(&self.application_id) {
+                self.reason.clone_from(&incoming.reason);
+            }
+        }
+        self.confidence = if Self::known_dimension(&self.application_id) {
+            self.application_confidence
+        } else if Self::known_dimension(&self.protocol_id) {
+            self.protocol_confidence
+        } else {
+            self.organization_confidence
+        };
+        app || org || protocol || category || role || domain
+    }
+
+    fn is_default(&self) -> bool {
+        self.domain.is_none()
+            && self.organization_id == "unknown"
+            && self.application_id == "unknown"
+            && self.category_id == "unknown"
+            && self.traffic_role == "unknown"
+            && self.protocol_id == "unknown"
+            && self.organization_confidence == 0.0
+            && self.application_confidence == 0.0
+            && self.protocol_confidence == 0.0
+            && self.confidence == 0.0
+            && self.reason == "no matching rule"
+            && self.evidence_json == "[]"
+    }
+}
+
 impl Default for FlowAttribution {
     fn default() -> Self {
         Self {
@@ -125,6 +268,19 @@ impl Default for FlowAttribution {
             reason: "no matching rule".to_owned(),
             evidence_json: "[]".to_owned(),
         }
+    }
+}
+
+fn default_active_attribution() -> &'static Arc<FlowAttribution> {
+    static DEFAULT: OnceLock<Arc<FlowAttribution>> = OnceLock::new();
+    DEFAULT.get_or_init(|| Arc::new(FlowAttribution::default()))
+}
+
+fn shared_active_attribution(attribution: FlowAttribution) -> Arc<FlowAttribution> {
+    if attribution.is_default() {
+        Arc::clone(default_active_attribution())
+    } else {
+        Arc::new(attribution)
     }
 }
 
@@ -187,7 +343,7 @@ pub struct RetentionPolicy {
 impl Default for RetentionPolicy {
     fn default() -> Self {
         Self {
-            flow_sessions_days: 7,
+            flow_sessions_days: 1,
             dns_days: 7,
             minute_days: 30,
             hour_days: 365,
@@ -196,13 +352,15 @@ impl Default for RetentionPolicy {
     }
 }
 
+/// ClickHouse storage and HTTP client.
 pub mod clickhouse;
 pub use clickhouse::{ClickHouseClient, ClickHouseConfig, ClickHouseStorage, from_hex, to_hex};
 
-/// Unified storage error covering SQLite and `ClickHouse` operations.
+/// Unified storage error covering SQLite, local traffic storage, and `ClickHouse` operations.
 #[derive(Debug)]
 pub enum StorageError {
     Sqlite(rusqlite::Error),
+    Traffic(std::io::Error),
     ClickHouse(String),
     Connection(String),
     Serialization(String),
@@ -213,6 +371,7 @@ impl std::fmt::Display for StorageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Sqlite(err) => write!(f, "sqlite error: {err}"),
+            Self::Traffic(err) => write!(f, "traffic storage error: {err}"),
             Self::ClickHouse(err) => write!(f, "clickhouse error: {err}"),
             Self::Connection(err) => write!(f, "storage connection error: {err}"),
             Self::Serialization(err) => write!(f, "storage serialization error: {err}"),
@@ -225,6 +384,7 @@ impl std::error::Error for StorageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Sqlite(err) => Some(err),
+            Self::Traffic(err) => Some(err),
             _ => None,
         }
     }
@@ -239,13 +399,15 @@ impl From<rusqlite::Error> for StorageError {
 pub type StorageResult<T> = Result<T, StorageError>;
 
 pub trait StorageBackend {
+    fn load_setting(&self, key: &str) -> StorageResult<Option<String>>;
+    fn save_setting(&mut self, key: &str, value: &str, now_ms: u64) -> StorageResult<()>;
     /// Loads the enrolled Gateway, if present.
     ///
     /// # Errors
     ///
     /// Returns an error when backend cannot execute or decode the query.
     fn gateway(&self) -> StorageResult<Option<GatewayRecord>>;
-    /// Creates the v1 Gateway if none is enrolled.
+    /// Creates the Gateway if none is enrolled.
     ///
     /// # Errors
     ///
@@ -368,6 +530,40 @@ pub trait StorageBackend {
         answer_ip: &[u8],
         at_ms: u64,
     ) -> StorageResult<Option<String>>;
+    /// Resolves the latest DNS observation within an explicit history window,
+    /// including observations whose advertised DNS TTL has elapsed.
+    fn resolve_recent_domain(
+        &self,
+        gateway_id: &str,
+        client_ip: &[u8],
+        answer_ip: &[u8],
+        at_ms: u64,
+        not_before_ms: u64,
+    ) -> StorageResult<Option<(String, u64)>> {
+        Ok(self
+            .resolve_domain(gateway_id, client_ip, answer_ip, at_ms)?
+            .map(|domain| (domain, at_ms.max(not_before_ms))))
+    }
+    /// Resolves multiple recent-domain windows in order. Backends with batch
+    /// query support should override this method to avoid one query per key.
+    fn resolve_recent_domains(
+        &self,
+        gateway_id: &str,
+        lookups: &[RecentDomainLookup<'_>],
+    ) -> StorageResult<Vec<Option<(String, u64)>>> {
+        lookups
+            .iter()
+            .map(|lookup| {
+                self.resolve_recent_domain(
+                    gateway_id,
+                    lookup.client_ip,
+                    lookup.answer_ip,
+                    lookup.at_ms,
+                    lookup.not_before_ms,
+                )
+            })
+            .collect()
+    }
     /// Queries minute totals in the half-open time range.
     ///
     /// # Errors
@@ -391,14 +587,26 @@ pub trait StorageBackend {
     /// # Errors
     ///
     /// Returns an error if policy cannot be read.
-    fn load_retention_policy(&self) -> StorageResult<RetentionPolicy>;
+    fn load_retention_policy(&self) -> StorageResult<RetentionPolicy> {
+        Ok(self
+            .load_setting("retention")?
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default())
+    }
     /// Saves the retention policy.
     ///
     /// # Errors
     ///
     /// Returns an error if policy cannot be saved.
-    fn save_retention_policy(&mut self, policy: &RetentionPolicy, now_ms: u64)
-    -> StorageResult<()>;
+    fn save_retention_policy(
+        &mut self,
+        policy: &RetentionPolicy,
+        now_ms: u64,
+    ) -> StorageResult<()> {
+        let value = serde_json::to_string(policy)
+            .map_err(|e| StorageError::Serialization(e.to_string()))?;
+        self.save_setting("retention", &value, now_ms)
+    }
     /// Counts currently active flows.
     ///
     /// # Errors
@@ -421,832 +629,7 @@ pub trait StorageBackend {
     fn backend_name(&self) -> &'static str;
 }
 
-/// The single SQLite writer owned by the Collector.
-#[derive(Debug)]
-pub struct SqliteStorage {
-    connection: Connection,
-    active_flows: HashMap<FlowKey, ActiveFlow>,
-}
-
-impl SqliteStorage {
-    /// Opens or creates a database, configures it, and applies migrations.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the database cannot be opened, configured, or migrated.
-    pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
-        Self::from_connection(Connection::open(path)?)
-    }
-
-    /// Creates a migrated in-memory backend.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when SQLite cannot initialize or migrate the database.
-    pub fn open_in_memory() -> rusqlite::Result<Self> {
-        Self::from_connection(Connection::open_in_memory()?)
-    }
-
-    fn from_connection(connection: Connection) -> rusqlite::Result<Self> {
-        connection.busy_timeout(Duration::from_secs(5))?;
-        connection.pragma_update(None, "foreign_keys", "ON")?;
-        connection.pragma_update(None, "journal_mode", "WAL")?;
-        connection.pragma_update(None, "synchronous", "NORMAL")?;
-        migrate(&connection)?;
-        let active_flows = load_active_flows(&connection)?;
-        Ok(Self {
-            connection,
-            active_flows,
-        })
-    }
-
-    /// Loads the single enrolled Gateway.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when SQLite cannot execute or decode the query.
-    pub fn gateway(&self) -> rusqlite::Result<Option<GatewayRecord>> {
-        self.connection
-            .query_row(
-                "SELECT id, agent_token_hash, last_seen FROM gateways ORDER BY created_at LIMIT 1",
-                [],
-                |row| {
-                    let token_hash: Vec<u8> = row.get(1)?;
-                    let agent_token_hash = token_hash.try_into().map_err(|_| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            1,
-                            Type::Blob,
-                            Box::new(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "agent token hash must contain 32 bytes",
-                            )),
-                        )
-                    })?;
-                    let last_seen = row.get::<_, i64>(2)?;
-                    let last_seen_ms = u64::try_from(last_seen).map_err(|_| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            2,
-                            Type::Integer,
-                            Box::new(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "gateway last_seen must be non-negative",
-                            )),
-                        )
-                    })?;
-                    Ok(GatewayRecord {
-                        id: row.get(0)?,
-                        agent_token_hash,
-                        last_seen_ms,
-                    })
-                },
-            )
-            .optional()
-    }
-
-    /// Creates the v1 Gateway if none is enrolled.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when SQLite cannot execute the insert.
-    pub fn save_gateway(
-        &mut self,
-        gateway_id: &str,
-        name: &str,
-        agent_version: &str,
-        agent_token_hash: &[u8],
-        now_ms: u64,
-    ) -> rusqlite::Result<bool> {
-        let count: i64 = self
-            .connection
-            .query_row("SELECT COUNT(*) FROM gateways", [], |row| row.get(0))?;
-        if count != 0 {
-            return Ok(false);
-        }
-        self.connection.execute(
-            "INSERT INTO gateways(
-                id, site_id, name, agent_token_hash, agent_version, status, last_seen, created_at
-             ) VALUES (?1, 'default', ?2, ?3, ?4, 'online', ?5, ?5)",
-            params![
-                gateway_id,
-                name,
-                agent_token_hash,
-                agent_version,
-                to_i64(now_ms)
-            ],
-        )?;
-        Ok(true)
-    }
-
-    /// Rotates credentials when the persisted Gateway has been stale long
-    /// enough, preserving the Gateway ID and all child history.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when SQLite cannot execute the conditional update.
-    pub fn replace_stale_gateway(
-        &mut self,
-        gateway_id: &str,
-        name: &str,
-        agent_version: &str,
-        agent_token_hash: &[u8],
-        stale_before_ms: u64,
-        now_ms: u64,
-    ) -> rusqlite::Result<bool> {
-        let updated = self.connection.execute(
-            "UPDATE gateways SET name = ?2, agent_token_hash = ?3,
-                agent_version = ?4, status = 'online', last_seen = ?5
-             WHERE id = ?1 AND last_seen <= ?6",
-            params![
-                gateway_id,
-                name,
-                agent_token_hash,
-                agent_version,
-                to_i64(now_ms),
-                to_i64(stale_before_ms),
-            ],
-        )?;
-        Ok(updated == 1)
-    }
-
-    /// Returns whether the first local administrator has been created.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the administrator lookup cannot be executed.
-    pub fn admin_exists(&self) -> rusqlite::Result<bool> {
-        self.connection
-            .query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |row| row.get(0))
-    }
-
-    /// Atomically creates the only local administrator.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the transaction cannot be started, queried, committed, or rolled
-    /// back, or if the administrator record cannot be inserted.
-    pub fn create_admin(
-        &mut self,
-        id: &str,
-        username: &str,
-        password_hash: &str,
-        now_ms: u64,
-    ) -> rusqlite::Result<bool> {
-        let transaction = self.connection.transaction()?;
-        let exists = transaction.query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |row| {
-            row.get::<_, bool>(0)
-        })?;
-        if exists {
-            transaction.rollback()?;
-            return Ok(false);
-        }
-        transaction.execute(
-            "INSERT INTO users(id, username, password_hash, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![id, username, password_hash, to_i64(now_ms)],
-        )?;
-        transaction.commit()?;
-        Ok(true)
-    }
-
-    /// Loads a local administrator by username.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the administrator lookup cannot be executed or decoded.
-    pub fn user_by_username(&self, username: &str) -> rusqlite::Result<Option<UserRecord>> {
-        self.connection
-            .query_row(
-                "SELECT id, username, password_hash FROM users WHERE username = ?1",
-                [username],
-                |row| {
-                    Ok(UserRecord {
-                        id: row.get(0)?,
-                        username: row.get(1)?,
-                        password_hash: row.get(2)?,
-                    })
-                },
-            )
-            .optional()
-    }
-
-    /// Updates client editable attributes (display_name, device_type).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the update query fails.
-    pub fn update_client(
-        &self,
-        id: i64,
-        display_name: Option<Option<&str>>,
-        device_type: Option<Option<&str>>,
-    ) -> rusqlite::Result<bool> {
-        let count: i64 = self.connection.query_row(
-            "SELECT COUNT(*) FROM devices WHERE id = ?1",
-            [id],
-            |row| row.get(0),
-        )?;
-        if count == 0 {
-            return Ok(false);
-        }
-        if display_name.is_none() && device_type.is_none() {
-            return Ok(true);
-        }
-        let mut sets = Vec::new();
-        let mut params: Vec<rusqlite::types::Value> = Vec::new();
-
-        if let Some(name_opt) = display_name {
-            sets.push(format!("display_name = ?{}", params.len() + 1));
-            match name_opt {
-                Some(name) if !name.trim().is_empty() => {
-                    params.push(rusqlite::types::Value::Text(name.trim().to_owned()));
-                }
-                _ => {
-                    params.push(rusqlite::types::Value::Null);
-                }
-            }
-        }
-
-        if let Some(type_opt) = device_type {
-            sets.push(format!("device_type = ?{}", params.len() + 1));
-            match type_opt {
-                Some(dtype) if !dtype.trim().is_empty() => {
-                    params.push(rusqlite::types::Value::Text(dtype.trim().to_owned()));
-                }
-                _ => {
-                    params.push(rusqlite::types::Value::Null);
-                }
-            }
-        }
-
-        let id_param_idx = params.len() + 1;
-        params.push(rusqlite::types::Value::Integer(id));
-
-        let sql = format!(
-            "UPDATE devices SET {} WHERE id = ?{}",
-            sets.join(", "),
-            id_param_idx
-        );
-        self.connection
-            .execute(&sql, rusqlite::params_from_iter(params))?;
-        Ok(true)
-    }
-
-    /// Replaces expired sessions and stores a new hashed session token.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the transaction cannot be started or committed, expired sessions
-    /// cannot be removed, or the new session cannot be inserted.
-    pub fn create_session(
-        &mut self,
-        user_id: &str,
-        token_hash: &[u8],
-        now_ms: u64,
-        expires_at_ms: u64,
-    ) -> rusqlite::Result<()> {
-        let transaction = self.connection.transaction()?;
-        transaction.execute(
-            "DELETE FROM auth_sessions WHERE expires_at <= ?1",
-            [to_i64(now_ms)],
-        )?;
-        transaction.execute(
-            "INSERT INTO auth_sessions(token_hash, user_id, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![token_hash, user_id, to_i64(now_ms), to_i64(expires_at_ms)],
-        )?;
-        transaction.commit()
-    }
-
-    /// Resolves an unexpired session from a hashed token.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the session lookup cannot be executed or decoded.
-    pub fn session(
-        &self,
-        token_hash: &[u8],
-        now_ms: u64,
-    ) -> rusqlite::Result<Option<SessionRecord>> {
-        self.connection
-            .query_row(
-                "SELECT users.id, users.username, auth_sessions.expires_at
-                 FROM auth_sessions JOIN users ON users.id = auth_sessions.user_id
-                 WHERE auth_sessions.token_hash = ?1 AND auth_sessions.expires_at > ?2",
-                params![token_hash, to_i64(now_ms)],
-                |row| {
-                    let expires_at: i64 = row.get(2)?;
-                    Ok(SessionRecord {
-                        user_id: row.get(0)?,
-                        username: row.get(1)?,
-                        expires_at: u64::try_from(expires_at).unwrap_or(0),
-                    })
-                },
-            )
-            .optional()
-    }
-
-    /// Revokes a session by its hashed token.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the session deletion cannot be executed.
-    pub fn delete_session(&mut self, token_hash: &[u8]) -> rusqlite::Result<bool> {
-        Ok(self.connection.execute(
-            "DELETE FROM auth_sessions WHERE token_hash = ?1",
-            [token_hash],
-        )? != 0)
-    }
-
-    /// Atomically deduplicates and persists all durable effects of a batch.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when any statement fails; the transaction is then rolled back.
-    pub fn persist_batch(
-        &mut self,
-        batch: &TelemetryBatch,
-        received_at_ms: u64,
-    ) -> rusqlite::Result<PersistDisposition> {
-        self.persist_classified_batch(batch, &[], &[], received_at_ms)
-    }
-
-    /// Atomically persists a batch with one optional attribution per Flow.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when any statement fails; the transaction is then rolled back.
-    pub fn persist_classified_batch(
-        &mut self,
-        batch: &TelemetryBatch,
-        attributions: &[FlowAttribution],
-        device_identities: &[DeviceIdentityUpdate],
-        received_at_ms: u64,
-    ) -> rusqlite::Result<PersistDisposition> {
-        let received_at = to_i64(received_at_ms);
-        let transaction = self.connection.transaction()?;
-        let inserted = transaction.execute(
-            "INSERT OR IGNORE INTO ingest_batches(gateway_id, boot_id, sequence, received_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                batch.gateway_id,
-                batch.boot_id,
-                to_i64(batch.sequence),
-                received_at
-            ],
-        )?;
-        if inserted == 0 {
-            transaction.rollback()?;
-            return Ok(PersistDisposition::Duplicate);
-        }
-
-        update_gateway(&transaction, batch, received_at)?;
-        persist_devices(&transaction, batch, device_identities)?;
-        persist_self_host_endpoint_evidence(&transaction, batch, attributions)?;
-        persist_dns(&transaction, batch)?;
-        let mut staged_active_flows = self.active_flows.clone();
-        update_active_flows(
-            &transaction,
-            &mut staged_active_flows,
-            batch,
-            attributions,
-            received_at,
-        )?;
-        transaction.commit()?;
-        self.active_flows = staged_active_flows;
-        Ok(PersistDisposition::Accepted)
-    }
-
-    /// Loads the accumulated identity evidence for one device.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when SQLite cannot execute or decode the query.
-    pub fn device_evidence(
-        &self,
-        gateway_id: &str,
-        mac: &[u8],
-    ) -> rusqlite::Result<Vec<DeviceEvidenceRecord>> {
-        let mut statement = self.connection.prepare(
-            "SELECT gateway_id, mac, source, field, value, confidence,
-                    first_seen, last_seen, hit_count, metadata_json
-             FROM device_evidence
-             WHERE gateway_id = ?1 AND mac = ?2
-             ORDER BY field, source, value",
-        )?;
-        statement
-            .query_map(params![gateway_id, mac], |row| {
-                Ok(DeviceEvidenceRecord {
-                    gateway_id: row.get(0)?,
-                    mac: row.get(1)?,
-                    source: row.get(2)?,
-                    field: row.get(3)?,
-                    value: row.get(4)?,
-                    confidence: row.get(5)?,
-                    first_seen: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
-                    last_seen: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
-                    hit_count: u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
-                    metadata_json: row.get(9)?,
-                })
-            })?
-            .collect()
-    }
-
-    /// Resolves the latest DNS answer scoped by Gateway and client, provided
-    /// the observation was already present and has not exceeded its TTL.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when SQLite cannot execute or decode the query.
-    pub fn resolve_domain(
-        &self,
-        gateway_id: &str,
-        client_ip: &[u8],
-        answer_ip: &[u8],
-        at_ms: u64,
-    ) -> rusqlite::Result<Option<String>> {
-        let exact = self.connection.query_row(
-            "SELECT domain FROM dns_observations WHERE gateway_id=?1 AND client_ip=?2 AND answer_ip=?3
-             AND observed_at<=?4 AND expires_at>?4 ORDER BY observed_at DESC,id DESC LIMIT 1",
-            params![gateway_id, client_ip, answer_ip, to_i64(at_ms)], |row| row.get(0),
-        ).optional()?;
-        if exact.is_some() {
-            return Ok(exact);
-        }
-        self.connection
-            .query_row(
-                SAME_DEVICE_DNS_QUERY,
-                params![gateway_id, client_ip, answer_ip, to_i64(at_ms)],
-                |row| row.get(0),
-            )
-            .optional()
-    }
-
-    /// Aggregates complete minute buckets into hour and day tables.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the aggregation transaction cannot be committed.
-    pub fn roll_up_hour_and_day(&mut self, now_ms: u64) -> rusqlite::Result<()> {
-        let now = to_i64(now_ms);
-        let transaction = self.connection.transaction()?;
-        for dimension in DIMENSIONS {
-            aggregate(&transaction, dimension, "minute", "hour", HOUR_MS, now)?;
-            aggregate(&transaction, dimension, "hour", "day", DAY_MS, now)?;
-        }
-        attribution::mark_aggregated(&transaction, now)?;
-        transaction.commit()
-    }
-
-    /// Removes expired correction work after checkpointing recovery state.
-    ///
-    /// # Errors
-    /// Returns an error if the cleanup transaction cannot be committed.
-    pub fn prune_reclassification(&mut self, now_ms: u64) -> rusqlite::Result<()> {
-        let tx = self.connection.transaction()?;
-        attribution::prune(&tx, to_i64(now_ms))?;
-        tx.commit()
-    }
-
-    /// Deletes data older than its retention window and expired DNS answers.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the retention transaction cannot be committed.
-    pub fn run_retention(&mut self, now_ms: u64, policy: RetentionPolicy) -> rusqlite::Result<()> {
-        let now = to_i64(now_ms);
-        let transaction = self.connection.transaction()?;
-        attribution::prune(&transaction, now)?;
-        delete_older_than(
-            &transaction,
-            "flow_sessions",
-            "last_seen_at",
-            now,
-            policy.flow_sessions_days,
-        )?;
-        if policy.dns_days == 0 {
-            transaction.execute("DELETE FROM dns_observations WHERE expires_at < ?1", [now])?;
-        } else {
-            let cutoff = now.saturating_sub(i64::from(policy.dns_days) * DAY_MS);
-            transaction.execute(
-                "DELETE FROM dns_observations WHERE expires_at < ?1 OR observed_at < ?2",
-                params![now, cutoff],
-            )?;
-        }
-        delete_older_than(
-            &transaction,
-            "ingest_batches",
-            "received_at",
-            now,
-            policy.minute_days,
-        )?;
-        for dimension in DIMENSIONS {
-            delete_older_than(
-                &transaction,
-                &format!("traffic_{dimension}_minute"),
-                "timestamp",
-                now,
-                policy.minute_days,
-            )?;
-            delete_older_than(
-                &transaction,
-                &format!("traffic_{dimension}_hour"),
-                "timestamp",
-                now,
-                policy.hour_days,
-            )?;
-            delete_older_than(
-                &transaction,
-                &format!("traffic_{dimension}_day"),
-                "timestamp",
-                now,
-                policy.day_days,
-            )?;
-        }
-        transaction.commit()
-    }
-
-    pub fn connection(&self) -> &Connection {
-        &self.connection
-    }
-
-    /// Loads the persisted retention policy or returns the default.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when SQLite cannot execute or decode the query.
-    pub fn load_retention_policy(&self) -> rusqlite::Result<RetentionPolicy> {
-        let json: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT value FROM settings WHERE key = 'retention'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(json
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default())
-    }
-
-    /// Persists the retention policy.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when SQLite cannot execute the upsert.
-    pub fn save_retention_policy(
-        &mut self,
-        policy: &RetentionPolicy,
-        now_ms: u64,
-    ) -> rusqlite::Result<()> {
-        let json = serde_json::to_string(policy).unwrap_or_else(|_| "null".to_owned());
-        self.connection.execute(
-            "INSERT INTO settings(key, value, updated_at) VALUES ('retention', ?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-            params![json, to_i64(now_ms)],
-        )?;
-        Ok(())
-    }
-
-    /// Returns the number of currently active (non-ended) flow sessions.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when SQLite cannot execute the query.
-    pub fn active_flow_count(&self) -> rusqlite::Result<i64> {
-        self.connection.query_row(
-            "SELECT COUNT(*) FROM flow_sessions WHERE ended_at IS NULL",
-            [],
-            |row| row.get(0),
-        )
-    }
-
-    /// Returns the ratio of unknown-classified flows to total recent flows.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when SQLite cannot execute the query.
-    #[allow(clippy::cast_precision_loss)]
-    pub fn unknown_ratio(&self, since_ms: u64) -> rusqlite::Result<f64> {
-        let result: (i64, i64) = self.connection.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN application_id = 'unknown' THEN 1 ELSE 0 END), 0)
-             FROM flow_sessions WHERE last_seen_at >= ?1",
-            [to_i64(since_ms)],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        if result.0 == 0 {
-            Ok(0.0)
-        } else {
-            Ok(result.1 as f64 / result.0 as f64)
-        }
-    }
-
-    /// Returns the database file size in bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when SQLite cannot execute the PRAGMA queries.
-    pub fn database_size_bytes(&self) -> rusqlite::Result<i64> {
-        let page_count: i64 =
-            self.connection
-                .query_row("SELECT page_count FROM pragma_page_count", [], |row| {
-                    row.get(0)
-                })?;
-        let page_size: i64 =
-            self.connection
-                .query_row("SELECT page_size FROM pragma_page_size", [], |row| {
-                    row.get(0)
-                })?;
-        Ok(page_count * page_size)
-    }
-
-    /// Queries minute totals in the half-open time range.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when SQLite cannot execute or decode the query.
-    pub fn query_total_traffic(
-        &self,
-        from_ms: u64,
-        to_ms: u64,
-    ) -> rusqlite::Result<Vec<TrafficTotal>> {
-        let mut statement = self.connection.prepare(
-            "SELECT timestamp, upload_bytes, download_bytes, packets, flow_count
-             FROM traffic_total_minute WHERE timestamp >= ?1 AND timestamp < ?2
-             ORDER BY timestamp",
-        )?;
-        statement
-            .query_map(params![to_i64(from_ms), to_i64(to_ms)], |row| {
-                Ok(TrafficTotal {
-                    timestamp: row.get(0)?,
-                    upload_bytes: row.get(1)?,
-                    download_bytes: row.get(2)?,
-                    packets: row.get(3)?,
-                    flow_count: row.get(4)?,
-                })
-            })?
-            .collect()
-    }
-}
-
-impl StorageBackend for SqliteStorage {
-    fn gateway(&self) -> StorageResult<Option<GatewayRecord>> {
-        Self::gateway(self).map_err(Into::into)
-    }
-
-    fn save_gateway(
-        &mut self,
-        gateway_id: &str,
-        name: &str,
-        agent_version: &str,
-        agent_token_hash: &[u8],
-        now_ms: u64,
-    ) -> StorageResult<bool> {
-        Self::save_gateway(
-            self,
-            gateway_id,
-            name,
-            agent_version,
-            agent_token_hash,
-            now_ms,
-        )
-        .map_err(Into::into)
-    }
-
-    fn replace_stale_gateway(
-        &mut self,
-        gateway_id: &str,
-        name: &str,
-        agent_version: &str,
-        agent_token_hash: &[u8],
-        stale_before_ms: u64,
-        now_ms: u64,
-    ) -> StorageResult<bool> {
-        Self::replace_stale_gateway(
-            self,
-            gateway_id,
-            name,
-            agent_version,
-            agent_token_hash,
-            stale_before_ms,
-            now_ms,
-        )
-        .map_err(Into::into)
-    }
-
-    fn admin_exists(&self) -> StorageResult<bool> {
-        Self::admin_exists(self).map_err(Into::into)
-    }
-
-    fn create_admin(
-        &mut self,
-        id: &str,
-        username: &str,
-        password_hash: &str,
-        now_ms: u64,
-    ) -> StorageResult<bool> {
-        Self::create_admin(self, id, username, password_hash, now_ms).map_err(Into::into)
-    }
-
-    fn user_by_username(&self, username: &str) -> StorageResult<Option<UserRecord>> {
-        Self::user_by_username(self, username).map_err(Into::into)
-    }
-
-    fn create_session(
-        &mut self,
-        user_id: &str,
-        token_hash: &[u8],
-        now_ms: u64,
-        expires_at: u64,
-    ) -> StorageResult<()> {
-        Self::create_session(self, user_id, token_hash, now_ms, expires_at).map_err(Into::into)
-    }
-
-    fn session(&self, token_hash: &[u8], now_ms: u64) -> StorageResult<Option<SessionRecord>> {
-        Self::session(self, token_hash, now_ms).map_err(Into::into)
-    }
-
-    fn delete_session(&mut self, token_hash: &[u8]) -> StorageResult<bool> {
-        Self::delete_session(self, token_hash).map_err(Into::into)
-    }
-
-    fn persist_batch(
-        &mut self,
-        batch: &TelemetryBatch,
-        received_at_ms: u64,
-    ) -> StorageResult<PersistDisposition> {
-        Self::persist_batch(self, batch, received_at_ms).map_err(Into::into)
-    }
-
-    fn persist_classified_batch(
-        &mut self,
-        batch: &TelemetryBatch,
-        attributions: &[FlowAttribution],
-        device_identities: &[DeviceIdentityUpdate],
-        received_at_ms: u64,
-    ) -> StorageResult<PersistDisposition> {
-        Self::persist_classified_batch(self, batch, attributions, device_identities, received_at_ms)
-            .map_err(Into::into)
-    }
-
-    fn device_evidence(
-        &self,
-        gateway_id: &str,
-        mac: &[u8],
-    ) -> StorageResult<Vec<DeviceEvidenceRecord>> {
-        Self::device_evidence(self, gateway_id, mac).map_err(Into::into)
-    }
-
-    fn resolve_domain(
-        &self,
-        gateway_id: &str,
-        client_ip: &[u8],
-        answer_ip: &[u8],
-        at_ms: u64,
-    ) -> StorageResult<Option<String>> {
-        Self::resolve_domain(self, gateway_id, client_ip, answer_ip, at_ms).map_err(Into::into)
-    }
-
-    fn query_total_traffic(&self, from_ms: u64, to_ms: u64) -> StorageResult<Vec<TrafficTotal>> {
-        Self::query_total_traffic(self, from_ms, to_ms).map_err(Into::into)
-    }
-
-    fn roll_up_hour_and_day(&mut self, now_ms: u64) -> StorageResult<()> {
-        Self::roll_up_hour_and_day(self, now_ms).map_err(Into::into)
-    }
-
-    fn run_retention(&mut self, now_ms: u64, policy: RetentionPolicy) -> StorageResult<()> {
-        Self::run_retention(self, now_ms, policy).map_err(Into::into)
-    }
-
-    fn load_retention_policy(&self) -> StorageResult<RetentionPolicy> {
-        Self::load_retention_policy(self).map_err(Into::into)
-    }
-
-    fn save_retention_policy(
-        &mut self,
-        policy: &RetentionPolicy,
-        now_ms: u64,
-    ) -> StorageResult<()> {
-        Self::save_retention_policy(self, policy, now_ms).map_err(Into::into)
-    }
-
-    fn active_flow_count(&self) -> StorageResult<i64> {
-        Self::active_flow_count(self).map_err(Into::into)
-    }
-
-    fn unknown_ratio(&self, since_ms: u64) -> StorageResult<f64> {
-        Self::unknown_ratio(self, since_ms).map_err(Into::into)
-    }
-
-    fn database_size_bytes(&self) -> StorageResult<i64> {
-        Self::database_size_bytes(self).map_err(Into::into)
-    }
-
-    fn backend_name(&self) -> &'static str {
-        "sqlite"
-    }
-}
-
-/// Unified storage wrapper switching between SQLite and `ClickHouse` backends.
+/// Unified storage wrapper switching between SQLite control-plane and `ClickHouse` backends.
 #[derive(Debug)]
 pub enum Storage {
     Sqlite(SqliteStorage),
@@ -1255,6 +638,25 @@ pub enum Storage {
 
 #[allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 impl Storage {
+    /// Returns the file path when this backend is a file-backed SQLite database.
+    pub fn database_file_path(&self) -> Option<PathBuf> {
+        match self {
+            Self::Sqlite(storage) => storage.database_file_path(),
+            Self::ClickHouse(_) => None,
+        }
+    }
+
+    /// Opens an independent WAL reader without migrations.
+    /// In-memory databases keep using the owning connection.
+    pub fn query_reader(&self) -> StorageResult<Option<Self>> {
+        match self {
+            Self::Sqlite(storage) => storage
+                .independent_connection(true)
+                .map(|reader| reader.map(Self::Sqlite)),
+            Self::ClickHouse(storage) => Ok(Some(Self::ClickHouse(storage.query_reader()))),
+        }
+    }
+
     /// Applies late DPI metadata without inserting telemetry or changing counters.
     ///
     /// # Errors
@@ -1265,44 +667,10 @@ impl Storage {
         flow: &FlowDelta,
         attribution: &FlowAttribution,
     ) -> StorageResult<()> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-            });
-        self.reclassify_flow_at(gateway, flow, attribution, now)
-    }
-
-    /// Applies late classification using collector receipt time for the bounded
-    /// correction window, independently of device packet timestamps.
-    pub fn reclassify_flow_at(
-        &mut self,
-        gateway: &str,
-        flow: &FlowDelta,
-        attribution: &FlowAttribution,
-        received_at_ms: u64,
-    ) -> StorageResult<()> {
         match self {
             Self::ClickHouse(storage) => storage.reclassify_flow(gateway, flow, attribution),
-            Self::Sqlite(storage) => {
-                attribution::reclassify_sqlite(
-                    storage,
-                    gateway,
-                    flow,
-                    attribution,
-                    to_i64(received_at_ms),
-                )?;
-                Ok(())
-            }
+            Self::Sqlite(_) => Err(sqlite_traffic_removed_error("reclassify_flow")),
         }
-    }
-
-    /// Reclaims expired SQLite correction work; historical rollups are retained.
-    pub fn prune_reclassification(&mut self, now_ms: u64) -> StorageResult<()> {
-        if let Self::Sqlite(storage) = self {
-            storage.prune_reclassification(now_ms)?;
-        }
-        Ok(())
     }
 
     #[must_use]
@@ -1466,6 +834,32 @@ impl Storage {
         StorageBackend::resolve_domain(self, gateway_id, client_ip, answer_ip, at_ms)
     }
 
+    pub fn resolve_recent_domain(
+        &self,
+        gateway_id: &str,
+        client_ip: &[u8],
+        answer_ip: &[u8],
+        at_ms: u64,
+        not_before_ms: u64,
+    ) -> StorageResult<Option<(String, u64)>> {
+        StorageBackend::resolve_recent_domain(
+            self,
+            gateway_id,
+            client_ip,
+            answer_ip,
+            at_ms,
+            not_before_ms,
+        )
+    }
+
+    pub fn resolve_recent_domains(
+        &self,
+        gateway_id: &str,
+        lookups: &[RecentDomainLookup<'_>],
+    ) -> StorageResult<Vec<Option<(String, u64)>>> {
+        StorageBackend::resolve_recent_domains(self, gateway_id, lookups)
+    }
+
     pub fn query_total_traffic(
         &self,
         from_ms: u64,
@@ -1484,6 +878,14 @@ impl Storage {
 
     pub fn load_retention_policy(&self) -> StorageResult<RetentionPolicy> {
         StorageBackend::load_retention_policy(self)
+    }
+
+    pub fn load_setting(&self, key: &str) -> StorageResult<Option<String>> {
+        StorageBackend::load_setting(self, key)
+    }
+
+    pub fn save_setting(&mut self, key: &str, value: &str, now_ms: u64) -> StorageResult<()> {
+        StorageBackend::save_setting(self, key, value, now_ms)
     }
 
     pub fn save_retention_policy(
@@ -1721,6 +1123,49 @@ impl StorageBackend for Storage {
         }
     }
 
+    fn resolve_recent_domain(
+        &self,
+        gateway_id: &str,
+        client_ip: &[u8],
+        answer_ip: &[u8],
+        at_ms: u64,
+        not_before_ms: u64,
+    ) -> StorageResult<Option<(String, u64)>> {
+        match self {
+            Self::Sqlite(s) => StorageBackend::resolve_recent_domain(
+                s,
+                gateway_id,
+                client_ip,
+                answer_ip,
+                at_ms,
+                not_before_ms,
+            ),
+            Self::ClickHouse(c) => StorageBackend::resolve_recent_domain(
+                c,
+                gateway_id,
+                client_ip,
+                answer_ip,
+                at_ms,
+                not_before_ms,
+            ),
+        }
+    }
+
+    fn resolve_recent_domains(
+        &self,
+        gateway_id: &str,
+        lookups: &[RecentDomainLookup<'_>],
+    ) -> StorageResult<Vec<Option<(String, u64)>>> {
+        match self {
+            Self::Sqlite(storage) => {
+                StorageBackend::resolve_recent_domains(storage, gateway_id, lookups)
+            }
+            Self::ClickHouse(storage) => {
+                StorageBackend::resolve_recent_domains(storage, gateway_id, lookups)
+            }
+        }
+    }
+
     fn query_total_traffic(&self, from_ms: u64, to_ms: u64) -> StorageResult<Vec<TrafficTotal>> {
         match self {
             Self::Sqlite(s) => StorageBackend::query_total_traffic(s, from_ms, to_ms),
@@ -1739,6 +1184,20 @@ impl StorageBackend for Storage {
         match self {
             Self::Sqlite(s) => StorageBackend::run_retention(s, now_ms, policy),
             Self::ClickHouse(c) => StorageBackend::run_retention(c, now_ms, policy),
+        }
+    }
+
+    fn load_setting(&self, key: &str) -> StorageResult<Option<String>> {
+        match self {
+            Self::Sqlite(s) => StorageBackend::load_setting(s, key),
+            Self::ClickHouse(c) => StorageBackend::load_setting(c, key),
+        }
+    }
+
+    fn save_setting(&mut self, key: &str, value: &str, now_ms: u64) -> StorageResult<()> {
+        match self {
+            Self::Sqlite(s) => StorageBackend::save_setting(s, key, value, now_ms),
+            Self::ClickHouse(c) => StorageBackend::save_setting(c, key, value, now_ms),
         }
     }
 
@@ -1789,804 +1248,38 @@ impl StorageBackend for Storage {
     }
 }
 
-fn migrate(connection: &Connection) -> rusqlite::Result<()> {
-    connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS schema_migrations (
-            version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL
-        );",
-    )?;
-    for (version, sql) in MIGRATIONS {
-        let applied = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
-            [version],
-            |row| row.get::<_, bool>(0),
-        )?;
-        if applied {
-            continue;
-        }
-        let transaction = connection.unchecked_transaction()?;
-        transaction.execute_batch(sql)?;
-        transaction.execute(
-            "INSERT INTO schema_migrations(version, applied_at)
-             VALUES (?1, CAST(unixepoch('subsec') * 1000 AS INTEGER))",
-            [version],
-        )?;
-        transaction.commit()?;
-    }
-    Ok(())
-}
-
-fn load_active_flows(connection: &Connection) -> rusqlite::Result<HashMap<FlowKey, ActiveFlow>> {
-    let mut statement = connection.prepare(
-        "SELECT gateway_id, ip_version, protocol, client_ip, client_port, remote_ip,
-                remote_port, direction, upload_bytes, download_bytes, packets,
-                started_at, last_seen_at, checkpointed_at, domain, organization_id,
-                application_id, category_id, traffic_role, protocol_id, organization_confidence,
-                application_confidence, protocol_confidence, classification_confidence,
-                classification_reason, classification_evidence_json, scope, path_type, nat,
-                source_segment, destination_segment, device_id, id
-         FROM flow_sessions WHERE ended_at IS NULL",
-    )?;
-    let mut active: HashMap<FlowKey, ActiveFlow> = statement
-        .query_map([], |row| {
-            Ok((
-                FlowKey {
-                    gateway_id: row.get(0)?,
-                    ip_version: row.get(1)?,
-                    protocol: row.get(2)?,
-                    client_ip: row.get(3)?,
-                    client_port: row.get(4)?,
-                    remote_ip: row.get(5)?,
-                    remote_port: row.get(6)?,
-                    direction: row.get(7)?,
-                },
-                ActiveFlow {
-                    session_id: row.get(32)?,
-                    client_mac: Vec::new(),
-                    device_id: row.get(31)?,
-                    upload_bytes: row.get(8)?,
-                    download_bytes: row.get(9)?,
-                    packets: row.get(10)?,
-                    started_at: row.get(11)?,
-                    last_seen_at: row.get(12)?,
-                    checkpointed_at: row.get(13)?,
-                    scope: row.get(26)?,
-                    path_type: row.get(27)?,
-                    nat: row.get(28)?,
-                    source_segment: row.get(29)?,
-                    destination_segment: row.get(30)?,
-                    attribution: FlowAttribution {
-                        domain: row.get(14)?,
-                        organization_id: row
-                            .get::<_, Option<String>>(15)?
-                            .unwrap_or_else(|| "unknown".to_owned()),
-                        application_id: row
-                            .get::<_, Option<String>>(16)?
-                            .unwrap_or_else(|| "unknown".to_owned()),
-                        category_id: row
-                            .get::<_, Option<String>>(17)?
-                            .unwrap_or_else(|| "unknown".to_owned()),
-                        traffic_role: row
-                            .get::<_, Option<String>>(18)?
-                            .unwrap_or_else(|| "unknown".to_owned()),
-                        protocol_id: row
-                            .get::<_, Option<String>>(19)?
-                            .unwrap_or_else(|| "unknown".to_owned()),
-                        organization_confidence: row.get::<_, Option<f64>>(20)?.unwrap_or(0.0),
-                        application_confidence: row.get::<_, Option<f64>>(21)?.unwrap_or(0.0),
-                        protocol_confidence: row.get::<_, Option<f64>>(22)?.unwrap_or(0.0),
-                        confidence: row.get::<_, Option<f64>>(23)?.unwrap_or(0.0),
-                        reason: row
-                            .get::<_, Option<String>>(24)?
-                            .unwrap_or_else(|| "no matching rule".to_owned()),
-                        evidence_json: row
-                            .get::<_, Option<String>>(25)?
-                            .unwrap_or_else(|| "[]".to_owned()),
-                    },
-                },
-            ))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    attribution::restore_active(connection, &mut active)?;
-    Ok(active)
-}
-
-fn update_gateway(tx: &Transaction<'_>, batch: &TelemetryBatch, now: i64) -> rusqlite::Result<()> {
-    let health = batch.health.as_ref();
-    tx.execute(
-        "UPDATE gateways SET agent_version = ?2, kernel_version = ?3,
-            openwrt_version = ?4, status = 'online', last_seen = ?5 WHERE id = ?1",
-        params![
-            batch.gateway_id,
-            batch.agent_version,
-            health.map_or("", |value| value.kernel_version.as_str()),
-            health.map_or("", |value| value.openwrt_version.as_str()),
-            now,
-        ],
-    )?;
-    Ok(())
-}
-
-fn persist_devices(
-    tx: &Transaction<'_>,
+fn stage_active_flows(
+    active: &HashMap<FlowKey, ActiveFlow>,
     batch: &TelemetryBatch,
-    identities: &[DeviceIdentityUpdate],
-) -> rusqlite::Result<()> {
-    for device in &batch.device_observations {
-        let seen = to_i64(device.last_seen_unix_ms);
-        let identity = identities
-            .iter()
-            .find(|identity| identity.mac == device.mac);
-        tx.execute(
-            "INSERT INTO devices(
-                gateway_id, mac, hostname, vendor, device_type, os_family, model,
-                identity_confidence, vendor_confidence, device_type_confidence,
-                os_confidence, model_confidence, private_mac,
-                identity_evidence_json, first_seen, last_seen
-             )
-             VALUES (?1, ?2, NULLIF(?3, ''), ?4, ?5, ?6, ?7, COALESCE(?8, 'unknown'),
-                     ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)
-             ON CONFLICT(gateway_id, mac) DO UPDATE SET
-               hostname = COALESCE(NULLIF(excluded.hostname, ''), devices.hostname),
-               vendor = COALESCE(excluded.vendor, devices.vendor),
-               device_type = COALESCE(excluded.device_type, devices.device_type),
-               os_family = COALESCE(excluded.os_family, devices.os_family),
-               model = COALESCE(excluded.model, devices.model),
-               identity_confidence = excluded.identity_confidence,
-               vendor_confidence = excluded.vendor_confidence,
-               device_type_confidence = excluded.device_type_confidence,
-               os_confidence = excluded.os_confidence,
-               model_confidence = excluded.model_confidence,
-               private_mac = excluded.private_mac,
-               identity_evidence_json = excluded.identity_evidence_json,
-               last_seen = MAX(devices.last_seen, excluded.last_seen)",
-            params![
-                batch.gateway_id,
-                device.mac,
-                device.hostname,
-                identity.and_then(|value| value.vendor.as_deref()),
-                identity.and_then(|value| value.device_type.as_deref()),
-                identity.and_then(|value| value.os_family.as_deref()),
-                identity.and_then(|value| value.model.as_deref()),
-                identity.and_then(|value| value.confidence.as_deref()),
-                identity.map_or(0.0, |value| value.vendor_confidence),
-                identity.map_or(0.0, |value| value.device_type_confidence),
-                identity.map_or(0.0, |value| value.os_confidence),
-                identity.map_or(0.0, |value| value.model_confidence),
-                identity.is_some_and(|value| value.private_mac),
-                identity.map_or("[]", |value| value.evidence_json.as_str()),
-                seen,
-            ],
-        )?;
-        let device_id: i64 = tx.query_row(
-            "SELECT id FROM devices WHERE gateway_id = ?1 AND mac = ?2",
-            params![batch.gateway_id, device.mac],
-            |row| row.get(0),
-        )?;
-        if let Some(ip_version) = ip_version(&device.ip) {
-            tx.execute(
-                "INSERT INTO device_addresses(device_id, ip, ip_version, first_seen, last_seen)
-                 VALUES (?1, ?2, ?3, ?4, ?4)
-                 ON CONFLICT(device_id, ip) DO UPDATE SET
-                   last_seen = MAX(device_addresses.last_seen, excluded.last_seen)",
-                params![device_id, device.ip, ip_version, seen],
-            )?;
-        }
-    }
-    for identity in identities {
-        persist_device_evidence(tx, &batch.gateway_id, &identity.mac, &identity.evidence)?;
-    }
-    Ok(())
-}
-
-fn persist_self_host_endpoint_evidence(
-    tx: &Transaction<'_>,
-    batch: &TelemetryBatch,
-    attributions: &[FlowAttribution],
-) -> rusqlite::Result<()> {
-    const EVIDENCE_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
-    let newest = batch
-        .flows
-        .iter()
-        .map(|flow| to_i64(flow.last_seen_unix_ms))
-        .max()
-        .unwrap_or_else(|| to_i64(batch.sent_at));
-    tx.execute(
-        "DELETE FROM self_host_endpoint_evidence WHERE gateway_id = ?1 AND expires_at <= ?2",
-        params![batch.gateway_id, newest],
-    )?;
-    tx.execute(
-        "UPDATE device_addresses SET application_id=NULL, application_confidence=0,
-            application_source=NULL, application_last_seen=NULL
-         WHERE application_id IS NOT NULL
-           AND device_id IN (SELECT id FROM devices WHERE gateway_id=?1)
-           AND NOT EXISTS (
-             SELECT 1 FROM self_host_endpoint_evidence e
-             WHERE e.gateway_id=?1 AND e.ip=device_addresses.ip AND e.expires_at>?2)",
-        params![batch.gateway_id, newest],
-    )?;
-    let mut affected = Vec::<Vec<u8>>::new();
-    for (index, flow) in batch.flows.iter().enumerate() {
-        let Some(attribution) = attributions.get(index) else {
-            continue;
-        };
-        if attribution_evidence_type(attribution, "self_host_shared_ip") {
-            tx.execute(
-                "DELETE FROM self_host_endpoint_evidence WHERE gateway_id=?1 AND ip=?2",
-                params![batch.gateway_id, flow.remote_ip],
-            )?;
-            if !affected.contains(&flow.remote_ip) {
-                affected.push(flow.remote_ip.clone());
-            }
-            continue;
-        }
-        if attribution.application_id == "unknown"
-            || attribution.application_confidence < 0.9
-            || matches!(flow.remote_port, 80 | 443)
-            || !attribution_evidence_type(attribution, "self_host_application")
+) -> HashMap<FlowKey, ActiveFlow> {
+    let mut staged = HashMap::new();
+    for flow in &batch.flows {
+        let key = FlowKey::from_batch(&batch.gateway_id, flow);
+        if let std::collections::hash_map::Entry::Vacant(entry) = staged.entry(key)
+            && let Some(current) = active.get(entry.key())
         {
-            continue;
-        }
-        let observed_at = to_i64(flow.last_seen_unix_ms.max(batch.sent_at));
-        let source = if attribution_evidence_type(attribution, "service_binding") {
-            "service_binding"
-        } else {
-            "classifier"
-        };
-        tx.execute(
-            "INSERT INTO self_host_endpoint_evidence(
-                gateway_id, ip, protocol, port, application_id, confidence,
-                source, last_seen, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(gateway_id, ip, protocol, port, application_id) DO UPDATE SET
-               confidence = MAX(self_host_endpoint_evidence.confidence, excluded.confidence),
-               source = excluded.source,
-               last_seen = MAX(self_host_endpoint_evidence.last_seen, excluded.last_seen),
-               expires_at = MAX(self_host_endpoint_evidence.expires_at, excluded.expires_at)",
-            params![
-                batch.gateway_id,
-                flow.remote_ip,
-                flow.protocol,
-                flow.remote_port,
-                attribution.application_id,
-                attribution.application_confidence,
-                source,
-                observed_at,
-                observed_at.saturating_add(EVIDENCE_TTL_MS),
-            ],
-        )?;
-        if !affected.contains(&flow.remote_ip) {
-            affected.push(flow.remote_ip.clone());
+            entry.insert(current.clone());
         }
     }
-    refresh_self_host_addresses(tx, &batch.gateway_id, newest, affected)
+    staged
 }
 
-fn refresh_self_host_addresses(
-    tx: &Transaction<'_>,
-    gateway_id: &str,
-    newest: i64,
-    affected: Vec<Vec<u8>>,
-) -> rusqlite::Result<()> {
-    for ip in affected {
-        let application_count: i64 = tx.query_row(
-            "SELECT COUNT(DISTINCT application_id) FROM self_host_endpoint_evidence
-             WHERE gateway_id = ?1 AND ip = ?2 AND expires_at > ?3",
-            params![gateway_id, ip, newest],
-            |row| row.get(0),
-        )?;
-        if application_count == 1 {
-            let (application_id, confidence, source, last_seen): (String, f64, String, i64) = tx
-                .query_row(
-                    "SELECT application_id, MAX(confidence), MIN(source), MAX(last_seen)
-                     FROM self_host_endpoint_evidence
-                     WHERE gateway_id = ?1 AND ip = ?2 AND expires_at > ?3
-                     GROUP BY application_id",
-                    params![gateway_id, ip, newest],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )?;
-            tx.execute(
-                "UPDATE device_addresses SET application_id=?1, application_confidence=?2,
-                    application_source=?3, application_last_seen=?4
-                 WHERE ip=?5 AND device_id IN (SELECT id FROM devices WHERE gateway_id=?6)",
-                params![
-                    application_id,
-                    confidence,
-                    source,
-                    last_seen,
-                    ip,
-                    gateway_id
-                ],
-            )?;
-        } else {
-            tx.execute(
-                "UPDATE device_addresses SET application_id=NULL, application_confidence=0,
-                    application_source=NULL, application_last_seen=NULL
-                 WHERE ip=?1 AND device_id IN (SELECT id FROM devices WHERE gateway_id=?2)",
-                params![ip, gateway_id],
-            )?;
-        }
-    }
-    Ok(())
-}
-
-fn attribution_evidence_type(attribution: &FlowAttribution, evidence_type: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(&attribution.evidence_json)
-        .ok()
-        .and_then(|value| value.as_array().cloned())
-        .is_some_and(|items| {
-            items.iter().any(|item| {
-                item.get("type").and_then(serde_json::Value::as_str) == Some(evidence_type)
-            })
-        })
-}
-
-fn persist_device_evidence(
-    tx: &Transaction<'_>,
-    gateway_id: &str,
-    mac: &[u8],
-    evidence: &[DeviceEvidenceUpdate],
-) -> rusqlite::Result<()> {
-    for item in evidence {
-        let observed_at = to_i64(item.observed_at);
-        tx.execute(
-            "INSERT INTO device_evidence(
-                gateway_id, mac, source, field, value, confidence,
-                first_seen, last_seen, hit_count, metadata_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 1, ?8)
-             ON CONFLICT(gateway_id, mac, source, field, value) DO UPDATE SET
-               confidence = MAX(device_evidence.confidence, excluded.confidence),
-               first_seen = MIN(device_evidence.first_seen, excluded.first_seen),
-               last_seen = MAX(device_evidence.last_seen, excluded.last_seen),
-               hit_count = device_evidence.hit_count + 1,
-               metadata_json = CASE
-                 WHEN excluded.metadata_json <> '{}' THEN excluded.metadata_json
-                 ELSE device_evidence.metadata_json
-               END",
-            params![
-                gateway_id,
-                mac,
-                item.source,
-                item.field,
-                item.value,
-                item.confidence.clamp(0.0, 1.0),
-                observed_at,
-                item.metadata_json,
-            ],
-        )?;
-    }
-    Ok(())
-}
-
-fn persist_dns(tx: &Transaction<'_>, batch: &TelemetryBatch) -> rusqlite::Result<()> {
-    for observation in &batch.dns_observations {
-        let observed_at = to_i64(observation.observed_at_unix_ms);
-        let ttl_ms = i64::from(observation.ttl_seconds).saturating_mul(1_000);
-        tx.execute(
-            "INSERT INTO dns_observations(
-                gateway_id, client_ip, domain, answer_ip, record_type, ttl,
-                observed_at, expires_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                batch.gateway_id,
-                observation.client_ip,
-                observation.domain,
-                observation.answer_ip,
-                observation.record_type,
-                observation.ttl_seconds,
-                observed_at,
-                observed_at.saturating_add(ttl_ms),
-            ],
-        )?;
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_lines)]
-fn persist_minute_rollups(
-    tx: &Transaction<'_>,
-    batch: &TelemetryBatch,
-    attributions: &[FlowAttribution],
-) -> rusqlite::Result<()> {
-    let timestamp = to_i64(batch.sent_at) / MINUTE_MS * MINUTE_MS;
-    let unknown = FlowAttribution::default();
-    for (index, flow) in batch.flows.iter().enumerate() {
-        let attribution = attributions.get(index).unwrap_or(&unknown);
-        let upload = to_i64(flow.upload_bytes);
-        let download = to_i64(flow.download_bytes);
-        let packets = to_i64(flow.packets);
-        let protocol_application_id = (attribution.application_id == "unknown"
-            && !attribution.protocol_id.is_empty()
-            && attribution.protocol_id != "unknown")
-            .then(|| format!("{PROTOCOL_APPLICATION_PREFIX}{}", attribution.protocol_id));
-        let (application_id, category_id) = protocol_application_id.as_deref().map_or_else(
-            || {
-                (
-                    attribution.application_id.as_str(),
-                    attribution.category_id.as_str(),
-                )
-            },
-            |id| (id, "unknown"),
-        );
-        upsert_rollup(
-            tx,
-            "traffic_total_minute",
-            None,
-            &[timestamp.into(), batch.gateway_id.clone().into()],
-            upload,
-            download,
-            packets,
-        )?;
-        if let Some(device_id) = device_id_for_flow(tx, &batch.gateway_id, flow)? {
-            upsert_rollup(
-                tx,
-                "traffic_device_minute",
-                Some("device_id"),
-                &[
-                    timestamp.into(),
-                    batch.gateway_id.clone().into(),
-                    device_id.into(),
-                ],
-                upload,
-                download,
-                packets,
-            )?;
-        }
-        upsert_rollup(
-            tx,
-            "traffic_application_minute",
-            Some("application_id, category_id"),
-            &[
-                timestamp.into(),
-                batch.gateway_id.clone().into(),
-                application_id.to_owned().into(),
-                category_id.to_owned().into(),
-            ],
-            upload,
-            download,
-            packets,
-        )?;
-        upsert_rollup(
-            tx,
-            "traffic_domain_minute",
-            Some("domain"),
-            &[
-                timestamp.into(),
-                batch.gateway_id.clone().into(),
-                attribution
-                    .domain
-                    .clone()
-                    .unwrap_or_else(|| "unknown".to_owned())
-                    .into(),
-            ],
-            upload,
-            download,
-            packets,
-        )?;
-        upsert_rollup(
-            tx,
-            "traffic_destination_minute",
-            Some("remote_ip"),
-            &[
-                timestamp.into(),
-                batch.gateway_id.clone().into(),
-                flow.remote_ip.clone().into(),
-            ],
-            upload,
-            download,
-            packets,
-        )?;
-        let device_id = device_id_for_flow(tx, &batch.gateway_id, flow)?.unwrap_or(0);
-        upsert_rollup(
-            tx,
-            "traffic_scope_minute",
-            Some(
-                "scope, direction, device_id, application_id, category_id, domain, remote_ip, protocol, protocol_id",
-            ),
-            &[
-                timestamp.into(),
-                batch.gateway_id.clone().into(),
-                i64::from(flow.scope).into(),
-                i64::from(flow.direction).into(),
-                device_id.into(),
-                attribution.application_id.clone().into(),
-                attribution.category_id.clone().into(),
-                attribution
-                    .domain
-                    .clone()
-                    .unwrap_or_else(|| "unknown".to_owned())
-                    .into(),
-                flow.remote_ip.clone().into(),
-                i64::from(flow.protocol).into(),
-                attribution.protocol_id.clone().into(),
-            ],
-            upload,
-            download,
-            packets,
-        )?;
-    }
-    Ok(())
-}
-
-fn upsert_rollup(
-    tx: &Transaction<'_>,
-    table: &str,
-    dimension: Option<&str>,
-    keys: &[Value],
-    upload: i64,
-    download: i64,
-    packets: i64,
-) -> rusqlite::Result<()> {
-    adjust_rollup(tx, table, dimension, keys, upload, download, packets, 1)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn adjust_rollup(
-    tx: &Transaction<'_>,
-    table: &str,
-    dimension: Option<&str>,
-    keys: &[Value],
-    upload: i64,
-    download: i64,
-    packets: i64,
-    flow_count: i64,
-) -> rusqlite::Result<()> {
-    let columns = dimension.map_or_else(
-        || "timestamp, gateway_id".to_owned(),
-        |dimension| format!("timestamp, gateway_id, {dimension}"),
-    );
-    let placeholders = (1..=keys.len())
-        .map(|index| format!("?{index}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let metric_offset = keys.len() + 1;
-    let sql = format!(
-        "INSERT INTO {table}({columns}, upload_bytes, download_bytes, packets, flow_count)
-         VALUES ({placeholders}, ?{metric_offset}, ?{}, ?{}, ?{})
-         ON CONFLICT({columns}) DO UPDATE SET
-           upload_bytes = upload_bytes + excluded.upload_bytes,
-           download_bytes = download_bytes + excluded.download_bytes,
-           packets = packets + excluded.packets,
-           flow_count = flow_count + excluded.flow_count",
-        metric_offset + 1,
-        metric_offset + 2,
-        metric_offset + 3,
-    );
-    let mut values = keys.to_vec();
-    values.extend([
-        upload.into(),
-        download.into(),
-        packets.into(),
-        flow_count.into(),
-    ]);
-    tx.execute(&sql, rusqlite::params_from_iter(values))?;
-    Ok(())
-}
-
-fn update_active_flows(
-    tx: &Transaction<'_>,
+fn commit_active_flows(
     active: &mut HashMap<FlowKey, ActiveFlow>,
     batch: &TelemetryBatch,
-    attributions: &[FlowAttribution],
-    received_at: i64,
-) -> rusqlite::Result<()> {
-    let unknown = FlowAttribution::default();
-    for (index, flow) in batch.flows.iter().enumerate() {
-        let attribution = attributions.get(index).unwrap_or(&unknown);
-        let key = FlowKey::from_batch(&batch.gateway_id, flow);
-        let ended = flow.lifecycle == FlowLifecycle::Ended as i32;
-        {
-            let current = match active.entry(key.clone()) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let mut restored =
-                        ActiveFlow::new(&key, flow, FlowAttribution::default(), received_at);
-                    attribution::restore(tx, &mut restored)?;
-                    entry.insert(restored)
-                }
-            };
-            let previous = current.attribution.clone();
-            current.add(flow, attribution);
-            if current.attribution != previous {
-                attribution::reassign(tx, &current.session_id, &current.attribution, received_at)?;
-            }
-            // Rollups and the contribution ledger must use the merged identity,
-            // including for batches with weaker or missing classifier evidence.
-            let classified = TelemetryBatch {
-                gateway_id: batch.gateway_id.clone(),
-                sent_at: batch.sent_at,
-                flows: vec![flow.clone()],
-                ..TelemetryBatch::default()
-            };
-            persist_minute_rollups(tx, &classified, std::slice::from_ref(&current.attribution))?;
-            if let Some(device_id) = device_id_for_mac(tx, &key.gateway_id, &current.client_mac)? {
-                current.device_id = Some(device_id);
-            }
-            attribution::record(tx, &key, current, batch, flow, received_at)?;
-            let checkpoint =
-                received_at.saturating_sub(current.checkpointed_at) >= FLOW_CHECKPOINT_MS;
-            let ended_at = ended.then(|| flow_lifecycle_end_at(flow, received_at));
-            if (ended || checkpoint) && current.last_seen_at > 0 {
-                write_flow_session(tx, &key, current, ended_at, received_at)?;
-            }
-            if ended || checkpoint {
-                current.checkpointed_at = received_at;
-            }
-        }
-        if ended {
-            active.remove(&key);
-        }
+    staged: HashMap<FlowKey, ActiveFlow>,
+) {
+    for flow in &batch.flows {
+        active.remove(&FlowKey::from_batch(&batch.gateway_id, flow));
     }
-    Ok(())
-}
-
-fn write_flow_session(
-    tx: &Transaction<'_>,
-    key: &FlowKey,
-    flow: &ActiveFlow,
-    ended_at: Option<i64>,
-    checkpointed_at: i64,
-) -> rusqlite::Result<()> {
-    let device_id = device_id_for_mac(tx, &key.gateway_id, &flow.client_mac)?.or(flow.device_id);
-    tx.execute(
-        "INSERT INTO flow_sessions(
-            id, gateway_id, device_id, ip_version, protocol, client_ip, client_port,
-            remote_ip, remote_port, direction, upload_bytes, download_bytes, packets,
-            started_at, last_seen_at, ended_at, checkpointed_at, domain, organization_id,
-            application_id, category_id, traffic_role, protocol_id, organization_confidence,
-            application_confidence, protocol_confidence, classification_confidence,
-            classification_reason, classification_evidence_json, scope, path_type, nat,
-            source_segment, destination_segment
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                   ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29,
-                   ?30, ?31, ?32, ?33, ?34)
-         ON CONFLICT(id) DO UPDATE SET
-            device_id = COALESCE(excluded.device_id, flow_sessions.device_id),
-            upload_bytes = excluded.upload_bytes, download_bytes = excluded.download_bytes,
-            packets = excluded.packets, last_seen_at = excluded.last_seen_at,
-            ended_at = COALESCE(excluded.ended_at, flow_sessions.ended_at),
-            checkpointed_at = excluded.checkpointed_at,
-            domain = excluded.domain, organization_id = excluded.organization_id,
-            application_id = excluded.application_id, category_id = excluded.category_id,
-            traffic_role = excluded.traffic_role, protocol_id = excluded.protocol_id,
-            organization_confidence = excluded.organization_confidence,
-            application_confidence = excluded.application_confidence,
-            protocol_confidence = excluded.protocol_confidence,
-            classification_confidence = excluded.classification_confidence,
-            classification_reason = excluded.classification_reason,
-            classification_evidence_json = excluded.classification_evidence_json,
-            scope = excluded.scope, path_type = excluded.path_type, nat = excluded.nat,
-            source_segment = excluded.source_segment,
-            destination_segment = excluded.destination_segment",
-        params![
-            flow.session_id,
-            key.gateway_id,
-            device_id,
-            key.ip_version,
-            key.protocol,
-            key.client_ip,
-            key.client_port,
-            key.remote_ip,
-            key.remote_port,
-            key.direction,
-            flow.upload_bytes,
-            flow.download_bytes,
-            flow.packets,
-            flow.started_at,
-            flow.last_seen_at,
-            ended_at,
-            checkpointed_at,
-            flow.attribution.domain,
-            flow.attribution.organization_id,
-            flow.attribution.application_id,
-            flow.attribution.category_id,
-            flow.attribution.traffic_role,
-            flow.attribution.protocol_id,
-            flow.attribution.organization_confidence,
-            flow.attribution.application_confidence,
-            flow.attribution.protocol_confidence,
-            flow.attribution.confidence,
-            flow.attribution.reason,
-            flow.attribution.evidence_json,
-            flow.scope,
-            flow.path_type,
-            flow.nat,
-            flow.source_segment,
-            flow.destination_segment,
-        ],
-    )?;
-    Ok(())
-}
-
-fn device_id_for_flow(
-    tx: &Transaction<'_>,
-    gateway_id: &str,
-    flow: &FlowDelta,
-) -> rusqlite::Result<Option<i64>> {
-    device_id_for_mac(tx, gateway_id, &flow.client_mac)
-}
-
-fn device_id_for_mac(
-    tx: &Transaction<'_>,
-    gateway_id: &str,
-    mac: &[u8],
-) -> rusqlite::Result<Option<i64>> {
-    if mac.len() != 6 {
-        return Ok(None);
-    }
-    tx.query_row(
-        "SELECT id FROM devices WHERE gateway_id = ?1 AND mac = ?2",
-        params![gateway_id, mac],
-        |row| row.get(0),
-    )
-    .optional()
-}
-
-fn dimension_columns(dimension: &str) -> &'static str {
-    match dimension {
-        "total" => "gateway_id",
-        "device" => "gateway_id, device_id",
-        "application" => "gateway_id, application_id, category_id",
-        "domain" => "gateway_id, domain",
-        "destination" => "gateway_id, remote_ip",
-        _ => unreachable!(),
-    }
-}
-
-fn aggregate(
-    tx: &Transaction<'_>,
-    dimension: &str,
-    source: &str,
-    target: &str,
-    bucket_ms: i64,
-    now: i64,
-) -> rusqlite::Result<()> {
-    let columns = dimension_columns(dimension);
-    let source_table = format!("traffic_{dimension}_{source}");
-    let target_table = format!("traffic_{dimension}_{target}");
-    let sql = format!(
-        "INSERT OR REPLACE INTO {target_table}(
-            timestamp, {columns}, upload_bytes, download_bytes, packets, flow_count
-         ) SELECT (timestamp / ?1) * ?1, {columns}, SUM(upload_bytes),
-                  SUM(download_bytes), SUM(packets), SUM(flow_count)
-           FROM {source_table} WHERE timestamp < ?2
-           GROUP BY (timestamp / ?1), {columns}"
-    );
-    tx.execute(&sql, params![bucket_ms, now / bucket_ms * bucket_ms])?;
-    Ok(())
-}
-
-fn delete_older_than(
-    tx: &Transaction<'_>,
-    table: &str,
-    column: &str,
-    now: i64,
-    days: u32,
-) -> rusqlite::Result<()> {
-    if days == 0 {
-        return Ok(());
-    }
-    let cutoff = now.saturating_sub(i64::from(days) * DAY_MS);
-    tx.execute(
-        &format!("DELETE FROM {table} WHERE {column} < ?1"),
-        [cutoff],
-    )?;
-    Ok(())
-}
-
-fn ip_version(ip: &[u8]) -> Option<i64> {
-    match ip.len() {
-        4 => Some(4),
-        16 => Some(6),
-        _ => None,
-    }
+    active.extend(staged);
 }
 
 fn to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-#[derive(Clone, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct FlowKey {
     gateway_id: String,
     ip_version: i64,
@@ -2633,7 +1326,7 @@ impl FlowKey {
 
 #[derive(Clone, Debug)]
 struct ActiveFlow {
-    session_id: String,
+    session_id_override: Option<Box<str>>,
     client_mac: Vec<u8>,
     device_id: Option<i64>,
     upload_bytes: i64,
@@ -2642,7 +1335,8 @@ struct ActiveFlow {
     started_at: i64,
     last_seen_at: i64,
     checkpointed_at: i64,
-    attribution: FlowAttribution,
+    last_received_at: i64,
+    attribution: Arc<FlowAttribution>,
     scope: i64,
     path_type: i64,
     nat: i64,
@@ -2651,8 +1345,27 @@ struct ActiveFlow {
 }
 
 impl ActiveFlow {
+    fn attribution_mut(&mut self) -> &mut FlowAttribution {
+        Arc::make_mut(&mut self.attribution)
+    }
+
+    fn merge_attribution(&mut self, incoming: &FlowAttribution) -> bool {
+        if Arc::ptr_eq(&self.attribution, default_active_attribution()) && incoming.is_default() {
+            false
+        } else {
+            self.attribution_mut().merge(incoming)
+        }
+    }
+
+    fn session_id<'a>(&'a self, key: &'a FlowKey) -> Cow<'a, str> {
+        self.session_id_override.as_deref().map_or_else(
+            || Cow::Owned(key.session_id(self.started_at)),
+            Cow::Borrowed,
+        )
+    }
+
     fn new(
-        key: &FlowKey,
+        _key: &FlowKey,
         flow: &FlowDelta,
         attribution: FlowAttribution,
         received_at: i64,
@@ -2663,14 +1376,13 @@ impl ActiveFlow {
         } else {
             observed_started_at
         };
-        let session_id = key.session_id(started_at);
         let last_seen_at = if flow_has_traffic(flow) {
             to_i64(flow.last_seen_unix_ms).max(started_at)
         } else {
             0
         };
         Self {
-            session_id,
+            session_id_override: None,
             client_mac: flow.client_mac.clone(),
             device_id: None,
             upload_bytes: 0,
@@ -2679,7 +1391,8 @@ impl ActiveFlow {
             started_at,
             last_seen_at,
             checkpointed_at: started_at,
-            attribution,
+            last_received_at: received_at,
+            attribution: shared_active_attribution(attribution),
             scope: i64::from(flow.scope),
             path_type: i64::from(flow.path_type),
             nat: i64::from(flow.nat),
@@ -2688,7 +1401,8 @@ impl ActiveFlow {
         }
     }
 
-    fn add(&mut self, flow: &FlowDelta, attribution: &FlowAttribution) {
+    fn add(&mut self, flow: &FlowDelta, attribution: &FlowAttribution, received_at: i64) -> bool {
+        self.last_received_at = self.last_received_at.max(received_at);
         if self.client_mac.is_empty() && !flow.client_mac.is_empty() {
             self.client_mac.clone_from(&flow.client_mac);
         }
@@ -2706,7 +1420,7 @@ impl ActiveFlow {
         self.source_segment.clone_from(&flow.source_segment);
         self.destination_segment
             .clone_from(&flow.destination_segment);
-        attribution::merge(&mut self.attribution, attribution);
+        self.merge_attribution(attribution)
     }
 }
 
@@ -2738,10 +1452,10 @@ fn sample_matches(key: &FlowKey, current: &ActiveFlow, gateway: &str, flow: &Flo
         && current.last_seen_at >= to_i64(flow.first_seen_unix_ms.saturating_sub(1))
 }
 
-// Late DPI must not erase the independently established DNS/application identity.
-fn apply_late_protocol(current: &mut FlowAttribution, incoming: &FlowAttribution) {
-    // Legacy ClickHouse protocol rewrite. SQLite uses the transactional,
-    // dimension-aware path in attribution::reclassify_sqlite instead.
+fn apply_late_protocol_preserving_identity(
+    current: &mut FlowAttribution,
+    incoming: &FlowAttribution,
+) {
     current.protocol_id.clone_from(&incoming.protocol_id);
     current.protocol_confidence = incoming.protocol_confidence;
     if incoming.application_id != "unknown"

@@ -12,6 +12,7 @@
       <env name="NETQMON_DPI_ENABLED" value="true" />
       <env name="DYLD_LIBRARY_PATH" value="/opt/homebrew/lib:$DYLD_LIBRARY_PATH" />
       <env name="NETQMON_LICENSE_STATE_PATH" value="target/license.json" />
+      <env name="NETQMON_SESSION_SECRET" value="netqmon-local-session-secret-change-me" />
       <env name="NETQMON_CLOUD_API_URL" value="http://127.0.0.1:8080" />
       <env name="RUST_LOG" value="info" />
     </envs>

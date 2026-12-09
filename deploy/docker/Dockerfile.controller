@@ -1,12 +1,12 @@
-FROM rust:alpine AS collector-builder
+FROM rust:bookworm AS collector-builder
 
-RUN apk add --no-cache musl-dev protobuf-dev make gcc autoconf automake libtool pkgconf git
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates protobuf-compiler make gcc autoconf automake libtool pkg-config git \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY scripts/build-ndpi.sh /tmp/build-ndpi.sh
 RUN /tmp/build-ndpi.sh /usr/local
 ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig
-# nDPI is LGPL and remains a replaceable shared library on musl.
-ENV RUSTFLAGS="-C target-feature=-crt-static"
 
 WORKDIR /usr/src/netqmon
 
@@ -22,12 +22,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/usr/src/netqmon/target \
     CARGO_TARGET_DIR="/usr/src/netqmon/target/${TARGETARCH:-local}" \
-    cargo build --release --bin netqmon-collector --bin netqmon-classifier-manager && \
+    cargo build --release --bin netqmon-collector --bin netqmon-classifier-manager --bin netqmon-migrate --locked && \
     cp "/usr/src/netqmon/target/${TARGETARCH:-local}/release/netqmon-collector" /netqmon-collector && \
-    cp "/usr/src/netqmon/target/${TARGETARCH:-local}/release/netqmon-classifier-manager" /netqmon-classifier-manager
+    cp "/usr/src/netqmon/target/${TARGETARCH:-local}/release/netqmon-classifier-manager" /netqmon-classifier-manager && \
+    cp "/usr/src/netqmon/target/${TARGETARCH:-local}/release/netqmon-migrate" /netqmon-migrate
 
 
-FROM node:22-alpine AS ui-builder
+FROM node:22-bookworm-slim AS ui-builder
 
 WORKDIR /usr/src/netqmon
 
@@ -43,38 +44,36 @@ COPY apps/controller-ui ./apps/controller-ui
 
 RUN pnpm --filter @netqmon/controller-ui build
 
-FROM node:22-alpine
+FROM debian:bookworm-slim
 
 LABEL org.opencontainers.image.source=https://github.com/jarvis2f/netqmon
 LABEL org.opencontainers.image.description="Netqmon Controller"
 
-RUN apk add --no-cache ca-certificates tini tzdata wget libgcc
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates tini tzdata wget libstdc++6 && rm -rf /var/lib/apt/lists/*
 
-COPY --from=collector-builder /usr/local/lib/libndpi.so* /usr/local/lib/
+COPY --from=collector-builder /usr/local/lib/libndpi.so.*.*.* /usr/local/lib/
 COPY --from=collector-builder /usr/local/share/licenses/ndpi /usr/local/share/licenses/ndpi
-ENV LD_LIBRARY_PATH=/usr/local/lib
+RUN ldconfig
 
 WORKDIR /app
 
 COPY --from=collector-builder /netqmon-collector /usr/local/bin/netqmon-collector
 COPY --from=collector-builder /netqmon-classifier-manager /usr/local/bin/netqmon-classifier-manager
+COPY --from=collector-builder /netqmon-migrate /usr/local/bin/netqmon-migrate
 COPY --from=collector-builder /usr/src/netqmon/migrations /app/migrations
-COPY --from=ui-builder /usr/src/netqmon/apps/controller-ui/public /app/apps/controller-ui/public
-COPY --from=ui-builder /usr/src/netqmon/apps/controller-ui/.next/standalone /app
-COPY --from=ui-builder /usr/src/netqmon/apps/controller-ui/.next/static /app/apps/controller-ui/.next/static
+COPY --from=ui-builder /usr/src/netqmon/apps/controller-ui/dist /app/ui
 COPY deploy/docker/controller-entrypoint.sh /usr/local/bin/netqmon-controller-entrypoint
 COPY deploy/docker/controller-healthcheck.sh /usr/local/bin/netqmon-controller-healthcheck
 
 RUN chmod +x /usr/local/bin/netqmon-controller-entrypoint /usr/local/bin/netqmon-controller-healthcheck
 
-ENV NODE_ENV=production
-ENV HOSTNAME=0.0.0.0
-ENV PORT=3000
+ENV NETQMON_UI_ADDR=0.0.0.0:3000
+ENV NETQMON_UI_DIST_DIR=/app/ui
 ENV NETQMON_COLLECTOR_PUBLIC_ADDR=0.0.0.0:8090
 ENV NETQMON_COLLECTOR_INTERNAL_ADDR=127.0.0.1:8091
-ENV NETQMON_COLLECTOR_INTERNAL_URL=http://127.0.0.1:8091
 ENV NETQMON_COLLECTOR_GEO_DIR=/data/geo
-ENV NETQMON_STORAGE_BACKEND=sqlite
+ENV NETQMON_STORAGE_BACKEND=local
 ENV NETQMON_COLLECTOR_DATABASE_PATH=/data/netqmon.db
 ENV NETQMON_COLLECTOR_MAC_DATASET_PATH=/data/mac-prefixes.json
 ENV NETQMON_COMPONENT_API_URL=https://netqmon.com
@@ -83,7 +82,6 @@ ENV NETQMON_LICENSE_STATE_PATH=/data/license.json
 ENV NETQMON_CLASSIFIER_MANAGED=true
 ENV NETQMON_CLASSIFIER_COMPONENT_DIR=/data/components/classifierd
 ENV NETQMON_CLASSIFIER_SOCKET=/run/netqmon/classifierd.sock
-ENV NETQMON_CLASSIFIER_UPDATE_CHANNEL=stable
 ENV NETQMON_CLASSIFIER_UPDATE_INTERVAL_SECONDS=300
 ENV NETQMON_CLASSIFIER_COMPONENT_KEY_ID=production-classifier-component
 ENV NETQMON_CLASSIFIER_COMPONENT_KEY_VERSION=1
@@ -94,4 +92,4 @@ EXPOSE 3000 8090
 HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=6 \
     CMD ["netqmon-controller-healthcheck"]
 
-ENTRYPOINT ["/sbin/tini", "--", "netqmon-controller-entrypoint"]
+ENTRYPOINT ["/usr/bin/tini", "--", "netqmon-controller-entrypoint"]

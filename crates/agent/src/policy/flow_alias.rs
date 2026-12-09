@@ -17,10 +17,6 @@ pub(crate) enum FlowAliasError {
     FlowEnded,
 }
 
-/// Direction metadata attached to exact flow aliases.
-///
-/// `Unshaped` is an explicit observation, not a missing entry: normalized
-/// internal or unknown traffic is tracked but deliberately left untagged.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(crate) enum AliasDirection {
     Upload,
@@ -41,13 +37,9 @@ impl AliasDirection {
 #[derive(Debug)]
 struct AliasEntry {
     keys: Vec<FlowKey>,
+    observed: HashSet<FlowKey>,
     directions: HashMap<FlowKey, AliasDirection>,
-    /// Aliases whose client-side tuple was verified from conntrack, a direct
-    /// client-hook observation, or a direct non-NAT observation carrying the
-    /// client address. Only these may be installed.
     verified: HashSet<FlowKey>,
-    /// Aliases that were observed but could not be verified. They are tracked
-    /// separately and are never installed into the BPF verdict map.
     unresolved: Vec<FlowKey>,
     client_mac: Option<String>,
     client_ip: Option<std::net::IpAddr>,
@@ -57,6 +49,18 @@ struct AliasEntry {
     ended: bool,
     partial: bool,
     last_command_issued_at_ms: Option<i64>,
+    #[cfg(feature = "qos-client-priority")]
+    shape_evidence: Option<ShapeEvidence>,
+}
+
+#[cfg(feature = "qos-client-priority")]
+#[derive(Debug)]
+struct ShapeEvidence {
+    controller_epoch: String,
+    revision: u64,
+    policy_ids: Vec<String>,
+    aliases: HashMap<FlowKey, u32>,
+    expires_monotonic_ns: u64,
 }
 
 fn insert_alias(entry: &mut AliasEntry, alias: FlowKey, direction: AliasDirection) {
@@ -140,12 +144,14 @@ impl PolicyFlowAliasCache {
                 }
             }
             if entry.keys.contains(&key) {
+                entry.observed.insert(key);
                 return Ok(entry.keys.len());
             }
             if entry.keys.len() >= MAX_ALIASES_PER_FLOW {
                 entry.partial = true;
                 return Err(FlowAliasError::AliasLimitReached);
             }
+            entry.observed.insert(key.clone());
             entry.keys.push(key);
             return Ok(entry.keys.len());
         }
@@ -155,7 +161,8 @@ impl PolicyFlowAliasCache {
         self.entries.insert(
             policy_flow_id.to_owned(),
             AliasEntry {
-                keys: vec![key],
+                keys: vec![key.clone()],
+                observed: HashSet::from([key]),
                 directions: HashMap::new(),
                 verified: HashSet::new(),
                 unresolved: Vec::new(),
@@ -167,6 +174,8 @@ impl PolicyFlowAliasCache {
                 ended: false,
                 partial: false,
                 last_command_issued_at_ms: None,
+                #[cfg(feature = "qos-client-priority")]
+                shape_evidence: None,
             },
         );
         Ok(1)
@@ -178,8 +187,14 @@ impl PolicyFlowAliasCache {
             .map(|entry| entry.keys.as_slice())
     }
 
-    /// Broader endpoint leases must use the original client-ingress tuple.
-    /// Never generalize a translated WAN tuple or a local proxy's socket.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn observed_aliases(&self, policy_flow_id: &str) -> Vec<FlowKey> {
+        self.entries
+            .get(policy_flow_id)
+            .map(|entry| entry.observed.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn endpoint_block_aliases(&self, id: &str) -> Vec<FlowKey> {
         let Some(entry) = self.entries.get(id) else {
             return Vec::new();
@@ -201,8 +216,6 @@ impl PolicyFlowAliasCache {
             .collect()
     }
 
-    /// Persist a proxy-return alias resolved from an exact conntrack entry so
-    /// later Allow/Revoke commands clear the same key.
     pub(crate) fn insert_proxy_return(
         &mut self,
         policy_flow_id: &str,
@@ -234,26 +247,10 @@ impl PolicyFlowAliasCache {
         self.shape_direction(id, key)?.shaped()
     }
 
-    /// Direction metadata for the priority shaping path, where an explicit
-    /// `Unshaped` observation is different from a missing alias entry.
     pub(crate) fn shape_direction(&self, id: &str, key: &FlowKey) -> Option<AliasDirection> {
         self.entries.get(id)?.directions.get(key).copied()
     }
 
-    /// Preserve normalized direction and synthesize the exact client-side
-    /// delivery/ingress alias only when the tuple is verified.
-    ///
-    /// Verification comes from one of two sources:
-    /// * the observation already sits on the controlled client hook, so the
-    ///   captured tuple is exactly what the client sends/receives; or
-    /// * conntrack supplies the complete original/reply tuples, which are then
-    ///   translated per direction (SNAT, DNAT/REDIRECT); or
-    /// * without conntrack, the observed tuple is direct (untranslated) and the
-    ///   side implied by the direction already carries `client_ip`.
-    ///
-    /// Anything else (notably a WAN-side observation without conntrack) is
-    /// recorded as unresolved and never installed. A reverse alias is never
-    /// guessed by swapping an untranslated WAN tuple.
     pub(crate) fn observe_direction(
         &mut self,
         id: &str,
@@ -268,8 +265,6 @@ impl PolicyFlowAliasCache {
             crate::normalization::Direction::Download => AliasDirection::Download,
             crate::normalization::Direction::Internal
             | crate::normalization::Direction::Unknown => {
-                // Track the explicit non-shaping observation without
-                // synthesizing egress/reverse aliases for it.
                 if let Some(entry) = self.entries.get_mut(id) {
                     if entry.keys.contains(key) {
                         entry
@@ -283,8 +278,6 @@ impl PolicyFlowAliasCache {
         let Some(entry) = self.entries.get_mut(id) else {
             return;
         };
-        // observe_with_client may have rejected this key at the alias bound.
-        // Direction metadata must obey the same bound as the exact tuples.
         if !entry.keys.contains(key) {
             return;
         }
@@ -292,7 +285,6 @@ impl PolicyFlowAliasCache {
         if let Some(ip) = client_ip {
             entry.client_ip = Some(ip);
         }
-        // A later observation may now be verifiable by conntrack.
         entry.unresolved.retain(|pending| pending != key);
         let Some((_, client_ifindex)) = egress_ifindexes else {
             return;
@@ -315,14 +307,9 @@ impl PolicyFlowAliasCache {
                 },
             ))
         } else {
-            // No conntrack: only an untranslated direct observation that
-            // already carries the client on the direction-implied side can
-            // prove the client tuple.
             direct_client_tuple(key, direction, client_ip)
         };
         let Some(client_tuple) = client_tuple else {
-            // The NAT-translated client tuple cannot be determined. Keep the
-            // exact WAN observation unresolved; never synthesize a guess.
             record_unresolved(entry, key.clone());
             return;
         };
@@ -351,9 +338,6 @@ impl PolicyFlowAliasCache {
                 key_with_tuple(key, opposite_hook, client_ifindex, &opposite_tuple);
             insert_alias(entry, opposite_alias, opposite);
         } else {
-            // Without conntrack the opposite client tuple is only provable
-            // when it is observed directly on the client hook. Record the
-            // missing direction instead of swapping an untranslated tuple.
             let mut pending = key.clone();
             pending.hook = if opposite == AliasDirection::Upload {
                 1
@@ -458,13 +442,75 @@ impl PolicyFlowAliasCache {
             .is_some_and(|entry| entry.partial)
     }
 
-    /// Observed aliases whose client-side tuple could not be verified.
-    /// They are tracked separately from the installable aliases.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "qos-client-priority"))]
     pub(crate) fn unresolved_aliases(&self, policy_flow_id: &str) -> Option<&[FlowKey]> {
         self.entries
             .get(policy_flow_id)
             .map(|entry| entry.unresolved.as_slice())
+    }
+
+    #[cfg(feature = "qos-client-priority")]
+    pub(crate) fn remember_shape(
+        &mut self,
+        id: &str,
+        controller_epoch: &str,
+        revision: u64,
+        policy_ids: &[String],
+        tags: &[(FlowKey, u32)],
+        expires_monotonic_ns: u64,
+    ) {
+        let Some(entry) = self.entries.get_mut(id) else {
+            return;
+        };
+        let mut policy_ids = policy_ids.to_vec();
+        policy_ids.sort_unstable();
+        policy_ids.dedup();
+        entry.shape_evidence = Some(ShapeEvidence {
+            controller_epoch: controller_epoch.to_owned(),
+            revision,
+            policy_ids,
+            aliases: tags.iter().cloned().collect(),
+            expires_monotonic_ns,
+        });
+    }
+
+    #[cfg(feature = "qos-client-priority")]
+    pub(crate) fn peer_shape_covers(
+        &self,
+        id: &str,
+        peer: &str,
+        alias: &FlowKey,
+        installed_tag: u32,
+        client_mac: &str,
+        controller_epoch: &str,
+        revision: u64,
+        policy_ids: &[String],
+        now_monotonic_ns: u64,
+    ) -> bool {
+        if id == peer {
+            return false;
+        }
+        let Some(entry) = self.entries.get(peer) else {
+            return false;
+        };
+        let Some(evidence) = &entry.shape_evidence else {
+            return false;
+        };
+        let mut expected = policy_ids.to_vec();
+        expected.sort_unstable();
+        expected.dedup();
+        !entry.ended
+            && !entry.client_identity_conflict
+            && entry
+                .client_mac
+                .as_deref()
+                .is_some_and(|mac| mac.eq_ignore_ascii_case(client_mac))
+            && evidence.revision == revision
+            && evidence.controller_epoch == controller_epoch
+            && evidence.policy_ids == expected
+            && evidence.expires_monotonic_ns > now_monotonic_ns
+            && evidence.aliases.get(alias) == Some(&installed_tag)
+            && entry.verified.contains(alias)
     }
 
     pub(crate) fn has_unverified_aliases(&self, policy_flow_id: &str) -> bool {
@@ -546,32 +592,19 @@ fn key_with_tuple(
     alias
 }
 
-/// Exact proxy-return aliases proved by a TCP REDIRECT conntrack entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ProxyReturnResolution {
     pub(crate) aliases: Vec<FlowKey>,
-    /// A redirect conntrack entry was found and requires a proxy-return alias.
     pub(crate) expected: bool,
-    /// A redirect was found but the actual LAN delivery tuple could not be
-    /// derived from the available evidence.
     pub(crate) unresolved: bool,
 }
 
-/// Resolve the concrete local-proxy return tuple for a client-to-server flow.
-///
-/// This is deliberately stricter than `client_side_tuple`: it accepts only an
-/// exact `original` orientation match, a TCP entry with destination NAT, a
-/// local proxy source, and a reply whose destination is the original client.
-/// A TPROXY entry (whose reply source is the remote server) does not match.
 pub(crate) fn proxy_return_aliases(
     aliases: &[FlowKey],
     conntrack: &ConntrackContext,
     topology: &TopologyContext,
 ) -> ProxyReturnResolution {
     let mut resolution = ProxyReturnResolution::default();
-    // A download-side/client-delivery alias carries the LAN egress ifindex.
-    // Fall back to the original alias only when no client egress observation
-    // exists yet; the actual value is never guessed from address similarity.
     let client_ifindex = aliases
         .iter()
         .find(|alias| alias.hook == 2)
@@ -612,8 +645,6 @@ pub(crate) fn proxy_return_aliases(
             resolution.unresolved = true;
             continue;
         }
-        // The local proxy's reply is a client-delivery packet, therefore the
-        // LAN egress hook and the client-facing ifindex are the actual keys.
         let proxy = key_with_tuple(alias, 2, ifindex, &entry.reply);
         if !resolution.aliases.contains(&proxy) {
             resolution.aliases.push(proxy);
@@ -686,11 +717,6 @@ fn tuple_endpoints(key: &FlowKey) -> Option<(std::net::IpAddr, u16, std::net::Ip
     Some((source, key.source_port, destination, key.destination_port))
 }
 
-/// Tuple as seen on the client-facing interface for a classified direction.
-///
-/// Upload packets are captured before SNAT (the conntrack original tuple).
-/// Download delivery is the reply tuple after DNAT/REDIRECT, otherwise the
-/// reverse of the original tuple (SNAT only rewrites the WAN side).
 pub(crate) fn client_side_tuple(
     tracked: &crate::conntrack::ConntrackEntry,
     direction: crate::normalization::Direction,
@@ -707,13 +733,6 @@ pub(crate) fn client_side_tuple(
     }
 }
 
-/// Verify a direct (non-NAT) observation against the client address.
-///
-/// Without conntrack there is no NAT translation to consult, so the observed
-/// tuple can only be accepted as the client-side tuple when it already carries
-/// the client on the side the direction implies: the destination for download
-/// delivery and the source for upload. Protocol and ports stay exactly as
-/// observed; the tuple itself is never rewritten.
 fn direct_client_tuple(
     key: &FlowKey,
     direction: AliasDirection,
@@ -766,8 +785,6 @@ mod tests {
         );
         assert_eq!(cache.endpoint_block_aliases("flow"), vec![observed.clone()]);
         cache.mark_ended("flow");
-        // Revoking the exact flow must still leave enough identity to clear
-        // an endpoint explicitly, but must not itself expire the cached block.
         assert_eq!(cache.endpoint_block_aliases("flow"), vec![observed]);
     }
 
@@ -877,8 +894,6 @@ mod tests {
             Some((3, 2)),
             Some(tracked),
         );
-        // The exact download-delivery tuple comes from conntrack, not from
-        // swapping the SNAT-translated WAN observation.
         let delivery = &cache.aliases("nat-flow").unwrap()[1];
         assert_eq!((delivery.hook, delivery.ifindex), (2, 2));
         assert_eq!(
@@ -928,8 +943,6 @@ mod tests {
     #[test]
     fn direct_download_without_conntrack_verifies_the_delivery_alias() {
         let client: std::net::IpAddr = "198.51.100.1".parse().unwrap();
-        // WAN ingress observation of an untranslated download: the client is
-        // already the destination.
         let mut observed = key(1, 3);
         observed.source_port = 443;
         observed.destination_port = 50_000;
@@ -965,8 +978,6 @@ mod tests {
             cache.shape_direction("direct-download", delivery),
             Some(AliasDirection::Download)
         );
-        // The observed WAN tuple is kept exactly as observed, and the
-        // unproven opposite direction still requires partial coverage.
         assert!(aliases.contains(&observed));
         assert!(cache.has_unverified_aliases("direct-download"));
         #[cfg(feature = "qos-client-priority")]
@@ -1025,7 +1036,6 @@ mod tests {
     fn direct_fallback_rejects_nat_tuples_that_do_not_carry_the_client() {
         let client: std::net::IpAddr = "192.168.2.100".parse().unwrap();
 
-        // Upload observed after SNAT: the source is the router, not the client.
         let mut upload = key(2, 3);
         upload.source_address = ip_bytes("203.0.113.254".parse().unwrap());
         upload.destination_address = ip_bytes("198.51.100.1".parse().unwrap());
@@ -1047,7 +1057,6 @@ mod tests {
         #[cfg(feature = "qos-client-priority")]
         assert!(priority_shape_tags(&cache, "snat-upload").is_empty());
 
-        // Download observed with a router-side destination, not the client.
         let mut download = key(1, 3);
         download.source_address = ip_bytes("198.51.100.1".parse().unwrap());
         download.destination_address = ip_bytes("203.0.113.254".parse().unwrap());
@@ -1310,8 +1319,6 @@ mod tests {
         );
         assert_eq!((proxy.source_port, proxy.destination_port), (7_890, 50_000));
 
-        // The cache may have observed the server-to-client side first; it is
-        // the reverse of conntrack's original tuple and must still resolve.
         let mut reverse_observed = client_original;
         std::mem::swap(
             &mut reverse_observed.source_address,
@@ -1460,8 +1467,6 @@ mod tests {
     fn egress_only_observation_uses_conntrack_instead_of_swapping_the_wan_tuple() {
         use crate::conntrack::{ConntrackEntry, FlowTuple};
 
-        // SNAT observed on WAN egress: captured src/dst/port differ from the
-        // client-side tuple, so only conntrack can produce the LAN ingress key.
         let original = FlowTuple {
             protocol: 6,
             source: "192.0.2.1".parse().unwrap(),
@@ -1557,6 +1562,160 @@ mod tests {
             source_port: 50_000,
             destination_port: 443,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn observed_aliases_do_not_include_synthesized_tuples_until_seen() {
+        let mut cache = PolicyFlowAliasCache::default();
+        let upload = key(1, 2);
+        cache
+            .observe_with_client(
+                "flow",
+                upload.clone(),
+                Some("aa:bb:cc:dd:ee:ff"),
+                Instant::now(),
+            )
+            .unwrap();
+        let tracked = ConntrackContext::parse(
+            "ipv4 2 tcp 6 100 ESTABLISHED src=192.0.2.1 dst=198.51.100.1 sport=50000 dport=443 src=198.51.100.1 dst=192.0.2.1 sport=443 dport=50000",
+        );
+        cache.observe_direction(
+            "flow",
+            &upload,
+            crate::normalization::Direction::Upload,
+            Some("192.0.2.1".parse().unwrap()),
+            Some((2, 2)),
+            tracked.resolve(&upload),
+        );
+        let synthesized = cache
+            .aliases("flow")
+            .unwrap()
+            .iter()
+            .find(|key| key.hook == 2)
+            .unwrap()
+            .clone();
+        assert_eq!(cache.observed_aliases("flow"), vec![upload]);
+        cache
+            .observe_with_client(
+                "flow",
+                synthesized.clone(),
+                Some("aa:bb:cc:dd:ee:ff"),
+                Instant::now(),
+            )
+            .unwrap();
+        assert!(cache.observed_aliases("flow").contains(&synthesized));
+    }
+
+    #[cfg(feature = "qos-client-priority")]
+    #[test]
+    fn peer_coverage_requires_exact_verified_live_matching_shape() {
+        let mut cache = PolicyFlowAliasCache::default();
+        let alias = key(1, 3);
+        let client = "aa:bb:cc:dd:ee:ff";
+        let ids = vec!["policy-b".to_owned(), "policy-a".to_owned()];
+        cache
+            .observe_with_client("peer", alias.clone(), Some(client), Instant::now())
+            .unwrap();
+        cache.observe_direction(
+            "peer",
+            &alias,
+            crate::normalization::Direction::Upload,
+            Some("192.0.2.1".parse().unwrap()),
+            Some((3, 3)),
+            None,
+        );
+        cache.remember_shape("peer", "epoch-a", 12, &ids, &[(alias.clone(), 1)], 500);
+        let matches = |cache: &PolicyFlowAliasCache,
+                       id: &str,
+                       peer: &str,
+                       key: &FlowKey,
+                       mac: &str,
+                       revision: u64,
+                       policies: &[String],
+                       now: u64| {
+            cache.peer_shape_covers(id, peer, key, 1, mac, "epoch-a", revision, policies, now)
+        };
+        assert!(matches(
+            &cache, "current", "peer", &alias, client, 12, &ids, 499
+        ));
+        assert!(!cache.peer_shape_covers(
+            "current", "peer", &alias, 1, client, "epoch-b", 12, &ids, 499
+        ));
+        assert!(!cache.peer_shape_covers(
+            "current", "peer", &alias, 2, client, "epoch-a", 12, &ids, 499
+        ));
+        assert!(!matches(
+            &cache, "peer", "peer", &alias, client, 12, &ids, 499
+        ));
+        assert!(!matches(
+            &cache,
+            "current",
+            "peer",
+            &key(2, 3),
+            client,
+            12,
+            &ids,
+            499
+        ));
+        assert!(!matches(
+            &cache,
+            "current",
+            "peer",
+            &alias,
+            "aa:bb:cc:dd:ee:00",
+            12,
+            &ids,
+            499
+        ));
+        assert!(!matches(
+            &cache, "current", "peer", &alias, client, 13, &ids, 499
+        ));
+        assert!(!matches(
+            &cache,
+            "current",
+            "peer",
+            &alias,
+            client,
+            12,
+            &["other".to_owned()],
+            499
+        ));
+        assert!(!matches(
+            &cache, "current", "peer", &alias, client, 12, &ids, 500
+        ));
+        cache.mark_ended("peer");
+        assert!(!matches(
+            &cache, "current", "peer", &alias, client, 12, &ids, 499
+        ));
+
+        let unresolved = key(2, 9);
+        cache
+            .observe_with_client(
+                "unverified",
+                unresolved.clone(),
+                Some(client),
+                Instant::now(),
+            )
+            .unwrap();
+        cache.remember_shape(
+            "unverified",
+            "epoch-a",
+            12,
+            &ids,
+            &[(unresolved.clone(), 1)],
+            500,
+        );
+        assert!(!matches(
+            &cache,
+            "current",
+            "unverified",
+            &unresolved,
+            client,
+            12,
+            &ids,
+            499
+        ));
     }
 
     #[cfg(feature = "qos-client-priority")]
@@ -1769,7 +1928,6 @@ mod tests {
                 now,
             )
             .unwrap();
-        // Initial observation happens before conntrack snapshot has the entry.
         cache.observe_direction(
             "flow-1",
             &upload_observed,

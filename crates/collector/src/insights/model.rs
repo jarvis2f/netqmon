@@ -3,54 +3,10 @@ use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum InsightCategory {
-    Device,
-    Traffic,
-    Classification,
-    Dns,
-    Protocol,
-    Capture,
-    Destination,
-    NetworkQuality,
-    Connectivity,
-    Routing,
-}
-
-impl InsightCategory {
-    #[must_use]
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            Self::Device => "device",
-            Self::Traffic => "traffic",
-            Self::Classification => "classification",
-            Self::Dns => "dns",
-            Self::Protocol => "protocol",
-            Self::Capture => "capture",
-            Self::Destination => "destination",
-            Self::NetworkQuality => "network_quality",
-            Self::Connectivity => "connectivity",
-            Self::Routing => "routing",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum InsightSeverity {
     Info,
     Notice,
     Warning,
-}
-
-impl InsightSeverity {
-    #[must_use]
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            Self::Info => "info",
-            Self::Notice => "notice",
-            Self::Warning => "warning",
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

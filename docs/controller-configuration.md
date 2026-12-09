@@ -1,9 +1,8 @@
 # NetQmon Controller Configuration & Port Reference
 
-The NetQmon Controller is the central server component of the NetQmon observability stack, packaged and deployed as a multi-process Docker container. It coordinates three core services:
-* **`netqmon-collector`**: High-performance telemetry ingestion and query engine (supporting SQLite and ClickHouse backends, bounded nDPI deep packet analysis, GeoIP, and MAC OUI vendor resolution).
+The NetQmon Controller is the central server component of the NetQmon observability stack, packaged and deployed as a Docker container. It coordinates two core runtime processes:
+* **`netqmon-collector`**: High-performance telemetry ingestion and query engine (supporting the `local` SQLite control-plane + journal/Parquet traffic backend and optional ClickHouse, bounded nDPI deep packet analysis, GeoIP, and MAC OUI vendor resolution), which also hosts the static `controller-ui` web console, cookie session authentication, and `/api/*` endpoints directly on the UI listener.
 * **`netqmon-classifier-manager`**: Classification daemon supervisor and signed component update coordinator.
-* **`controller-ui`**: Modern Next.js web console and authenticated API gateway.
 
 ---
 
@@ -13,9 +12,9 @@ In a standard deployment (such as via `docker-compose.yml`), the Controller cont
 
 | Port | Protocol | Scope | Description |
 | :--- | :--- | :--- | :--- |
-| **`3000`** | TCP (HTTP) | Public / LAN | **Web Console Port**. Network administrators access this port in a web browser to view the NetQmon dashboard. |
+| **`3000`** | TCP (HTTP) | Public / LAN | **Web Console & API Port**. Served directly by `netqmon-collector` (configurable via `NETQMON_UI_ADDR`). Network administrators access this port in a web browser to view the NetQmon dashboard. |
 | **`8090`** | TCP (HTTP/Protobuf) | LAN / Routable | **Agent Telemetry Ingestion Port**. OpenWrt routers running `netqmon-agent` connect to this port for initial gateway enrollment and ongoing telemetry batch streaming. |
-| **`8091`** | TCP (HTTP/JSON) | Container Internal (`127.0.0.1`) | **Internal Collector Query API**. Used solely by `controller-ui` server-side proxy handlers. **Must not be exposed directly to untrusted networks**. |
+| **`8091`** | TCP (HTTP/JSON) | Container Internal (`127.0.0.1`) | **Internal Collector Query API**. Used by internal healthchecks, diagnostics, and test tooling. **Must not be exposed directly to untrusted networks**. |
 | **`8123`** | TCP (HTTP) | Optional (ClickHouse Profile) | ClickHouse HTTP query port (only utilized when running with the ClickHouse storage backend). |
 | **`9000`** | TCP (Native) | Optional (ClickHouse Profile) | ClickHouse native TCP port (only utilized when running with the ClickHouse storage backend). |
 
@@ -32,27 +31,85 @@ In a standard deployment (such as via `docker-compose.yml`), the Controller cont
 | Variable | Default | Required | Description |
 | :--- | :--- | :---: | :--- |
 | `NETQMON_COLLECTOR_ENROLLMENT_TOKEN` | `netqmon-dev-enrollment-token` | **Yes** | **Agent Enrollment Token**. OpenWrt gateways present this shared secret token on first startup to enroll and receive persistent credentials. Must be changed in production! |
-| `NETQMON_SESSION_SECRET` | `netqmon-dev-session-secret-change-me-32` | **Yes** | **Web Session Secret**. Used to sign and encrypt web console authentication cookies. Must be a secure random string of at least 32 characters (generate with `openssl rand -base64 32`). |
+| `NETQMON_SESSION_SECRET` | *(none in image; `docker-compose.yml` provides dev fallback)* | **Yes (when UI listener enabled)** | **Web Session Secret**. Used by `netqmon-collector` to sign and verify `netqmon_session` cookies. Required whenever `NETQMON_UI_ADDR` is enabled and must be at least 32 bytes (generate with `openssl rand -base64 32`). Collector fails closed on startup if missing or shorter than 32 bytes. |
 
 ### 2.2 Storage & Database Configuration
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `NETQMON_STORAGE_BACKEND` | `sqlite` | Storage backend type: `sqlite` or `clickhouse`. SQLite is recommended for typical home/homelab networks; ClickHouse is recommended for multi-gigabit workloads with high flow retention requirements. |
-| `NETQMON_COLLECTOR_DATABASE_PATH` | `/data/netqmon.db` | Filesystem path for the SQLite database (located inside the persistent `/data` volume). |
+| `NETQMON_STORAGE_BACKEND` | `local` | Supported values are `local` (SQLite control plane and journal/Parquet traffic with Rust columnar queries) and `clickhouse`. |
+| `NETQMON_COLLECTOR_DATABASE_PATH` | `/data/netqmon.db` | Path to the local SQLite control-plane database. |
+| `NETQMON_TRAFFIC_DATA_DIR` | `<NETQMON_COLLECTOR_DATABASE_PATH>.traffic` | Dedicated directory for local traffic storage (`journal-*.log`, `ingest-seal.json`, `ingest-checkpoint.json`, `ingest-batches.log`, `.traffic-writer.lock`, and `traffic-archive/` containing `manifest-*.json` and `part-*.parquet`). Used by read, write, and maintenance paths when `NETQMON_STORAGE_BACKEND=local`. |
+| `NETQMON_HOT_SESSION_MAX_BYTES` | `67108864` (64 MiB) | Maximum resident bytes for hot flow sessions in the local backend. When the budget is exhausted, ingest rejects telemetry with `503 CapacityExhausted: hot session budget exceeded`, and the gateway and its clients appear offline until sessions are archived or the limit is raised. Raise it for busy gateways (for example `268435456` / 256 MiB). The value bounds memory and does not change retention. |
 | `NETQMON_LICENSE_STATE_PATH` | `/data/license.json` | Persistent license identity and installation credential state. Keep this path on the persistent `/data` volume so the installation ID survives container replacement. |
 | `NETQMON_CLICKHOUSE_URL` | `http://clickhouse:8123` | ClickHouse HTTP endpoint URL (applicable when `NETQMON_STORAGE_BACKEND=clickhouse`). |
 | `NETQMON_CLICKHOUSE_DATABASE` | `default` | ClickHouse database name. |
 | `NETQMON_CLICKHOUSE_USER` | `default` | ClickHouse authentication username (optional). |
 | `NETQMON_CLICKHOUSE_PASSWORD` | *(empty)* | ClickHouse authentication password (optional). |
+| `NETQMON_QUERY_TIMEOUT_MS` | `5000` | Per-request deadline for traffic queries. Raise it only on hosts that can tolerate longer interactive latency. |
+| `NETQMON_QUERY_HOT_SCAN_ROWS` | `2000000` | Maximum in-memory session records one request may walk. A busy gateway creates one session per connection, so this must stay above the retained session count or full-index endpoints (`/internal/settings/diagnostics`, `/internal/insights`) answer `query_budget_exceeded`. |
+| `NETQMON_QUERY_SCAN_ROWS` | `4000000` | Maximum archived rows one request may scan. |
+| `NETQMON_QUERY_SCAN_BYTES` | `1073741824` | Maximum charged bytes for one scan. |
+
+Hot-session budget: the local backend keeps active and recently ended flow sessions in memory up to `NETQMON_HOT_SESSION_MAX_BYTES` (64 MiB by default). When the budget is exhausted, ingest rejects telemetry with `503 CapacityExhausted: hot session budget exceeded`; the gateway then appears offline and policies cannot classify new flows. Raise the limit for busy gateways (for example `268435456`, 256 MiB) and restart the Collector. The budget bounds resident memory only; retention and the Parquet archive are unchanged. Use the `traffic resident composition` log line (`hot_session_bytes`) to size it.
+
+Local traffic queries read the in-memory traffic projection and Parquet columns directly. Archived scans select the parts and row groups that overlap the requested window and read the columns required by the query.
+
+Traffic journal records use per-frame Zstd compression (level 1) by default. The reader also supports uncompressed records, including segments with both formats.
+
+#### First-Start Directory Layout
+
+When `NETQMON_STORAGE_BACKEND=local` (default) starts on a clean data root (for example `/data/`), it initializes the following layout:
+
+```text
+<data-root>/
+├── netqmon.db                 # SQLite control-plane DB only (sites, gateways, users, auth_sessions, devices, settings, dns_observations, ingest_batches, control_plane_schema_migrations; no flow_sessions/traffic_* tables)
+├── netqmon.db-wal             # SQLite control-plane WAL
+├── netqmon.db-shm             # SQLite control-plane SHM
+├── netqmon.db.traffic/        # Separate traffic data dir (overridable via NETQMON_TRAFFIC_DATA_DIR)
+│   ├── .traffic-writer.lock   # Single-writer exclusive lock
+│   ├── ingest-seal.json       # Durable journal/batch commit seal
+│   ├── ingest-checkpoint.json # Durable deduplication checkpoint
+│   ├── ingest-batches.log     # Committed batch metadata log
+│   ├── journal-0.log          # Append-only traffic journal
+│   └── traffic-archive/       # Parquet archive & manifest publication directory
+│       ├── manifest-*.json    # Atomic published snapshot manifests
+│       └── part-*.parquet     # Immutable ZSTD Parquet traffic parts
+├── netqmon-policies.db        # Independent policy SQLite DB (NETQMON_COLLECTOR_POLICY_DB_PATH)
+└── license.json               # License identity state (NETQMON_LICENSE_STATE_PATH)
+```
+
+#### Upgrading from 1.1.x (Control-Plane Import)
+
+1.2.0 is a breaking storage format change and does not migrate 1.1.x databases automatically at startup. Use the bundled `netqmon-migrate` binary to seed a fresh 1.2.0 control-plane database from a 1.1.x SQLite database:
+
+```sh
+# Stop every SQLite writer, then let SQLite checkpoint the source.
+sqlite3 /data/netqmon.db "PRAGMA wal_checkpoint(TRUNCATE);"
+
+# Preview table counts without writing anything.
+netqmon-migrate --from /data/netqmon.db --to /data/netqmon-1.2.db --dry-run
+
+# Import into a new path (the source is opened read-only).
+netqmon-migrate --from /data/netqmon.db --to /data/netqmon-1.2.db
+```
+
+Migrated tables: `sites`, `gateways`, `users`, `devices` (including `display_name` and `device_type_override`), `device_addresses`, `device_evidence`, and `settings`. Traffic (`traffic_*`, `flow_*`, `flow_rollup_*`), DNS observations, ingest batches, auth sessions, and self-host endpoint evidence are not migrated. After the import, set `NETQMON_STORAGE_BACKEND=local` and `NETQMON_COLLECTOR_DATABASE_PATH=/data/netqmon-1.2.db` before starting the 1.2.0 Collector. The target must be a new path unless `--merge` is passed; `--skip-orphans` drops rows whose foreign keys are missing in the source, and `--without-evidence` skips `device_evidence`. A non-empty source `-wal` sidecar is rejected, so checkpoint the source first. For busy gateways, also raise `NETQMON_HOT_SESSION_MAX_BYTES` (see Storage & Database Configuration) to avoid telemetry rejection after migration.
+
+The `flow_sessions_days` setting controls session retention: maintenance evicts finished sessions older than the retention window from the projection and cold archive. Sessions still inside the attribution window or inside the retention window are kept.
+
+Read APIs execute on bounded blocking workers: two to four interactive reads, one analysis/diagnostics read, and two overview/status/license reads have separate capacity. Slow diagnostics and insights cannot occupy interactive or overview slots, including on small hosts. Insights responses are cached for 10 seconds per exact request URI; concurrent identical requests share a computation, and failed responses are not cached.
+
+Queries taking longer than 1 second log `slow query handler` with the route path, queue wait time, and total handling duration (query parameters are omitted). Telemetry batches taking longer than 2 seconds log `slow telemetry batch processing` with batch size, flow count, and handling duration so they can be correlated with Agent timeout logs.
 
 ### 2.3 Network Listeners & Service Bindings
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
+| `NETQMON_UI_ADDR` | `0.0.0.0:3000` | Listen address and port for the built-in static web console, cookie authentication, and `/api/*` gateway. Set to an empty value (`""`), `off`, `disabled`, or `false` (case-insensitive) to disable the port `3000` UI listener (e.g., for backend-only deployments/tests; `NETQMON_SESSION_SECRET` is not required when disabled). |
+| `NETQMON_UI_DIST_DIR` | `/app/ui` | Directory containing the built static `controller-ui` SPA assets (`index.html` and `/assets/*`) served by the UI listener. |
 | `NETQMON_COLLECTOR_PUBLIC_ADDR` | `0.0.0.0:8090` | Listen address and port for incoming agent telemetry ingestion. |
-| `NETQMON_COLLECTOR_INTERNAL_ADDR`| `127.0.0.1:8091` | Listen address and port for the internal collector query service. |
-| `NETQMON_COLLECTOR_INTERNAL_URL` | `http://127.0.0.1:8091` | Upstream base URL used by `controller-ui` to reach the internal collector query API. |
+| `NETQMON_COLLECTOR_INTERNAL_ADDR`| `127.0.0.1:8091` | Listen address and port for the internal collector query service (loopback only). |
 
 ### 2.4 Analytics & Parsing Engines
 
@@ -68,6 +125,14 @@ telemetry ingestion and supplies the ASN to the local classifier. Lookups are de
 within an ingestion or late-DPI reclassification batch only; a missing record or lookup error
 leaves ASN unset and never blocks traffic persistence or classification.
 
+#### GeoIP Database Operational Contract
+
+* **On-demand `mmap` loading & reclaimable memory**. The Collector always loads `*.mmdb` databases in `NETQMON_COLLECTOR_GEO_DIR` (default `/data/geo`) using read-only `mmap`. Pages are loaded on demand, and the OS can reclaim the file-backed memory.
+* **Mapping failures**. If the filesystem does not support `mmap` or mapping fails for another reason, the Collector skips the affected database and logs a warning. There is no `readfile` fallback mode.
+* **Manual replacement must use `mv` (never in-place `cp`)**: When replacing `/data/geo/*.mmdb` manually, stage the new file on the same filesystem (e.g. a temporary file in `/data/geo`) and replace the target atomically with `mv` (atomic `rename`). **Never** overwrite a live `.mmdb` file in place with `cp` or shell redirection, as modifying a mapped file in place can trigger `SIGBUS`.
+* **Built-in updater & zero-restart updates**: The container's built-in GeoIP updater streams downloads in chunks (and decompresses gzip streams directly to disk), flushes and `sync_all`s the temporary file, validates the MMDB via `mmap`, atomically `rename`s it into place, `fsync`s the directory, cleans up temporary files on failure, and reloads the active provider in memory—no restart is required during updates.
+* **Concurrent updates** are rejected by the built-in updater while another Geo database update is in progress in the same Collector process.
+
 ### 2.5 Classifier Manager & Component Updates
 
 | Variable | Default | Description |
@@ -80,6 +145,24 @@ leaves ASN unset and never blocks traffic persistence or classification.
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `RUST_LOG` | `info` | Rust backend logging level: `error`, `warn`, `info`, `debug`, `trace`, or targeted module filters (e.g. `netqmon_collector=debug`). |
+
+### 2.7 Recognition Gap Reporting
+
+Optional anonymous daily reporting of unrecognized domains and nDPI applications to NetQMon Cloud, used to find classification-coverage gaps.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `NETQMON_CLOUD_API_URL` | `https://netqmon.com` | Base URL for Cloud API calls. Recognition reports are posted to `{base}/api/v1/recognition/reports`. |
+| `NETQMON_RECOGNITION_SCAN_TIMEOUT_MS` | `2000` | Deadline for a local recognition scan. The scan stops at the deadline and reports `coverage.truncated`, bounding how long the traffic query mutex is held. |
+
+Privacy:
+
+- Off by default; enable it under **Settings → Diagnostics → Recognition gap reporting**.
+- Only registrable domains (eTLD+1) and nDPI application names are sent, together with aggregate flow counts and version/window metadata.
+- Domain reporting excludes names with suffixes absent from the Public Suffix List, such as `.local`, `.lan`, and `.internal`, as well as names under `.arpa` such as `home.arpa`.
+- No MAC addresses, IP addresses, hostnames, full URLs, or payload contents are collected or uploaded.
+- Domains reported within the last 7 days are skipped for automatic runs; manual runs can bypass this filter.
+- The report payload is capped at 20 domains and 20 applications per submission.
 
 ---
 

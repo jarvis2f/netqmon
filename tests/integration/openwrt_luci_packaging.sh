@@ -82,11 +82,14 @@ assert_env_bridge interface NETQMON_INTERFACE
 assert_contains "$INIT_SCRIPT" "config_list_foreach main interfaces"
 assert_contains "$INIT_SCRIPT" "NETQMON_INTERFACES="
 assert_env_bridge controller_url NETQMON_CONTROLLER_URL
+assert_env_bridge policy_ws_url NETQMON_POLICY_WS_URL
+assert_env_bridge allow_insecure_policy_ws NETQMON_ALLOW_INSECURE_POLICY_WS
+assert_env_bridge policy_client_total_enabled NETQMON_POLICY_CLIENT_TOTAL_ENABLED
+assert_env_bridge policy_application_endpoint_cache_enabled NETQMON_POLICY_APPLICATION_ENDPOINT_CACHE_ENABLED
 assert_env_bridge token NETQMON_TOKEN
 assert_env_bridge poll_interval_ms NETQMON_POLL_INTERVAL_MS
 assert_env_bridge batch_interval_ms NETQMON_BATCH_INTERVAL_MS
 assert_env_bridge max_flows NETQMON_MAX_FLOWS
-assert_env_bridge retry_buffer_seconds NETQMON_RETRY_BUFFER_SECONDS
 assert_env_bridge telemetry_retry_buffer_bytes NETQMON_TELEMETRY_RETRY_BUFFER_BYTES
 assert_env_bridge tcp_idle_timeout_seconds NETQMON_TCP_IDLE_TIMEOUT_SECONDS
 assert_env_bridge udp_idle_timeout_seconds NETQMON_UDP_IDLE_TIMEOUT_SECONDS
@@ -133,5 +136,111 @@ assert_contains "$INSTALLER" "openwrt-agent-manifest\\.json"
 assert_contains "$INSTALLER" "luci-app-netqmon"
 assert_contains "$INSTALLER" 'opkg install "\$agent_pkg" "\$luci_pkg"'
 assert_contains "$INSTALLER" 'apk add --allow-untrusted "\$agent_pkg" "\$luci_pkg"'
+
+work_dir="$(mktemp -d)"
+trap 'rm -rf "$work_dir"' EXIT
+
+cat > "${work_dir}/mock-agent" <<'SH'
+#!/bin/sh
+{
+    printf 'args=%s\n' "$*"
+    printf 'NETQMON_INTERFACE=%s\n' "${NETQMON_INTERFACE:-}"
+    printf 'NETQMON_INTERFACES=%s\n' "${NETQMON_INTERFACES:-}"
+    printf 'NETQMON_MAX_FLOWS=%s\n' "${NETQMON_MAX_FLOWS:-}"
+    printf 'NETQMON_SAMPLE_ENABLED=%s\n' "${NETQMON_SAMPLE_ENABLED:-}"
+    printf 'NETQMON_SAMPLE_MAX_PACKETS_PER_DIRECTION=%s\n' "${NETQMON_SAMPLE_MAX_PACKETS_PER_DIRECTION:-}"
+    printf 'NETQMON_SAMPLE_MAX_BYTES_PER_PACKET=%s\n' "${NETQMON_SAMPLE_MAX_BYTES_PER_PACKET:-}"
+    printf 'NETQMON_SAMPLE_MAX_BYTES_PER_FLOW=%s\n' "${NETQMON_SAMPLE_MAX_BYTES_PER_FLOW:-}"
+} > "$MOCK_ENV_FILE"
+cat "$MOCK_ENV_FILE"
+SH
+chmod +x "${work_dir}/mock-agent"
+
+assert_exact_line() {
+    local file="$1"
+    local expected="$2"
+    grep -Fx -- "$expected" "$file" >/dev/null ||
+        fail "expected exact line '$expected' in $file, got: $(cat "$file")"
+}
+
+doctor_multi_output="$(
+    MOCK_ENV_FILE="${work_dir}/multi.env" sh -c '
+        . "$1"
+        AGENT="$2"
+        config_load() { :; }
+        config_get() {
+            case "$3" in
+                interface) eval "$1=\"br-lan\"" ;;
+                max_flows) eval "$1=\"32768\"" ;;
+                sample_enabled) eval "$1=\"0\"" ;;
+                sample_max_packets_per_direction) eval "$1=\"8\"" ;;
+                sample_max_bytes_per_packet) eval "$1=\"512\"" ;;
+                sample_max_bytes_per_flow) eval "$1=\"2048\"" ;;
+                *) eval "$1=\"${4:-}\"" ;;
+            esac
+        }
+        config_list_foreach() {
+            local cb="$3"
+            if [ "$2" = "interfaces" ]; then
+                for iface in "" eth1 eth2 eth3 eth4 ""; do
+                    "$cb" "$iface"
+                done
+            fi
+        }
+        doctor_call
+    ' -- "$RPC_PLUGIN" "${work_dir}/mock-agent" 2>"${work_dir}/multi.err"
+)"
+grep -Fq '"ok":true,"exit_code":0,"output":' <<<"$doctor_multi_output" ||
+    fail "doctor_call did not return ok JSON: $doctor_multi_output"
+assert_exact_line "${work_dir}/multi.env" 'args=doctor'
+assert_exact_line "${work_dir}/multi.env" 'NETQMON_INTERFACE=eth1'
+assert_exact_line "${work_dir}/multi.env" 'NETQMON_INTERFACES=eth1,eth2,eth3,eth4'
+assert_exact_line "${work_dir}/multi.env" 'NETQMON_MAX_FLOWS=32768'
+assert_exact_line "${work_dir}/multi.env" 'NETQMON_SAMPLE_ENABLED=false'
+assert_exact_line "${work_dir}/multi.env" 'NETQMON_SAMPLE_MAX_PACKETS_PER_DIRECTION=8'
+assert_exact_line "${work_dir}/multi.env" 'NETQMON_SAMPLE_MAX_BYTES_PER_PACKET=512'
+assert_exact_line "${work_dir}/multi.env" 'NETQMON_SAMPLE_MAX_BYTES_PER_FLOW=2048'
+
+doctor_legacy_output="$(
+    MOCK_ENV_FILE="${work_dir}/legacy.env" sh -c '
+        . "$1"
+        AGENT="$2"
+        config_load() { :; }
+        config_get() {
+            case "$3" in
+                interface) eval "$1=\"eth2\"" ;;
+                *) eval "$1=\"${4:-}\"" ;;
+            esac
+        }
+        config_list_foreach() { :; }
+        doctor_call
+    ' -- "$RPC_PLUGIN" "${work_dir}/mock-agent" 2>"${work_dir}/legacy.err"
+)"
+grep -Fq '"ok":true,"exit_code":0,"output":' <<<"$doctor_legacy_output" ||
+    fail "legacy doctor_call did not return ok JSON: $doctor_legacy_output"
+assert_exact_line "${work_dir}/legacy.env" 'args=doctor'
+assert_exact_line "${work_dir}/legacy.env" 'NETQMON_INTERFACE=eth2'
+assert_exact_line "${work_dir}/legacy.env" 'NETQMON_INTERFACES=eth2'
+assert_exact_line "${work_dir}/legacy.env" 'NETQMON_MAX_FLOWS=65536'
+assert_exact_line "${work_dir}/legacy.env" 'NETQMON_SAMPLE_ENABLED=true'
+
+doctor_nouci_output="$(
+    MOCK_ENV_FILE="${work_dir}/nouci.env" sh -c '
+        . "$1"
+        unset -f config_load config_get config_list_foreach 2>/dev/null || true
+        AGENT="$2"
+        doctor_call
+    ' -- "$RPC_PLUGIN" "${work_dir}/mock-agent" 2>"${work_dir}/nouci.err"
+)"
+grep -Fq '"ok":true,"exit_code":0,"output":' <<<"$doctor_nouci_output" ||
+    fail "missing-UCI doctor_call did not return ok JSON: $doctor_nouci_output"
+if grep -Eq 'config_(load|get|list_foreach)' "${work_dir}/nouci.err"; then
+    fail "missing-UCI doctor_call emitted UCI command errors: $(cat "${work_dir}/nouci.err")"
+fi
+assert_exact_line "${work_dir}/nouci.env" 'args=doctor'
+assert_exact_line "${work_dir}/nouci.env" 'NETQMON_INTERFACE=br-lan'
+assert_exact_line "${work_dir}/nouci.env" 'NETQMON_INTERFACES=br-lan'
+assert_exact_line "${work_dir}/nouci.env" 'NETQMON_MAX_FLOWS=65536'
+assert_exact_line "${work_dir}/nouci.env" 'NETQMON_SAMPLE_ENABLED=true'
 
 echo "OpenWrt LuCI packaging checks passed."

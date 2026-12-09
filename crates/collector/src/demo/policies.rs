@@ -1,5 +1,5 @@
-//! Read-only example policies. The demo owns an in-memory repository and never
-//! connects these examples to an Agent or persists them in a live policy store.
+//! Read-only Demo Mode example policies. The demo owns an in-memory repository
+//! and never connects these examples to an Agent or persists them in a live policy store.
 
 use serde_json::json;
 
@@ -18,8 +18,8 @@ pub(crate) fn initialize(state: &CollectorState) -> Result<(), String> {
             .gateway()
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "demo database has no gateway".to_owned())?;
-        let (_, _, clients, _, _, _, _) =
-            super::DemoRealtimeProvider::load_baseline_from_db(inner.storage.connection());
+        let clients =
+            super::DemoRealtimeProvider::load_clients_from_sqlite(inner.storage.connection());
         let macs = clients
             .into_iter()
             .filter_map(|client| client.mac)
@@ -82,8 +82,8 @@ pub(crate) fn initialize(state: &CollectorState) -> Result<(), String> {
             "network": {"scope": scope, "direction": "both"},
             "action": {
                 "type": action,
-                "download_bps": if action == "limit" {Some(20_000_000)} else {None},
-                "upload_bps": if action == "limit" {Some(5_000_000)} else {None}
+                "download_bps": if action == "limit" { Some(20_000_000) } else { None },
+                "upload_bps": if action == "limit" { Some(5_000_000) } else { None }
             },
             "schedule": null
         }))
@@ -103,6 +103,7 @@ fn capabilities() -> PolicyCapabilities {
         reason: "demo_read_only".to_owned(),
         client_block: "demo".to_owned(),
         client_limit: "demo".to_owned(),
+        client_total_limit: "demo".to_owned(),
         application_block: "demo".to_owned(),
         application_limit: "demo".to_owned(),
     }

@@ -3,12 +3,13 @@
 import React, { useEffect, useRef, useState } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import { formatBytes, formatIdentifier, formatPackets } from "@/lib/formatters";
 import type { DestinationSummary } from "@/lib/network-types";
 import { CountryFlag } from "@/components/icons/country-flag";
 import { Loader2 } from "lucide-react";
 import { useTheme } from "@/components/theme-provider";
+import { useAnimationActivity } from "@/hooks/use-animation-activity";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -23,13 +24,27 @@ interface BezierCurve {
   p2: Point;
 }
 
+type FlowDirection = "down" | "up";
+
 interface Particle {
   el: SVGElement;
   curve: BezierCurve;
-  dir: "down" | "up";
+  dir: FlowDirection;
   t: number;
   speed: number;
   throughput: number;
+}
+
+function progressAlongCurve(direction: FlowDirection, t: number): number {
+  return direction === "up" ? t : 1 - t;
+}
+
+function placeParticle(p: Particle) {
+  const pos = bezierPoint(p.curve, progressAlongCurve(p.dir, p.t));
+  p.el.setAttribute("cx", String(pos.x));
+  p.el.setAttribute("cy", String(pos.y));
+  const alpha = 0.3 + 0.7 * Math.sin(Math.PI * p.t);
+  p.el.setAttribute("fill-opacity", String(Math.max(0.25, alpha)));
 }
 
 interface DestinationsMapProps {
@@ -76,14 +91,15 @@ export function DestinationsMap({
   onSelectDestination,
   loading = false,
   className = "",
-  sourceGatewayName = "OpenWrt",
-  sourceCoordinates = { lat: -33.8688, lng: 151.2093 }, // Sydney, Australia
+  sourceGatewayName = "Gateway",
+  sourceCoordinates = { lat: 30.2741, lng: 120.1551 },
 }: DestinationsMapProps) {
   const t = useTranslations("destinations");
   const tStatus = useTranslations("common.status");
   const { resolvedTheme } = useTheme();
   const isDark = resolvedTheme === "dark";
 
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
   const tileLayerRef = useRef<L.TileLayer | null>(null);
@@ -98,7 +114,6 @@ export function DestinationsMap({
     y: number;
   } | null>(null);
 
-  // Filter valid geographic items
   const validItems = React.useMemo(() => {
     return items.filter(
       (item) =>
@@ -118,7 +133,6 @@ export function DestinationsMap({
     );
   }, [validItems]);
 
-  // Initialize Leaflet Map
   useEffect(() => {
     if (!mapContainerRef.current) return;
 
@@ -129,7 +143,7 @@ export function DestinationsMap({
         worldCopyJump: true,
         minZoom: 2,
         maxZoom: 16,
-      }).setView([-15, 135], 2.2);
+      }).setView([25, 20], 2.2);
 
       mapInstanceRef.current = map;
     }
@@ -143,7 +157,6 @@ export function DestinationsMap({
     };
   }, []);
 
-  // Sync Leaflet Tile Layer with light/dark theme using clean unwatermarked Esri Canvas tiles
   useEffect(() => {
     const map = mapInstanceRef.current;
     if (!map) return;
@@ -165,7 +178,6 @@ export function DestinationsMap({
     tileLayerRef.current = layer;
   }, [isDark]);
 
-  // Redraw SVG and particles when map moves, zooms, theme or items update
   useEffect(() => {
     const map = mapInstanceRef.current;
     const svg = svgRef.current;
@@ -184,7 +196,6 @@ export function DestinationsMap({
         sourceCoordinates.lng,
       ]);
 
-      // High contrast colors: Download = Electric Cyan (cool), Upload = Radiant Orange (warm)
       const colors = {
         glow: isDark ? "rgba(0, 229, 255, 0.08)" : "rgba(2, 132, 199, 0.08)",
         base: isDark ? "rgba(78, 116, 151, 0.35)" : "rgba(148, 163, 184, 0.45)",
@@ -208,7 +219,6 @@ export function DestinationsMap({
         labelStroke: isDark ? "#07131f" : "#ffffff",
       };
 
-      // Home Gateway Halo & Center Dot
       const homeHalo = document.createElementNS(SVG_NS, "circle");
       homeHalo.setAttribute("cx", String(homePoint.x));
       homeHalo.setAttribute("cy", String(homePoint.y));
@@ -239,7 +249,6 @@ export function DestinationsMap({
         const ratio = Math.max(0, Math.min(1, total / maxTraffic));
         const width = 1.4 + Math.min(12, Math.pow(ratio, 0.6) * 9);
 
-        // Glow Layer
         const glow = document.createElementNS(SVG_NS, "path");
         glow.setAttribute("d", curvePath(curve));
         glow.setAttribute("fill", "none");
@@ -248,7 +257,6 @@ export function DestinationsMap({
         glow.setAttribute("stroke-linecap", "round");
         svg.appendChild(glow);
 
-        // Base Layer
         const base = document.createElementNS(SVG_NS, "path");
         base.setAttribute("d", curvePath(curve));
         base.setAttribute("fill", "none");
@@ -257,7 +265,6 @@ export function DestinationsMap({
         base.setAttribute("stroke-linecap", "round");
         svg.appendChild(base);
 
-        // Download Layer (Cyan / Blue)
         const dShare = total > 0 ? down / total : 0.5;
         const downPath = document.createElementNS(SVG_NS, "path");
         downPath.setAttribute("d", curvePath(curve));
@@ -274,7 +281,6 @@ export function DestinationsMap({
         downPath.setAttribute("stroke-linecap", "round");
         svg.appendChild(downPath);
 
-        // Upload Layer (Orange / Coral)
         const uShare = total > 0 ? up / total : 0.5;
         const upPath = document.createElementNS(SVG_NS, "path");
         upPath.setAttribute("d", curvePath(curve));
@@ -291,7 +297,6 @@ export function DestinationsMap({
         upPath.setAttribute("stroke-linecap", "round");
         svg.appendChild(upPath);
 
-        // Destination Halo
         const destHalo = document.createElementNS(SVG_NS, "circle");
         destHalo.setAttribute("cx", String(dest.x));
         destHalo.setAttribute("cy", String(dest.y));
@@ -300,7 +305,6 @@ export function DestinationsMap({
         destHalo.setAttribute("stroke", colors.destHaloStroke);
         svg.appendChild(destHalo);
 
-        // Destination Interactive Dot
         const destDot = document.createElementNS(SVG_NS, "circle");
         destDot.setAttribute("cx", String(dest.x));
         destDot.setAttribute("cy", String(dest.y));
@@ -328,7 +332,6 @@ export function DestinationsMap({
 
         svg.appendChild(destDot);
 
-        // Destination Label: Priority is Application Name -> Domain -> City/Country -> IP
         const labelText =
           flow.application_name ||
           (flow.application ? formatIdentifier(flow.application) : null) ||
@@ -350,7 +353,6 @@ export function DestinationsMap({
         label.textContent = labelText;
         svg.appendChild(label);
 
-        // Particles
         const particleCount = Math.max(
           2,
           Math.min(14, Math.round(ratio * 12) + 2),
@@ -371,6 +373,7 @@ export function DestinationsMap({
             speed: 0.00008 + Math.random() * 0.0001,
             throughput: down,
           });
+          placeParticle(particlesRef.current[particlesRef.current.length - 1]);
         }
 
         for (let i = 0; i < uCount; i++) {
@@ -386,6 +389,7 @@ export function DestinationsMap({
             speed: 0.00008 + Math.random() * 0.0001,
             throughput: up,
           });
+          placeParticle(particlesRef.current[particlesRef.current.length - 1]);
         }
       });
     };
@@ -398,34 +402,34 @@ export function DestinationsMap({
     };
   }, [isDark, maxTraffic, onSelectDestination, sourceCoordinates, validItems]);
 
-  // Particle Animation Loop
+  const animation = useAnimationActivity(rootRef);
+  const animating = animation.visible && !animation.reducedMotion;
+  const frameInterval = 1_000 / (animation.compact ? 24 : 60);
   useEffect(() => {
+    if (!animating) return;
     let active = true;
+    let lastFrame = 0;
+    lastTimeRef.current = null;
 
     const animate = (now: number) => {
+      if (!active) return;
+      if (lastFrame && now - lastFrame < frameInterval) {
+        animFrameRef.current = requestAnimationFrame(animate);
+        return;
+      }
+      lastFrame = now;
       const lastTime = lastTimeRef.current ?? now;
-      const dt = now - lastTime;
+      const dt = Math.min(100, now - lastTime);
       lastTimeRef.current = now;
 
       particlesRef.current.forEach((p) => {
         const boost = 0.8 + Math.min(2.0, p.throughput / 50_000_000);
         p.t += dt * p.speed * boost;
         if (p.t > 1) p.t -= 1;
-
-        // Direction: down = remote -> gateway, up = gateway -> remote
-        const tVal = p.dir === "up" ? p.t : 1 - p.t;
-        const pos = bezierPoint(p.curve, tVal);
-
-        p.el.setAttribute("cx", String(pos.x));
-        p.el.setAttribute("cy", String(pos.y));
-
-        const alpha = 0.3 + 0.7 * Math.sin(Math.PI * p.t);
-        p.el.setAttribute("fill-opacity", String(Math.max(0.25, alpha)));
+        placeParticle(p);
       });
 
-      if (active) {
-        animFrameRef.current = requestAnimationFrame(animate);
-      }
+      animFrameRef.current = requestAnimationFrame(animate);
     };
 
     animFrameRef.current = requestAnimationFrame(animate);
@@ -434,24 +438,22 @@ export function DestinationsMap({
       active = false;
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
     };
-  }, []);
+  }, [animating, frameInterval]);
 
   return (
     <div
+      ref={rootRef}
       className={`relative isolate w-full overflow-hidden rounded-xl border border-border bg-slate-100 dark:bg-[#07131f] ${className}`}
       style={{ height: "560px", minHeight: "480px" }}
     >
-      {/* Map Leaflet Container */}
       <div ref={mapContainerRef} className="h-full w-full" />
 
-      {/* SVG Flow Overlay */}
       <div className="pointer-events-none absolute inset-0 z-[450]">
         <svg ref={svgRef} className="h-full w-full overflow-visible" />
       </div>
 
-      {/* Top Header & Legend Overlay */}
       <div className="pointer-events-none absolute left-4 right-4 top-4 z-[500] flex items-start justify-between gap-3">
-        <div className="pointer-events-auto rounded-lg border border-border bg-surface/90 px-3.5 py-2.5 shadow-sm backdrop-blur-md dark:border-white/10 dark:bg-[#050e19]/80">
+        <div className="pointer-events-auto rounded-lg border border-border bg-surface/90 px-3.5 py-2.5 shadow-sm md:backdrop-blur-md dark:border-white/10 dark:bg-[#050e19]/80">
           <h2 className="text-xs font-semibold text-foreground dark:text-white">
             {t("mapTitle")}
           </h2>
@@ -459,7 +461,7 @@ export function DestinationsMap({
             {t("mapSubtitle")}
           </p>
         </div>
-        <div className="pointer-events-auto flex items-center gap-3.5 rounded-lg border border-border bg-surface/90 px-3 py-2 text-[11px] text-foreground shadow-sm backdrop-blur-md dark:border-white/10 dark:bg-[#050e19]/80 dark:text-foreground-secondary">
+        <div className="pointer-events-auto flex items-center gap-3.5 rounded-lg border border-border bg-surface/90 px-3 py-2 text-[11px] text-foreground shadow-sm md:backdrop-blur-md dark:border-white/10 dark:bg-[#050e19]/80 dark:text-foreground-secondary">
           <span className="flex items-center gap-1.5">
             <i className="inline-block size-2 rounded-full bg-[#00e5ff] shadow-[0_0_8px_#00e5ff]" />
             {t("download")}
@@ -471,24 +473,21 @@ export function DestinationsMap({
         </div>
       </div>
 
-      {/* Bottom Source Node Badge */}
       <div className="pointer-events-none absolute bottom-4 left-4 z-[500]">
-        <div className="rounded-lg border border-border bg-surface/90 px-3 py-2 text-[11px] text-foreground shadow-sm backdrop-blur-md dark:border-white/10 dark:bg-[#050e19]/80 dark:text-foreground-secondary">
+        <div className="rounded-lg border border-border bg-surface/90 px-3 py-2 text-[11px] text-foreground shadow-sm md:backdrop-blur-md dark:border-white/10 dark:bg-[#050e19]/80 dark:text-foreground-secondary">
           <span>{t("sourceGateway", { name: sourceGatewayName })}</span>
         </div>
       </div>
 
-      {/* Loading Overlay */}
       {loading && (
-        <div className="absolute inset-0 z-[600] flex items-center justify-center bg-surface/50 backdrop-blur-sm dark:bg-[#07131f]/60">
+        <div className="absolute inset-0 z-[600] flex items-center justify-center bg-surface/50 md:backdrop-blur-sm dark:bg-[#07131f]/60">
           <Loader2 className="size-6 animate-spin text-primary" />
         </div>
       )}
 
-      {/* Empty geolocation state */}
       {!loading && validItems.length === 0 && (
         <div className="pointer-events-none absolute inset-0 z-[500] flex items-center justify-center">
-          <div className="rounded-xl border border-border bg-surface/95 px-6 py-4 text-center shadow-lg backdrop-blur-md dark:border-white/10 dark:bg-[#050e19]/90">
+          <div className="rounded-xl border border-border bg-surface/95 px-6 py-4 text-center shadow-lg md:backdrop-blur-md dark:border-white/10 dark:bg-[#050e19]/90">
             <div className="text-xs font-semibold text-foreground dark:text-white">
               {t("noGeoPoints")}
             </div>
@@ -499,10 +498,9 @@ export function DestinationsMap({
         </div>
       )}
 
-      {/* Interactive Tooltip */}
       {tooltipData && (
         <div
-          className="pointer-events-none absolute z-[700] min-w-48 rounded-lg border border-border bg-surface/95 p-3 shadow-xl backdrop-blur-md dark:border-white/15 dark:bg-[#050d17]/95"
+          className="pointer-events-none absolute z-[700] min-w-48 rounded-lg border border-border bg-surface/95 p-3 shadow-xl md:backdrop-blur-md dark:border-white/15 dark:bg-[#050d17]/95"
           style={{ left: `${tooltipData.x}px`, top: `${tooltipData.y}px` }}
         >
           <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground dark:text-white">

@@ -8,7 +8,7 @@ use anyhow::{Context as _, Result, anyhow};
 use futures_util::{SinkExt as _, StreamExt as _};
 use http::HeaderValue;
 use http::header::AUTHORIZATION;
-use netqmon_protocol::policy::{POLICY_MAX_FRAME_BYTES, PolicyWireFrame};
+use netqmon_protocol::policy::{POLICY_MAX_FRAME_BYTES, PolicyCapability, PolicyWireFrame};
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
@@ -115,6 +115,27 @@ fn health_frame_for_runtime(
     frame
 }
 
+fn client_total_capability_for_peer(
+    headers: &http::HeaderMap,
+    priority_runtime_active: bool,
+) -> Option<PolicyCapability> {
+    headers
+        .get(netqmon_protocol::policy::POLICY_CAPABILITIES_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| {
+            value.split(',').any(|entry| {
+                entry.trim() == netqmon_protocol::policy::POLICY_CLIENT_TOTAL_CAPABILITY
+            })
+        })
+        .map(|_| {
+            if priority_runtime_active {
+                PolicyCapability::Supported
+            } else {
+                PolicyCapability::Unsupported
+            }
+        })
+}
+
 fn flow_identity_tracking_enabled(flow_bpf_ready: bool, emergency_disabled: bool) -> bool {
     flow_bpf_ready && !emergency_disabled
 }
@@ -172,6 +193,9 @@ impl PolicyReceiver {
                     #[cfg(feature = "qos-client-priority")]
                     priority_runtime,
                 ));
+                // Avoid blocking shutdown indefinitely on in-flight blocking tasks
+                // such as DNS resolution started during a cancelled WebSocket connect.
+                runtime.shutdown_background();
             })
             .expect("policy receiver thread must start");
         Self {
@@ -265,6 +289,7 @@ async fn run(
         let credential = credentials.borrow().clone();
         let Some(credential) = credential else {
             tokio::select! {
+                () = wait_for_shutdown(&shutdown) => break,
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {},
                 changed = credentials.changed() => if changed.is_err() { break; },
             }
@@ -309,8 +334,6 @@ async fn run(
             Ok(()) => retry_delay = MIN_RETRY,
             Err(error) => {
                 tracing::warn!(gateway_id = credential.gateway_id, %error, "policy WebSocket disconnected");
-                // Policy tracing has no subscriber in the Agent process; keep
-                // the reconnect cause visible in the service log.
                 eprintln!("policy WebSocket disconnected: {error:#}");
                 let mut sleep_remaining = jitter(retry_delay);
                 retry_delay = (retry_delay * 2).min(MAX_RETRY);
@@ -320,6 +343,7 @@ async fn run(
                     }
                     let sleep_for = sleep_remaining.min(Duration::from_secs(1));
                     tokio::select! {
+                        () = wait_for_shutdown(&shutdown) => break 'retry_wait,
                         _ = tokio::time::sleep(sleep_for) => {},
                         changed = credentials.changed() => {
                             if changed.is_err() { return; }
@@ -396,17 +420,21 @@ async fn connect_and_run(
     let mut websocket_config = WebSocketConfig::default();
     websocket_config.max_message_size = Some(POLICY_MAX_FRAME_BYTES);
     websocket_config.max_frame_size = Some(POLICY_MAX_FRAME_BYTES);
-    let (mut socket, _) = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        connect_async_with_config(request, Some(websocket_config), false),
-    )
-    .await
-    .context("policy WebSocket connection timed out")??;
+    let connect = tokio::select! {
+        () = wait_for_shutdown(shutdown) => return Ok(()),
+        result = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            connect_async_with_config(request, Some(websocket_config), false),
+        ) => result,
+    };
+    let (mut socket, response) = connect.context("policy WebSocket connection timed out")??;
     stream_connected.store(true, Ordering::Release);
     #[cfg(feature = "qos-client-priority")]
     let priority_runtime_active = priority_runtime.is_some();
     #[cfg(not(feature = "qos-client-priority"))]
     let priority_runtime_active = false;
+    let client_total_capability =
+        client_total_capability_for_peer(response.headers(), priority_runtime_active);
     tracing::info!(
         policy_backend = if priority_runtime_active {
             "priority"
@@ -415,17 +443,23 @@ async fn connect_and_run(
         },
         "policy execution backend selected"
     );
-    send_frame(
+    let initial_health = health_frame_for_runtime(
+        config,
+        &credentials.gateway_id,
+        boot_id,
+        flow_bpf_ready.load(Ordering::Acquire),
+        priority_runtime_active,
+    );
+    if !send_frame_with_shutdown(
         &mut socket,
-        &health_frame_for_runtime(
-            config,
-            &credentials.gateway_id,
-            boot_id,
-            flow_bpf_ready.load(Ordering::Acquire),
-            priority_runtime_active,
-        ),
+        &initial_health,
+        client_total_capability,
+        shutdown,
     )
-    .await?;
+    .await?
+    {
+        return Ok(());
+    }
 
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -440,18 +474,31 @@ async fn connect_and_run(
     loop {
         tokio::select! {
             changed = credentials_changed.changed() => {
+                if changed.is_err() && shutdown.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
                 if changed.is_err() || credentials_changed.borrow().as_ref().is_none_or(|next| next.gateway_id != credentials.gateway_id || next.agent_token != credentials.agent_token) {
                     return Err(anyhow!("enrollment credentials changed"));
                 }
             }
             _ = heartbeat.tick() => {
-                send_frame(&mut socket, &health_frame_for_runtime(
+                let frame = health_frame_for_runtime(
                     config,
                     &credentials.gateway_id,
                     boot_id,
                     flow_bpf_ready.load(Ordering::Acquire),
                     priority_runtime_active,
-                )).await?;
+                );
+                if !send_frame_with_shutdown(
+                    &mut socket,
+                    &frame,
+                    client_total_capability,
+                    shutdown,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
             }
             _ = policy_tick.tick() => {
                 if let Some(acknowledgement) = reconcile_saved(
@@ -500,9 +547,6 @@ async fn connect_and_run(
                             flow_bpf_ready.load(Ordering::Acquire),
                             std::path::Path::new(&config.policy_disabled_path).exists(),
                         );
-                        // Identity tracking must be live before an application policy exists:
-                        // the Collector needs a Flow ID before it can return an exact-flow
-                        // command. `flow_commands_enabled` remains gated by an accepted policy.
                         policy_flows_enabled.store(flow_ready, Ordering::Release);
                         flow_commands_enabled.store(
                             has_flow_policy
@@ -518,7 +562,16 @@ async fn connect_and_run(
                     }
                     if let Some(signature) = acknowledgement_signature(&acknowledgement) {
                         if last_reconcile_signature.as_ref() != Some(&signature) {
-                            send_frame(&mut socket, &acknowledgement).await?;
+                            if !send_frame_with_shutdown(
+                                &mut socket,
+                                &acknowledgement,
+                                client_total_capability,
+                                shutdown,
+                            )
+                            .await?
+                            {
+                                return Ok(());
+                            }
                             last_reconcile_signature = Some(signature);
                         }
                     }
@@ -547,7 +600,16 @@ async fn connect_and_run(
                     flow_verdict_writer,
                 );
                 for metrics in metric_frames {
-                    send_frame(&mut socket, &metrics).await?;
+                    if !send_frame_with_shutdown(
+                        &mut socket,
+                        &metrics,
+                        client_total_capability,
+                        shutdown,
+                    )
+                    .await?
+                    {
+                        return Ok(());
+                    }
                 }
             }
             _ = emergency_tick.tick() => {
@@ -572,9 +634,22 @@ async fn connect_and_run(
             message = socket.next() => {
                 let Some(message) = message else { return Err(anyhow!("policy WebSocket closed")); };
                 match message? {
-                    Message::Text(text) => handle_frame(&mut socket, text.as_bytes(), credentials, config, boot_id, policy_flows_enabled, flow_commands_enabled, flow_alias_cache, conntrack, topology, flow_verdict_writer, flow_bpf_ready, applied_flow_snapshot, &mut last_reconcile_signature, emergency_disable_applied, #[cfg(feature = "qos-client-priority")] priority_runtime.as_ref()).await?,
-                    Message::Binary(bytes) => handle_frame(&mut socket, bytes.as_ref(), credentials, config, boot_id, policy_flows_enabled, flow_commands_enabled, flow_alias_cache, conntrack, topology, flow_verdict_writer, flow_bpf_ready, applied_flow_snapshot, &mut last_reconcile_signature, emergency_disable_applied, #[cfg(feature = "qos-client-priority")] priority_runtime.as_ref()).await?,
-                    Message::Ping(payload) => socket.send(Message::Pong(payload)).await.context("reply to policy ping")?,
+                    Message::Text(text) => {
+                        handle_frame(&mut socket, text.as_bytes(), credentials, config, boot_id, policy_flows_enabled, flow_commands_enabled, flow_alias_cache, conntrack, topology, flow_verdict_writer, flow_bpf_ready, applied_flow_snapshot, &mut last_reconcile_signature, emergency_disable_applied, client_total_capability, shutdown, #[cfg(feature = "qos-client-priority")] priority_runtime.as_ref()).await?;
+                        if shutdown.load(Ordering::Relaxed) { return Ok(()); }
+                    }
+                    Message::Binary(bytes) => {
+                        handle_frame(&mut socket, bytes.as_ref(), credentials, config, boot_id, policy_flows_enabled, flow_commands_enabled, flow_alias_cache, conntrack, topology, flow_verdict_writer, flow_bpf_ready, applied_flow_snapshot, &mut last_reconcile_signature, emergency_disable_applied, client_total_capability, shutdown, #[cfg(feature = "qos-client-priority")] priority_runtime.as_ref()).await?;
+                        if shutdown.load(Ordering::Relaxed) { return Ok(()); }
+                    }
+                    Message::Ping(payload) => {
+                        tokio::select! {
+                            () = wait_for_shutdown(shutdown) => return Ok(()),
+                            result = socket.send(Message::Pong(payload)) => {
+                                result.context("reply to policy ping")?;
+                            }
+                        }
+                    }
                     Message::Pong(_) => {},
                     Message::Close(_) => return Err(anyhow!("Collector closed the policy WebSocket")),
                     _ => return Err(anyhow!("unsupported policy WebSocket frame")),
@@ -678,6 +753,8 @@ async fn handle_frame(
     applied_flow_snapshot: &mut Option<(String, u64, u64, String)>,
     last_reconcile_signature: &mut Option<String>,
     emergency_disable_applied: &AtomicBool,
+    client_total_capability: Option<PolicyCapability>,
+    shutdown: &AtomicBool,
     #[cfg(feature = "qos-client-priority")] priority_runtime: Option<&Arc<Mutex<PriorityRuntime>>>,
 ) -> Result<()> {
     if std::path::Path::new(&config.policy_disabled_path).exists() {
@@ -817,8 +894,6 @@ async fn handle_frame(
                 } else if reset_result.is_err() {
                     *applied_flow_snapshot = None;
                 }
-                // Keep emitting exact identities before the Collector has an application
-                // policy to request. Enforcement remains gated by `flow_commands_enabled`.
                 policy_flows_enabled.store(
                     flow_identity_tracking_enabled(
                         flow_bpf_ready,
@@ -831,7 +906,16 @@ async fn handle_frame(
                     aliases.clear();
                 }
             }
-            send_frame(socket, &acknowledgement).await?;
+            if !send_frame_with_shutdown(
+                socket,
+                &acknowledgement,
+                client_total_capability,
+                shutdown,
+            )
+            .await?
+            {
+                return Ok(());
+            }
             *last_reconcile_signature = acknowledgement_signature(&acknowledgement);
         }
         command @ PolicyWireFrame::FlowCommand { .. } => {
@@ -849,7 +933,13 @@ async fn handle_frame(
                 #[cfg(feature = "qos-client-priority")]
                 priority_runtime,
             );
-            send_frame(socket, &acknowledgement).await?;
+            let _ = send_frame_with_shutdown(
+                socket,
+                &acknowledgement,
+                client_total_capability,
+                shutdown,
+            )
+            .await?;
         }
         _ => return Err(anyhow!("Collector may only send policy_snapshot frames")),
     }
@@ -921,10 +1011,6 @@ fn apply_flow_command(
             .iter()
             .any(|alias| conntrack_snapshot.resolve(alias).is_none())
     {
-        // The observer refreshes conntrack every five seconds. A newly
-        // established flow can therefore reach its first FlowCommand before
-        // that snapshot contains the entry. Refresh once at the command
-        // boundary and publish the updated snapshot to SharedConntrack.
         let refreshed = Arc::new(ConntrackContext::discover());
         if let Ok(mut guard) = conntrack.write() {
             *guard = Arc::clone(&refreshed);
@@ -987,20 +1073,20 @@ fn apply_flow_command(
             }
         }
     }
-    let (aliases, client_mac, flow_ended, flow_partial) =
-        flow_alias_cache
-            .lock()
-            .map_or((Vec::new(), None, false, false), |cache| {
-                (
-                    cache
-                        .aliases(&policy_flow_id)
-                        .map(<[_]>::to_vec)
-                        .unwrap_or_default(),
-                    cache.client_mac(&policy_flow_id).map(str::to_owned),
-                    cache.is_ended(&policy_flow_id),
-                    cache.is_partial(&policy_flow_id),
-                )
-            });
+    let (aliases, observed_aliases, client_mac, flow_ended, flow_partial) = flow_alias_cache
+        .lock()
+        .map_or((Vec::new(), Vec::new(), None, false, false), |cache| {
+            (
+                cache
+                    .aliases(&policy_flow_id)
+                    .map(<[_]>::to_vec)
+                    .unwrap_or_default(),
+                cache.observed_aliases(&policy_flow_id),
+                cache.client_mac(&policy_flow_id).map(str::to_owned),
+                cache.is_ended(&policy_flow_id),
+                cache.is_partial(&policy_flow_id),
+            )
+        });
     let proxy_unresolved = proxy_resolution.expected
         && (proxy_resolution.aliases.is_empty() || proxy_resolution.unresolved);
     let endpoint_aliases = flow_alias_cache
@@ -1161,7 +1247,7 @@ fn apply_flow_command(
                     if let (Some(policy_id), Some(client_mac)) =
                         (policy_ids.first(), client_mac.as_deref())
                     {
-                        let endpoint_expiry = {
+                        let endpoint_expiry = if config.policy_application_endpoint_cache_enabled {
                             #[cfg(feature = "qos-client-priority")]
                             if let Some(runtime) = priority_runtime {
                                 runtime.lock().ok().and_then(|runtime| {
@@ -1193,15 +1279,14 @@ fn apply_flow_command(
                                     now_ms,
                                 )
                             })
+                        } else {
+                            None
                         };
-                        // A FlowCommand may only contain the client-to-server
-                        // alias. For a block, also install the exact reverse
-                        // tuple so the response direction is covered even when
-                        // the download-side alias was not observed.
-                        let block_aliases = block_reverse_aliases(&aliases);
+                        let block_aliases = block_aliases_for_both_directions_and_hooks(&aliases);
                         match flow_verdict_writer
                             .install_block(
                                 &block_aliases,
+                                &observed_aliases,
                                 &command_id,
                                 &policy_flow_id,
                                 policy_id,
@@ -1235,9 +1320,16 @@ fn apply_flow_command(
                                     flow_partial,
                                 )
                             }
-                            Err(_) => (
+                            Err(error) => (
                                 FlowAckStatus::Failed,
-                                Some("bpf_map_write_failed".to_owned()),
+                                Some(
+                                    if error.starts_with("block_owner_capacity_exceeded:") {
+                                        "block_owner_capacity_exceeded"
+                                    } else {
+                                        "bpf_map_write_failed"
+                                    }
+                                    .to_owned(),
+                                ),
                             ),
                         }
                     } else {
@@ -1248,7 +1340,7 @@ fn apply_flow_command(
                     }
                 }
                 (FlowCommandOperation::Upsert, Some(FlowVerdict::Allow)) => {
-                    let installed_aliases = block_reverse_aliases(&aliases);
+                    let installed_aliases = block_aliases_for_both_directions_and_hooks(&aliases);
                     match flow_verdict_writer
                         .clear_aliases(&installed_aliases, Some(&policy_flow_id), &command_id)
                         .and_then(|count| {
@@ -1288,10 +1380,8 @@ fn apply_flow_command(
                     let mut unresolved_direction = false;
                     #[allow(unused_mut)]
                     let mut unresolved_class = false;
-                    // Aliases observed on an untranslated WAN hook without
-                    // conntrack are deliberately kept out of the installable
-                    // set. Report them precisely instead of guessing a tuple.
-                    let tuple_unverified = flow_alias_cache
+                    #[allow(unused_mut)]
+                    let mut tuple_unverified = flow_alias_cache
                         .lock()
                         .ok()
                         .is_some_and(|cache| cache.has_unverified_aliases(&policy_flow_id));
@@ -1322,35 +1412,63 @@ fn apply_flow_command(
                                 None => None,
                             }
                         } else {
-                            saved
-                                .as_ref()
-                                .and_then(|state| state.shaping_state.as_ref())
-                                .and_then(|shaping| {
-                                    application_shape_tags(
-                                        shaping,
-                                        &aliases,
-                                        client_mac.as_deref()?,
-                                        &policy_ids,
-                                        &direction,
-                                    )
-                                })
-                        }
-                        #[cfg(not(feature = "qos-client-priority"))]
-                        saved
-                            .as_ref()
-                            .and_then(|state| state.shaping_state.as_ref())
-                            .and_then(|shaping| {
+                            saved.as_ref().and_then(|state| {
                                 application_shape_tags(
-                                    shaping,
+                                    state.shaping_state.as_ref()?,
                                     &aliases,
                                     client_mac.as_deref()?,
                                     &policy_ids,
                                     &direction,
+                                    &shared_wan_ingress_ifindices(state),
                                 )
                             })
+                        }
+                        #[cfg(not(feature = "qos-client-priority"))]
+                        saved.as_ref().and_then(|state| {
+                            application_shape_tags(
+                                state.shaping_state.as_ref()?,
+                                &aliases,
+                                client_mac.as_deref()?,
+                                &policy_ids,
+                                &direction,
+                                &shared_wan_ingress_ifindices(state),
+                            )
+                        })
                     };
                     match tags {
                         Some(tags) if !tags.is_empty() => {
+                            #[cfg(feature = "qos-client-priority")]
+                            let legacy_shaping = priority_runtime.is_none();
+                            #[cfg(not(feature = "qos-client-priority"))]
+                            let legacy_shaping = true;
+                            if legacy_shaping
+                                && let Some(state) = saved.as_ref()
+                                && !shared_wan_ingress_ifindices(state).is_empty()
+                                && state
+                                    .shaping_state
+                                    .as_ref()
+                                    .and_then(|shape| shape.upload_interface.as_ref())
+                                    .is_some_and(|upload| {
+                                        upload.application_classes.iter().any(|class| {
+                                            client_mac.as_deref().is_some_and(|mac| {
+                                                class.mac.eq_ignore_ascii_case(mac)
+                                            }) && policy_ids.contains(&class.policy_id)
+                                        })
+                                    })
+                                && !tags.iter().any(|(alias, _)| alias.hook == 1)
+                            {
+                                unresolved_class = true;
+                            }
+                            if legacy_shaping
+                                && proxy_resolution.expected
+                                && saved.as_ref().is_some_and(|state| {
+                                    !shared_wan_ingress_ifindices(state).is_empty()
+                                })
+                            {
+                                // A REDIRECT/TPROXY can terminate the client
+                                // packet locally before the common WAN queue.
+                                unresolved_class = true;
+                            }
                             let remaining_ms = expires_at_ms.saturating_sub(now_ms).max(0) as u64;
                             let deadline = crate::linux::monotonic_ns()
                                 .saturating_add(remaining_ms.saturating_mul(1_000_000));
@@ -1364,6 +1482,58 @@ fn apply_flow_command(
                                 Ok(_) => {
                                     if let Ok(mut cache) = flow_alias_cache.lock() {
                                         cache.record_command(&policy_flow_id, issued_at_ms);
+                                        #[cfg(feature = "qos-client-priority")]
+                                        if priority_runtime.is_some() {
+                                            cache.remember_shape(
+                                                &policy_flow_id,
+                                                &controller_epoch,
+                                                config_revision,
+                                                &policy_ids,
+                                                &tags,
+                                                deadline,
+                                            );
+                                            if tuple_unverified
+                                                && let Some(mac) = client_mac.as_deref()
+                                            {
+                                                let now = crate::linux::monotonic_ns();
+                                                if let Some(pending) =
+                                                    cache.unresolved_aliases(&policy_flow_id)
+                                                {
+                                                    tuple_unverified = pending.is_empty()
+                                                        || !pending.iter().all(|alias| {
+                                                            flow_verdict_writer
+                                                                .active_shape_owner(
+                                                                    alias,
+                                                                    config_revision,
+                                                                    now,
+                                                                )
+                                                                .is_some_and(|(peer, tag)| {
+                                                                    cache.peer_shape_covers(
+                                                                        &policy_flow_id,
+                                                                        &peer,
+                                                                        alias,
+                                                                        tag,
+                                                                        mac,
+                                                                        &controller_epoch,
+                                                                        config_revision,
+                                                                        &policy_ids,
+                                                                        now,
+                                                                    )
+                                                                })
+                                                        });
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if config.log_level >= crate::config::LogLevel::Debug
+                                        && (unresolved_direction
+                                            || unresolved_class
+                                            || tuple_unverified
+                                            || flow_partial)
+                                    {
+                                        eprintln!(
+                                            "application shape coverage incomplete: flow={policy_flow_id} unresolved_direction={unresolved_direction} unresolved_class={unresolved_class} tuple_unverified={tuple_unverified} flow_partial={flow_partial}"
+                                        );
                                     }
                                     shape_coverage_status(
                                         unresolved_direction
@@ -1429,7 +1599,7 @@ fn apply_flow_command(
                     }
                 }
                 (FlowCommandOperation::Revoke, None) => {
-                    let installed_aliases = block_reverse_aliases(&aliases);
+                    let installed_aliases = block_aliases_for_both_directions_and_hooks(&aliases);
                     match flow_verdict_writer.clear_aliases(
                         &installed_aliases,
                         Some(&policy_flow_id),
@@ -1568,12 +1738,9 @@ fn block_ack_status(
     }
 }
 
-fn block_reverse_aliases(aliases: &[crate::flow::FlowKey]) -> Vec<crate::flow::FlowKey> {
-    // The same wire tuple can be observed at either TC hook depending on which
-    // interface carries the client-facing side (LAN bridge port, WAN uplink,
-    // or a tunnel). A block must therefore cover both the exact tuple and its
-    // reverse on both hooks; reasoning that hook 1 is always upload and hook 2
-    // is always download leaves traffic unblocked on the other topology.
+fn block_aliases_for_both_directions_and_hooks(
+    aliases: &[crate::flow::FlowKey],
+) -> Vec<crate::flow::FlowKey> {
     const MAX_BLOCK_ALIASES: usize = 8;
     let mut result = Vec::with_capacity(MAX_BLOCK_ALIASES);
     let mut push = |alias: crate::flow::FlowKey| {
@@ -1581,8 +1748,6 @@ fn block_reverse_aliases(aliases: &[crate::flow::FlowKey]) -> Vec<crate::flow::F
             result.push(alias);
         }
     };
-    // Preserve every observed/verified tuple first, including a proxy-return
-    // tuple. Variants must never evict the real path from the four/eight slots.
     for alias in aliases.iter().take(MAX_BLOCK_ALIASES) {
         push(alias.clone());
     }
@@ -1614,9 +1779,6 @@ fn application_verdict_capable(
         || capabilities.application_limit == PolicyCapability::Supported
 }
 
-/// A shape command is only `Applied` when every necessary controlled-direction
-/// alias was verified and tagged. Any unresolved alias, missing class or alias
-/// cap is reported as partial coverage instead of a false full success.
 fn shape_coverage_status(
     incomplete: bool,
 ) -> (netqmon_protocol::policy::FlowAckStatus, Option<String>) {
@@ -1638,18 +1800,31 @@ fn application_shape_tags(
     client_mac: &str,
     policy_ids: &[String],
     direction: &impl Fn(&crate::flow::FlowKey) -> Option<super::shaper::Direction>,
+    shared_wan_ingress: &[u32],
 ) -> Option<Vec<(crate::flow::FlowKey, u32)>> {
     let mut tags = Vec::new();
-    for alias in aliases.iter().filter(|alias| alias.hook == 2) {
+    for alias in aliases.iter().filter(|alias| {
+        alias.hook == 2 || (alias.hook == 1 && shared_wan_ingress.contains(&alias.ifindex))
+    }) {
         let class = policy_ids.iter().find_map(|policy_id| {
             shaping
                 .interfaces()
-                .filter(|interface| interface.ifindex == alias.ifindex)
+                .filter(|interface| {
+                    if alias.hook == 1 {
+                        shaping
+                            .upload_interface
+                            .as_ref()
+                            .is_some_and(|upload| upload.ifindex == interface.ifindex)
+                            && direction(alias) == Some(super::shaper::Direction::Upload)
+                    } else {
+                        interface.ifindex == alias.ifindex
+                    }
+                })
                 .find_map(|interface| {
                     interface.application_classes.iter().find(|class| {
                         class.policy_id == *policy_id
                             && class.mac.eq_ignore_ascii_case(client_mac)
-                            && class.ifindex == alias.ifindex
+                            && class.ifindex == interface.ifindex
                             && (!interface.shared_egress
                                 || direction(alias) == Some(class.direction))
                     })
@@ -1660,6 +1835,29 @@ fn application_shape_tags(
         }
     }
     (!tags.is_empty()).then_some(tags)
+}
+
+fn shared_wan_ingress_ifindices(state: &super::state::PolicyState) -> Vec<u32> {
+    let Some(upload) = state
+        .shaping_state
+        .as_ref()
+        .and_then(|shape| shape.upload_interface.as_ref())
+    else {
+        return Vec::new();
+    };
+    if !state.shaping_marks.iter().any(|rule| {
+        rule.direction == super::shaper::Direction::Upload && rule.interface_out != upload.name
+    }) {
+        return Vec::new();
+    }
+    state
+        .shaping_marks
+        .iter()
+        .filter(|rule| rule.direction == super::shaper::Direction::Upload)
+        .filter_map(|rule| nix::net::if_::if_nametoindex(rule.interface_in.as_str()).ok())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 fn mark_flow_capability_unsupported(
@@ -1818,10 +2016,31 @@ fn flow_command_policy_references_valid(
     })
 }
 
+async fn send_frame_with_shutdown(
+    socket: &mut WebSocketStream<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>,
+    frame: &PolicyWireFrame,
+    client_total_capability: Option<PolicyCapability>,
+    shutdown: &AtomicBool,
+) -> Result<bool> {
+    tokio::select! {
+        () = wait_for_shutdown(shutdown) => Ok(false),
+        result = send_frame(socket, frame, client_total_capability) => result.map(|()| true),
+    }
+}
+
 async fn send_frame(
     socket: &mut WebSocketStream<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>,
     frame: &PolicyWireFrame,
+    client_total_capability: Option<PolicyCapability>,
 ) -> Result<()> {
+    let mut frame = frame.clone();
+    match &mut frame {
+        PolicyWireFrame::PolicyHealth { capabilities, .. }
+        | PolicyWireFrame::PolicyAck { capabilities, .. } => {
+            capabilities.client_total_limit = client_total_capability;
+        }
+        _ => {}
+    }
     let bytes = frame
         .encode()
         .map_err(anyhow::Error::msg)
@@ -1911,6 +2130,84 @@ fn jitter(delay: Duration) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn policy_frame_capability_extension_is_omitted_for_legacy_peer() {
+        use futures_util::StreamExt as _;
+        use netqmon_protocol::policy::{
+            POLICY_WIRE_VERSION, PolicyCapabilities, PolicyCapability, PolicyWireFrame,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let reader = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut values = Vec::new();
+            for _ in 0..2 {
+                let text = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                values.push(serde_json::from_str::<serde_json::Value>(&text).unwrap());
+            }
+            values
+        });
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
+            .await
+            .unwrap();
+        let frame = PolicyWireFrame::PolicyHealth {
+            wire_version: POLICY_WIRE_VERSION,
+            gateway_id: "gw-test".into(),
+            boot_id: "boot-test".into(),
+            last_applied_revision: 0,
+            controller_epoch: None,
+            bundle_generation: None,
+            checksum: None,
+            capabilities: PolicyCapabilities::unsupported(),
+            reported_at_ms: 1,
+            emergency_disabled: false,
+        };
+        super::send_frame(&mut socket, &frame, None).await.unwrap();
+        super::send_frame(&mut socket, &frame, Some(PolicyCapability::Unsupported))
+            .await
+            .unwrap();
+        let values = reader.await.unwrap();
+        assert!(
+            values[0]["capabilities"]
+                .get("client_total_limit")
+                .is_none()
+        );
+        assert_eq!(
+            values[1]["capabilities"]["client_total_limit"],
+            "unsupported"
+        );
+    }
+
+    #[test]
+    fn total_limit_capability_is_sent_only_when_the_peer_negotiates_it() {
+        use netqmon_protocol::policy::{POLICY_CAPABILITIES_HEADER, PolicyCapability};
+        let mut headers = http::HeaderMap::new();
+        assert_eq!(
+            super::client_total_capability_for_peer(&headers, true),
+            None
+        );
+        headers.insert(
+            POLICY_CAPABILITIES_HEADER,
+            "other, client-total-v1".parse().unwrap(),
+        );
+        assert_eq!(
+            super::client_total_capability_for_peer(&headers, true),
+            Some(PolicyCapability::Supported)
+        );
+        assert_eq!(
+            super::client_total_capability_for_peer(&headers, false),
+            Some(PolicyCapability::Unsupported)
+        );
+        headers.insert(
+            POLICY_CAPABILITIES_HEADER,
+            "client-total-v10".parse().unwrap(),
+        );
+        assert_eq!(
+            super::client_total_capability_for_peer(&headers, true),
+            None
+        );
+    }
     #[test]
     fn empty_alias_revoke_uses_the_current_priority_snapshot() {
         assert!(super::no_app_verdicts_for_empty_alias_revoke(
@@ -1927,8 +2224,6 @@ mod tests {
 
     #[test]
     fn exact_flow_identity_tracking_does_not_require_an_active_app_policy() {
-        // The exact-flow map can track identities while empty. The Collector needs those IDs
-        // to identify an application and only then request a policy for it.
         assert!(super::flow_identity_tracking_enabled(true, false));
         assert!(!super::flow_identity_tracking_enabled(false, false));
         assert!(!super::flow_identity_tracking_enabled(true, true));
@@ -2032,6 +2327,7 @@ mod tests {
             client_limit: PolicyCapability::Supported,
             application_block: PolicyCapability::Supported,
             application_limit: PolicyCapability::Supported,
+            client_total_limit: None,
         };
         let mut acknowledgement = crate::policy::executor::priority_policy_ack(
             &snapshot,
@@ -2151,6 +2447,7 @@ mod tests {
             "AA:BB:CC:DD:EE:FF",
             &policy_ids,
             &|_| None,
+            &[],
         )
         .unwrap();
         assert_eq!(tags.len(), 1);
@@ -2171,7 +2468,8 @@ mod tests {
                 &aliases,
                 "00:11:22:33:44:55",
                 &policy_ids,
-                &|_| None
+                &|_| None,
+                &[],
             )
             .is_none()
         );
@@ -2182,6 +2480,40 @@ mod tests {
                 "aa:bb:cc:dd:ee:ff",
                 &["another-policy".to_owned()],
                 &|_| None,
+                &[],
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn shared_wan_application_upload_is_tagged_on_verified_lan_ingress() {
+        let shaping = shaping_state();
+        let ingress = flow_key(1, 1);
+        let unrelated = flow_key(1, 3);
+        let tags = application_shape_tags(
+            &shaping,
+            &[ingress.clone(), unrelated],
+            "aa:bb:cc:dd:ee:ff",
+            &["policy-a".into()],
+            &|_| Some(Direction::Upload),
+            &[1],
+        )
+        .unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].0, ingress);
+        assert_eq!(
+            tags[0].1,
+            u32::from(shaping.upload_interface.unwrap().application_classes[0].tag)
+        );
+        assert!(
+            application_shape_tags(
+                &shaping_state(),
+                &[flow_key(1, 1)],
+                "aa:bb:cc:dd:ee:ff",
+                &["policy-a".into()],
+                &|_| Some(Direction::Download),
+                &[1]
             )
             .is_none()
         );
@@ -2215,6 +2547,7 @@ mod tests {
                     Direction::Download
                 })
             },
+            &[],
         )
         .unwrap();
         assert_eq!(tags, vec![(up, u32::from(upload_tag)), (down, 2)]);
@@ -2224,7 +2557,8 @@ mod tests {
                 &aliases,
                 "AA:BB:CC:DD:EE:FF",
                 &policy_ids,
-                &|_| None
+                &|_| None,
+                &[],
             )
             .is_none()
         );
@@ -2233,7 +2567,7 @@ mod tests {
     #[test]
     fn block_aliases_cover_both_hooks_and_directions() {
         let alias = flow_key(2, 2);
-        let aliases = block_reverse_aliases(std::slice::from_ref(&alias));
+        let aliases = block_aliases_for_both_directions_and_hooks(std::slice::from_ref(&alias));
         assert_eq!(aliases.len(), 4);
         assert!(aliases.contains(&alias));
 
@@ -2292,7 +2626,8 @@ mod tests {
         );
         std::mem::swap(&mut download.source_port, &mut download.destination_port);
         download.hook = 2;
-        let aliases = block_reverse_aliases(&[upload.clone(), download.clone()]);
+        let aliases =
+            block_aliases_for_both_directions_and_hooks(&[upload.clone(), download.clone()]);
         assert!(aliases.contains(&upload));
         assert!(aliases.contains(&download));
         assert_eq!(aliases.len(), 4);
@@ -2310,5 +2645,105 @@ mod tests {
         let (status, reason) = shape_coverage_status(true);
         assert_eq!(status, FlowAckStatus::Partial);
         assert_eq!(reason.as_deref(), Some("partial_alias_coverage"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn policy_receiver_stop_exits_promptly_during_hung_websocket_handshake() {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = accepted_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(15));
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentConfig {
+            controller_url: format!("http://{address}"),
+            policy_ws_url: Some(format!("ws://{address}/v1/agent/policies/stream")),
+            policy_state_path: dir.path().join("policy.json"),
+            policy_disabled_path: dir.path().join("disabled"),
+            ..AgentConfig::default()
+        };
+        let (_tx, credentials) = watch::channel(Some(Credentials {
+            gateway_id: "gw-test".into(),
+            agent_token: "token-test".into(),
+        }));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let receiver = PolicyReceiver::spawn(
+            config,
+            "boot-test".into(),
+            credentials,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(PolicyFlowAliasCache::default())),
+            Arc::new(std::sync::RwLock::new(Arc::new(
+                crate::conntrack::ConntrackContext::default(),
+            ))),
+            Arc::new(TopologyContext::default()),
+            FlowVerdictWriter::unavailable(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&shutdown),
+            #[cfg(feature = "qos-client-priority")]
+            None,
+        );
+
+        accepted_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("policy receiver should connect to mock hung WebSocket server");
+
+        let started = Instant::now();
+        receiver.stop();
+        let elapsed = started.elapsed();
+
+        let _ = release_tx.send(());
+        let _ = server.join();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "PolicyReceiver::stop took {elapsed:?} during hung WebSocket handshake"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn send_frame_with_shutdown_returns_false_immediately_when_shutdown_is_set() {
+        use netqmon_protocol::policy::{POLICY_WIRE_VERSION, PolicyCapabilities};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(async {
+            let (client_io, _server_io) = tokio::io::duplex(64);
+            let mut socket = WebSocketStream::from_raw_socket(
+                client_io,
+                tokio_tungstenite::tungstenite::protocol::Role::Client,
+                None,
+            )
+            .await;
+            let frame = PolicyWireFrame::PolicyHealth {
+                wire_version: POLICY_WIRE_VERSION,
+                gateway_id: "gw-1".into(),
+                boot_id: "boot-1".into(),
+                last_applied_revision: 0,
+                controller_epoch: None,
+                bundle_generation: None,
+                checksum: None,
+                capabilities: PolicyCapabilities::unsupported(),
+                reported_at_ms: 1,
+                emergency_disabled: false,
+            };
+            let shutdown = AtomicBool::new(true);
+            send_frame_with_shutdown(&mut socket, &frame, None, &shutdown)
+                .await
+                .unwrap()
+        });
+        assert!(!result);
     }
 }

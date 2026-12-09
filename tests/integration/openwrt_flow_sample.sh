@@ -20,7 +20,6 @@ cleanup() {
     fi
     exit "$code"
 }
-# Refuse to interfere with a running Agent or an existing test namespace.
 if [ -f "$work/original-credentials.toml" ]; then echo 'Unrestored test credentials exist' >&2; exit 1; fi
 if pidof netqmon-agent >/dev/null; then echo 'An Agent is already running' >&2; exit 1; fi
 if ip link show nqm-dpi-check >/dev/null 2>&1; then echo 'Test interface exists' >&2; exit 1; fi

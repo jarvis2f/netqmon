@@ -18,6 +18,7 @@ pub(crate) use push::PolicyHub;
 pub(crate) use service::{
     PolicyCapabilities, PolicyDeployment, PolicyDetail, PolicyPage, PolicyService,
 };
+pub(crate) use validation::is_named_selector;
 
 #[cfg(test)]
 mod tests;

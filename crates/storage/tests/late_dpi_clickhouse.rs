@@ -1,30 +1,272 @@
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use netqmon_protocol::v1::{DeviceObservation, FlowDelta, TelemetryBatch};
+use netqmon_protocol::v1::{DeviceObservation, FlowDelta, FlowLifecycle, TelemetryBatch};
 use netqmon_storage::{
-    ClickHouseConfig, ClickHouseStorage, FlowAttribution, RetentionPolicy, Storage,
+    ClickHouseClient, ClickHouseConfig, ClickHouseStorage, DeviceIdentityUpdate, FlowAttribution,
+    RetentionPolicy, Storage,
 };
 
-static CLICKHOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
 
-fn disposable_clickhouse() -> ClickHouseStorage {
-    ClickHouseStorage::open(ClickHouseConfig {
+struct TestDatabase {
+    admin: ClickHouseClient,
+    config: ClickHouseConfig,
+}
+
+impl TestDatabase {
+    fn open(&self) -> ClickHouseStorage {
+        ClickHouseStorage::open(self.config.clone()).unwrap()
+    }
+}
+
+impl Drop for TestDatabase {
+    fn drop(&mut self) {
+        if let Err(error) = self
+            .admin
+            .execute(&format!("DROP DATABASE {} SYNC", self.config.database))
+        {
+            eprintln!(
+                "failed to remove ClickHouse test database {}: {error}",
+                self.config.database
+            );
+        }
+    }
+}
+
+fn disposable_clickhouse() -> TestDatabase {
+    let mut config = ClickHouseConfig {
         url: std::env::var("NETQMON_TEST_CLICKHOUSE_URL").expect("disposable server URL"),
         database: std::env::var("NETQMON_TEST_CLICKHOUSE_DATABASE")
             .expect("disposable database name"),
         user: std::env::var("NETQMON_TEST_CLICKHOUSE_USER").ok(),
         password: std::env::var("NETQMON_TEST_CLICKHOUSE_PASSWORD").ok(),
         ..Default::default()
-    })
-    .unwrap()
+    };
+    let admin = ClickHouseClient::new(config.clone());
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    config.database = format!(
+        "netqmon_test_{}_{timestamp}_{}",
+        std::process::id(),
+        NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+    );
+    admin
+        .execute(&format!("CREATE DATABASE {}", config.database))
+        .unwrap();
+    TestDatabase { admin, config }
+}
+
+fn device_type_fixture(gateway_id: String, now: u64) -> (TelemetryBatch, DeviceIdentityUpdate) {
+    let mac = vec![2, 0, 0, 0, 0, 99];
+    let batch = TelemetryBatch {
+        gateway_id,
+        boot_id: "device-type-test".into(),
+        sequence: 1,
+        sent_at: now,
+        device_observations: vec![DeviceObservation {
+            mac: mac.clone(),
+            ip: vec![192, 0, 2, 99],
+            hostname: "device-type-test".into(),
+            last_seen_unix_ms: now,
+            dhcp: None,
+        }],
+        flows: vec![FlowDelta {
+            client_mac: mac.clone(),
+            client_ip: vec![192, 0, 2, 99],
+            client_port: 50000,
+            remote_ip: vec![198, 51, 100, 1],
+            remote_port: 443,
+            protocol: 6,
+            ip_version: 4,
+            first_seen_unix_ms: now,
+            last_seen_unix_ms: now,
+            upload_bytes: 100,
+            lifecycle: FlowLifecycle::Ended as i32,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let identity = DeviceIdentityUpdate {
+        mac,
+        vendor: None,
+        device_type: Some("laptop".into()),
+        os_family: None,
+        model: None,
+        confidence: Some("high".into()),
+        vendor_confidence: 0.0,
+        device_type_confidence: 0.9,
+        os_confidence: 0.0,
+        model_confidence: 0.0,
+        private_mac: false,
+        evidence_json: "[]".into(),
+        evidence: vec![],
+    };
+    (batch, identity)
+}
+
+#[test]
+#[ignore = "requires a disposable ClickHouse database"]
+fn partial_write_retry_keeps_counters_and_one_acceptance() {
+    let database = disposable_clickhouse();
+    let now = 1_700_000_000_000;
+    let gateway_id = format!("partial-write-{}", std::process::id());
+    let (batch, identity) = device_type_fixture(gateway_id.clone(), now);
+    let attribution = FlowAttribution {
+        application_id: "partial-write-test".into(),
+        ..Default::default()
+    };
+    let mut storage = Storage::clickhouse(database.open());
+    storage
+        .save_gateway(&gateway_id, "test", "test", &[42; 32], now)
+        .unwrap();
+    let table = format!("{}.traffic_device_minute", database.config.database);
+    let broken = format!("{}.traffic_device_minute_broken", database.config.database);
+    database
+        .admin
+        .execute(&format!("RENAME TABLE {table} TO {broken}"))
+        .unwrap();
+    let persist = |storage: &mut Storage| {
+        storage.persist_classified_batch(
+            &batch,
+            std::slice::from_ref(&attribution),
+            std::slice::from_ref(&identity),
+            now,
+        )
+    };
+    let assert_state = |storage: &Storage, accepted: &str| {
+        let client = storage.clickhouse_storage().unwrap().client();
+        let result = client.query_json(
+            "SELECT toString(sum(upload_bytes)) AS upload, toString(sum(download_bytes)) AS download,
+                    (SELECT toString(count()) FROM ingest_batches) AS accepted
+             FROM traffic_total_minute FORMAT JSON"
+        ).unwrap();
+        let row = &result["data"][0];
+        assert_eq!(row["upload"], "100");
+        assert_eq!(row["download"], "0");
+        assert_eq!(row["accepted"], accepted);
+    };
+    assert!(persist(&mut storage).is_err());
+    assert_state(&storage, "0");
+    database
+        .admin
+        .execute(&format!("RENAME TABLE {broken} TO {table}"))
+        .unwrap();
+    assert_eq!(
+        persist(&mut storage).unwrap(),
+        netqmon_storage::PersistDisposition::Accepted
+    );
+    assert_eq!(
+        persist(&mut storage).unwrap(),
+        netqmon_storage::PersistDisposition::Duplicate
+    );
+    assert_state(&storage, "1");
+}
+
+#[test]
+#[ignore = "requires a disposable ClickHouse database"]
+fn manual_device_type_survives_clickhouse_ingestion_and_restores_auto() {
+    let database = disposable_clickhouse();
+    let mut storage = Storage::clickhouse(database.open());
+    let now = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let gateway_id = format!("device-type-{}-{now}", std::process::id());
+    storage
+        .save_gateway(&gateway_id, "test", "test", &[42; 32], now)
+        .unwrap();
+    let (mut batch, mut identity) = device_type_fixture(gateway_id, now);
+    let attribution = FlowAttribution {
+        application_id: "device-type-test".into(),
+        ..Default::default()
+    };
+    storage
+        .persist_classified_batch(
+            &batch,
+            std::slice::from_ref(&attribution),
+            std::slice::from_ref(&identity),
+            now,
+        )
+        .unwrap();
+    let clients = storage
+        .clickhouse_storage()
+        .unwrap()
+        .query_clients(200, 0)
+        .unwrap()
+        .0;
+    let client = clients
+        .iter()
+        .find(|row| row["hostname"] == "device-type-test")
+        .unwrap();
+    let id = client["id"].as_i64().unwrap();
+    storage
+        .update_client(id, Some(Some("Office")), Some(Some("printer")))
+        .unwrap();
+
+    for sequence in 2..=3 {
+        if sequence == 3 {
+            drop(storage);
+            storage = Storage::clickhouse(database.open());
+        }
+        batch.sequence = sequence;
+        batch.sent_at = now + sequence;
+        batch.device_observations[0].last_seen_unix_ms = now + sequence;
+        identity.device_type = Some("desktop".into());
+        storage
+            .persist_classified_batch(
+                &batch,
+                std::slice::from_ref(&attribution),
+                std::slice::from_ref(&identity),
+                now + sequence,
+            )
+            .unwrap();
+        let backend = storage.clickhouse_storage().unwrap();
+        let detail = backend.query_client_detail(id).unwrap().unwrap();
+        assert_eq!(detail["client"]["identity"]["device_type"], "printer");
+        assert_eq!(
+            detail["client"]["identity"]["device_type_override"],
+            "printer"
+        );
+        assert_eq!(detail["client"]["name"], "Office");
+        let clients = backend.query_clients(200, 0).unwrap().0;
+        let client = clients.iter().find(|row| row["id"] == id).unwrap();
+        assert_eq!(client["identity"]["device_type"], "printer");
+        let related = backend
+            .query_application_related(
+                "device-type-test",
+                None,
+                "clients",
+                now,
+                now + 1000,
+                200,
+                0,
+                true,
+            )
+            .unwrap();
+        assert_eq!(related[0]["identity"]["device_type"], "printer");
+    }
+    storage.update_client(id, None, Some(None)).unwrap();
+    let detail = storage
+        .clickhouse_storage()
+        .unwrap()
+        .query_client_detail(id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail["client"]["identity"]["device_type"], "desktop");
+    assert!(detail["client"]["identity"]["device_type_override"].is_null());
 }
 
 #[test]
 #[ignore = "requires a disposable ClickHouse database"]
 fn late_dpi_updates_only_matching_sessions_without_changing_counters() {
-    let _guard = CLICKHOUSE_TEST_LOCK.lock().unwrap();
-    let backend = disposable_clickhouse();
+    let database = disposable_clickhouse();
+    let backend = database.open();
     let one_flow_id = format!(
         "one:4:6:{:x?}:50000:{:x?}:443:2",
         [192, 0, 2, 2],
@@ -85,8 +327,8 @@ fn late_dpi_updates_only_matching_sessions_without_changing_counters() {
 #[test]
 #[ignore = "requires a disposable ClickHouse database"]
 fn protocol_applications_are_listed_separately_from_clickhouse() {
-    let _guard = CLICKHOUSE_TEST_LOCK.lock().unwrap();
-    let backend = disposable_clickhouse();
+    let database = disposable_clickhouse();
+    let backend = database.open();
     let storage = Storage::clickhouse(backend);
     let now = u64::try_from(
         SystemTime::now()
@@ -168,8 +410,8 @@ fn protocol_applications_are_listed_separately_from_clickhouse() {
 #[test]
 #[ignore = "requires a disposable ClickHouse database"]
 fn self_host_client_identity_is_single_application_per_ip() {
-    let _guard = CLICKHOUSE_TEST_LOCK.lock().unwrap();
-    let backend = disposable_clickhouse();
+    let database = disposable_clickhouse();
+    let backend = database.open();
     let mut storage = Storage::clickhouse(backend);
     let now = u64::try_from(
         SystemTime::now()
@@ -255,8 +497,8 @@ fn self_host_client_identity_is_single_application_per_ip() {
 #[test]
 #[ignore = "requires a disposable ClickHouse database"]
 fn retention_removes_expired_incremental_rollup_metadata() {
-    let _guard = CLICKHOUSE_TEST_LOCK.lock().unwrap();
-    let backend = disposable_clickhouse();
+    let database = disposable_clickhouse();
+    let backend = database.open();
     let mut storage = Storage::clickhouse(backend);
     let now = u64::try_from(
         SystemTime::now()

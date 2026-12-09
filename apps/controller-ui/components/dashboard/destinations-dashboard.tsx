@@ -1,10 +1,8 @@
 "use client";
 
-import Link from "next/link";
-import dynamic from "next/dynamic";
-import { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
-import { useLocale, useTranslations } from "next-intl";
+import { Suspense, lazy, useEffect, useState } from "react";
+import { Link, useRouter } from "@/lib/navigation";
+import { useLocale, useTranslations } from "use-intl";
 import {
   Table as TableIcon,
   Map as MapIcon,
@@ -12,6 +10,7 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { AppLayout } from "@/components/app-shell/app-layout";
+import { useRuntimeMode } from "@/components/runtime-mode-provider";
 import { CountryFlag } from "@/components/icons/country-flag";
 import { DataTable, type ColumnDef } from "@/components/data/data-table";
 import { RankList } from "@/components/data/rank-list";
@@ -44,19 +43,10 @@ import type {
 const PAGE_SIZE = 50;
 const MAP_FETCH_LIMIT = 200;
 
-const DestinationsMap = dynamic(
-  () => import("./destinations-map").then((mod) => mod.DestinationsMap),
-  {
-    ssr: false,
-    loading: () => (
-      <div
-        className="flex w-full items-center justify-center rounded-xl border border-border bg-[#07131f]"
-        style={{ height: "560px", minHeight: "480px" }}
-      >
-        <Loader2 className="size-6 animate-spin text-primary" />
-      </div>
-    ),
-  },
+const DestinationsMap = lazy(() =>
+  import("./destinations-map").then((mod) => ({
+    default: mod.DestinationsMap,
+  })),
 );
 
 const RANGE_MS: Record<Exclude<TimeRangeValue, "custom" | "15m">, number> = {
@@ -96,6 +86,7 @@ export function DestinationsDashboard({
   initialView?: "table" | "map";
 }) {
   const t = useTranslations("destinations");
+  const { isDemo } = useRuntimeMode();
   const tNav = useTranslations("navigation");
   const tStatus = useTranslations("common.status");
   const locale = useLocale();
@@ -108,6 +99,7 @@ export function DestinationsDashboard({
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [geoSummary, setGeoSummary] = useState<GeoSummary | null>(null);
+  const [geoLoading, setGeoLoading] = useState(true);
   const [geoError, setGeoError] = useState<string | null>(null);
 
   const selected =
@@ -155,72 +147,57 @@ export function DestinationsDashboard({
     const controller = new AbortController();
     async function load() {
       setLoading(true);
+      setGeoLoading(true);
+      setGeoError(null);
       try {
         const bounds = rangeBounds(initialRange, initialFrom, initialTo);
         const timeQuery = `from=${bounds.from}&to=${bounds.to}`;
         const offset = (initialPage - 1) * PAGE_SIZE;
 
-        if (initialView === "map") {
-          const [mapResp, geoResponse] = await Promise.all([
-            fetch(
-              `/api/destinations?limit=${MAP_FETCH_LIMIT}&offset=0&${timeQuery}&lang=${encodeURIComponent(locale)}`,
+        void (async () => {
+          try {
+            const response = await fetch(
+              `/api/geo?${timeQuery}&lang=${encodeURIComponent(locale)}`,
               { cache: "no-store", signal: controller.signal },
-            ),
-            fetch(`/api/geo?${timeQuery}&lang=${encodeURIComponent(locale)}`, {
-              cache: "no-store",
-              signal: controller.signal,
-            }),
-          ]);
-          const mapEnvelope = (await mapResp.json()) as ApiEnvelope<
-            DestinationSummary[]
-          >;
-          if (!mapResp.ok)
-            throw new Error(
-              mapEnvelope.error?.message ??
-                `Destinations request failed (${mapResp.status})`,
             );
-          setMapItems(mapEnvelope.data);
-          setTotal(mapEnvelope.pagination?.total ?? mapEnvelope.data.length);
-
-          if (geoResponse.ok) {
-            const geoEnvelope =
-              (await geoResponse.json()) as ApiEnvelope<GeoSummary>;
-            setGeoSummary(geoEnvelope.data);
-            setGeoError(null);
-          } else {
-            setGeoError(`Geo summary request failed (${geoResponse.status})`);
+            if (!response.ok)
+              throw new Error(
+                `Geo summary request failed (${response.status})`,
+              );
+            const envelope = (await response.json()) as ApiEnvelope<GeoSummary>;
+            if (!controller.signal.aborted) {
+              setGeoSummary(envelope.data);
+              setGeoError(null);
+            }
+          } catch (loadError) {
+            if (!controller.signal.aborted)
+              setGeoError(
+                loadError instanceof Error
+                  ? loadError.message
+                  : t("unavailable"),
+              );
+          } finally {
+            if (!controller.signal.aborted) setGeoLoading(false);
           }
-        } else {
-          const [response, geoResponse] = await Promise.all([
-            fetch(
-              `/api/destinations?limit=${PAGE_SIZE}&offset=${offset}&${timeQuery}&lang=${encodeURIComponent(locale)}`,
-              { cache: "no-store", signal: controller.signal },
-            ),
-            fetch(`/api/geo?${timeQuery}&lang=${encodeURIComponent(locale)}`, {
-              cache: "no-store",
-              signal: controller.signal,
-            }),
-          ]);
-          const envelope = (await response.json()) as ApiEnvelope<
-            DestinationSummary[]
-          >;
-          if (!response.ok)
-            throw new Error(
-              envelope.error?.message ??
-                `Destinations request failed (${response.status})`,
-            );
-          setItems(envelope.data);
-          setTotal(envelope.pagination?.total ?? envelope.data.length);
+        })();
 
-          if (geoResponse.ok) {
-            const geoEnvelope =
-              (await geoResponse.json()) as ApiEnvelope<GeoSummary>;
-            setGeoSummary(geoEnvelope.data);
-            setGeoError(null);
-          } else {
-            setGeoError(`Geo summary request failed (${geoResponse.status})`);
-          }
-        }
+        const limit = initialView === "map" ? MAP_FETCH_LIMIT : PAGE_SIZE;
+        const response = await fetch(
+          `/api/destinations?limit=${limit}&offset=${initialView === "map" ? 0 : offset}&${timeQuery}&lang=${encodeURIComponent(locale)}`,
+          { cache: "no-store", signal: controller.signal },
+        );
+        const envelope = (await response.json()) as ApiEnvelope<
+          DestinationSummary[]
+        >;
+        if (!response.ok)
+          throw new Error(
+            envelope.error?.message ??
+              `Destinations request failed (${response.status})`,
+          );
+        if (controller.signal.aborted) return;
+        if (initialView === "map") setMapItems(envelope.data);
+        else setItems(envelope.data);
+        setTotal(envelope.pagination?.total ?? envelope.data.length);
 
         setError(null);
       } catch (loadError) {
@@ -422,30 +399,30 @@ export function DestinationsDashboard({
         />
       ) : (
         <>
-          {!loading && geoError && (
+          {!geoLoading && geoError && (
             <div className="rounded-md border border-warning/30 bg-warning/5 px-3 py-2 text-[11px] text-foreground-secondary">
               {t("geoError", { error: geoError })}
             </div>
           )}
-          {!loading && geoSummary && !geoSummary.enabled && (
+          {!geoLoading && geoSummary && !geoSummary.enabled && (
             <div className="rounded-md border border-border bg-surface-subtle px-3 py-2 text-[11px] text-foreground-secondary">
               {t("geoNotEnabled")}
             </div>
           )}
-          {(loading || geoSummary?.enabled) && (
+          {(geoLoading || geoSummary?.enabled) && (
             <div className="grid grid-cols-1 gap-3 xl:grid-cols-3">
               <RankList
                 compact
                 title={t("topCountries")}
                 items={topCountries}
-                loading={loading}
+                loading={geoLoading}
                 emptyMessage={t("noCountryMatches")}
               />
               <RankList
                 compact
                 title={t("topAsns")}
                 items={topAsns}
-                loading={loading}
+                loading={geoLoading}
                 emptyMessage={t("noAsnMatches")}
                 onItemClick={(item) =>
                   window.open(
@@ -460,20 +437,35 @@ export function DestinationsDashboard({
                 variant="country"
                 title={t("countryDistribution")}
                 items={countryDistribution}
-                loading={loading}
+                loading={geoLoading}
                 emptyMessage={t("noCountryMatches")}
               />
             </div>
           )}
 
           {initialView === "map" ? (
-            <DestinationsMap
-              items={mapItems}
-              onSelectDestination={(ip) => updateUrl({ ip })}
-              loading={loading}
-              sourceGatewayName="OpenWrt"
-              sourceCoordinates={{ lat: -33.8688, lng: 151.2093 }}
-            />
+            <Suspense
+              fallback={
+                <div
+                  className="flex w-full items-center justify-center rounded-xl border border-border bg-[#07131f]"
+                  style={{ height: "560px", minHeight: "480px" }}
+                >
+                  <Loader2 className="size-6 animate-spin text-primary" />
+                </div>
+              }
+            >
+              <DestinationsMap
+                items={mapItems}
+                onSelectDestination={(ip) => updateUrl({ ip })}
+                loading={loading}
+                {...(isDemo
+                  ? {
+                      sourceGatewayName: "OpenWrt",
+                      sourceCoordinates: { lat: -33.8688, lng: 151.2093 },
+                    }
+                  : {})}
+              />
+            </Suspense>
           ) : (
             <DataTable
               columns={columns}

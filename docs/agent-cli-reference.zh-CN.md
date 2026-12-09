@@ -1,5 +1,7 @@
 # NetQmon Agent 命令与配置参考
 
+非特权 Incus/LXC 容器的配置与验证步骤见 [BPF token 容器部署指南](bpf-token-containers.md)。
+
 `netqmon-agent` 是安装在 OpenWrt 路由器或 Linux 网关上的轻量级网络遥测采集代理。它利用 Linux 内核的 **TC eBPF** 数据面挂载点，无感知地捕获进出流量的元数据、DNS 解析事件、流生命周期与报文样本，并高效批量推送至 NetQmon Controller。
 
 ---
@@ -14,7 +16,7 @@ netqmon-agent [OPTIONS] [COMMAND]
 
 | 参数 | 短参数 | 说明 | 示例 |
 | :--- | :---: | :--- | :--- |
-| `--config <PATH>` | `-c` | 指定 TOML 格式的配置文件路径（默认读取 `/etc/netqmon/agent.toml`）。 | `-c /etc/netqmon/custom.toml` |
+| `--config <PATH>` | *(无)* | 指定 TOML 配置文件路径。省略时使用 `NETQMON_CONFIG`。 | `--config /etc/netqmon/agent.toml` |
 | `--interface <NAME>` | `-i` | 指定或覆盖监听的网络接口名称。**可重复指定多次**以监听多网卡（默认 `br-lan`）。 | `-i br-lan -i eth1` |
 | `--help` | `-h` | 打印帮助信息。 | `-h` |
 | `--version` | `-V` | 打印当前 Agent 版本号。 | `-V` |
@@ -42,6 +44,29 @@ netqmon-agent run -i br-lan -i eth1
 /etc/init.d/netqmon status
 ```
 
+客户端总限速后端仅在使用 `--features qos-client-priority` 构建的 Agent 中可用，
+默认关闭。OpenWrt 可安装与 `netqmon-agent` 版本匹配的可选软件包
+`netqmon-agent-priority`，再通过 LuCI 高级设置或同名 UCI 选项启用。服务会核对两个
+可执行文件的版本；软件包缺失或版本不匹配时继续启动普通 Agent。页面更新会在可选
+软件包已安装时一起更新并校验两个包；通过其他方式更新时需保持版本一致。自行编译时
+也可在 TOML 设置 `policy_client_total_enabled = true` 或设置环境变量
+`NETQMON_POLICY_CLIENT_TOTAL_ENABLED=1`。
+启用时会检查实际 LAN 端口、队列归属、链路容量、硬件卸载及过滤顺序。如果检查失败且
+能确认没有该后端的残留资源，Agent 会保留旧后端；若存在未完成事务或无法确认安全，
+可能拒绝启动。当前后端不支持在同一策略快照中执行互联网范围的客户端限速，也不会自动
+迁移旧版策略、保存的状态或未完成事务。应用限速的双向流关联仍需在目标网络验证；
+别名覆盖不完整时会报告部分应用。请确认 Agent 日志和策略能力状态；交换机直接转发、
+未经过 Agent 挂载点的流量无法控制。
+
+排查应用限速的部分覆盖时，可临时设置 `log_level = "debug"`；Agent 日志中的
+`application shape coverage incomplete` 会区分方向、队列类、未验证元组和别名覆盖问题。
+
+应用阻止默认只作用于已识别的连接。识别完成前，新连接可能先通过少量数据；这样可以
+避免把使用相同目标 IP 和端口的其他应用一并阻止。如需在识别前阻止向已知端点的重连，
+可在 LuCI 高级设置、TOML 的 `policy_application_endpoint_cache_enabled = true` 或
+环境变量 `NETQMON_POLICY_APPLICATION_ENDPOINT_CACHE_ENABLED=1` 中显式开启端点缓存；
+开启后同一客户端访问相同目标 IP 和端口的其他应用也可能被阻止。
+
 ---
 
 ### 2.2 `doctor`（环境与内核自检）
@@ -61,9 +86,24 @@ netqmon-agent doctor
 
 ---
 
-### 2.3 `diagnostics` / `diag`（运行期诊断与控制）
+### 2.3 `policies`（本地策略状态与紧急恢复）
 
-通过本地 Unix Domain Socket（默认 `/run/netqmon/agent.sock`）与正在运行中的 Agent 守护进程通信，获取或调整运行期遥测指标。
+在不依赖 Controller 连接的情况下检查策略版本与本地执行能力，或管理本地紧急禁用标记：
+
+```bash
+netqmon-agent policies status
+netqmon-agent policies status --json
+netqmon-agent policies unlock
+netqmon-agent policies resume
+```
+
+`unlock` 会禁用后续远程策略快照并仅清理经验证由 NetQmon 创建的规则与 qdisc 队列；`resume` 会移除本地禁用标记并重新应用最近一次有效的本地策略快照。链路容量可通过 `[policy_interface_capacity_bps]` 或 `NETQMON_POLICY_INTERFACE_CAPACITY_BPS` 显式配置（详见英文参考文档第 2.3 节）。
+
+---
+
+### 2.4 `diagnostics`（运行期诊断与控制）
+
+通过本地 Unix Domain Socket（默认 `/var/run/netqmon-agent.sock`）与正在运行中的 Agent 守护进程通信，获取或调整运行期遥测指标。
 
 ```bash
 # 查看当前运行期诊断摘要（文本展示）
@@ -85,7 +125,7 @@ netqmon-agent diagnostics --json
 
 ## 3. 配置文件规范 (`agent.toml`)
 
-默认配置文件路径为 `/etc/netqmon/agent.toml`。完整格式与默认值说明如下：
+要读取 `/etc/netqmon/agent.toml`，请传入 `--config /etc/netqmon/agent.toml` 或将 `NETQMON_CONFIG` 设为该路径。
 
 ```toml
 # 采集接口配置：可为单一字符串或字符串数组
@@ -107,7 +147,6 @@ batch_interval_ms = 1000      # 向 Controller 批量推送遥测的间隔（毫
 max_flows = 65536             # eBPF 流跟踪表最大容量
 
 # 容灾与重试队列
-retry_buffer_seconds = 60                   # 网络闪断时最大缓冲秒数
 telemetry_retry_buffer_bytes = 8388608      # 重试队列最大内存（字节，默认 8MB）
 
 # 流空闲超时判断
@@ -130,7 +169,7 @@ diagnostics_enabled = false
 backend = "auto"              # TC 挂载后端: "auto", "tcx", "netlink"
 tc_priority = 49152           # 经典 TC Filter 优先级
 tc_handle = 1313946881        # 经典 TC Filter 句柄 (0x4e514d01)
-tcx_order = "first"           # TCX 挂载顺序: "first", "last"
+tcx_order = "last"            # TCX 挂载顺序: "first", "last"（默认 "last"）
 ```
 
 ---
@@ -152,7 +191,7 @@ tcx_order = "first"           # TCX 挂载顺序: "first", "last"
 | `NETQMON_MAX_FLOWS` | `max_flows` | `65536` |
 | `NETQMON_SAMPLE_ENABLED` | `sample_enabled` | `true` |
 | `NETQMON_LOG_LEVEL` | `log_level` | `info` |
-| `NETQMON_SOCKET_PATH` | *(诊断套接字)* | `/run/netqmon/agent.sock` |
+| `NETQMON_SOCKET_PATH` | *(诊断套接字)* | `/var/run/netqmon-agent.sock` |
 
 ---
 

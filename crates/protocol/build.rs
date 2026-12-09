@@ -8,6 +8,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut config = prost_build::Config::new();
     config.protoc_executable(protoc);
     config.skip_debug(["netqmon.v1.SamplePacket"]);
+    for name in ["Direction", "FlowLifecycle", "FlowScope"] {
+        config.enum_attribute(
+            format!(".netqmon.v1.{name}"),
+            "#[derive(serde::Serialize, serde::Deserialize)]",
+        );
+    }
     config.compile_protos(&[schema], &["proto"])?;
     Ok(())
 }

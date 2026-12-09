@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import { cn } from "@/lib/utils";
 
 export type EntityStatus =
@@ -36,7 +36,7 @@ const STATUS_CONFIG: Record<
     bg: "bg-success-soft text-success",
     text: "text-success",
     border: "border-success/30",
-    dot: "bg-success animate-pulse",
+    dot: "bg-success",
   },
   active: {
     bg: "bg-accent-soft text-accent",
@@ -84,13 +84,10 @@ const STATUS_CONFIG: Record<
     bg: "bg-surface-subtle text-foreground-muted",
     text: "text-foreground-muted",
     border: "border-border",
-    dot: "bg-foreground-muted animate-pulse",
+    dot: "bg-foreground-muted",
   },
 };
 
-/**
- * Compact Status Badge (22px height) for dashboards and inspector panels
- */
 export function StatusBadge({ status, label, className }: StatusBadgeProps) {
   const t = useTranslations("common.status");
   const config = STATUS_CONFIG[status] ?? STATUS_CONFIG.unknown;
@@ -112,9 +109,6 @@ export function StatusBadge({ status, label, className }: StatusBadgeProps) {
   );
 }
 
-/**
- * Dot Status (6px dot + text) for high-density table rows
- */
 export function DotStatus({
   status,
   label,

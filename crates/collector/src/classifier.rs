@@ -1,8 +1,3 @@
-//! Collector-facing adapter for the private classifier IPC service.
-//!
-//! This module intentionally contains only wire conversion and diagnostics;
-//! classification is performed by `netqmon-classifierd`.
-
 use std::{
     collections::HashMap,
     net::IpAddr,
@@ -12,11 +7,13 @@ use std::{
 };
 
 use netqmon_classifier_client::{
-    ApplicationSignatureEvidence, ClassificationBatchRequest, ClassificationRequest,
-    ClassifierClient, ClassifierClientConfig, ClassifierEntitlement, DeviceEvidenceInput,
-    DeviceEvidenceResult, DpiEvidence as WireDpiEvidence, EntitlementLease, EntityKind,
-    EntityMetadata as WireMetadata, FlowSampleApplicationMatch as WireFlowSampleApplicationMatch,
-    FlowSampleMatchRequest, SamplePacketDirection, SamplePacketInput as WireSamplePacketInput,
+    ApplicationSignatureEvidence, ClassificationBatchRequest, ClassificationError,
+    ClassificationRequest, ClassifierClient, ClassifierClientConfig, ClassifierEntitlement,
+    DeviceEvidenceInput, DeviceEvidenceResult, DpiEvidence as WireDpiEvidence, EntitlementLease,
+    EntityKind, EntityMetadata as WireMetadata,
+    FlowSampleApplicationMatch as WireFlowSampleApplicationMatch, FlowSampleMatchBatchRequest,
+    FlowSampleMatchRequest, FlowSampleMatchResult, RuleContext, SamplePacketDirection,
+    SamplePacketInput as WireSamplePacketInput,
 };
 
 use crate::dpi::{SignatureApplicationMatch, SignatureMatcher};
@@ -68,13 +65,9 @@ pub struct EntityMetadata {
 }
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct RuleDiagnostics {
-    /// Version of the connected classifierd, when reachable.
     pub classifier_version: Option<String>,
-    /// Rule-set statistics reported by classifierd, when reachable.
     pub stats: Option<netqmon_classifier_client::RuleStats>,
-    /// Connection state of the separately managed classifier process.
     pub availability: String,
-    /// Most recent IPC failure. This deliberately contains no request data.
     pub last_error: Option<String>,
 }
 #[derive(Clone, Debug)]
@@ -95,6 +88,37 @@ pub struct DpiEvidence<'a> {
     pub confidence: f64,
 }
 
+impl ClassificationInput<'_> {
+    pub(crate) fn to_request(&self, entry_id: String, domain_only: bool) -> ClassificationRequest {
+        ClassificationRequest {
+            entry_id,
+            domain_only,
+            domain: self.domain.map(str::to_owned),
+            remote_ip: Some(self.remote_ip.to_string()),
+            remote_asn: self.remote_asn,
+            remote_port: Some(self.remote_port),
+            protocol: Some(self.protocol.to_string()),
+            favicon_sha256: None,
+            signature_evidence: signature_evidence(&self.signatures),
+            dpi_evidence: self.dpi.map(|dpi| WireDpiEvidence {
+                source: dpi.source.to_owned(),
+                signals: vec![format!("protocol={}", dpi.protocol)],
+                attributes: [
+                    ("protocol".to_owned(), dpi.protocol.to_owned()),
+                    ("confidence".to_owned(), dpi.confidence.to_string()),
+                ]
+                .into_iter()
+                .chain(
+                    dpi.application_protocol
+                        .map(|value| ("application_protocol".to_owned(), value.to_owned())),
+                )
+                .collect(),
+            }),
+            device_evidence: Vec::new(),
+        }
+    }
+}
+
 pub(crate) struct DeviceFingerprintInput {
     pub entry_id: String,
     pub evidence: Vec<DeviceEvidenceInput>,
@@ -105,10 +129,15 @@ pub struct ClassifierHandle {
     client: Arc<ClassifierClient>,
     availability: Arc<Mutex<AvailabilityState>>,
     demo_metadata: bool,
+    rule_context: Arc<Mutex<Option<RuleContext>>>,
     #[cfg(test)]
     test_mode: bool,
     #[cfg(test)]
     test_entitlement: Arc<Mutex<Option<ClassifierEntitlement>>>,
+    #[cfg(test)]
+    test_classify_batch_calls: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    test_match_samples_batch_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,17 +178,58 @@ impl Default for AvailabilityState {
 
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 const CIRCUIT_OPEN_ERROR: &str = "classifier unavailable (reconnect scheduled)";
+/// `classifierd` enforces `MAX_BATCH_ENTRIES = 1024` per `ClassifyBatch` IPC call.
+const MAX_CLASSIFY_BATCH_ENTRIES: usize = 1024;
+/// `classifierd` enforces at most 128 entries and 2 MiB raw packet payload bytes
+/// per `MatchFlowSamplesBatch` IPC call.
+const MAX_SAMPLE_MATCH_BATCH_ENTRIES: usize = 128;
+const MAX_SAMPLE_MATCH_BATCH_BYTES: usize = 2 * 1024 * 1024;
+
+fn map_classification_result(
+    result: netqmon_classifier_client::ClassificationResult,
+) -> ClassificationResult {
+    ClassificationResult {
+        organization: result.organization.map(|v| EntityClassification {
+            id: v.id,
+            confidence: v.confidence,
+        }),
+        application: result.application.map(|v| EntityClassification {
+            id: v.id,
+            confidence: v.confidence,
+        }),
+        traffic_class: result.traffic_class.map(|v| TrafficClassClassification {
+            id: v.id,
+            confidence: v.confidence,
+        }),
+        traffic_role: result.traffic_role,
+        protocol: result.protocol.map(|v| ProtocolClassification {
+            id: v.id,
+            confidence: v.confidence,
+        }),
+        evidence: result
+            .evidence
+            .into_iter()
+            .map(|v| ClassificationEvidence {
+                evidence_type: v.evidence_type,
+                value: v.value,
+                source: v.source,
+                weight: v.weight,
+            })
+            .collect(),
+    }
+}
+
+const CLASSIFIER_CONNECT_TIMEOUT_MS: u64 = 250;
+const CLASSIFIER_READ_TIMEOUT_MS: u64 = 500;
+const CLASSIFIER_WRITE_TIMEOUT_MS: u64 = 500;
 
 impl ClassifierHandle {
     pub fn connect(socket_path: PathBuf) -> Result<Self, String> {
         let client = ClassifierClient::new(ClassifierClientConfig {
             socket_path,
-            // A missing dynamic component must not hold ingestion for the
-            // client library's multi-second defaults. The availability circuit
-            // prevents subsequent flows from attempting an IPC call at all.
-            connect_timeout: Duration::from_millis(250),
-            read_timeout: Duration::from_millis(500),
-            write_timeout: Duration::from_millis(500),
+            connect_timeout: Duration::from_millis(CLASSIFIER_CONNECT_TIMEOUT_MS),
+            read_timeout: Duration::from_millis(CLASSIFIER_READ_TIMEOUT_MS),
+            write_timeout: Duration::from_millis(CLASSIFIER_WRITE_TIMEOUT_MS),
             ..ClassifierClientConfig::default()
         })
         .map_err(|error| error.to_string())?;
@@ -167,10 +237,15 @@ impl ClassifierHandle {
             client: Arc::new(client),
             availability: Arc::new(Mutex::new(AvailabilityState::default())),
             demo_metadata: false,
+            rule_context: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             test_mode: false,
             #[cfg(test)]
             test_entitlement: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            test_classify_batch_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            test_match_samples_batch_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 
@@ -202,73 +277,147 @@ impl ClassifierHandle {
                 ..AvailabilityState::default()
             })),
             demo_metadata: false,
+            rule_context: Arc::new(Mutex::new(None)),
             test_mode: true,
             test_entitlement: Arc::new(Mutex::new(None)),
+            test_classify_batch_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            test_match_samples_batch_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
-    pub fn classify(
+    #[cfg(test)]
+    pub fn classify_many(
         &self,
-        input: &ClassificationInput<'_>,
-    ) -> Result<ClassificationResult, String> {
-        #[cfg(test)]
-        if self.test_mode {
-            return Ok(fixture_classification(input));
-        }
-        self.classify_request(ClassificationRequest {
-            entry_id: "collector".to_owned(),
-            domain: input.domain.map(str::to_owned),
-            remote_ip: Some(input.remote_ip.to_string()),
-            remote_asn: input.remote_asn,
-            remote_port: Some(input.remote_port),
-            protocol: Some(input.protocol.to_string()),
-            favicon_sha256: None,
-            signature_evidence: signature_evidence(&input.signatures),
-            dpi_evidence: input.dpi.map(|dpi| WireDpiEvidence {
-                source: dpi.source.to_owned(),
-                signals: vec![format!("protocol={}", dpi.protocol)],
-                attributes: [
-                    ("protocol".to_owned(), dpi.protocol.to_owned()),
-                    ("confidence".to_owned(), dpi.confidence.to_string()),
-                ]
-                .into_iter()
-                .chain(
-                    dpi.application_protocol
-                        .map(|value| ("application_protocol".to_owned(), value.to_owned())),
-                )
-                .collect(),
-            }),
-            device_evidence: Vec::new(),
-        })
+        inputs: &[ClassificationInput<'_>],
+    ) -> Vec<Result<ClassificationResult, String>> {
+        self.classify_many_with_context(inputs).0
     }
 
-    /// Resolve a domain identity without letting ASN, address or DPI matches
-    /// masquerade as a domain rule.
-    pub fn classify_domain(&self, domain: &str) -> Result<ClassificationResult, String> {
+    pub(crate) fn classify_many_with_context(
+        &self,
+        inputs: &[ClassificationInput<'_>],
+    ) -> (
+        Vec<Result<ClassificationResult, String>>,
+        Option<RuleContext>,
+    ) {
+        if inputs.is_empty() {
+            return (Vec::new(), None);
+        }
         #[cfg(test)]
         if self.test_mode {
-            return Ok(fixture_classification(&ClassificationInput {
-                domain: Some(domain),
-                remote_ip: "0.0.0.0".parse().unwrap(),
-                remote_asn: None,
-                remote_port: 0,
-                protocol: 0,
-                dpi: None,
-                signatures: Vec::new(),
-            }));
+            let results = inputs
+                .iter()
+                .map(|input| Ok(fixture_classification(input)))
+                .collect();
+            return (results, None);
         }
-        self.classify_request(ClassificationRequest {
-            entry_id: "collector-domain".to_owned(),
-            domain: Some(domain.to_owned()),
-            remote_ip: None,
-            remote_asn: None,
-            remote_port: None,
-            protocol: None,
-            favicon_sha256: None,
-            dpi_evidence: None,
-            device_evidence: Vec::new(),
-            signature_evidence: Vec::new(),
-        })
+        let requests = inputs
+            .iter()
+            .enumerate()
+            .map(|(index, input)| input.to_request(index.to_string(), false))
+            .collect::<Vec<_>>();
+        self.classify_requests_with_context(requests)
+    }
+
+    pub(crate) fn classify_requests_with_context(
+        &self,
+        requests: Vec<ClassificationRequest>,
+    ) -> (
+        Vec<Result<ClassificationResult, String>>,
+        Option<RuleContext>,
+    ) {
+        if requests.is_empty() {
+            return (Vec::new(), None);
+        }
+        #[cfg(test)]
+        if self.test_mode {
+            let results = requests
+                .iter()
+                .map(|request| Ok(fixture_classification_for_request(request)))
+                .collect();
+            return (results, None);
+        }
+        let mut results = Vec::with_capacity(requests.len());
+        let mut context = None;
+        // classifierd enforces MAX_BATCH_ENTRIES = 1024 per ClassifyBatch frame.
+        for (index, chunk) in requests.chunks(MAX_CLASSIFY_BATCH_ENTRIES).enumerate() {
+            let response = match self.request(|client| {
+                #[cfg(test)]
+                self.test_classify_batch_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                client.classify_batch(ClassificationBatchRequest {
+                    entries: chunk.to_vec(),
+                    expected_rule_context: None,
+                })
+            }) {
+                Ok(response) => response,
+                Err(error) => {
+                    let remaining = requests.len() - results.len();
+                    results.extend((0..remaining).map(|_| Err(error.clone())));
+                    return (results, None);
+                }
+            };
+            self.observe_rule_context(response.rule_context.clone());
+            if index == 0 {
+                context.clone_from(&response.rule_context);
+            } else if context != response.rule_context {
+                context = None;
+            }
+            let mut by_id = response
+                .entries
+                .into_iter()
+                .map(|entry| (entry.entry_id.clone(), entry))
+                .collect::<HashMap<_, _>>();
+            for request in chunk {
+                let id = &request.entry_id;
+                let Some(result) = by_id.remove(id) else {
+                    results.push(Err(format!("classifier returned no result for entry {id}")));
+                    continue;
+                };
+                if let Some(error) = result.error {
+                    results.push(Err(format!("{}: {}", error.code, error.message)));
+                } else {
+                    results.push(Ok(map_classification_result(result)));
+                }
+            }
+        }
+        (results, context)
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        self.availability
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .state
+            == Availability::Ready
+    }
+
+    pub fn rule_context(&self) -> Option<RuleContext> {
+        self.rule_context
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn observe_rule_context(&self, ctx: Option<RuleContext>) {
+        if let Some(ctx) = ctx {
+            *self
+                .rule_context
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(ctx);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn classify_batch_call_count(&self) -> usize {
+        self.test_classify_batch_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn match_samples_batch_call_count(&self) -> usize {
+        self.test_match_samples_batch_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn health(&self) -> Result<(), String> {
@@ -285,6 +434,12 @@ impl ClassifierHandle {
             return Ok("test".to_owned());
         }
         self.request(|client| client.classifier_version().map(|value| value.version))
+    }
+
+    pub(crate) fn probe_rule_context(&self) -> Result<Option<RuleContext>, String> {
+        let (_, context) = self.request(ClassifierClient::classifier_version_with_rule_context)?;
+        self.observe_rule_context(context.clone());
+        Ok(context)
     }
 
     pub fn rule_version(&self) -> Result<String, String> {
@@ -371,6 +526,7 @@ impl ClassifierHandle {
         let response = self.request(|client| {
             client.classify_batch(ClassificationBatchRequest {
                 entries: vec![request],
+                expected_rule_context: None,
             })
         })?;
         let result = response
@@ -381,35 +537,7 @@ impl ClassifierHandle {
         if let Some(error) = result.error {
             return Err(format!("{}: {}", error.code, error.message));
         }
-        Ok(ClassificationResult {
-            organization: result.organization.map(|v| EntityClassification {
-                id: v.id,
-                confidence: v.confidence,
-            }),
-            application: result.application.map(|v| EntityClassification {
-                id: v.id,
-                confidence: v.confidence,
-            }),
-            traffic_class: result.traffic_class.map(|v| TrafficClassClassification {
-                id: v.id,
-                confidence: v.confidence,
-            }),
-            traffic_role: result.traffic_role,
-            protocol: result.protocol.map(|v| ProtocolClassification {
-                id: v.id,
-                confidence: v.confidence,
-            }),
-            evidence: result
-                .evidence
-                .into_iter()
-                .map(|v| ClassificationEvidence {
-                    evidence_type: v.evidence_type,
-                    value: v.value,
-                    source: v.source,
-                    weight: v.weight,
-                })
-                .collect(),
-        })
+        Ok(map_classification_result(result))
     }
 
     pub fn classify_favicon_sha256(&self, digest: &[u8]) -> Result<ClassificationResult, String> {
@@ -436,6 +564,7 @@ impl ClassifierHandle {
         }
         let request = ClassificationRequest {
             entry_id: "favicon".to_owned(),
+            domain_only: false,
             domain: None,
             remote_ip: None,
             remote_asn: None,
@@ -487,6 +616,7 @@ impl ClassifierHandle {
             .into_iter()
             .map(|input| ClassificationRequest {
                 entry_id: input.entry_id,
+                domain_only: false,
                 domain: None,
                 remote_ip: None,
                 remote_asn: None,
@@ -499,10 +629,11 @@ impl ClassifierHandle {
             })
             .collect::<Vec<_>>();
         let mut results = HashMap::new();
-        for chunk in requests.chunks(1024) {
+        for chunk in requests.chunks(MAX_CLASSIFY_BATCH_ENTRIES) {
             let response = self.request(|client| {
                 client.classify_batch(ClassificationBatchRequest {
                     entries: chunk.to_vec(),
+                    expected_rule_context: None,
                 })
             })?;
             for result in response.entries {
@@ -534,9 +665,6 @@ impl ClassifierHandle {
             .flatten()
             .map(map_metadata)
     }
-    /// Matches bounded flow samples through classifierd's payload-signature
-    /// engine. A missing or older classifierd yields no matches and never
-    /// blocks sampling.
     pub fn match_flow_samples(
         &self,
         request: FlowSampleMatchRequest,
@@ -551,6 +679,77 @@ impl ClassifierHandle {
             .into_iter()
             .map(map_signature_match)
             .collect())
+    }
+
+    pub fn match_samples_batch(
+        &self,
+        requests: Vec<FlowSampleMatchRequest>,
+    ) -> Vec<Result<FlowSampleMatchResult, ClassificationError>> {
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        #[cfg(test)]
+        if self.test_mode {
+            return requests
+                .iter()
+                .map(|request| {
+                    Ok(FlowSampleMatchResult {
+                        matches: fixture_signature_matches(request)
+                            .into_iter()
+                            .map(|matched| WireFlowSampleApplicationMatch {
+                                application_id: matched.application_id,
+                                confidence: matched.confidence,
+                                signature_hits: matched.signature_hits,
+                            })
+                            .collect(),
+                    })
+                })
+                .collect();
+        }
+        let total_requests = requests.len();
+        let mut results = Vec::with_capacity(total_requests);
+        for chunk in chunk_sample_match_requests(requests) {
+            let chunk_len = chunk.len();
+            let response = match self.request(|client| {
+                #[cfg(test)]
+                self.test_match_samples_batch_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                client.match_flow_samples_batch(FlowSampleMatchBatchRequest {
+                    entries: chunk,
+                    expected_rule_context: None,
+                })
+            }) {
+                Ok(response) => response,
+                Err(error) => {
+                    let remaining = total_requests - results.len();
+                    results.extend((0..remaining).map(|_| {
+                        Err(ClassificationError {
+                            code: "ipc_error".to_owned(),
+                            message: error.clone(),
+                        })
+                    }));
+                    break;
+                }
+            };
+            self.observe_rule_context(response.rule_context.clone());
+            let mut entries = response.entries.into_iter();
+            for idx in 0..chunk_len {
+                let entry = entries.next();
+                if let Some(Some(error)) = response.errors.get(idx) {
+                    results.push(Err(error.clone()));
+                } else if let Some(entry) = entry {
+                    results.push(Ok(entry));
+                } else {
+                    results.push(Err(ClassificationError {
+                        code: "invalid_response".to_owned(),
+                        message: format!(
+                            "classifier returned no sample match result for entry {idx}"
+                        ),
+                    }));
+                }
+            }
+        }
+        results
     }
 
     pub fn diagnostics(&self) -> RuleDiagnostics {
@@ -568,9 +767,6 @@ impl ClassifierHandle {
         }
     }
 
-    /// Runs an IPC operation when the circuit is closed. A failed operation
-    /// opens the circuit and schedules a 1–30 second retry; successful calls
-    /// immediately make the component ready again.
     fn request<T>(
         &self,
         operation: impl FnOnce(
@@ -636,12 +832,6 @@ impl ClassifierHandle {
         }
     }
 
-    #[allow(dead_code)]
-    #[allow(clippy::unused_self)]
-    pub fn ndpi_applications(&self) -> &HashMap<String, String> {
-        static EMPTY: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
-        EMPTY.get_or_init(HashMap::new)
-    }
     pub fn valid_icon_hostname_for_metadata(hostname: &str) -> bool {
         !hostname.is_empty()
             && hostname.len() <= 253
@@ -707,6 +897,61 @@ fn fixture_rule_stats() -> netqmon_classifier_client::RuleStats {
         updated_at_unix_ms: 1_800_000_000_000,
         ..Default::default()
     }
+}
+
+#[cfg(test)]
+fn fixture_classification_for_request(request: &ClassificationRequest) -> ClassificationResult {
+    let unspecified = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+    if request.domain_only {
+        return fixture_classification(&ClassificationInput {
+            domain: request.domain.as_deref(),
+            remote_ip: unspecified,
+            remote_asn: None,
+            remote_port: 0,
+            protocol: 0,
+            dpi: None,
+            signatures: Vec::new(),
+        });
+    }
+    let dpi = request.dpi_evidence.as_ref().map(|dpi| DpiEvidence {
+        protocol: dpi.attributes.get("protocol").map_or("", String::as_str),
+        application_protocol: dpi
+            .attributes
+            .get("application_protocol")
+            .map(String::as_str),
+        source: dpi.source.as_str(),
+        confidence: dpi
+            .attributes
+            .get("confidence")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1.0),
+    });
+    let signatures = request
+        .signature_evidence
+        .iter()
+        .map(|sig| SignatureApplicationMatch {
+            application_id: sig.application_id.clone(),
+            confidence: sig.confidence,
+            signature_hits: sig.signature_hits,
+        })
+        .collect();
+    fixture_classification(&ClassificationInput {
+        domain: request.domain.as_deref(),
+        remote_ip: request
+            .remote_ip
+            .as_deref()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(unspecified),
+        remote_asn: request.remote_asn,
+        remote_port: request.remote_port.unwrap_or(0),
+        protocol: request
+            .protocol
+            .as_deref()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0),
+        dpi,
+        signatures,
+    })
 }
 
 #[cfg(test)]
@@ -842,9 +1087,6 @@ fn hex_digest(bytes: &[u8]) -> String {
     output
 }
 
-/// Bridges the DPI worker to classifierd's sample-matching IPC. The handle's
-/// circuit breaker and sub-second timeouts keep a missing daemon from ever
-/// stalling the sampling pipeline.
 pub struct ClassifierdSignatureMatcher {
     handle: ClassifierHandle,
 }
@@ -856,40 +1098,112 @@ impl ClassifierdSignatureMatcher {
     }
 }
 
+fn sample_request_payload_bytes(request: &FlowSampleMatchRequest) -> usize {
+    request
+        .packets
+        .iter()
+        .map(|packet| packet.payload.len() + packet.payload_b64.as_ref().map_or(0, String::len))
+        .sum()
+}
+
+fn chunk_sample_match_requests(
+    requests: Vec<FlowSampleMatchRequest>,
+) -> Vec<Vec<FlowSampleMatchRequest>> {
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = 0usize;
+    for request in requests {
+        let entry_bytes = sample_request_payload_bytes(&request);
+        if !current.is_empty()
+            && (current.len() >= MAX_SAMPLE_MATCH_BATCH_ENTRIES
+                || current_bytes.saturating_add(entry_bytes) > MAX_SAMPLE_MATCH_BATCH_BYTES)
+        {
+            chunks.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current_bytes = current_bytes.saturating_add(entry_bytes);
+        current.push(request);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn build_sample_match_request(
+    key: &FlowSampleKey,
+    packets: &[SamplePacket],
+) -> FlowSampleMatchRequest {
+    FlowSampleMatchRequest {
+        flow: netqmon_classifier_client::FlowSampleKey {
+            client_ip: ip_text(&key.client_ip),
+            client_port: u16::try_from(key.client_port).unwrap_or(0),
+            remote_ip: ip_text(&key.remote_ip),
+            remote_port: u16::try_from(key.remote_port).unwrap_or(0),
+            protocol: flow_protocol(key.protocol),
+            first_seen_unix_ms: key.first_seen_unix_ms,
+        },
+        packets: packets
+            .iter()
+            .map(|packet| WireSamplePacketInput {
+                direction: if packet.direction == 2 {
+                    SamplePacketDirection::Download
+                } else {
+                    SamplePacketDirection::Upload
+                },
+                captured_length: packet.captured_length,
+                payload: packet.payload.clone(),
+                payload_b64: None,
+            })
+            .collect(),
+    }
+}
+
 impl SignatureMatcher for ClassifierdSignatureMatcher {
     fn match_sample(
         &self,
         key: &FlowSampleKey,
         packets: &[SamplePacket],
     ) -> Vec<SignatureApplicationMatch> {
-        let request = FlowSampleMatchRequest {
-            flow: netqmon_classifier_client::FlowSampleKey {
-                client_ip: ip_text(&key.client_ip),
-                client_port: u16::try_from(key.client_port).unwrap_or(0),
-                remote_ip: ip_text(&key.remote_ip),
-                remote_port: u16::try_from(key.remote_port).unwrap_or(0),
-                protocol: flow_protocol(key.protocol),
-                first_seen_unix_ms: key.first_seen_unix_ms,
-            },
-            packets: packets
-                .iter()
-                .map(|packet| WireSamplePacketInput {
-                    direction: if packet.direction == 2 {
-                        SamplePacketDirection::Download
-                    } else {
-                        SamplePacketDirection::Upload
-                    },
-                    captured_length: packet.captured_length,
-                    payload: packet.payload.clone(),
-                })
-                .collect(),
-        };
+        let request = build_sample_match_request(key, packets);
         self.handle
             .match_flow_samples(request)
             .unwrap_or_else(|error| {
                 tracing::debug!(%error, "classifierd sample matching skipped");
                 Vec::new()
             })
+    }
+
+    fn match_samples_batch(
+        &self,
+        samples: &[(&FlowSampleKey, &[SamplePacket])],
+    ) -> Vec<Vec<SignatureApplicationMatch>> {
+        if samples.is_empty() {
+            return Vec::new();
+        }
+        let requests = samples
+            .iter()
+            .map(|(key, packets)| build_sample_match_request(key, packets))
+            .collect();
+        self.handle
+            .match_samples_batch(requests)
+            .into_iter()
+            .map(|result| match result {
+                Ok(matched) => matched
+                    .matches
+                    .into_iter()
+                    .map(map_signature_match)
+                    .collect(),
+                Err(error) => {
+                    tracing::debug!(
+                        code = %error.code,
+                        message = %error.message,
+                        "classifierd sample matching skipped for entry"
+                    );
+                    Vec::new()
+                }
+            })
+            .collect()
     }
 }
 
@@ -952,7 +1266,6 @@ fn fixture_signature_matches(request: &FlowSampleMatchRequest) -> Vec<SignatureA
     }
 }
 
-/// Minimal raw-packet payload extraction mirroring classifierd's parser.
 #[cfg(test)]
 fn fixture_l4_payload(raw: &[u8]) -> &[u8] {
     let Some(&first) = raw.first() else {
@@ -997,6 +1310,54 @@ fn map_metadata(value: WireMetadata) -> EntityMetadata {
 mod tests {
     use super::*;
 
+    fn rule_context(generation: u64) -> RuleContext {
+        RuleContext {
+            instance_id: "test-instance".to_owned(),
+            rule_generation: generation,
+            entitlement_epoch: 1,
+            rule_version: "test-version".to_owned(),
+            rule_revision: format!("revision-{generation}"),
+            edition: "community".to_owned(),
+        }
+    }
+
+    #[test]
+    fn observes_and_updates_rule_context() {
+        let handle = ClassifierHandle::test_default();
+        let first = rule_context(1);
+        handle.observe_rule_context(Some(first.clone()));
+        assert_eq!(handle.rule_context(), Some(first));
+
+        let second = rule_context(2);
+        handle.observe_rule_context(Some(second.clone()));
+        assert_eq!(handle.rule_context(), Some(second));
+    }
+
+    #[test]
+    fn classify_many_sends_single_batch_request() {
+        let mut handle = ClassifierHandle::test_default();
+        handle.test_mode = false;
+        let inputs = ["a.example", "b.example", "c.example"].map(|domain| ClassificationInput {
+            domain: Some(domain),
+            remote_ip: "192.0.2.1".parse().unwrap(),
+            remote_asn: None,
+            remote_port: 443,
+            protocol: 6,
+            dpi: None,
+            signatures: Vec::new(),
+        });
+
+        let results = handle.classify_many(&inputs);
+
+        assert_eq!(results.len(), 3);
+        assert_eq!(
+            handle
+                .test_classify_batch_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
     #[test]
     fn signature_evidence_forwards_independent_hit_counts() {
         let evidence = signature_evidence(&[SignatureApplicationMatch {
@@ -1018,5 +1379,142 @@ mod tests {
         });
         assert_eq!(mapped.application_id, "sig_beta");
         assert_eq!(mapped.signature_hits, 3);
+    }
+
+    #[test]
+    fn match_samples_batch_chunks_at_entry_and_byte_limits_and_aligns_results() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            os::unix::net::UnixListener,
+        };
+
+        let make_req = |port: u16, payload_len: usize| FlowSampleMatchRequest {
+            flow: netqmon_classifier_client::FlowSampleKey {
+                client_ip: "192.0.2.1".to_owned(),
+                client_port: port,
+                remote_ip: "198.51.100.1".to_owned(),
+                remote_port: 443,
+                protocol: "tcp".to_owned(),
+                first_seen_unix_ms: 1_000,
+            },
+            packets: vec![WireSamplePacketInput {
+                direction: SamplePacketDirection::Upload,
+                captured_length: u32::try_from(payload_len).unwrap(),
+                payload: vec![0xaa; payload_len],
+                payload_b64: None,
+            }],
+        };
+
+        let entry_chunks =
+            chunk_sample_match_requests((0..129u16).map(|i| make_req(40_000 + i, 8)).collect());
+        assert_eq!(entry_chunks.len(), 2);
+        assert_eq!(entry_chunks[0].len(), 128);
+        assert_eq!(entry_chunks[1].len(), 1);
+
+        let byte_chunks = chunk_sample_match_requests(vec![
+            make_req(1, 1024 * 1024),
+            make_req(2, 1024 * 1024),
+            make_req(3, 1024 * 1024),
+        ]);
+        assert_eq!(byte_chunks.len(), 2);
+        assert_eq!(byte_chunks[0].len(), 2);
+        assert_eq!(byte_chunks[1].len(), 1);
+
+        let temp = tempfile::tempdir().unwrap();
+        let socket_path = temp.path().join("sample-batch.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut batch_sizes = Vec::new();
+            if let Ok((stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let req: netqmon_classifier_client::ClientRequest =
+                        serde_json::from_str(&line).unwrap();
+                    let (request_id, request) = match req {
+                        netqmon_classifier_client::ClientRequest::Handshake {
+                            request_id,
+                            handshake,
+                        } => {
+                            let resp = netqmon_classifier_client::ServerResponse::Handshake {
+                                request_id,
+                                handshake: netqmon_classifier_client::Handshake {
+                                    min_protocol_version: 1,
+                                    max_protocol_version: 1,
+                                    capabilities: handshake.capabilities,
+                                    max_frame_bytes: 4 * 1024 * 1024,
+                                },
+                                accepted: true,
+                                error: None,
+                            };
+                            writeln!(writer, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
+                            writer.flush().unwrap();
+                            continue;
+                        }
+                        netqmon_classifier_client::ClientRequest::MatchFlowSamplesBatch {
+                            request_id,
+                            request,
+                        } => (request_id, request),
+                        other => panic!("unexpected request: {other:?}"),
+                    };
+                    batch_sizes.push(request.entries.len());
+                    let entries = request
+                        .entries
+                        .iter()
+                        .map(|entry| FlowSampleMatchResult {
+                            matches: vec![WireFlowSampleApplicationMatch {
+                                application_id: format!("app_{}", entry.flow.client_port),
+                                confidence: 0.95,
+                                signature_hits: 1,
+                            }],
+                        })
+                        .collect();
+                    let resp = netqmon_classifier_client::ServerResponse::MatchFlowSamplesBatch {
+                        request_id,
+                        result: netqmon_classifier_client::FlowSampleMatchBatchResult {
+                            entries,
+                            errors: Vec::new(),
+                            rule_context: None,
+                        },
+                    };
+                    writeln!(writer, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
+                    writer.flush().unwrap();
+                }
+            }
+            batch_sizes
+        });
+
+        let handle = ClassifierHandle::connect(socket_path).unwrap();
+        let batch_32 =
+            handle.match_samples_batch((0..32u16).map(|i| make_req(50_000 + i, 4)).collect());
+        assert_eq!(batch_32.len(), 32);
+        assert_eq!(handle.match_samples_batch_call_count(), 1);
+        for (i, res) in batch_32.into_iter().enumerate() {
+            let matched = res.unwrap();
+            assert_eq!(
+                matched.matches[0].application_id,
+                format!("app_{}", 50_000 + i)
+            );
+        }
+
+        let batch_130 =
+            handle.match_samples_batch((0..130u16).map(|i| make_req(51_000 + i, 4)).collect());
+        assert_eq!(batch_130.len(), 130);
+        assert_eq!(handle.match_samples_batch_call_count(), 3);
+        for (i, res) in batch_130.into_iter().enumerate() {
+            let matched = res.unwrap();
+            assert_eq!(
+                matched.matches[0].application_id,
+                format!("app_{}", 51_000 + i)
+            );
+        }
+
+        drop(handle);
+        assert_eq!(server.join().unwrap(), vec![32, 128, 2]);
     }
 }

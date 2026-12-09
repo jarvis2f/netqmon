@@ -70,6 +70,7 @@ jobs:
       - name: Smoke test Controller compose startup
         env:
           NETQMON_CONTROLLER_IMAGE: ghcr.io/${{ github.repository }}:latest
+          NETQMON_SESSION_SECRET: ci-smoke-test-session-secret-32bytes-min
         run: |
           docker compose up -d --no-build controller
           for attempt in {1..30}; do
@@ -85,9 +86,18 @@ jobs:
           docker logs netqmon-controller
           exit 1
 
+      - name: Smoke test Controller UI SPA and internal route isolation
+        run: |
+          docker exec netqmon-controller wget -qO- http://127.0.0.1:3000/netqmon | grep -q 'id="root"'
+          if docker exec netqmon-controller wget -qO- http://127.0.0.1:3000/internal/health >/dev/null 2>&1; then
+            echo "Expected /internal/health to be unreachable on UI port 3000" >&2
+            exit 1
+          fi
+
       - name: Smoke test Controller docker restart
         env:
           NETQMON_CONTROLLER_IMAGE: ghcr.io/${{ github.repository }}:latest
+          NETQMON_SESSION_SECRET: ci-smoke-test-session-secret-32bytes-min
         run: |
           docker compose restart controller
           for attempt in {1..30}; do
@@ -175,7 +185,9 @@ jobs:
           tags=()
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             tags+=("-t" "ghcr.io/${{ github.repository }}:${GITHUB_REF_NAME}")
-            tags+=("-t" "ghcr.io/${{ github.repository }}:latest")
+            if [[ "${GITHUB_REF_NAME}" != *-* ]]; then
+              tags+=("-t" "ghcr.io/${{ github.repository }}:latest")
+            fi
           else
             tags+=("-t" "ghcr.io/${{ github.repository }}:dev-${GITHUB_SHA}")
             tags+=("-t" "ghcr.io/${{ github.repository }}:dev-latest")
@@ -185,8 +197,9 @@ jobs:
 
       - name: Inspect image
         run: |
-          target="ghcr.io/${{ github.repository }}:latest"
-          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            target="ghcr.io/${{ github.repository }}:${GITHUB_REF_NAME}"
+          else
             target="ghcr.io/${{ github.repository }}:dev-latest"
           fi
           docker buildx imagetools inspect "$target"

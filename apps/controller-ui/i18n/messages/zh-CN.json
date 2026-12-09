@@ -176,7 +176,20 @@
     "statusDegraded": "运行降级",
     "statusDegradedDesc": "部分系统存在异常",
     "statusOffline": "离线",
-    "statusOfflineDesc": "无法连接到网关"
+    "statusOfflineDesc": "无法连接到网关",
+    "versions": {
+      "loading": "加载中",
+      "checking": "检查中",
+      "unknown": "未知版本",
+      "notConnected": "未连接",
+      "lastConnected": "上次连接的版本",
+      "unavailable": "暂无法检查",
+      "checkFailed": "检查失败",
+      "updateAvailable": "有新版本",
+      "updateAction": "更新",
+      "upToDate": "已是最新",
+      "viewRelease": "查看 {name} v{version} 发布说明"
+    }
   },
   "auth": {
     "controlPlane": "netqmon · 路由器流量监控",
@@ -273,6 +286,13 @@
     "aggregatedSamples": "汇总样本",
     "groupedBy": "按{group}分组",
     "historyUnavailable": "流量历史数据不可用",
+    "precision": "存储粒度为{tiers}。速率按实际覆盖区间取平均值。",
+    "precisionUnavailable": "选定时间范围的流量已超出保留期限。",
+    "precisionTier": {
+      "minute": "1 分钟",
+      "hour": "1 小时",
+      "day": "1 天"
+    },
     "trafficBreakdown": "流量细分",
     "breakdownDesc": "选定时间范围内的总量，按流量大小排序。",
     "groupsCount": "{count} 个分组",
@@ -390,6 +410,27 @@
     "notFoundEmpty": "尚未收到来自网关的设备观测数据。",
     "openClientDetails": "查看客户端详情",
     "editClient": "修改客户端信息",
+    "bulkNames": {
+      "open": "批量更新名称",
+      "title": "批量更新客户端名称",
+      "description": "每行输入一个 MAC 地址和客户端名称，以空格或 Tab 分隔，名称中可以包含空格。",
+      "inputLabel": "MAC 地址与客户端名称",
+      "placeholder": "AA:BB:CC:DD:EE:01 客厅电视\nAA:BB:CC:DD:EE:02 书房电脑",
+      "hint": "支持冒号、短横线分隔或连续 12 位 MAC 地址，忽略大小写与空行。确认前会校验全部输入；格式错误、重复或未找到的 MAC 需先修正。",
+      "empty": "请至少输入一行 MAC 地址和客户端名称。",
+      "invalidLine": "第 {line} 行格式错误，请输入有效的 MAC 地址和非空名称。",
+      "duplicateMac": "第 {line} 行的 MAC 地址重复，请为每个 MAC 只保留一个名称。",
+      "notFound": "第 {line} 行未找到客户端：{mac}。",
+      "loadError": "读取客户端列表失败，尚未更新名称：{message}",
+      "updateError": "{mac} 更新失败：{message}",
+      "partial": "已更新 {updated} 个客户端，{failed} 个失败。输入框已保留失败项，可再次确认重试。",
+      "matching": "正在匹配客户端…",
+      "progress": "正在更新 {completed} / {total}",
+      "cancel": "取消",
+      "confirm": "确认更新",
+      "saving": "更新中…",
+      "success": "已更新 {count} 个客户端名称"
+    },
     "editClientDialog": {
       "title": "修改客户端信息",
       "description": "修改设备备注名称与设备类型以优化拓扑展示与图标识别。",
@@ -459,6 +500,7 @@
     "logicalTopology": {
       "title": "逻辑拓扑",
       "description": "展示观测到的路由关系，不代表物理交换机或 Mesh 连接",
+      "scrollHint": "左右滑动查看完整拓扑",
       "internet": "互联网",
       "publicNetwork": "公网",
       "upstreamGateway": "上游网关",
@@ -1065,7 +1107,25 @@
       "agentVersion": "Agent 版本",
       "kernel": "内核版本",
       "notConnected": "未连接",
-      "failed": "加载系统诊断失败。"
+      "failed": "加载系统诊断失败。",
+      "recognitionReporting": {
+        "title": "未识别项上报",
+        "description": "仅匿名上报 eTLD+1 域名和汇总数量，默认关闭。",
+        "autoReport": "自动上报",
+        "autoReportDescription": "允许每日匿名上报。",
+        "lastResult": "上次结果",
+        "lastSuccess": "上次成功时间",
+        "nextRun": "下次计划时间",
+        "dedupEntries": "已去重的域名与应用",
+        "reportNow": "立即上报",
+        "reporting": "上报中…",
+        "reportError": "上报失败",
+        "never": "从未上报",
+        "sent": "已发送",
+        "empty": "无可上报内容",
+        "error": "失败",
+        "disabled": "已关闭"
+      }
     },
     "networkDataplane": {
       "title": "网络与数据面",
@@ -1209,13 +1269,15 @@
     },
     "capabilities": {
       "client_block": "客户端阻止",
-      "client_limit": "客户端限速",
+      "client_limit": "客户端互联网限速",
+      "client_total_limit": "客户端总限速",
       "application_block": "应用阻止",
       "application_limit": "应用限速"
     },
     "capabilityStatus": {
       "supported": "支持",
       "unsupported": "不支持",
+      "unknown": "未验证",
       "degraded": "降级",
       "demo": "演示"
     },
@@ -1338,6 +1400,7 @@
       "unsupported_application_shaping": "应用限速要求子队列和出口标记通过验证。",
       "unsupported_policy_shape": "此策略的选择器、动作或网络范围不受支持。",
       "unsupported_client_limit": "接口容量不足以容纳所需的客户端队列。",
+      "priority_backend_required": "客户端总限速需要经过验证的专用执行后端；本次策略未应用，之前的策略保持不变。可尝试改用互联网范围的客户端限速。",
       "unsupported_application_limit": "接口容量不足以容纳所需的应用队列。",
       "invalid_client_rate": "客户端速率上限超过共享接口容量。",
       "emergency_disabled": "Agent 的本地紧急停用标记已关闭策略执行。",
@@ -1450,10 +1513,15 @@
       "action": "动作",
       "direction": "方向",
       "bothDirections": "上传和下载",
+      "limitScope": "限速范围",
+      "internetLimitHelp": "仅限制经过此网关的互联网流量，不包含内网流量。",
+      "internetLimitUnsupported": "当前 Agent 不支持互联网范围的客户端限速，此策略无法应用。",
+      "clientTotalBackendWarning": "客户端总限速需要 Agent 的专用后端；后端未启用或网络路径未经验证时，策略会被拒绝。",
+      "clientTotalBackendUnsupported": "当前 Agent 未启用可用的客户端总限速后端，此策略将无法应用。",
       "downloadLimit": "下载速率上限",
       "uploadLimit": "上传速率上限",
       "mbpsHelp": "1 Mbps = 1,000,000 bps。留空表示该方向不限速。",
-      "clientTotalHelp": "每个所选客户端独立限速，其受管连接共享上传、下载额度。",
+      "clientTotalHelp": "每个所选客户端独立限速，其经过 Agent 可见路径的连接共享上传、下载额度；交换机直接转发的流量可能无法覆盖。",
       "allowHelp": "允许动作只跳过 NetQmon 的封禁，不会绕过上游防火墙或限速规则。",
       "schedule": "每周时段",
       "scheduleHelp": "时间按所选 IANA 时区解释。",

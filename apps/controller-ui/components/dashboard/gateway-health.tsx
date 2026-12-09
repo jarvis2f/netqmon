@@ -1,7 +1,7 @@
 "use client";
 
 import { AlertTriangle, CheckCircle2, RadioTower } from "lucide-react";
-import { useTranslations } from "next-intl";
+import { useTranslations } from "use-intl";
 import { StatusBadge } from "@/components/network/status-badge";
 import { Card } from "@/components/ui/card";
 import { SimpleTooltip } from "@/components/ui/tooltip";
