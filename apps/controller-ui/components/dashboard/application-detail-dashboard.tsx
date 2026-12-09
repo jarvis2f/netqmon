@@ -525,13 +525,13 @@ export function ApplicationDetailDashboard({
   ];
 
   const tableForTab = () => {
-    if (!data) return null;
     if (initialTab === "clients")
       return (
         <DataTable
           columns={clientColumns}
-          data={data.clients}
+          data={data?.clients ?? []}
           keyExtractor={(row) => row.id}
+          loading={loading}
           onRowClick={(row) => router.push(`/clients?id=${row.id}`)}
           emptyState={
             <EmptyState
@@ -543,34 +543,30 @@ export function ApplicationDetailDashboard({
         />
       );
     if (initialTab === "domains") {
+      const domains = data?.domains ?? [];
       const pageIndex = Math.min(
         domainsPage,
-        Math.max(
-          0,
-          Math.ceil(data.domains.length / DETAIL_RELATION_PAGE_SIZE) - 1,
-        ),
+        Math.max(0, Math.ceil(domains.length / DETAIL_RELATION_PAGE_SIZE) - 1),
       );
       const start = pageIndex * DETAIL_RELATION_PAGE_SIZE;
-      const end = Math.min(
-        start + DETAIL_RELATION_PAGE_SIZE,
-        data.domains.length,
-      );
+      const end = Math.min(start + DETAIL_RELATION_PAGE_SIZE, domains.length);
       return (
         <DataTable
           columns={domainColumns}
-          data={data.domains.slice(start, end)}
+          data={domains.slice(start, end)}
           keyExtractor={(row) => row.domain}
+          loading={loading}
           pagination={
-            data.domains.length > DETAIL_RELATION_PAGE_SIZE
+            !loading && domains.length > DETAIL_RELATION_PAGE_SIZE
               ? {
                   pageIndex,
                   pageSize: DETAIL_RELATION_PAGE_SIZE,
                   hasPrevious: pageIndex > 0,
-                  hasNext: end < data.domains.length,
+                  hasNext: end < domains.length,
                   onPreviousPage: () =>
                     setDomainsPage((current) => Math.max(0, current - 1)),
                   onNextPage: () => setDomainsPage((current) => current + 1),
-                  totalDisplay: `${start + 1}–${end} / ${data.domains.length}`,
+                  totalDisplay: `${start + 1}–${end} / ${domains.length}`,
                 }
               : undefined
           }
@@ -585,35 +581,37 @@ export function ApplicationDetailDashboard({
       );
     }
     if (initialTab === "destinations") {
+      const destinations = data?.destinations ?? [];
       const pageIndex = Math.min(
         destinationsPage,
         Math.max(
           0,
-          Math.ceil(data.destinations.length / DETAIL_RELATION_PAGE_SIZE) - 1,
+          Math.ceil(destinations.length / DETAIL_RELATION_PAGE_SIZE) - 1,
         ),
       );
       const start = pageIndex * DETAIL_RELATION_PAGE_SIZE;
       const end = Math.min(
         start + DETAIL_RELATION_PAGE_SIZE,
-        data.destinations.length,
+        destinations.length,
       );
       return (
         <DataTable
           columns={destinationColumns}
-          data={data.destinations.slice(start, end)}
+          data={destinations.slice(start, end)}
           keyExtractor={(row) => row.remote_ip}
+          loading={loading}
           pagination={
-            data.destinations.length > DETAIL_RELATION_PAGE_SIZE
+            !loading && destinations.length > DETAIL_RELATION_PAGE_SIZE
               ? {
                   pageIndex,
                   pageSize: DETAIL_RELATION_PAGE_SIZE,
                   hasPrevious: pageIndex > 0,
-                  hasNext: end < data.destinations.length,
+                  hasNext: end < destinations.length,
                   onPreviousPage: () =>
                     setDestinationsPage((current) => Math.max(0, current - 1)),
                   onNextPage: () =>
                     setDestinationsPage((current) => current + 1),
-                  totalDisplay: `${start + 1}–${end} / ${data.destinations.length}`,
+                  totalDisplay: `${start + 1}–${end} / ${destinations.length}`,
                 }
               : undefined
           }
@@ -631,8 +629,9 @@ export function ApplicationDetailDashboard({
       return (
         <DataTable
           columns={flowColumns}
-          data={data.flows}
+          data={data?.flows ?? []}
           keyExtractor={(row) => row.id}
+          loading={loading}
           onRowClick={setSelectedFlow}
           emptyState={
             <EmptyState
@@ -877,13 +876,6 @@ export function ApplicationDetailDashboard({
             </section>
           </div>
         </>
-      ) : loading ? (
-        <DataTable
-          columns={flowColumns}
-          data={[]}
-          keyExtractor={(row) => row.id}
-          loading
-        />
       ) : (
         tableForTab()
       )}

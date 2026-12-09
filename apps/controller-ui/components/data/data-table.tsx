@@ -123,7 +123,10 @@ export function DataTable<T>({
       )}
     >
       <div className="w-full overflow-x-auto">
-        <table className="w-full text-left border-collapse text-xs">
+        <table
+          className="w-full text-left border-collapse text-xs"
+          aria-busy={loading || undefined}
+        >
           <thead className="border-b border-border bg-surface-subtle/50 text-[11px] font-semibold text-foreground-muted uppercase tracking-wider">
             <tr className="h-9">
               {columns.map((col) => {

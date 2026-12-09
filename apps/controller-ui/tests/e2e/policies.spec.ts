@@ -32,6 +32,101 @@ test.describe("traffic policies", () => {
     await setCollectorScenario(request, "live");
   });
 
+  test("keeps policy inventory headers while loading", async ({ page }) => {
+    await openPolicies(page);
+    await createPolicy(page, "Loading policy");
+    await page.setViewportSize({ width: 390, height: 700 });
+
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let markPoliciesRequested!: () => void;
+    const policiesRequested = new Promise<void>((resolve) => {
+      markPoliciesRequested = resolve;
+    });
+    await page.route("**/api/policies?**", async (route) => {
+      markPoliciesRequested();
+      await pending;
+      await route.continue();
+    });
+
+    const table = page.getByRole("table");
+    const headers = table.getByRole("columnheader");
+    const labels = [
+      "Policy",
+      "Matches",
+      "Action",
+      "Schedule",
+      "Deployment",
+      "Priority",
+      "Updated",
+      "Actions",
+    ];
+    try {
+      await page.goto("/policies");
+      await policiesRequested;
+      await expect(table).toHaveAttribute("aria-busy", "true");
+      await expect(table.locator(".animate-pulse").first()).toBeVisible();
+      await expect(headers).toHaveText(labels);
+    } finally {
+      release();
+    }
+    await expect(
+      table.getByRole("row", { name: /Loading policy/ }),
+    ).toBeVisible();
+    await expect(table).not.toHaveAttribute("aria-busy", "true");
+    await expect(headers).toHaveText(labels);
+  });
+
+  test("recovers from gateway load errors into empty and populated states on retry", async ({
+    page,
+  }) => {
+    await openPolicies(page);
+    await createPolicy(page, "Retry recovery policy");
+
+    let gatewayAttempt = 0;
+    await page.route(
+      "**/api/policies/options?kind=gateways*",
+      async (route) => {
+        gatewayAttempt += 1;
+        if (gatewayAttempt === 1 || gatewayAttempt === 3) {
+          await route.fulfill({
+            status: 503,
+            contentType: "application/json",
+            body: JSON.stringify({
+              error: { message: "Gateway list unavailable" },
+            }),
+          });
+          return;
+        }
+        if (gatewayAttempt === 2) {
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({ data: { items: [] } }),
+          });
+          return;
+        }
+        await route.continue();
+      },
+    );
+
+    await page.goto("/policies");
+    await expect(page.getByText("Gateway list unavailable")).toBeVisible();
+    await page.getByRole("button", { name: "Retry" }).click();
+    await expect(page.getByText("Gateway list unavailable")).toHaveCount(0);
+    await expect(page.getByText("No registered gateway")).toBeVisible();
+
+    await page.reload();
+    await expect(page.getByText("Gateway list unavailable")).toBeVisible();
+    await page.getByRole("button", { name: "Retry" }).click();
+    await expect(page.getByText("Gateway list unavailable")).toHaveCount(0);
+    await expect(
+      page.getByRole("row", { name: /Retry recovery policy/ }),
+    ).toBeVisible();
+  });
+
   test("requires component confirmation for toggles, deletion and republishing", async ({
     page,
   }) => {

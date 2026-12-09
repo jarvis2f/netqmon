@@ -585,13 +585,13 @@ export function ClientDetailDashboard({
   ];
 
   const tabContent = () => {
-    if (!data) return null;
     if (initialTab === "applications")
       return (
         <DataTable
           columns={applicationColumns}
-          data={data.applications}
+          data={data?.applications ?? []}
           keyExtractor={(row) => row.application_id}
+          loading={loading}
           onRowClick={(row) =>
             router.push(
               `/applications?id=${encodeURIComponent(row.application_id)}`,
@@ -610,8 +610,9 @@ export function ClientDetailDashboard({
       return (
         <DataTable
           columns={domainColumns}
-          data={data.domains}
+          data={data?.domains ?? []}
           keyExtractor={(row) => row.domain}
+          loading={loading}
           emptyState={
             <EmptyState
               title={t("detail.empty.noDomains")}
@@ -625,8 +626,9 @@ export function ClientDetailDashboard({
       return (
         <DataTable
           columns={destinationColumns}
-          data={data.destinations}
+          data={data?.destinations ?? []}
           keyExtractor={(row) => row.remote_ip}
+          loading={loading}
           emptyState={
             <EmptyState
               title={t("detail.empty.noDestinations")}
@@ -640,8 +642,9 @@ export function ClientDetailDashboard({
       return (
         <DataTable
           columns={flowColumns}
-          data={data.flows}
+          data={data?.flows ?? []}
           keyExtractor={(row) => row.id}
+          loading={loading}
           onRowClick={setSelectedFlow}
           emptyState={
             <EmptyState
@@ -952,13 +955,6 @@ export function ClientDetailDashboard({
             </div>
           )}
         </>
-      ) : loading ? (
-        <DataTable
-          columns={flowColumns}
-          data={[]}
-          keyExtractor={(row) => row.id}
-          loading
-        />
       ) : (
         tabContent()
       )}

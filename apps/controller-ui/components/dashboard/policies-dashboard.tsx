@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -27,7 +28,7 @@ import { AppLayout } from "@/components/app-shell/app-layout";
 import { SidePanel } from "@/components/overlays/side-panel";
 import { EmptyState } from "@/components/states/empty-state";
 import { ErrorState } from "@/components/states/error-state";
-import { TableSkeleton } from "@/components/states/loading-state";
+import { SkeletonBox } from "@/components/states/loading-state";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -350,7 +351,9 @@ export function PoliciesDashboard({ username }: { username: string }) {
   const [deployment, setDeployment] = useState<PolicyDeployment | null>(null);
   const [policies, setPolicies] = useState<PolicyRecord[]>([]);
   const [loadingGateways, setLoadingGateways] = useState(true);
+  const [gatewaysReady, setGatewaysReady] = useState(false);
   const [loading, setLoading] = useState(false);
+  const gatewayRequestSeq = useRef(0);
   const [pageError, setPageError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [actionFilter, setActionFilter] = useState("all");
@@ -408,17 +411,33 @@ export function PoliciesDashboard({ username }: { username: string }) {
   };
 
   const loadGateways = useCallback(async () => {
+    const requestId = ++gatewayRequestSeq.current;
     setLoadingGateways(true);
+    setGatewaysReady(false);
+    setPageError(null);
     try {
       const result = await requestData<{ items: PolicyOption[] }>(
         "/api/policies/options?kind=gateways&page=1&page_size=100",
       );
+      if (requestId !== gatewayRequestSeq.current) return;
       setGatewayOptions(result.items);
-      setGatewayId((current) => current || result.items[0]?.id || "");
+      const nextGatewayId = result.items[0]?.id || "";
+      setGatewayId((current) =>
+        result.items.some((item) => item.id === current)
+          ? current
+          : nextGatewayId,
+      );
+      if (nextGatewayId) {
+        setLoading(true);
+      }
+      setGatewaysReady(true);
     } catch (error) {
+      if (requestId !== gatewayRequestSeq.current) return;
       setPageError(apiErrorText(error));
     } finally {
-      setLoadingGateways(false);
+      if (requestId === gatewayRequestSeq.current) {
+        setLoadingGateways(false);
+      }
     }
   }, []);
 
@@ -427,6 +446,7 @@ export function PoliciesDashboard({ username }: { username: string }) {
       setPolicies([]);
       setPageData(null);
       setDeployment(null);
+      setLoading(false);
       return;
     }
     setLoading(true);
@@ -477,10 +497,10 @@ export function PoliciesDashboard({ username }: { username: string }) {
   }, [loadGateways]);
 
   useEffect(() => {
-    if (loadingGateways) return;
+    if (loadingGateways || !gatewaysReady) return;
     const timer = window.setTimeout(() => void loadPolicies(), 0);
     return () => window.clearTimeout(timer);
-  }, [loadingGateways, loadPolicies]);
+  }, [loadingGateways, gatewaysReady, loadPolicies]);
 
   useEffect(() => {
     if (!gatewayId) return;
@@ -955,21 +975,16 @@ export function PoliciesDashboard({ username }: { username: string }) {
                 message={pageError}
                 onRetry={() => {
                   void loadGateways();
-                  void loadPolicies();
                 }}
               />
             </div>
-          ) : loading || loadingGateways ? (
-            <div className="p-5">
-              <TableSkeleton rows={5} cols={6} />
-            </div>
-          ) : !gatewayOptions.length ? (
+          ) : !(loading || loadingGateways) && !gatewayOptions.length ? (
             <EmptyState
               icon={SlidersHorizontal}
               title={t("noGatewayTitle")}
               description={t("noGatewayDescription")}
             />
-          ) : !policies.length ? (
+          ) : !(loading || loadingGateways) && !policies.length ? (
             <EmptyState
               icon={Check}
               title={t("emptyTitle")}
@@ -981,7 +996,7 @@ export function PoliciesDashboard({ username }: { username: string }) {
                 </Button>
               }
             />
-          ) : !filteredPolicies.length ? (
+          ) : !(loading || loadingGateways) && !filteredPolicies.length ? (
             <EmptyState
               icon={Search}
               title={t("noResultsTitle")}
@@ -990,7 +1005,10 @@ export function PoliciesDashboard({ username }: { username: string }) {
           ) : (
             <>
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[980px] text-left text-sm">
+                <table
+                  className="w-full min-w-[980px] text-left text-sm"
+                  aria-busy={loading || loadingGateways || undefined}
+                >
                   <thead className="bg-surface-subtle text-[11px] font-semibold uppercase tracking-[0.12em] text-foreground-muted">
                     <tr>
                       <th className="px-5 py-3">{t("columns.policy")}</th>
@@ -1006,164 +1024,203 @@ export function PoliciesDashboard({ username }: { username: string }) {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border/70">
-                    {visiblePolicies.map((record) => (
-                      <tr
-                        key={record.id}
-                        className="group transition-colors hover:bg-surface-hover/55"
-                      >
-                        <td className="max-w-[250px] px-5 py-4 align-top">
-                          <button
-                            type="button"
-                            onClick={() => void openDetail(record)}
-                            className="text-left focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
+                    {loading || loadingGateways
+                      ? Array.from({ length: 5 }).map((_, index) => (
+                          <tr key={index}>
+                            <td className="max-w-[250px] px-5 py-4 align-top">
+                              <SkeletonBox className="h-4 w-32" />
+                              <SkeletonBox className="mt-2 h-3 w-44" />
+                            </td>
+                            <td className="max-w-[260px] px-4 py-4 align-top">
+                              <SkeletonBox className="h-3.5 w-36" />
+                            </td>
+                            <td className="max-w-[190px] px-4 py-4 align-top">
+                              <SkeletonBox className="h-3.5 w-20" />
+                            </td>
+                            <td className="px-4 py-4 align-top">
+                              <SkeletonBox className="h-3.5 w-24" />
+                            </td>
+                            <td className="px-4 py-4 align-top">
+                              <SkeletonBox className="h-5 w-20 rounded-full" />
+                            </td>
+                            <td className="px-4 py-4 align-top">
+                              <SkeletonBox className="h-3.5 w-8" />
+                            </td>
+                            <td className="px-4 py-4 align-top">
+                              <SkeletonBox className="h-3.5 w-20" />
+                            </td>
+                            <td className="px-5 py-4 align-top">
+                              <SkeletonBox className="ml-auto h-3.5 w-24" />
+                            </td>
+                          </tr>
+                        ))
+                      : visiblePolicies.map((record) => (
+                          <tr
+                            key={record.id}
+                            className="group transition-colors hover:bg-surface-hover/55"
                           >
-                            <span className="block truncate font-semibold text-foreground group-hover:text-accent">
-                              {record.spec.name}
-                            </span>
-                            <span className="mt-1 block line-clamp-2 text-xs leading-5 text-foreground-muted">
-                              {record.spec.description || t("noDescription")}
-                            </span>
-                          </button>
-                        </td>
-                        <td className="max-w-[260px] px-4 py-4 align-top">
-                          <span
-                            className="line-clamp-2 text-xs leading-5 text-foreground-muted"
-                            title={selectorSummary(record.spec, t)}
-                          >
-                            {selectorSummary(record.spec, t)}
-                          </span>
-                        </td>
-                        <td className="max-w-[190px] px-4 py-4 align-top">
-                          <div className="space-y-1">
-                            <span className="inline-flex items-center gap-1.5 text-xs font-medium">
-                              <ActionMark action={record.spec.action.type} />
-                              {actionSummary(record.spec, t)}
-                            </span>
-                            {record.spec.action.type === "limit" &&
-                            record.execution_details?.clients.length ? (
-                              <p className="text-[10px] leading-4 text-foreground-muted">
-                                {t("detail.effectiveRates", {
-                                  count:
-                                    record.execution_details.clients.length,
-                                })}
-                              </p>
-                            ) : null}
-                          </div>
-                        </td>
-                        <td className="px-4 py-4 align-top text-xs text-foreground-muted">
-                          {record.spec.schedule
-                            ? `${record.spec.schedule.timezone} · ${record.spec.schedule.windows.length} ${t("windows")}`
-                            : t("permanent")}
-                        </td>
-                        <td className="px-4 py-4 align-top">
-                          <SimpleTooltip
-                            content={
-                              record.execution_message ||
-                              record.execution_reason_code ? (
-                                <p className="max-w-xs whitespace-normal text-left leading-4">
-                                  {policyReasonText(
-                                    record.execution_reason_code,
-                                    record.execution_message,
-                                    t,
+                            <td className="max-w-[250px] px-5 py-4 align-top">
+                              <button
+                                type="button"
+                                onClick={() => void openDetail(record)}
+                                className="text-left focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
+                              >
+                                <span className="block truncate font-semibold text-foreground group-hover:text-accent">
+                                  {record.spec.name}
+                                </span>
+                                <span className="mt-1 block line-clamp-2 text-xs leading-5 text-foreground-muted">
+                                  {record.spec.description ||
+                                    t("noDescription")}
+                                </span>
+                              </button>
+                            </td>
+                            <td className="max-w-[260px] px-4 py-4 align-top">
+                              <span
+                                className="line-clamp-2 text-xs leading-5 text-foreground-muted"
+                                title={selectorSummary(record.spec, t)}
+                              >
+                                {selectorSummary(record.spec, t)}
+                              </span>
+                            </td>
+                            <td className="max-w-[190px] px-4 py-4 align-top">
+                              <div className="space-y-1">
+                                <span className="inline-flex items-center gap-1.5 text-xs font-medium">
+                                  <ActionMark
+                                    action={record.spec.action.type}
+                                  />
+                                  {actionSummary(record.spec, t)}
+                                </span>
+                                {record.spec.action.type === "limit" &&
+                                record.execution_details?.clients.length ? (
+                                  <p className="text-[10px] leading-4 text-foreground-muted">
+                                    {t("detail.effectiveRates", {
+                                      count:
+                                        record.execution_details.clients.length,
+                                    })}
+                                  </p>
+                                ) : null}
+                              </div>
+                            </td>
+                            <td className="px-4 py-4 align-top text-xs text-foreground-muted">
+                              {record.spec.schedule
+                                ? `${record.spec.schedule.timezone} · ${record.spec.schedule.windows.length} ${t("windows")}`
+                                : t("permanent")}
+                            </td>
+                            <td className="px-4 py-4 align-top">
+                              <SimpleTooltip
+                                content={
+                                  record.execution_message ||
+                                  record.execution_reason_code ? (
+                                    <p className="max-w-xs whitespace-normal text-left leading-4">
+                                      {policyReasonText(
+                                        record.execution_reason_code,
+                                        record.execution_message,
+                                        t,
+                                      )}
+                                    </p>
+                                  ) : null
+                                }
+                              >
+                                <span
+                                  tabIndex={
+                                    record.execution_message ||
+                                    record.execution_reason_code
+                                      ? 0
+                                      : undefined
+                                  }
+                                  className={cn(
+                                    "inline-flex whitespace-nowrap rounded-full border px-2.5 py-1 text-[11px] font-semibold focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring",
+                                    statusClass(record.execution_status),
                                   )}
-                                </p>
-                              ) : null
-                            }
-                          >
-                            <span
-                              tabIndex={
-                                record.execution_message ||
-                                record.execution_reason_code
-                                  ? 0
-                                  : undefined
-                              }
-                              className={cn(
-                                "inline-flex whitespace-nowrap rounded-full border px-2.5 py-1 text-[11px] font-semibold focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring",
-                                statusClass(record.execution_status),
-                              )}
-                            >
-                              {record.spec.enabled
-                                ? t(`execution.${record.execution_status}`)
-                                : t("disabled")}
-                            </span>
-                          </SimpleTooltip>
-                        </td>
-                        <td className="px-4 py-4 align-top font-mono text-xs tabular-nums text-foreground-muted">
-                          {record.spec.priority}
-                        </td>
-                        <td className="whitespace-nowrap px-4 py-4 align-top text-xs text-foreground-muted">
-                          {new Date(record.updated_at_ms).toLocaleDateString()}
-                        </td>
-                        <td className="px-5 py-4 align-top">
-                          <div className="flex justify-end gap-1.5">
-                            <button
-                              type="button"
-                              className="rounded-md px-2 py-1.5 text-xs font-medium text-foreground-muted hover:bg-surface-hover hover:text-foreground"
-                              onClick={() => setEditor({ record })}
-                            >
-                              {t("edit")}
-                            </button>
-                            <button
-                              type="button"
-                              className="rounded-md px-2 py-1.5 text-xs font-medium text-foreground-muted hover:bg-surface-hover hover:text-foreground"
-                              onClick={() =>
-                                setConfirmation({ kind: "toggle", record })
-                              }
-                            >
-                              {record.spec.enabled ? t("disable") : t("enable")}
-                            </button>
-                            <button
-                              type="button"
-                              className="rounded-md px-2 py-1.5 text-xs font-medium text-danger hover:bg-danger-soft"
-                              onClick={() =>
-                                setConfirmation({ kind: "delete", record })
-                              }
-                            >
-                              {t("delete")}
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                                >
+                                  {record.spec.enabled
+                                    ? t(`execution.${record.execution_status}`)
+                                    : t("disabled")}
+                                </span>
+                              </SimpleTooltip>
+                            </td>
+                            <td className="px-4 py-4 align-top font-mono text-xs tabular-nums text-foreground-muted">
+                              {record.spec.priority}
+                            </td>
+                            <td className="whitespace-nowrap px-4 py-4 align-top text-xs text-foreground-muted">
+                              {new Date(
+                                record.updated_at_ms,
+                              ).toLocaleDateString()}
+                            </td>
+                            <td className="px-5 py-4 align-top">
+                              <div className="flex justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  className="rounded-md px-2 py-1.5 text-xs font-medium text-foreground-muted hover:bg-surface-hover hover:text-foreground"
+                                  onClick={() => setEditor({ record })}
+                                >
+                                  {t("edit")}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="rounded-md px-2 py-1.5 text-xs font-medium text-foreground-muted hover:bg-surface-hover hover:text-foreground"
+                                  onClick={() =>
+                                    setConfirmation({ kind: "toggle", record })
+                                  }
+                                >
+                                  {record.spec.enabled
+                                    ? t("disable")
+                                    : t("enable")}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="rounded-md px-2 py-1.5 text-xs font-medium text-danger hover:bg-danger-soft"
+                                  onClick={() =>
+                                    setConfirmation({ kind: "delete", record })
+                                  }
+                                >
+                                  {t("delete")}
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
                   </tbody>
                 </table>
               </div>
-              <div className="flex flex-col gap-3 border-t border-border px-5 py-3 text-xs text-foreground-muted sm:flex-row sm:items-center sm:justify-between">
-                <span>
-                  {t("pagination", {
-                    from: (page - 1) * PAGE_SIZE + 1,
-                    to: Math.min(page * PAGE_SIZE, filteredPolicies.length),
-                    total: filteredPolicies.length,
-                  })}
-                </span>
-                <div className="flex items-center justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPage((current) => Math.max(1, current - 1))
-                    }
-                    disabled={page <= 1}
-                    className="inline-flex h-8 items-center gap-1 rounded-md border border-border px-2.5 disabled:opacity-40"
-                  >
-                    <ChevronLeft className="size-3.5" />
-                    {common("pagination.previous")}
-                  </button>
-                  <span className="min-w-16 text-center tabular-nums">
-                    {page} / {pageCount}
+              {!(loading || loadingGateways) && (
+                <div className="flex flex-col gap-3 border-t border-border px-5 py-3 text-xs text-foreground-muted sm:flex-row sm:items-center sm:justify-between">
+                  <span>
+                    {t("pagination", {
+                      from: (page - 1) * PAGE_SIZE + 1,
+                      to: Math.min(page * PAGE_SIZE, filteredPolicies.length),
+                      total: filteredPolicies.length,
+                    })}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPage((current) => Math.min(pageCount, current + 1))
-                    }
-                    disabled={page >= pageCount}
-                    className="inline-flex h-8 items-center gap-1 rounded-md border border-border px-2.5 disabled:opacity-40"
-                  >
-                    {common("pagination.next")}
-                    <ChevronRight className="size-3.5" />
-                  </button>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPage((current) => Math.max(1, current - 1))
+                      }
+                      disabled={page <= 1}
+                      className="inline-flex h-8 items-center gap-1 rounded-md border border-border px-2.5 disabled:opacity-40"
+                    >
+                      <ChevronLeft className="size-3.5" />
+                      {common("pagination.previous")}
+                    </button>
+                    <span className="min-w-16 text-center tabular-nums">
+                      {page} / {pageCount}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPage((current) => Math.min(pageCount, current + 1))
+                      }
+                      disabled={page >= pageCount}
+                      className="inline-flex h-8 items-center gap-1 rounded-md border border-border px-2.5 disabled:opacity-40"
+                    >
+                      {common("pagination.next")}
+                      <ChevronRight className="size-3.5" />
+                    </button>
+                  </div>
                 </div>
-              </div>
+              )}
             </>
           )}
         </section>
