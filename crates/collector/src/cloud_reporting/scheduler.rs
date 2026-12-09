@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -9,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use super::client::{self, SendOutcome, build_payload};
-use super::snapshot::{self, RecognitionAggregate};
+use super::snapshot::{self, MAX_REPORTED_ITEMS, RecognitionAggregate};
 use super::state::RecognitionReportingState;
 use crate::CollectorState;
 use crate::query_api::store::StoreQueries;
@@ -333,7 +334,8 @@ impl ReportingCoordinator {
                 value.last_error = None;
                 value.last_window_end = window_end_ms(window);
                 value.pending_report_id = None;
-                value.record_reported(&filtered.domains, &filtered.ndpi, after);
+                let (reported_domains, reported_ndpi) = uploaded_items(&filtered);
+                value.record_reported(&reported_domains, &reported_ndpi, after);
                 self.attempts.store(0, Ordering::Relaxed);
                 self.retry_after_ms.store(0, Ordering::Relaxed);
                 tracing::info!(
@@ -518,6 +520,21 @@ fn window_end_ms(window: TimeWindow) -> u64 {
     u64::try_from(window.to_ms.max(0)).unwrap_or(0)
 }
 
+/// Return the domains and applications that the payload actually uploads.
+/// Only this subset may enter the seven-day automatic deduplication.
+fn uploaded_items(
+    aggregate: &RecognitionAggregate,
+) -> (BTreeMap<String, u64>, BTreeMap<String, u64>) {
+    (
+        snapshot::top_n(&aggregate.domains, MAX_REPORTED_ITEMS)
+            .into_iter()
+            .collect(),
+        snapshot::top_n(&aggregate.ndpi, MAX_REPORTED_ITEMS)
+            .into_iter()
+            .collect(),
+    )
+}
+
 pub(crate) fn install(state: &CollectorState) -> Result<Arc<ReportingCoordinator>, String> {
     let mut installed = state
         .reporting
@@ -697,6 +714,25 @@ mod tests {
             ReportScan::from_aggregate(&items),
             ReportScan::Items
         ));
+    }
+
+    #[test]
+    fn only_uploaded_top_items_are_recorded_as_reported() {
+        let mut aggregate = RecognitionAggregate::default();
+        for index in 0..25_u64 {
+            aggregate
+                .domains
+                .insert(format!("d{index:02}.example.com"), index + 1);
+            aggregate.ndpi.insert(format!("app-{index:02}"), index + 1);
+        }
+        let (domains, ndpi) = uploaded_items(&aggregate);
+        assert_eq!(domains.len(), MAX_REPORTED_ITEMS);
+        assert_eq!(ndpi.len(), MAX_REPORTED_ITEMS);
+        assert!(domains.contains_key("d24.example.com"));
+        assert!(domains.contains_key("d05.example.com"));
+        assert!(!domains.contains_key("d04.example.com"));
+        assert!(ndpi.contains_key("app-24"));
+        assert!(!ndpi.contains_key("app-00"));
     }
 
     #[test]

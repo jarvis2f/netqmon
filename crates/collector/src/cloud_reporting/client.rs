@@ -1,4 +1,4 @@
-use super::snapshot::{RecognitionAggregate, top_n};
+use super::snapshot::{MAX_REPORTED_ITEMS, RecognitionAggregate, top_n};
 use netqmon_storage::query::TimeWindow;
 use serde::Serialize;
 
@@ -63,11 +63,11 @@ pub(crate) fn build_payload(
             flows: aggregate.total_flows,
             unmatched_flows: aggregate.unmatched_flows,
         },
-        domains: top_n(&aggregate.domains, 20)
+        domains: top_n(&aggregate.domains, MAX_REPORTED_ITEMS)
             .into_iter()
             .map(|(domain, flows)| Domain { domain, flows })
             .collect(),
-        ndpi_applications: top_n(&aggregate.ndpi, 20)
+        ndpi_applications: top_n(&aggregate.ndpi, MAX_REPORTED_ITEMS)
             .into_iter()
             .map(|(application, flows)| Application { application, flows })
             .collect(),

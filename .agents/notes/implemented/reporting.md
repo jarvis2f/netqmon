@@ -50,5 +50,5 @@ expired budget over an evicted window, aggregate classification and the empty
 completion transition. ClickHouse reporting has no reliable totals, coverage or
 deadline signal; its empty result is treated as terminal and needs separate
 coverage signalling. Cloud files a report under the UTC date of the exclusive
-`window_end`, and the collector records every filtered key as reported although
-only the top 20 are uploaded; both remain outstanding.
+`window_end`; that is tracked separately. Deduplication records only the top
+items actually uploaded, so an item outside the upload cap is not suppressed.
