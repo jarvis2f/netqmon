@@ -40,14 +40,33 @@ pub(crate) fn initialize(state: &CollectorState) -> Result<(), String> {
     {
         return Ok(());
     }
-    for (index, (name, action, applications, scope, enabled)) in [
-        ("Guest device bandwidth cap", "limit", vec![], "agent", true),
+    for (index, (name, action, applications, scope, enabled, download_bps, upload_bps)) in [
+        (
+            "Guest device bandwidth cap",
+            "limit",
+            vec![],
+            "agent",
+            true,
+            Some(20_000_000_u64),
+            Some(5_000_000_u64),
+        ),
         (
             "Block YouTube on study device",
             "block",
             vec!["youtube"],
             "internet",
             true,
+            None,
+            None,
+        ),
+        (
+            "Limit Steam game downloads",
+            "limit",
+            vec!["steam"],
+            "internet",
+            true,
+            Some(15_000_000_u64),
+            Some(2_000_000_u64),
         ),
         (
             "Allow development tools",
@@ -55,6 +74,8 @@ pub(crate) fn initialize(state: &CollectorState) -> Result<(), String> {
             vec!["github"],
             "internet",
             true,
+            None,
+            None,
         ),
         (
             "Pause guest internet access",
@@ -62,6 +83,8 @@ pub(crate) fn initialize(state: &CollectorState) -> Result<(), String> {
             vec![],
             "internet",
             false,
+            None,
+            None,
         ),
     ]
     .into_iter()
@@ -82,8 +105,8 @@ pub(crate) fn initialize(state: &CollectorState) -> Result<(), String> {
             "network": {"scope": scope, "direction": "both"},
             "action": {
                 "type": action,
-                "download_bps": if action == "limit" { Some(20_000_000) } else { None },
-                "upload_bps": if action == "limit" { Some(5_000_000) } else { None }
+                "download_bps": download_bps,
+                "upload_bps": upload_bps
             },
             "schedule": null
         }))

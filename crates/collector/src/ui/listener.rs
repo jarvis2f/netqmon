@@ -13,6 +13,7 @@ use tower_http::services::{ServeDir, ServeFile};
 pub(crate) use super::routes_releases::Release;
 pub(crate) use super::routes_releases::ReleaseCache;
 use crate::CollectorState;
+use crate::demo::DemoComparisonSummary;
 
 pub(crate) fn router(
     dist_dir: impl AsRef<Path>,
@@ -28,14 +29,50 @@ pub(crate) fn router(
     } else {
         None
     };
-    router_with_releases(dist_dir, collector, secret, internal, releases)
+    router_inner(dist_dir, collector, secret, internal, None, None, releases)
 }
 
+pub(crate) fn router_for_demo(
+    dist_dir: impl AsRef<Path>,
+    pro_collector: CollectorState,
+    secret: Arc<str>,
+    pro_internal: Router,
+    community_internal: Router,
+    comparison: DemoComparisonSummary,
+) -> Router {
+    let releases = Some(Arc::new(ReleaseCache::new(
+        || Box::pin(async { Ok(Vec::new()) }),
+        std::time::Instant::now,
+    )));
+    router_inner(
+        dist_dir,
+        pro_collector,
+        secret,
+        pro_internal,
+        Some(community_internal),
+        Some(comparison),
+        releases,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn router_with_releases(
     dist_dir: impl AsRef<Path>,
     collector: CollectorState,
     secret: Arc<str>,
     internal: Router,
+    releases: Option<Arc<ReleaseCache>>,
+) -> Router {
+    router_inner(dist_dir, collector, secret, internal, None, None, releases)
+}
+
+fn router_inner(
+    dist_dir: impl AsRef<Path>,
+    collector: CollectorState,
+    secret: Arc<str>,
+    internal: Router,
+    community_internal: Option<Router>,
+    demo_comparison: Option<DemoComparisonSummary>,
     releases: Option<Arc<ReleaseCache>>,
 ) -> Router {
     let dir = dist_dir.as_ref().to_path_buf();
@@ -49,12 +86,17 @@ pub(crate) fn router_with_releases(
         .merge(super::routes_auth::router(
             collector.clone(),
             secret.clone(),
+            demo_comparison,
         ))
         .merge(match releases {
-            Some(cache) => {
-                super::routes_api::router_with_releases(collector, secret, internal, Some(cache))
-            }
-            None => super::routes_api::router(collector, secret, internal),
+            Some(cache) => super::routes_api::router_with_releases(
+                collector,
+                secret,
+                internal,
+                community_internal,
+                Some(cache),
+            ),
+            None => super::routes_api::router(collector, secret, internal, community_internal),
         })
 }
 

@@ -9,9 +9,10 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use netqmon_classifier_client::EntityKind;
+use serde::Serialize;
 use serde_json::json;
 use tokio::sync::broadcast;
 
@@ -24,8 +25,74 @@ use crate::realtime::{
 use crate::{CollectorState, unix_time_ms};
 use seed::{
     DEMO_AGENT_VERSION, DEMO_APPS, DEMO_DEVICES, DEMO_KERNEL_VERSION, DEMO_OPENWRT_VERSION,
-    find_demo_app,
+    effective_app_for_edition, find_demo_app,
 };
+
+pub(crate) const DEMO_EDITION_COOKIE: &str = "netqmon_demo_edition";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DemoEdition {
+    Community,
+    #[default]
+    Pro,
+}
+
+impl DemoEdition {
+    pub(crate) fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "community" | "free" => Some(Self::Community),
+            "pro" => Some(Self::Pro),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Community => "community",
+            Self::Pro => "pro",
+        }
+    }
+}
+
+/// Resolves the requested Demo edition from the `X-Netqmon-Demo-Edition` header
+/// or `netqmon_demo_edition` cookie, defaulting to `Pro`.
+pub(crate) fn resolve_demo_edition(headers: &HeaderMap) -> DemoEdition {
+    if let Some(raw) = headers
+        .get("x-netqmon-demo-edition")
+        .and_then(|v| v.to_str().ok())
+        && let Some(edition) = DemoEdition::from_str_opt(raw)
+    {
+        return edition;
+    }
+    for cookie_header in headers.get_all(header::COOKIE) {
+        let Ok(raw) = cookie_header.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            let Some((name, value)) = pair.trim().split_once('=') else {
+                continue;
+            };
+            if name == DEMO_EDITION_COOKIE
+                && let Some(edition) = DemoEdition::from_str_opt(value)
+            {
+                return edition;
+            }
+        }
+    }
+    DemoEdition::Pro
+}
+
+/// Real measured 24h comparison metrics between the Demo's Pro and Community editions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct DemoComparisonSummary {
+    pub(crate) pro_recognized_pct: u8,
+    pub(crate) community_recognized_pct: u8,
+    pub(crate) pro_app_count: usize,
+    pub(crate) community_app_count: usize,
+    pub(crate) pro_detailed_devices: usize,
+    pub(crate) community_detailed_devices: usize,
+    pub(crate) total_devices: usize,
+}
 
 const DEMO_TICK_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_HISTORY_POINTS: usize = 900;
@@ -163,11 +230,16 @@ pub(crate) struct DemoRealtimeProvider {
 }
 
 impl DemoRealtimeProvider {
+    #[cfg(test)]
     pub(crate) fn start(state: &CollectorState) -> Arc<Self> {
+        Self::start_for_edition(state, DemoEdition::Pro)
+    }
+
+    pub(crate) fn start_for_edition(state: &CollectorState, edition: DemoEdition) -> Arc<Self> {
         let (sender, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (initial_snapshot, gateway_meta, clients, apps, base_up, base_down, flows) = {
             let inner = state.lock();
-            Self::build_baseline(inner.storage.connection())
+            Self::build_baseline(inner.storage.connection(), edition)
         };
 
         let current_snapshot = Arc::new(RwLock::new(Arc::new(initial_snapshot)));
@@ -326,6 +398,7 @@ impl DemoRealtimeProvider {
 
     fn build_baseline(
         conn: &rusqlite::Connection,
+        edition: DemoEdition,
     ) -> (
         RealtimeSnapshot,
         DemoGatewayMeta,
@@ -364,20 +437,25 @@ impl DemoRealtimeProvider {
 
         let clients = Self::load_clients_from_sqlite(conn);
 
-        let raw_apps: Vec<(&str, f64)> = DEMO_APPS
-            .iter()
-            .map(|app| {
-                let avg = (app.bytes_per_min.0 + app.bytes_per_min.1) as f64 * 0.5;
-                (app.app_id, avg)
-            })
-            .collect();
-        let app_sum: f64 = raw_apps.iter().map(|(_, w)| *w).sum::<f64>().max(1.0);
-        let apps: Vec<DemoAppProfile> = raw_apps
+        let mut aggregated_apps: HashMap<String, f64> = HashMap::new();
+        for app in DEMO_APPS {
+            let avg = (app.bytes_per_min.0 + app.bytes_per_min.1) as f64 * 0.5;
+            let (eff_app, _, _, eff_proto) = effective_app_for_edition(app, edition);
+            let key = crate::query_api::effective_application_id(eff_app, eff_proto)
+                .0
+                .into_owned();
+            *aggregated_apps.entry(key).or_insert(0.0) += avg;
+        }
+        let app_sum: f64 = aggregated_apps.values().sum::<f64>().max(1.0);
+        let apps: Vec<DemoAppProfile> = aggregated_apps
             .into_iter()
-            .map(|(id, w)| DemoAppProfile {
-                id: id.to_owned(),
-                weight: w / app_sum,
-                seed: hash_str(id),
+            .map(|(id, w)| {
+                let seed = hash_str(&id);
+                DemoAppProfile {
+                    id,
+                    weight: w / app_sum,
+                    seed,
+                }
             })
             .collect();
 
@@ -388,6 +466,10 @@ impl DemoRealtimeProvider {
                 let Some(app) = find_demo_app(app_id) else {
                     continue;
                 };
+                let (eff_app, eff_cat, _, eff_proto) = effective_app_for_edition(app, edition);
+                let display_app = crate::query_api::effective_application_id(eff_app, eff_proto)
+                    .0
+                    .into_owned();
                 let remote_ip = app.remote_ips[idx % app.remote_ips.len()].to_string();
                 let domain = app.domains[slot % app.domains.len()].to_owned();
                 let scope_str: &'static str = match app.scope {
@@ -412,10 +494,10 @@ impl DemoRealtimeProvider {
                     remote_port: app.remote_port,
                     protocol: app.protocol,
                     lifecycle: "active",
-                    application: app.app_id.to_owned(),
-                    category: app.category_id.to_owned(),
+                    application: display_app,
+                    category: eff_cat.to_owned(),
                     domain: Some(domain),
-                    confidence: 0.97,
+                    confidence: if eff_app == "unknown" { 0.0 } else { 0.97 },
                     upload_bytes: 180_000 + (idx as u64) * 95_000,
                     download_bytes: 1_850_000 + (idx as u64) * 620_000,
                     packets: 2_100 + (idx as u64) * 480,
@@ -1217,7 +1299,7 @@ mod tests {
         std::fs::write(dist_dir.join("index.html"), "<!doctype html><html></html>").unwrap();
 
         let sqlite = netqmon_storage::SqliteStorage::open_control_plane(&db_path).unwrap();
-        let mut state = CollectorState::with_geo_provider(
+        let mut pro_state = CollectorState::with_geo_provider(
             "demo-token",
             netqmon_storage::Storage::sqlite(sqlite),
             crate::classifier::ClassifierHandle::for_demo(),
@@ -1234,13 +1316,44 @@ mod tests {
         .with_traffic_store(&traffic_dir)
         .unwrap();
 
+        let comm_db_path = root.join("demo-community.db");
+        let comm_traffic_dir = root.join("traffic-community");
+        let comm_sqlite =
+            netqmon_storage::SqliteStorage::open_control_plane(&comm_db_path).unwrap();
+        let mut comm_state = CollectorState::with_geo_provider(
+            "demo-token",
+            netqmon_storage::Storage::sqlite(comm_sqlite),
+            crate::classifier::ClassifierHandle::for_demo(),
+            Arc::new(geo::DemoGeoProvider::new()),
+            dir.path().join("geo"),
+            crate::device_identification::DeviceIdentifier::load(std::path::Path::new(
+                "/disabled/mac.json",
+            )),
+            crate::icons::IconCacheConfig::default(),
+            Arc::new(crate::policy::PolicyService::open_in_memory().unwrap()),
+            false,
+        )
+        .unwrap()
+        .with_traffic_store(&comm_traffic_dir)
+        .unwrap();
+
         let now = unix_time_ms();
-        let next_seq = seed::seed_demo_storage(&state, now).expect("seed demo storage");
+        let next_seq =
+            seed::seed_demo_storage(&pro_state, now, DemoEdition::Pro).expect("seed pro");
         assert!(next_seq > 10);
+        let _ = seed::seed_demo_storage(&comm_state, now, DemoEdition::Community)
+            .expect("seed community");
+
+        let comparison = seed::compute_comparison_summary(&pro_state, &comm_state, now);
+        assert!(
+            comparison.pro_recognized_pct > comparison.community_recognized_pct + 20,
+            "expected clear Pro vs Community recognition gap, got {comparison:?}"
+        );
+        assert!(comparison.pro_app_count > comparison.community_app_count);
 
         // Verify sensitive tables are empty and 12 devices exist.
         {
-            let inner = state.lock();
+            let inner = pro_state.lock();
             let conn = inner.storage.connection();
             for table in ["users", "auth_sessions", "settings"] {
                 let count: i64 = conn
@@ -1254,21 +1367,41 @@ mod tests {
             assert_eq!(device_count, DEMO_DEVICES.len() as i64);
         }
 
-        // Verify live 1-minute incremental ingestion + retention sweep works.
-        seed::ingest_demo_minute(&state, next_seq, now + 60_000, true).expect("ingest demo minute");
+        // Verify live 1-minute incremental ingestion + retention sweep works for both editions.
+        seed::ingest_demo_minute(&pro_state, next_seq, now + 60_000, true, DemoEdition::Pro)
+            .expect("ingest pro minute");
+        seed::ingest_demo_minute(
+            &comm_state,
+            next_seq,
+            now + 60_000,
+            true,
+            DemoEdition::Community,
+        )
+        .expect("ingest community minute");
 
-        state.demo_provider = Some(DemoRealtimeProvider::start(&state));
-        policies::initialize(&state).expect("initialize demo policies");
+        pro_state.demo_provider = Some(DemoRealtimeProvider::start_for_edition(
+            &pro_state,
+            DemoEdition::Pro,
+        ));
+        comm_state.demo_provider = Some(DemoRealtimeProvider::start_for_edition(
+            &comm_state,
+            DemoEdition::Community,
+        ));
+        policies::initialize(&pro_state).expect("initialize pro demo policies");
+        policies::initialize(&comm_state).expect("initialize community demo policies");
 
-        let internal = crate::http_ingest::internal_router(state.clone());
-        let app = crate::ui::listener::router(
+        let pro_internal = crate::http_ingest::internal_router(pro_state.clone());
+        let comm_internal = crate::http_ingest::internal_router(comm_state);
+        let app = crate::ui::listener::router_for_demo(
             &dist_dir,
-            state.clone(),
+            pro_state.clone(),
             Arc::from("0".repeat(64)),
-            internal,
+            pro_internal,
+            comm_internal,
+            comparison,
         );
 
-        // 1. /api/auth/me works anonymously and reports demo_mode: true
+        // 1. /api/auth/me works anonymously and reports demo_mode: true, default edition "pro"
         let resp = app
             .clone()
             .oneshot(Request::get("/api/auth/me").body(Body::empty()).unwrap())
@@ -1278,19 +1411,83 @@ mod tests {
         let me: serde_json::Value =
             serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
         assert_eq!(me["demo_mode"], json!(true));
+        assert_eq!(me["demo_edition"], json!("pro"));
         assert_eq!(me["user"]["username"], json!("Demo"));
+        assert!(me["demo_comparison"]["pro_recognized_pct"].is_number());
 
-        // 2. /api/overview returns online gateway and non-zero traffic
+        // 1b. Cookie switches /api/auth/me and /api/overview cleanly to community edition
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/auth/me")
+                    .header(header::COOKIE, "netqmon_demo_edition=community")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let me_comm: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(me_comm["demo_edition"], json!("community"));
+
+        // 2. /api/overview returns identical 24h bytes across Pro and Community,
+        //    while Pro recognizes more applications.
         let resp = app
             .clone()
             .oneshot(Request::get("/api/overview").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let overview: serde_json::Value =
+        let overview_pro: serde_json::Value =
             serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
-        assert_eq!(overview["data"]["gateway_status"], json!("online"));
-        assert_eq!(overview["data"]["device_count"], json!(DEMO_DEVICES.len()));
+        assert_eq!(overview_pro["data"]["gateway_status"], json!("online"));
+        assert_eq!(
+            overview_pro["data"]["device_count"],
+            json!(DEMO_DEVICES.len())
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/overview")
+                    .header(header::COOKIE, "netqmon_demo_edition=community")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let overview_comm: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(
+            overview_pro["data"]["last_24_hours"],
+            overview_comm["data"]["last_24_hours"]
+        );
+        assert!(
+            overview_pro["data"]["application_count"].as_i64().unwrap()
+                > overview_comm["data"]["application_count"].as_i64().unwrap()
+        );
+
+        // 2b. Community edition triggers real unknown_ratio_high warning in /api/insights
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/insights")
+                    .header(header::COOKIE, "netqmon_demo_edition=community")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let insights_comm: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let comm_items = insights_comm["data"].as_array().unwrap();
+        assert!(
+            comm_items.iter().any(|item| {
+                item["code"] == "classification.unknown_ratio_high" && item["severity"] == "warning"
+            }),
+            "community edition should trigger unknown_ratio_high warning: {comm_items:?}"
+        );
 
         // 3. /api/destinations returns offline GeoIP coordinates
         let dest_uri = format!(
@@ -1383,7 +1580,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let pol: serde_json::Value =
             serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
-        assert_eq!(pol["data"]["total"], json!(4));
+        assert_eq!(pol["data"]["total"], json!(5));
         assert_eq!(pol["data"]["capabilities"]["status"], json!("demo"));
         assert_eq!(
             pol["data"]["capabilities"]["client_total_limit"],

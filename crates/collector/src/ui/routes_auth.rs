@@ -15,15 +15,21 @@ use super::auth::{
 };
 use super::session::{self, SessionPayload};
 use crate::auth::{self, Credentials, IssuedSession};
+use crate::demo::{DemoComparisonSummary, resolve_demo_edition};
 use crate::{CollectorState, unix_time_ms};
 
 #[derive(Clone)]
 struct AuthState {
     collector: CollectorState,
     secret: Arc<str>,
+    demo_comparison: Option<DemoComparisonSummary>,
 }
 
-pub(super) fn router(collector: CollectorState, secret: Arc<str>) -> Router {
+pub(super) fn router(
+    collector: CollectorState,
+    secret: Arc<str>,
+    demo_comparison: Option<DemoComparisonSummary>,
+) -> Router {
     Router::new()
         .route("/api/auth/login", post(login))
         .route("/api/auth/setup", post(setup))
@@ -31,7 +37,11 @@ pub(super) fn router(collector: CollectorState, secret: Arc<str>) -> Router {
         .route_layer(middleware::from_fn(check_origin))
         .route("/api/auth/status", get(status))
         .route("/api/auth/me", get(me))
-        .with_state(AuthState { collector, secret })
+        .with_state(AuthState {
+            collector,
+            secret,
+            demo_comparison,
+        })
 }
 
 async fn check_origin(request: Request, next: Next) -> Response {
@@ -45,11 +55,16 @@ async fn check_origin(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-async fn status(State(state): State<AuthState>) -> Response {
+async fn status(State(state): State<AuthState>, headers: HeaderMap) -> Response {
     if state.collector.is_demo() {
+        let edition = resolve_demo_edition(&headers);
         return Json(json!({
             "schema_version": 1,
-            "data": { "setup_required": false, "demo_mode": true }
+            "data": {
+                "setup_required": false,
+                "demo_mode": true,
+                "demo_edition": edition.as_str(),
+            }
         }))
         .into_response();
     }
@@ -135,11 +150,14 @@ pub(crate) fn verify_session(
 
 async fn me(State(state): State<AuthState>, headers: HeaderMap) -> Response {
     if state.collector.is_demo() {
+        let edition = resolve_demo_edition(&headers);
         return (
             [(header::CACHE_CONTROL, "no-store")],
             Json(json!({
                 "user": { "id": "demo", "username": "Demo" },
-                "demo_mode": true
+                "demo_mode": true,
+                "demo_edition": edition.as_str(),
+                "demo_comparison": state.demo_comparison,
             })),
         )
             .into_response();

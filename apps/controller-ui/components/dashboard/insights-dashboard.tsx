@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
+import { DemoComparisonBanner } from "@/components/demo/demo-comparison-banner";
 import { PropertyRow, SidePanel } from "@/components/overlays/side-panel";
 import { EmptyState } from "@/components/states/empty-state";
 import { ErrorState } from "@/components/states/error-state";
@@ -377,6 +378,7 @@ export function InsightsDashboard({ username }: { username: string }) {
         </button>
       }
     >
+      <DemoComparisonBanner context="insights" className="mb-3" />
       <section
         className="overflow-hidden rounded-md border border-border bg-surface"
         aria-label="Insight summary"

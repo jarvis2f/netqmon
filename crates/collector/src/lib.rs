@@ -481,39 +481,77 @@ async fn run_demo_from_env() -> Result<(), Box<dyn Error>> {
         .map_or_else(|| default_traffic_data_dir(&database_path), PathBuf::from);
     let _ = TrafficDirectory::validate(&traffic_dir, Some(&database_path))?;
 
+    let mut community_db_os = database_path.as_os_str().to_os_string();
+    community_db_os.push(".community");
+    let community_database_path = PathBuf::from(community_db_os);
+    let mut community_traffic_os = traffic_dir.as_os_str().to_os_string();
+    community_traffic_os.push("-community");
+    let community_traffic_dir = PathBuf::from(community_traffic_os);
+    let _ = TrafficDirectory::validate(&community_traffic_dir, Some(&community_database_path))?;
+
     // Always start Demo Mode with fresh runtime files so no prior state leaks or goes stale.
     reset_demo_runtime_files(&database_path, &traffic_dir)?;
-    let sqlite = open_sqlite_for_collector(&database_path)?;
-    let storage = Storage::sqlite(sqlite);
+    reset_demo_runtime_files(&community_database_path, &community_traffic_dir)?;
 
     let geo_directory = env::var_os("NETQMON_COLLECTOR_GEO_DIR")
         .filter(|value| !value.is_empty())
         .map_or_else(|| default_geo_directory(&database_path), PathBuf::from);
     let geo_provider: Arc<dyn GeoProvider> = Arc::new(demo::geo::DemoGeoProvider::new());
-    let device_identifier = DeviceIdentifier::load(Path::new("/disabled/mac-prefixes.json"));
-    let classifier = ClassifierHandle::for_demo();
     let icon_cache_config = IconCacheConfig::from_env();
 
-    let mut state = CollectorState::with_geo_provider(
-        "demo-token",
-        storage,
-        classifier,
-        geo_provider,
-        geo_directory,
-        device_identifier,
-        icon_cache_config,
-        Arc::new(PolicyService::open_in_memory().map_err(ConfigError)?),
-        false,
-    )
-    .map_err(|err| ConfigError(format!("failed to initialize demo collector state: {err}")))?
-    .with_traffic_store(&traffic_dir)?;
+    let build_edition_state = |db_path: &Path,
+                               t_dir: &Path|
+     -> Result<CollectorState, Box<dyn Error>> {
+        let sqlite = open_sqlite_for_collector(db_path)?;
+        let state = CollectorState::with_geo_provider(
+            "demo-token",
+            Storage::sqlite(sqlite),
+            ClassifierHandle::for_demo(),
+            Arc::clone(&geo_provider),
+            geo_directory.clone(),
+            DeviceIdentifier::load(Path::new("/disabled/mac-prefixes.json")),
+            icon_cache_config,
+            Arc::new(PolicyService::open_in_memory().map_err(ConfigError)?),
+            false,
+        )
+        .map_err(|err| ConfigError(format!("failed to initialize demo collector state: {err}")))?
+        .with_traffic_store(t_dir)?;
+        Ok(state)
+    };
 
-    let next_sequence =
-        demo::seed::seed_demo_storage(&state, unix_time_ms()).map_err(ConfigError)?;
-    let demo_provider = demo::DemoRealtimeProvider::start(&state);
-    state.demo_provider = Some(demo_provider);
-    demo::policies::initialize(&state).map_err(ConfigError)?;
-    demo::seed::spawn_demo_ingestion_task(state.clone(), next_sequence);
+    let mut pro_state = build_edition_state(&database_path, &traffic_dir)?;
+    let mut community_state =
+        build_edition_state(&community_database_path, &community_traffic_dir)?;
+
+    let seed_now = unix_time_ms();
+    let next_sequence = demo::seed::seed_demo_storage(&pro_state, seed_now, demo::DemoEdition::Pro)
+        .map_err(ConfigError)?;
+    let _ = demo::seed::seed_demo_storage(&community_state, seed_now, demo::DemoEdition::Community)
+        .map_err(ConfigError)?;
+    let comparison = demo::seed::compute_comparison_summary(&pro_state, &community_state, seed_now);
+    tracing::info!(
+        pro_recognized_pct = comparison.pro_recognized_pct,
+        community_recognized_pct = comparison.community_recognized_pct,
+        pro_apps = comparison.pro_app_count,
+        community_apps = comparison.community_app_count,
+        "Demo Pro vs Community comparison metrics ready"
+    );
+
+    pro_state.demo_provider = Some(demo::DemoRealtimeProvider::start_for_edition(
+        &pro_state,
+        demo::DemoEdition::Pro,
+    ));
+    community_state.demo_provider = Some(demo::DemoRealtimeProvider::start_for_edition(
+        &community_state,
+        demo::DemoEdition::Community,
+    ));
+    demo::policies::initialize(&pro_state).map_err(ConfigError)?;
+    demo::policies::initialize(&community_state).map_err(ConfigError)?;
+    demo::seed::spawn_demo_dual_ingestion_task(
+        pro_state.clone(),
+        community_state.clone(),
+        next_sequence,
+    );
 
     let internal_listener = TcpListener::bind(internal_addr).await?;
     let ui_listener = match ui_addr {
@@ -557,13 +595,21 @@ async fn run_demo_from_env() -> Result<(), Box<dyn Error>> {
             .unwrap_or_else(|| random_hex(32).unwrap_or_else(|_| "0".repeat(64))),
     );
     let serving = async {
-        let internal_app = internal_router(state.clone());
-        let internal = axum::serve(internal_listener, internal_app.clone())
+        let pro_internal = internal_router(pro_state.clone());
+        let community_internal = internal_router(community_state);
+        let internal = axum::serve(internal_listener, pro_internal.clone())
             .with_graceful_shutdown(shutdown.clone());
         if let Some(listener) = ui_listener {
             let ui = axum::serve(
                 listener,
-                ui::listener::router(&ui_dist_dir, state, demo_secret, internal_app),
+                ui::listener::router_for_demo(
+                    &ui_dist_dir,
+                    pro_state,
+                    demo_secret,
+                    pro_internal,
+                    community_internal,
+                    comparison,
+                ),
             )
             .with_graceful_shutdown(shutdown.clone());
             tokio::try_join!(internal, ui).map(|_| ())

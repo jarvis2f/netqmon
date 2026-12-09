@@ -16,6 +16,7 @@ import { useTranslations } from "use-intl";
 import { useTheme } from "@/components/theme-provider";
 import { StatusBadge } from "@/components/network/status-badge";
 import { LanguageSwitcher } from "@/components/app-shell/language-switcher";
+import { DemoEditionControls } from "@/components/demo/demo-edition-controls";
 import { useRuntimeMode } from "@/components/runtime-mode-provider";
 
 interface HeaderProps {
@@ -96,6 +97,7 @@ export function Header({
       </div>
 
       <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+        <DemoEditionControls />
         <div
           className="hidden md:flex items-center gap-1.5 px-2 py-1 rounded-md border border-border bg-surface-subtle text-xs text-foreground-secondary"
           title={t("header.gatewayStatus", {

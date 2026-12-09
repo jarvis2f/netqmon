@@ -146,3 +146,56 @@ test("demo renders 7-day synthetic traffic, clients without write controls, and 
     page.getByRole("button", { name: "Bulk edit names" }),
   ).toHaveCount(0);
 });
+
+test("demo supports Community vs Pro live edition switcher, Insights warning contrast, and upgrade modal", async ({
+  page,
+  request,
+}) => {
+  await page.goto("/netqmon");
+  await expect(page.getByTestId("demo-comparison-banner")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Pro", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+
+  // Open upgrade modal and verify pricing tiers + localized netqmon.com UTM link
+  await page.getByRole("button", { name: "Upgrade to Pro" }).first().click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByText("$29.99")).toBeVisible();
+  const pricingLink = dialog.getByRole("link", {
+    name: "View Pricing & Upgrade",
+  });
+  await expect(pricingLink).toHaveAttribute(
+    "href",
+    /https:\/\/netqmon\.com\/.*utm_source=demo.*#pricing/,
+  );
+  await dialog.getByRole("button", { name: "Close dialog" }).click();
+
+  // Switch to Community edition and verify URL/cookie routing updates real API data
+  await page.getByRole("button", { name: "Community", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Community", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+
+  const proOverview = await (await request.get("/api/overview")).json();
+  const commOverview = await (
+    await request.get("/api/overview", {
+      headers: { cookie: "netqmon_demo_edition=community" },
+    })
+  ).json();
+  expect(proOverview.data.last_24_hours).toEqual(
+    commOverview.data.last_24_hours,
+  );
+  expect(proOverview.data.application_count).toBeGreaterThan(
+    commOverview.data.application_count,
+  );
+
+  // Verify URL ?edition=pro restores Pro edition automatically
+  await page.goto("/policies?edition=pro");
+  await expect(
+    page.getByRole("button", { name: "Pro", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await expect(
+    page.getByRole("row").filter({ hasText: "Limit Steam game downloads" }),
+  ).toBeVisible();
+});

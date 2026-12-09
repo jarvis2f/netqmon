@@ -1135,7 +1135,7 @@ async fn demo_policies_are_readable_without_claiming_agent_execution() {
     assert_eq!(response.status(), StatusCode::OK);
     let body: serde_json::Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 100_000).await.unwrap()).unwrap();
-    assert_eq!(body["data"]["total"], 4);
+    assert_eq!(body["data"]["total"], 5);
     assert_eq!(body["data"]["capabilities"]["status"], "demo");
     let id = body["data"]["items"][0]["id"].as_str().unwrap();
     let response = app

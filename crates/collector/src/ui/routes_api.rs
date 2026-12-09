@@ -16,6 +16,25 @@ use super::routes_auth::{unauthorized, verify_session};
 use super::routes_releases::{self, ReleaseCache};
 use super::session::SessionPayload;
 use crate::CollectorState;
+use crate::demo::{DemoEdition, resolve_demo_edition};
+
+#[derive(Clone)]
+pub(super) struct ApiRouterState {
+    pub(super) internal: Router,
+    pub(super) community_internal: Option<Router>,
+}
+
+impl ApiRouterState {
+    pub(super) fn select_internal(&self, is_demo: bool, headers: &axum::http::HeaderMap) -> Router {
+        if is_demo
+            && resolve_demo_edition(headers) == DemoEdition::Community
+            && let Some(community) = &self.community_internal
+        {
+            return community.clone();
+        }
+        self.internal.clone()
+    }
+}
 
 const RESOURCES: [&str; 15] = [
     "overview",
@@ -35,20 +54,29 @@ const RESOURCES: [&str; 15] = [
     "policies",
 ];
 
-pub(super) fn router(collector: CollectorState, secret: Arc<str>, internal: Router) -> Router {
-    router_with_releases(collector, secret, internal, None)
+pub(super) fn router(
+    collector: CollectorState,
+    secret: Arc<str>,
+    internal: Router,
+    community_internal: Option<Router>,
+) -> Router {
+    router_with_releases(collector, secret, internal, community_internal, None)
 }
 
 pub(crate) fn router_with_releases(
     collector: CollectorState,
     secret: Arc<str>,
     internal: Router,
+    community_internal: Option<Router>,
     releases: Option<Arc<ReleaseCache>>,
 ) -> Router {
     Router::new()
         .route("/api/{*path}", any(dispatch))
         .route("/api/realtime", get(super::routes_realtime::realtime))
-        .with_state(internal)
+        .with_state(ApiRouterState {
+            internal,
+            community_internal,
+        })
         .merge(releases.map_or_else(routes_releases::router, routes_releases::router_with))
         .route_layer(middleware::from_fn_with_state(
             (collector, secret),
@@ -57,7 +85,7 @@ pub(crate) fn router_with_releases(
 }
 
 #[derive(Clone, Copy)]
-struct DemoModeFlag(bool);
+pub(super) struct DemoModeFlag(pub(super) bool);
 
 async fn require_session(
     State((collector, secret)): State<(CollectorState, Arc<str>)>,
@@ -128,11 +156,12 @@ fn api_error(status: StatusCode, error: &str) -> Response {
 }
 
 async fn dispatch(
-    State(internal): State<Router>,
+    State(api_state): State<ApiRouterState>,
     Extension(session): Extension<SessionPayload>,
     Extension(DemoModeFlag(is_demo)): Extension<DemoModeFlag>,
     request: Request,
 ) -> Response {
+    let internal = api_state.select_internal(is_demo, request.headers());
     let Some((mut path, policy)) = validated_path(request.uri().path()) else {
         return unknown_resource();
     };

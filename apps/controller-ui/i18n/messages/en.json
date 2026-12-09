@@ -82,6 +82,89 @@
     },
     "demoBadge": "Demo",
     "demoEnvironment": "Demo Environment",
+    "demoEdition": {
+      "switcherAria": "Switch Demo rule edition",
+      "community": "Community",
+      "pro": "Pro",
+      "upgradeCta": "Upgrade to Pro",
+      "viewProPlans": "Compare & Upgrade",
+      "compareCommunity": "Compare Community",
+      "switchToPro": "Switch to Pro",
+      "dismissBanner": "Dismiss comparison banner",
+      "banner": {
+        "overview": {
+          "proTitle": "Previewing Pro Rules ({proPct}% traffic recognized · {proApps} apps)",
+          "proDesc": "Community edition includes all monitoring & policy features free ({commPct}% recognized, {commApps} apps on this traffic). Switch to Community to compare side by side.",
+          "communityTitle": "Community Rules view ({commPct}% recognized · ~{unrecPct}% falls back to protocol/unknown)",
+          "communityDesc": "All monitoring & policy features are free in Community. Switch to Pro Rules to see how 3,800+ rules identify {proApps} apps ({proPct}% coverage) and detailed device models."
+        },
+        "applications": {
+          "proTitle": "Pro Rules identify {proApps} applications ({proPct}% of traffic)",
+          "proDesc": "Includes AI, gaming, regional streaming, IoT, cloud backup, and VPN tunnel services. Switch to Community to see which flows fall back to TLS/QUIC or Unknown.",
+          "communityTitle": "Community Rules identify {commApps} core apps ({unrecPct}% traffic unidentified)",
+          "communityDesc": "Services like Steam, OpenAI, Bilibili, WeChat, Tailscale, and Synology fall back to generic protocol or Unknown without Pro Rules. Switch to Pro to reveal them."
+        },
+        "insights": {
+          "proTitle": "Pro Rules keep unknown traffic near zero ({proPct}% recognized)",
+          "proDesc": "Switch to Community view to see how lower rule coverage triggers an Unknown Traffic Ratio warning on the exact same gateway traffic.",
+          "communityTitle": "Unknown traffic warning triggered under Community Rules ({unrecPct}% unrecognized)",
+          "communityDesc": "Pro Rules expand coverage to 3,800+ weekly-updated signatures, resolving this unknown traffic warning automatically. Switch to Pro to compare."
+        },
+        "policies": {
+          "proTitle": "Policy engine is 100% free in Community — Pro expands app-level matching",
+          "proDesc": "Pro Rules recognize apps like Steam, OpenAI, and Bilibili so app-level limits and blocks match accurately. Try Preview Decision and compare with Community.",
+          "communityTitle": "Community includes the full policy engine — Pro improves app rule hit rate",
+          "communityDesc": "When an app is only seen as TLS/Unknown in Community (e.g. Steam downloads), app-specific rules cannot match it. Switch to Pro to test the difference in Preview Decision."
+        }
+      },
+      "policyPreview": {
+        "title": "Compare Pro vs Community policy matching",
+        "proHint": "In Pro Rules view, Steam downloads are recognized as \"steam\" (confidence 0.97) and match \"Limit Steam game downloads\".",
+        "communityHint": "In Community Rules view, Steam traffic is unidentified (\"unknown\"), so app-level rules like \"Limit Steam game downloads\" will not match.",
+        "fillProSample": "Fill Steam sample (Pro: steam)",
+        "fillCommunitySample": "Fill Steam sample (Community: unknown)"
+      },
+      "modal": {
+        "badge": "NetQMon Pro Rules",
+        "title": "Same open-source engine. Deeper recognition coverage.",
+        "honestPromise": "Every monitoring dashboard, storage engine, and traffic policy control is 100% free in Community. Pro adds a larger, weekly-updated rule dataset delivered via NetQMon Cloud.",
+        "liveMetricsHeading": "Measured on this live 7-day Demo dataset",
+        "metrics": {
+          "coverage": "Traffic Recognized",
+          "applications": "Identified Apps",
+          "devices": "Detailed Device Models"
+        },
+        "highlights": {
+          "rules": "3,800+ rules (vs 2,600+ Community rules)",
+          "devices": "Precise hardware model & OS fingerprinting",
+          "policies": "Higher hit rate for application-level blocks & limits",
+          "updates": "Weekly signature sync via NetQMon Cloud"
+        },
+        "plans": {
+          "monthly": {
+            "title": "Pro Monthly",
+            "period": "/ month",
+            "note": "Flexible monthly billing, cancel anytime."
+          },
+          "annual": {
+            "title": "Pro Annual",
+            "period": "/ year",
+            "badge": "Save 37%",
+            "note": "Best value for continuous weekly rule updates."
+          },
+          "lifetime": {
+            "title": "Pro Lifetime",
+            "period": "one-time",
+            "badge": "No subscription",
+            "note": "Permanent license + 1 year of rule updates included."
+          }
+        },
+        "selectPlan": "Choose on netqmon.com",
+        "primaryCta": "View Pricing & Upgrade",
+        "trustNote": "3-day refund guarantee · Secure checkout via Creem (Card, Apple Pay, Google Pay)",
+        "close": "Close dialog"
+      }
+    },
     "theme": {
       "switchTheme": "Current theme: {theme}. Click to switch theme.",
       "themeTitle": "Theme: {theme} (Click to cycle)"

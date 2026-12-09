@@ -6,12 +6,15 @@ use netqmon_protocol::v1::{
     DeviceObservation, Direction, DnsObservation, DnsRecordType, FlowDelta, FlowLifecycle,
     FlowScope, NatType, PathType, TelemetryBatch,
 };
+use netqmon_storage::query::{
+    Dimension, QueryEngine, QueryLimits, QueryPlan, RollupProjection, TimeWindow,
+};
 use netqmon_storage::{
     DeviceEvidenceUpdate, DeviceIdentityUpdate, FlowAttribution, RetentionPolicy, Storage,
 };
 use sha2::{Digest, Sha256};
 
-use super::{hash_str, hash64, smooth_noise};
+use super::{DemoComparisonSummary, DemoEdition, hash_str, hash64, smooth_noise};
 use crate::{CollectorState, unix_time_ms};
 
 pub(crate) const DEMO_GATEWAY_ID: &str = "demo-gateway";
@@ -29,6 +32,16 @@ const DEMO_SEED_BASE: u64 = 0x2026_0921_CAFE_BABEu64;
 const DEMO_INGEST_INTERVAL: Duration = Duration::from_secs(60);
 const DEMO_RETENTION_EVERY_TICKS: u64 = 30;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommunityFallback {
+    /// Recognized in both Community and Pro rule datasets.
+    Recognized,
+    /// Falls back to transport/L7 protocol only (e.g. `protocol:tls`) in Community.
+    ProtocolOnly,
+    /// Unidentified (`application=unknown, protocol=unknown`) in Community; recognized in Pro.
+    Unknown,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct DemoDeviceSpec {
     pub display_name: &'static str,
@@ -40,6 +53,7 @@ pub(crate) struct DemoDeviceSpec {
     pub device_type_override: Option<&'static str>,
     pub os_family: &'static str,
     pub model: &'static str,
+    pub pro_only_fingerprint: bool,
     pub traffic_weight: f64,
     pub upload_bias: f64,
     pub active_start_hour: u32,
@@ -52,6 +66,7 @@ pub(crate) struct DemoAppSpec {
     pub app_id: &'static str,
     pub category_id: &'static str,
     pub organization_id: &'static str,
+    pub community_fallback: CommunityFallback,
     pub protocol: u32,
     pub protocol_id: &'static str,
     pub scope: FlowScope,
@@ -79,6 +94,7 @@ pub(crate) const DEMO_DEVICES: &[DemoDeviceSpec] = &[
         device_type_override: None,
         os_family: "macOS",
         model: "MacBookPro18,1",
+        pro_only_fingerprint: false,
         traffic_weight: 2.3,
         upload_bias: 1.4,
         active_start_hour: 8,
@@ -105,6 +121,7 @@ pub(crate) const DEMO_DEVICES: &[DemoDeviceSpec] = &[
         device_type_override: None,
         os_family: "iOS",
         model: "iPhone16,1",
+        pro_only_fingerprint: false,
         traffic_weight: 1.4,
         upload_bias: 0.9,
         active_start_hour: 7,
@@ -130,6 +147,7 @@ pub(crate) const DEMO_DEVICES: &[DemoDeviceSpec] = &[
         device_type_override: None,
         os_family: "Linux",
         model: "ThinkPad X1 Carbon Gen 11",
+        pro_only_fingerprint: false,
         traffic_weight: 1.8,
         upload_bias: 1.3,
         active_start_hour: 9,
@@ -154,6 +172,7 @@ pub(crate) const DEMO_DEVICES: &[DemoDeviceSpec] = &[
         device_type_override: None,
         os_family: "iPadOS",
         model: "iPad14,8",
+        pro_only_fingerprint: false,
         traffic_weight: 1.1,
         upload_bias: 0.5,
         active_start_hour: 10,
@@ -170,6 +189,7 @@ pub(crate) const DEMO_DEVICES: &[DemoDeviceSpec] = &[
         device_type_override: None,
         os_family: "Linux",
         model: "NUC 13 Pro",
+        pro_only_fingerprint: false,
         traffic_weight: 1.7,
         upload_bias: 2.2,
         active_start_hour: 0,
@@ -193,6 +213,7 @@ pub(crate) const DEMO_DEVICES: &[DemoDeviceSpec] = &[
         device_type_override: None,
         os_family: "DSM",
         model: "DS923+",
+        pro_only_fingerprint: true,
         traffic_weight: 1.6,
         upload_bias: 3.1,
         active_start_hour: 0,
@@ -209,6 +230,7 @@ pub(crate) const DEMO_DEVICES: &[DemoDeviceSpec] = &[
         device_type_override: None,
         os_family: "Orbis OS",
         model: "CFI-2000",
+        pro_only_fingerprint: true,
         traffic_weight: 1.9,
         upload_bias: 0.4,
         active_start_hour: 18,
@@ -225,6 +247,7 @@ pub(crate) const DEMO_DEVICES: &[DemoDeviceSpec] = &[
         device_type_override: None,
         os_family: "Horizon OS",
         model: "Switch OLED",
+        pro_only_fingerprint: true,
         traffic_weight: 0.8,
         upload_bias: 0.3,
         active_start_hour: 16,
@@ -241,6 +264,7 @@ pub(crate) const DEMO_DEVICES: &[DemoDeviceSpec] = &[
         device_type_override: None,
         os_family: "tvOS",
         model: "AppleTV14,1",
+        pro_only_fingerprint: false,
         traffic_weight: 2.6,
         upload_bias: 0.25,
         active_start_hour: 18,
@@ -257,6 +281,7 @@ pub(crate) const DEMO_DEVICES: &[DemoDeviceSpec] = &[
         device_type_override: None,
         os_family: "audioOS",
         model: "AudioAccessory5,1",
+        pro_only_fingerprint: true,
         traffic_weight: 0.45,
         upload_bias: 0.35,
         active_start_hour: 7,
@@ -273,6 +298,7 @@ pub(crate) const DEMO_DEVICES: &[DemoDeviceSpec] = &[
         device_type_override: None,
         os_family: "Embedded Linux",
         model: "Camera Hub G3",
+        pro_only_fingerprint: true,
         traffic_weight: 0.65,
         upload_bias: 2.6,
         active_start_hour: 0,
@@ -289,6 +315,7 @@ pub(crate) const DEMO_DEVICES: &[DemoDeviceSpec] = &[
         device_type_override: Some("gaming_console"),
         os_family: "SteamOS",
         model: "Steam Deck OLED",
+        pro_only_fingerprint: true,
         traffic_weight: 1.5,
         upload_bias: 0.45,
         active_start_hour: 12,
@@ -302,6 +329,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "youtube",
         category_id: "streaming",
         organization_id: "google",
+        community_fallback: CommunityFallback::Recognized,
         protocol: 17,
         protocol_id: "quic",
         scope: FlowScope::Internet,
@@ -324,6 +352,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "netflix",
         category_id: "streaming",
         organization_id: "netflix",
+        community_fallback: CommunityFallback::Recognized,
         protocol: 6,
         protocol_id: "tls",
         scope: FlowScope::Internet,
@@ -346,6 +375,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "bilibili",
         category_id: "streaming",
         organization_id: "bilibili",
+        community_fallback: CommunityFallback::Unknown,
         protocol: 6,
         protocol_id: "tls",
         scope: FlowScope::Internet,
@@ -368,6 +398,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "github",
         category_id: "development",
         organization_id: "github",
+        community_fallback: CommunityFallback::Recognized,
         protocol: 6,
         protocol_id: "tls",
         scope: FlowScope::Internet,
@@ -390,6 +421,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "openai",
         category_id: "ai",
         organization_id: "openai",
+        community_fallback: CommunityFallback::Unknown,
         protocol: 6,
         protocol_id: "tls",
         scope: FlowScope::Internet,
@@ -409,6 +441,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "steam",
         category_id: "gaming",
         organization_id: "valve",
+        community_fallback: CommunityFallback::Unknown,
         protocol: 6,
         protocol_id: "tls",
         scope: FlowScope::Internet,
@@ -431,6 +464,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "playstation-network",
         category_id: "gaming",
         organization_id: "sony",
+        community_fallback: CommunityFallback::Unknown,
         protocol: 17,
         protocol_id: "udp",
         scope: FlowScope::Internet,
@@ -450,6 +484,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "nintendo-eshop",
         category_id: "gaming",
         organization_id: "nintendo",
+        community_fallback: CommunityFallback::ProtocolOnly,
         protocol: 6,
         protocol_id: "tls",
         scope: FlowScope::Internet,
@@ -469,6 +504,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "spotify",
         category_id: "music",
         organization_id: "spotify",
+        community_fallback: CommunityFallback::Recognized,
         protocol: 6,
         protocol_id: "tls",
         scope: FlowScope::Internet,
@@ -488,6 +524,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "apple-music",
         category_id: "music",
         organization_id: "apple",
+        community_fallback: CommunityFallback::ProtocolOnly,
         protocol: 6,
         protocol_id: "tls",
         scope: FlowScope::Internet,
@@ -507,6 +544,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "icloud",
         category_id: "cloud_storage",
         organization_id: "apple",
+        community_fallback: CommunityFallback::ProtocolOnly,
         protocol: 6,
         protocol_id: "tls",
         scope: FlowScope::Internet,
@@ -526,6 +564,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "slack",
         category_id: "communication",
         organization_id: "salesforce",
+        community_fallback: CommunityFallback::Recognized,
         protocol: 6,
         protocol_id: "tls",
         scope: FlowScope::Internet,
@@ -545,6 +584,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "discord",
         category_id: "communication",
         organization_id: "discord",
+        community_fallback: CommunityFallback::Recognized,
         protocol: 17,
         protocol_id: "quic",
         scope: FlowScope::Internet,
@@ -564,6 +604,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "wechat",
         category_id: "communication",
         organization_id: "tencent",
+        community_fallback: CommunityFallback::Unknown,
         protocol: 6,
         protocol_id: "tls",
         scope: FlowScope::Internet,
@@ -583,6 +624,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "telegram",
         category_id: "communication",
         organization_id: "telegram",
+        community_fallback: CommunityFallback::Unknown,
         protocol: 6,
         protocol_id: "mtproto",
         scope: FlowScope::Internet,
@@ -602,6 +644,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "docker-hub",
         category_id: "development",
         organization_id: "docker",
+        community_fallback: CommunityFallback::ProtocolOnly,
         protocol: 6,
         protocol_id: "tls",
         scope: FlowScope::Internet,
@@ -621,6 +664,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "zoom",
         category_id: "communication",
         organization_id: "zoom",
+        community_fallback: CommunityFallback::ProtocolOnly,
         protocol: 17,
         protocol_id: "rtp",
         scope: FlowScope::Internet,
@@ -640,6 +684,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "microsoft-365",
         category_id: "productivity",
         organization_id: "microsoft",
+        community_fallback: CommunityFallback::ProtocolOnly,
         protocol: 6,
         protocol_id: "tls",
         scope: FlowScope::Internet,
@@ -659,6 +704,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "twitch",
         category_id: "streaming",
         organization_id: "amazon",
+        community_fallback: CommunityFallback::Recognized,
         protocol: 6,
         protocol_id: "tls",
         scope: FlowScope::Internet,
@@ -678,6 +724,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "cloudflare-backup",
         category_id: "cloud_storage",
         organization_id: "cloudflare",
+        community_fallback: CommunityFallback::Unknown,
         protocol: 6,
         protocol_id: "tls",
         scope: FlowScope::Internet,
@@ -697,6 +744,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "aqara-cloud",
         category_id: "iot",
         organization_id: "lumi",
+        community_fallback: CommunityFallback::Unknown,
         protocol: 6,
         protocol_id: "tls",
         scope: FlowScope::Internet,
@@ -716,6 +764,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "cloudflare-dns",
         category_id: "infrastructure",
         organization_id: "cloudflare",
+        community_fallback: CommunityFallback::Recognized,
         protocol: 17,
         protocol_id: "dns",
         scope: FlowScope::Internet,
@@ -735,6 +784,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "google-dns",
         category_id: "infrastructure",
         organization_id: "google",
+        community_fallback: CommunityFallback::Recognized,
         protocol: 17,
         protocol_id: "dns",
         scope: FlowScope::Internet,
@@ -754,6 +804,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "bittorrent",
         category_id: "p2p",
         organization_id: "unknown",
+        community_fallback: CommunityFallback::Recognized,
         protocol: 17,
         protocol_id: "bittorrent",
         scope: FlowScope::Internet,
@@ -777,6 +828,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "nas-smb",
         category_id: "file_sharing",
         organization_id: "synology",
+        community_fallback: CommunityFallback::Recognized,
         protocol: 6,
         protocol_id: "smb",
         scope: FlowScope::Internal,
@@ -796,6 +848,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "synology-dsm",
         category_id: "infrastructure",
         organization_id: "synology",
+        community_fallback: CommunityFallback::ProtocolOnly,
         protocol: 6,
         protocol_id: "tls",
         scope: FlowScope::Internal,
@@ -815,6 +868,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "ssh-lan",
         category_id: "development",
         organization_id: "unknown",
+        community_fallback: CommunityFallback::Recognized,
         protocol: 6,
         protocol_id: "ssh",
         scope: FlowScope::Internal,
@@ -835,6 +889,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "wireguard",
         category_id: "vpn",
         organization_id: "unknown",
+        community_fallback: CommunityFallback::Unknown,
         protocol: 17,
         protocol_id: "wireguard",
         scope: FlowScope::Tunnel,
@@ -854,6 +909,7 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
         app_id: "tailscale",
         category_id: "vpn",
         organization_id: "tailscale",
+        community_fallback: CommunityFallback::Unknown,
         protocol: 17,
         protocol_id: "wireguard",
         scope: FlowScope::Tunnel,
@@ -873,6 +929,26 @@ pub(crate) const DEMO_APPS: &[DemoAppSpec] = &[
 
 pub(crate) fn find_demo_app(app_id: &str) -> Option<&'static DemoAppSpec> {
     DEMO_APPS.iter().find(|app| app.app_id == app_id)
+}
+
+pub(crate) fn effective_app_for_edition(
+    app: &DemoAppSpec,
+    edition: DemoEdition,
+) -> (&'static str, &'static str, &'static str, &'static str) {
+    match (edition, app.community_fallback) {
+        (DemoEdition::Pro, _) | (DemoEdition::Community, CommunityFallback::Recognized) => (
+            app.app_id,
+            app.category_id,
+            app.organization_id,
+            app.protocol_id,
+        ),
+        (DemoEdition::Community, CommunityFallback::ProtocolOnly) => {
+            ("unknown", "unknown", "unknown", app.protocol_id)
+        }
+        (DemoEdition::Community, CommunityFallback::Unknown) => {
+            ("unknown", "unknown", "unknown", "unknown")
+        }
+    }
 }
 
 fn demo_gateway_token_hash() -> [u8; 32] {
@@ -911,10 +987,44 @@ fn build_device_observations(observed_at: u64) -> Vec<DeviceObservation> {
         .collect()
 }
 
-fn build_device_identities(observed_at: u64) -> Vec<DeviceIdentityUpdate> {
+fn build_device_identities(observed_at: u64, edition: DemoEdition) -> Vec<DeviceIdentityUpdate> {
     DEMO_DEVICES
         .iter()
         .map(|dev| {
+            if edition == DemoEdition::Community && dev.pro_only_fingerprint {
+                let evidence = vec![DeviceEvidenceUpdate {
+                    source: "oui".to_owned(),
+                    field: "vendor".to_owned(),
+                    value: dev.vendor.to_owned(),
+                    confidence: 0.72,
+                    observed_at,
+                    metadata_json: "{}".to_owned(),
+                }];
+                let evidence_json = serde_json::to_string(&vec![serde_json::json!({
+                    "source": "oui",
+                    "field": "vendor",
+                    "value": dev.vendor,
+                    "confidence": 0.72,
+                })])
+                .unwrap_or_else(|_| "[]".to_owned());
+
+                return DeviceIdentityUpdate {
+                    mac: dev.mac.to_vec(),
+                    vendor: Some(dev.vendor.to_owned()),
+                    device_type: Some("unknown".to_owned()),
+                    os_family: None,
+                    model: None,
+                    confidence: Some("low".to_owned()),
+                    vendor_confidence: 0.72,
+                    device_type_confidence: 0.0,
+                    os_confidence: 0.0,
+                    model_confidence: 0.0,
+                    private_mac: false,
+                    evidence_json,
+                    evidence,
+                };
+            }
+
             let evidence = vec![
                 DeviceEvidenceUpdate {
                     source: "dhcp".to_owned(),
@@ -991,11 +1101,13 @@ fn build_device_identities(observed_at: u64) -> Vec<DeviceIdentityUpdate> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn generate_slice_flows(
     ts_ms: u64,
     span_minutes: u64,
     is_recent_active: bool,
     now_ms: u64,
+    edition: DemoEdition,
     flows_out: &mut Vec<FlowDelta>,
     attributions_out: &mut Vec<FlowAttribution>,
     dns_out: &mut Vec<DnsObservation>,
@@ -1100,23 +1212,43 @@ fn generate_slice_flows(
                 policy_flow_id: format!("demo-{dev_idx}-{app_pos}-{session_epoch}"),
             });
 
+            let (eff_app, eff_cat, eff_org, eff_proto) = effective_app_for_edition(app, edition);
+            let app_recognized = eff_app != "unknown";
+            let proto_recognized = eff_proto != "unknown";
+
             attributions_out.push(FlowAttribution {
                 domain: Some(domain.to_owned()),
-                organization_id: app.organization_id.to_owned(),
-                application_id: app.app_id.to_owned(),
-                category_id: app.category_id.to_owned(),
-                traffic_role: app.traffic_role.to_owned(),
-                protocol_id: app.protocol_id.to_owned(),
-                organization_confidence: if app.organization_id == "unknown" {
-                    0.0
+                organization_id: eff_org.to_owned(),
+                application_id: eff_app.to_owned(),
+                category_id: eff_cat.to_owned(),
+                traffic_role: if app_recognized {
+                    app.traffic_role.to_owned()
                 } else {
-                    0.96
+                    "unknown".to_owned()
                 },
-                application_confidence: 0.97,
-                protocol_confidence: 0.98,
-                confidence: 0.97,
-                reason: app.reason.to_owned(),
-                evidence_json: format!(r#"[{{"type":"{}","value":"{}"}}]"#, app.reason, domain),
+                protocol_id: eff_proto.to_owned(),
+                organization_confidence: if eff_org == "unknown" { 0.0 } else { 0.96 },
+                application_confidence: if app_recognized { 0.97 } else { 0.0 },
+                protocol_confidence: if proto_recognized { 0.98 } else { 0.0 },
+                confidence: if app_recognized {
+                    0.97
+                } else if proto_recognized {
+                    0.70
+                } else {
+                    0.0
+                },
+                reason: if app_recognized {
+                    app.reason.to_owned()
+                } else if proto_recognized {
+                    "protocol_fallback".to_owned()
+                } else {
+                    "unmatched".to_owned()
+                },
+                evidence_json: if app_recognized {
+                    format!(r#"[{{"type":"{}","value":"{}"}}]"#, app.reason, domain)
+                } else {
+                    "[]".to_owned()
+                },
             });
 
             if is_recent_active && dns_out.len() < 256 {
@@ -1134,16 +1266,21 @@ fn generate_slice_flows(
 }
 
 /// Seeds a fresh 7-day synthetic demo dataset into SQLite (control plane) and
-/// the local `TrafficEngine` (journal + Parquet cold archive + projections).
+/// the local `TrafficEngine` (journal + Parquet cold archive + projections)
+/// using either `DemoEdition::Pro` or `DemoEdition::Community` recognition coverage.
 ///
 /// Returns the next telemetry batch sequence number for ongoing runtime ticks.
-pub(crate) fn seed_demo_storage(state: &CollectorState, now_ms: u64) -> Result<u64, String> {
+pub(crate) fn seed_demo_storage(
+    state: &CollectorState,
+    now_ms: u64,
+    edition: DemoEdition,
+) -> Result<u64, String> {
     let aligned_now = (now_ms / MINUTE_MS) * MINUTE_MS;
     let start_ms = aligned_now.saturating_sub(DEMO_HISTORY_DAYS * DAY_MS);
 
     let mut sequence: u64 = 1;
     let device_observations = build_device_observations(aligned_now);
-    let device_identities = build_device_identities(aligned_now);
+    let device_identities = build_device_identities(aligned_now, edition);
 
     let mut inner = state.lock();
     let Some(traffic_arc) = inner.traffic_store.clone() else {
@@ -1186,7 +1323,6 @@ pub(crate) fn seed_demo_storage(state: &CollectorState, now_ms: u64) -> Result<u
     //    - Hours -48..-2 (46 hours): 30-minute samples, 1 batch per 8 hours (6 batches)
     //    - Hours -2..-0.5 (90 minutes): 2-minute samples (2 batches)
     //    - Last 30 minutes: 1-minute samples (1 batch)
-    // Total: 14 batches -> fast startup with crisp 15m / 1h / 24h / 7d resolution.
     let mut windows: Vec<(u64, u64, u64, bool)> = Vec::new();
     let two_days_ago = aligned_now.saturating_sub(2 * DAY_MS);
     let two_hours_ago = aligned_now.saturating_sub(2 * HOUR_MS);
@@ -1229,6 +1365,7 @@ pub(crate) fn seed_demo_storage(state: &CollectorState, now_ms: u64) -> Result<u
                 step_min,
                 is_recent,
                 aligned_now,
+                edition,
                 &mut flows,
                 &mut attributions,
                 &mut dns,
@@ -1277,8 +1414,15 @@ pub(crate) fn seed_demo_storage(state: &CollectorState, now_ms: u64) -> Result<u
     }
 
     // 3. Apply human-friendly display names, device_type_override, and realistic first_seen times.
+    //    In Community mode, devices with `pro_only_fingerprint` keep generic hostname & no model/override.
     for (idx, dev) in DEMO_DEVICES.iter().enumerate() {
         let first_seen = start_ms.saturating_add((idx as u64) * 2 * HOUR_MS) as i64;
+        let (display_name, device_type_override) =
+            if edition == DemoEdition::Community && dev.pro_only_fingerprint {
+                (None, None)
+            } else {
+                (Some(dev.display_name), dev.device_type_override)
+            };
         sqlite
             .connection()
             .execute(
@@ -1289,8 +1433,8 @@ pub(crate) fn seed_demo_storage(state: &CollectorState, now_ms: u64) -> Result<u
                      last_seen = ?4
                  WHERE gateway_id = ?5 AND mac = ?6",
                 rusqlite::params![
-                    dev.display_name,
-                    dev.device_type_override,
+                    display_name,
+                    device_type_override,
                     first_seen,
                     aligned_now as i64,
                     DEMO_GATEWAY_ID,
@@ -1318,6 +1462,7 @@ pub(crate) fn seed_demo_storage(state: &CollectorState, now_ms: u64) -> Result<u
         .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
 
     tracing::info!(
+        edition = edition.as_str(),
         batches = sequence - 1,
         devices = DEMO_DEVICES.len(),
         apps = DEMO_APPS.len(),
@@ -1327,12 +1472,93 @@ pub(crate) fn seed_demo_storage(state: &CollectorState, now_ms: u64) -> Result<u
     Ok(sequence)
 }
 
+/// Computes actual 24h recognized-byte percentage & identified app counts directly
+/// from the seeded Pro and Community `TrafficEngine` instances.
+pub(crate) fn compute_comparison_summary(
+    pro_state: &CollectorState,
+    community_state: &CollectorState,
+    now_ms: u64,
+) -> DemoComparisonSummary {
+    fn measure_state(state: &CollectorState, now_ms: u64) -> (u8, usize) {
+        let Some(traffic_arc) = state.traffic_queries.as_ref() else {
+            return (0, 0);
+        };
+        let traffic = traffic_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(engine) = QueryEngine::new(QueryLimits::from_env()) else {
+            return (0, 0);
+        };
+        let window = TimeWindow {
+            from_ms: now_ms.saturating_sub(DAY_MS) as i64,
+            to_ms: (now_ms + MINUTE_MS) as i64,
+        };
+        let Ok(result) = engine.execute_rollup(
+            &traffic.backend,
+            QueryPlan {
+                window,
+                tier: None,
+                dimension: Dimension::ApplicationProtocol,
+                limit: 1000,
+                offset: 0,
+            },
+            RollupProjection::default(),
+        ) else {
+            return (0, 0);
+        };
+        let mut total_bytes: u128 = 0;
+        let mut recognized_bytes: u128 = 0;
+        let mut recognized_apps = std::collections::HashSet::new();
+        for row in &result.rows {
+            let bytes =
+                u128::from(row.traffic.upload_bytes) + u128::from(row.traffic.download_bytes);
+            total_bytes += bytes;
+            if let netqmon_storage::query::FactKey::ApplicationProtocol(app_id, _) = row.traffic.key
+                && let Some(app_name) = traffic.backend.resolve(
+                    netqmon_storage::engine::DictionaryKind::Application,
+                    app_id.0,
+                )
+                && !app_name.is_empty()
+                && app_name != "unknown"
+            {
+                recognized_bytes += bytes;
+                recognized_apps.insert(app_name.to_owned());
+            }
+        }
+        let pct = if total_bytes == 0 {
+            0
+        } else {
+            ((recognized_bytes * 100 + total_bytes / 2) / total_bytes).min(100) as u8
+        };
+        (pct, recognized_apps.len())
+    }
+
+    let (pro_pct, pro_apps) = measure_state(pro_state, now_ms);
+    let (comm_pct, comm_apps) = measure_state(community_state, now_ms);
+    let pro_devices = DEMO_DEVICES.len();
+    let comm_devices = DEMO_DEVICES
+        .iter()
+        .filter(|d| !d.pro_only_fingerprint)
+        .count();
+
+    DemoComparisonSummary {
+        pro_recognized_pct: pro_pct,
+        community_recognized_pct: comm_pct,
+        pro_app_count: pro_apps,
+        community_app_count: comm_apps,
+        pro_detailed_devices: pro_devices,
+        community_detailed_devices: comm_devices,
+        total_devices: DEMO_DEVICES.len(),
+    }
+}
+
 /// Appends one fresh minute of synthetic traffic & DNS into SQLite + `TrafficEngine`.
 pub(crate) fn ingest_demo_minute(
     state: &CollectorState,
     sequence: u64,
     now_ms: u64,
     run_retention: bool,
+    edition: DemoEdition,
 ) -> Result<(), String> {
     let aligned_now = (now_ms / MINUTE_MS) * MINUTE_MS;
     let mut flows = Vec::new();
@@ -1343,6 +1569,7 @@ pub(crate) fn ingest_demo_minute(
         1,
         true,
         aligned_now,
+        edition,
         &mut flows,
         &mut attributions,
         &mut dns,
@@ -1401,7 +1628,7 @@ pub(crate) fn ingest_demo_minute(
             day_days: DEMO_HISTORY_DAYS as u32,
         };
         if let Err(error) = traffic.apply_flow_sessions_retention(aligned_now, &policy) {
-            tracing::warn!(%error, "demo retention sweep failed");
+            tracing::warn!(%error, edition = edition.as_str(), "demo retention sweep failed");
         }
         let _ = sqlite.prune_dns_observations(aligned_now, DEMO_HISTORY_DAYS as u32, 2_000);
         let _ = sqlite
@@ -1412,11 +1639,15 @@ pub(crate) fn ingest_demo_minute(
 }
 
 /// Spawns the background freshness task that appends 1 minute of synthetic
-/// traffic every minute and runs periodic 7-day rolling retention.
-pub(crate) fn spawn_demo_ingestion_task(state: CollectorState, mut next_sequence: u64) {
+/// traffic every minute into both Pro and Community demo engines so they remain
+/// byte-for-byte synchronized with bounded 7-day rolling retention.
+pub(crate) fn spawn_demo_dual_ingestion_task(
+    pro_state: CollectorState,
+    community_state: CollectorState,
+    mut next_sequence: u64,
+) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(DEMO_INGEST_INTERVAL);
-        // Skip the immediate first tick because startup seeding already populated up to `now`.
         ticker.tick().await;
         let mut ticks: u64 = 0;
 
@@ -1427,9 +1658,19 @@ pub(crate) fn spawn_demo_ingestion_task(state: CollectorState, mut next_sequence
             let seq = next_sequence;
             next_sequence += 1;
             let run_retention = ticks % DEMO_RETENTION_EVERY_TICKS == 0;
-            let state_clone = state.clone();
+            let pro_clone = pro_state.clone();
+            let comm_clone = community_state.clone();
             match tokio::task::spawn_blocking(move || {
-                ingest_demo_minute(&state_clone, seq, now_ms, run_retention)
+                let pro_res =
+                    ingest_demo_minute(&pro_clone, seq, now_ms, run_retention, DemoEdition::Pro);
+                let comm_res = ingest_demo_minute(
+                    &comm_clone,
+                    seq,
+                    now_ms,
+                    run_retention,
+                    DemoEdition::Community,
+                );
+                pro_res.and(comm_res)
             })
             .await
             {

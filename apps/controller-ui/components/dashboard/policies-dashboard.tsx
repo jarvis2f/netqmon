@@ -23,6 +23,7 @@ import {
   X,
 } from "lucide-react";
 import { useTranslations } from "use-intl";
+import { DemoComparisonBanner } from "@/components/demo/demo-comparison-banner";
 import { useRuntimeMode } from "@/components/runtime-mode-provider";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { AppLayout } from "@/components/app-shell/app-layout";
@@ -756,11 +757,14 @@ export function PoliciesDashboard({ username }: { username: string }) {
     >
       <div className="w-full min-w-0 space-y-4 pb-6">
         {isDemo && (
-          <Alert>
-            <Info />
-            <AlertTitle>{t("demoTitle")}</AlertTitle>
-            <AlertDescription>{t("demoReadOnly")}</AlertDescription>
-          </Alert>
+          <>
+            <Alert>
+              <Info />
+              <AlertTitle>{t("demoTitle")}</AlertTitle>
+              <AlertDescription>{t("demoReadOnly")}</AlertDescription>
+            </Alert>
+            <DemoComparisonBanner context="policies" />
+          </>
         )}
         <section
           className="grid auto-rows-fr items-stretch gap-3 sm:grid-cols-2 xl:grid-cols-4"
@@ -2946,6 +2950,8 @@ function PolicyPreviewPanel({
 }) {
   const t = useTranslations("policies") as unknown as PolicyTranslate;
   const common = useTranslations("common.actions");
+  const tDemo = useTranslations("common.demoEdition");
+  const { isDemo, demoEdition, setDemoEdition } = useRuntimeMode();
   return (
     <SidePanel
       open={open}
@@ -2979,6 +2985,58 @@ function PolicyPreviewPanel({
           {t("preview.readOnly")}
           <p className="mt-1 font-mono text-[10px]">{gatewayId}</p>
         </div>
+        {isDemo && (
+          <div className="rounded-lg border border-amber-500/30 bg-amber-500/[0.06] p-3 text-xs">
+            <div className="font-semibold text-foreground">
+              {tDemo("policyPreview.title")}
+            </div>
+            <p className="mt-1 text-foreground-muted leading-relaxed">
+              {demoEdition === "pro"
+                ? tDemo("policyPreview.proHint")
+                : tDemo("policyPreview.communityHint")}
+            </p>
+            <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 text-xs"
+                onClick={() => {
+                  onInputChange("client_mac", "02:00:00:00:00:03");
+                  onInputChange(
+                    "application_id",
+                    demoEdition === "pro" ? "steam" : "unknown",
+                  );
+                  onInputChange(
+                    "category_id",
+                    demoEdition === "pro" ? "gaming" : "unknown",
+                  );
+                  onInputChange(
+                    "application_confidence",
+                    demoEdition === "pro" ? 0.97 : 0,
+                  );
+                }}
+              >
+                {demoEdition === "pro"
+                  ? tDemo("policyPreview.fillProSample")
+                  : tDemo("policyPreview.fillCommunitySample")}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 text-xs"
+                onClick={() =>
+                  setDemoEdition(demoEdition === "pro" ? "community" : "pro")
+                }
+              >
+                {demoEdition === "pro"
+                  ? tDemo("compareCommunity")
+                  : tDemo("switchToPro")}
+              </Button>
+            </div>
+          </div>
+        )}
         <div className="grid gap-4 sm:grid-cols-2">
           <label className="space-y-1.5 text-xs font-medium">
             <span>{t("preview.clientMac")}</span>

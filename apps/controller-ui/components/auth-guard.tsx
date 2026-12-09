@@ -3,7 +3,13 @@ import { Navigate, Outlet, useLocation } from "react-router";
 import { useTranslations } from "use-intl";
 import NavigationLoading from "@/components/app-shell/navigation-loading";
 import { AppLayout } from "@/components/app-shell/app-layout";
-import { RuntimeModeProvider } from "@/components/runtime-mode-provider";
+import { DemoUpgradeModal } from "@/components/demo/demo-upgrade-modal";
+import {
+  type DemoComparisonSummary,
+  type DemoEdition,
+  RuntimeModeProvider,
+  writeDemoEditionCookie,
+} from "@/components/runtime-mode-provider";
 import { ErrorState } from "@/components/states/error-state";
 
 interface AuthContextValue {
@@ -15,15 +21,25 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 interface AuthMePayload {
   user?: { id?: string; username?: string } | null;
   demo_mode?: boolean;
+  demo_edition?: DemoEdition;
+  demo_comparison?: DemoComparisonSummary | null;
   data?: {
     user?: { id?: string; username?: string } | null;
     demo_mode?: boolean;
+    demo_edition?: DemoEdition;
+    demo_comparison?: DemoComparisonSummary | null;
   } | null;
 }
 
 type AuthState =
   | { status: "loading" }
-  | { status: "authenticated"; username: string; isDemo: boolean }
+  | {
+      status: "authenticated";
+      username: string;
+      isDemo: boolean;
+      demoEdition: DemoEdition;
+      demoComparison: DemoComparisonSummary | null;
+    }
   | { status: "unauthenticated" }
   | { status: "error"; message?: string };
 
@@ -48,6 +64,15 @@ export function AuthGuard() {
     async function verify() {
       setState({ status: "loading" });
       try {
+        if (typeof window !== "undefined") {
+          const urlEdition = new URLSearchParams(window.location.search)
+            .get("edition")
+            ?.trim()
+            .toLowerCase();
+          if (urlEdition === "community" || urlEdition === "pro") {
+            writeDemoEditionCookie(urlEdition);
+          }
+        }
         const response = await fetch("/api/auth/me", {
           cache: "no-store",
           signal: controller.signal,
@@ -69,8 +94,20 @@ export function AuthGuard() {
         const isDemo = Boolean(
           payload?.demo_mode ?? payload?.data?.demo_mode ?? false,
         );
+        const rawEdition =
+          payload?.demo_edition ?? payload?.data?.demo_edition ?? "pro";
+        const demoEdition: DemoEdition =
+          rawEdition === "community" ? "community" : "pro";
+        const demoComparison =
+          payload?.demo_comparison ?? payload?.data?.demo_comparison ?? null;
         if (!controller.signal.aborted) {
-          setState({ status: "authenticated", username, isDemo });
+          setState({
+            status: "authenticated",
+            username,
+            isDemo,
+            demoEdition,
+            demoComparison,
+          });
         }
       } catch (err) {
         if (controller.signal.aborted) return;
@@ -109,9 +146,14 @@ export function AuthGuard() {
   }
 
   return (
-    <RuntimeModeProvider isDemo={state.isDemo}>
+    <RuntimeModeProvider
+      isDemo={state.isDemo}
+      demoEdition={state.demoEdition}
+      demoComparison={state.demoComparison}
+    >
       <AuthContext.Provider value={{ username: state.username }}>
         <Outlet />
+        <DemoUpgradeModal />
       </AuthContext.Provider>
     </RuntimeModeProvider>
   );

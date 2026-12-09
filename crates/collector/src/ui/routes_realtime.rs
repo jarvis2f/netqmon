@@ -1,14 +1,19 @@
-use axum::Router;
+use axum::Extension;
 use axum::body::Body;
 use axum::extract::{RawQuery, State};
-use axum::http::{HeaderValue, Request, header};
+use axum::http::{HeaderMap, HeaderValue, Request, header};
 use axum::response::Response;
 use tower::ServiceExt;
 
+use super::routes_api::{ApiRouterState, DemoModeFlag};
+
 pub(super) async fn realtime(
-    State(internal): State<Router>,
+    State(api_state): State<ApiRouterState>,
+    Extension(DemoModeFlag(is_demo)): Extension<DemoModeFlag>,
+    headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response {
+    let internal = api_state.select_internal(is_demo, &headers);
     let params: Vec<_> =
         form_urlencoded::parse(query.as_deref().unwrap_or_default().as_bytes()).collect();
     let mut uri = "/internal/realtime/stream".to_owned();

@@ -6,6 +6,7 @@ import { subscribeVisibleEventSource } from "@/lib/visible-event-source";
 import { Activity, ArrowDown, ArrowUp, CircleAlert, Users } from "lucide-react";
 import { useLocale, useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
+import { DemoComparisonBanner } from "@/components/demo/demo-comparison-banner";
 import { MetricCard } from "@/components/data/metric-card";
 import { RankList, type RankItem } from "@/components/data/rank-list";
 import { SimpleTooltip } from "@/components/ui/tooltip";
@@ -520,6 +521,7 @@ export function OverviewDashboard({ username }: { username: string }) {
       username={username}
       warningBanner={error}
     >
+      <DemoComparisonBanner context="overview" className="mb-3" />
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <MetricCard
           label={t("download")}

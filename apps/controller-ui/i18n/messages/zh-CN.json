@@ -82,6 +82,89 @@
     },
     "demoBadge": "演示",
     "demoEnvironment": "演示环境",
+    "demoEdition": {
+      "switcherAria": "切换 Demo 规则版本视角",
+      "community": "社区版",
+      "pro": "Pro 版",
+      "upgradeCta": "升级 Pro",
+      "viewProPlans": "对比与升级",
+      "compareCommunity": "切到社区版对比",
+      "switchToPro": "切到 Pro 视角",
+      "dismissBanner": "关闭对比提示",
+      "banner": {
+        "overview": {
+          "proTitle": "当前正在预览 Pro 规则视图（流量识别率 {proPct}% · 识别 {proApps} 款应用）",
+          "proDesc": "社区版免费包含全部监控与流量策略功能（同份流量下识别率 {commPct}%、{commApps} 款应用）。可一键切到社区版直观对比差异。",
+          "communityTitle": "当前为社区版规则视图（识别率 {commPct}% · 约 {unrecPct}% 流量退化为仅协议/未知）",
+          "communityDesc": "社区版永久免费开放全部本地功能。一键切换到 Pro 规则视图，查看 3,800+ 规则如何精准识别全部 {proApps} 款应用（{proPct}% 覆盖）与设备机型。"
+        },
+        "applications": {
+          "proTitle": "Pro 规则已精准识别 {proApps} 款应用（覆盖 {proPct}% 流量）",
+          "proDesc": "覆盖 AI、游戏平台、国内流媒体、IoT、云备份与 VPN 隧道服务。点击切到社区版，可对比哪些应用会退化为 TLS/QUIC 或未知流量。",
+          "communityTitle": "社区版规则已识别 {commApps} 款常见应用（仍有 {unrecPct}% 流量未识别）",
+          "communityDesc": "Steam、OpenAI、Bilibili、微信、Tailscale、群晖等长尾/垂直服务在社区版下仅显示为协议或未知。切到 Pro 视角即可瞬间点亮。"
+        },
+        "insights": {
+          "proTitle": "Pro 规则将未知流量维持在极低水平（识别覆盖率 {proPct}%）",
+          "proDesc": "切换到社区版视角，可直观看到同一份网关流量在较低规则覆盖度下触发「未知流量占比偏高」告警。",
+          "communityTitle": "社区版规则下已触发「未知流量占比偏高」告警（约 {unrecPct}% 未识别）",
+          "communityDesc": "Pro 规则库提供 3,800+ 条每周持续更新的识别特征，可自动消除大部分未知流量盲区。点击切到 Pro 视角对比效果。"
+        },
+        "policies": {
+          "proTitle": "流量策略引擎社区版 100% 免费开放，Pro 提升应用级策略命中覆盖",
+          "proDesc": "Pro 规则能精准识别 Steam、OpenAI、Bilibili 等应用，让应用限速与阻止策略更准确命中。可在「决策预览」中一键对比社区版与 Pro 效果。",
+          "communityTitle": "社区版包含完整策略引擎，Pro 规则可显著提升应用级策略命中率",
+          "communityDesc": "当 Steam 下载等流量在社区版中仅被识别为未知/TLS 时，应用级限速规则将无法命中。切换到 Pro 视角并在「决策预览」中验证差异。"
+        }
+      },
+      "policyPreview": {
+        "title": "对比 Pro 与社区版策略命中差异",
+        "proHint": "在 Pro 规则视角下，Steam 下载流会被准确识别为 \"steam\"（置信度 0.97），从而命中「Limit Steam game downloads」限速策略。",
+        "communityHint": "在社区版规则视角下，Steam 流量未被识别（\"unknown\"），因此应用级策略「Limit Steam game downloads」无法命中。",
+        "fillProSample": "填充 Steam 样本（Pro：steam）",
+        "fillCommunitySample": "填充 Steam 样本（社区版：unknown）"
+      },
+      "modal": {
+        "badge": "NetQMon Pro 规则订阅",
+        "title": "同一套开源内核，更全面精准的识别覆盖",
+        "honestPromise": "所有流量监控仪表盘、本地存储引擎与流量策略功能均在社区版永久免费开放。Pro 版本提供由 NetQMon Cloud 每周持续更新的更大规模专业规则集。",
+        "liveMetricsHeading": "当前 7 天实时演示数据实测对比",
+        "metrics": {
+          "coverage": "流量识别覆盖率",
+          "applications": "已识别应用数",
+          "devices": "精准机型指纹"
+        },
+        "highlights": {
+          "rules": "3,800+ 条专业规则（社区版为 2,600+ 条）",
+          "devices": "更精细的硬件型号、系统与多源设备指纹",
+          "policies": "应用级阻止与限速策略命中覆盖面更广",
+          "updates": "通过 NetQMon Cloud 每周自动同步最新规则"
+        },
+        "plans": {
+          "monthly": {
+            "title": "Pro 月付",
+            "period": "/ 月",
+            "note": "按月灵活订阅，随时可取消。"
+          },
+          "annual": {
+            "title": "Pro 年付",
+            "period": "/ 年",
+            "badge": "立省 37%",
+            "note": "最受欢迎，持续享受每周规则更新。"
+          },
+          "lifetime": {
+            "title": "Pro 永久授权",
+            "period": "一次性买断",
+            "badge": "无需订阅",
+            "note": "永久授权 + 含 1 年规则更新权益。"
+          }
+        },
+        "selectPlan": "前往官网选择",
+        "primaryCta": "前往官网查看定价与下单",
+        "trustNote": "支持 3 天退款保障 · Creem 合规支付（信用卡 / Apple Pay / Google Pay）",
+        "close": "关闭弹窗"
+      }
+    },
     "theme": {
       "switchTheme": "当前主题：{theme}。点击切换主题。",
       "themeTitle": "主题：{theme} (点击切换)"
