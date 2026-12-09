@@ -12,8 +12,12 @@ pub(crate) struct RecognitionReportingState {
     pub last_success_at: u64,
     pub last_result: String,
     pub last_error: Option<String>,
+    /// Start of the last completed automatic window. Manual runs do not change it.
     pub last_window_start: u64,
+    /// Exclusive end of the last completed automatic window. Manual runs do not
+    /// change it, so they cannot suppress the day's automatic report.
     pub last_window_end: u64,
+    /// In-flight automatic report. Manual runs use their own id and window.
     pub pending_report_id: Option<String>,
     pub pending_window_start: u64,
     pub pending_window_end: u64,

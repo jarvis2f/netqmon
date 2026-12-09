@@ -52,3 +52,6 @@ deadline signal; its empty result is treated as terminal and needs separate
 coverage signalling. Cloud files a report under the UTC date of the exclusive
 `window_end`; that is tracked separately. Deduplication records only the top
 items actually uploaded, so an item outside the upload cap is not suppressed.
+Manual runs keep their own report id and window: they never advance the
+automatic checkpoint, clear its pending report or change its backoff, and the
+per-installation offset is assigned before the first automatic due check.
