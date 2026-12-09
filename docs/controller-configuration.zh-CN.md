@@ -40,7 +40,7 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 | `NETQMON_STORAGE_BACKEND` | `local` | 支持 `local`（SQLite 控制面 + Journal/Parquet 流量存储与 Rust 列式直查）和 `clickhouse`。 |
 | `NETQMON_COLLECTOR_DATABASE_PATH` | `/data/netqmon.db` | 本地控制面 SQLite 数据库路径。 |
 | `NETQMON_TRAFFIC_DATA_DIR` | `<NETQMON_COLLECTOR_DATABASE_PATH>.traffic` | 独立流量数据目录（存放 `journal-*.log`、`ingest-seal.json`、`ingest-checkpoint.json`、`ingest-batches.log`、`.traffic-writer.lock` 与 `traffic-archive/` 下的 `manifest-*.json`、`part-*.parquet`）。`NETQMON_STORAGE_BACKEND=local` 时由读写与维护路径共用。 |
-| `NETQMON_HOT_SESSION_MAX_BYTES` | `4194304`（4 MiB） | 本地后端热会话的最大常驻字节数。预算耗尽时遥测写入会返回 `503 CapacityExhausted: hot session budget exceeded`，网关及其客户端会显示离线，直到会话归档或调高上限。繁忙网关可提高到 `268435456`（256 MiB）。该值只约束内存占用，不改变保留期。 |
+| `NETQMON_HOT_SESSION_MAX_BYTES` | `67108864`（64 MiB） | 本地后端热会话的最大常驻字节数。预算耗尽时遥测写入会返回 `503 CapacityExhausted: hot session budget exceeded`，网关及其客户端会显示离线，直到会话归档或调高上限。繁忙网关可提高到 `268435456`（256 MiB）。该值只约束内存占用，不改变保留期。 |
 | `NETQMON_LICENSE_STATE_PATH` | `/data/license.json` | 持久化许可证身份与安装凭据。必须位于持久化的 `/data` 中，确保替换容器后安装实例 ID 不变。 |
 | `NETQMON_CLICKHOUSE_URL` | `http://clickhouse:8123` | ClickHouse HTTP 连接地址（当后端为 `clickhouse` 时生效）。 |
 | `NETQMON_CLICKHOUSE_DATABASE` | `default` | ClickHouse 数据库名称。 |
@@ -51,7 +51,7 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 | `NETQMON_QUERY_SCAN_ROWS` | `4000000` | 单个请求最多扫描的归档行数。 |
 | `NETQMON_QUERY_SCAN_BYTES` | `1073741824` | 单次扫描计入的最大字节数。 |
 
-热会话预算：本地后端会把活跃及刚结束的流量会话保留在内存中，上限由 `NETQMON_HOT_SESSION_MAX_BYTES` 控制（默认 4 MiB）。预算耗尽后，遥测写入会返回 `503 CapacityExhausted: hot session budget exceeded`，网关会显示离线，策略也无法对新流量分类。繁忙网关应调高该值（例如 `268435456`，即 256 MiB）并重启 Collector。该预算只约束常驻内存，不改变保留期和 Parquet 归档；可结合 `traffic resident composition` 日志中的 `hot_session_bytes` 调整。
+热会话预算：本地后端会把活跃及刚结束的流量会话保留在内存中，上限由 `NETQMON_HOT_SESSION_MAX_BYTES` 控制（默认 64 MiB）。预算耗尽后，遥测写入会返回 `503 CapacityExhausted: hot session budget exceeded`，网关会显示离线，策略也无法对新流量分类。繁忙网关应调高该值（例如 `268435456`，即 256 MiB）并重启 Collector。该预算只约束常驻内存，不改变保留期和 Parquet 归档；可结合 `traffic resident composition` 日志中的 `hot_session_bytes` 调整。
 
 本地流量存储通过 Rust 直接查询内存流量投影和 Parquet 列。归档扫描按请求时间窗口筛选分片和行组，只读取查询所需的列。
 
