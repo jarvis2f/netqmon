@@ -85,6 +85,46 @@ test("opens an application side panel and drills into full application details",
   ).toBeVisible();
 });
 
+const trafficHeaders = ["Download", "Upload", "Flows", "Last Seen"];
+const applicationTableHeaders = {
+  clients: ["Clients", "Vendor", ...trafficHeaders],
+  domains: ["Domain", ...trafficHeaders],
+  destinations: ["Destination", ...trafficHeaders],
+  flows: ["Time", "Client", "Destination", "Transport", "Download", "Upload"],
+};
+
+for (const [tab, headers] of Object.entries(applicationTableHeaders)) {
+  test(`keeps application ${tab} headers while loading`, async ({ page }) => {
+    if (tab === "destinations") {
+      await page.setViewportSize({ width: 390, height: 700 });
+    }
+
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await page.route("**/api/applications/youtube?**", async (route) => {
+      await pending;
+      await route.continue();
+    });
+
+    const table = page.getByRole("table");
+    const columnHeaders = table.getByRole("columnheader");
+    const skeletons = table.locator(".animate-pulse");
+    try {
+      await page.goto(
+        `/applications/youtube?tab=${tab}&range=24h&category=streaming`,
+      );
+      await expect(skeletons.first()).toBeVisible();
+      await expect(columnHeaders).toHaveText(headers);
+    } finally {
+      release();
+    }
+    await expect(skeletons).toHaveCount(0);
+    await expect(columnHeaders).toHaveText(headers);
+  });
+}
+
 test("keeps duplicate unknown applications scoped to their traffic category", async ({
   page,
 }) => {
