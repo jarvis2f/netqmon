@@ -119,8 +119,12 @@ pub struct RecognitionSessionSummary {
     /// First millisecond covered completely within the requested window, or its
     /// exclusive end when the covered interval is empty.
     pub coverage_from: u64,
-    /// Whether the capacity of the cold summary shortened the window.
+    /// Whether the visible coverage is incomplete, whether because of retention
+    /// clipping or because the scan deadline was reached.
     pub recognition_truncated: bool,
+    /// Whether the scan stopped at an exhausted budget deadline. Unlike
+    /// retention clipping, a later scan may cover the remaining sessions.
+    pub deadline_hit: bool,
 }
 
 #[derive(Clone, Copy, Debug)]

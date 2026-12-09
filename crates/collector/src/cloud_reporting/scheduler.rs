@@ -22,18 +22,21 @@ const MINUTE_MS: u64 = 60_000;
 const HOUR_MS: u64 = 60 * MINUTE_MS;
 const DAY_MS: u64 = 24 * HOUR_MS;
 
+#[derive(Debug)]
 enum ReportScan {
     Items,
     Empty,
-    TruncatedEmpty,
+    /// The scan stopped at its budget deadline before producing items, so a
+    /// later attempt may still find reportable rows.
+    DeadlineEmpty,
 }
 
 impl ReportScan {
     fn from_aggregate(aggregate: &RecognitionAggregate) -> Self {
         if !aggregate.domains.is_empty() || !aggregate.ndpi.is_empty() {
             Self::Items
-        } else if aggregate.truncated {
-            Self::TruncatedEmpty
+        } else if aggregate.deadline_hit {
+            Self::DeadlineEmpty
         } else {
             Self::Empty
         }
@@ -296,6 +299,15 @@ impl ReportingCoordinator {
         }
         let scan = ReportScan::from_aggregate(&filtered);
         if !matches!(scan, ReportScan::Items) {
+            tracing::info!(
+                scan = ?scan,
+                coverage_from = filtered.coverage_from,
+                truncated = filtered.truncated,
+                deadline_hit = filtered.deadline_hit,
+                window_start_ms = window.from_ms,
+                window_end_ms = window.to_ms,
+                "recognition report has no items"
+            );
             self.finish_non_item_scan(scan, manual, window, now_ms, &mut value);
             let _ = save_state(state, &value, now_ms);
             return;
@@ -380,7 +392,7 @@ impl ReportingCoordinator {
         value.running = false;
         value.last_window_start = window_start_ms(window);
         match scan {
-            ReportScan::TruncatedEmpty => {
+            ReportScan::DeadlineEmpty => {
                 let attempts = self.attempts.fetch_add(1, Ordering::Relaxed) + 1;
                 value.last_result = "error".to_owned();
                 value.last_error =
@@ -597,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn truncated_empty_scan_retries_for_automatic_and_clears_pending_for_manual() {
+    fn deadline_empty_scan_retries_for_automatic_and_clears_pending_for_manual() {
         let coordinator = ReportingCoordinator::new();
         let window = TimeWindow {
             from_ms: 0,
@@ -610,7 +622,7 @@ mod tests {
         };
         for attempt in 1..=MAX_RETRIES {
             coordinator.finish_non_item_scan(
-                ReportScan::TruncatedEmpty,
+                ReportScan::DeadlineEmpty,
                 false,
                 window,
                 100 * HOUR,
@@ -623,7 +635,7 @@ mod tests {
             assert!(coordinator.retry_after_ms.load(Ordering::Relaxed) > 100 * HOUR);
         }
         coordinator.finish_non_item_scan(
-            ReportScan::TruncatedEmpty,
+            ReportScan::DeadlineEmpty,
             false,
             window,
             100 * HOUR,
@@ -640,7 +652,7 @@ mod tests {
             ..Default::default()
         };
         coordinator.finish_non_item_scan(
-            ReportScan::TruncatedEmpty,
+            ReportScan::DeadlineEmpty,
             true,
             window,
             100 * HOUR,
@@ -649,6 +661,66 @@ mod tests {
         assert!(!manual_state.running);
         assert_eq!(manual_state.last_result, "error");
         assert!(manual_state.pending_report_id.is_none());
+        assert_eq!(coordinator.attempts.load(Ordering::Relaxed), 0);
+        assert_eq!(coordinator.retry_after_ms.load(Ordering::Relaxed), 0);
+    }
+
+    fn aggregate(truncated: bool, deadline_hit: bool) -> RecognitionAggregate {
+        RecognitionAggregate {
+            truncated,
+            deadline_hit,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn scan_classification_retries_only_a_deadline_hit() {
+        assert!(matches!(
+            ReportScan::from_aggregate(&aggregate(false, false)),
+            ReportScan::Empty
+        ));
+        assert!(matches!(
+            ReportScan::from_aggregate(&aggregate(true, false)),
+            ReportScan::Empty
+        ));
+        assert!(matches!(
+            ReportScan::from_aggregate(&aggregate(true, true)),
+            ReportScan::DeadlineEmpty
+        ));
+        assert!(matches!(
+            ReportScan::from_aggregate(&aggregate(false, true)),
+            ReportScan::DeadlineEmpty
+        ));
+        let mut items = aggregate(true, true);
+        items.domains.insert("example.com".to_owned(), 1);
+        assert!(matches!(
+            ReportScan::from_aggregate(&items),
+            ReportScan::Items
+        ));
+    }
+
+    #[test]
+    fn coverage_empty_finishes_without_retry_or_pending_report() {
+        let coordinator = ReportingCoordinator::new();
+        coordinator.attempts.store(2, Ordering::Relaxed);
+        coordinator
+            .retry_after_ms
+            .store(u64::MAX, Ordering::Relaxed);
+        let window = TimeWindow {
+            from_ms: 0,
+            to_ms: (24 * HOUR) as i64,
+        };
+        let mut state = RecognitionReportingState {
+            running: true,
+            pending_report_id: Some("auto-1".to_owned()),
+            ..Default::default()
+        };
+        coordinator.finish_non_item_scan(ReportScan::Empty, false, window, 100 * HOUR, &mut state);
+        assert!(!state.running);
+        assert_eq!(state.last_result, "empty");
+        assert_eq!(state.last_error, None);
+        assert!(state.pending_report_id.is_none());
+        assert_eq!(state.last_window_end, 24 * HOUR);
         assert_eq!(coordinator.attempts.load(Ordering::Relaxed), 0);
         assert_eq!(coordinator.retry_after_ms.load(Ordering::Relaxed), 0);
     }

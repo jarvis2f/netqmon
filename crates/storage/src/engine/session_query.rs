@@ -1175,13 +1175,13 @@ impl TrafficEngine {
         budget: Option<&SessionScanBudget>,
     ) -> io::Result<RecognitionSessionSummary> {
         let projection = self.projection()?;
-        let requested_from = window.from_ms.max(self.sessions_retained_from_ms()?);
         let retained_from = self.sessions_retained_from_ms()?;
-        let effective_from = requested_from;
+        let effective_from = window.from_ms.max(retained_from);
         let mut summary = RecognitionSessionSummary {
             groups: Vec::new(),
             coverage_from: effective_from.min(window.to_ms).max(0) as u64,
             recognition_truncated: window.from_ms < retained_from,
+            deadline_hit: false,
         };
         if effective_from >= window.to_ms {
             return Ok(summary);
@@ -1193,6 +1193,7 @@ impl TrafficEngine {
         let mut truncated_by_budget = false;
         if budget.is_some_and(|b| b.check_deadline().is_err()) {
             summary.recognition_truncated = true;
+            summary.deadline_hit = true;
             return Ok(summary);
         }
         for (index, session) in projection.sessions.values().enumerate() {
@@ -1270,6 +1271,7 @@ impl TrafficEngine {
         }
         if truncated_by_budget {
             summary.recognition_truncated = true;
+            summary.deadline_hit = true;
         }
         summary.groups = grouped
             .into_iter()
