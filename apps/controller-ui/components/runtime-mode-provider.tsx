@@ -62,7 +62,7 @@ export function buildPricingUrl(
 
 export function RuntimeModeProvider({
   isDemo,
-  demoEdition = "pro",
+  demoEdition: initialDemoEdition = "pro",
   demoComparison = null,
   children,
 }: {
@@ -71,6 +71,8 @@ export function RuntimeModeProvider({
   demoComparison?: DemoComparisonSummary | null;
   children: React.ReactNode;
 }) {
+  const [demoEdition, setDemoEditionState] =
+    useState<DemoEdition>(initialDemoEdition);
   const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
   const [upgradeSource, setUpgradeSource] = useState("header");
 
@@ -82,11 +84,10 @@ export function RuntimeModeProvider({
         const url = new URL(window.location.href);
         if (url.searchParams.has("edition")) {
           url.searchParams.set("edition", nextEdition);
-          window.location.assign(url.toString());
-        } else {
-          window.location.reload();
+          window.history.replaceState(window.history.state, "", url.toString());
         }
       }
+      setDemoEditionState(nextEdition);
     },
     [isDemo, demoEdition],
   );

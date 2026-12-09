@@ -1,10 +1,11 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "@/lib/navigation";
 import { Activity, ArrowDown, ArrowUp, Layers3 } from "lucide-react";
 import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
+import { useRuntimeMode } from "@/components/runtime-mode-provider";
 import { ApplicationIcon } from "@/components/icons/application-icon";
 import { ClientDeviceIcon } from "@/components/icons/client-device-icon";
 import { ProtocolIcon } from "@/components/icons/protocol-icon";
@@ -157,6 +158,8 @@ export function TrafficDashboard({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  const { demoEdition } = useRuntimeMode();
+  const prevEditionRef = useRef(demoEdition);
 
   const updateUrl = (changes: Record<string, string | undefined>) => {
     const params = new URLSearchParams(window.location.search);
@@ -177,8 +180,10 @@ export function TrafficDashboard({
 
   useEffect(() => {
     const controller = new AbortController();
+    const isEditionSwitch = prevEditionRef.current !== demoEdition;
+    prevEditionRef.current = demoEdition;
     async function load() {
-      setLoading(true);
+      if (!isEditionSwitch) setLoading(true);
       setError(null);
       const bounds = rangeBounds(initialRange, initialFrom, initialTo);
       const params = new URLSearchParams({
@@ -210,6 +215,7 @@ export function TrafficDashboard({
     void load();
     return () => controller.abort();
   }, [
+    demoEdition,
     initialDirection,
     initialFrom,
     initialGroupBy,

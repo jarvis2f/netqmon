@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useRouter } from "@/lib/navigation";
 import { subscribeVisibleEventSource } from "@/lib/visible-event-source";
 import {
@@ -206,7 +206,8 @@ export function ClientDetailDashboard({
   const tFlows = useTranslations("flows.columns");
   const tStatus = useTranslations("common.status");
   const router = useRouter();
-  const { isDemo } = useRuntimeMode();
+  const { isDemo, demoEdition } = useRuntimeMode();
+  const prevEditionRef = useRef(demoEdition);
 
   const [data, setData] = useState<DetailData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -245,8 +246,14 @@ export function ClientDetailDashboard({
 
   useEffect(() => {
     const controller = new AbortController();
+    const editionChanged = prevEditionRef.current !== demoEdition;
+    if (editionChanged) {
+      prevEditionRef.current = demoEdition;
+    }
     async function load() {
-      setLoading(true);
+      if (!editionChanged) {
+        setLoading(true);
+      }
       try {
         const base = `/api/clients/${clientId}`;
         const responses = await Promise.all([
@@ -303,7 +310,7 @@ export function ClientDetailDashboard({
     }
     void load();
     return () => controller.abort();
-  }, [clientId, reloadKey, scope, t]);
+  }, [clientId, demoEdition, reloadKey, scope, t]);
 
   const applySnapshot = useCallback(
     (snapshot: RealtimeSnapshot) => {
@@ -434,6 +441,7 @@ export function ClientDetailDashboard({
   );
 
   useEffect(() => {
+    void demoEdition;
     if (!data) return;
     return subscribeVisibleEventSource(
       "/api/realtime?summary=true&clients=true",
@@ -449,7 +457,7 @@ export function ClientDetailDashboard({
         events.onerror = () => setStreamConnected(false);
       },
     );
-  }, [applySnapshot, data]);
+  }, [applySnapshot, data, demoEdition]);
 
   const client = data?.detail.client;
   const identityEvidence = client?.identity?.evidence ?? [];

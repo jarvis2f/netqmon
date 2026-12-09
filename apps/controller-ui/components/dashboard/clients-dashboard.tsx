@@ -104,7 +104,8 @@ export function ClientsDashboard({
   const t = useTranslations("clients");
   const tNav = useTranslations("navigation");
   const tStatus = useTranslations("common.status");
-  const { isDemo } = useRuntimeMode();
+  const { isDemo, demoEdition } = useRuntimeMode();
+  const prevEditionRef = useRef(demoEdition);
   const router = useRouter();
   const searchRef = useRef<HTMLInputElement>(null);
 
@@ -138,8 +139,14 @@ export function ClientsDashboard({
 
   useEffect(() => {
     const controller = new AbortController();
+    const editionChanged = prevEditionRef.current !== demoEdition;
+    if (editionChanged) {
+      prevEditionRef.current = demoEdition;
+    }
     async function load() {
-      setLoading(true);
+      if (!editionChanged) {
+        setLoading(true);
+      }
       try {
         const [clientsRes, overviewRes] = await Promise.all([
           fetch("/api/clients?limit=200", {
@@ -184,7 +191,7 @@ export function ClientsDashboard({
     }
     void load();
     return () => controller.abort();
-  }, [reloadKey, t]);
+  }, [demoEdition, reloadKey, t]);
 
   const applySnapshot = useCallback((snapshot: RealtimeSnapshot) => {
     setTotalThroughput(
@@ -224,6 +231,7 @@ export function ClientsDashboard({
   }, []);
 
   useEffect(() => {
+    void demoEdition;
     return subscribeVisibleEventSource(
       "/api/realtime?summary=true&clients=true",
       (events) => {
@@ -256,7 +264,7 @@ export function ClientsDashboard({
         events.onerror = () => setStreamConnected(false);
       },
     );
-  }, [applySnapshot]);
+  }, [applySnapshot, demoEdition]);
 
   useEffect(() => {
     const tick = () => setNow(Date.now());

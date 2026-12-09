@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, lazy, useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { Link, useRouter } from "@/lib/navigation";
 import { useLocale, useTranslations } from "use-intl";
 import {
@@ -86,7 +86,8 @@ export function DestinationsDashboard({
   initialView?: "table" | "map";
 }) {
   const t = useTranslations("destinations");
-  const { isDemo } = useRuntimeMode();
+  const { isDemo, demoEdition } = useRuntimeMode();
+  const prevEditionRef = useRef(demoEdition);
   const tNav = useTranslations("navigation");
   const tStatus = useTranslations("common.status");
   const locale = useLocale();
@@ -145,9 +146,15 @@ export function DestinationsDashboard({
 
   useEffect(() => {
     const controller = new AbortController();
+    const editionChanged = prevEditionRef.current !== demoEdition;
+    if (editionChanged) {
+      prevEditionRef.current = demoEdition;
+    }
     async function load() {
-      setLoading(true);
-      setGeoLoading(true);
+      if (!editionChanged) {
+        setLoading(true);
+        setGeoLoading(true);
+      }
       setGeoError(null);
       try {
         const bounds = rangeBounds(initialRange, initialFrom, initialTo);
@@ -212,6 +219,7 @@ export function DestinationsDashboard({
     void load();
     return () => controller.abort();
   }, [
+    demoEdition,
     initialFrom,
     initialPage,
     initialRange,

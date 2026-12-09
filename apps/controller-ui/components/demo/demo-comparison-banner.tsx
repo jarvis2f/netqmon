@@ -25,7 +25,7 @@ export function DemoComparisonBanner({
     setDemoEdition,
     openUpgradeModal,
   } = useRuntimeMode();
-  const storageKey = `netqmon_demo_banner_dismissed_${context}_${demoEdition}`;
+  const storageKey = `netqmon_demo_banner_dismissed_${context}`;
   const [dismissed, setDismissed] = useState(() => {
     if (typeof window === "undefined") return false;
     try {
@@ -75,7 +75,7 @@ export function DemoComparisonBanner({
     <div
       data-testid="demo-comparison-banner"
       className={cn(
-        "relative flex flex-col gap-3 rounded-lg border px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between",
+        "relative flex min-h-[60px] flex-col gap-3 rounded-lg border px-3.5 py-2.5 transition-colors sm:flex-row sm:items-center sm:justify-between",
         isPro
           ? "border-amber-500/30 bg-amber-500/[0.06]"
           : "border-primary/30 bg-primary/[0.06]",

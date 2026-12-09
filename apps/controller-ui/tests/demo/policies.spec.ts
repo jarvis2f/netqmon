@@ -171,11 +171,35 @@ test("demo supports Community vs Pro live edition switcher, Insights warning con
   );
   await dialog.getByRole("button", { name: "Close dialog" }).click();
 
-  // Switch to Community edition and verify URL/cookie routing updates real API data
+  // Switch to Community edition in-place (no full page reload) and verify real API data updates
+  await page.evaluate(() => {
+    (window as unknown as { __demoNoReload?: boolean }).__demoNoReload = true;
+  });
+  const switcherBoxBefore = await page
+    .getByRole("group", { name: "Switch Demo rule edition" })
+    .boundingBox();
+  const bannerBoxBefore = await page
+    .getByTestId("demo-comparison-banner")
+    .boundingBox();
   await page.getByRole("button", { name: "Community", exact: true }).click();
   await expect(
     page.getByRole("button", { name: "Community", exact: true }),
   ).toHaveAttribute("aria-pressed", "true");
+  expect(
+    await page.evaluate(
+      () => (window as unknown as { __demoNoReload?: boolean }).__demoNoReload,
+    ),
+  ).toBe(true);
+  const switcherBoxAfter = await page
+    .getByRole("group", { name: "Switch Demo rule edition" })
+    .boundingBox();
+  const bannerBoxAfter = await page
+    .getByTestId("demo-comparison-banner")
+    .boundingBox();
+  expect(switcherBoxAfter?.width).toBeCloseTo(switcherBoxBefore?.width ?? 0, 0);
+  expect(
+    Math.abs((bannerBoxAfter?.height ?? 0) - (bannerBoxBefore?.height ?? 0)),
+  ).toBeLessThanOrEqual(4);
 
   const proOverview = await (await request.get("/api/overview")).json();
   const commOverview = await (

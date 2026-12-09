@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -345,7 +346,8 @@ function withVisualScope(spec: PolicySpecV1): PolicySpecV1 {
 }
 
 export function PoliciesDashboard({ username }: { username: string }) {
-  const { isDemo } = useRuntimeMode();
+  const { isDemo, demoEdition } = useRuntimeMode();
+  const prevEditionRef = useRef(demoEdition);
   const t = useTranslations("policies") as unknown as PolicyTranslate;
   const common = useTranslations("common");
   const [gatewayOptions, setGatewayOptions] = useState<PolicyOption[]>([]);
@@ -427,13 +429,21 @@ export function PoliciesDashboard({ username }: { username: string }) {
   }, []);
 
   const loadPolicies = useCallback(async () => {
+    const editionChanged = prevEditionRef.current !== demoEdition;
+    if (editionChanged) {
+      prevEditionRef.current = demoEdition;
+      setPreviewResult(null);
+      setPreviewError(null);
+    }
     if (!gatewayId) {
       setPolicies([]);
       setPageData(null);
       setDeployment(null);
       return;
     }
-    setLoading(true);
+    if (!editionChanged) {
+      setLoading(true);
+    }
     setPageError(null);
     try {
       const fetchPage = (pageNumber: number) =>
@@ -473,7 +483,7 @@ export function PoliciesDashboard({ username }: { username: string }) {
     } finally {
       setLoading(false);
     }
-  }, [gatewayId, t]);
+  }, [demoEdition, gatewayId, t]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => void loadGateways(), 0);

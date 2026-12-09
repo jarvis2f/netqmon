@@ -7,6 +7,7 @@ import { Activity, ArrowDown, ArrowUp, CircleAlert, Users } from "lucide-react";
 import { useLocale, useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
 import { DemoComparisonBanner } from "@/components/demo/demo-comparison-banner";
+import { useRuntimeMode } from "@/components/runtime-mode-provider";
 import { MetricCard } from "@/components/data/metric-card";
 import { RankList, type RankItem } from "@/components/data/rank-list";
 import { SimpleTooltip } from "@/components/ui/tooltip";
@@ -124,6 +125,8 @@ export function OverviewDashboard({ username }: { username: string }) {
   const tNav = useTranslations("navigation");
   const locale = useLocale();
   const router = useRouter();
+  const { demoEdition } = useRuntimeMode();
+  const prevEditionRef = useRef(demoEdition);
 
   const [snapshot, setSnapshot] = useState<RealtimeSnapshot>(EMPTY_SNAPSHOT);
   const [deviceCount, setDeviceCount] = useState<number | null>(null);
@@ -355,6 +358,10 @@ export function OverviewDashboard({ username }: { username: string }) {
   useEffect(() => {
     mounted.current = true;
     const controller = new AbortController();
+    const editionChanged = prevEditionRef.current !== demoEdition;
+    if (editionChanged) {
+      prevEditionRef.current = demoEdition;
+    }
 
     const active = () => mounted.current && !controller.signal.aborted;
     async function loadOverview() {
@@ -389,7 +396,9 @@ export function OverviewDashboard({ username }: { username: string }) {
       to: String(to),
     });
     async function loadRank(resource: RankingResource) {
-      setRankLoading((current) => ({ ...current, [resource]: true }));
+      if (!editionChanged) {
+        setRankLoading((current) => ({ ...current, [resource]: true }));
+      }
       setRankErrors((current) => ({ ...current, [resource]: undefined }));
       try {
         const params = new URLSearchParams(summaryParams);
@@ -473,7 +482,7 @@ export function OverviewDashboard({ username }: { username: string }) {
       controller.abort();
       stopRealtime();
     };
-  }, [applySnapshot, categoryItems, locale, rankItems, t]);
+  }, [applySnapshot, categoryItems, demoEdition, locale, rankItems, t]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {

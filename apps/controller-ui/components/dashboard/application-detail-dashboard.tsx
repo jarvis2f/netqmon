@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useRouter } from "@/lib/navigation";
 import {
   ArrowDown,
@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
+import { useRuntimeMode } from "@/components/runtime-mode-provider";
 import { ClientDeviceIcon } from "@/components/icons/client-device-icon";
 import { DataTable, type ColumnDef } from "@/components/data/data-table";
 import { MetricCard } from "@/components/data/metric-card";
@@ -111,6 +112,8 @@ export function ApplicationDetailDashboard({
   const tFlows = useTranslations("flows.columns");
   const tStatus = useTranslations("common.status");
   const router = useRouter();
+  const { demoEdition } = useRuntimeMode();
+  const prevEditionRef = useRef(demoEdition);
 
   const [data, setData] = useState<DetailData | null>(null);
   const [selectedFlow, setSelectedFlow] = useState<FlowSummary | null>(null);
@@ -153,10 +156,16 @@ export function ApplicationDetailDashboard({
 
   useEffect(() => {
     const controller = new AbortController();
+    const editionChanged = prevEditionRef.current !== demoEdition;
+    if (editionChanged) {
+      prevEditionRef.current = demoEdition;
+    }
     async function load() {
       setDomainsPage(0);
       setDestinationsPage(0);
-      setLoading(true);
+      if (!editionChanged) {
+        setLoading(true);
+      }
       try {
         const encoded = encodeURIComponent(applicationId);
         const bounds = rangeBounds(initialRange, initialFrom, initialTo);
@@ -240,6 +249,7 @@ export function ApplicationDetailDashboard({
   }, [
     applicationId,
     categoryId,
+    demoEdition,
     initialFrom,
     initialRange,
     initialTo,

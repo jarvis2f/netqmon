@@ -24,9 +24,9 @@ export function DemoEditionControls() {
           onClick={() => setDemoEdition("community")}
           aria-pressed={demoEdition === "community"}
           className={cn(
-            "rounded px-2 py-0.5 transition-colors cursor-pointer",
+            "rounded px-2 py-0.5 font-medium transition-colors cursor-pointer",
             demoEdition === "community"
-              ? "bg-surface text-foreground shadow-xs font-semibold"
+              ? "bg-surface text-foreground shadow-xs"
               : "text-foreground-muted hover:text-foreground",
           )}
         >
@@ -37,9 +37,9 @@ export function DemoEditionControls() {
           onClick={() => setDemoEdition("pro")}
           aria-pressed={demoEdition === "pro"}
           className={cn(
-            "inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors cursor-pointer",
+            "inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium transition-colors cursor-pointer",
             demoEdition === "pro"
-              ? "bg-amber-500/15 text-amber-600 dark:text-amber-400 shadow-xs font-semibold"
+              ? "bg-amber-500/15 text-amber-600 dark:text-amber-400 shadow-xs"
               : "text-foreground-muted hover:text-foreground",
           )}
         >

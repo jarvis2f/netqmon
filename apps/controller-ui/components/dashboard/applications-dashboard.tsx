@@ -6,6 +6,7 @@ import { Search } from "lucide-react";
 import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
 import { DemoComparisonBanner } from "@/components/demo/demo-comparison-banner";
+import { useRuntimeMode } from "@/components/runtime-mode-provider";
 import { DataTable, type ColumnDef } from "@/components/data/data-table";
 import {
   TimeRangePicker,
@@ -63,6 +64,8 @@ export function ApplicationsDashboard({
   const t = useTranslations("applications");
   const tNav = useTranslations("navigation");
   const tStatus = useTranslations("common.status");
+  const { demoEdition } = useRuntimeMode();
+  const hasLoadedRef = useRef(false);
   const router = useRouter();
   const searchRef = useRef<HTMLInputElement>(null);
 
@@ -82,7 +85,7 @@ export function ApplicationsDashboard({
   useEffect(() => {
     const controller = new AbortController();
     async function load() {
-      setLoading(true);
+      if (!hasLoadedRef.current) setLoading(true);
       try {
         const bounds = rangeBounds(initialRange, initialFrom, initialTo);
         const params = new URLSearchParams({
@@ -104,6 +107,7 @@ export function ApplicationsDashboard({
           );
         setItems(envelope.data);
         setError(null);
+        hasLoadedRef.current = true;
       } catch (loadError) {
         if (!controller.signal.aborted)
           setError(
@@ -115,7 +119,7 @@ export function ApplicationsDashboard({
     }
     void load();
     return () => controller.abort();
-  }, [initialFrom, initialRange, initialTo, reloadKey, t]);
+  }, [demoEdition, initialFrom, initialRange, initialTo, reloadKey, t]);
 
   useEffect(() => {
     const handleShortcut = (event: KeyboardEvent) => {

@@ -1,10 +1,11 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "@/lib/navigation";
 import { ExternalLink } from "lucide-react";
 import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
+import { useRuntimeMode } from "@/components/runtime-mode-provider";
 import { ApplicationIcon } from "@/components/icons/application-icon";
 import { CategoryIcon } from "@/components/icons/category-icon";
 import { ClientDeviceIcon } from "@/components/icons/client-device-icon";
@@ -112,6 +113,8 @@ export function FlowsDashboard(props: Props) {
   const tActions = useTranslations("common.actions");
   const topologyLabels = useTopologyLabels();
   const router = useRouter();
+  const { demoEdition } = useRuntimeMode();
+  const prevEditionRef = useRef(demoEdition);
 
   const [items, setItems] = useState<FlowSummary[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -177,8 +180,14 @@ export function FlowsDashboard(props: Props) {
 
   useEffect(() => {
     const controller = new AbortController();
+    const editionChanged = prevEditionRef.current !== demoEdition;
+    if (editionChanged) {
+      prevEditionRef.current = demoEdition;
+    }
     async function load() {
-      setLoading(true);
+      if (!editionChanged) {
+        setLoading(true);
+      }
       try {
         const bounds = rangeBounds(
           props.initialRange,
@@ -233,6 +242,7 @@ export function FlowsDashboard(props: Props) {
     void load();
     return () => controller.abort();
   }, [
+    demoEdition,
     props.initialApplication,
     props.initialClient,
     props.initialCursor,

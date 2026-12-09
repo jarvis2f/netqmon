@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ChevronRight,
@@ -19,6 +19,7 @@ import {
 import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
 import { DemoComparisonBanner } from "@/components/demo/demo-comparison-banner";
+import { useRuntimeMode } from "@/components/runtime-mode-provider";
 import { PropertyRow, SidePanel } from "@/components/overlays/side-panel";
 import { EmptyState } from "@/components/states/empty-state";
 import { ErrorState } from "@/components/states/error-state";
@@ -273,6 +274,8 @@ export function InsightsDashboard({ username }: { username: string }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  const { demoEdition } = useRuntimeMode();
+  const hasLoadedRef = useRef(false);
 
   const metaFor = (category: InsightCategory) => {
     const Icon = categoryIcons[category] ?? Activity;
@@ -299,7 +302,7 @@ export function InsightsDashboard({ username }: { username: string }) {
   useEffect(() => {
     const controller = new AbortController();
     async function load() {
-      setLoading(true);
+      if (!hasLoadedRef.current) setLoading(true);
       try {
         const response = await fetch("/api/insights?limit=100", {
           cache: "no-store",
@@ -313,6 +316,7 @@ export function InsightsDashboard({ username }: { username: string }) {
           );
         setItems(envelope.data);
         setError(null);
+        hasLoadedRef.current = true;
       } catch (loadError) {
         if (!controller.signal.aborted) {
           setError(
@@ -325,7 +329,7 @@ export function InsightsDashboard({ username }: { username: string }) {
     }
     void load();
     return () => controller.abort();
-  }, [reloadKey, t]);
+  }, [demoEdition, reloadKey, t]);
 
   const visible = useMemo(
     () =>
