@@ -11,6 +11,11 @@ use crate::query_api::store::StoreQueries;
 
 pub(crate) const MAX_AGGREGATE_KEYS: usize = 100_000;
 
+/// Number of domains and applications included in one upload. The same subset
+/// is recorded for the seven-day automatic deduplication so an item that was
+/// never sent is not suppressed.
+pub(crate) const MAX_REPORTED_ITEMS: usize = 20;
+
 const DEFAULT_REPORTING_SCAN_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn reporting_scan_timeout() -> Duration {
