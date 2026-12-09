@@ -21,7 +21,7 @@ import { AppLayout } from "@/components/app-shell/app-layout";
 import { PropertyRow, SidePanel } from "@/components/overlays/side-panel";
 import { EmptyState } from "@/components/states/empty-state";
 import { ErrorState } from "@/components/states/error-state";
-import { TableSkeleton } from "@/components/states/loading-state";
+import { SkeletonBox } from "@/components/states/loading-state";
 import { formatBytes, formatPercent, formatTimestamp } from "@/lib/formatters";
 import type {
   ApiEnvelope,
@@ -443,14 +443,13 @@ export function InsightsDashboard({ username }: { username: string }) {
           affectedScope={t("observationsScope")}
           onRetry={() => setReloadKey((value) => value + 1)}
         />
-      ) : loading ? (
-        <TableSkeleton rows={6} cols={3} />
-      ) : visible.length === 0 ? (
+      ) : !loading && visible.length === 0 ? (
         <EmptyState title={t("noMatching")} description={t("noMatchingDesc")} />
       ) : (
         <section
           className="overflow-hidden rounded-md border border-border bg-surface"
           aria-label="Insight evidence ledger"
+          aria-busy={loading || undefined}
         >
           <div className="grid grid-cols-[40px_minmax(0,1fr)_auto] border-b border-border bg-surface-subtle/50 px-3 py-2 text-[10px] font-semibold uppercase tracking-[0.12em] text-foreground-muted">
             <span aria-hidden="true" />
@@ -458,64 +457,85 @@ export function InsightsDashboard({ username }: { username: string }) {
             <span className="pr-8">{t("time")}</span>
           </div>
           <div className="divide-y divide-border">
-            {visible.map((item) => {
-              const meta = metaFor(item.category);
-              const Icon = meta.icon;
-              const { title, reason } = resolveInsightText(item, t);
-              const sourceKey = `sources.${item.source}`;
-              const sourceLabel =
-                typeof tObj.has === "function" && tObj.has(sourceKey)
-                  ? translate(sourceKey)
-                  : item.source;
+            {loading
+              ? Array.from({ length: 6 }).map((_, index) => (
+                  <div
+                    key={index}
+                    className="grid w-full grid-cols-[40px_minmax(0,1fr)_auto] items-start gap-0 px-3 py-3"
+                  >
+                    <SkeletonBox className="mt-0.5 size-7 rounded-[5px]" />
+                    <div className="min-w-0 space-y-2 pr-5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <SkeletonBox className="h-3.5 w-32" />
+                        <SkeletonBox className="h-4 w-14" />
+                      </div>
+                      <SkeletonBox className="h-3 w-full max-w-md" />
+                      <SkeletonBox className="h-2.5 w-28" />
+                    </div>
+                    <div className="flex items-center gap-3 pl-3">
+                      <SkeletonBox className="h-3 w-12" />
+                      <SkeletonBox className="size-3.5" />
+                    </div>
+                  </div>
+                ))
+              : visible.map((item) => {
+                  const meta = metaFor(item.category);
+                  const Icon = meta.icon;
+                  const { title, reason } = resolveInsightText(item, t);
+                  const sourceKey = `sources.${item.source}`;
+                  const sourceLabel =
+                    typeof tObj.has === "function" && tObj.has(sourceKey)
+                      ? translate(sourceKey)
+                      : item.source;
 
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setSelected(item)}
-                  className="group grid w-full grid-cols-[40px_minmax(0,1fr)_auto] items-start gap-0 px-3 py-3 text-left outline-none transition-colors hover:bg-surface-hover focus-visible:bg-surface-hover focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring cursor-pointer"
-                  aria-label={t("inspectAria", { title })}
-                >
-                  <span
-                    className={cn(
-                      "mt-0.5 flex size-7 items-center justify-center rounded-[5px]",
-                      meta.accent,
-                    )}
-                  >
-                    <Icon className="size-3.5" aria-hidden="true" />
-                  </span>
-                  <span className="min-w-0 pr-5">
-                    <span className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-semibold text-foreground">
-                        {title}
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setSelected(item)}
+                      className="group grid w-full grid-cols-[40px_minmax(0,1fr)_auto] items-start gap-0 px-3 py-3 text-left outline-none transition-colors hover:bg-surface-hover focus-visible:bg-surface-hover focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring cursor-pointer"
+                      aria-label={t("inspectAria", { title })}
+                    >
+                      <span
+                        className={cn(
+                          "mt-0.5 flex size-7 items-center justify-center rounded-[5px]",
+                          meta.accent,
+                        )}
+                      >
+                        <Icon className="size-3.5" aria-hidden="true" />
                       </span>
-                      <span className="rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-foreground-muted">
-                        {meta.label}
+                      <span className="min-w-0 pr-5">
+                        <span className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-semibold text-foreground">
+                            {title}
+                          </span>
+                          <span className="rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-foreground-muted">
+                            {meta.label}
+                          </span>
+                        </span>
+                        <span className="mt-1 block max-w-4xl text-[11px] leading-5 text-foreground-secondary">
+                          {reason}
+                        </span>
+                        <span className="mt-1 block font-mono text-[9px] uppercase tracking-wider text-foreground-muted">
+                          {sourceLabel}
+                          {item.affected_client
+                            ? ` · ${item.affected_client.name}`
+                            : ""}
+                        </span>
                       </span>
-                    </span>
-                    <span className="mt-1 block max-w-4xl text-[11px] leading-5 text-foreground-secondary">
-                      {reason}
-                    </span>
-                    <span className="mt-1 block font-mono text-[9px] uppercase tracking-wider text-foreground-muted">
-                      {sourceLabel}
-                      {item.affected_client
-                        ? ` · ${item.affected_client.name}`
-                        : ""}
-                    </span>
-                  </span>
-                  <span
-                    className="flex items-center gap-3 whitespace-nowrap pl-3 text-[10px] text-foreground-muted"
-                    title={formatTimestamp(item.time, "tooltip")}
-                  >
-                    {formatTimestamp(item.time, "relative")}
-                    <ChevronRight
-                      className="size-3.5 transition-transform group-hover:translate-x-0.5"
-                      aria-hidden="true"
-                    />
-                  </span>
-                </button>
-              );
-            })}
+                      <span
+                        className="flex items-center gap-3 whitespace-nowrap pl-3 text-[10px] text-foreground-muted"
+                        title={formatTimestamp(item.time, "tooltip")}
+                      >
+                        {formatTimestamp(item.time, "relative")}
+                        <ChevronRight
+                          className="size-3.5 transition-transform group-hover:translate-x-0.5"
+                          aria-hidden="true"
+                        />
+                      </span>
+                    </button>
+                  );
+                })}
           </div>
         </section>
       )}
