@@ -727,7 +727,7 @@ fn bounded_summaries_match_full_scan_across_eviction_reclassify_and_reopen() {
 
 #[test]
 fn budgets_are_consistent_and_reject_pre_write_across_all_write_entrypoints() {
-    assert_eq!(DEFAULT_HOT_SESSION_BUDGET, 4 * 1024 * 1024);
+    assert_eq!(DEFAULT_HOT_SESSION_BUDGET, 64 * 1024 * 1024);
     assert_eq!(DEFAULT_HOT_CONTRIB_BUDGET, 4 * 1024 * 1024);
     assert_eq!(DEFAULT_COLD_CONTRIB_BUDGET, 4 * 1024 * 1024 * 1024);
     assert_eq!(DEFAULT_CONTRIB_TEMP_BUDGET, 256 * 1024 * 1024);
@@ -1313,8 +1313,8 @@ fn device_last_traffic_seen_survives_cold_eviction_windows_and_reopen_without_co
 }
 
 #[test]
-fn hot_session_budget_setter_supports_zero_unlimited_high_and_default_4mib() {
-    assert_eq!(DEFAULT_HOT_SESSION_BUDGET, 4 * 1024 * 1024);
+fn hot_session_budget_setter_supports_zero_unlimited_high_and_default_64mib() {
+    assert_eq!(DEFAULT_HOT_SESSION_BUDGET, 64 * 1024 * 1024);
 
     let (_dir, mut engine) = setup();
     engine.set_test_hot_session_evict_enabled(true);
@@ -1338,7 +1338,7 @@ fn hot_session_budget_setter_supports_zero_unlimited_high_and_default_4mib() {
         PersistDisposition::Accepted
     );
 
-    engine.set_test_hot_session_max_bytes(64 * 1024 * 1024);
+    engine.set_test_hot_session_max_bytes(128 * 1024 * 1024);
     let many_flows: Vec<FlowDelta> = (0..5_000u32)
         .map(|i| FlowDelta {
             client_port: 20_000 + (i % 40_000),
@@ -1365,12 +1365,22 @@ fn hot_session_budget_setter_supports_zero_unlimited_high_and_default_4mib() {
     );
 
     engine.set_test_hot_session_max_bytes(DEFAULT_HOT_SESSION_BUDGET);
+    let mut within_64mib = batch(3, BASE + 1_500, 100);
+    within_64mib.flows[0].client_port = 55_554;
+    within_64mib.flows[0].source_segment = "z".repeat(5 * 1024 * 1024);
+    assert_eq!(
+        engine
+            .append_batch(&within_64mib, &[], BASE + 1_500)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+
     let ack_before = engine.ingest.acknowledged_through();
-    let mut over_4mib = batch(3, BASE + 2_000, 100);
-    over_4mib.flows[0].client_port = 55_555;
-    over_4mib.flows[0].source_segment = "y".repeat(5 * 1024 * 1024);
+    let mut over_64mib = batch(4, BASE + 2_000, 100);
+    over_64mib.flows[0].client_port = 55_555;
+    over_64mib.flows[0].source_segment = "y".repeat(48 * 1024 * 1024);
     let err = engine
-        .append_batch(&over_4mib, &[], BASE + 2_000)
+        .append_batch(&over_64mib, &[], BASE + 2_000)
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::StorageFull);
     assert!(err.to_string().contains("CapacityExhausted"));
