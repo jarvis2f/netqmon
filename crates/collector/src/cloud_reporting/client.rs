@@ -143,6 +143,7 @@ mod tests {
             ndpi,
             coverage_from: 0,
             truncated: false,
+            deadline_hit: false,
         }
     }
 

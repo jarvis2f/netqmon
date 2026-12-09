@@ -18,6 +18,7 @@ fn recognition_session_summary_with_budget_marks_truncated_when_deadline_expires
         .recognition_session_summary_with_budget(window, &budget)
         .unwrap();
     assert!(summary.recognition_truncated);
+    assert!(summary.deadline_hit);
     assert!(
         engine
             .recognition_session_summary(window)
@@ -25,6 +26,67 @@ fn recognition_session_summary_with_budget_marks_truncated_when_deadline_expires
             .groups
             .is_empty()
     );
+}
+
+#[test]
+fn recognition_summary_marks_a_fully_evicted_window_as_coverage_truncation() {
+    let (_dir, mut engine) = setup();
+    append(&mut engine, 1, BASE, 10);
+    let now = BASE + 2 * DAY;
+    engine.maintain_retention(now, POLICY, 1).unwrap();
+    let window = TimeWindow {
+        from_ms: BASE as i64,
+        to_ms: (BASE + HOUR) as i64,
+    };
+    let summary = engine.recognition_session_summary(window).unwrap();
+    assert_eq!(summary.coverage_from, BASE + HOUR);
+    assert!(summary.recognition_truncated);
+    assert!(!summary.deadline_hit);
+    assert!(summary.groups.is_empty());
+}
+
+#[test]
+fn fully_evicted_window_skips_an_expired_budget() {
+    let (_dir, mut engine) = setup();
+    append(&mut engine, 1, BASE, 10);
+    let now = BASE + 2 * DAY;
+    engine.maintain_retention(now, POLICY, 1).unwrap();
+    let budget_engine = crate::query::QueryEngine::new(crate::query::QueryLimits {
+        timeout: std::time::Duration::from_nanos(1),
+        ..crate::query::QueryLimits::default()
+    })
+    .unwrap();
+    let budget = budget_engine.session_scan_budget();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let window = TimeWindow {
+        from_ms: BASE as i64,
+        to_ms: (BASE + HOUR) as i64,
+    };
+    let summary = engine
+        .recognition_session_summary_with_budget(window, &budget)
+        .unwrap();
+    assert_eq!(summary.coverage_from, BASE + HOUR);
+    assert!(summary.recognition_truncated);
+    assert!(!summary.deadline_hit);
+    assert!(summary.groups.is_empty());
+}
+
+#[test]
+fn recognition_summary_clips_to_retention_and_keeps_covered_groups() {
+    let (_dir, mut engine) = setup();
+    append(&mut engine, 1, BASE, 10);
+    append(&mut engine, 2, BASE + DAY + HOUR, 20);
+    let now = BASE + 2 * DAY;
+    engine.maintain_retention(now, POLICY, 1).unwrap();
+    let window = TimeWindow {
+        from_ms: BASE as i64,
+        to_ms: (BASE + 2 * DAY) as i64,
+    };
+    let summary = engine.recognition_session_summary(window).unwrap();
+    assert_eq!(summary.coverage_from, BASE + DAY);
+    assert!(summary.recognition_truncated);
+    assert!(!summary.deadline_hit);
+    assert!(!summary.groups.is_empty());
 }
 
 #[test]

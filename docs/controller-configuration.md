@@ -164,6 +164,13 @@ Privacy:
 - Domains reported within the last 7 days are skipped for automatic runs; manual runs can bypass this filter.
 - The report payload is capped at 20 domains and 20 applications per submission.
 
+Coverage and empty reports:
+
+- The automatic report targets the last complete UTC day and starts within six hours after it ends, using a per-installation offset.
+- Reports are clipped to the retained session interval. `coverage.from` and `coverage.truncated` describe the portion actually scanned. When the target day predates session retention entirely, the scan finishes as `empty` rather than as an error.
+- A completed scan with no reportable items is recorded as `empty`: nothing is uploaded and the window is not retried. Only a scan that reaches `NETQMON_RECOGNITION_SCAN_TIMEOUT_MS` is retried (up to three times with backoff), because a later attempt can still examine the same window.
+- With the default `flow_sessions_days=1`, the start of the previous UTC day is already outside the retention window when the report runs, so routine reports are partially truncated. Set the session retention policy to `flow_sessions_days=2` when full-day coverage is required; this increases archived session disk usage.
+
 ---
 
 ## 3. Production Deployment Example
