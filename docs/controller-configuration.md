@@ -40,6 +40,7 @@ In a standard deployment (such as via `docker-compose.yml`), the Controller cont
 | `NETQMON_STORAGE_BACKEND` | `local` | Supported values are `local` (SQLite control plane and journal/Parquet traffic with Rust columnar queries) and `clickhouse`. |
 | `NETQMON_COLLECTOR_DATABASE_PATH` | `/data/netqmon.db` | Path to the local SQLite control-plane database. |
 | `NETQMON_TRAFFIC_DATA_DIR` | `<NETQMON_COLLECTOR_DATABASE_PATH>.traffic` | Dedicated directory for local traffic storage (`journal-*.log`, `ingest-seal.json`, `ingest-checkpoint.json`, `ingest-batches.log`, `.traffic-writer.lock`, and `traffic-archive/` containing `manifest-*.json` and `part-*.parquet`). Used by read, write, and maintenance paths when `NETQMON_STORAGE_BACKEND=local`. |
+| `NETQMON_HOT_SESSION_MAX_BYTES` | `4194304` (4 MiB) | Maximum resident bytes for hot flow sessions in the local backend. When the budget is exhausted, ingest rejects telemetry with `503 CapacityExhausted: hot session budget exceeded`, and the gateway and its clients appear offline until sessions are archived or the limit is raised. Raise it for busy gateways (for example `268435456` / 256 MiB). The value bounds memory and does not change retention. |
 | `NETQMON_LICENSE_STATE_PATH` | `/data/license.json` | Persistent license identity and installation credential state. Keep this path on the persistent `/data` volume so the installation ID survives container replacement. |
 | `NETQMON_CLICKHOUSE_URL` | `http://clickhouse:8123` | ClickHouse HTTP endpoint URL (applicable when `NETQMON_STORAGE_BACKEND=clickhouse`). |
 | `NETQMON_CLICKHOUSE_DATABASE` | `default` | ClickHouse database name. |
@@ -49,6 +50,8 @@ In a standard deployment (such as via `docker-compose.yml`), the Controller cont
 | `NETQMON_QUERY_HOT_SCAN_ROWS` | `2000000` | Maximum in-memory session records one request may walk. A busy gateway creates one session per connection, so this must stay above the retained session count or full-index endpoints (`/internal/settings/diagnostics`, `/internal/insights`) answer `query_budget_exceeded`. |
 | `NETQMON_QUERY_SCAN_ROWS` | `4000000` | Maximum archived rows one request may scan. |
 | `NETQMON_QUERY_SCAN_BYTES` | `1073741824` | Maximum charged bytes for one scan. |
+
+Hot-session budget: the local backend keeps active and recently ended flow sessions in memory up to `NETQMON_HOT_SESSION_MAX_BYTES` (4 MiB by default). When the budget is exhausted, ingest rejects telemetry with `503 CapacityExhausted: hot session budget exceeded`; the gateway then appears offline and policies cannot classify new flows. Raise the limit for busy gateways (for example `268435456`, 256 MiB) and restart the Collector. The budget bounds resident memory only; retention and the Parquet archive are unchanged. Use the `traffic resident composition` log line (`hot_session_bytes`) to size it.
 
 Local traffic queries read the in-memory traffic projection and Parquet columns directly. Archived scans select the parts and row groups that overlap the requested window and read the columns required by the query.
 
@@ -91,7 +94,7 @@ netqmon-migrate --from /data/netqmon.db --to /data/netqmon-1.2.db --dry-run
 netqmon-migrate --from /data/netqmon.db --to /data/netqmon-1.2.db
 ```
 
-Migrated tables: `sites`, `gateways`, `users`, `devices` (including `display_name` and `device_type_override`), `device_addresses`, `device_evidence`, and `settings`. Traffic (`traffic_*`, `flow_*`, `flow_rollup_*`), DNS observations, ingest batches, auth sessions, and self-host endpoint evidence are not migrated. After the import, set `NETQMON_STORAGE_BACKEND=local` and `NETQMON_COLLECTOR_DATABASE_PATH=/data/netqmon-1.2.db` before starting the 1.2.0 Collector. The target must be a new path unless `--merge` is passed; `--skip-orphans` drops rows whose foreign keys are missing in the source, and `--without-evidence` skips `device_evidence`. A non-empty source `-wal` sidecar is rejected, so checkpoint the source first.
+Migrated tables: `sites`, `gateways`, `users`, `devices` (including `display_name` and `device_type_override`), `device_addresses`, `device_evidence`, and `settings`. Traffic (`traffic_*`, `flow_*`, `flow_rollup_*`), DNS observations, ingest batches, auth sessions, and self-host endpoint evidence are not migrated. After the import, set `NETQMON_STORAGE_BACKEND=local` and `NETQMON_COLLECTOR_DATABASE_PATH=/data/netqmon-1.2.db` before starting the 1.2.0 Collector. The target must be a new path unless `--merge` is passed; `--skip-orphans` drops rows whose foreign keys are missing in the source, and `--without-evidence` skips `device_evidence`. A non-empty source `-wal` sidecar is rejected, so checkpoint the source first. For busy gateways, also raise `NETQMON_HOT_SESSION_MAX_BYTES` (see Storage & Database Configuration) to avoid telemetry rejection after migration.
 
 The `flow_sessions_days` setting controls session retention: maintenance evicts finished sessions older than the retention window from the projection and cold archive. Sessions still inside the attribution window or inside the retention window are kept.
 
