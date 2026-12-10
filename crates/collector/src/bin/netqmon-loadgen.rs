@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use netqmon_protocol::v1::{
@@ -10,6 +10,7 @@ use netqmon_protocol::v1::{
 };
 use netqmon_protocol::{PROTOCOL_VERSION, encode_telemetry_batch};
 use prost::Message;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -68,6 +69,66 @@ struct Config {
     dry_run: bool,
     verify_replay: bool,
     identified_devices: bool,
+    credential_in: Option<PathBuf>,
+    credential_out: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Credentials {
+    gateway_id: String,
+    agent_token: String,
+    boot_id: String,
+    address: String,
+}
+
+impl Credentials {
+    fn from_enrollment(config: &Config, enrollment: &EnrollResponse) -> Self {
+        Self {
+            gateway_id: enrollment.gateway_id.clone(),
+            agent_token: enrollment.agent_token.clone(),
+            boot_id: config.boot_id.clone(),
+            address: config.address.clone(),
+        }
+    }
+
+    fn from_json(text: &str) -> Result<Self, Box<dyn Error>> {
+        let credentials: Self = serde_json::from_str(text)?;
+        if credentials.gateway_id.is_empty() || credentials.agent_token.is_empty() {
+            return Err("credential JSON is missing gateway_id or agent_token".into());
+        }
+        if credentials.boot_id.is_empty() {
+            return Err("credential JSON is missing boot_id".into());
+        }
+        Ok(credentials)
+    }
+
+    fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    fn into_enrollment(self) -> EnrollResponse {
+        EnrollResponse {
+            gateway_id: self.gateway_id,
+            agent_token: self.agent_token,
+            protocol_version: PROTOCOL_VERSION,
+        }
+    }
+}
+
+fn read_credentials(path: &Path) -> Result<Credentials, Box<dyn Error>> {
+    Credentials::from_json(&fs::read_to_string(path)?)
+}
+
+fn write_credentials(
+    path: &Path,
+    config: &Config,
+    enrollment: &EnrollResponse,
+) -> Result<(), Box<dyn Error>> {
+    fs::write(
+        path,
+        Credentials::from_enrollment(config, enrollment).to_json()?,
+    )?;
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -82,7 +143,8 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     if config.scenario == Scenario::Replay {
         return replay(config).await;
     }
-    let enrollment = enroll(&config).await?;
+    let mut config = config;
+    let enrollment = enroll_with_credentials(&mut config).await?;
     for sequence in 1..=config.batches {
         let batch = batch(&config, &enrollment.gateway_id, sequence);
         let encoded = encode_telemetry_batch(&batch, 1)?;
@@ -209,6 +271,8 @@ impl Config {
         let mut dry_run = false;
         let mut verify_replay = false;
         let mut identified_devices = false;
+        let mut credential_in = None;
+        let mut credential_out = None;
         let mut positional = Vec::new();
         let mut arguments = arguments.peekable();
         while let Some(argument) = arguments.next() {
@@ -250,6 +314,18 @@ impl Config {
                 }
                 "--saturate" => saturate = true,
                 "--identified-devices" => identified_devices = true,
+                "--credential-in" => {
+                    credential_in = Some(PathBuf::from(
+                        arguments.next().ok_or("--credential-in requires a value")?,
+                    ))
+                }
+                "--credential-out" => {
+                    credential_out = Some(PathBuf::from(
+                        arguments
+                            .next()
+                            .ok_or("--credential-out requires a value")?,
+                    ))
+                }
                 "--out" => {
                     out = Some(PathBuf::from(
                         arguments.next().ok_or("--out requires a value")?,
@@ -311,6 +387,8 @@ impl Config {
             dry_run,
             verify_replay,
             identified_devices,
+            credential_in,
+            credential_out,
         })
     }
 }
@@ -319,7 +397,8 @@ fn print_usage() {
     println!(
         "usage: netqmon-loadgen <collector-address> <enrollment-token> [batches] \
          [--scenario basic|pipeline|ipv6|dns|all|replay] [--input CSV] [--flow-batch N] [--concurrency N] [--rate FLOWS_PER_SEC|--saturate] \
-         [--out JSON] [--dry-run] [--verify-replay] [--boot-id ID] [--gateway-name NAME] [--start-ms UNIX_MS]"
+         [--out JSON] [--dry-run] [--verify-replay] [--boot-id ID] [--gateway-name NAME] [--start-ms UNIX_MS] \
+         [--credential-in JSON] [--credential-out JSON]"
     );
 }
 
@@ -477,6 +556,7 @@ fn replay_batch(
     batch
 }
 async fn replay(config: Config) -> Result<(), Box<dyn Error>> {
+    let mut config = config;
     if config.rate.is_some_and(|r| !r.is_finite() || r <= 0.0) {
         return Err("--rate must be positive".into());
     }
@@ -493,7 +573,7 @@ async fn replay(config: Config) -> Result<(), Box<dyn Error>> {
     let enrollment = if config.dry_run {
         None
     } else {
-        Some(enroll(&config).await?)
+        Some(enroll_with_credentials(&mut config).await?)
     };
     let buckets = replay_buckets(rows, config.concurrency);
     let workers = buckets
@@ -643,6 +723,25 @@ fn telemetry_headers(
         headers.push(("Content-Encoding", encoding.to_owned()));
     }
     headers
+}
+
+async fn enroll_with_credentials(config: &mut Config) -> Result<EnrollResponse, Box<dyn Error>> {
+    if let Some(path) = config.credential_in.clone() {
+        let credentials = read_credentials(&path)?;
+        config.boot_id = credentials.boot_id.clone();
+        println!(
+            "netqmon-loadgen reused credentials for gateway {} from {}",
+            credentials.gateway_id,
+            path.display()
+        );
+        return Ok(credentials.into_enrollment());
+    }
+    let enrollment = enroll(config).await?;
+    if let Some(path) = config.credential_out.as_ref() {
+        write_credentials(path, config, &enrollment)?;
+        println!("netqmon-loadgen wrote credentials to {}", path.display());
+    }
+    Ok(enrollment)
 }
 
 async fn enroll(config: &Config) -> Result<EnrollResponse, Box<dyn Error>> {
@@ -1163,6 +1262,108 @@ mod replay_tests {
             assert_eq!(dns.domain, rows[0].domain.as_deref().unwrap());
             assert_eq!(dns.observed_at_unix_ms, rows[0].first);
         }
+    }
+
+    #[test]
+    fn credential_flags_parse_independently_and_together() {
+        let parse =
+            |args: &[&str]| Config::parse(args.iter().map(|arg| (*arg).to_owned())).unwrap();
+        let out_only = parse(&[
+            "--scenario",
+            "replay",
+            "--dry-run",
+            "--credential-out",
+            "a.json",
+        ]);
+        assert_eq!(
+            out_only.credential_out.as_deref(),
+            Some(std::path::Path::new("a.json"))
+        );
+        assert_eq!(out_only.credential_in, None);
+        let in_only = parse(&[
+            "--scenario",
+            "replay",
+            "--dry-run",
+            "--credential-in",
+            "a.json",
+        ]);
+        assert_eq!(
+            in_only.credential_in.as_deref(),
+            Some(std::path::Path::new("a.json"))
+        );
+        assert_eq!(in_only.credential_out, None);
+        let both = parse(&[
+            "--scenario",
+            "replay",
+            "--dry-run",
+            "--credential-in",
+            "in.json",
+            "--credential-out",
+            "out.json",
+        ]);
+        assert_eq!(
+            both.credential_in.as_deref(),
+            Some(std::path::Path::new("in.json"))
+        );
+        assert_eq!(
+            both.credential_out.as_deref(),
+            Some(std::path::Path::new("out.json"))
+        );
+        for flag in ["--credential-in", "--credential-out"] {
+            assert!(Config::parse([flag].map(str::to_owned).into_iter()).is_err());
+        }
+    }
+
+    #[test]
+    fn credential_file_round_trips_without_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.json");
+        let config = Config::parse(
+            [
+                "--scenario",
+                "replay",
+                "--dry-run",
+                "--boot-id",
+                "boot-seed",
+            ]
+            .map(str::to_owned)
+            .into_iter(),
+        )
+        .unwrap();
+        let enrollment = EnrollResponse {
+            gateway_id: "gw-1".into(),
+            agent_token: "secret-token".into(),
+            protocol_version: PROTOCOL_VERSION,
+        };
+        write_credentials(&path, &config, &enrollment).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["gateway_id"], "gw-1");
+        assert_eq!(parsed["agent_token"], "secret-token");
+        assert_eq!(parsed["boot_id"], "boot-seed");
+        let reused = read_credentials(&path).unwrap();
+        assert_eq!(reused.gateway_id, "gw-1");
+        assert_eq!(reused.agent_token, "secret-token");
+        assert_eq!(reused.boot_id, "boot-seed");
+        let expected = Credentials::from_enrollment(&config, &enrollment);
+        assert_eq!(reused, expected);
+        assert_eq!(
+            Credentials::from_json(&reused.to_json().unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(reused.into_enrollment(), enrollment);
+    }
+
+    #[test]
+    fn credential_json_rejects_incomplete_payloads() {
+        assert!(Credentials::from_json(r#"{"gateway_id":"gw","boot_id":"b"}"#).is_err());
+        assert!(
+            Credentials::from_json(
+                r#"{"gateway_id":"gw","agent_token":"t","boot_id":"","address":"x"}"#
+            )
+            .is_err()
+        );
+        assert!(Credentials::from_json("not json").is_err());
     }
 
     #[test]

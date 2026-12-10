@@ -122,6 +122,7 @@ async fn get_license(State(state): State<CollectorState>) -> Response {
             data: status,
             pagination: None,
             precision: None,
+            truncated: false,
         })
         .into_response(),
         Err(error) => api_error(
@@ -149,6 +150,7 @@ async fn activate_license(
             data: status,
             pagination: None,
             precision: None,
+            truncated: false,
         })
         .into_response(),
         Err(error) => api_error(StatusCode::BAD_GATEWAY, "license_activation_failed", &error),
@@ -162,6 +164,7 @@ async fn check_license(State(state): State<CollectorState>) -> Response {
             data: status,
             pagination: None,
             precision: None,
+            truncated: false,
         })
         .into_response(),
         Err(error) => api_error(StatusCode::BAD_GATEWAY, "license_check_failed", &error),
@@ -245,6 +248,12 @@ struct SuccessEnvelope<T> {
     pagination: Option<Pagination>,
     #[serde(skip_serializing_if = "Option::is_none")]
     precision: Option<Value>,
+    #[serde(skip_serializing_if = "is_false")]
+    truncated: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Serialize)]
@@ -923,16 +932,33 @@ async fn client_related(
         Ok(value) => value,
         Err(message) => return api_error(StatusCode::BAD_REQUEST, "invalid_scope", message),
     };
-    let inner = state.query();
+    // Resolve the client identity from the control-plane database, then release
+    // the read snapshot before any traffic scan starts.
+    let (identity, classifier) = {
+        let inner = state.query();
+        let identity = match store::device_identity(inner.storage.connection(), id) {
+            Ok(identity) => identity,
+            Err(error) => return store::respond(Err(error)),
+        };
+        (identity, inner.classifier.clone())
+    };
     if let Some(traffic_queries) = &state.traffic_queries {
         return store::serve(traffic_queries, |queries| {
-            queries.client_related(&inner, id, &relation, page, (from, to), scope)
+            queries.client_related(
+                &classifier,
+                identity.as_ref(),
+                &relation,
+                page,
+                (from, to),
+                scope,
+            )
         });
     }
+    let inner = state.query();
     if let Some(clickhouse) = inner.storage.clickhouse_storage() {
         if !matches!(
             relation.as_str(),
-            "traffic" | "applications" | "domains" | "destinations" | "flows"
+            "traffic" | "applications" | "domains" | "destinations" | "flows" | "associations"
         ) {
             return api_error(
                 StatusCode::NOT_FOUND,
@@ -940,40 +966,67 @@ async fn client_related(
                 "client relation was not found",
             );
         }
+        if relation == "associations" {
+            let mut combined = serde_json::Map::new();
+            for relation in ["applications", "domains", "destinations"] {
+                let value = match clickhouse.query_client_related(
+                    id,
+                    relation,
+                    from,
+                    to,
+                    scope,
+                    page.limit,
+                    page.offset,
+                ) {
+                    Ok(value) => {
+                        enrich_clickhouse_client_relation(relation, value, &inner.classifier)
+                    }
+                    Err(error) => return storage_error(error),
+                };
+                combined.insert(relation.to_owned(), value);
+            }
+            return api_ok(Value::Object(combined));
+        }
         return clickhouse
             .query_client_related(id, &relation, from, to, scope, page.limit, page.offset)
-            .map(|mut value| {
-                if let Some(items) = value.as_array_mut() {
-                    if matches!(relation.as_str(), "applications" | "flows") {
-                        for item in items {
-                            let app = item["application_id"]
-                                .as_str()
-                                .or_else(|| item["application"].as_str())
-                                .unwrap_or("unknown");
-                            let metadata = inner.classifier.application_metadata(app);
-                            if relation == "applications" {
-                                if let Some(object) = item.as_object_mut() {
-                                    object.insert(
-                                        "name".to_owned(),
-                                        json!(metadata.as_ref().map(|value| value.name.clone())),
-                                    );
-                                    object.insert("icon".to_owned(), icon_json(metadata));
-                                }
-                            } else if let Some(object) = item.as_object_mut() {
-                                object.insert(
-                                    "application_name".to_owned(),
-                                    json!(metadata.as_ref().map(|value| value.name.clone())),
-                                );
-                                object.insert("icon".to_owned(), icon_json(metadata));
-                            }
-                        }
-                    }
-                }
-                value
-            })
+            .map(|value| enrich_clickhouse_client_relation(&relation, value, &inner.classifier))
             .map_or_else(storage_error, api_ok);
     }
     storage_error(TRAFFIC_BACKEND_UNAVAILABLE)
+}
+
+fn enrich_clickhouse_client_relation(
+    relation: &str,
+    mut value: Value,
+    classifier: &crate::classifier::ClassifierHandle,
+) -> Value {
+    if let Some(items) = value.as_array_mut() {
+        if matches!(relation, "applications" | "flows") {
+            for item in items {
+                let app = item["application_id"]
+                    .as_str()
+                    .or_else(|| item["application"].as_str())
+                    .unwrap_or("unknown");
+                let metadata = classifier.application_metadata(app);
+                if relation == "applications" {
+                    if let Some(object) = item.as_object_mut() {
+                        object.insert(
+                            "name".to_owned(),
+                            json!(metadata.as_ref().map(|value| value.name.clone())),
+                        );
+                        object.insert("icon".to_owned(), icon_json(metadata));
+                    }
+                } else if let Some(object) = item.as_object_mut() {
+                    object.insert(
+                        "application_name".to_owned(),
+                        json!(metadata.as_ref().map(|value| value.name.clone())),
+                    );
+                    object.insert("icon".to_owned(), icon_json(metadata));
+                }
+            }
+        }
+    }
+    value
 }
 
 async fn applications(
@@ -1823,10 +1876,32 @@ fn api_ok(data: Value) -> Response {
     success(data, None, None)
 }
 
+/// Successful response whose payload was cut short by the scan budget.
+fn partial_ok(data: Value) -> Response {
+    partial(data, None, None)
+}
+
 fn success(
     data: impl Serialize,
     pagination: Option<Pagination>,
     precision: Option<Value>,
+) -> Response {
+    success_truncated(data, pagination, precision, false)
+}
+
+fn partial(
+    data: impl Serialize,
+    pagination: Option<Pagination>,
+    precision: Option<Value>,
+) -> Response {
+    success_truncated(data, pagination, precision, true)
+}
+
+fn success_truncated(
+    data: impl Serialize,
+    pagination: Option<Pagination>,
+    precision: Option<Value>,
+    truncated: bool,
 ) -> Response {
     (
         StatusCode::OK,
@@ -1835,6 +1910,7 @@ fn success(
             data,
             pagination,
             precision,
+            truncated,
         }),
     )
         .into_response()

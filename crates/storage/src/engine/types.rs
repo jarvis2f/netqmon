@@ -95,6 +95,17 @@ pub struct SessionPageFilteredStats {
     pub columns_projected_max: usize,
 }
 
+/// Bounded work observed while scanning one client's sessions.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SessionClientScanStats {
+    pub parts_total: usize,
+    pub parts_examined: usize,
+    pub parts_skipped: usize,
+    pub row_groups_decoded: usize,
+    pub rows_decoded: usize,
+    pub rows_matched: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppClassificationSummary {
     pub last_seen_at_ms: u64,
@@ -149,6 +160,20 @@ pub struct OwnedSessionRecord {
 }
 
 impl OwnedSessionRecord {
+    /// Clone one borrowed session record.
+    #[must_use]
+    pub(crate) fn from_record(record: FlowSessionRecord<'_>) -> Self {
+        Self {
+            fact: record.fact.clone(),
+            attribution: record.attribution.clone(),
+            path_type: record.path_type,
+            nat: record.nat,
+            source_segment: record.source_segment.to_owned(),
+            destination_segment: record.destination_segment.to_owned(),
+            contributions: None,
+        }
+    }
+
     #[must_use]
     pub fn as_record(&self) -> FlowSessionRecord<'_> {
         FlowSessionRecord {

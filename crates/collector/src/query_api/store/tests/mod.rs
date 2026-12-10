@@ -9,6 +9,7 @@ use tower::ServiceExt;
 
 use super::*;
 
+mod client_scope;
 mod device_heartbeat_attribution;
 mod query_lock_contention;
 

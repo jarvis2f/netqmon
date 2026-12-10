@@ -58,6 +58,7 @@ pub use crate::fact::{
 };
 pub use crate::store::TimeWindow;
 
+mod client_scan;
 mod maintenance;
 mod projection;
 mod session;
@@ -65,6 +66,7 @@ mod session_query;
 mod summaries;
 mod types;
 
+pub use client_scan::ClientAssociationRecord;
 use projection::*;
 use session::*;
 use session_query::*;
@@ -73,8 +75,8 @@ use types::*;
 pub use types::{
     AppClassificationSummary, DestinationMetadata, FlowGroupSessionStats, FlowSessionRecord,
     InsightRow, InsightWindow, MaintainRetentionError, OwnedSessionRecord, RecognitionSessionGroup,
-    RecognitionSessionSummary, RetentionCommitStage, SessionCountsSummary, SessionDictMatch,
-    SessionPageFilter, SessionPageFilteredStats, session_id_string,
+    RecognitionSessionSummary, RetentionCommitStage, SessionClientScanStats, SessionCountsSummary,
+    SessionDictMatch, SessionPageFilter, SessionPageFilteredStats, session_id_string,
 };
 
 const FIRST_SEQ: u64 = 0;

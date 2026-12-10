@@ -512,6 +512,7 @@ async fn traffic_session_endpoints_enforce_scan_budgets_and_deadline() {
     );
     let (status, body) = get(&traffic, &scan_endpoints[1]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["truncated"], json!(true), "{body}");
     let (diag_status, diag_body) = get(&traffic, "/internal/settings/diagnostics").await;
     assert_eq!(diag_status, StatusCode::GATEWAY_TIMEOUT, "{diag_body}");
     assert_eq!(
