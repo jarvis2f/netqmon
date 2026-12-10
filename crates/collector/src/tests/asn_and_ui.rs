@@ -781,6 +781,41 @@ async fn request_timeout_returns_http_408() {
 }
 
 #[tokio::test]
+async fn ingest_routes_have_no_request_deadline() {
+    // Control routes keep the short deadline, while a batch is answered even
+    // when it outlives it: the collector only acknowledges after committing, so
+    // cutting the response short would turn a slow batch into a retry.
+    let router = public_router(test_state());
+    let control = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/test/slow")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(control.status(), StatusCode::REQUEST_TIMEOUT);
+
+    let ingest = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/test/ingest-slow")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ingest.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(ingest.into_body(), usize::MAX).await.unwrap(),
+        "late but answered"
+    );
+}
+
+#[tokio::test]
 async fn both_listeners_bind_and_internal_listener_is_loopback() {
     let config = CollectorConfig {
         public_addr: "127.0.0.1:0".parse().unwrap(),

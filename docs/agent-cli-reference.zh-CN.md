@@ -148,6 +148,9 @@ max_flows = 65536             # eBPF 流跟踪表最大容量
 
 # 容灾与重试队列
 telemetry_retry_buffer_bytes = 8388608      # 重试队列最大内存（字节，默认 8MB）
+telemetry_timeout_ms = 30000                # 单次上传的总超时（毫秒），超时后重发同一批次
+                                            # 应大于 Collector 最慢的单批处理耗时；
+                                            # 重试间隔按 1s、2s、4s… 递增，上限 30s
 
 # 流空闲超时判断
 tcp_idle_timeout_seconds = 120              # TCP 流无报文关闭超时
@@ -188,6 +191,7 @@ tcx_order = "last"            # TCX 挂载顺序: "first", "last"（默认 "last
 | `NETQMON_ALLOW_INSECURE_POLICY_WS` | `allow_insecure_policy_ws` | `true`（仅回环或 RFC 1918/ULA IP 地址允许使用 `ws://`） |
 | `NETQMON_POLL_INTERVAL_MS` | `poll_interval_ms` | `1000` |
 | `NETQMON_BATCH_INTERVAL_MS`| `batch_interval_ms` | `1000` |
+| `NETQMON_TELEMETRY_TIMEOUT_MS` | `telemetry_timeout_ms` | `30000` |
 | `NETQMON_MAX_FLOWS` | `max_flows` | `65536` |
 | `NETQMON_SAMPLE_ENABLED` | `sample_enabled` | `true` |
 | `NETQMON_LOG_LEVEL` | `log_level` | `info` |
