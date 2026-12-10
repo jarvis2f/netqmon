@@ -888,6 +888,7 @@ mod tests {
             credential_path,
             boot_id: "boot-test".into(),
             gateway_name: "gw-test".into(),
+            telemetry_timeout: DEFAULT_TELEMETRY_TIMEOUT,
         };
         let worker_buffer = Arc::clone(&buffer);
         let worker_shutdown = Arc::clone(&shutdown);
