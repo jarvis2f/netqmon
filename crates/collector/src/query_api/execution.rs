@@ -65,6 +65,7 @@ pub(super) fn cached_insights<T: serde::Serialize>(
                 data,
                 pagination: None,
                 precision: None,
+                truncated: false,
             };
             let encoded = match serde_json::to_vec(&envelope) {
                 Ok(encoded) if encoded.len() <= MAX_INSIGHTS_RESPONSE_BYTES => encoded,

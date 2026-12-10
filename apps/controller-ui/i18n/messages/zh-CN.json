@@ -575,6 +575,11 @@
       "waitingTraffic": "等待客户端流量",
       "clientOffline": "客户端离线",
       "knownAddresses": "已知网络地址",
+      "tabErrorTitle": "该分区加载失败",
+      "truncated": {
+        "title": "结果可能不完整",
+        "description": "采集器在查询预算用尽时停止统计，部分条目可能缺失。可缩小统计范围以查看更多内容。"
+      },
       "evidence": {
         "source": "来源",
         "field": "字段",

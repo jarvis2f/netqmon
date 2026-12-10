@@ -6,6 +6,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use netqmon_protocol::v1::FlowScope;
+#[cfg(test)]
+use netqmon_storage::engine::SessionClientScanStats;
 use netqmon_storage::engine::{
     ApplicationId, DeviceId, DictionaryKind, FlowGroupSessionStats, OrganizationId, ProtocolId,
     TrafficEngine, TrafficRetention,
@@ -23,12 +25,15 @@ mod details;
 mod flows;
 mod insights;
 
-pub(crate) use details::serve_result;
+pub(crate) use details::{device_identity, serve_result};
 
 pub(crate) struct StoreQueries {
     pub(crate) backend: TrafficEngine,
     engine: QueryEngine,
     overview_cache: RefCell<details::OverviewCache>,
+    /// Bounded-work statistics of the most recent client relations scan.
+    #[cfg(test)]
+    last_client_scan: std::cell::Cell<Option<SessionClientScanStats>>,
     diagnostics_cache: RefCell<
         Option<(
             std::time::Instant,
@@ -46,6 +51,8 @@ impl StoreQueries {
             backend: TrafficEngine::open(dir)?,
             engine: QueryEngine::new(QueryLimits::from_env())?,
             overview_cache: RefCell::default(),
+            #[cfg(test)]
+            last_client_scan: std::cell::Cell::new(None),
             diagnostics_cache: RefCell::new(None),
         })
     }
@@ -838,7 +845,7 @@ fn paged(
 }
 
 #[derive(Debug)]
-pub(super) enum ApiError {
+pub(crate) enum ApiError {
     Query(QueryError),
     Metadata(rusqlite::Error),
 }

@@ -27,6 +27,16 @@ boundary as ingest.
 * Queries use half-open windows and deterministic byte-descending/key-ascending
   ordering; session counts count a key once when its inclusive observed span
   intersects the window.
+* Client detail session scans are device-scoped: they project only the columns a
+  client view needs, skip cold parts whose manifest dictionary refs exclude the
+  device, charge every decoded row and byte against the scan budget, and mark the
+  response `truncated` when a deadline cuts them short. The combined
+  `/internal/clients/{id}/associations` endpoint and the three legacy relations
+  share one scan. Client flows selection is bounded by the query page bound
+  (`offset + limit <= 10_000`) and materializes each selected cold row group once.
+* The collector resolves the client identity from the control-plane database and
+  releases that read snapshot before scanning traffic, so a slow traffic scan no
+  longer pins SQLite WAL truncation.
 * Attribution never lets generic protocol evidence replace a known application;
   dimensions choose higher confidence, with explicit incoming-tie behavior for
   late evidence. Evidence is retained and confidence follows application,

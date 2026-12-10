@@ -575,6 +575,11 @@
       "waitingTraffic": "Waiting for client traffic",
       "clientOffline": "Client is offline",
       "knownAddresses": "Known addresses",
+      "tabErrorTitle": "This section could not be loaded",
+      "truncated": {
+        "title": "Results may be incomplete",
+        "description": "The collector stopped at its query budget, so some entries may be missing. Narrow the scope to see more."
+      },
       "evidence": {
         "source": "Source",
         "field": "Field",

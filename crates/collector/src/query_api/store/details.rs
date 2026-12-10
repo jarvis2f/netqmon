@@ -1,22 +1,21 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use netqmon_protocol::v1::FlowScope;
 use netqmon_storage::engine::{
-    ApplicationId, CategoryId, DeviceId, DictionaryKind, FlowSessionRecord, GatewayId, ProtocolId,
-    SessionDictMatch, SessionPageFilter,
+    ApplicationId, CategoryId, ClientAssociationRecord, DeviceId, DictionaryKind, GatewayId,
+    ProtocolId, SessionDictMatch, SessionPageFilter,
 };
 use netqmon_storage::query::{
-    Dimension, FactKey, QueryError, RollupProjection, RollupRow, SessionScanBudget, TimeWindow,
+    Dimension, FactKey, MAX_PAGE_END, QueryError, RollupProjection, RollupRow, TimeWindow,
     chart_bucket_ms,
 };
 
 use super::*;
 use crate::QueryContext;
 use crate::realtime::RealtimeSnapshot;
-
-const CLIENT_SESSION_BATCH_SIZE: usize = 256;
 
 #[derive(Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum ClientAssociationKey {
@@ -36,17 +35,26 @@ struct ClientAssociation {
     domain: Option<String>,
 }
 
+fn association_total(lhs: u64, rhs: u64) -> Result<u64, QueryError> {
+    lhs.checked_add(rhs).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "client association counter overflow",
+        )
+        .into()
+    })
+}
+
 impl ClientAssociation {
-    fn add(&mut self, record: FlowSessionRecord<'_>) -> Result<(), ApiError> {
-        let fact = record.fact;
-        self.upload_bytes = add(self.upload_bytes, fact.upload_bytes)?;
-        self.download_bytes = add(self.download_bytes, fact.download_bytes)?;
-        self.packets = add(self.packets, fact.packets)?;
+    fn add_values(&mut self, record: &ClientAssociationRecord<'_>) -> Result<(), QueryError> {
+        self.upload_bytes = association_total(self.upload_bytes, record.upload_bytes)?;
+        self.download_bytes = association_total(self.download_bytes, record.download_bytes)?;
+        self.packets = association_total(self.packets, record.packets)?;
         self.flow_count += 1;
-        self.last_seen = self.last_seen.max(fact.last_seen_at_ms);
-        self.confidence_sum += record.attribution.confidence;
-        if record.attribution.domain.as_deref() > self.domain.as_deref() {
-            self.domain.clone_from(&record.attribution.domain);
+        self.last_seen = self.last_seen.max(record.last_seen_at_ms);
+        self.confidence_sum += record.confidence;
+        if record.domain.as_deref() > self.domain.as_deref() {
+            self.domain = record.domain.map(ToOwned::to_owned);
         }
         Ok(())
     }
@@ -54,7 +62,7 @@ impl ClientAssociation {
     fn into_json(
         self,
         key: ClientAssociationKey,
-        inner: &QueryContext<'_>,
+        classifier: &crate::classifier::ClassifierHandle,
     ) -> Result<Value, ApiError> {
         let mut item = json!({
             "upload_bytes": signed(self.upload_bytes)?,
@@ -65,7 +73,7 @@ impl ClientAssociation {
         });
         match key {
             ClientAssociationKey::Application(app, category) => {
-                let metadata = inner.classifier.application_metadata(&app);
+                let metadata = classifier.application_metadata(&app);
                 item["application_id"] = json!(app);
                 item["name"] = json!(metadata.as_ref().map(|value| &value.name));
                 item["category_id"] = json!(category);
@@ -120,6 +128,20 @@ pub(super) struct OverviewCache {
     pub(super) entry: Option<CachedOverview>,
     #[cfg(test)]
     pub(super) rollup_calls: usize,
+}
+
+/// Resolve a controller device id to its gateway and MAC address.
+pub(crate) fn device_identity(
+    connection: &Connection,
+    sqlite_id: i64,
+) -> Result<Option<(String, Vec<u8>)>, ApiError> {
+    Ok(connection
+        .query_row(
+            "SELECT gateway_id, mac FROM devices WHERE id = ?1",
+            [sqlite_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        )
+        .optional()?)
 }
 
 impl StoreQueries {
@@ -390,62 +412,11 @@ impl StoreQueries {
         }
     }
 
-    fn traffic_device_id(
-        &self,
-        connection: &Connection,
-        sqlite_id: i64,
-    ) -> Result<Option<DeviceId>, ApiError> {
-        let row = connection
-            .query_row(
-                "SELECT gateway_id, mac FROM devices WHERE id = ?1",
-                [sqlite_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
-            )
-            .optional()?;
-        Ok(row.and_then(|(gateway_id, mac)| self.backend.device_id(&gateway_id, &mac)))
-    }
-
-    fn visit_session_pages(
-        &self,
-        budget: &SessionScanBudget,
-        window: (u64, u64),
-        descending: bool,
-        initial_limit: usize,
-        mut visit: impl FnMut(FlowSessionRecord<'_>) -> Result<bool, ApiError>,
-    ) -> Result<(), ApiError> {
-        let mut batch_limit = initial_limit.clamp(1, CLIENT_SESSION_BATCH_SIZE);
-        let mut cursor: Option<(i64, String)> = None;
-        loop {
-            let limit = batch_limit.min(budget.remaining_rows().max(1));
-            let rows = self.backend.session_page(
-                budget,
-                Some(window),
-                cursor.as_ref().map(|(time, id)| (*time, id.as_str())),
-                descending,
-                limit,
-            )?;
-            for row in &rows {
-                if visit(row.as_record())? {
-                    return Ok(());
-                }
-            }
-            if rows.len() < limit {
-                return Ok(());
-            }
-            let fact = &rows.last().expect("positive session page limit").fact;
-            let gateway = self.resolve(DictionaryKind::Gateway, fact.key.gateway_id.0)?;
-            cursor = Some((
-                to_i64(fact.last_seen_at_ms),
-                super::flows::session_id_string(&fact.key, gateway),
-            ));
-            batch_limit = (batch_limit * 2).min(CLIENT_SESSION_BATCH_SIZE);
-        }
-    }
-
+    #[allow(clippy::too_many_lines)]
     pub(in crate::query_api) fn client_related(
         &self,
-        inner: &QueryContext<'_>,
-        id: i64,
+        classifier: &crate::classifier::ClassifierHandle,
+        identity: Option<&(String, Vec<u8>)>,
         relation: &str,
         page: Page,
         window_u64: (u64, u64),
@@ -453,7 +424,7 @@ impl StoreQueries {
     ) -> Response {
         if !matches!(
             relation,
-            "traffic" | "applications" | "domains" | "destinations" | "flows"
+            "traffic" | "applications" | "domains" | "destinations" | "flows" | "associations"
         ) {
             return api_error(
                 StatusCode::NOT_FOUND,
@@ -464,8 +435,9 @@ impl StoreQueries {
         let (from, to) = window_u64;
         let window = (to_i64(from), to_i64(to));
         let result = (|| -> Result<Response, ApiError> {
-            let Some(traffic_device_id) = self.traffic_device_id(inner.storage.connection(), id)?
-            else {
+            let traffic_device_id =
+                identity.and_then(|(gateway_id, mac)| self.backend.device_id(gateway_id, mac));
+            let Some(traffic_device_id) = traffic_device_id else {
                 if relation == "traffic" {
                     let bucket_ms = to
                         .saturating_sub(from)
@@ -475,15 +447,16 @@ impl StoreQueries {
                         * 60_000;
                     return Ok(api_ok(json!({ "bucket_ms": bucket_ms, "points": [] })));
                 }
+                if relation == "associations" {
+                    return Ok(api_ok(json!({
+                        "applications": [],
+                        "domains": [],
+                        "destinations": [],
+                    })));
+                }
                 return Ok(api_ok(json!([])));
             };
             let scope_enum = scope.map(|value| FlowScope::try_from(value as i32).unwrap());
-            let matches_client = |record: FlowSessionRecord<'_>| {
-                let fact = record.fact;
-                fact.device_id == traffic_device_id
-                    && (from..to).contains(&fact.last_seen_at_ms)
-                    && scope_enum.is_none_or(|scope| fact.scope == scope)
-            };
             let base_filter = RollupProjection {
                 scope: scope_enum,
                 device_id: Some(traffic_device_id),
@@ -524,118 +497,142 @@ impl StoreQueries {
                         precision(&rollup.pruning, Some(window)),
                     ))
                 }
-                "applications" | "domains" | "destinations" => {
+                "applications" | "domains" | "destinations" | "associations" => {
                     let budget = self.engine.session_scan_budget();
-                    let mut groups = HashMap::<ClientAssociationKey, ClientAssociation>::new();
-                    let scan = self.visit_session_pages(
+                    let mut applications =
+                        HashMap::<ClientAssociationKey, ClientAssociation>::new();
+                    let mut domains = HashMap::<ClientAssociationKey, ClientAssociation>::new();
+                    let mut destinations =
+                        HashMap::<ClientAssociationKey, ClientAssociation>::new();
+                    let scan = self.backend.visit_client_associations(
                         &budget,
                         window_u64,
-                        false,
-                        CLIENT_SESSION_BATCH_SIZE,
-                        |record| {
-                            if !matches_client(record) {
-                                return Ok(false);
-                            }
-                            let fact = record.fact;
-                            let attr = record.attribution;
-                            let key = match relation {
-                                "applications" => {
-                                    let (app, protocol_fallback) = effective_application_id(
-                                        &attr.application_id,
-                                        &attr.protocol_id,
-                                    );
-                                    let category =
-                                        if protocol_fallback || attr.category_id.is_empty() {
-                                            "unknown"
-                                        } else {
-                                            &attr.category_id
-                                        };
-                                    ClientAssociationKey::Application(
-                                        app.into_owned(),
-                                        category.into(),
-                                    )
-                                }
-                                "domains" => {
-                                    let Some(domain) =
-                                        attr.domain.as_deref().filter(|d| !d.is_empty())
-                                    else {
-                                        return Ok(false);
-                                    };
-                                    ClientAssociationKey::Domain(domain.into())
-                                }
-                                _ => ClientAssociationKey::Destination(fact.key.remote_ip),
+                        traffic_device_id,
+                        scope_enum,
+                        &mut |record| {
+                            let application_key = {
+                                let (application, protocol_fallback) = effective_application_id(
+                                    record.application_id,
+                                    record.protocol_id,
+                                );
+                                let category = if protocol_fallback || record.category_id.is_empty()
+                                {
+                                    "unknown"
+                                } else {
+                                    record.category_id
+                                };
+                                ClientAssociationKey::Application(
+                                    application.into_owned(),
+                                    category.into(),
+                                )
                             };
-                            groups.entry(key).or_default().add(record)?;
-                            Ok(false)
+                            applications
+                                .entry(application_key)
+                                .or_default()
+                                .add_values(&record)?;
+                            if let Some(domain) = record.domain.filter(|domain| !domain.is_empty())
+                            {
+                                domains
+                                    .entry(ClientAssociationKey::Domain(domain.to_owned()))
+                                    .or_default()
+                                    .add_values(&record)?;
+                            }
+                            destinations
+                                .entry(ClientAssociationKey::Destination(record.remote_ip))
+                                .or_default()
+                                .add_values(&record)?;
+                            Ok(())
                         },
                     );
                     let truncated = match scan {
-                        Ok(()) => false,
-                        Err(ApiError::Query(QueryError::TimedOut | QueryError::Busy)) => true,
-                        Err(error) => return Err(error),
+                        Ok(stats) => {
+                            #[cfg(test)]
+                            self.last_client_scan.set(Some(stats));
+                            let _ = stats;
+                            false
+                        }
+                        Err(QueryError::TimedOut | QueryError::Busy) => true,
+                        Err(error) => return Err(error.into()),
                     };
-                    let mut groups: Vec<_> = groups
-                        .into_iter()
-                        .map(|(key, group)| {
-                            (
-                                u128::from(group.upload_bytes) + u128::from(group.download_bytes),
-                                key,
-                                group,
-                            )
-                        })
-                        .collect();
-                    sort_groups(&mut groups);
-                    let items = groups
-                        .into_iter()
-                        .skip(page.offset as usize)
-                        .take(page.limit as usize)
-                        .map(|(_, key, group)| group.into_json(key, inner))
-                        .collect::<Result<Vec<_>, ApiError>>()?;
-                    if !truncated {
-                        budget.check_deadline()?;
-                    }
-                    Ok(api_ok(json!(items)))
+                    let items = |groups: HashMap<ClientAssociationKey, ClientAssociation>| {
+                        let mut groups: Vec<_> = groups
+                            .into_iter()
+                            .map(|(key, group)| {
+                                (
+                                    u128::from(group.upload_bytes)
+                                        + u128::from(group.download_bytes),
+                                    key,
+                                    group,
+                                )
+                            })
+                            .collect();
+                        sort_groups(&mut groups);
+                        groups
+                            .into_iter()
+                            .skip(page.offset as usize)
+                            .take(page.limit as usize)
+                            .map(|(_, key, group)| group.into_json(key, classifier))
+                            .collect::<Result<Vec<_>, ApiError>>()
+                    };
+                    let data = match relation {
+                        "applications" => json!(items(applications)?),
+                        "domains" => json!(items(domains)?),
+                        "destinations" => json!(items(destinations)?),
+                        _ => json!({
+                            "applications": items(applications)?,
+                            "domains": items(domains)?,
+                            "destinations": items(destinations)?,
+                        }),
+                    };
+                    Ok(if truncated {
+                        partial_ok(data)
+                    } else {
+                        api_ok(data)
+                    })
                 }
                 "flows" => {
                     if page.limit == 0 {
                         return Ok(api_ok(json!([])));
                     }
                     let limit = page.limit as usize;
-                    let mut skip = page.offset as usize;
-                    let mut items = Vec::with_capacity(limit);
+                    let offset = page.offset as usize;
+                    if offset.saturating_add(limit) > MAX_PAGE_END as usize {
+                        return Err(QueryError::InvalidPlan(
+                            "client flows offset exceeds the page bound".into(),
+                        )
+                        .into());
+                    }
                     let budget = self.engine.session_scan_budget();
-                    let scan = self.visit_session_pages(
+                    let records = match self.backend.client_flow_page(
                         &budget,
                         window_u64,
-                        true,
-                        skip + limit,
-                        |record| {
-                            if !matches_client(record) {
-                                return Ok(false);
-                            }
-                            if skip > 0 {
-                                skip -= 1;
-                                return Ok(false);
-                            }
-                            let fact = record.fact;
-                            let gateway =
-                                self.resolve(DictionaryKind::Gateway, fact.key.gateway_id.0)?;
-                            let session_id = super::flows::session_id_string(&fact.key, gateway);
-                            items.push(super::flows::client_flow_json(
-                                &session_id,
-                                record,
-                                &inner.classifier,
-                            ));
-                            Ok(items.len() == limit)
-                        },
-                    );
-                    let truncated = match scan {
-                        Ok(()) => false,
-                        Err(ApiError::Query(QueryError::TimedOut | QueryError::Busy)) => true,
-                        Err(error) => return Err(error),
+                        traffic_device_id,
+                        scope_enum,
+                        offset,
+                        limit,
+                    ) {
+                        Ok((records, stats)) => {
+                            #[cfg(test)]
+                            self.last_client_scan.set(Some(stats));
+                            let _ = stats;
+                            records
+                        }
+                        Err(QueryError::TimedOut | QueryError::Busy) => {
+                            return Ok(partial_ok(json!([])));
+                        }
+                        Err(error) => return Err(error.into()),
                     };
-                    if !truncated {
-                        budget.check_deadline()?;
+                    let mut items = Vec::with_capacity(records.len());
+                    for record in &records {
+                        let record = record.as_record();
+                        let gateway =
+                            self.resolve(DictionaryKind::Gateway, record.fact.key.gateway_id.0)?;
+                        let session_id = super::flows::session_id_string(&record.fact.key, gateway);
+                        items.push(super::flows::client_flow_json(
+                            &session_id,
+                            record,
+                            classifier,
+                        ));
                     }
                     Ok(api_ok(json!(items)))
                 }

@@ -198,6 +198,8 @@ export interface Insight {
 export interface ApiEnvelope<T> {
   schema_version: number;
   data: T;
+  /** Set when a list response was cut short by the collector query budget. */
+  truncated?: boolean;
   pagination?: {
     limit: number;
     offset?: number;

@@ -31,7 +31,7 @@ use crate::cold::manifest::{
 };
 use crate::cold::xxh3::xxh3_64;
 use crate::cold::{BloomFilter, bytes_to_ip, ip_to_bytes};
-use crate::engine::{FlowSessionRecord, SessionPageFilter};
+use crate::engine::{FlowSessionRecord, SessionClientScanStats, SessionPageFilter};
 use crate::query::{QueryError, SessionScanBudget};
 
 pub(crate) const SESSION_ROW_GROUP_ROWS: usize = 16_384;
@@ -106,6 +106,33 @@ pub(crate) struct ColdAppClientRow<'a> {
     pub device_id: u64,
     pub ip_version: u8,
     pub client_ip: &'a [u8],
+}
+
+/// One projected session row for a single client's association aggregates.
+///
+/// Holds only columns that already exist in the session Parquet schema; the
+/// owner resolves dictionary ids and addresses.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ColdClientAssociationRow<'a> {
+    pub session_id: &'a str,
+    pub last_seen_at_ms: i64,
+    pub ip_version: u8,
+    pub remote_ip: &'a [u8],
+    pub application_id: u64,
+    pub protocol_id: u64,
+    pub category_id: u64,
+    pub domain_id: u64,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub packets: u64,
+    pub confidence: f64,
+}
+
+/// Location of one projected session row selected during a flows scan.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ColdClientFlowKey<'a> {
+    pub session_id: &'a str,
+    pub last_seen_at_ms: i64,
 }
 
 impl ColdSessionRow {
@@ -1497,6 +1524,176 @@ impl SessionArchive {
             })?;
         }
         Ok((generation, retained_from))
+    }
+
+    /// Visit this client's traffic-bearing sessions for association aggregates.
+    ///
+    /// Skips parts that cannot contain `device_id` (manifest dictionary refs or
+    /// time bounds), decodes only the association projection, and suppresses
+    /// rows superseded by hot or newer cold revisions.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn visit_client_associations(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        device_id: u64,
+        scope: Option<u8>,
+        hot_ids: &HashSet<&str>,
+        budget: &SessionScanBudget,
+        visit: &mut impl FnMut(&ColdClientAssociationRow<'_>) -> Result<(), QueryError>,
+    ) -> Result<SessionClientScanStats, QueryError> {
+        let Some(snapshot) = self.store.pin_for_query()? else {
+            return Ok(SessionClientScanStats::default());
+        };
+        let manifest = &snapshot.manifest;
+        let from = from_ms.max(manifest.state.sessions_retained_from_ms);
+        let mut stats = SessionClientScanStats {
+            parts_total: manifest.entries.len(),
+            ..SessionClientScanStats::default()
+        };
+        if from >= to_ms {
+            stats.parts_skipped = stats.parts_total;
+            return Ok(stats);
+        }
+        for entry in &manifest.entries {
+            let (min_ls, max_ls) = entry.time_bounds();
+            let outside_window = max_ls < from || min_ls >= to_ms;
+            let device_absent = entry
+                .dict_refs
+                .as_ref()
+                .is_some_and(|refs| !refs.device_ids.contains(&device_id));
+            if outside_window || device_absent {
+                stats.parts_skipped += 1;
+                continue;
+            }
+            stats.parts_examined += 1;
+            self.store.verify_entry_cached(entry)?;
+            let path = self.directory().join(&entry.filename);
+            let mut matched = 0usize;
+            let decoded = read_pruned_client_association_rows(
+                &path,
+                from,
+                to_ms,
+                device_id,
+                scope,
+                budget,
+                &mut |row| {
+                    if hot_ids.contains(row.session_id)
+                        || manifest
+                            .superseded_sessions
+                            .get(row.session_id)
+                            .is_some_and(|&min_seq| entry.seq < min_seq)
+                    {
+                        return Ok(());
+                    }
+                    matched += 1;
+                    visit(row)
+                },
+            )
+            .map_err(|error| self.recheck_part_error(entry, error))?;
+            stats.rows_matched += matched;
+            stats.row_groups_decoded += decoded.row_groups;
+            stats.rows_decoded += decoded.rows;
+        }
+        Ok(stats)
+    }
+
+    /// Visit lightweight keys of this client's traffic-bearing sessions from
+    /// newest part and row group to oldest, stopping when `stop` reports that
+    /// the remaining rows cannot improve the caller's bounded top-k.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn scan_client_flow_keys(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        device_id: u64,
+        scope: Option<u8>,
+        hot_ids: &HashSet<&str>,
+        budget: &SessionScanBudget,
+        visit: &mut impl FnMut(&str, usize, usize, &ColdClientFlowKey<'_>) -> Result<(), QueryError>,
+        stop: &mut impl FnMut(i64) -> bool,
+    ) -> Result<SessionClientScanStats, QueryError> {
+        let Some(snapshot) = self.store.pin_for_query()? else {
+            return Ok(SessionClientScanStats::default());
+        };
+        let manifest = &snapshot.manifest;
+        let from = from_ms.max(manifest.state.sessions_retained_from_ms);
+        let mut stats = SessionClientScanStats {
+            parts_total: manifest.entries.len(),
+            ..SessionClientScanStats::default()
+        };
+        if from >= to_ms {
+            stats.parts_skipped = stats.parts_total;
+            return Ok(stats);
+        }
+        for entry in manifest.entries.iter().rev() {
+            let (min_ls, max_ls) = entry.time_bounds();
+            let outside_window = max_ls < from || min_ls >= to_ms;
+            let device_absent = entry
+                .dict_refs
+                .as_ref()
+                .is_some_and(|refs| !refs.device_ids.contains(&device_id));
+            if outside_window || device_absent || stop(max_ls) {
+                stats.parts_skipped += 1;
+                continue;
+            }
+            stats.parts_examined += 1;
+            self.store.verify_entry_cached(entry)?;
+            let path = self.directory().join(&entry.filename);
+            let mut matched = 0usize;
+            let decoded = read_pruned_client_flow_keys(
+                &path,
+                from,
+                to_ms,
+                device_id,
+                scope,
+                budget,
+                &mut |row_group, row_offset, row| {
+                    if hot_ids.contains(row.session_id)
+                        || manifest
+                            .superseded_sessions
+                            .get(row.session_id)
+                            .is_some_and(|&min_seq| entry.seq < min_seq)
+                    {
+                        return Ok(());
+                    }
+                    matched += 1;
+                    visit(&entry.filename, row_group, row_offset, row)
+                },
+                stop,
+            )
+            .map_err(|error| self.recheck_part_error(entry, error))?;
+            stats.rows_matched += matched;
+            stats.row_groups_decoded += decoded.row_groups;
+            stats.rows_decoded += decoded.rows;
+        }
+        Ok(stats)
+    }
+
+    /// Materialize selected row offsets of one cold part row group.
+    ///
+    /// Opens the file and charges the row group once regardless of how many
+    /// offsets belong to it.
+    pub(crate) fn materialize_client_flow_rows(
+        &self,
+        filename: &str,
+        row_group: usize,
+        offsets: &[usize],
+        budget: &SessionScanBudget,
+    ) -> Result<Vec<ColdSessionRow>, QueryError> {
+        let Some(snapshot) = self.store.pin_for_query()? else {
+            return Err(invalid_data("session part is no longer available").into());
+        };
+        let entry = snapshot
+            .manifest
+            .entries
+            .iter()
+            .find(|entry| entry.filename == filename)
+            .ok_or_else(|| invalid_data("session part rotated during client flows query"))?;
+        self.store.verify_entry_cached(entry)?;
+        let path = self.directory().join(&entry.filename);
+        materialize_pruned_flow_rows(&path, row_group, offsets, budget)
+            .map_err(|error| self.recheck_part_error(entry, error))
     }
 
     fn visit_window_in_snapshot(
