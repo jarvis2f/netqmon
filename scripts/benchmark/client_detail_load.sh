@@ -16,6 +16,7 @@ ENROLLMENT_TOKEN=""
 COLLECTOR_BIN=""
 LOADGEN_BIN=""
 CLASSIFIER_MGR_BIN=""
+MOCK_CLASSIFIER_BIN=""
 OUTPUT_DIR=""
 DATA_DIR=""
 SESSIONS=200000
@@ -27,13 +28,16 @@ QUERY_TOKEN="${NETQMON_QUERY_TOKEN:-}"
 RETENTION_TIMEOUT_SECS="${NETQMON_BENCH_RETENTION_TIMEOUT:-120}"
 QUERY_TIMEOUT_SECS=30
 SPAN_MS=72000000
-FLOW_BATCH=500
+FLOW_BATCH=100
 
 usage() {
   cat <<'EOF'
 Usage: client_detail_load.sh --public-addr HOST:PORT --internal-addr HOST:PORT \
          --enrollment-token TOKEN --collector-bin PATH --loadgen-bin PATH \
          --classifier-mgr-bin PATH --output-dir DIR --data-dir DIR [options]
+
+         Pass --mock-classifier-bin to use mock-classifierd instead of the
+         managed classifier (recommended for isolated benchmarks).
 
 Two-phase client detail benchmark:
   1. seed a synthetic replay dataset (200k sessions by default),
@@ -46,7 +50,8 @@ Options:
   --enrollment-token TOKEN     Collector enrollment token (required)
   --collector-bin PATH         netqmon-collector binary (required)
   --loadgen-bin PATH           netqmon-loadgen binary (required)
-  --classifier-mgr-bin PATH    netqmon-classifier-manager binary (required)
+  --classifier-mgr-bin PATH    netqmon-classifier-manager binary (required unless a mock is given)
+  --mock-classifier-bin PATH   mock-classifierd binary; replaces the managed classifier
   --output-dir DIR             Directory for logs, dataset, CSVs and summary.json (required)
   --data-dir DIR               Collector state/data directory (required)
   --sessions N                 Synthetic sessions to generate/seed (default: 200000)
@@ -88,6 +93,7 @@ while [[ $# -gt 0 ]]; do
     --collector-bin) COLLECTOR_BIN="$2"; shift 2 ;;
     --loadgen-bin) LOADGEN_BIN="$2"; shift 2 ;;
     --classifier-mgr-bin) CLASSIFIER_MGR_BIN="$2"; shift 2 ;;
+    --mock-classifier-bin) MOCK_CLASSIFIER_BIN="$2"; shift 2 ;;
     --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
     --data-dir) DATA_DIR="$2"; shift 2 ;;
     --sessions) SESSIONS="$2"; shift 2 ;;
@@ -115,7 +121,9 @@ require_value --internal-addr "${INTERNAL_ADDR}"
 require_value --enrollment-token "${ENROLLMENT_TOKEN}"
 require_value --collector-bin "${COLLECTOR_BIN}"
 require_value --loadgen-bin "${LOADGEN_BIN}"
-require_value --classifier-mgr-bin "${CLASSIFIER_MGR_BIN}"
+if [[ -z "${MOCK_CLASSIFIER_BIN}" ]]; then
+  require_value --classifier-mgr-bin "${CLASSIFIER_MGR_BIN}"
+fi
 require_value --output-dir "${OUTPUT_DIR}"
 require_value --data-dir "${DATA_DIR}"
 
@@ -148,7 +156,7 @@ for cmd in curl find python3; do
   fi
 done
 
-for pair in "collector:${COLLECTOR_BIN}" "loadgen:${LOADGEN_BIN}" "classifier-manager:${CLASSIFIER_MGR_BIN}"; do
+for pair in "collector:${COLLECTOR_BIN}" "loadgen:${LOADGEN_BIN}"; do
   name="${pair%%:*}"
   path="${pair#*:}"
   if [[ ! -x "${path}" ]]; then
@@ -156,6 +164,10 @@ for pair in "collector:${COLLECTOR_BIN}" "loadgen:${LOADGEN_BIN}" "classifier-ma
     exit 1
   fi
 done
+if [[ -n "${MOCK_CLASSIFIER_BIN}" ]] && [[ ! -x "${MOCK_CLASSIFIER_BIN}" ]]; then
+  echo "ERROR: mock classifier binary is not executable: ${MOCK_CLASSIFIER_BIN}" >&2
+  exit 1
+fi
 
 mkdir -p "${OUTPUT_DIR}"
 OUTPUT_DIR=$(cd "${OUTPUT_DIR}" && pwd)
@@ -218,11 +230,20 @@ python3 "${SCRIPT_DIR}/synthetic_dataset.py" \
   --span-ms "${SPAN_MS}" \
   --output "${CSV_PATH}" > "${DATASET_JSON}"
 
-echo "== starting classifier manager and collector"
-NETQMON_CLASSIFIER_SOCKET="${CLASSIFIER_SOCK}" \
-NETQMON_DATA_DIR="${DATA_DIR}" \
-  "${CLASSIFIER_MGR_BIN}" > "${CLASSIFIER_LOG}" 2>&1 &
-CLASSIFIER_PID=$!
+echo "== starting classifier and collector"
+if [[ -n "${MOCK_CLASSIFIER_BIN}" ]]; then
+  "${MOCK_CLASSIFIER_BIN}" --socket "${CLASSIFIER_SOCK}" > "${CLASSIFIER_LOG}" 2>&1 &
+  CLASSIFIER_PID=$!
+  for _ in $(seq 1 50); do
+    [[ -S "${CLASSIFIER_SOCK}" ]] && break
+    sleep 0.1
+  done
+else
+  NETQMON_CLASSIFIER_SOCKET="${CLASSIFIER_SOCK}" \
+  NETQMON_DATA_DIR="${DATA_DIR}" \
+    "${CLASSIFIER_MGR_BIN}" > "${CLASSIFIER_LOG}" 2>&1 &
+  CLASSIFIER_PID=$!
+fi
 
 NETQMON_UI_ADDR=off \
 NETQMON_STORAGE_BACKEND=local \
@@ -337,22 +358,27 @@ print(f"retention: {spart_files} spart file(s), session_records={records}")
 PY
 
 echo "== selecting a client with non-empty applications"
+CLIENTS_FROM=$((BASE_TS + SPAN_MS - 3600000))
+CLIENTS_TO=$((BASE_TS + SPAN_MS - 1))
 curl -sS -K "${CURL_CONFIG}" -o "${OUTPUT_DIR}/clients.json" \
-  "http://${INTERNAL_ADDR}/internal/clients?limit=5"
-CLIENT_ID=$(python3 - "${OUTPUT_DIR}/clients.json" <<'PY'
-import json
-import sys
-
-with open(sys.argv[1], encoding="utf-8") as handle:
-    payload = json.load(handle)
-items = payload.get("data") or []
-if not items:
-    sys.exit("ERROR: /internal/clients returned no clients")
-print(items[0]["id"])
-PY
-)
+  "http://${INTERNAL_ADDR}/internal/clients?limit=5&from=${CLIENTS_FROM}&to=${CLIENTS_TO}" || true
+CLIENT_ID=""
+for candidate in 1 2 3 4 5 6 7 8 9 10; do
+  curl -sS -K "${CURL_CONFIG}" -o "${OUTPUT_DIR}/applications-${candidate}.json" \
+    "http://${INTERNAL_ADDR}/internal/clients/${candidate}/applications?limit=1&scope=all&from=${CLIENTS_FROM}&to=${CLIENTS_TO}" || true
+  if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("data") else 1)' \
+      "${OUTPUT_DIR}/applications-${candidate}.json"; then
+    CLIENT_ID="${candidate}"
+    break
+  fi
+done
+if [[ -z "${CLIENT_ID}" ]]; then
+  echo "ERROR: no client with non-empty applications in the benchmark window" >&2
+  exit 1
+fi
+echo "selected client ${CLIENT_ID}"
 curl -sS -K "${CURL_CONFIG}" -o "${OUTPUT_DIR}/applications.json" \
-  "http://${INTERNAL_ADDR}/internal/clients/${CLIENT_ID}/applications?limit=100"
+  "http://${INTERNAL_ADDR}/internal/clients/${CLIENT_ID}/applications?limit=100&scope=all&from=${CLIENTS_FROM}&to=${CLIENTS_TO}"
 python3 - "${OUTPUT_DIR}/applications.json" "${CLIENT_ID}" <<'PY'
 import json
 import sys
@@ -379,11 +405,11 @@ LOADGEN_PID=$!
 : > "${QUERIES_JSONL}"
 ENDPOINTS=(
   "/internal/clients/${CLIENT_ID}"
-  "/internal/clients/${CLIENT_ID}/traffic?limit=100"
-  "/internal/clients/${CLIENT_ID}/applications?limit=100"
-  "/internal/clients/${CLIENT_ID}/domains?limit=100"
-  "/internal/clients/${CLIENT_ID}/destinations?limit=100"
-  "/internal/clients/${CLIENT_ID}/flows?limit=100"
+  "/internal/clients/${CLIENT_ID}/traffic?limit=100&from=${CLIENTS_FROM}&to=${CLIENTS_TO}"
+  "/internal/clients/${CLIENT_ID}/applications?limit=100&scope=all&from=${CLIENTS_FROM}&to=${CLIENTS_TO}"
+  "/internal/clients/${CLIENT_ID}/domains?limit=100&scope=all&from=${CLIENTS_FROM}&to=${CLIENTS_TO}"
+  "/internal/clients/${CLIENT_ID}/destinations?limit=100&scope=all&from=${CLIENTS_FROM}&to=${CLIENTS_TO}"
+  "/internal/clients/${CLIENT_ID}/flows?limit=100&scope=all&from=${CLIENTS_FROM}&to=${CLIENTS_TO}"
 )
 query_once() {
   local path="$1" result time_total http_code
