@@ -26,8 +26,9 @@ use crate::config::AgentConfig;
 
 pub(super) const DEFAULT_CREDENTIAL_PATH: &str = "/etc/netqmon/credentials.toml";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_TELEMETRY_TIMEOUT: Duration = Duration::from_secs(30);
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_SEND_RETRY_DELAY: Duration = Duration::from_secs(30);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_ENROLL_RETRY_DELAY: Duration = Duration::from_secs(30);
 const COMPRESSION_THRESHOLD_BYTES: usize = 1_024;
@@ -215,6 +216,7 @@ impl TelemetryQueue {
             credential_path: PathBuf::from(DEFAULT_CREDENTIAL_PATH),
             boot_id,
             gateway_name: gateway_name(),
+            telemetry_timeout: Duration::from_millis(config.telemetry_timeout_ms),
         };
         let worker = thread::Builder::new()
             .name("netqmon-telemetry".into())
@@ -293,6 +295,7 @@ struct SenderSettings {
     credential_path: PathBuf,
     boot_id: String,
     gateway_name: String,
+    telemetry_timeout: Duration,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -317,6 +320,7 @@ fn sender_loop(
     credentials_events.send_replace(credentials.clone());
     let mut probe_results = Vec::<ProbeResult>::new();
     let mut enroll_retry_delay = RETRY_DELAY;
+    let mut send_retry = RetryBackoff::new(RETRY_DELAY, MAX_SEND_RETRY_DELAY);
     loop {
         if shutdown.load(Ordering::Relaxed) {
             break;
@@ -343,7 +347,7 @@ fn sender_loop(
                 return;
             }
             if credentials.is_none() {
-                match enroll(&settings, &shutdown) {
+                match enroll(&settings, &shutdown, settings.telemetry_timeout) {
                     Ok(enrolled) => {
                         if let Err(error) = save_credentials(&settings.credential_path, &enrolled) {
                             eprintln!("telemetry credentials could not be persisted: {error:#}");
@@ -377,9 +381,10 @@ fn sender_loop(
             }
             let credential = credentials.as_ref().expect("credentials initialized");
             batch.gateway_id.clone_from(&credential.gateway_id);
-            match send_batch(&settings.controller_url, credential, &batch, &shutdown) {
+            match send_batch(&settings, credential, &batch, &shutdown) {
                 Ok(requests) => {
                     stats.record_sent(batch_flow_count, batch_byte_count);
+                    send_retry.reset();
                     for request in &requests {
                         if shutdown.load(Ordering::Relaxed) {
                             return;
@@ -401,10 +406,42 @@ fn sender_loop(
                     eprintln!("telemetry upload failed: {error:#}");
                 }
             }
-            if should_stop(&shutdown, RETRY_DELAY) {
+            if should_stop(&shutdown, send_retry.delay()) {
                 return;
             }
         }
+    }
+}
+
+/// Bounded exponential backoff for telemetry upload retries.
+///
+/// A collector that is slower than the upload timeout would otherwise see the
+/// same batch replayed every second, and every replay costs it the full
+/// classification pass again. Backing off keeps that feedback loop small while
+/// still retrying the batch until it is acknowledged.
+struct RetryBackoff {
+    next: Duration,
+    initial: Duration,
+    max: Duration,
+}
+
+impl RetryBackoff {
+    fn new(initial: Duration, max: Duration) -> Self {
+        Self {
+            next: initial,
+            initial,
+            max,
+        }
+    }
+
+    fn delay(&mut self) -> Duration {
+        let delay = self.next;
+        self.next = (self.next * 2).min(self.max);
+        delay
+    }
+
+    fn reset(&mut self) {
+        self.next = self.initial;
     }
 }
 
@@ -422,7 +459,11 @@ fn should_stop(shutdown: &AtomicBool, delay: Duration) -> bool {
     shutdown.load(Ordering::Relaxed)
 }
 
-fn enroll(settings: &SenderSettings, shutdown: &AtomicBool) -> Result<Credentials> {
+fn enroll(
+    settings: &SenderSettings,
+    shutdown: &AtomicBool,
+    timeout: Duration,
+) -> Result<Credentials> {
     if settings.enrollment_token.is_empty() {
         bail!("NETQMON_TOKEN is empty");
     }
@@ -439,6 +480,7 @@ fn enroll(settings: &SenderSettings, shutdown: &AtomicBool) -> Result<Credential
         &[("Content-Type", "application/x-protobuf".to_owned())],
         &request.encode_to_vec(),
         shutdown,
+        timeout,
     )?;
     if response.status != 200 {
         bail!("collector returned HTTP {}", response.status);
@@ -467,7 +509,7 @@ enum SendError {
 }
 
 fn send_batch(
-    controller_url: &str,
+    settings: &SenderSettings,
     credentials: &Credentials,
     batch: &TelemetryBatch,
     shutdown: &AtomicBool,
@@ -485,11 +527,12 @@ fn send_batch(
         headers.push(("Content-Encoding", encoding.to_owned()));
     }
     let response = post_with_shutdown(
-        controller_url,
+        &settings.controller_url,
         "/v1/ingest/telemetry",
         &headers,
         &encoded.body,
         shutdown,
+        settings.telemetry_timeout,
     )
     .map_err(SendError::Other)?;
     match response.status {
@@ -534,7 +577,14 @@ fn post(
     headers: &[(&str, String)],
     body: &[u8],
 ) -> Result<HttpResponse> {
-    post_with_shutdown(base_url, endpoint, headers, body, &AtomicBool::new(false))
+    post_with_shutdown(
+        base_url,
+        endpoint,
+        headers,
+        body,
+        &AtomicBool::new(false),
+        DEFAULT_TELEMETRY_TIMEOUT,
+    )
 }
 
 fn post_with_shutdown(
@@ -543,6 +593,7 @@ fn post_with_shutdown(
     headers: &[(&str, String)],
     body: &[u8],
     shutdown: &AtomicBool,
+    timeout: Duration,
 ) -> Result<HttpResponse> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     if shutdown.load(Ordering::Relaxed) {
@@ -560,13 +611,15 @@ fn post_with_shutdown(
     let client = CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(IO_TIMEOUT)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("static telemetry HTTP client configuration is valid")
     });
-    let mut request = client.post(url).body(body.to_vec());
+    // The deadline is per request: the batch is only acknowledged after the
+    // collector commits it, so the configured upload timeout must be able to
+    // exceed the client default without a global client rebuild.
+    let mut request = client.post(url).timeout(timeout).body(body.to_vec());
     for (name, value) in headers {
         request = request.header(*name, value);
     }
@@ -660,6 +713,20 @@ mod tests {
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn send_retry_backs_off_exponentially_and_resets_after_success() {
+        let mut retry = RetryBackoff::new(RETRY_DELAY, MAX_SEND_RETRY_DELAY);
+        assert_eq!(retry.delay(), Duration::from_secs(1));
+        assert_eq!(retry.delay(), Duration::from_secs(2));
+        assert_eq!(retry.delay(), Duration::from_secs(4));
+        assert_eq!(retry.delay(), Duration::from_secs(8));
+        assert_eq!(retry.delay(), Duration::from_secs(16));
+        assert_eq!(retry.delay(), MAX_SEND_RETRY_DELAY);
+        assert_eq!(retry.delay(), MAX_SEND_RETRY_DELAY);
+        retry.reset();
+        assert_eq!(retry.delay(), Duration::from_secs(1));
     }
 
     #[test]
@@ -821,6 +888,7 @@ mod tests {
             credential_path,
             boot_id: "boot-test".into(),
             gateway_name: "gw-test".into(),
+            telemetry_timeout: DEFAULT_TELEMETRY_TIMEOUT,
         };
         let worker_buffer = Arc::clone(&buffer);
         let worker_shutdown = Arc::clone(&shutdown);
@@ -876,6 +944,7 @@ impl SampleQueue {
         let worker_queued_items = Arc::clone(&queued_items);
         let worker_queued_bytes = Arc::clone(&queued_bytes);
         let url = config.controller_url.clone();
+        let sample_timeout = Duration::from_millis(config.telemetry_timeout_ms);
         let worker = thread::Builder::new()
             .name("netqmon-samples".into())
             .spawn(move || {
@@ -917,7 +986,14 @@ impl SampleQueue {
                                 protocol_version: PROTOCOL_VERSION,
                                 samples,
                             };
-                            send_samples(&url, &credentials, &batch, &worker_shutdown).is_ok()
+                            send_samples(
+                                &url,
+                                &credentials,
+                                &batch,
+                                &worker_shutdown,
+                                sample_timeout,
+                            )
+                            .is_ok()
                         });
                     if !sent && !worker_shutdown.load(Ordering::Relaxed) {
                         worker_dropped.fetch_add(packet_count, Ordering::Relaxed);
@@ -1000,6 +1076,7 @@ fn send_samples(
     credentials: &Credentials,
     batch: &netqmon_protocol::v1::FlowSampleBatch,
     shutdown: &AtomicBool,
+    timeout: Duration,
 ) -> Result<()> {
     netqmon_protocol::validate_flow_sample_batch(batch)?;
     let encoded = netqmon_protocol::encode_flow_sample_batch(batch, COMPRESSION_THRESHOLD_BYTES)?;
@@ -1013,8 +1090,14 @@ fn send_samples(
     if let Some(encoding) = encoded.encoding.http_value() {
         headers.push(("Content-Encoding", encoding.into()));
     }
-    let response =
-        post_with_shutdown(url, "/v1/ingest/samples", &headers, &encoded.body, shutdown)?;
+    let response = post_with_shutdown(
+        url,
+        "/v1/ingest/samples",
+        &headers,
+        &encoded.body,
+        shutdown,
+        timeout,
+    )?;
     if response.status != 204 && response.status != 200 {
         bail!("sample upload rejected: {}", response.status);
     }
@@ -1153,7 +1236,13 @@ mod sample_queue_tests {
                     }],
                 }],
             };
-            send_samples(&url, &credentials, &batch, &worker_shutdown)
+            send_samples(
+                &url,
+                &credentials,
+                &batch,
+                &worker_shutdown,
+                DEFAULT_TELEMETRY_TIMEOUT,
+            )
         });
 
         accepted_rx

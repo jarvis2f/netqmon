@@ -17,6 +17,11 @@ pub const DEFAULT_POLL_INTERVAL_MS: u64 = 1_000;
 pub const DEFAULT_BATCH_INTERVAL_MS: u64 = 1_000;
 pub const DEFAULT_MAX_FLOWS: u32 = 65_536;
 pub const DEFAULT_TELEMETRY_RETRY_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+/// Total time allowed for one telemetry upload before the batch is retried.
+///
+/// The batch is only acknowledged after the collector commits it, so this must
+/// stay above the slowest expected ingest, including a busy gateway.
+pub const DEFAULT_TELEMETRY_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_TCP_IDLE_TIMEOUT_SECONDS: u64 = 120;
 pub const DEFAULT_UDP_IDLE_TIMEOUT_SECONDS: u64 = 30;
 pub const DEFAULT_SAMPLE_ENABLED: bool = true;
@@ -124,6 +129,7 @@ pub struct AgentConfig {
     pub batch_interval_ms: u64,
     pub max_flows: u32,
     pub telemetry_retry_buffer_bytes: usize,
+    pub telemetry_timeout_ms: u64,
     pub tcp_idle_timeout_seconds: u64,
     pub udp_idle_timeout_seconds: u64,
     pub sample_enabled: bool,
@@ -238,6 +244,7 @@ impl Default for AgentConfig {
             batch_interval_ms: DEFAULT_BATCH_INTERVAL_MS,
             max_flows: DEFAULT_MAX_FLOWS,
             telemetry_retry_buffer_bytes: DEFAULT_TELEMETRY_RETRY_BUFFER_BYTES,
+            telemetry_timeout_ms: DEFAULT_TELEMETRY_TIMEOUT_MS,
             tcp_idle_timeout_seconds: DEFAULT_TCP_IDLE_TIMEOUT_SECONDS,
             udp_idle_timeout_seconds: DEFAULT_UDP_IDLE_TIMEOUT_SECONDS,
             sample_enabled: DEFAULT_SAMPLE_ENABLED,
@@ -283,6 +290,7 @@ struct PartialConfig {
     batch_interval_ms: Option<u64>,
     max_flows: Option<u32>,
     telemetry_retry_buffer_bytes: Option<usize>,
+    telemetry_timeout_ms: Option<u64>,
     tcp_idle_timeout_seconds: Option<u64>,
     udp_idle_timeout_seconds: Option<u64>,
     sample_enabled: Option<bool>,
@@ -374,6 +382,7 @@ impl AgentConfig {
                 &get_env,
                 "NETQMON_TELEMETRY_RETRY_BUFFER_BYTES",
             )?,
+            telemetry_timeout_ms: env_number(&get_env, "NETQMON_TELEMETRY_TIMEOUT_MS")?,
             tcp_idle_timeout_seconds: env_number(&get_env, "NETQMON_TCP_IDLE_TIMEOUT_SECONDS")?,
             udp_idle_timeout_seconds: env_number(&get_env, "NETQMON_UDP_IDLE_TIMEOUT_SECONDS")?,
             sample_enabled: env_bool(&get_env, "NETQMON_SAMPLE_ENABLED")?,
@@ -491,6 +500,9 @@ impl AgentConfig {
         if let Some(value) = partial.telemetry_retry_buffer_bytes {
             self.telemetry_retry_buffer_bytes = value;
         }
+        if let Some(value) = partial.telemetry_timeout_ms {
+            self.telemetry_timeout_ms = value;
+        }
         if let Some(value) = partial.tcp_idle_timeout_seconds {
             self.tcp_idle_timeout_seconds = value;
         }
@@ -598,6 +610,9 @@ impl AgentConfig {
         }
         if self.telemetry_retry_buffer_bytes == 0 {
             bail!("telemetry_retry_buffer_bytes must be greater than zero");
+        }
+        if self.telemetry_timeout_ms == 0 {
+            bail!("telemetry_timeout_ms must be greater than zero");
         }
         if self.tcp_idle_timeout_seconds == 0 {
             bail!("tcp_idle_timeout_seconds must be greater than zero");
@@ -756,7 +771,8 @@ mod tests {
         AgentConfig, Cli, DEFAULT_BATCH_INTERVAL_MS, DEFAULT_CONTROLLER_URL, DEFAULT_INTERFACE,
         DEFAULT_INTERFACE_COUNTER_MAX_UNACCOUNTED_RATIO, DEFAULT_INTERFACE_COUNTER_MIN_BYTES,
         DEFAULT_LOG_LEVEL, DEFAULT_MAX_FLOWS, DEFAULT_POLL_INTERVAL_MS,
-        DEFAULT_TCP_IDLE_TIMEOUT_SECONDS, DEFAULT_UDP_IDLE_TIMEOUT_SECONDS, LogLevel,
+        DEFAULT_TCP_IDLE_TIMEOUT_SECONDS, DEFAULT_TELEMETRY_TIMEOUT_MS,
+        DEFAULT_UDP_IDLE_TIMEOUT_SECONDS, LogLevel,
     };
     use clap::{CommandFactory as _, Parser as _};
     use std::collections::HashMap;
@@ -898,6 +914,7 @@ interface = "tun0"
         assert_eq!(config.poll_interval_ms, DEFAULT_POLL_INTERVAL_MS);
         assert_eq!(config.batch_interval_ms, DEFAULT_BATCH_INTERVAL_MS);
         assert_eq!(config.max_flows, DEFAULT_MAX_FLOWS);
+        assert_eq!(config.telemetry_timeout_ms, DEFAULT_TELEMETRY_TIMEOUT_MS);
         assert_eq!(
             config.tcp_idle_timeout_seconds,
             DEFAULT_TCP_IDLE_TIMEOUT_SECONDS
@@ -991,6 +1008,7 @@ controller_url = "http://192.0.2.10:8090"
 token = "file-token"
 poll_interval_ms = 2000
 batch_interval_ms = 3000
+telemetry_timeout_ms = 20000
 max_flows = 1234
 tcp_idle_timeout_seconds = 150
 udp_idle_timeout_seconds = 45
@@ -1005,6 +1023,7 @@ log_level = "debug"
             ("NETQMON_INTERFACE", "from-env"),
             ("NETQMON_TOKEN", "env-token"),
             ("NETQMON_POLL_INTERVAL_MS", "4000"),
+            ("NETQMON_TELEMETRY_TIMEOUT_MS", "45000"),
             ("NETQMON_UDP_IDLE_TIMEOUT_SECONDS", "50"),
             ("NETQMON_INTERFACE_COUNTER_MIN_BYTES", "262144"),
             ("NETQMON_LOG_LEVEL", "warn"),
@@ -1027,6 +1046,7 @@ log_level = "debug"
         assert_eq!(config.token, "env-token");
         assert_eq!(config.poll_interval_ms, 4000);
         assert_eq!(config.batch_interval_ms, 3000);
+        assert_eq!(config.telemetry_timeout_ms, 45_000);
         assert_eq!(config.max_flows, 1234);
         assert_eq!(config.tcp_idle_timeout_seconds, 150);
         assert_eq!(config.udp_idle_timeout_seconds, 50);

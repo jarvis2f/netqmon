@@ -228,6 +228,9 @@ max_flows = 65536             # Maximum tracked concurrent flows in BPF map
 
 # Buffering and retry
 telemetry_retry_buffer_bytes = 8388608      # Maximum memory for retry buffer (bytes, default 8MB)
+telemetry_timeout_ms = 30000                # Total time for one upload before the batch is retried
+                                            # Keep this above the Collector's slowest batch ingest;
+                                            # retries back off 1s, 2s, 4s, ... up to 30s
 
 # Idle connection timeouts
 tcp_idle_timeout_seconds = 120              # TCP connection idle timeout before emitting close event
@@ -268,6 +271,7 @@ Every configuration option can be overridden via environment variables:
 | `NETQMON_ALLOW_INSECURE_POLICY_WS` | `allow_insecure_policy_ws` | `true` (only loopback or RFC 1918/ULA IP hosts may use `ws://`) |
 | `NETQMON_POLL_INTERVAL_MS` | `poll_interval_ms` | `1000` |
 | `NETQMON_BATCH_INTERVAL_MS`| `batch_interval_ms` | `1000` |
+| `NETQMON_TELEMETRY_TIMEOUT_MS` | `telemetry_timeout_ms` | `30000` |
 | `NETQMON_MAX_FLOWS` | `max_flows` | `65536` |
 | `NETQMON_SAMPLE_ENABLED` | `sample_enabled` | `true` |
 | `NETQMON_LOG_LEVEL` | `log_level` | `info` |

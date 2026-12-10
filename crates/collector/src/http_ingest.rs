@@ -1,22 +1,33 @@
 use crate::*;
 
 pub(crate) fn public_router(state: CollectorState) -> Router {
-    let router = Router::new()
+    // Batch ingest is acknowledged only after it is committed, and a busy
+    // gateway can legitimately need longer than the control-route deadline.
+    // Bounding it here would turn a slow but successful batch into a retry, so
+    // the ingest routes carry no request deadline; the agent's upload timeout
+    // bounds the client side instead.
+    let ingest = Router::new()
+        .route("/v1/ingest/telemetry", post(telemetry))
+        .route("/v1/ingest/samples", post(samples));
+    #[cfg(test)]
+    let ingest = ingest.route("/test/ingest-slow", post(slow_ingest_test_handler));
+    let control = Router::new()
         .route("/health", get(health))
         .route("/v1/ingest/health", get(health))
         .route("/v1/ingest/enroll", post(enroll))
-        .route("/v1/ingest/telemetry", post(telemetry))
-        .route("/v1/ingest/samples", post(samples))
         .route("/v1/agent/policies/stream", get(agent_policy_stream));
+    // The timeout layer only wraps routes registered before it, so the slow
+    // test route joins the group first.
     #[cfg(test)]
-    let router = router.route("/test/slow", get(slow_test_handler));
-    router
-        .layer(DefaultBodyLimit::disable())
-        .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
+    let control = control.route("/test/slow", get(slow_test_handler));
+    control
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             REQUEST_TIMEOUT,
         ))
+        .merge(ingest)
+        .layer(DefaultBodyLimit::disable())
+        .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
         .with_state(state)
 }
 
@@ -146,6 +157,14 @@ pub(crate) async fn health() -> &'static str {
 pub(crate) async fn slow_test_handler() -> &'static str {
     tokio::time::sleep(Duration::from_millis(100)).await;
     "late"
+}
+
+/// Ingest routes carry no request deadline: a committed batch must be answered
+/// rather than retried because it outlived the control-route timeout.
+#[cfg(test)]
+pub(crate) async fn slow_ingest_test_handler() -> &'static str {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    "late but answered"
 }
 
 pub(crate) async fn enroll(State(state): State<CollectorState>, body: Bytes) -> Response {
@@ -281,12 +300,27 @@ pub(crate) async fn telemetry(
         return error(StatusCode::PAYLOAD_TOO_LARGE, "invalid probe results");
     }
     let ingest_started = std::time::Instant::now();
-    let disposition = state.accept_batch(&batch);
+    let flow_count = batch.flows.len();
+    // Ingest takes the collector state lock, classifies and commits. Run it on
+    // the blocking pool so one slow batch cannot stall the async runtime that
+    // also serves other gateways, health checks and the realtime stream.
+    let ingest_state = state.clone();
+    let disposition =
+        match tokio::task::spawn_blocking(move || ingest_state.accept_batch(&batch)).await {
+            Ok(result) => result,
+            Err(join_error) => {
+                tracing::error!(%join_error, "telemetry ingest task failed");
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "telemetry ingestion failed",
+                );
+            }
+        };
     let ingest_elapsed = ingest_started.elapsed();
     if ingest_elapsed >= std::time::Duration::from_secs(2) {
         tracing::warn!(
             elapsed_ms = u64::try_from(ingest_elapsed.as_millis()).unwrap_or(u64::MAX),
-            flows = batch.flows.len(),
+            flows = flow_count,
             encoded_bytes = body.len(),
             "slow telemetry batch processing"
         );
