@@ -1531,6 +1531,7 @@ impl SessionArchive {
     /// Skips parts that cannot contain `device_id` (manifest dictionary refs or
     /// time bounds), decodes only the association projection, and suppresses
     /// rows superseded by hot or newer cold revisions.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn visit_client_associations(
         &self,
         from_ms: i64,
@@ -1602,6 +1603,7 @@ impl SessionArchive {
     /// Visit lightweight keys of this client's traffic-bearing sessions from
     /// newest part and row group to oldest, stopping when `stop` reports that
     /// the remaining rows cannot improve the caller's bounded top-k.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn scan_client_flow_keys(
         &self,
         from_ms: i64,
