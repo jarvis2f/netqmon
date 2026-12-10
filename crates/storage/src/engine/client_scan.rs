@@ -364,15 +364,7 @@ impl TrafficEngine {
                     .push((index, *row_offset));
             }
         }
-        if !groups.is_empty() && self.session_archive.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "cold session archive unavailable for a selected client flow row",
-            )
-            .into());
-        }
-        let mut materialized: HashMap<usize, OwnedSessionRecord> = HashMap::new();
-        let Some(archive) = self.session_archive.as_ref() else {
+        if groups.is_empty() {
             return Ok(entries
                 .into_iter()
                 .filter_map(|entry| match entry.source {
@@ -380,7 +372,15 @@ impl TrafficEngine {
                     FlowSource::Cold { .. } => None,
                 })
                 .collect());
+        }
+        let Some(archive) = self.session_archive.as_ref() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cold session archive unavailable for a selected client flow row",
+            )
+            .into());
         };
+        let mut materialized: HashMap<usize, OwnedSessionRecord> = HashMap::new();
         for ((part, row_group), mut selections) in groups {
             selections.sort_unstable_by_key(|(_, offset)| *offset);
             selections.dedup_by_key(|(_, offset)| *offset);
