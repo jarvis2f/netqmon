@@ -12,6 +12,19 @@ function envelope(data, pagination = null) {
   return { schema_version: 1, data, pagination };
 }
 
+// Echo the query budget flag so E2E runs can exercise the "results may be
+// incomplete" banner without changing the default fixtures.
+function shouldTruncate(request, params) {
+  return (
+    params.get("truncated") === "1" ||
+    request.headers["x-netqmon-truncated"] === "1"
+  );
+}
+
+function maybeTruncated(body, truncated) {
+  return truncated ? { ...body, truncated: true } : body;
+}
+
 function textBody(request) {
   return new Promise((resolve, reject) => {
     let body = "";
@@ -1047,6 +1060,7 @@ function handleInternal(request, response, pathname, params, state) {
     const client =
       clientRows(now, scenario).find((row) => String(row.id) === id) ??
       clientRows(now, scenario)[0];
+    const truncated = shouldTruncate(request, params);
     if (!relation)
       json(
         response,
@@ -1076,21 +1090,51 @@ function handleInternal(request, response, pathname, params, state) {
           })),
         }),
       );
+    else if (relation === "associations")
+      json(
+        response,
+        200,
+        maybeTruncated(
+          envelope({
+            applications: applicationRows(now).slice(
+              0,
+              client.id === 101 ? 2 : 1,
+            ),
+            domains: domainRows(now),
+            destinations: destinationRows(now),
+          }),
+          truncated,
+        ),
+      );
     else if (relation === "applications")
       json(
         response,
         200,
-        envelope(applicationRows(now).slice(0, client.id === 101 ? 2 : 1)),
+        maybeTruncated(
+          envelope(applicationRows(now).slice(0, client.id === 101 ? 2 : 1)),
+          truncated,
+        ),
       );
     else if (relation === "domains")
-      json(response, 200, envelope(domainRows(now)));
+      json(
+        response,
+        200,
+        maybeTruncated(envelope(domainRows(now)), truncated),
+      );
     else if (relation === "destinations")
-      json(response, 200, envelope(destinationRows(now)));
+      json(
+        response,
+        200,
+        maybeTruncated(envelope(destinationRows(now)), truncated),
+      );
     else if (relation === "flows")
       json(
         response,
         200,
-        envelope(flowRows(now).filter((row) => row.client_id === client.id)),
+        maybeTruncated(
+          envelope(flowRows(now).filter((row) => row.client_id === client.id)),
+          truncated,
+        ),
       );
     else
       json(response, 404, {

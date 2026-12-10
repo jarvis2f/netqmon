@@ -230,6 +230,7 @@ impl TrafficEngine {
         let hot_ids: HashSet<&str> = projection
             .sessions
             .values()
+            .filter(|session| session.has_traffic())
             .filter_map(|session| session.cursor_id.as_deref())
             .collect();
         let mut entries: BTreeSet<FlowEntry> = BTreeSet::new();

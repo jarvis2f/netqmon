@@ -1,10 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useRouter } from "@/lib/navigation";
 import { subscribeVisibleEventSource } from "@/lib/visible-event-source";
 import {
   Activity,
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
@@ -103,13 +104,15 @@ interface RealtimeSnapshot {
     Partial<Record<Scope | "unknown", number>>
   >;
 }
-interface DetailData {
-  detail: ClientDetailPayload;
-  traffic: TrafficPayload;
+interface AssociationsPayload {
   applications: ApplicationSummary[];
   domains: DomainSummary[];
   destinations: DestinationSummary[];
-  flows: FlowSummary[];
+}
+interface CachedTabData<T> {
+  key: string;
+  data: T;
+  truncated: boolean;
 }
 type DeviceEvidence = Record<string, string | number | boolean | null>;
 
@@ -155,9 +158,31 @@ export function ClientDetailDashboard({
   const tStatus = useTranslations("common.status");
   const router = useRouter();
 
-  const [data, setData] = useState<DetailData | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [detail, setDetail] = useState<ClientDetailPayload | null>(null);
+  const [traffic, setTraffic] = useState<TrafficPayload | null>(null);
+  const [detailLoading, setDetailLoading] = useState(true);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [associations, setAssociations] = useState<
+    CachedTabData<AssociationsPayload> | null
+  >(null);
+  const [associationsLoading, setAssociationsLoading] = useState(false);
+  const [associationsError, setAssociationsError] = useState<string | null>(
+    null,
+  );
+  const [associationsRequestKey, setAssociationsRequestKey] = useState<
+    string | null
+  >(null);
+  const [associationsFailedKey, setAssociationsFailedKey] = useState<
+    string | null
+  >(null);
+  const [flows, setFlows] = useState<CachedTabData<FlowSummary[]> | null>(null);
+  const [flowsLoading, setFlowsLoading] = useState(false);
+  const [flowsError, setFlowsError] = useState<string | null>(null);
+  const [flowsRequestKey, setFlowsRequestKey] = useState<string | null>(null);
+  const [flowsFailedKey, setFlowsFailedKey] = useState<string | null>(null);
+  const [cacheQueryKey, setCacheQueryKey] = useState("");
+  const associationsRequest = useRef<AbortController | null>(null);
+  const flowsRequest = useRef<AbortController | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [selectedFlow, setSelectedFlow] = useState<FlowSummary | null>(null);
   const [streamConnected, setStreamConnected] = useState(false);
@@ -190,81 +215,209 @@ export function ClientDetailDashboard({
     };
   }, []);
 
+  const queryKey = `${clientId}:${scope}:${reloadKey}`;
+  const needsAssociations =
+    initialTab === "applications" ||
+    initialTab === "domains" ||
+    initialTab === "destinations";
+
+  // Client, scope or manual reload changes invalidate the lazily loaded tab
+  // data. Reset it during render so a returning tab never shows stale rows.
+  if (cacheQueryKey !== queryKey) {
+    setCacheQueryKey(queryKey);
+    setAssociations(null);
+    setAssociationsLoading(false);
+    setAssociationsError(null);
+    setAssociationsRequestKey(null);
+    setAssociationsFailedKey(null);
+    setFlows(null);
+    setFlowsLoading(false);
+    setFlowsError(null);
+    setFlowsRequestKey(null);
+    setFlowsFailedKey(null);
+  }
+
   useEffect(() => {
     const controller = new AbortController();
     async function load() {
-      setLoading(true);
+      setDetailLoading(true);
       try {
         const base = `/api/clients/${clientId}`;
-        const responses = await Promise.all([
+        const [detailResponse, trafficResponse] = await Promise.all([
           fetch(base, { cache: "no-store", signal: controller.signal }),
           fetch(`${base}/traffic?limit=100&scope=${scope}`, {
             cache: "no-store",
             signal: controller.signal,
           }),
-          fetch(`${base}/applications?limit=100&scope=${scope}`, {
-            cache: "no-store",
-            signal: controller.signal,
-          }),
-          fetch(`${base}/domains?limit=100&scope=${scope}`, {
-            cache: "no-store",
-            signal: controller.signal,
-          }),
-          fetch(`${base}/destinations?limit=100&scope=${scope}`, {
-            cache: "no-store",
-            signal: controller.signal,
-          }),
-          fetch(`${base}/flows?limit=100&scope=${scope}`, {
-            cache: "no-store",
-            signal: controller.signal,
-          }),
         ]);
-        const envelopes = (await Promise.all(
-          responses.map((response) => response.json()),
-        )) as Array<ApiEnvelope<unknown>>;
-        const failed = responses.findIndex((response) => !response.ok);
-        if (failed >= 0)
+        const [detailEnvelope, trafficEnvelope] = (await Promise.all([
+          detailResponse.json(),
+          trafficResponse.json(),
+        ])) as [
+          ApiEnvelope<ClientDetailPayload>,
+          ApiEnvelope<TrafficPayload>,
+        ];
+        if (!detailResponse.ok)
           throw new Error(
-            envelopes[failed].error?.message ??
-              `Client detail request failed (${responses[failed].status})`,
+            detailEnvelope.error?.message ??
+              `Client detail request failed (${detailResponse.status})`,
           );
-        const detail = envelopes[0].data as ClientDetailPayload;
-        setData({
-          detail,
-          traffic: envelopes[1].data as TrafficPayload,
-          applications: envelopes[2].data as ApplicationSummary[],
-          domains: envelopes[3].data as DomainSummary[],
-          destinations: envelopes[4].data as DestinationSummary[],
-          flows: envelopes[5].data as FlowSummary[],
-        });
-        setLastTrafficSeen(detail.client.last_traffic_seen ?? 0);
-        setError(null);
+        if (!trafficResponse.ok)
+          throw new Error(
+            trafficEnvelope.error?.message ??
+              `Client traffic request failed (${trafficResponse.status})`,
+          );
+        setDetail(detailEnvelope.data);
+        setTraffic(trafficEnvelope.data);
+        setLastTrafficSeen(detailEnvelope.data.client.last_traffic_seen ?? 0);
+        setDetailError(null);
       } catch (loadError) {
         if (!controller.signal.aborted)
-          setError(
+          setDetailError(
             loadError instanceof Error ? loadError.message : t("unavailable"),
           );
       } finally {
-        if (!controller.signal.aborted) setLoading(false);
+        if (!controller.signal.aborted) setDetailLoading(false);
       }
     }
     void load();
     return () => controller.abort();
   }, [clientId, reloadKey, scope, t]);
 
+  // Cancel lazily requested tab data as soon as the client, scope or reload key
+  // changes, and when the page unmounts.
+  useEffect(
+    () => () => {
+      associationsRequest.current?.abort();
+      flowsRequest.current?.abort();
+      associationsRequest.current = null;
+      flowsRequest.current = null;
+    },
+    [queryKey],
+  );
+
+  useEffect(() => {
+    if (!needsAssociations) return;
+    if (associations?.key === queryKey) return;
+    if (associationsRequestKey === queryKey) return;
+    if (associationsFailedKey === queryKey) return;
+    associationsRequest.current?.abort();
+    const controller = new AbortController();
+    associationsRequest.current = controller;
+    async function load() {
+      setAssociationsRequestKey(queryKey);
+      setAssociationsLoading(true);
+      setAssociationsError(null);
+      try {
+        const response = await fetch(
+          `/api/clients/${clientId}/associations?limit=100&scope=${scope}`,
+          { cache: "no-store", signal: controller.signal },
+        );
+        const envelope =
+          (await response.json()) as ApiEnvelope<AssociationsPayload>;
+        if (!response.ok)
+          throw new Error(
+            envelope.error?.message ??
+              `Client associations request failed (${response.status})`,
+          );
+        setAssociations({
+          key: queryKey,
+          data: envelope.data,
+          truncated: envelope.truncated === true,
+        });
+        setAssociationsFailedKey(null);
+      } catch (loadError) {
+        if (controller.signal.aborted) return;
+        setAssociationsFailedKey(queryKey);
+        setAssociationsError(
+          loadError instanceof Error ? loadError.message : t("unavailable"),
+        );
+      } finally {
+        if (!controller.signal.aborted) {
+          setAssociationsLoading(false);
+          setAssociationsRequestKey(null);
+        }
+      }
+    }
+    void load();
+  }, [
+    associations,
+    associationsFailedKey,
+    associationsRequestKey,
+    clientId,
+    needsAssociations,
+    queryKey,
+    scope,
+    t,
+  ]);
+
+  useEffect(() => {
+    if (initialTab !== "flows") return;
+    if (flows?.key === queryKey) return;
+    if (flowsRequestKey === queryKey) return;
+    if (flowsFailedKey === queryKey) return;
+    flowsRequest.current?.abort();
+    const controller = new AbortController();
+    flowsRequest.current = controller;
+    async function load() {
+      setFlowsRequestKey(queryKey);
+      setFlowsLoading(true);
+      setFlowsError(null);
+      try {
+        const response = await fetch(
+          `/api/clients/${clientId}/flows?limit=100&scope=${scope}`,
+          { cache: "no-store", signal: controller.signal },
+        );
+        const envelope = (await response.json()) as ApiEnvelope<FlowSummary[]>;
+        if (!response.ok)
+          throw new Error(
+            envelope.error?.message ??
+              `Client flows request failed (${response.status})`,
+          );
+        setFlows({
+          key: queryKey,
+          data: envelope.data,
+          truncated: envelope.truncated === true,
+        });
+        setFlowsFailedKey(null);
+      } catch (loadError) {
+        if (controller.signal.aborted) return;
+        setFlowsFailedKey(queryKey);
+        setFlowsError(
+          loadError instanceof Error ? loadError.message : t("unavailable"),
+        );
+      } finally {
+        if (!controller.signal.aborted) {
+          setFlowsLoading(false);
+          setFlowsRequestKey(null);
+        }
+      }
+    }
+    void load();
+  }, [
+    clientId,
+    flows,
+    flowsFailedKey,
+    flowsRequestKey,
+    initialTab,
+    queryKey,
+    scope,
+    t,
+  ]);
+
   const applySnapshot = useCallback(
     (snapshot: RealtimeSnapshot) => {
-      if (!data) return;
-      const rates = snapshot.client_scopes?.[data.detail.client.mac] ?? null;
+      if (!detail) return;
+      const rates = snapshot.client_scopes?.[detail.client.mac] ?? null;
       setScopeRates(rates);
       const clientTraffic =
-        snapshot.clients[data.detail.client.mac] ??
-        snapshot.clients[data.detail.client.mac.toLowerCase()] ??
+        snapshot.clients[detail.client.mac] ??
+        snapshot.clients[detail.client.mac.toLowerCase()] ??
         null;
       const client = scope === "all" ? clientTraffic : (rates?.[scope] ?? null);
       setRealtime(client);
       const addresses = new Set(
-        data.detail.addresses.map((address) => address.ip),
+        detail.addresses.map((address) => address.ip),
       );
       const count = snapshot.active_flow_counts
         ? Array.from(addresses).reduce(
@@ -297,11 +450,11 @@ export function ClientDetailDashboard({
           ].slice(-900),
         );
     },
-    [data, scope],
+    [detail, scope],
   );
 
   useEffect(() => {
-    if (!data) return;
+    if (!detail) return;
     return subscribeVisibleEventSource(
       "/api/realtime?summary=true&clients=true",
       (events) => {
@@ -316,9 +469,9 @@ export function ClientDetailDashboard({
         events.onerror = () => setStreamConnected(false);
       },
     );
-  }, [applySnapshot, data]);
+  }, [applySnapshot, detail]);
 
-  const client = data?.detail.client;
+  const client = detail?.client;
   const identityEvidence = client?.identity?.evidence ?? [];
   const effectiveLastTrafficSeen = Math.max(
     lastTrafficSeen,
@@ -329,33 +482,33 @@ export function ClientDetailDashboard({
     effectiveLastTrafficSeen > 0 &&
     now - effectiveLastTrafficSeen <= 30_000;
   const status =
-    loading || !client || now === 0 ? "loading" : online ? "online" : "offline";
+    detailLoading || !client || now === 0
+      ? "loading"
+      : online
+        ? "online"
+        : "offline";
   const downloadRate = splitBitrate(
     (realtime?.download_bytes_per_second ?? 0) * 8,
   );
   const uploadRate = splitBitrate((realtime?.upload_bytes_per_second ?? 0) * 8);
   const historical = useMemo<TrafficDataPoint[]>(
     () =>
-      (data?.traffic.points ?? []).map((point) => ({
+      (traffic?.points ?? []).map((point) => ({
         timestamp: point.timestamp,
         downloadBps:
-          point.download_bytes *
-          8 *
-          (1_000 / (data?.traffic.bucket_ms ?? 60_000)),
+          point.download_bytes * 8 * (1_000 / (traffic?.bucket_ms ?? 60_000)),
         uploadBps:
-          point.upload_bytes *
-          8 *
-          (1_000 / (data?.traffic.bucket_ms ?? 60_000)),
+          point.upload_bytes * 8 * (1_000 / (traffic?.bucket_ms ?? 60_000)),
       })),
-    [data],
+    [traffic],
   );
   const selectedTraffic = useMemo(
     () =>
-      (data?.traffic.points ?? []).reduce(
+      (traffic?.points ?? []).reduce(
         (sum, point) => sum + point.upload_bytes + point.download_bytes,
         0,
       ),
-    [data],
+    [traffic],
   );
   const scopeMix = useMemo(() => {
     if (!scopeRates) return [];
@@ -584,51 +737,120 @@ export function ClientDetailDashboard({
     },
   ];
 
+  const associationsReady = associations?.key === queryKey;
+  const flowsReady = flows?.key === queryKey;
+  const truncationNotice = (visible: boolean) =>
+    visible ? (
+      <div
+        role="status"
+        data-testid="client-detail-truncated"
+        className="mb-3 flex items-start gap-2 rounded-md border border-warning/30 bg-warning-soft/50 px-3 py-2 text-xs text-foreground-secondary"
+      >
+        <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warning" />
+        <div className="space-y-0.5">
+          <p className="font-medium text-foreground">
+            {t("detail.truncated.title")}
+          </p>
+          <p className="text-foreground-muted">
+            {t("detail.truncated.description")}
+          </p>
+        </div>
+      </div>
+    ) : null;
+  const tabErrorState = (message: string, onRetry: () => void) => (
+    <ErrorState
+      title={t("detail.tabErrorTitle")}
+      message={message}
+      affectedScope={`Client ${clientId}`}
+      onRetry={onRetry}
+    />
+  );
+  const retryAssociations = () => setAssociationsFailedKey(null);
+  const retryFlows = () => setFlowsFailedKey(null);
+
   const tabContent = () => {
+    if (initialTab === "flows") {
+      const tabLoading = flowsLoading || !flowsReady;
+      if (flowsError) return tabErrorState(flowsError, retryFlows);
+      return (
+        <>
+          {truncationNotice(flowsReady && Boolean(flows?.truncated))}
+          <DataTable
+            columns={flowColumns}
+            data={flowsReady && flows ? flows.data : []}
+            keyExtractor={(row) => row.id}
+            loading={detailLoading || tabLoading}
+            onRowClick={setSelectedFlow}
+            emptyState={
+              <EmptyState
+                title={t("detail.empty.noFlows")}
+                description={t("detail.empty.noFlowsDesc")}
+                className="border-0 bg-transparent"
+              />
+            }
+          />
+        </>
+      );
+    }
+    if (initialTab === "overview") return null;
+    const tabLoading = associationsLoading || !associationsReady;
+    if (associationsError)
+      return tabErrorState(associationsError, retryAssociations);
+    const payload = associationsReady && associations ? associations.data : null;
+    const notice = truncationNotice(
+      associationsReady && Boolean(associations?.truncated),
+    );
     if (initialTab === "applications")
       return (
-        <DataTable
-          columns={applicationColumns}
-          data={data?.applications ?? []}
-          keyExtractor={(row) => row.application_id}
-          loading={loading}
-          onRowClick={(row) =>
-            router.push(
-              `/applications?id=${encodeURIComponent(row.application_id)}`,
-            )
-          }
-          emptyState={
-            <EmptyState
-              title={t("detail.empty.noApps")}
-              description={t("detail.empty.noAppsDesc")}
-              className="border-0 bg-transparent"
-            />
-          }
-        />
+        <>
+          {notice}
+          <DataTable
+            columns={applicationColumns}
+            data={payload?.applications ?? []}
+            keyExtractor={(row) => row.application_id}
+            loading={detailLoading || tabLoading}
+            onRowClick={(row) =>
+              router.push(
+                `/applications?id=${encodeURIComponent(row.application_id)}`,
+              )
+            }
+            emptyState={
+              <EmptyState
+                title={t("detail.empty.noApps")}
+                description={t("detail.empty.noAppsDesc")}
+                className="border-0 bg-transparent"
+              />
+            }
+          />
+        </>
       );
     if (initialTab === "domains")
       return (
-        <DataTable
-          columns={domainColumns}
-          data={data?.domains ?? []}
-          keyExtractor={(row) => row.domain}
-          loading={loading}
-          emptyState={
-            <EmptyState
-              title={t("detail.empty.noDomains")}
-              description={t("detail.empty.noDomainsDesc")}
-              className="border-0 bg-transparent"
-            />
-          }
-        />
+        <>
+          {notice}
+          <DataTable
+            columns={domainColumns}
+            data={payload?.domains ?? []}
+            keyExtractor={(row) => row.domain}
+            loading={detailLoading || tabLoading}
+            emptyState={
+              <EmptyState
+                title={t("detail.empty.noDomains")}
+                description={t("detail.empty.noDomainsDesc")}
+                className="border-0 bg-transparent"
+              />
+            }
+          />
+        </>
       );
-    if (initialTab === "destinations")
-      return (
+    return (
+      <>
+        {notice}
         <DataTable
           columns={destinationColumns}
-          data={data?.destinations ?? []}
+          data={payload?.destinations ?? []}
           keyExtractor={(row) => row.remote_ip}
-          loading={loading}
+          loading={detailLoading || tabLoading}
           emptyState={
             <EmptyState
               title={t("detail.empty.noDestinations")}
@@ -637,25 +859,8 @@ export function ClientDetailDashboard({
             />
           }
         />
-      );
-    if (initialTab === "flows")
-      return (
-        <DataTable
-          columns={flowColumns}
-          data={data?.flows ?? []}
-          keyExtractor={(row) => row.id}
-          loading={loading}
-          onRowClick={setSelectedFlow}
-          emptyState={
-            <EmptyState
-              title={t("detail.empty.noFlows")}
-              description={t("detail.empty.noFlowsDesc")}
-              className="border-0 bg-transparent"
-            />
-          }
-        />
-      );
-    return null;
+      </>
+    );
   };
 
   return (
@@ -667,7 +872,7 @@ export function ClientDetailDashboard({
       }
       subtitle={
         client
-          ? `${data?.detail.addresses[0]?.ip || "IP unknown"} · ${client.mac} · ${identityValue(client, "vendor") || tStatus("unknown")}`
+          ? `${detail?.addresses[0]?.ip || "IP unknown"} · ${client.mac} · ${identityValue(client, "vendor") || tStatus("unknown")}`
           : t("detail.fallbackSubtitle")
       }
       username={username}
@@ -741,10 +946,10 @@ export function ClientDetailDashboard({
         </nav>
       }
     >
-      {error ? (
+      {detailError ? (
         <ErrorState
           title={t("unavailable")}
-          message={error}
+          message={detailError}
           affectedScope={`Client ${clientId}`}
           onRetry={() => setReloadKey((value) => value + 1)}
         />
@@ -758,7 +963,7 @@ export function ClientDetailDashboard({
               value={online && realtime ? downloadRate.value : "—"}
               unit={online && realtime ? downloadRate.unit : ""}
               icon={ArrowDown}
-              loading={loading}
+              loading={detailLoading}
               subtext={
                 streamConnected
                   ? t("detail.latestInterval")
@@ -772,7 +977,7 @@ export function ClientDetailDashboard({
               value={online && realtime ? uploadRate.value : "—"}
               unit={online && realtime ? uploadRate.unit : ""}
               icon={ArrowUp}
-              loading={loading}
+              loading={detailLoading}
               subtext={
                 streamConnected
                   ? t("detail.latestInterval")
@@ -783,14 +988,14 @@ export function ClientDetailDashboard({
               label={t("detail.activeFlows")}
               value={streamConnected ? activeFlows.toLocaleString() : "—"}
               icon={Activity}
-              loading={loading}
+              loading={detailLoading}
               subtext={t("detail.currentSessions")}
             />
             <MetricCard
               label={t("detail.totalToday")}
               value={formatBytes(selectedTraffic)}
               icon={Database}
-              loading={loading}
+              loading={detailLoading}
               subtext={t("detail.recordedTraffic", {
                 scope: t(`detail.scopes.${scope}`),
               })}
@@ -823,7 +1028,7 @@ export function ClientDetailDashboard({
             data={realtimePoints}
             title={t("detail.realtimeTraffic15m")}
             height={270}
-            loading={loading}
+            loading={detailLoading}
             maxPoints={900}
             emptyMessage={
               online ? t("detail.waitingTraffic") : t("detail.clientOffline")
@@ -833,7 +1038,7 @@ export function ClientDetailDashboard({
             data={historical}
             title={t("detail.trafficHistory24h")}
             height={270}
-            loading={loading}
+            loading={detailLoading}
             maxPoints={200}
           />
           {client && (
@@ -934,13 +1139,13 @@ export function ClientDetailDashboard({
               )}
             </div>
           )}
-          {data && (
+          {detail && (
             <div className="rounded-md border border-border bg-surface p-4">
               <h2 className="mb-2 text-xs font-semibold">
                 {t("detail.knownAddresses")}
               </h2>
               <div className="flex flex-wrap gap-2">
-                {data.detail.addresses.map((address) => (
+                {detail.addresses.map((address) => (
                   <span
                     key={address.ip}
                     className="rounded border border-border bg-surface-subtle px-2 py-1 font-mono text-[11px]"
@@ -967,20 +1172,18 @@ export function ClientDetailDashboard({
           onOpenChange={setEditOpen}
           showToast={showToast}
           onSuccess={(updated) => {
-            setData((prev) => {
-              if (!prev) return prev;
-              return {
-                ...prev,
-                detail: {
-                  ...prev.detail,
-                  client: {
-                    ...prev.detail.client,
-                    ...updated,
-                    identity: updated.identity ?? prev.detail.client.identity,
-                  },
-                },
-              };
-            });
+            setDetail((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    client: {
+                      ...prev.client,
+                      ...updated,
+                      identity: updated.identity ?? prev.client.identity,
+                    },
+                  }
+                : prev,
+            );
           }}
         />
       )}
