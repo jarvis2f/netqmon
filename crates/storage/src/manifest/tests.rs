@@ -647,3 +647,44 @@ fn archive_compact_merges_sparse_minute_runs_within_the_window() {
     assert_eq!(facts.len(), 200);
     assert_eq!(facts.iter().map(|fact| fact.flow_count).sum::<u64>(), 200);
 }
+
+/// A child test process inherits a duplicate of the writer lock until it execs.
+/// The reopen in the parent must tolerate that window instead of failing.
+#[test]
+fn writer_lock_tolerates_a_duplicated_handle_window() {
+    let directory = tempfile::tempdir().unwrap();
+    let held = lock_writer(directory.path()).unwrap();
+    // `try_clone` duplicates the descriptor, which is what a fork hands to the
+    // child: the flock stays held until every copy is closed.
+    let child_copy = held.try_clone().unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(child_copy);
+        drop(held);
+    });
+
+    let started = std::time::Instant::now();
+    let reopened = lock_writer(directory.path()).expect("reopen must wait out the forked handle");
+    let waited = started.elapsed();
+    releaser.join().unwrap();
+    assert!(
+        waited >= std::time::Duration::from_millis(40),
+        "reopen returned before the duplicated handle was closed: {waited:?}"
+    );
+    drop(reopened);
+}
+
+/// A live writer still reports contention after the bounded retry window.
+#[test]
+fn writer_lock_still_reports_a_live_writer() {
+    let directory = tempfile::tempdir().unwrap();
+    let _held = lock_writer(directory.path()).unwrap();
+
+    let started = std::time::Instant::now();
+    let error = lock_writer(directory.path()).expect_err("a live writer must not be duplicated");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(1),
+        "contention should be reported only after the retry window"
+    );
+}
