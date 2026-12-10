@@ -1590,9 +1590,7 @@ impl SessionArchive {
                     visit(row)
                 },
             )
-            .inspect_err(|_| {
-                let _ = self.store.invalidate_and_verify(entry);
-            })?;
+            .map_err(|error| self.recheck_part_error(entry, error))?;
             stats.rows_matched += matched;
             stats.row_groups_decoded += decoded.row_groups;
             stats.rows_decoded += decoded.rows;
@@ -1664,9 +1662,7 @@ impl SessionArchive {
                 },
                 stop,
             )
-            .inspect_err(|_| {
-                let _ = self.store.invalidate_and_verify(entry);
-            })?;
+            .map_err(|error| self.recheck_part_error(entry, error))?;
             stats.rows_matched += matched;
             stats.row_groups_decoded += decoded.row_groups;
             stats.rows_decoded += decoded.rows;
@@ -1697,6 +1693,7 @@ impl SessionArchive {
         self.store.verify_entry_cached(entry)?;
         let path = self.directory().join(&entry.filename);
         materialize_pruned_flow_rows(&path, row_group, offsets, budget)
+            .map_err(|error| self.recheck_part_error(entry, error))
     }
 
     fn visit_window_in_snapshot(

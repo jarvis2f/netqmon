@@ -72,6 +72,10 @@ fn device_batch(
 /// Cool every session into per-hour cold parts so only part pruning can reduce
 /// the scan work.
 fn cooled_client_fixture() -> (tempfile::TempDir, CollectorState) {
+    cooled_client_fixture_with_hot_tail(false)
+}
+
+fn cooled_client_fixture_with_hot_tail(hot_tail: bool) -> (tempfile::TempDir, CollectorState) {
     let dir = tempfile::tempdir().unwrap();
     let mut sqlite = SqliteStorage::open_control_plane_in_memory().unwrap();
     sqlite
@@ -109,9 +113,23 @@ fn cooled_client_fixture() -> (tempfile::TempDir, CollectorState) {
             7,
         )
         .unwrap();
+    if hot_tail {
+        let (hot, hot_attributions) = device_batch(99, base + 11 * HOUR, 1, 1);
+        assert_eq!(
+            sqlite
+                .persist_traffic_batch(&mut backend, &hot, &hot_attributions, &[], base + 11 * HOUR)
+                .unwrap(),
+            PersistDisposition::Accepted
+        );
+    }
     let summary = backend.session_counts_summary().unwrap();
-    assert_eq!(summary.hot_len, 0, "fixture must cool every session");
-    assert_eq!(summary.cold_total_rows, 3_100);
+    if hot_tail {
+        assert_eq!(summary.hot_len, 1, "fixture must keep one hot session");
+        assert_eq!(summary.cold_total_rows, 3_100);
+    } else {
+        assert_eq!(summary.hot_len, 0, "fixture must cool every session");
+        assert_eq!(summary.cold_total_rows, 3_100);
+    }
     drop(backend);
     let state =
         CollectorState::with_storage("test", sqlite, crate::ClassifierHandle::test_default())
@@ -358,4 +376,93 @@ async fn client_query_releases_sqlite_snapshot_before_serving() {
     drop(guard);
     let (status, body) = request.join().unwrap();
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+fn run_in_cold_sessions_disabled_process(test_suffix: &str) -> bool {
+    if matches!(
+        std::env::var("NETQMON_COLD_SESSIONS").as_deref(),
+        Ok("false")
+    ) {
+        return false;
+    }
+    let test_name = format!(
+        "{}::{test_suffix}",
+        module_path!().split_once("::").unwrap().1
+    );
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test_name, "--nocapture"])
+        .env("NETQMON_COLD_SESSIONS", "false")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.is_empty() {
+        eprint!("{stderr}");
+    }
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "child test {test_name} failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    true
+}
+
+#[tokio::test]
+async fn client_flows_return_hot_rows_without_a_cold_archive() {
+    if run_in_cold_sessions_disabled_process("client_flows_return_hot_rows_without_a_cold_archive")
+    {
+        return;
+    }
+    let (_dir, state) = fixture(
+        &[(
+            batch(
+                1,
+                DAY,
+                vec![
+                    flow(1, DAY, 100),
+                    flow(2, DAY + 1, 200),
+                    flow(3, DAY + 2, 300),
+                ],
+            ),
+            vec![],
+        )],
+        false,
+    );
+    let uri = format!(
+        "/internal/clients/1/flows?from={DAY}&to={}&scope=all&limit=10",
+        DAY + HOUR
+    );
+    let body = ok(&state, &uri).await;
+    assert_eq!(
+        body["data"].as_array().unwrap().len(),
+        3,
+        "hot-only deployments must keep their client flows: {body}"
+    );
+}
+
+/// Hot and cold rows share one row budget; a partial budget must fail instead
+/// of letting the cold segment start counting from zero.
+#[tokio::test]
+async fn client_flow_scan_accumulates_hot_and_cold_rows() {
+    let (_dir, state) = cooled_client_fixture_with_hot_tail(true);
+    let window = format!("from={}&to={}", 10 * DAY, 10 * DAY + 12 * HOUR);
+    let queries = state.traffic_queries.as_ref().unwrap();
+    queries.lock().unwrap().engine = QueryEngine::new(QueryLimits {
+        scan_rows: 100,
+        hot_scan_rows: 100,
+        ..QueryLimits::default()
+    })
+    .unwrap();
+    let uri = format!("/internal/clients/1/flows?{window}&scope=all&limit=200");
+    let (status, body) = get(&state, &uri).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "query_budget_exceeded", "{body}");
+
+    queries.lock().unwrap().engine = QueryEngine::new(QueryLimits {
+        scan_rows: 101,
+        hot_scan_rows: 101,
+        ..QueryLimits::default()
+    })
+    .unwrap();
+    let body = ok(&state, &uri).await;
+    assert_eq!(body["data"].as_array().unwrap().len(), 101, "{body}");
 }

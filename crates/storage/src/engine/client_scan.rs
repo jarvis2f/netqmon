@@ -10,8 +10,8 @@ use std::net::IpAddr;
 
 use super::session_query::{hot_last_seen_iter, last_seen_sort_value};
 use super::{
-    DeviceId, DictionaryKind, FlowScope, FlowSessionRecord, OwnedSessionRecord, QueryError,
-    SessionClientScanStats, SessionScanBudget, TrafficEngine, has_traffic, io,
+    DeviceId, DictionaryKind, FlowScope, OwnedSessionRecord, QueryError, SessionClientScanStats,
+    SessionScanBudget, TrafficEngine, io,
 };
 
 /// One traffic-bearing session of a single client for association aggregates.
@@ -234,8 +234,17 @@ impl TrafficEngine {
             .filter_map(|session| session.cursor_id.as_deref())
             .collect();
         let mut entries: BTreeSet<FlowEntry> = BTreeSet::new();
-        for item in self.last_seen_session_records(budget, None, true, Some(window))? {
-            let (id, record): (&str, FlowSessionRecord<'_>) = item?;
+        for ((_, id), key) in hot_last_seen_iter(
+            &projection.sessions_by_last_seen,
+            from,
+            Some(to),
+            None,
+            true,
+        ) {
+            let session = &projection.sessions[key];
+            let record = session.record();
+            budget.charge(record)?;
+            budget.charge_rows(1)?;
             stats.rows_decoded += 1;
             if entries.len() >= capacity
                 && entries
@@ -244,12 +253,12 @@ impl TrafficEngine {
             {
                 break;
             }
-            if !has_traffic(
-                record.fact.upload_bytes,
-                record.fact.download_bytes,
-                record.fact.packets,
-            ) || record.fact.device_id != device
-                || scope.is_some_and(|scope| record.fact.scope != scope)
+            let Some(id) = id.as_deref() else {
+                continue;
+            };
+            if !session.has_traffic()
+                || session.fact.device_id != device
+                || scope.is_some_and(|scope| session.fact.scope != scope)
             {
                 continue;
             }
@@ -341,9 +350,6 @@ impl TrafficEngine {
         entries: Vec<FlowEntry>,
         budget: &SessionScanBudget,
     ) -> Result<Vec<OwnedSessionRecord>, QueryError> {
-        let Some(archive) = self.session_archive.as_ref() else {
-            return Ok(Vec::new());
-        };
         let mut groups: HashMap<(String, usize), Vec<(usize, usize)>> = HashMap::new();
         for (index, entry) in entries.iter().enumerate() {
             if let FlowSource::Cold {
@@ -358,7 +364,23 @@ impl TrafficEngine {
                     .push((index, *row_offset));
             }
         }
+        if !groups.is_empty() && self.session_archive.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cold session archive unavailable for a selected client flow row",
+            )
+            .into());
+        }
         let mut materialized: HashMap<usize, OwnedSessionRecord> = HashMap::new();
+        let Some(archive) = self.session_archive.as_ref() else {
+            return Ok(entries
+                .into_iter()
+                .filter_map(|entry| match entry.source {
+                    FlowSource::Hot(record) => Some(record),
+                    FlowSource::Cold { .. } => None,
+                })
+                .collect());
+        };
         for ((part, row_group), mut selections) in groups {
             selections.sort_unstable_by_key(|(_, offset)| *offset);
             selections.dedup_by_key(|(_, offset)| *offset);

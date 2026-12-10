@@ -969,7 +969,11 @@ pub(super) fn materialize_pruned_flow_rows(
         return Ok(Vec::new());
     }
     let metadata = read_page_metadata(path, budget)?;
-    let rg = &metadata.metadata().row_groups()[row_group];
+    let rg = metadata
+        .metadata()
+        .row_groups()
+        .get(row_group)
+        .ok_or_else(|| invalid_data("materialize row_group out of range"))?;
     let rg_rows = usize::try_from(rg.num_rows()).map_err(invalid_data)?;
     budget.charge_bytes(u64::try_from(rg.compressed_size()).map_err(invalid_data)?)?;
     let selection = build_row_selection(offsets, rg_rows);
