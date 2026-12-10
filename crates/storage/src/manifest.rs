@@ -691,13 +691,34 @@ pub(crate) fn lock_exclusive(dir: &Path) -> io::Result<File> {
 
 pub(crate) fn lock_writer(dir: &Path) -> io::Result<File> {
     let lock = open_lock(&dir.join(".traffic-writer.lock"))?;
-    if !try_exclusive(&lock)? {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "traffic writer is active",
-        ));
+    if try_exclusive(&lock)? {
+        return Ok(lock);
     }
-    Ok(lock)
+    // Test binaries fork: a child test process inherits a duplicate of every
+    // open file description until it execs, which keeps this flock held for a
+    // moment after the owning engine in the parent was dropped. Production has
+    // one writer process and never forks, so only tests tolerate that window
+    // instead of failing an unrelated reopen.
+    #[cfg(test)]
+    if retry_exclusive(&lock)? {
+        return Ok(lock);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "traffic writer is active",
+    ))
+}
+
+#[cfg(test)]
+fn retry_exclusive(lock: &File) -> io::Result<bool> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        if try_exclusive(lock)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn try_exclusive(file: &File) -> io::Result<bool> {
