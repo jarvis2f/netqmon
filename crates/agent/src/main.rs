@@ -1,5 +1,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_variables))]
 
+#[cfg(any(target_os = "linux", test, target_family = "unix"))]
+mod asymmetry;
 mod config;
 #[cfg(any(target_os = "linux", test, target_family = "unix"))]
 mod conntrack;
