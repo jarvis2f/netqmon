@@ -30,12 +30,17 @@ pub enum SegmentRole {
     RoutedLan,
     Tunnel,
     Wan,
+    Ignore,
     Unknown,
 }
 
 impl SegmentRole {
     pub fn is_internal(self) -> bool {
         matches!(self, Self::Lan | Self::RoutedLan)
+    }
+
+    pub fn is_excluded_crosstalk(self) -> bool {
+        matches!(self, Self::Wan | Self::Ignore)
     }
 }
 
@@ -46,6 +51,7 @@ impl fmt::Display for SegmentRole {
             Self::RoutedLan => "routed_lan",
             Self::Tunnel => "tunnel",
             Self::Wan => "wan",
+            Self::Ignore => "ignore",
             Self::Unknown => "unknown",
         })
     }
@@ -60,6 +66,7 @@ impl FromStr for SegmentRole {
             "routed_lan" => Ok(Self::RoutedLan),
             "tunnel" => Ok(Self::Tunnel),
             "wan" => Ok(Self::Wan),
+            "ignore" => Ok(Self::Ignore),
             "unknown" => Ok(Self::Unknown),
             _ => Err(format!("unknown network role {value}")),
         }
@@ -311,6 +318,11 @@ impl TopologyContext {
     pub fn is_local(&self, address: IpAddr) -> bool {
         self.snapshot.local_addresses.contains(&address)
     }
+
+    pub fn is_excluded_device_address(&self, address: IpAddr) -> bool {
+        self.segment(address)
+            .is_some_and(|segment| segment.role.is_excluded_crosstalk())
+    }
 }
 
 fn prefix_mask(prefix_length: u8, bits: u8) -> u128 {
@@ -463,5 +475,55 @@ mod tests {
                 .role,
             SegmentRole::RoutedLan
         );
+    }
+
+    #[test]
+    fn ignore_role_parses_formats_and_excludes_device_addresses() {
+        assert_eq!("ignore".parse::<SegmentRole>(), Ok(SegmentRole::Ignore));
+        assert_eq!(SegmentRole::Ignore.to_string(), "ignore");
+        assert!(!SegmentRole::Ignore.is_internal());
+        assert!(SegmentRole::Ignore.is_excluded_crosstalk());
+        assert!(SegmentRole::Wan.is_excluded_crosstalk());
+        assert!(!SegmentRole::Lan.is_excluded_crosstalk());
+        assert!(!SegmentRole::Unknown.is_excluded_crosstalk());
+
+        let mut context = TopologyContext::default();
+        context.snapshot.segments = vec![
+            NetworkSegment {
+                subnet: "192.168.3.0/24".parse().unwrap(),
+                interface: Some("br-lan".into()),
+                role: SegmentRole::Lan,
+                source: SegmentSource::InterfaceAddress,
+                confidence: 70,
+            },
+            NetworkSegment {
+                subnet: "192.168.216.0/24".parse().unwrap(),
+                interface: Some("eth1".into()),
+                role: SegmentRole::Wan,
+                source: SegmentSource::InterfaceAddress,
+                confidence: 70,
+            },
+            NetworkSegment {
+                subnet: "10.99.0.0/24".parse().unwrap(),
+                interface: None,
+                role: SegmentRole::Ignore,
+                source: SegmentSource::Config,
+                confidence: 100,
+            },
+            NetworkSegment {
+                subnet: "192.168.3.200/32".parse().unwrap(),
+                interface: None,
+                role: SegmentRole::Ignore,
+                source: SegmentSource::Config,
+                confidence: 100,
+            },
+        ];
+
+        assert!(!context.is_excluded_device_address("192.168.3.10".parse().unwrap()));
+        assert!(!context.is_excluded_device_address("fe80::1".parse().unwrap()));
+        assert!(!context.is_excluded_device_address("10.77.0.5".parse().unwrap()));
+        assert!(context.is_excluded_device_address("192.168.216.83".parse().unwrap()));
+        assert!(context.is_excluded_device_address("10.99.0.5".parse().unwrap()));
+        assert!(context.is_excluded_device_address("192.168.3.200".parse().unwrap()));
     }
 }

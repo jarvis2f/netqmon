@@ -648,9 +648,11 @@ impl AgentConfig {
             }
             if !matches!(
                 network.role.as_str(),
-                "lan" | "routed_lan" | "tunnel" | "wan" | "unknown"
+                "lan" | "routed_lan" | "tunnel" | "wan" | "ignore" | "unknown"
             ) {
-                bail!("topology network role must be lan, routed_lan, tunnel, wan, or unknown");
+                bail!(
+                    "topology network role must be lan, routed_lan, tunnel, wan, ignore, or unknown"
+                );
             }
         }
         Ok(())
@@ -887,6 +889,10 @@ role = "routed_lan"
 subnet = "10.10.10.0/24"
 role = "tunnel"
 interface = "tun0"
+
+[[topology.networks]]
+subnet = "192.168.216.0/24"
+role = "ignore"
 "#,
         )
         .unwrap();
@@ -896,11 +902,12 @@ interface = "tun0"
         assert_eq!(config.attach_backend, super::AttachBackend::Netlink);
         assert_eq!(config.attach_order.tc_priority, 32_000);
         assert_eq!(config.attach_order.tcx_order, super::TcxOrder::First);
-        assert_eq!(config.topology_networks.len(), 2);
+        assert_eq!(config.topology_networks.len(), 3);
         assert_eq!(
             config.topology_networks[1].interface.as_deref(),
             Some("tun0")
         );
+        assert_eq!(config.topology_networks[2].role, "ignore");
     }
 
     #[test]

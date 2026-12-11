@@ -98,6 +98,7 @@
       "routed_lan": "Routed LAN",
       "tunnel": "Tunnel",
       "wan": "WAN",
+      "ignore": "Ignored",
       "unknown": "Unknown",
       "unresolved": "Unresolved"
     },

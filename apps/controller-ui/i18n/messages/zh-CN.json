@@ -98,6 +98,7 @@
       "routed_lan": "路由 LAN 网络",
       "tunnel": "隧道网络",
       "wan": "WAN 网络",
+      "ignore": "已忽略",
       "unknown": "未知",
       "unresolved": "未识别"
     },

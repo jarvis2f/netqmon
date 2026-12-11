@@ -32,6 +32,7 @@ pub enum FlowScope {
     RouterLocal,
     Internal,
     Tunnel,
+    Ignored,
     Unknown,
 }
 
@@ -101,6 +102,10 @@ pub fn normalize_with_resolution(
     let source_tunnel = source_segment.is_some_and(|segment| segment.role == SegmentRole::Tunnel);
     let destination_tunnel =
         destination_segment.is_some_and(|segment| segment.role == SegmentRole::Tunnel);
+    let source_excluded =
+        source_segment.is_some_and(|segment| segment.role.is_excluded_crosstalk());
+    let destination_excluded =
+        destination_segment.is_some_and(|segment| segment.role.is_excluded_crosstalk());
     let nat = tracked.map_or(NatInfo::default(), |entry| NatInfo {
         source_nat: entry.source_nat,
         destination_nat: entry.destination_nat,
@@ -179,6 +184,16 @@ pub fn normalize_with_resolution(
                 Direction::Download,
                 FlowScope::Client,
                 PathType::Forwarded,
+            )
+        } else if source_excluded || destination_excluded {
+            (
+                source,
+                source_port,
+                destination,
+                destination_port,
+                Direction::Unknown,
+                FlowScope::Ignored,
+                PathType::Unknown,
             )
         } else {
             (
@@ -474,6 +489,77 @@ mod tests {
         .unwrap();
         assert_eq!(tunnel.scope, FlowScope::Tunnel);
         assert_eq!(internal.scope, FlowScope::Internal);
+    }
+
+    #[test]
+    fn ignores_wan_and_explicitly_ignored_crosstalk_while_preserving_client_and_unknown_flows() {
+        let mut topology = topology();
+        topology.snapshot.segments.push(NetworkSegment {
+            subnet: "192.168.216.0/24".parse().unwrap(),
+            interface: Some("eth1".to_owned()),
+            role: SegmentRole::Wan,
+            source: SegmentSource::InterfaceAddress,
+            confidence: 70,
+        });
+        topology.snapshot.segments.push(NetworkSegment {
+            subnet: "10.99.0.0/24".parse().unwrap(),
+            interface: None,
+            role: SegmentRole::Ignore,
+            source: SegmentSource::Config,
+            confidence: 100,
+        });
+        topology.snapshot.segments.push(NetworkSegment {
+            subnet: "192.168.2.200/32".parse().unwrap(),
+            interface: None,
+            role: SegmentRole::Ignore,
+            source: SegmentSource::Config,
+            confidence: 100,
+        });
+
+        let conntrack = ConntrackContext::default();
+
+        // Shared-bridge WAN crosstalk (WAN -> WAN, WAN -> multicast/broadcast, WAN -> Internet)
+        for (src, dst) in [
+            ("192.168.216.83", "192.168.216.1"),
+            ("192.168.216.83", "224.0.0.251"),
+            ("192.168.216.83", "255.255.255.255"),
+            ("192.168.216.83", "1.1.1.1"),
+            ("10.99.0.5", "8.8.8.8"),
+            ("192.168.2.200", "1.1.1.1"),
+        ] {
+            let flow = normalize(&key(src, 51830, dst, 443), &topology, &conntrack).unwrap();
+            assert_eq!(flow.scope, FlowScope::Ignored, "{src} -> {dst}");
+            assert_eq!(flow.direction, Direction::Unknown, "{src} -> {dst}");
+        }
+
+        // LAN client communicating with a host in the WAN subnet remains a normal Client flow.
+        let lan_to_wan = normalize(
+            &key("192.168.2.10", 51000, "192.168.216.83", 443),
+            &topology,
+            &conntrack,
+        )
+        .unwrap();
+        assert_eq!(lan_to_wan.scope, FlowScope::Client);
+        assert_eq!(lan_to_wan.direction, Direction::Upload);
+
+        let wan_to_lan = normalize(
+            &key("192.168.216.83", 443, "192.168.2.10", 51000),
+            &topology,
+            &conntrack,
+        )
+        .unwrap();
+        assert_eq!(wan_to_lan.scope, FlowScope::Client);
+        assert_eq!(wan_to_lan.direction, Direction::Download);
+
+        // Unconfigured third-party subnets remain Unknown for topology visibility.
+        let unknown = normalize(
+            &key("10.77.0.5", 50000, "1.1.1.1", 443),
+            &topology,
+            &conntrack,
+        )
+        .unwrap();
+        assert_eq!(unknown.scope, FlowScope::Unknown);
+        assert_eq!(unknown.direction, Direction::Unknown);
     }
 
     fn topology() -> TopologyContext {

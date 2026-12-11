@@ -1064,6 +1064,42 @@ config interface 'guest_lan'
     }
 
     #[test]
+    fn configured_ignore_network_registers_and_overrides_inferred_segment() {
+        let config = AgentConfig {
+            interface: "eth2".to_owned(),
+            interfaces: vec!["eth2".to_owned(), "eth4".to_owned()],
+            topology_networks: vec![
+                crate::config::ConfiguredNetwork {
+                    subnet: "192.168.18.0/23".to_owned(),
+                    role: "ignore".to_owned(),
+                    interface: None,
+                },
+                crate::config::ConfiguredNetwork {
+                    subnet: "10.99.0.0/24".to_owned(),
+                    role: "ignore".to_owned(),
+                    interface: None,
+                },
+            ],
+            ..AgentConfig::default()
+        };
+        let snapshot = multi_lan_router_snapshot();
+        let segments = infer_segments_with_openwrt(&config, &snapshot, None).unwrap();
+        let overridden = segments
+            .iter()
+            .find(|segment| segment.subnet.to_string() == "192.168.18.0/23")
+            .unwrap();
+        assert_eq!(overridden.role, SegmentRole::Ignore);
+        assert_eq!(overridden.source, SegmentSource::Config);
+
+        let added = segments
+            .iter()
+            .find(|segment| segment.subnet.to_string() == "10.99.0.0/24")
+            .unwrap();
+        assert_eq!(added.role, SegmentRole::Ignore);
+        assert_eq!(added.source, SegmentSource::Config);
+    }
+
+    #[test]
     fn openwrt_heuristics_preserve_kernel_wan_one_arm_lan_and_address_family() {
         let router_config = AgentConfig {
             interface: "eth2".to_owned(),
