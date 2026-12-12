@@ -25,6 +25,119 @@ function maybeTruncated(body, truncated) {
   return truncated ? { ...body, truncated: true } : body;
 }
 
+function associationBucket(items) {
+  return items.reduce(
+    (bucket, item) => {
+      bucket.upload_bytes += item.upload_bytes ?? 0;
+      bucket.download_bytes += item.download_bytes ?? 0;
+      bucket.packets += item.packets ?? 0;
+      bucket.flow_count += item.flow_count ?? 0;
+      const first = item.first_seen ?? item.last_seen ?? null;
+      const last = item.last_seen ?? null;
+      if (first !== null)
+        bucket.first_seen =
+          bucket.first_seen === null
+            ? first
+            : Math.min(bucket.first_seen, first);
+      if (last !== null)
+        bucket.last_seen =
+          bucket.last_seen === null ? last : Math.max(bucket.last_seen, last);
+      return bucket;
+    },
+    {
+      upload_bytes: 0,
+      download_bytes: 0,
+      packets: 0,
+      flow_count: 0,
+      first_seen: null,
+      last_seen: null,
+    },
+  );
+}
+
+function associationGroup(
+  items,
+  unknown = [],
+  basis = "rollup_window",
+  coverageRef = "coverage.rollup",
+) {
+  return {
+    items,
+    unattributed: {
+      unknown: associationBucket(unknown),
+      other: associationBucket([]),
+    },
+    partial: false,
+    truncated: false,
+    total: associationBucket([...items, ...unknown]),
+    total_items: items.length,
+    basis,
+    coverage_ref: coverageRef,
+  };
+}
+
+function rollupCoverage(now) {
+  return {
+    basis: "rollup_window",
+    requested: { from: now - 86_400_000, to: now },
+    effective: { from: now - 86_400_000, to: now },
+    complete: true,
+    precision: null,
+  };
+}
+
+function associationCoverage(now) {
+  return {
+    basis: "session_lifetime",
+    requested: { from: now - 86_400_000, to: now },
+    effective: { from: now - 86_400_000, to: now },
+    retained_from: now - 86_400_000,
+    retention_clipped: false,
+    confirmed_from: now - 86_400_000,
+    history_unconfirmed: false,
+    complete: true,
+    scan_partial: false,
+    page_truncated: false,
+    rows_decoded: 12,
+    rows_matched: 12,
+    parts_skipped: 0,
+    detail_loss: {
+      known: true,
+      rows: 0,
+      bytes: 0,
+      first_ms: null,
+      last_ms: null,
+      since_ms: now - 86_400_000,
+      overlaps_window: false,
+    },
+  };
+}
+
+function portRows(now) {
+  return [
+    {
+      protocol: 6,
+      port: 443,
+      upload_bytes: 75_000_000,
+      download_bytes: 904_000_000,
+      packets: 21_620,
+      flow_count: 17,
+      first_seen: now - 80_000,
+      last_seen: now - 4_000,
+    },
+    {
+      protocol: 6,
+      port: 80,
+      upload_bytes: 6_000_000,
+      download_bytes: 9_000_000,
+      packets: 820,
+      flow_count: 4,
+      first_seen: now - 40_000,
+      last_seen: now - 20_000,
+    },
+  ];
+}
+
 function textBody(request) {
   return new Promise((resolve, reject) => {
     let body = "";
@@ -1068,7 +1181,7 @@ function handleInternal(request, response, pathname, params, state) {
     return true;
   }
   if (path.startsWith("clients/") && request.method === "GET") {
-    const [, id, relation] = path.split("/");
+    const [, id, relation, version] = path.split("/");
     const client =
       clientRows(now, scenario).find((row) => String(row.id) === id) ??
       clientRows(now, scenario)[0];
@@ -1102,23 +1215,85 @@ function handleInternal(request, response, pathname, params, state) {
           })),
         }),
       );
-    else if (relation === "associations")
+    else if (relation === "associations" && version === "v2") {
+      const applications = applicationRows(now).slice(
+        0,
+        client.id === 101 ? 2 : 1,
+      );
+      const appItems = applications.filter(
+        (row) => row.application_id !== "unknown",
+      );
+      const unknownApplications = applications.filter(
+        (row) => row.application_id === "unknown",
+      );
+      const domains = domainRows(now);
+      const destinations = destinationRows(now);
+      const ports = portRows(now);
       json(
         response,
         200,
         maybeTruncated(
           envelope({
-            applications: applicationRows(now).slice(
-              0,
-              client.id === 101 ? 2 : 1,
+            contract: "client-associations-v2",
+            coverage: {
+              rollup: rollupCoverage(now),
+              session: associationCoverage(now),
+            },
+            applications: associationGroup(appItems, unknownApplications),
+            domains: associationGroup(domains),
+            destinations: associationGroup(destinations),
+            ports: associationGroup(
+              ports,
+              [],
+              "session_lifetime",
+              "coverage.session",
             ),
+            session: {
+              applications: associationGroup(
+                appItems,
+                unknownApplications,
+                "session_lifetime",
+                "coverage.session",
+              ),
+              domains: associationGroup(
+                domains,
+                [],
+                "session_lifetime",
+                "coverage.session",
+              ),
+              destinations: associationGroup(
+                destinations,
+                [],
+                "session_lifetime",
+                "coverage.session",
+              ),
+            },
+            totals: {
+              rollup: associationBucket([...appItems, ...unknownApplications]),
+              session: associationBucket([...appItems, ...unknownApplications]),
+            },
+          }),
+          truncated,
+        ),
+      );
+    } else if (relation === "associations") {
+      const applications = applicationRows(now).slice(
+        0,
+        client.id === 101 ? 2 : 1,
+      );
+      json(
+        response,
+        200,
+        maybeTruncated(
+          envelope({
+            applications,
             domains: domainRows(now),
             destinations: destinationRows(now),
           }),
           truncated,
         ),
       );
-    else if (relation === "applications")
+    } else if (relation === "applications")
       json(
         response,
         200,
@@ -1134,6 +1309,18 @@ function handleInternal(request, response, pathname, params, state) {
         response,
         200,
         maybeTruncated(envelope(destinationRows(now)), truncated),
+      );
+    else if (relation === "flows" && version === "v2")
+      json(
+        response,
+        200,
+        maybeTruncated(
+          envelope({
+            items: flowRows(now).filter((row) => row.client_id === client.id),
+            coverage: associationCoverage(now),
+          }),
+          truncated,
+        ),
       );
     else if (relation === "flows")
       json(

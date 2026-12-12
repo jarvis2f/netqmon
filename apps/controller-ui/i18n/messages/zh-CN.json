@@ -190,7 +190,8 @@
       "updateAvailable": "有新版本",
       "updateAction": "更新",
       "upToDate": "已是最新",
-      "viewRelease": "查看 {name} v{version} 发布说明"
+      "viewRelease": "查看 {name} v{version} 发布说明",
+      "storageWarning": "会话存储降级"
     }
   },
   "auth": {
@@ -597,7 +598,8 @@
         "applications": "应用",
         "domains": "域名",
         "destinations": "目标",
-        "flows": "连接流"
+        "flows": "连接流",
+        "ports": "端口"
       },
       "empty": {
         "noApps": "无应用",
@@ -607,7 +609,38 @@
         "noDestinations": "无目标",
         "noDestinationsDesc": "未记录到此客户端访问的远端端点。",
         "noFlows": "无连接流",
-        "noFlowsDesc": "没有与此客户端关联的持久化连接流。"
+        "noFlowsDesc": "没有与此客户端关联的持久化连接流。",
+        "noPorts": "无目标端口",
+        "noPortsDesc": "所选窗口内没有此客户端的目标端口。"
+      },
+      "coverage": {
+        "title": "会话覆盖范围",
+        "retention": "会话明细覆盖 {effectiveFrom} – {effectiveTo}，而不是请求的 {requestedFrom} – {requestedTo}。",
+        "unconfirmed": "持久化标记缺失或不可读，无法确认明细完整性。",
+        "detailLoss": "有 {rows} 行（{bytes}）会话明细被丢弃；该窗口的统计可能偏低。",
+        "partial": "会话扫描在查询预算用尽时停止，当前统计为下限。",
+        "pageTruncated": "仅显示第一页分组，其余字节计入“其他”。",
+        "historyUnconfirmed": "{from} 之前的明细完整性无法确认。",
+        "rollupTitle": "窗口流量覆盖范围",
+        "rollupIncomplete": "汇总保留期未覆盖整个请求窗口。",
+        "rollupPrecision": "统计使用 {tier} 汇总桶（{bucket}），更窄的窗口可能更精确。"
+      },
+      "unattributed": {
+        "title": "未归属",
+        "unknown": "未知",
+        "other": "其他",
+        "total": "合计",
+        "partial": "扫描不完整",
+        "page": "分页截断"
+      },
+      "ports": {
+        "port": "端口",
+        "firstSeen": "首次出现",
+        "lastSeen": "最近出现"
+      },
+      "basis": {
+        "rollup_window": "汇总窗口",
+        "session_lifetime": "会话生命周期"
       }
     }
   },
@@ -1358,7 +1391,11 @@
       "updated": "更新时间",
       "actions": "操作"
     },
-    "actions": { "block": "阻止", "allow": "允许", "limit": "限速" },
+    "actions": {
+      "block": "阻止",
+      "allow": "允许",
+      "limit": "限速"
+    },
     "execution": {
       "unsupported": "不支持",
       "not_deployed": "尚未下发",

@@ -115,7 +115,10 @@ pub(crate) struct ColdAppClientRow<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ColdClientAssociationRow<'a> {
     pub session_id: &'a str,
+    pub started_at_ms: i64,
     pub last_seen_at_ms: i64,
+    pub protocol: u8,
+    pub remote_port: u16,
     pub ip_version: u8,
     pub remote_ip: &'a [u8],
     pub application_id: u64,
@@ -845,6 +848,10 @@ impl SessionArchive {
             self.store.record_sealed(entry)?;
         }
         File::open(self.directory())?.sync_all()?;
+        #[cfg(test)]
+        if std::env::var("NQM_TEST_CRASH_AT").as_deref() == Ok("archive_before_manifest") {
+            std::process::abort();
+        }
         drop(lock);
         drop(current);
         self.store

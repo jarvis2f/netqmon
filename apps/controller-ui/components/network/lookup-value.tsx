@@ -10,6 +10,7 @@ import {
   cloudflareAsnUrl,
   cloudflareDomainUrl,
   ipInfoUrl,
+  isIpLiteral,
   isLocalIp,
 } from "@/lib/formatters";
 import { cn } from "@/lib/utils";
@@ -27,7 +28,8 @@ export function LookupValue({
   let href: string | undefined;
   switch (kind) {
     case "domain":
-      href = cloudflareDomainUrl(value);
+      // An IP literal is not a domain; keep it copyable without a domain lookup.
+      if (!isIpLiteral(value)) href = cloudflareDomainUrl(value);
       break;
     case "ip":
       if (!isLocalIp(value)) href = ipInfoUrl(value);

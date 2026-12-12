@@ -38,7 +38,16 @@ impl TrafficEngine {
             .map(Session::record))
     }
 
-    pub(super) fn sessions_retained_from_ms(&self) -> io::Result<i64> {
+    /// First `last_seen_at_ms` that the session archive can still return.
+    ///
+    /// Query callers use this to separate the requested window from the
+    /// retained session coverage; rows before the cutoff are not available.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if recovery is required or the archive manifest cannot
+    /// be read.
+    pub fn sessions_retained_from_ms(&self) -> io::Result<i64> {
         if let Some(cutoff) = self.sessions_retained_from_ms {
             return Ok(cutoff);
         }

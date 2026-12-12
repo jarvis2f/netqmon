@@ -231,6 +231,34 @@ export function cloudflareDomainUrl(domain?: string | null): string {
   return `https://radar.cloudflare.com/domains/domain/${encodeURIComponent(clean)}`;
 }
 
+/**
+ * Detects an IPv4/IPv6 literal so callers do not treat an address as a domain.
+ */
+export function isIpLiteral(value?: string | null): boolean {
+  const text = value?.trim();
+  if (!text) return false;
+  const host =
+    text.startsWith("[") && text.includes("]")
+      ? text.slice(1, text.indexOf("]"))
+      : text;
+  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    return v4.slice(1).every((part) => Number(part) <= 255);
+  }
+  return (
+    host.includes(":") &&
+    /^[0-9a-fA-F:.]+$/.test(host) &&
+    host.split(":").length >= 3
+  );
+}
+
+/** Domain lookup link, omitted for IP literals the user should copy instead. */
+export function domainLookupUrl(domain?: string | null): string | undefined {
+  return domain && !isIpLiteral(domain)
+    ? cloudflareDomainUrl(domain)
+    : undefined;
+}
+
 export function cloudflareAsnUrl(asn: number | string): string {
   const cleanAsn = String(asn).replace(/^as/i, "").trim();
   return `https://radar.cloudflare.com/routing/as${cleanAsn}`;

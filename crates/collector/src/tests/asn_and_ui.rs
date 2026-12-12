@@ -574,13 +574,15 @@ async fn overview_status_is_small_and_matches_overview() {
             assert_eq!(response.status(), StatusCode::OK);
             let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
             if path.ends_with("/status") {
-                assert!(body.len() < 1024);
+                assert!(body.len() < 2048);
             }
             responses.push(serde_json::from_slice::<serde_json::Value>(&body).unwrap());
         }
         let status = &responses[0]["data"];
         let full = &responses[1]["data"];
-        assert_eq!(status.as_object().unwrap().len(), 4);
+        assert_eq!(status.as_object().unwrap().len(), 5);
+        assert!(status["storage"].is_object());
+        assert!(status["storage"].get("session_archive").is_some());
         assert_eq!(status["controller_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(
             status["gateway_status"],
@@ -627,14 +629,16 @@ async fn overview_status_handles_unenrolled_gateway() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 1024).await.unwrap();
     let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        value["data"],
-        serde_json::json!({
-            "gateway_status": "unenrolled", "gateway": null,
-            "controller_version": env!("CARGO_PKG_VERSION"),
-            "topology": null,
-        })
-    );
+    let data = &value["data"];
+    assert_eq!(data["gateway_status"], "unenrolled");
+    assert_eq!(data["gateway"], serde_json::Value::Null);
+    assert_eq!(data["controller_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(data["topology"], serde_json::Value::Null);
+    // Additive storage section: shape is fixed, values depend on the engine
+    // state (a fresh engine has no detail-loss marker yet).
+    assert!(data["storage"].is_object());
+    assert!(data["storage"].get("session_archive").is_some());
+    assert!(data["storage"].get("warning").is_some());
 }
 
 #[tokio::test]

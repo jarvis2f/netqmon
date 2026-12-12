@@ -31,6 +31,7 @@ pub(crate) struct StoreQueries {
     pub(crate) backend: TrafficEngine,
     engine: QueryEngine,
     overview_cache: RefCell<details::OverviewCache>,
+    geo_cache: RefCell<geo_cache::GeoLookupCache>,
     /// Bounded-work statistics of the most recent client relations scan.
     #[cfg(test)]
     last_client_scan: std::cell::Cell<Option<SessionClientScanStats>>,
@@ -51,6 +52,7 @@ impl StoreQueries {
             backend: TrafficEngine::open(dir)?,
             engine: QueryEngine::new(QueryLimits::from_env())?,
             overview_cache: RefCell::default(),
+            geo_cache: RefCell::default(),
             #[cfg(test)]
             last_client_scan: std::cell::Cell::new(None),
             diagnostics_cache: RefCell::new(None),
@@ -115,6 +117,15 @@ impl StoreQueries {
             },
             projection,
         )?)
+    }
+
+    pub(super) fn lookup_geo_many(
+        &self,
+        provider: &dyn netqmon_geo::GeoProvider,
+        ips: impl IntoIterator<Item = IpAddr>,
+        lang: Option<&str>,
+    ) -> HashMap<IpAddr, netqmon_geo::GeoRecord> {
+        self.geo_cache.borrow_mut().lookup_many(provider, ips, lang)
     }
 
     pub(super) fn resolve(&self, kind: DictionaryKind, id: u64) -> Result<&str, ApiError> {
@@ -654,6 +665,7 @@ impl StoreQueries {
                 .collect::<Result<Vec<_>, ApiError>>()?;
             let ips: Vec<_> = page_rows.iter().map(|(ip, _)| *ip).collect();
             let metadata_by_ip = self.backend.destination_metadata(&ips)?;
+            let mut geo_by_ip = self.lookup_geo_many(inner.geo_provider.as_ref(), ips, lang);
             let items = page_rows
                 .into_iter()
                 .map(|(ip, row)| {
@@ -668,8 +680,8 @@ impl StoreQueries {
                         meta.domain,
                         signed(meta.client_count)?,
                         meta.application,
+                        geo_by_ip.remove(&ip).unwrap_or_default(),
                         inner,
-                        lang,
                     );
                     item["last_seen"] = json!(last_minute(row.last_bucket_ms, &result.pruning));
                     Ok(item)

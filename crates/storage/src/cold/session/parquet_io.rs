@@ -588,9 +588,12 @@ pub(super) struct ClientScanDecoded {
     pub rows: usize,
 }
 
-const CLIENT_ASSOCIATION_COLUMNS: [&str; 14] = [
+const CLIENT_ASSOCIATION_COLUMNS: [&str; 17] = [
     "session_id",
+    "started_at_ms",
     "last_seen_at_ms",
+    "protocol",
+    "remote_port",
     "device_id",
     "scope",
     "ip_version",
@@ -745,10 +748,22 @@ pub(super) fn read_pruned_client_association_rows(
             .column_by_name("session_id")
             .and_then(|c| c.as_any().downcast_ref::<StringArray>())
             .ok_or_else(|| invalid_data("invalid session_id column in session Parquet"))?;
+        let started = batch
+            .column_by_name("started_at_ms")
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+            .ok_or_else(|| invalid_data("invalid started_at_ms column in session Parquet"))?;
         let last_seen = batch
             .column_by_name("last_seen_at_ms")
             .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
             .ok_or_else(|| invalid_data("invalid last_seen_at_ms column in session Parquet"))?;
+        let transport_protocols = batch
+            .column_by_name("protocol")
+            .and_then(|c| c.as_any().downcast_ref::<UInt8Array>())
+            .ok_or_else(|| invalid_data("invalid protocol column in session Parquet"))?;
+        let remote_ports = batch
+            .column_by_name("remote_port")
+            .and_then(|c| c.as_any().downcast_ref::<UInt16Array>())
+            .ok_or_else(|| invalid_data("invalid remote_port column in session Parquet"))?;
         let devices = batch
             .column_by_name("device_id")
             .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
@@ -817,7 +832,10 @@ pub(super) fn read_pruned_client_association_rows(
             }
             visit(&ColdClientAssociationRow {
                 session_id: ids.value(row),
+                started_at_ms: started.value(row),
                 last_seen_at_ms,
+                protocol: transport_protocols.value(row),
+                remote_port: remote_ports.value(row),
                 ip_version: ip_versions.value(row),
                 remote_ip: remote_ips.value(row),
                 application_id: applications.value(row),

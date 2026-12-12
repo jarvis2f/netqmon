@@ -18,7 +18,10 @@ use super::{
 #[derive(Clone, Copy, Debug)]
 pub struct ClientAssociationRecord<'a> {
     pub session_id: &'a str,
+    pub first_seen_at_ms: u64,
     pub last_seen_at_ms: u64,
+    pub protocol: u8,
+    pub remote_port: u16,
     pub upload_bytes: u64,
     pub download_bytes: u64,
     pub packets: u64,
@@ -131,7 +134,10 @@ impl TrafficEngine {
             let attribution = &session.attribution;
             visit(ClientAssociationRecord {
                 session_id: id,
+                first_seen_at_ms: session.fact.key.started_at_ms,
                 last_seen_at_ms: session.fact.last_seen_at_ms,
+                protocol: session.fact.key.protocol,
+                remote_port: session.fact.key.remote_port,
                 upload_bytes: session.fact.upload_bytes,
                 download_bytes: session.fact.download_bytes,
                 packets: session.fact.packets,
@@ -172,7 +178,10 @@ impl TrafficEngine {
                 let remote_ip = crate::cold::bytes_to_ip(row.ip_version, row.remote_ip)?;
                 visit(ClientAssociationRecord {
                     session_id: row.session_id,
+                    first_seen_at_ms: u64::try_from(row.started_at_ms).unwrap_or_default(),
                     last_seen_at_ms: u64::try_from(row.last_seen_at_ms).unwrap_or_default(),
+                    protocol: row.protocol,
+                    remote_port: row.remote_port,
                     upload_bytes: row.upload_bytes,
                     download_bytes: row.download_bytes,
                     packets: row.packets,
