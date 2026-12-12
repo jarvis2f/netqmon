@@ -22,7 +22,7 @@ test("destination rows appear while the geo summary is still pending", async ({
   try {
     await page.goto("/destinations?view=table");
     await expect(
-      page.getByRole("cell", { name: "chatgpt.com", exact: true }),
+      page.getByRole("cell").getByText("chatgpt.com", { exact: true }),
     ).toBeVisible();
     await expect(
       page.locator('a[href="https://ipinfo.io/203.0.113.10"]'),
@@ -67,7 +67,7 @@ test("geo summary errors leave destination rows available", async ({
   );
   await page.goto("/destinations?view=table");
   await expect(
-    page.getByRole("cell", { name: "chatgpt.com", exact: true }),
+    page.getByRole("cell").getByText("chatgpt.com", { exact: true }),
   ).toBeVisible();
   await expect(
     page.getByText(/Geo summary request failed \(503\)/),

@@ -8,6 +8,7 @@ import { useLocale, useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
 import { MetricCard } from "@/components/data/metric-card";
 import { RankList, type RankItem } from "@/components/data/rank-list";
+import { LookupValue } from "@/components/network/lookup-value";
 import { SimpleTooltip } from "@/components/ui/tooltip";
 import {
   CategoryDistribution,
@@ -615,6 +616,14 @@ export function OverviewDashboard({ username }: { username: string }) {
           loading={rankLoading.destinations}
           emptyMessage={rankErrors.destinations}
           viewAllHref="/destinations"
+          renderName={(item) => {
+            if (item.name !== item.id) {
+              return <LookupValue value={item.name} kind="domain" />;
+            }
+            return item.id === "unknown" ? null : (
+              <LookupValue value={item.id} kind="ip" />
+            );
+          }}
           onItemClick={(item) =>
             router.push(`/destinations?id=${encodeURIComponent(item.id)}`)
           }

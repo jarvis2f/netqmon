@@ -9,7 +9,6 @@ import {
   Info,
   Network,
   Users,
-  ExternalLink,
 } from "lucide-react";
 import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
@@ -22,6 +21,10 @@ import {
   type TimeRangeValue,
 } from "@/components/data/time-range-picker";
 import { ApplicationIdentity } from "@/components/network/application-identity";
+import {
+  DestinationValue,
+  LookupValue,
+} from "@/components/network/lookup-value";
 import { protocolApplicationName } from "@/lib/application-identity";
 import { FlowPanel } from "@/components/overlays/flow-panel";
 import { EmptyState } from "@/components/states/empty-state";
@@ -33,14 +36,11 @@ import {
 import { buttonVariants } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
-  cloudflareDomainUrl,
   formatBytes,
   formatIdentifier,
   formatPackets,
   formatPercent,
   formatTimestamp,
-  ipInfoUrl,
-  isLocalIp,
 } from "@/lib/formatters";
 import type {
   ApiEnvelope,
@@ -360,15 +360,7 @@ export function ApplicationDetailDashboard({
       id: "domain",
       header: "Domain",
       cell: (row) => (
-        <a
-          href={cloudflareDomainUrl(row.domain)}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="group inline-flex items-center gap-1 font-medium text-foreground hover:text-accent hover:underline"
-        >
-          <span>{row.domain}</span>
-          <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-        </a>
+        <LookupValue value={row.domain} kind="domain" className="font-medium" />
       ),
     },
     {
@@ -401,37 +393,11 @@ export function ApplicationDetailDashboard({
       id: "destination",
       header: "Destination",
       cell: (row) => (
-        <div>
-          {row.domain ? (
-            <a
-              href={cloudflareDomainUrl(row.domain)}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="group inline-flex items-center gap-1 font-medium text-foreground hover:text-accent hover:underline"
-            >
-              <span>{row.domain}</span>
-              <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-            </a>
-          ) : !isLocalIp(row.remote_ip) ? (
-            <a
-              href={ipInfoUrl(row.remote_ip)}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="group inline-flex items-center gap-1 font-mono font-medium text-foreground hover:text-accent hover:underline"
-              title={row.remote_ip}
-            >
-              <span>{row.remote_ip}</span>
-              <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-            </a>
-          ) : (
-            <div className="font-medium font-mono">{row.remote_ip}</div>
-          )}
-          {row.domain && (
-            <div className="font-mono text-[10px] text-foreground-muted">
-              {row.remote_ip}
-            </div>
-          )}
-        </div>
+        <DestinationValue
+          domain={row.domain}
+          ip={row.remote_ip}
+          className="max-w-64 font-medium"
+        />
       ),
     },
     {
@@ -474,30 +440,11 @@ export function ApplicationDetailDashboard({
       id: "destination",
       header: tFlows("destination"),
       cell: (row) => (
-        <div>
-          {row.domain ? (
-            <div>{row.domain}</div>
-          ) : !isLocalIp(row.remote_ip) ? (
-            <a
-              href={ipInfoUrl(row.remote_ip)}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={(e) => e.stopPropagation()}
-              className="group inline-flex items-center gap-1 font-mono text-foreground hover:text-accent hover:underline"
-              title={row.remote_ip}
-            >
-              <span>{row.remote_ip}</span>
-              <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-            </a>
-          ) : (
-            <div className="font-mono">{row.remote_ip}</div>
-          )}
-          {row.domain && (
-            <div className="font-mono text-[10px] text-foreground-muted">
-              {row.remote_ip}
-            </div>
-          )}
-        </div>
+        <DestinationValue
+          domain={row.domain}
+          ip={row.remote_ip}
+          className="max-w-64"
+        />
       ),
     },
     {

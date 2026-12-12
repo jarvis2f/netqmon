@@ -1,8 +1,9 @@
 "use client";
 
 import React, { useEffect, useEffectEvent, useId, useRef } from "react";
-import { X, Copy, Check, ExternalLink } from "lucide-react";
+import { X } from "lucide-react";
 import { useTranslations } from "use-intl";
+import { CopyValueButton } from "@/components/ui/copy-value-button";
 import { cn } from "@/lib/utils";
 
 interface SidePanelProps {
@@ -177,71 +178,33 @@ export function PropertyRow({
   copyable = false,
   mono = false,
   className,
-  href,
-  external = false,
 }: {
   label: string;
   value: React.ReactNode;
   copyable?: boolean;
   mono?: boolean;
   className?: string;
-  href?: string;
-  external?: boolean;
 }) {
-  const tA11y = useTranslations("accessibility.panel");
-  const tActions = useTranslations("common.actions");
-  const [copied, setCopied] = React.useState(false);
-
-  const handleCopy = () => {
-    if (typeof value === "string" || typeof value === "number") {
-      void navigator.clipboard.writeText(String(value));
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    }
-  };
-
-  const textContent = (
-    <span className={cn(mono && "font-mono tabular-nums")}>{value ?? "—"}</span>
-  );
-
   return (
     <div
       className={cn(
-        "flex items-center justify-between py-1.5 border-b border-border/50 text-xs",
+        "flex items-center justify-between gap-2 py-1.5 border-b border-border/50 text-xs",
         className,
       )}
     >
       <span className="text-foreground-muted font-medium">{label}</span>
-      <div className="flex items-center gap-1.5 font-medium text-foreground">
-        {href ? (
-          <a
-            href={href}
-            target={external ? "_blank" : undefined}
-            rel={external ? "noopener noreferrer" : undefined}
-            className="group inline-flex items-center gap-1 text-accent hover:underline focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring rounded-xs"
-          >
-            {textContent}
-            {external && (
-              <ExternalLink className="size-3 shrink-0 opacity-70 group-hover:opacity-100 transition-opacity" />
-            )}
-          </a>
-        ) : (
-          textContent
-        )}
+      <div className="flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+        <span
+          className={cn(
+            "min-w-0",
+            mono && "font-mono tabular-nums",
+            copyable && "select-text",
+          )}
+        >
+          {value ?? "—"}
+        </span>
         {copyable && typeof value === "string" && (
-          <button
-            type="button"
-            onClick={handleCopy}
-            className="p-1 rounded text-foreground-muted hover:text-foreground hover:bg-surface-hover cursor-pointer"
-            aria-label={tA11y("copy", { label })}
-            title={copied ? tActions("copied") : tActions("copy")}
-          >
-            {copied ? (
-              <Check className="size-3 text-success" />
-            ) : (
-              <Copy className="size-3" />
-            )}
-          </button>
+          <CopyValueButton value={value} label={label} />
         )}
       </div>
     </div>

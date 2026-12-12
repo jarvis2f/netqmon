@@ -228,12 +228,12 @@ export function formatTimestamp(
 
 export function cloudflareDomainUrl(domain?: string | null): string {
   const clean = domain ? domain.trim() : "";
-  return `https://radar.cloudflare.com/zh-cn/domains/domain/${encodeURIComponent(clean)}`;
+  return `https://radar.cloudflare.com/domains/domain/${encodeURIComponent(clean)}`;
 }
 
 export function cloudflareAsnUrl(asn: number | string): string {
   const cleanAsn = String(asn).replace(/^as/i, "").trim();
-  return `https://radar.cloudflare.com/zh-cn/routing/as${cleanAsn}`;
+  return `https://radar.cloudflare.com/routing/as${cleanAsn}`;
 }
 
 /**

@@ -3,18 +3,14 @@
 import { Suspense, lazy, useMemo, useEffect, useState } from "react";
 import { Link, useRouter } from "@/lib/navigation";
 import { useLocale, useTranslations } from "use-intl";
-import {
-  Table as TableIcon,
-  Map as MapIcon,
-  Loader2,
-  ExternalLink,
-} from "lucide-react";
+import { Table as TableIcon, Map as MapIcon, Loader2 } from "lucide-react";
 import { AppLayout } from "@/components/app-shell/app-layout";
 import { useGatewayStatus } from "@/components/app-shell/gateway-status-provider";
 import { CountryFlag } from "@/components/icons/country-flag";
 import { DataTable, type ColumnDef } from "@/components/data/data-table";
 import { RankList } from "@/components/data/rank-list";
 import { CategoryDistribution } from "@/components/data/category-distribution";
+import { LookupValue } from "@/components/network/lookup-value";
 import { PropertyRow, SidePanel } from "@/components/overlays/side-panel";
 import { EmptyState } from "@/components/states/empty-state";
 import { ErrorState } from "@/components/states/error-state";
@@ -25,15 +21,7 @@ import {
   type CustomDateRange,
   type TimeRangeValue,
 } from "@/components/data/time-range-picker";
-import {
-  cloudflareAsnUrl,
-  cloudflareDomainUrl,
-  formatBytes,
-  formatPackets,
-  formatTimestamp,
-  ipInfoUrl,
-  isLocalIp,
-} from "@/lib/formatters";
+import { formatBytes, formatPackets, formatTimestamp } from "@/lib/formatters";
 import type {
   ApiEnvelope,
   DestinationSummary,
@@ -233,39 +221,14 @@ export function DestinationsDashboard({
     {
       id: "ip",
       header: t("columns.ip"),
-      cell: (row) =>
-        !row.domain && !isLocalIp(row.remote_ip) ? (
-          <a
-            href={ipInfoUrl(row.remote_ip)}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={(e) => e.stopPropagation()}
-            className="group inline-flex items-center gap-1 font-mono text-foreground hover:text-accent hover:underline"
-            title={row.remote_ip}
-          >
-            <span>{row.remote_ip}</span>
-            <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-          </a>
-        ) : (
-          <span className="font-mono">{row.remote_ip}</span>
-        ),
+      cell: (row) => <LookupValue value={row.remote_ip} kind="ip" />,
     },
     {
       id: "domain",
       header: t("columns.domain"),
       cell: (row) =>
         row.domain ? (
-          <a
-            href={cloudflareDomainUrl(row.domain)}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={(e) => e.stopPropagation()}
-            className="group inline-flex max-w-64 items-center gap-1 truncate text-foreground hover:text-accent hover:underline"
-            title={row.domain}
-          >
-            <span className="truncate">{row.domain}</span>
-            <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-          </a>
+          <LookupValue value={row.domain} kind="domain" className="max-w-64" />
         ) : (
           <span className="text-foreground-muted">{tStatus("unknown")}</span>
         ),
@@ -275,16 +238,10 @@ export function DestinationsDashboard({
       header: t("columns.asn"),
       cell: (row) =>
         row.asn ? (
-          <a
-            href={cloudflareAsnUrl(row.asn)}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={(e) => e.stopPropagation()}
-            className="group inline-flex items-center gap-1 text-foreground hover:text-accent hover:underline"
-          >
-            <span>{`AS${row.asn}${row.organization ? ` · ${row.organization}` : ""}`}</span>
-            <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-          </a>
+          <div className="flex items-center gap-1">
+            <LookupValue value={`AS${row.asn}`} kind="asn" />
+            {row.organization && <span>· {row.organization}</span>}
+          </div>
         ) : (
           <span className="text-foreground-muted">{t("notEnabled")}</span>
         ),
@@ -431,13 +388,9 @@ export function DestinationsDashboard({
                 items={topAsns}
                 loading={geoLoading}
                 emptyMessage={t("noAsnMatches")}
-                onItemClick={(item) =>
-                  window.open(
-                    cloudflareAsnUrl(item.id),
-                    "_blank",
-                    "noopener,noreferrer",
-                  )
-                }
+                renderName={(item) => (
+                  <LookupValue value={item.name} kind="asn" />
+                )}
               />
               <CategoryDistribution
                 compact
@@ -523,26 +476,17 @@ export function DestinationsDashboard({
               </h3>
               <PropertyRow
                 label={t("properties.ip")}
-                value={selected.remote_ip}
-                href={
-                  !selected.domain && !isLocalIp(selected.remote_ip)
-                    ? ipInfoUrl(selected.remote_ip)
-                    : undefined
-                }
-                external={!selected.domain && !isLocalIp(selected.remote_ip)}
-                copyable
-                mono
+                value={<LookupValue value={selected.remote_ip} kind="ip" />}
               />
               <PropertyRow
                 label={t("properties.domain")}
-                value={selected.domain || tStatus("unknown")}
-                href={
-                  selected.domain
-                    ? cloudflareDomainUrl(selected.domain)
-                    : undefined
+                value={
+                  selected.domain ? (
+                    <LookupValue value={selected.domain} kind="domain" />
+                  ) : (
+                    tStatus("unknown")
+                  )
                 }
-                external
-                copyable={Boolean(selected.domain)}
               />
               <PropertyRow
                 label={t("properties.country")}
@@ -558,9 +502,13 @@ export function DestinationsDashboard({
               />
               <PropertyRow
                 label={t("properties.asn")}
-                value={selected.asn ? `AS${selected.asn}` : t("notEnabled")}
-                href={selected.asn ? cloudflareAsnUrl(selected.asn) : undefined}
-                external
+                value={
+                  selected.asn ? (
+                    <LookupValue value={`AS${selected.asn}`} kind="asn" />
+                  ) : (
+                    t("notEnabled")
+                  )
+                }
               />
               <PropertyRow
                 label={t("properties.organization")}

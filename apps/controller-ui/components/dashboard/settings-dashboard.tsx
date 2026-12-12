@@ -45,6 +45,8 @@ import { SimpleTooltip } from "@/components/ui/tooltip";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { StatusBadge } from "@/components/network/status-badge";
 import { useTheme } from "@/components/theme-provider";
+import { CopyValueButton } from "@/components/ui/copy-value-button";
+import { copyText } from "@/lib/clipboard";
 import { formatBytes, formatPercent, formatTimestamp } from "@/lib/formatters";
 import type {
   ApiEnvelope,
@@ -104,16 +106,6 @@ function MetricRow({
   mono = false,
   copyable = false,
 }: MetricRowProps) {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = () => {
-    if (typeof value === "string" || typeof value === "number") {
-      void navigator.clipboard.writeText(String(value));
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    }
-  };
-
   return (
     <div className="flex items-center justify-between py-2 border-b border-border/50 last:border-0 text-xs gap-3">
       <div className="flex flex-col pr-2 shrink-0">
@@ -125,23 +117,17 @@ function MetricRow({
         )}
       </div>
       <div className="flex items-center gap-1.5 font-medium text-foreground text-right min-w-0">
-        <span className={cn("truncate", mono && "font-mono tabular-nums")}>
+        <span
+          className={cn(
+            "truncate",
+            mono && "font-mono tabular-nums",
+            copyable && "select-text",
+          )}
+        >
           {value ?? "—"}
         </span>
         {copyable && typeof value === "string" && (
-          <button
-            type="button"
-            onClick={handleCopy}
-            className="p-1 rounded text-foreground-muted hover:text-foreground hover:bg-surface-hover transition-colors shrink-0 cursor-pointer"
-            title={copied ? "Copied" : "Copy"}
-            aria-label={`Copy ${label}`}
-          >
-            {copied ? (
-              <Check className="size-3 text-success" />
-            ) : (
-              <Copy className="size-3" />
-            )}
-          </button>
+          <CopyValueButton value={value} label={label} />
         )}
       </div>
     </div>
@@ -186,7 +172,6 @@ export function SettingsDashboard({ username }: { username: string }) {
     type: "success" | "error";
     text: string;
   } | null>(null);
-  const [copiedGeoDir, setCopiedGeoDir] = useState(false);
 
   const [iconCache, setIconCache] = useState<IconCacheStats | null>(null);
   const [iconCacheLoading, setIconCacheLoading] = useState(true);
@@ -496,43 +481,13 @@ export function SettingsDashboard({ username }: { username: string }) {
     if (!diagnostics) return;
     setCopiedDiag(false);
 
-    const diagnosticsJson = JSON.stringify(diagnostics, null, 2);
-
-    try {
-      let copied = false;
-
-      if (navigator.clipboard?.writeText) {
-        try {
-          await navigator.clipboard.writeText(diagnosticsJson);
-          copied = true;
-        } catch {}
-      }
-
-      if (!copied) {
-        const textarea = document.createElement("textarea");
-        textarea.value = diagnosticsJson;
-        textarea.setAttribute("readonly", "");
-        textarea.style.position = "fixed";
-        textarea.style.opacity = "0";
-        document.body.appendChild(textarea);
-
-        try {
-          textarea.select();
-          copied = document.execCommand("copy");
-        } finally {
-          document.body.removeChild(textarea);
-        }
-      }
-
-      if (!copied) {
-        showToast({ title: t("diagnostics.copyError"), status: "error" });
-        return;
-      }
-      setCopiedDiag(true);
-      setTimeout(() => setCopiedDiag(false), 2000);
-    } catch {
+    const copied = await copyText(JSON.stringify(diagnostics, null, 2));
+    if (!copied) {
       showToast({ title: t("diagnostics.copyError"), status: "error" });
+      return;
     }
+    setCopiedDiag(true);
+    setTimeout(() => setCopiedDiag(false), 2000);
   };
 
   const updateRetentionField = (
@@ -1560,31 +1515,11 @@ export function SettingsDashboard({ username }: { username: string }) {
                         {t("geo.directory")}
                       </span>
                       {geoStatus?.directory && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void navigator.clipboard.writeText(
-                              geoStatus.directory,
-                            );
-                            setCopiedGeoDir(true);
-                            setTimeout(() => setCopiedGeoDir(false), 1500);
-                          }}
-                          className="inline-flex items-center gap-1 text-[11px] text-foreground-muted hover:text-foreground transition-colors px-1.5 py-0.5 rounded hover:bg-surface-hover cursor-pointer"
-                        >
-                          {copiedGeoDir ? (
-                            <>
-                              <Check className="size-3 text-success" />
-                              <span className="text-success">
-                                {t("diagnostics.copied")}
-                              </span>
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="size-3" />
-                              <span>{t("diagnostics.copy")}</span>
-                            </>
-                          )}
-                        </button>
+                        <CopyValueButton
+                          value={geoStatus.directory}
+                          label={t("geo.directory")}
+                          showLabel
+                        />
                       )}
                     </div>
                     <div

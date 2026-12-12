@@ -1,6 +1,7 @@
 "use client";
 
 import { useTranslations } from "use-intl";
+import { LookupValue } from "@/components/network/lookup-value";
 import { PropertyRow, SidePanel } from "@/components/overlays/side-panel";
 import { StatusBadge } from "@/components/network/status-badge";
 import {
@@ -8,15 +9,12 @@ import {
   type FlowDirectionType,
 } from "@/components/network/flow-direction";
 import {
-  cloudflareDomainUrl,
   formatBytes,
   formatDuration,
   formatIdentifier,
   formatPackets,
   formatPercent,
   formatTimestamp,
-  ipInfoUrl,
-  isLocalIp,
 } from "@/lib/formatters";
 import type { FlowSummary } from "@/lib/network-types";
 import { useTopologyLabels } from "@/hooks/use-topology-labels";
@@ -129,22 +127,17 @@ export function FlowPanel({
         )}
         <PropertyRow
           label={t("remote")}
-          value={flow.remote_ip}
-          href={
-            !flow.domain && !isLocalIp(flow.remote_ip)
-              ? ipInfoUrl(flow.remote_ip)
-              : undefined
-          }
-          external={!flow.domain && !isLocalIp(flow.remote_ip)}
-          copyable
-          mono
+          value={<LookupValue value={flow.remote_ip} kind="ip" />}
         />
         <PropertyRow
           label={t("domain")}
-          value={flow.domain || tStatus("unknown")}
-          href={flow.domain ? cloudflareDomainUrl(flow.domain) : undefined}
-          external
-          copyable={Boolean(flow.domain)}
+          value={
+            flow.domain ? (
+              <LookupValue value={flow.domain} kind="domain" />
+            ) : (
+              tStatus("unknown")
+            )
+          }
         />
         <PropertyRow
           label={t("organization")}
