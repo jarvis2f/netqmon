@@ -190,7 +190,8 @@
       "updateAvailable": "Update",
       "updateAction": "Update",
       "upToDate": "Up to date",
-      "viewRelease": "View {name} v{version} release notes"
+      "viewRelease": "View {name} v{version} release notes",
+      "storageWarning": "Session storage degraded"
     }
   },
   "auth": {

@@ -762,7 +762,7 @@ fn zero_traffic_lifecycle_with_multiple_legacy_candidates_is_dropped() {
 }
 
 #[test]
-fn maintenance_evicts_stale_open_sessions_without_faking_an_end() {
+fn maintenance_archives_then_evicts_stale_open_sessions_without_faking_an_end() {
     let (_dir, mut backend) = setup();
     append_flow(
         &mut backend,
@@ -771,9 +771,31 @@ fn maintenance_evicts_stale_open_sessions_without_faking_an_end() {
         traffic_flow(BASE, BASE + 1, FlowLifecycle::Active),
     );
     backend.projection.as_mut().unwrap().stale_open_grace_ms = 1_000;
+    let session_id = backend
+        .projection()
+        .unwrap()
+        .sessions
+        .values()
+        .next()
+        .unwrap()
+        .cursor_id
+        .clone()
+        .expect("session has an id");
 
     backend.maintain_traffic(BASE + HOUR, POLICY).unwrap();
     assert_eq!(backend.projection().unwrap().sessions.len(), 0);
+    let archived = backend
+        .session_archive
+        .as_ref()
+        .unwrap()
+        .lookup_session(&session_id)
+        .unwrap()
+        .expect("stale open session must reach the cold archive before eviction");
+    assert_eq!(archived.upload_bytes, 10);
+    assert!(
+        archived.ended_at_ms.is_none(),
+        "archiving must not fabricate an end"
+    );
 }
 
 #[test]
