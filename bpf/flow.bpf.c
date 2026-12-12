@@ -821,6 +821,23 @@ static __always_inline __u8 read_tcp_flags(__u8 *cursor, void *data_end)
     return tcp->flags;
 }
 
+/* A packet already accounted on its ingress hook is suppressed on egress to
+ * avoid counting forwarded bytes twice. Its TCP flags are still per-direction
+ * lifecycle evidence, so widen the existing direction entry without adding
+ * bytes or packets. A missing entry is ignored rather than created, which
+ * keeps byte accounting and lifecycle evidence independent. */
+static __always_inline void record_flow_flags(struct flow_key *key,
+                                              __u8 tcp_flags)
+{
+    struct flow_value *existing;
+
+    if (!tcp_flags)
+        return;
+    existing = bpf_map_lookup_elem(&flow_map, key);
+    if (existing)
+        __sync_fetch_and_or(&existing->tcp_flags, tcp_flags);
+}
+
 static __always_inline int parse_ipv4(struct __sk_buff *skb, __u8 *cursor,
                                 void *data_end, __u32 ifindex,
                                 __u32 packet_length, __u32 network_offset,
@@ -877,8 +894,11 @@ static __always_inline int parse_ipv4(struct __sk_buff *skb, __u8 *cursor,
                 return action;
             }
         }
-        if (NETQMON_POLICY_ONLY(policy_only))
+        if (NETQMON_POLICY_ONLY(policy_only)) {
+            if (key.protocol == IPPROTO_TCP)
+                record_flow_flags(&key, read_tcp_flags(cursor + ihl, data_end));
             return TC_ACT_OK;
+        }
         if (key.protocol == IPPROTO_TCP) {
             tcp_flags = read_tcp_flags(cursor + ihl, data_end);
             if (netqmon_ntohs(key.destination_port) == HTTP_PORT) {
@@ -990,8 +1010,12 @@ static __always_inline int parse_ipv6(struct __sk_buff *skb, __u8 *cursor,
                         return action;
                     }
                 }
-                if (NETQMON_POLICY_ONLY(policy_only))
+                if (NETQMON_POLICY_ONLY(policy_only)) {
+                    if (next_header == IPPROTO_TCP)
+                        record_flow_flags(&key,
+                                          read_tcp_flags(cursor, data_end));
                     return TC_ACT_OK;
+                }
             }
             if (next_header == IPPROTO_UDP) {
                 __u32 payload_offset = transport_offset +

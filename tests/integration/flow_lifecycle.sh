@@ -73,8 +73,21 @@ idle_line=$(grep -Fn "${prefix} state=idle protocol=17" "${output_file}" | head 
 end_line=$(grep -Fn "${prefix} state=end protocol=17" "${output_file}" | head -1 | cut -d: -f1)
 (( active_line < idle_line && idle_line < end_line ))
 
+# TCP idle expiry stays at its 120 s default here, so an end observed shortly
+# after one ACK|FIN segment must come from the direction's own close evidence.
+ip netns exec "${namespace}" \
+  python3 tests/integration/ipv4_traffic.py tcp-close \
+  "${peer}" "${peer_mac}" "${host_mac}" >/dev/null
+for _ in $(seq 1 100); do
+  if grep -Fq "${prefix} state=end protocol=6" "${output_file}"; then
+    break
+  fi
+  sleep 0.05
+done
+grep -Fq "${prefix} state=end protocol=6" "${output_file}"
+
 kill -TERM "${agent_pid}"
 wait "${agent_pid}"
 agent_pid=
 
-echo "UDP active, idle, and end lifecycle integration test passed"
+echo "UDP active, idle, and end plus TCP FIN lifecycle integration test passed"
