@@ -38,18 +38,30 @@ config_get_bool() {
 config_get() {
     local value="${4:-}"
     [[ "$3" != token ]] || value="test-token"
+    [[ "$3" != config_file ]] || value="${case_config_file:-}"
     printf -v "$1" '%s' "$value"
 }
 logger() { :; }
 procd_open_instance() { :; }
 procd_close_instance() { :; }
-procd_append_param() { :; }
+procd_append_param() {
+    if [[ "$1" == command ]]; then
+        command_options=("${@:2}")
+    fi
+}
 procd_set_param() { [[ "$1" != command ]] || chosen="$2"; return 0; }
 
 case_enabled=0
 chosen=
+command_options=()
 start_service
 [[ "$chosen" == "$PROG" ]]
+[[ "${#command_options[@]}" -eq 0 ]]
+case_config_file="$work/topology override.toml"
+start_service
+[[ "${#command_options[@]}" -eq 2 ]]
+[[ "${command_options[0]}" == --config && "${command_options[1]}" == "$case_config_file" ]]
+unset case_config_file
 case_enabled=1
 chosen=
 start_service

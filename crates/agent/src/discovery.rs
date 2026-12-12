@@ -53,6 +53,7 @@ impl DiscoveryProcessor {
         (self.recent.len(), self.user_agent_recent.len())
     }
 
+    #[cfg(test)]
     pub fn process(
         &mut self,
         bytes: &[u8],

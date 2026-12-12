@@ -1446,12 +1446,15 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
             let flow_delta_packets = pending_flows
                 .iter()
                 .fold(0_u64, |total, flow| total.saturating_add(flow.packets));
-            let accounted_flow_bytes =
-                flow_delta_bytes.saturating_add(std::mem::take(&mut ignored_flow_bytes));
-            let accounted_flow_packets =
-                flow_delta_packets.saturating_add(std::mem::take(&mut ignored_flow_packets));
-            let interface_health =
-                interface_counter.observe(accounted_flow_bytes, accounted_flow_packets);
+            let filtered_bytes = std::mem::take(&mut ignored_flow_bytes);
+            let filtered_packets = std::mem::take(&mut ignored_flow_packets);
+            if filtered_packets != 0 || filtered_bytes != 0 {
+                diagnostics_hub.record_crosstalk(filtered_bytes, filtered_packets);
+            }
+            let interface_health = interface_counter.observe(
+                flow_delta_bytes.saturating_add(filtered_bytes),
+                flow_delta_packets.saturating_add(filtered_packets),
+            );
             let dns = dns_observations
                 .lock()
                 .map(|mut pending| std::mem::take(&mut *pending))

@@ -1,5 +1,5 @@
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use crate::conntrack::{ConntrackContext, ConntrackEntry, FlowTuple};
 use crate::flow::FlowKey;
@@ -185,7 +185,13 @@ pub fn normalize_with_resolution(
                 FlowScope::Client,
                 PathType::Forwarded,
             )
-        } else if source_excluded || destination_excluded {
+        } else if !source_local
+            && !destination_local
+            && (source_excluded
+                || destination_excluded
+                || destination.is_multicast()
+                || destination == IpAddr::V4(Ipv4Addr::BROADCAST))
+        {
             (
                 source,
                 source_port,
@@ -526,6 +532,9 @@ mod tests {
             ("192.168.216.83", "1.1.1.1"),
             ("10.99.0.5", "8.8.8.8"),
             ("192.168.2.200", "1.1.1.1"),
+            ("10.77.0.5", "239.255.255.250"),
+            ("0.0.0.0", "255.255.255.255"),
+            ("fe80::1", "ff02::fb"),
         ] {
             let flow = normalize(&key(src, 51830, dst, 443), &topology, &conntrack).unwrap();
             assert_eq!(flow.scope, FlowScope::Ignored, "{src} -> {dst}");
@@ -550,6 +559,14 @@ mod tests {
         .unwrap();
         assert_eq!(wan_to_lan.scope, FlowScope::Client);
         assert_eq!(wan_to_lan.direction, Direction::Download);
+
+        let lan_multicast = normalize(
+            &key("192.168.2.10", 5353, "224.0.0.251", 5353),
+            &topology,
+            &conntrack,
+        )
+        .unwrap();
+        assert_eq!(lan_multicast.scope, FlowScope::Client);
 
         // Unconfigured third-party subnets remain Unknown for topology visibility.
         let unknown = normalize(

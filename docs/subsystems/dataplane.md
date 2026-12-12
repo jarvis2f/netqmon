@@ -35,3 +35,17 @@ The read-only path probe is intentionally constrained to isolated test netns, ex
 - Existing qdisc topology is not reconstructed or destroyed.
 
 Primary checks: `cargo test -p netqmon-agent`; `tests/integration/bpf_context.py`; `tests/integration/test_multi_interface_extended.sh`; `tests/integration/ifb_egress_compat.sh`; `tests/integration/openwrt_luci_packaging.sh`; `tests/release/test_openwrt_*.py`.
+
+## Shared WAN and LAN bridges
+
+The Agent filters flow telemetry involving a WAN or ignored subnet when neither endpoint belongs to a LAN, routed LAN, tunnel, or the router itself. It also filters unattributed multicast and limited IPv4 broadcast flows. WAN and ignored addresses are excluded from DNS and device observations. Unclassified unicast remains visible for troubleshooting. Filtered flow bytes and packets still count toward the local interface counter sanity check.
+
+If the upstream subnet is absent from the Agent's WAN topology, add it to the Agent's TOML configuration:
+
+```toml
+[[topology.networks]]
+subnet = "192.168.216.0/24"
+role = "ignore"
+```
+
+Pass the file to `netqmon-agent run --config /etc/netqmon/topology.toml`. For the packaged OpenWrt service, set `option config_file '/etc/netqmon/topology.toml'` in the `config agent 'main'` section of `/etc/config/netqmon` and restart the service. Check the override with `netqmon-agent doctor --config /etc/netqmon/topology.toml` and look for **Ignored Networks**. If the capture interface is set in UCI, pass the same interface to `doctor`.

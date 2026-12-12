@@ -79,6 +79,8 @@ start_service() {
     config_get interface_counter_max_unaccounted_ratio main interface_counter_max_unaccounted_ratio 4
     config_get log_level main log_level info
     config_get diagnostics_enabled main diagnostics_enabled 0
+    local config_file
+    config_get config_file main config_file ""
 
     case "$sample_enabled" in
         1|true|TRUE|on|ON|yes|YES) sample_bool=true ;;
@@ -103,6 +105,7 @@ start_service() {
 
     procd_open_instance
     procd_set_param command "$agent_prog" run
+    [ -z "$config_file" ] || procd_append_param command --config "$config_file"
     procd_set_param env \
         NETQMON_INTERFACE="$interface" \
         NETQMON_INTERFACES="$interfaces" \
