@@ -1202,7 +1202,7 @@ impl CollectorState {
             }
             let mut effective_batch = batch.clone();
             for flow in &mut effective_batch.flows {
-                flow_scope::normalize_special_destination_scope(flow);
+                flow_scope::normalize_special_endpoint_scope(flow);
             }
             for flow in &batch.flows {
                 if supplemental_evidence.contains_key(&flow.client_mac)
