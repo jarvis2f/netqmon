@@ -279,9 +279,25 @@ pub struct SessionDetailLossView {
     pub since_ms: Option<i64>,
 }
 
+/// Whether the durable marker describes committed state. A `Dirty` marker was
+/// written ahead of a detail drop and is only an intent: it must never be
+/// reported as complete coverage, because the checkpoint that persists the
+/// drop may not have been published.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SessionDetailLossState {
+    Dirty,
+    #[default]
+    Clean,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SessionDetailLossFile {
     version: u32,
+    /// Defaults to `Clean` so a version-1 marker (written after the drop) is
+    /// still interpreted conservatively as a completed summary.
+    #[serde(default)]
+    state: SessionDetailLossState,
     rows: u64,
     bytes: u64,
     first_ms: Option<i64>,
@@ -290,7 +306,37 @@ struct SessionDetailLossFile {
     updated_ms: i64,
 }
 
+impl SessionDetailLossFile {
+    fn empty(state: SessionDetailLossState, now_ms: i64) -> Self {
+        Self {
+            version: SESSION_DETAIL_LOSS_VERSION,
+            state,
+            rows: 0,
+            bytes: 0,
+            first_ms: None,
+            last_ms: None,
+            since_ms: now_ms,
+            updated_ms: now_ms,
+        }
+    }
+}
+
+/// Planned (or applied) detail loss, used for the write-ahead marker.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct DetailLossDelta {
+    pub(super) rows: u64,
+    pub(super) bytes: u64,
+    pub(super) first_ms: i64,
+    pub(super) last_ms: i64,
+}
+
 const SESSION_DETAIL_LOSS_FILE: &str = "session-detail-loss.json";
+const SESSION_DETAIL_LOSS_VERSION: u32 = 2;
+/// First retry delay after a marker write failure. The delay grows per failed
+/// attempt up to [`DETAIL_LOSS_RETRY_MAX_MS`]; the cap keeps retries bounded and
+/// prevents a tight loop while still recovering in-process.
+const DETAIL_LOSS_RETRY_BASE_MS: u64 = 1_000;
+const DETAIL_LOSS_RETRY_MAX_MS: u64 = 5 * 60 * 1_000;
 
 fn read_session_detail_loss(dir: &Path) -> io::Result<Option<SessionDetailLossFile>> {
     match File::open(dir.join(SESSION_DETAIL_LOSS_FILE)) {
@@ -299,7 +345,9 @@ fn read_session_detail_loss(dir: &Path) -> io::Result<Option<SessionDetailLossFi
                 .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
             // An unknown marker version cannot be interpreted: report
             // unconfirmed instead of assuming the old summary still applies.
-            Ok((loss.version == 1).then_some(loss))
+            // Version 1 predates the dirty/clean split; it was written after
+            // the drop, so it is treated as clean.
+            Ok(matches!(loss.version, 1 | SESSION_DETAIL_LOSS_VERSION).then_some(loss))
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -342,9 +390,17 @@ pub struct TrafficEngine {
     last_projection_checkpoint_ms: Option<u64>,
     session_health: SessionStorageHealth,
     session_detail_loss: Option<SessionDetailLossFile>,
-    /// False when the marker could not be written; completeness is then
-    /// unconfirmed even though an in-memory summary exists.
+    /// True only when a clean marker matching the in-memory summary is durable.
     detail_loss_persisted: bool,
+    /// True when the dirty marker was written by this process and its planned
+    /// drops can be sealed by a successful checkpoint. A dirty marker loaded
+    /// from disk stays unconfirmed: the checkpoint that would prove the drop
+    /// may never have been published.
+    detail_loss_sealable: bool,
+    /// True once a published checkpoint covers the current dirty summary.
+    detail_loss_checkpointed: bool,
+    detail_loss_retry_attempts: u32,
+    detail_loss_retry_at_ms: Option<u64>,
     #[cfg(test)]
     app_client_rebuilds: std::sync::atomic::AtomicU64,
     _writer: File,
@@ -681,8 +737,14 @@ impl TrafficEngine {
             pending_app_client_observations: Vec::new(),
             last_projection_checkpoint_ms: None,
             session_health: SessionStorageHealth::default(),
-            detail_loss_persisted: session_detail_loss.is_some(),
+            detail_loss_persisted: session_detail_loss
+                .as_ref()
+                .is_some_and(|loss| loss.state == SessionDetailLossState::Clean),
             session_detail_loss,
+            detail_loss_sealable: false,
+            detail_loss_checkpointed: false,
+            detail_loss_retry_attempts: 0,
+            detail_loss_retry_at_ms: None,
             #[cfg(test)]
             app_client_rebuilds: std::sync::atomic::AtomicU64::new(0),
             _writer: writer,
@@ -1483,7 +1545,9 @@ impl TrafficEngine {
                 ..SessionDetailLossView::default()
             },
             |loss| SessionDetailLossView {
-                known: self.detail_loss_persisted,
+                // Only a durable clean marker proves complete coverage. A
+                // dirty marker records intent, not a committed drop.
+                known: self.detail_loss_persisted && loss.state == SessionDetailLossState::Clean,
                 rows: loss.rows,
                 bytes: loss.bytes,
                 first_ms: loss.first_ms,
@@ -1494,83 +1558,185 @@ impl TrafficEngine {
         health
     }
 
-    /// Fold one eviction outcome into the process health and the durable marker.
-    fn record_session_storage_health(
-        &mut self,
-        outcome: &EvictionOutcome,
-        clear_before: i64,
-        now_ms: u64,
-    ) {
-        self.session_health.retained_unarchived = outcome.retained_unarchived;
+    /// Fold one eviction outcome into the process health. Marker writes are
+    /// handled separately, before (dirty) and after (clean) the drop.
+    fn record_session_storage_health(&mut self, outcome: &EvictionOutcome) {
+        // Sessions that were kept equal the unarchived backlog minus the rows
+        // the degraded ceiling actually dropped.
+        self.session_health.retained_unarchived = outcome
+            .retained_unarchived
+            .saturating_sub(outcome.detail_dropped);
         self.session_health.detail_dropped = self
             .session_health
             .detail_dropped
             .saturating_add(outcome.detail_dropped);
+    }
+
+    fn detail_loss_retry_ready(&self, now_ms: u64) -> bool {
+        self.detail_loss_retry_at_ms
+            .is_none_or(|retry_at| now_ms >= retry_at)
+    }
+
+    fn reset_detail_loss_retry(&mut self) {
+        self.detail_loss_retry_attempts = 0;
+        self.detail_loss_retry_at_ms = None;
+    }
+
+    fn record_detail_loss_failure(&mut self, now_ms: u64, error: &io::Error) {
+        self.detail_loss_retry_attempts = self.detail_loss_retry_attempts.saturating_add(1);
+        let shift = self.detail_loss_retry_attempts.min(8);
+        let backoff = DETAIL_LOSS_RETRY_BASE_MS
+            .saturating_mul(1u64 << shift)
+            .min(DETAIL_LOSS_RETRY_MAX_MS);
+        self.detail_loss_retry_at_ms = Some(now_ms.saturating_add(backoff));
+        // The on-disk marker no longer provably matches the in-memory summary.
+        self.detail_loss_persisted = false;
+        self.session_health.last_error = Some(format!("session detail loss marker: {error}"));
+    }
+
+    fn store_detail_loss(&mut self, loss: SessionDetailLossFile) {
+        self.session_detail_loss = Some(loss);
+    }
+
+    /// Durably write the intended loss range and delta *before* removing any
+    /// detail. If this fails, the caller must keep the sessions resident.
+    fn stage_detail_loss(
+        &mut self,
+        delta: DetailLossDelta,
+        clear_before: i64,
+        now_ms: u64,
+    ) -> io::Result<()> {
         let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
-        let mut changed = false;
-        if outcome.detail_dropped > 0 && outcome.dropped_bytes > 0 {
-            let loss = self
-                .session_detail_loss
-                .get_or_insert_with(|| SessionDetailLossFile {
-                    version: 1,
-                    rows: 0,
-                    bytes: 0,
-                    first_ms: None,
-                    last_ms: None,
-                    since_ms: now,
-                    updated_ms: now,
-                });
-            loss.rows = loss.rows.saturating_add(outcome.detail_dropped);
-            loss.bytes = loss.bytes.saturating_add(outcome.dropped_bytes);
-            loss.first_ms = Some(loss.first_ms.map_or(outcome.dropped_first_ms, |first| {
-                first.min(outcome.dropped_first_ms)
-            }));
-            loss.last_ms = Some(loss.last_ms.map_or(outcome.dropped_last_ms, |last| {
-                last.max(outcome.dropped_last_ms)
-            }));
-            loss.updated_ms = now;
-            changed = true;
-        }
-        if self.session_detail_loss.is_none() {
-            // Establish the confirmation window; history before this point is
-            // reported as unconfirmed rather than complete.
-            self.session_detail_loss = Some(SessionDetailLossFile {
-                version: 1,
-                rows: 0,
-                bytes: 0,
-                first_ms: None,
-                last_ms: None,
-                since_ms: now,
-                updated_ms: now,
-            });
-            changed = true;
-        }
-        if let Some(loss) = &mut self.session_detail_loss
-            && loss.last_ms.is_some_and(|last| last < clear_before)
-        {
-            // The affected range has left the session retention window.
-            *loss = SessionDetailLossFile {
-                version: 1,
-                rows: 0,
-                bytes: 0,
-                first_ms: None,
-                last_ms: None,
-                since_ms: now,
-                updated_ms: now,
-            };
-            changed = true;
-        }
-        if changed && let Some(loss) = &self.session_detail_loss {
-            match persist_session_detail_loss(self.ingest.directory(), loss) {
-                Ok(()) => self.detail_loss_persisted = true,
-                Err(error) => {
-                    // Without a durable marker, completeness cannot be claimed
-                    // after a restart. Say so immediately.
-                    self.detail_loss_persisted = false;
-                    self.session_health.last_error =
-                        Some(format!("session detail loss marker: {error}"));
-                }
+        let (mut next, sealable) = match &self.session_detail_loss {
+            Some(loss) if loss.last_ms.is_some_and(|last| last < clear_before) => {
+                // The previous range left retention, so the summary restarts.
+                (
+                    SessionDetailLossFile::empty(SessionDetailLossState::Dirty, now),
+                    true,
+                )
             }
+            Some(loss)
+                if loss.state == SessionDetailLossState::Dirty && !self.detail_loss_sealable =>
+            {
+                // A dirty marker loaded from disk (or dirtied by an earlier
+                // process) stays unconfirmed. Fold the new delta in but never
+                // seal it as complete.
+                (loss.clone(), false)
+            }
+            Some(loss) => (loss.clone(), true),
+            None => (
+                SessionDetailLossFile::empty(SessionDetailLossState::Dirty, now),
+                true,
+            ),
+        };
+        next.version = SESSION_DETAIL_LOSS_VERSION;
+        next.state = SessionDetailLossState::Dirty;
+        next.rows = next.rows.saturating_add(delta.rows);
+        next.bytes = next.bytes.saturating_add(delta.bytes);
+        next.first_ms = Some(
+            next.first_ms
+                .map_or(delta.first_ms, |first| first.min(delta.first_ms)),
+        );
+        next.last_ms = Some(
+            next.last_ms
+                .map_or(delta.last_ms, |last| last.max(delta.last_ms)),
+        );
+        next.updated_ms = now;
+        persist_session_detail_loss(self.ingest.directory(), &next)?;
+        self.detail_loss_sealable = sealable;
+        // The new delta is not covered by a checkpoint yet.
+        self.detail_loss_checkpointed = false;
+        self.store_detail_loss(next);
+        // The durable marker is now dirty: coverage is unconfirmed until a
+        // successful checkpoint lets us seal it.
+        self.detail_loss_persisted = false;
+        Ok(())
+    }
+
+    /// Rewrite the marker as a clean summary after the drop is covered by a
+    /// published checkpoint. Failure leaves the dirty marker in place.
+    fn seal_detail_loss(&mut self, now_ms: u64) {
+        if !self.detail_loss_sealable
+            || !self.detail_loss_checkpointed
+            || !self.detail_loss_retry_ready(now_ms)
+        {
+            return;
+        }
+        let Some(loss) = self.session_detail_loss.clone() else {
+            return;
+        };
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let mut clean = loss;
+        clean.version = SESSION_DETAIL_LOSS_VERSION;
+        clean.state = SessionDetailLossState::Clean;
+        clean.updated_ms = now;
+        match persist_session_detail_loss(self.ingest.directory(), &clean) {
+            Ok(()) => {
+                self.store_detail_loss(clean);
+                self.detail_loss_persisted = true;
+                self.detail_loss_sealable = false;
+                self.detail_loss_checkpointed = false;
+                self.reset_detail_loss_retry();
+            }
+            Err(error) => {
+                self.detail_loss_persisted = false;
+                self.record_detail_loss_failure(now_ms, &error);
+            }
+        }
+    }
+
+    /// Write a clean zero summary. Used to establish the confirmation window
+    /// and to clear a loss range that has left session retention. Unlike a
+    /// drop marker this is not an intent, so it can be written directly.
+    fn write_clean_detail_loss(&mut self, loss: SessionDetailLossFile, now_ms: u64) {
+        if !self.detail_loss_retry_ready(now_ms) {
+            return;
+        }
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let mut clean = loss;
+        clean.version = SESSION_DETAIL_LOSS_VERSION;
+        clean.state = SessionDetailLossState::Clean;
+        clean.updated_ms = now;
+        match persist_session_detail_loss(self.ingest.directory(), &clean) {
+            Ok(()) => {
+                self.store_detail_loss(clean);
+                self.detail_loss_persisted = true;
+                self.detail_loss_sealable = false;
+                self.detail_loss_checkpointed = false;
+                self.reset_detail_loss_retry();
+            }
+            Err(error) => {
+                self.detail_loss_persisted = false;
+                self.record_detail_loss_failure(now_ms, &error);
+            }
+        }
+    }
+
+    fn ensure_detail_loss_marker(&mut self, now_ms: u64) {
+        if self.session_detail_loss.is_none() {
+            let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+            self.write_clean_detail_loss(
+                SessionDetailLossFile::empty(SessionDetailLossState::Clean, now),
+                now_ms,
+            );
+        }
+    }
+
+    fn clear_expired_detail_loss(&mut self, clear_before: i64, now_ms: u64) {
+        let expired = self
+            .session_detail_loss
+            .as_ref()
+            .is_some_and(|loss| loss.last_ms.is_some_and(|last| last < clear_before));
+        if expired {
+            let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+            self.write_clean_detail_loss(
+                SessionDetailLossFile::empty(SessionDetailLossState::Clean, now),
+                now_ms,
+            );
+        } else if self.session_detail_loss.is_some() && !self.detail_loss_persisted {
+            // A previous dirty or failed marker can become clean once its
+            // range has left retention; otherwise retry only when due.
+            self.seal_detail_loss(now_ms);
         }
     }
 

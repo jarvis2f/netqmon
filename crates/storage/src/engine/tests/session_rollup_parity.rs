@@ -650,12 +650,15 @@ fn degraded_ceiling_drops_oldest_detail_when_archive_is_unavailable() {
         doomed,
         &std::collections::HashSet::new(),
         None,
-        cutoffs,
-        1,
         None,
     );
     assert_eq!(outcome.retained_unarchived, 2);
-    assert_eq!(outcome.detail_dropped, 1);
+    assert_eq!(outcome.detail_dropped, 0);
+    let plan = projection
+        .plan_degraded_drops(None, cutoffs, 1)
+        .expect("one session over the ceiling");
+    assert_eq!(plan.delta.rows, 1);
+    projection.apply_degraded_drops(&backend.ingest, &plan);
     assert_eq!(backend.projection().unwrap().sessions.len(), 1);
 }
 
@@ -827,12 +830,15 @@ fn degraded_ceiling_only_drops_sessions_past_the_archive_boundary() {
         doomed,
         &std::collections::HashSet::new(),
         None,
-        cutoffs,
-        1,
         None,
     );
     assert_eq!(outcome.retained_unarchived, 2);
-    assert_eq!(outcome.detail_dropped, 1);
+    assert_eq!(outcome.detail_dropped, 0);
+    let plan = projection
+        .plan_degraded_drops(None, cutoffs, 1)
+        .expect("one session over the ceiling");
+    assert_eq!(plan.delta.rows, 1);
+    projection.apply_degraded_drops(&backend.ingest, &plan);
     let remaining: Vec<u16> = backend
         .projection()
         .unwrap()
@@ -969,16 +975,202 @@ fn sustained_archive_unavailable_keeps_detail_and_recovers_after_restart() {
 }
 
 #[test]
+fn dirty_detail_loss_marker_is_never_read_as_complete() {
+    let (dir, mut backend) = setup();
+    let at = NOW;
+    spawn_detail_drop(&mut backend, at, 1_500);
+    let marker = dir.path().join("session-detail-loss.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+    assert_eq!(value["state"], "clean");
+    // Simulate a crash after the write-ahead marker was persisted but before
+    // the checkpoint and the clean seal: the drop is only an intent.
+    value["state"] = serde_json::Value::String("dirty".to_owned());
+    std::fs::write(&marker, serde_json::to_vec(&value).unwrap()).unwrap();
+    drop(backend);
+
+    let backend = TrafficEngine::open(dir.path()).unwrap();
+    let health = backend.session_storage_health();
+    assert!(
+        !health.detail_loss.known,
+        "a dirty marker records intent, never complete coverage"
+    );
+    assert_eq!(
+        health.detail_loss.rows, 476,
+        "the planned loss delta stays visible as unconfirmed"
+    );
+}
+
+#[test]
+fn zero_marker_write_failure_keeps_detail_during_continuous_ingest() {
+    let (dir, mut backend) = setup();
+    let at = NOW;
+    // A durable zero-loss marker already exists.
+    backend.maintain_retention(at, POLICY, 0).unwrap();
+    let health = backend.session_storage_health();
+    assert!(health.detail_loss.known);
+    assert_eq!(health.detail_loss.rows, 0);
+
+    backend.session_archive = None;
+    backend.set_test_hot_session_evict_enabled(true);
+    // Force the durable write to fail at the same boundary as ENOSPC: the
+    // temporary file cannot be created, while the previous clean marker stays
+    // readable on disk.
+    let blocker = dir.path().join("session-detail-loss.json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+
+    let initial: Vec<FlowDelta> = (0..1_500u32)
+        .map(|index| {
+            let mut delta = open_download(at, 1_000, 10);
+            delta.client_port = 10_000 + index;
+            delta.remote_ip = vec![198, 51, 100, u8::try_from(index % 200).unwrap()];
+            delta
+        })
+        .collect();
+    backend
+        .append_batch(&batch_with(1, at, initial), &[], at)
+        .unwrap();
+    backend.projection.as_mut().unwrap().max_sessions = 0;
+
+    for round in 0..4u32 {
+        let ts = at + u64::from(round) * 60_000;
+        let flows: Vec<FlowDelta> = (0..50u32)
+            .map(|index| {
+                let mut delta = open_download(ts, 1_000, 10);
+                delta.client_port = 40_000 + round * 100 + index;
+                delta.remote_ip = vec![203, 0, 113, u8::try_from(index % 200).unwrap()];
+                delta
+            })
+            .collect();
+        backend
+            .append_batch(&batch_with(u64::from(round) + 2, ts, flows), &[], ts)
+            .unwrap();
+        backend
+            .maintain_retention(ts + 31 * 60_000, POLICY, 0)
+            .unwrap();
+        let health = backend.session_storage_health();
+        assert_eq!(health.detail_dropped, 0, "no unrecorded drop is allowed");
+        assert!(!health.detail_loss.known);
+        assert_eq!(
+            health.retained_unarchived as usize,
+            backend.projection().unwrap().sessions.len(),
+            "every unarchived session is reported as backlog"
+        );
+    }
+    let sessions_before = backend.projection().unwrap().sessions.len();
+    assert_eq!(sessions_before, 1_700);
+    assert!(
+        backend.last_projection_checkpoint_ms.is_some(),
+        "checkpoints keep publishing while the marker write fails"
+    );
+
+    std::fs::remove_dir(&blocker).unwrap();
+    let final_at = at + 40 * 60_000;
+    backend.maintain_retention(final_at, POLICY, 0).unwrap();
+    let health = backend.session_storage_health();
+    assert_eq!(backend.projection().unwrap().sessions.len(), 1_024);
+    assert_eq!(health.detail_dropped, 676, "the over-ceiling rows dropped");
+    assert!(
+        health.detail_loss.known,
+        "a clean marker is sealed after the checkpoint"
+    );
+    assert_eq!(health.detail_loss.rows, 676);
+    assert_eq!(
+        rollup_totals(&backend, Direction::Download, (at, final_at)),
+        (0, 1_700_000),
+        "rollup bytes are untouched by the detail drop"
+    );
+    drop(backend);
+
+    let mut backend = TrafficEngine::open(dir.path()).unwrap();
+    let health = backend.session_storage_health();
+    assert!(health.detail_loss.known, "the marker survives a restart");
+    assert_eq!(health.detail_loss.rows, 676);
+    assert_eq!(
+        backend.projection().unwrap().sessions.len(),
+        1_024,
+        "the checkpoint persisted the degradation drop"
+    );
+    backend
+        .maintain_retention(final_at + 60_000, POLICY, 0)
+        .unwrap();
+    assert_eq!(
+        backend.session_storage_health().detail_dropped,
+        0,
+        "a retry after restart does not double count the loss"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn archive_failure_still_updates_health_and_runs_the_degraded_ceiling() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, mut backend) = setup();
+    let at = NOW;
+    let flows: Vec<FlowDelta> = (0..1_500u32)
+        .map(|index| {
+            let mut delta = open_download(at, 1_000, 10);
+            delta.client_port = 10_000 + index;
+            delta.remote_ip = vec![198, 51, 100, u8::try_from(index % 200).unwrap()];
+            delta
+        })
+        .collect();
+    backend
+        .append_batch(&batch_with(1, at, flows), &[], at)
+        .unwrap();
+    backend.set_test_hot_session_evict_enabled(true);
+    backend.projection.as_mut().unwrap().max_sessions = 0;
+
+    // Keep the directory readable but not writable so the session-archive COW
+    // publication fails at the filesystem boundary, like a full or read-only
+    // volume, while the maintenance tick can still inspect paths and backlogs.
+    let archive_dir = dir.path().join("sessions-archive");
+    assert!(archive_dir.is_dir());
+    let original = std::fs::metadata(&archive_dir).unwrap().permissions();
+    std::fs::set_permissions(&archive_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let result = backend.maintain_retention(at + 31 * 60_000, POLICY, 0);
+    std::fs::set_permissions(&archive_dir, original).unwrap();
+
+    let health = backend.session_storage_health();
+    if health.maintenance_failures == 0 {
+        // Privileged test users can write through the mode bits; the
+        // permission-based injection cannot be exercised there.
+        eprintln!("skipping archive failure injection: running with write privileges");
+        return;
+    }
+    assert!(result.is_err(), "the archive failure is still reported");
+    assert_eq!(
+        health.retained_unarchived, 1_024,
+        "the backlog is updated even when the archive step fails"
+    );
+    assert_eq!(
+        health.detail_dropped, 476,
+        "the degraded ceiling acts after the archive failure"
+    );
+    assert_eq!(backend.projection().unwrap().sessions.len(), 1_024);
+    assert!(
+        health.detail_loss.known,
+        "the checkpoint published before the failure was reported, so the loss is durable"
+    );
+    assert_eq!(health.detail_loss.rows, 476);
+}
+
+#[test]
 fn unconfirmed_detail_coverage_when_the_marker_cannot_be_written() {
     let (dir, mut backend) = setup();
     let at = NOW;
     spawn_detail_drop(&mut backend, at, 1_500);
     let marker = dir.path().join("session-detail-loss.json");
     assert!(marker.is_file());
+    // A rename onto a non-empty directory fails at the same durable-write
+    // boundary as a real ENOSPC write, after the temporary file was staged.
     std::fs::remove_file(&marker).unwrap();
     std::fs::create_dir(&marker).unwrap();
 
-    // Force another detail drop so the marker is rewritten.
+    // Force another detail drop so the marker is rewritten. The write-ahead
+    // marker cannot be persisted, so the detail must stay hot instead of
+    // being dropped behind an unrecorded loss.
     let more_at = at + 60 * 60_000;
     let flows: Vec<FlowDelta> = (0..800u32)
         .map(|index| {
@@ -996,7 +1188,14 @@ fn unconfirmed_detail_coverage_when_the_marker_cannot_be_written() {
         .unwrap();
 
     let health = backend.session_storage_health();
-    assert!(health.detail_loss.rows > 0);
+    assert_eq!(
+        backend.projection().unwrap().sessions.len(),
+        1_824,
+        "no detail is dropped without a durable loss intent"
+    );
+    assert_eq!(health.detail_dropped, 476, "only the earlier drop counts");
+    assert_eq!(health.retained_unarchived, 1_824, "the backlog is reported");
+    assert_eq!(health.detail_loss.rows, 476);
     assert!(
         !health.detail_loss.known,
         "an unwritable marker must not claim complete coverage"
@@ -1008,6 +1207,14 @@ fn unconfirmed_detail_coverage_when_the_marker_cannot_be_written() {
             .unwrap_or_default()
             .contains("marker")
     );
+
+    // Bounded retry: the next tick (before the backoff expires) keeps detail
+    // resident without hammering the failed write.
+    backend
+        .maintain_retention(more_at + 31 * 60_000 + 500, POLICY, 0)
+        .unwrap();
+    assert_eq!(backend.projection().unwrap().sessions.len(), 1_824);
+    assert_eq!(backend.session_storage_health().detail_dropped, 476);
     drop(backend);
 
     let backend = TrafficEngine::open(dir.path()).unwrap();
@@ -1015,4 +1222,28 @@ fn unconfirmed_detail_coverage_when_the_marker_cannot_be_written() {
         !backend.session_storage_health().detail_loss.known,
         "restart without a readable marker stays unconfirmed"
     );
+    drop(backend);
+
+    // Clearing the fault lets the bounded retry record the intent, drop the
+    // detail behind a checkpoint and seal the clean summary.
+    std::fs::remove_dir(&marker).unwrap();
+    let mut backend = TrafficEngine::open(dir.path()).unwrap();
+    backend.session_archive = None;
+    backend.set_test_hot_session_evict_enabled(true);
+    backend.projection.as_mut().unwrap().max_sessions = 0;
+    backend
+        .maintain_retention(more_at + 32 * 60_000, POLICY, 0)
+        .unwrap();
+    let health = backend.session_storage_health();
+    assert_eq!(backend.projection().unwrap().sessions.len(), 1_024);
+    assert_eq!(health.detail_dropped, 800);
+    assert!(health.detail_loss.known, "the sealed marker is complete");
+    assert_eq!(health.detail_loss.rows, 800);
+    drop(backend);
+
+    let backend = TrafficEngine::open(dir.path()).unwrap();
+    let health = backend.session_storage_health();
+    assert!(health.detail_loss.known);
+    assert_eq!(health.detail_loss.rows, 800);
+    assert_eq!(backend.projection().unwrap().sessions.len(), 1_024);
 }

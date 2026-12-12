@@ -413,6 +413,14 @@ pub(super) struct EvictionOutcome {
     pub(super) dropped_last_ms: i64,
 }
 
+/// Sessions the degraded ceiling would drop if the loss intent can be recorded
+/// durably. Planning is separate from removal so the marker can be written
+/// ahead of the drop.
+pub(super) struct DegradedDropPlan {
+    pub(super) keys: Vec<FlowSessionKey>,
+    pub(super) delta: DetailLossDelta,
+}
+
 impl Projection {
     #[cfg(test)]
     pub(super) fn save(
@@ -1180,8 +1188,6 @@ impl Projection {
         doomed: HashSet<FlowSessionKey>,
         archived_to_cold: &HashSet<FlowSessionKey>,
         retention_cutoff: Option<i64>,
-        cold_ready: (i64, i64, i64),
-        hard_ceiling: usize,
         mut backup: Option<&mut RetentionProjectionBackup>,
     ) -> EvictionOutcome {
         let mut outcome = EvictionOutcome {
@@ -1238,79 +1244,112 @@ impl Projection {
                 backup.sessions.push(session);
             }
         }
-        // Degraded mode: a persistent archive failure must not disable the
-        // memory ceiling forever. Drop the oldest detail and report it loudly;
-        // the rollup bytes stay accounted. A healthy archive keeps active
-        // sessions resident: memory there is bounded by the hot byte budget and
-        // ingest backpressure, not by a session count.
-        if outcome.retained_unarchived > 0 && self.sessions.len() > hard_ceiling {
-            let (cool_before, stale_cutoff, retained_from) = cold_ready;
-            let expired = |session: &Session| {
-                retention_cutoff.is_some_and(|cutoff| {
-                    let seen = session.fact.ended_at_ms.map_or_else(
-                        || session.fact.last_seen_at_ms,
-                        |end| end.max(session.fact.last_seen_at_ms),
-                    );
-                    i64::try_from(seen).unwrap_or(i64::MAX) < cutoff
-                })
-            };
-            // Only sessions that are already past the archive boundary may be
-            // dropped as a last resort. Active sessions stay resident; their
-            // memory is bounded by the hot byte budget and ingest backpressure.
-            let mut oldest: Vec<(u64, std::net::IpAddr, u16, u16, u64, FlowSessionKey)> = self
-                .sessions
-                .iter()
-                .filter(|(_, session)| session.has_traffic())
-                .filter(|(_, session)| {
-                    expired(session)
-                        || Projection::session_cold_ready(
-                            session,
-                            cool_before,
-                            stale_cutoff,
-                            retained_from,
-                        )
-                })
-                .map(|(key, session)| {
-                    (
-                        session.fact.last_seen_at_ms,
-                        key.remote_ip,
-                        key.client_port,
-                        key.remote_port,
-                        key.started_at_ms,
-                        *key,
-                    )
-                })
-                .collect();
-            oldest.sort_unstable_by_key(|(seen, ip, cport, rport, started, _)| {
-                (*seen, *ip, *cport, *rport, *started)
-            });
-            let excess = self.sessions.len() - hard_ceiling;
-            for (_, _, _, _, _, key) in oldest.into_iter().take(excess) {
-                let Some(session) = self.remove_session(key) else {
-                    continue;
-                };
-                outcome.detail_dropped += 1;
-                outcome.dropped_bytes = outcome
-                    .dropped_bytes
-                    .saturating_add(session.fact.upload_bytes + session.fact.download_bytes);
-                let started = i64::try_from(session.fact.key.started_at_ms).unwrap_or(i64::MAX);
-                let last = i64::try_from(session.fact.last_seen_at_ms).unwrap_or(i64::MIN);
-                outcome.dropped_first_ms = outcome.dropped_first_ms.min(started);
-                outcome.dropped_last_ms = outcome.dropped_last_ms.max(last);
-                self.summaries.on_removed_non_cold_session(
-                    ingest,
-                    &self.sessions,
-                    &self.sessions_by_remote_ip,
-                    self.has_archived_sessions,
-                    &session.fact,
-                    &session.attribution,
-                );
-                if let Some(backup) = &mut backup {
-                    backup.sessions.push(session);
-                }
-            }
-        }
         outcome
+    }
+
+    /// Compute the degraded-ceiling drop set without mutating the projection.
+    ///
+    /// Degraded mode: a persistent archive failure must not disable the memory
+    /// ceiling forever. Only sessions already past the archive boundary may be
+    /// dropped as a last resort. Active sessions stay resident; their memory is
+    /// bounded by the hot byte budget and ingest backpressure.
+    pub(super) fn plan_degraded_drops(
+        &self,
+        retention_cutoff: Option<i64>,
+        cold_ready: (i64, i64, i64),
+        hard_ceiling: usize,
+    ) -> Option<DegradedDropPlan> {
+        if self.sessions.len() <= hard_ceiling {
+            return None;
+        }
+        let (cool_before, stale_cutoff, retained_from) = cold_ready;
+        let expired = |session: &Session| {
+            retention_cutoff.is_some_and(|cutoff| {
+                let seen = session.fact.ended_at_ms.map_or_else(
+                    || session.fact.last_seen_at_ms,
+                    |end| end.max(session.fact.last_seen_at_ms),
+                );
+                i64::try_from(seen).unwrap_or(i64::MAX) < cutoff
+            })
+        };
+        let mut oldest: Vec<(u64, std::net::IpAddr, u16, u16, u64, FlowSessionKey)> = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.has_traffic())
+            .filter(|(_, session)| {
+                expired(session)
+                    || Projection::session_cold_ready(
+                        session,
+                        cool_before,
+                        stale_cutoff,
+                        retained_from,
+                    )
+            })
+            .map(|(key, session)| {
+                (
+                    session.fact.last_seen_at_ms,
+                    key.remote_ip,
+                    key.client_port,
+                    key.remote_port,
+                    key.started_at_ms,
+                    *key,
+                )
+            })
+            .collect();
+        oldest.sort_unstable_by_key(|(seen, ip, cport, rport, started, _)| {
+            (*seen, *ip, *cport, *rport, *started)
+        });
+        let excess = self.sessions.len() - hard_ceiling;
+        let mut plan = DegradedDropPlan {
+            keys: Vec::new(),
+            delta: DetailLossDelta {
+                rows: 0,
+                bytes: 0,
+                first_ms: i64::MAX,
+                last_ms: i64::MIN,
+            },
+        };
+        for (_, _, _, _, _, key) in oldest.into_iter().take(excess) {
+            let Some(session) = self.sessions.get(&key) else {
+                continue;
+            };
+            plan.keys.push(key);
+            plan.delta.rows = plan.delta.rows.saturating_add(1);
+            plan.delta.bytes = plan
+                .delta
+                .bytes
+                .saturating_add(session.fact.upload_bytes + session.fact.download_bytes);
+            let started = i64::try_from(session.fact.key.started_at_ms).unwrap_or(i64::MAX);
+            let last = i64::try_from(session.fact.last_seen_at_ms).unwrap_or(i64::MIN);
+            plan.delta.first_ms = plan.delta.first_ms.min(started);
+            plan.delta.last_ms = plan.delta.last_ms.max(last);
+        }
+        (!plan.keys.is_empty()).then_some(plan)
+    }
+
+    /// Remove the planned degraded drops. The caller has already durably
+    /// recorded the loss intent. These sessions are deliberately not added to
+    /// the rollback backup: the drop is the intended outcome, and a pre-commit
+    /// failure leaves the (dirty) marker unconfirmed rather than resurrecting
+    /// detail the marker already describes.
+    pub(super) fn apply_degraded_drops(
+        &mut self,
+        ingest: &DurabilityPipeline,
+        plan: &DegradedDropPlan,
+    ) {
+        for key in &plan.keys {
+            let Some(session) = self.remove_session(*key) else {
+                continue;
+            };
+            self.summaries.on_removed_non_cold_session(
+                ingest,
+                &self.sessions,
+                &self.sessions_by_remote_ip,
+                self.has_archived_sessions,
+                &session.fact,
+                &session.attribution,
+            );
+        }
     }
 
     pub(super) fn apply(
