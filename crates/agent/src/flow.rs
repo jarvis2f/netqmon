@@ -142,6 +142,11 @@ struct FlowRuntimeState {
     lifecycle_state: FlowState,
     /// FIN or RST evidence already reported for this flow lifetime, so a
     /// retransmitted close or the later idle expiry cannot emit End twice.
+    ///
+    /// The kernel accumulates `tcp_flags` for the whole map entry, so a tuple
+    /// reused before that entry expires is not distinguishable from
+    /// post-close traffic. Accounting continues; a fresh `first_seen_ns`
+    /// starts a new lifetime and clears this marker.
     ended: bool,
 }
 
@@ -629,8 +634,8 @@ mod tests {
         assert!(ack_only.lifecycle_events.is_empty());
         assert!(ack_only.deltas.is_empty());
 
-        // Suppressed egress accounting still widens tcp_flags; the poll sees
-        // the close with no packet or byte delta and reports the direction end.
+        // A flag-only counter update must still end the direction, because
+        // lifecycle evidence is independent from the byte delta.
         let close = runtime.update(
             [(key.clone(), counters(7, 700, 10, TCP_ACK | TCP_FLAG_FIN))],
             Duration::from_secs(2),
@@ -666,6 +671,45 @@ mod tests {
                 .lifecycle_events
                 .iter()
                 .any(|event| { event.state == FlowState::Active && event.first_seen_ns == 20 })
+        );
+
+        // The old lifetime's FIN must not suppress the new lifetime's own end.
+        let new_close = runtime.update(
+            [(key.clone(), counters(2, 200, 20, TCP_ACK | TCP_FLAG_FIN))],
+            Duration::from_secs(2),
+        );
+        let ends: Vec<_> = new_close
+            .lifecycle_events
+            .iter()
+            .filter(|event| event.state == FlowState::End)
+            .collect();
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0].first_seen_ns, 20);
+    }
+
+    #[test]
+    fn traffic_after_close_keeps_accounting_without_a_second_end() {
+        let key = tcp_key(1, 40_000, 443);
+        let mut runtime = FlowRuntime::new(Duration::from_secs(120), Duration::from_secs(30));
+        runtime.update(
+            [(key.clone(), counters(3, 300, 10, TCP_ACK | TCP_FLAG_FIN))],
+            Duration::ZERO,
+        );
+
+        // Same first_seen means the kernel still reports the same flow
+        // lifetime. A reused tuple cannot be distinguished from retransmits,
+        // so bytes stay accounted but no second End is fabricated.
+        let retransmit = runtime.update(
+            [(key.clone(), counters(4, 400, 10, TCP_ACK | TCP_FLAG_FIN))],
+            Duration::from_secs(1),
+        );
+        assert_eq!(retransmit.deltas.len(), 1);
+        assert_eq!(retransmit.deltas[0].packets, 1);
+        assert!(
+            retransmit
+                .lifecycle_events
+                .iter()
+                .all(|event| event.state != FlowState::End)
         );
     }
 

@@ -248,6 +248,9 @@ jobs:
       - name: Test flow idle lifecycle
         run: sudo bash tests/integration/flow_lifecycle.sh target/debug/netqmon-agent
 
+      - name: Test forwarded TCP lifecycle from accounted ingress
+        run: sudo bash tests/integration/flow_lifecycle_forward.sh target/debug/netqmon-agent
+
       - name: Test DNS response event and observation
         run: sudo bash tests/integration/dns_event.sh target/debug/netqmon-agent
 

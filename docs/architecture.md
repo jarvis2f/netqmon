@@ -15,7 +15,7 @@ Cargo workspace membership and the patched libbpf dependency are authoritative i
 
 ## State and recovery
 
-The kernel maintains per-flow observations. Polling and idle expiry produce flow deltas and lifecycle events. FIN or RST widens that direction's flow flags even when egress byte accounting was suppressed, so the direction ends without waiting for idle expiry. Upload retries can repeat a report. Collector ingest must establish identity and deduplication before accumulating traffic. Realtime state and persisted queries have different lifetimes. Test reopening durable state independently of live snapshots.
+The kernel maintains per-flow observations. Polling and idle expiry produce flow deltas and lifecycle events. FIN or RST observed on an accounted direction ends that direction without waiting for idle expiry; the suppressed egress duplicate is not a lifecycle source. Upload retries can repeat a report. Collector ingest must establish identity and deduplication before accumulating traffic. Realtime state and persisted queries have different lifetimes. Test reopening durable state independently of live snapshots.
 
 Control travels in the opposite direction. Collector policy intent reaches the gateway, where target capabilities and live interface identity constrain execution. Kernel objects and journaled ownership must agree before replacement or cleanup. Reconcile after interface loss and restart. A successful controller request alone cannot establish that enforcement succeeded.
 

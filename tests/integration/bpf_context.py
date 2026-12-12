@@ -75,76 +75,9 @@ def lookup_u64(path, key):
     return struct.unpack_from("=Q", bytes(int(byte, 16) for byte in value))[0]
 
 
-FLOW_FIELDS = ("packets", "bytes", "first_seen_ns", "last_seen_ns", "tcp_flags")
-
-
-def raw_value(path, key):
-    result = json.loads(bpf("-j", "map", "lookup", "pinned", path,
-                            "key", "hex", *key.hex(" ").split()))
-    value = result["value"]
-    if isinstance(value, dict):
-        return value
-    if isinstance(value, int):
-        return {"packets": value}
-    if isinstance(value, str):
-        return bytes.fromhex(value.replace("0x", "").replace(" ", ""))
-    return bytes(int(byte, 16) if isinstance(byte, str) else byte for byte in value)
-
-
-def lookup_flow(path, key):
-    value = raw_value(path, key)
-    if isinstance(value, dict):
-        return tuple(value[name] for name in FLOW_FIELDS)
-    return struct.unpack("=QQQQQ", value)
-
-
-def lookup_present(path, key):
-    result = subprocess.run(
-        [BPFTOOL, "-j", "map", "lookup", "pinned", str(path),
-         "key", "hex", *key.hex(" ").split()],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return result.returncode == 0
-
-
 def verdict(kind, tag=0):
     return (struct.pack("=QQ", time.monotonic_ns() + 60_000_000_000, 1)
             + bytes(32) + CLIENT_MAC + bytes(2) + struct.pack("=IB3x", tag, kind))
-
-
-def check_suppressed_egress_flags(pins, work, version, source, destination, ethernet):
-    """Policy-only egress keeps close evidence without double counting."""
-    maps = pins / "maps"
-    ports = (443, 12347)
-    tcp = struct.pack("!HHIIBBHHH", *ports, 1, 1, 5 << 4, 0x12, 1024, 0, 0)
-    if version == 4:
-        network = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp), 4, 0, 64, 6, 0,
-                              source, destination)
-    else:
-        network = struct.pack("!IHBB16s16s", 6 << 28, len(tcp), 6, 64, source, destination)
-    packet_path = work / "tcp-policy-packet"
-    packet_path.write_bytes(ethernet + network + tcp)
-    key = (struct.pack("=BBBBI", version, 6, 0, 2, 1)
-           + source.ljust(16, b"\0") + destination.ljust(16, b"\0")
-           + struct.pack("!HH", *ports))
-    update(maps / "flow_map", key, struct.pack("=QQQQQ", 1, 60, 111, 222, 0))
-
-    def packet():
-        result = json.loads(bpf(
-            "-j", "prog", "run", "pinned", pins / "progs" / "netqmon_egress",
-            "data_in", packet_path, "ctx_in", work / "ctx"))
-        assert result["retval"] == 0, (version, result)
-        if not lookup_present(maps / "flow_map", key):
-            return None
-        return lookup_flow(maps / "flow_map", key)
-
-    expected = (1, 60, 111, 222, 0x12)
-    assert packet() == expected, version
-    # Repeating the FIN and then removing the entry must stay idempotent and
-    # must never create an entry for a suppressed packet.
-    assert packet() == expected, version
-    bpf("map", "delete", "pinned", maps / "flow_map", "key", "hex",
-        *key.hex(" ").split())
-    assert packet() is None, version
 
 
 def check_policy(pins, work):
@@ -215,8 +148,6 @@ def check_policy(pins, work):
                 packet(2)
                 bpf("map", "delete", "pinned", maps / "flow_verdict_map", "key", "hex",
                     *key.hex(" ").split())
-                check_suppressed_egress_flags(pins, work, version, source, destination,
-                                              ethernet)
                 bpf("map", "delete", "pinned", maps / "observed_ifindexes", "key", "hex",
                     "07", "00", "00", "00")
                 struct.pack_into("=I", context, 36, 0)
