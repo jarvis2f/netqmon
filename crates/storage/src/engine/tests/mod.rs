@@ -254,6 +254,7 @@ mod crash_and_retention;
 mod insights_and_compaction;
 mod lifecycle_and_replay;
 mod session_pagination;
+mod session_rollup_parity;
 
 fn comparable_record(engine: &TrafficEngine, record: &OwnedSessionRecord) -> serde_json::Value {
     serde_json::json!({
