@@ -392,8 +392,20 @@ impl StoreQueries {
         if !device_map.is_empty() {
             let device_current =
                 self.rollup(time_window, Dimension::Device, RollupProjection::default())?;
+            // High-upload alerts are about Internet egress. Special destinations
+            // mapped to Internal, tunnels and unknown scopes stay visible in the
+            // other insights but must not trip this threshold. The projection
+            // does not filter application, so unclassified traffic still counts.
+            let device_internet = self.rollup(
+                time_window,
+                Dimension::Device,
+                RollupProjection {
+                    scope: Some(FlowScope::Internet),
+                    ..RollupProjection::default()
+                },
+            )?;
             items.extend(Self::high_upload_insights_from_rollup(
-                &device_current,
+                &device_internet,
                 &device_map,
                 window,
                 high_upload_threshold_bytes,

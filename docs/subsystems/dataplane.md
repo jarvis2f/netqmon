@@ -42,6 +42,12 @@ The Agent filters flow telemetry involving a WAN or ignored subnet when neither 
 
 Live IPv6 prefixes on an identified WAN device, including an OpenWrt WAN device without a default route, are treated as WAN. An IPv6 link-local next hop on a separate WAN interface is matched by its exact address. Other link-local unicast remains visible when it cannot be attributed to a WAN or ignored network.
 
+## Collector scope reconciliation
+
+The Collector independently reclassifies a reported Internet flow whose destination is IPv4 multicast (`224.0.0.0/4`), limited broadcast (`255.255.255.255`), IPv4 link-local (`169.254.0.0/16`), IPv6 multicast (`ff00::/8`), or IPv6 link-local (`fe80::/10`) as `Internal` before persistence. This covers older Agents that lack the destination check. Bytes, packets, the original destination address and all Agent evidence are preserved; nothing is dropped. LAN subnet broadcast remains internal through Agent topology instead. High-upload insights count only Internet scope and do not filter application, so unknown-application egress still contributes.
+
+The correction applies to Upload and Download flows, where the wire tuple identifies the destination. Flows reported with `DIRECTION_UNSPECIFIED` keep the Agent's scope because the Collector cannot select an endpoint. Rows persisted before this change keep their old scope; there is no history backfill or reclassification of existing sessions.
+
 If the upstream subnet is absent from the Agent's WAN topology, add it to the Agent's TOML configuration:
 
 ```toml

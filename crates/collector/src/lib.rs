@@ -6,6 +6,7 @@ mod cloud_reporting;
 mod device_identification;
 mod dpi;
 mod endpoint_caches;
+mod flow_scope;
 mod http_ingest;
 mod icons;
 pub mod insights;
@@ -1200,6 +1201,9 @@ impl CollectorState {
                     .extend(evidence);
             }
             let mut effective_batch = batch.clone();
+            for flow in &mut effective_batch.flows {
+                flow_scope::normalize_special_destination_scope(flow);
+            }
             for flow in &batch.flows {
                 if supplemental_evidence.contains_key(&flow.client_mac)
                     && matches!(flow.client_ip.len(), 4 | 16)
