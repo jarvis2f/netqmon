@@ -1,4 +1,5 @@
 use netqmon_storage::Storage;
+use netqmon_storage::is_ip_literal_domain;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -182,9 +183,10 @@ pub(crate) fn summarize(devices: &[Value], flows: &[Value], since: u64) -> Value
             unknown += count;
         }
         if !app && known(&flow["domain"]) {
-            *unmatched_domains
-                .entry(flow["domain"].as_str().unwrap().into())
-                .or_default() += count;
+            let domain = flow["domain"].as_str().unwrap_or_default();
+            if !is_ip_literal_domain(domain) {
+                *unmatched_domains.entry(domain.into()).or_default() += count;
+            }
         }
         for entry in &entries {
             if entry["type"] == "unmatched_ndpi_application" {

@@ -22,6 +22,7 @@ use netqmon_protocol::v1::{FlowLifecycle, TelemetryBatch};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::domain::is_ip_literal_domain;
 use crate::{
     ActiveFlow, DeviceEvidenceRecord, DeviceIdentityUpdate, FlowAttribution, FlowKey,
     GatewayPublicAddressRecord, GatewayRecord, PersistDisposition, RetentionPolicy, SessionRecord,
@@ -1828,6 +1829,10 @@ impl ClickHouseStorage {
             .as_array()
             .into_iter()
             .flatten()
+            .filter(|row| {
+                relation != "domains"
+                    || !is_ip_literal_domain(row["domain"].as_str().unwrap_or_default())
+            })
             .map(|row| match relation {
                 "applications" => json!({
                     "application_id": row["application_id"].as_str().unwrap_or("unknown"),
@@ -2325,6 +2330,11 @@ impl ClickHouseStorage {
         };
         let evidence_by_device = self.device_identity_evidence_by_keys(&device_keys)?;
         for row in &rows {
+            if relation == "domains"
+                && is_ip_literal_domain(row["domain"].as_str().unwrap_or_default())
+            {
+                continue;
+            }
             let item = match relation {
                 "clients" => {
                     let mac_hex = row["mac"].as_str().unwrap_or_default();
@@ -2497,8 +2507,12 @@ impl ClickHouseStorage {
         let mut items = Vec::new();
         if let Some(rows) = res["data"].as_array() {
             for r in rows {
+                let domain = r["domain"].as_str().unwrap_or("");
+                if is_ip_literal_domain(domain) {
+                    continue;
+                }
                 items.push(json!({
-                    "domain": r["domain"].as_str().unwrap_or(""),
+                    "domain": domain,
                     "upload_bytes": r["up"].as_i64().or_else(|| r["up"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
                     "download_bytes": r["down"].as_i64().or_else(|| r["down"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
                     "packets": r["pkts"].as_i64().or_else(|| r["pkts"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),

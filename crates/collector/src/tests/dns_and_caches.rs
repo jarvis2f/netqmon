@@ -1668,3 +1668,152 @@ fn collector_schedules_and_accepts_favicon_probe_identity() {
         .unwrap();
     assert_eq!(identity.application_id, "selfhost_jellyfin");
 }
+
+#[test]
+fn resolved_batch_normalizes_domain_sources_and_keeps_rejection_evidence() {
+    let classifier = repository_rule_engine();
+    let long_hostname = "a".repeat(300);
+    let dpi_probe = |protocol: &str, hostname: Option<&str>| {
+        Some(dpi::SampleAnalysis {
+            dpi: Some(dpi::engine::DpiResult {
+                protocol: protocol.to_owned(),
+                source: "test".to_owned(),
+                confidence: 1.0,
+                metadata: hostname.map_or_else(std::collections::BTreeMap::new, |hostname| {
+                    std::collections::BTreeMap::from([("hostname".to_owned(), hostname.to_owned())])
+                }),
+            }),
+            signatures: Vec::new(),
+        })
+    };
+
+    // Sources: 0 DNS Host:port/uppercase/root dot, 1 DPI hostname, 2 evicted
+    // DNS after an address-literal DPI hostname, 3 `_` service labels,
+    // 4 malformed DNS, 5 single-label DPI hostname, 6 empty DNS plus an
+    // over-long DPI hostname, 7 IPv6-literal DPI hostname and evicted DNS,
+    // 8 IPv4-literal DNS.
+    let domains = vec![
+        Some("Example.COM.:8443".to_owned()),
+        None,
+        None,
+        Some("_airplay._tcp.local".to_owned()),
+        Some("example.com..".to_owned()),
+        None,
+        Some("   ".to_owned()),
+        None,
+        Some("1.2.3.4".to_owned()),
+    ];
+    let recent_dns_domains = vec![
+        None,
+        None,
+        Some("xn--bcher-kva.example".to_owned()),
+        None,
+        None,
+        None,
+        None,
+        Some("device.local".to_owned()),
+        None,
+    ];
+    let dpi_analyses = vec![
+        None,
+        dpi_probe("tls", Some("NAS.Office.LOCAL.")),
+        dpi_probe("tls", Some("192.0.2.1")),
+        None,
+        None,
+        dpi_probe("http", Some("router")),
+        dpi_probe("tls", Some(long_hostname.as_str())),
+        dpi_probe("tls", Some("::1")),
+        None,
+    ];
+    let flows = (0..domains.len())
+        .map(|index| FlowDelta {
+            ip_version: 4,
+            protocol: 6,
+            client_ip: vec![192, 0, 2, 10],
+            client_port: 40_000 + u32::try_from(index).unwrap(),
+            remote_ip: vec![198, 51, 100, u8::try_from(index + 1).unwrap()],
+            remote_port: 443,
+            first_seen_unix_ms: 1_000,
+            last_seen_unix_ms: 1_000,
+            ..Default::default()
+        })
+        .collect();
+    let batch = TelemetryBatch {
+        gateway_id: "gw-domain-normalization".to_owned(),
+        sent_at: 1_000,
+        flows,
+        ..Default::default()
+    };
+
+    let attributions = classify_resolved_batch(
+        &classifier,
+        &DisabledGeoProvider,
+        &mut ServiceBindingCache::default(),
+        &DnsDomainCache::default(),
+        &mut FaviconEndpointCache::default(),
+        &batch,
+        &dpi_analyses,
+        false,
+        &domains,
+        &recent_dns_domains,
+        None,
+    )
+    .unwrap();
+
+    let expected = [
+        Some("example.com"),
+        Some("nas.office.local"),
+        Some("xn--bcher-kva.example"),
+        Some("_airplay._tcp.local"),
+        None,
+        Some("router"),
+        None,
+        Some("device.local"),
+        None,
+    ];
+    for (index, expected) in expected.iter().enumerate() {
+        assert_eq!(
+            attributions[index].domain.as_deref(),
+            *expected,
+            "flow {index}"
+        );
+    }
+
+    let rejections = |index: usize| {
+        serde_json::from_str::<Vec<serde_json::Value>>(&attributions[index].evidence_json)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|item| item["type"] == "rejected_domain")
+            .map(|item| {
+                (
+                    item["source"].as_str().unwrap_or_default().to_owned(),
+                    item["value"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    for index in [0, 1, 3, 5] {
+        assert!(rejections(index).is_empty(), "flow {index}");
+    }
+    assert_eq!(
+        rejections(2),
+        vec![("dpi_hostname".to_owned(), "192.0.2.1".to_owned())]
+    );
+    assert_eq!(
+        rejections(4),
+        vec![("dns".to_owned(), "example.com..".to_owned())]
+    );
+    let over_long = rejections(6);
+    assert_eq!(over_long.len(), 1);
+    assert_eq!(over_long[0].0, "dpi_hostname");
+    assert_eq!(over_long[0].1.chars().count(), 253);
+    assert_eq!(
+        rejections(7),
+        vec![("dpi_hostname".to_owned(), "::1".to_owned())]
+    );
+    assert_eq!(
+        rejections(8),
+        vec![("dns".to_owned(), "1.2.3.4".to_owned())]
+    );
+}

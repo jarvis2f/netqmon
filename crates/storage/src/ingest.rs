@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dedup::{BatchIdentity, DedupCheckpoint, DedupOutcome, DedupRejection, DedupState};
 use crate::dictionary::DictionaryKind;
+use crate::domain::normalize_domain;
 use crate::journal::{JournalReader, JournalRecord, JournalWriter};
 
 const SEAL: &str = "ingest-seal.json";
@@ -747,7 +748,14 @@ impl DurabilityPipeline {
         let mut last_id = self.dictionary.last_id.clone();
         values
             .into_iter()
-            .filter(|(kind, value)| self.dictionary_id(*kind, value).is_none())
+            .filter(|(kind, value)| {
+                // Hard guard at the Domain dictionary boundary: an address or
+                // malformed value is never interned, even if a writer skipped
+                // collector normalization.
+                (*kind != DictionaryKind::Domain
+                    || normalize_domain(value).as_deref() == Some(value.as_str()))
+                    && self.dictionary_id(*kind, value).is_none()
+            })
             .map(|(kind, value)| {
                 let id = last_id.entry(kind).or_default();
                 *id = id

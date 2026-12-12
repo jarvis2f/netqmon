@@ -21,6 +21,7 @@ mod archive;
 mod cold;
 mod dedup;
 mod dictionary;
+mod domain;
 pub mod engine;
 mod fact;
 mod ingest;
@@ -32,6 +33,7 @@ mod seal;
 mod store;
 
 mod sqlite;
+pub use domain::{MAX_DOMAIN_LENGTH, MAX_LABEL_LENGTH, is_ip_literal_domain, normalize_domain};
 #[cfg(test)]
 use sqlite::SAME_DEVICE_DNS_QUERY;
 pub use sqlite::{SqliteStorage, WalCheckpointStats};

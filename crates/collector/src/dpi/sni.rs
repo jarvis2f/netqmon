@@ -10,7 +10,6 @@ use netqmon_protocol::v1::SamplePacket;
 const TLS_HANDSHAKE: u8 = 22;
 const TLS_CLIENT_HELLO: u8 = 1;
 const SNI_EXTENSION: u16 = 0;
-const MAX_HOSTNAME_LEN: usize = 253;
 
 pub(crate) fn extract_tls_sni(packets: &[SamplePacket]) -> Option<String> {
     let mut payload = Vec::new();
@@ -158,21 +157,7 @@ fn parse_sni_extension(extension: &[u8]) -> Option<String> {
 }
 
 fn valid_hostname(host: &str) -> Option<String> {
-    let host = host.trim_end_matches('.');
-    if host.is_empty()
-        || host.len() > MAX_HOSTNAME_LEN
-        || host.parse::<std::net::IpAddr>().is_ok()
-        || !host.contains('.')
-        || !host
-            .split('.')
-            .all(|label| !label.is_empty() && label.len() <= 63)
-        || !host
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-    {
-        return None;
-    }
-    Some(host.to_ascii_lowercase())
+    netqmon_storage::normalize_domain(host)
 }
 
 #[cfg(test)]
