@@ -2,6 +2,17 @@ use super::*;
 
 static MAINTENANCE_TICK_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Test-only crash injection for the archive/eviction publication order.
+#[cfg(test)]
+fn test_crash_point(point: &str) {
+    if std::env::var("NQM_TEST_CRASH_AT").as_deref() == Ok(point) {
+        std::process::abort();
+    }
+}
+
+#[cfg(not(test))]
+fn test_crash_point(_point: &str) {}
+
 impl TrafficEngine {
     /// Advance traffic retention cutoffs and publish a single new snapshot.
     /// Late writes and evidence use the published cutoffs. Retention cutoffs
@@ -171,6 +182,7 @@ impl TrafficEngine {
         };
         tracing::info!(target: "netqmon::maintenance", tick_id, stage = "session_archive_cow", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = archived_candidates.len(), output_rows = archived_candidates.len(), estimated_bytes = 0u64, executed = true, "maintenance stage complete");
 
+        test_crash_point("after_archive");
         let post_session_retained_from_ms = self.sessions_retained_from_ms().map_err(|error| {
             self.pending_retention_session_recovery = true;
             post_commit(error)
@@ -236,6 +248,7 @@ impl TrafficEngine {
             }
             self.pending_app_client_observations
                 .extend(outcome.app_clients);
+            test_crash_point("after_evict");
             if flow_sessions_days != 0 {
                 let cutoff = now_ms.saturating_sub(u64::from(flow_sessions_days) * 86_400_000);
                 projection.prune_summaries_before(&self.ingest, cutoff);

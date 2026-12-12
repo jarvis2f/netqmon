@@ -845,6 +845,10 @@ impl SessionArchive {
             self.store.record_sealed(entry)?;
         }
         File::open(self.directory())?.sync_all()?;
+        #[cfg(test)]
+        if std::env::var("NQM_TEST_CRASH_AT").as_deref() == Ok("archive_before_manifest") {
+            std::process::abort();
+        }
         drop(lock);
         drop(current);
         self.store

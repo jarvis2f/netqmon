@@ -248,9 +248,11 @@ fn record_cursor(engine: &TrafficEngine, record: &OwnedSessionRecord) -> (i64, S
     )
 }
 
+mod bench_suite;
 mod cold_contrib;
 mod cold_sessions_and_budgets;
 mod crash_and_retention;
+mod crash_suite;
 mod insights_and_compaction;
 mod lifecycle_and_replay;
 mod session_pagination;
