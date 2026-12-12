@@ -190,7 +190,8 @@
       "updateAvailable": "有新版本",
       "updateAction": "更新",
       "upToDate": "已是最新",
-      "viewRelease": "查看 {name} v{version} 发布说明"
+      "viewRelease": "查看 {name} v{version} 发布说明",
+      "storageWarning": "会话存储降级"
     }
   },
   "auth": {
