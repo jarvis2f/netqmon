@@ -587,7 +587,7 @@ async fn overview_status_is_small_and_matches_overview() {
             if online { "online" } else { "offline" }
         );
         assert_eq!(status["gateway_status"], full["gateway_status"]);
-        assert_eq!(status["gateway"].as_object().unwrap().len(), 8);
+        assert_eq!(status["gateway"].as_object().unwrap().len(), 9);
         for field in [
             "id",
             "name",
@@ -595,6 +595,7 @@ async fn overview_status_is_small_and_matches_overview() {
             "offline_after_ms",
             "agent_version",
             "public_address",
+            "public_address_updated_at",
             "latitude",
             "longitude",
         ] {
@@ -603,6 +604,10 @@ async fn overview_status_is_small_and_matches_overview() {
         // Nothing has been recorded yet, so the gateway location stays unknown
         // rather than falling back to a guessed coordinate.
         assert_eq!(status["gateway"]["public_address"], serde_json::Value::Null);
+        assert_eq!(
+            status["gateway"]["public_address_updated_at"],
+            serde_json::Value::Null
+        );
         assert_eq!(status["gateway"]["latitude"], serde_json::Value::Null);
         assert_eq!(status["gateway"]["longitude"], serde_json::Value::Null);
     }

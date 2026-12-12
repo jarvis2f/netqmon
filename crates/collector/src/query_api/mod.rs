@@ -30,6 +30,10 @@ const MAX_PAGE_SIZE: u32 = 200;
 const MAX_OFFSET: u64 = 1_000_000;
 const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
 const DEFAULT_GATEWAY_OFFLINE_AFTER_MS: u64 = 30_000;
+/// Coordinates are only served from a recent address observation; a WAN that
+/// changed while echo discovery was blocked must not keep drawing arcs from an
+/// old location.
+const GATEWAY_PUBLIC_ADDRESS_TTL_MS: u64 = DAY_MS;
 const DEFAULT_INSIGHT_WINDOW_MS: u64 = DAY_MS;
 const MAX_INSIGHT_WINDOW_MS: u64 = 30 * DAY_MS;
 const TRAFFIC_BACKEND_UNAVAILABLE: &str = "traffic storage backend unavailable";
@@ -456,22 +460,20 @@ async fn overview_status(State(state): State<CollectorState>) -> Response {
         .as_ref()
         .and_then(|gateway| gateway["id"].as_str())
         .map(str::to_owned);
-    let public_address =
-        gateway_id
-            .as_deref()
-            .and_then(|id| match inner.storage.gateway_public_address(id) {
-                Ok(address) => address,
-                Err(error) => {
-                    tracing::warn!(%error, "Gateway public address history could not be read");
-                    None
-                }
-            });
+    let record = gateway_id
+        .as_deref()
+        .and_then(|id| stored_gateway_public_address(&inner.storage, id));
+    let (public_address, public_address_updated_at) = fresh_gateway_public_address(record);
     let (latitude, longitude) = public_address.as_deref().map_or((None, None), |address| {
         gateway_coordinates(inner.geo_provider.as_ref(), address)
     });
     let gateway = gateway.map(|mut gateway| {
         if let Some(object) = gateway.as_object_mut() {
             object.insert("public_address".to_owned(), json!(public_address));
+            object.insert(
+                "public_address_updated_at".to_owned(),
+                json!(public_address_updated_at),
+            );
             object.insert("latitude".to_owned(), json!(latitude));
             object.insert("longitude".to_owned(), json!(longitude));
         }
@@ -485,6 +487,34 @@ async fn overview_status(State(state): State<CollectorState>) -> Response {
     }))
 }
 
+/// Reads the latest stored public address, keeping query failures non-fatal.
+fn stored_gateway_public_address(
+    storage: &netqmon_storage::Storage,
+    gateway_id: &str,
+) -> Option<netqmon_storage::GatewayPublicAddressRecord> {
+    match storage.gateway_public_address(gateway_id) {
+        Ok(record) => record,
+        Err(error) => {
+            tracing::warn!(%error, "Gateway public address history could not be read");
+            None
+        }
+    }
+}
+
+/// Returns the address when the observation is recent enough to describe the
+/// current WAN, plus the observation time for operators and clients.
+fn fresh_gateway_public_address(
+    record: Option<netqmon_storage::GatewayPublicAddressRecord>,
+) -> (Option<String>, Option<u64>) {
+    let updated_at = record.as_ref().map(|record| record.updated_at);
+    let now = now_ms();
+    let address = record.and_then(|record| {
+        (now.saturating_sub(record.updated_at) <= GATEWAY_PUBLIC_ADDRESS_TTL_MS)
+            .then_some(record.address)
+    });
+    (address, updated_at)
+}
+
 /// Geolocates the gateway WAN address reported by the agent.
 fn gateway_coordinates(
     geo_provider: &dyn GeoProvider,
@@ -494,7 +524,14 @@ fn gateway_coordinates(
         return (None, None);
     };
     match geo_provider.lookup(ip) {
-        Ok(Some(record)) => (record.latitude, record.longitude),
+        Ok(Some(record)) => (
+            record
+                .latitude
+                .filter(|value| value.is_finite() && (-90.0..=90.0).contains(value)),
+            record
+                .longitude
+                .filter(|value| value.is_finite() && (-180.0..=180.0).contains(value)),
+        ),
         Ok(None) => (None, None),
         Err(error) => {
             tracing::warn!(%ip, %error, "Gateway geo lookup failed");
@@ -545,23 +582,21 @@ async fn overview(
                 let warning = capture_warning(&gateway_status, &snapshot);
                 if let Some(gateway) = value["gateway"].as_object_mut() {
                     let health = snapshot.gateway_health.as_ref();
-                    let public_address = gateway
+                    let record = gateway
                         .get("id")
                         .and_then(|id| id.as_str())
-                        .and_then(|id| {
-                            match inner.storage.gateway_public_address(id) {
-                                Ok(address) => address,
-                                Err(error) => {
-                                    tracing::warn!(%error, "Gateway public address history could not be read");
-                                    None
-                                }
-                            }
-                        });
+                        .and_then(|id| stored_gateway_public_address(&inner.storage, id));
+                    let (public_address, public_address_updated_at) =
+                        fresh_gateway_public_address(record);
                     let (latitude, longitude) =
                         public_address.as_deref().map_or((None, None), |address| {
                             gateway_coordinates(inner.geo_provider.as_ref(), address)
                         });
                     gateway.insert("public_address".to_owned(), json!(public_address));
+                    gateway.insert(
+                        "public_address_updated_at".to_owned(),
+                        json!(public_address_updated_at),
+                    );
                     gateway.insert("latitude".to_owned(), json!(latitude));
                     gateway.insert("longitude".to_owned(), json!(longitude));
                     if let Some(health) = health {

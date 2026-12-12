@@ -53,28 +53,67 @@ fn gateway_public_address_history_records_only_changes() {
         storage
             .gateway_public_address("gateway-1")
             .unwrap()
-            .as_deref(),
-        Some("8.8.8.8")
+            .map(|record| record.address),
+        Some("8.8.8.8".to_owned())
     );
 
-    let rows: Vec<(String, i64)> = storage
+    let rows: Vec<(i64, String, i64)> = storage
         .connection()
         .prepare(
-            "SELECT address, updated_at FROM gateway_public_addresses
-             WHERE gateway_id = 'gateway-1' ORDER BY updated_at",
+            "SELECT seq, address, updated_at FROM gateway_public_addresses
+             WHERE gateway_id = 'gateway-1' ORDER BY seq",
         )
         .unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert_eq!(
         rows,
         vec![
-            ("8.8.8.8".to_owned(), i64::try_from(NOW).unwrap()),
-            ("1.1.1.1".to_owned(), i64::try_from(NOW + 2_000).unwrap()),
-            ("8.8.8.8".to_owned(), i64::try_from(NOW + 3_000).unwrap()),
+            (1, "8.8.8.8".to_owned(), i64::try_from(NOW).unwrap()),
+            (2, "1.1.1.1".to_owned(), i64::try_from(NOW + 2_000).unwrap()),
+            (3, "8.8.8.8".to_owned(), i64::try_from(NOW + 3_000).unwrap()),
         ]
+    );
+
+    // A wall-clock step backwards must not hide the newest change: seq orders
+    // the history independently of updated_at.
+    assert!(
+        storage
+            .record_gateway_public_address("gateway-1", "9.9.9.9", NOW - 60_000)
+            .unwrap()
+    );
+    assert_eq!(
+        storage
+            .gateway_public_address("gateway-1")
+            .unwrap()
+            .map(|record| (record.address, record.updated_at)),
+        Some(("9.9.9.9".to_owned(), NOW - 60_000))
+    );
+
+    // Rapid address flapping stays bounded while keeping the newest row.
+    for index in 0..300_u64 {
+        let address = if index % 2 == 0 { "8.8.8.8" } else { "1.1.1.1" };
+        storage
+            .record_gateway_public_address("gateway-1", address, NOW + 10_000 + index)
+            .unwrap();
+    }
+    let retained: i64 = storage
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM gateway_public_addresses WHERE gateway_id = 'gateway-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(retained, 256);
+    assert_eq!(
+        storage
+            .gateway_public_address("gateway-1")
+            .unwrap()
+            .map(|record| record.address),
+        Some("1.1.1.1".to_owned())
     );
 }
 

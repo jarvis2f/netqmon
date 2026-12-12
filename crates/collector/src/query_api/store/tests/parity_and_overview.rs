@@ -5,6 +5,10 @@ use super::*;
 fn with_gateway_location(mut body: serde_json::Value) -> serde_json::Value {
     if let Some(gateway) = body["data"]["gateway"].as_object_mut() {
         gateway.insert("public_address".to_owned(), serde_json::Value::Null);
+        gateway.insert(
+            "public_address_updated_at".to_owned(),
+            serde_json::Value::Null,
+        );
         gateway.insert("latitude".to_owned(), serde_json::Value::Null);
         gateway.insert("longitude".to_owned(), serde_json::Value::Null);
     }

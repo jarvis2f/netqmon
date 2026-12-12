@@ -24,8 +24,8 @@ use serde_json::{Value, json};
 
 use crate::{
     ActiveFlow, DeviceEvidenceRecord, DeviceIdentityUpdate, FlowAttribution, FlowKey,
-    GatewayRecord, PersistDisposition, RetentionPolicy, SessionRecord, StorageBackend,
-    StorageError, StorageResult, TrafficTotal, UserRecord, flow_lifecycle_end_at,
+    GatewayPublicAddressRecord, GatewayRecord, PersistDisposition, RetentionPolicy, SessionRecord,
+    StorageBackend, StorageError, StorageResult, TrafficTotal, UserRecord, flow_lifecycle_end_at,
 };
 
 fn flow_scope_name(value: i32) -> &'static str {
@@ -2846,11 +2846,25 @@ impl StorageBackend for ClickHouseStorage {
         address: &str,
         now_ms: u64,
     ) -> StorageResult<bool> {
-        if StorageBackend::gateway_public_address(self, gateway_id)?.as_deref() == Some(address) {
+        let sql = format!(
+            "SELECT seq, address FROM gateway_public_addresses
+             WHERE gateway_id = '{}' ORDER BY seq DESC LIMIT 1 FORMAT JSON",
+            escape_sql(gateway_id)
+        );
+        let result = self.client.query_json(&sql)?;
+        let latest = result["data"].as_array().and_then(|rows| rows.first());
+        if latest
+            .and_then(|row| row["address"].as_str())
+            .is_some_and(|latest| latest == address)
+        {
             return Ok(false);
         }
+        let seq = latest
+            .map_or(0, |row| json_u64(&row["seq"]))
+            .saturating_add(1);
         let record = json!({
             "gateway_id": gateway_id,
+            "seq": seq,
             "address": address,
             "updated_at": to_i64(now_ms),
         });
@@ -2859,18 +2873,23 @@ impl StorageBackend for ClickHouseStorage {
         Ok(true)
     }
 
-    fn gateway_public_address(&self, gateway_id: &str) -> StorageResult<Option<String>> {
+    fn gateway_public_address(
+        &self,
+        gateway_id: &str,
+    ) -> StorageResult<Option<GatewayPublicAddressRecord>> {
         let sql = format!(
-            "SELECT address FROM gateway_public_addresses
-             WHERE gateway_id = '{}' ORDER BY updated_at DESC LIMIT 1 FORMAT JSON",
+            "SELECT address, updated_at FROM gateway_public_addresses
+             WHERE gateway_id = '{}' ORDER BY seq DESC LIMIT 1 FORMAT JSON",
             escape_sql(gateway_id)
         );
         let result = self.client.query_json(&sql)?;
         Ok(result["data"]
             .as_array()
             .and_then(|rows| rows.first())
-            .and_then(|row| row["address"].as_str())
-            .map(str::to_owned))
+            .map(|row| GatewayPublicAddressRecord {
+                address: row["address"].as_str().unwrap_or_default().to_owned(),
+                updated_at: json_u64(&row["updated_at"]),
+            }))
     }
 
     fn save_gateway(

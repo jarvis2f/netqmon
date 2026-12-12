@@ -32,12 +32,29 @@ Option 2 was chosen. Multiple endpoints fail over in order and
 
 - The agent reports `AgentHealth.public_address` (proto field 29, empty when
   discovery is off or pending).
+- Both sides normalize through `normalize_public_address`: private, reserved,
+  documentation, CGNAT, benchmarking, Teredo, NAT64 and overlong values are
+  rejected, IPv6 is canonicalized and IPv4-mapped/6to4 addresses reduce to the
+  embedded IPv4 address.
 - The collector records the address in `gateway_public_addresses` only when it
-  differs from the latest row, so `updated_at` marks each change.
+  differs from the latest row. `seq` is a per-gateway change counter that orders
+  rows independently of the wall clock, so a clock step cannot hide the newest
+  value. SQLite keeps the latest 256 changes for a year; ClickHouse expires
+  rows after a year.
 - The overview status API resolves `public_address` plus GeoIP
-  `latitude`/`longitude` from that table. The UI hides the origin and labels the
-  location unavailable when the table has no row.
+  `latitude`/`longitude` from that table and returns
+  `public_address_updated_at`. An observation older than 24 hours is treated as
+  unknown so a changed WAN behind blocked discovery cannot keep drawing arcs
+  from a stale location.
+- `latitude`/`longitude` are range-checked before they leave the collector.
 - The client topology shows the address in the public-network node.
+
+## Privacy
+
+Echo services learn the gateway WAN address by design. Discovery is hourly,
+bypasses system proxies, rejects redirects, and only accepts plain HTTP for
+loopback or private hosts. `NETQMON_PUBLIC_ADDRESS_URL` overrides the endpoint
+list and an empty value disables discovery.
 
 ## Compatibility
 

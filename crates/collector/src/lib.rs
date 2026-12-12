@@ -1836,25 +1836,26 @@ impl CollectorInner {
         Ok(disposition)
     }
 
-    /// Records an address change without failing telemetry: the history only
-    /// places the gateway on the map, and a retried batch would be a duplicate.
+    /// Records a normalized address change without failing telemetry: the
+    /// history only places the gateway on the map, and a retried batch would
+    /// be a duplicate. The Agent is not a trust boundary, so private, reserved,
+    /// malformed and overlong values are dropped here.
     fn record_public_address(&mut self, batch: &TelemetryBatch, received_at: u64) {
         let Some(address) = batch
             .health
             .as_ref()
-            .map(|health| health.public_address.trim())
-            .filter(|address| !address.is_empty())
+            .and_then(|health| netqmon_protocol::normalize_public_address(&health.public_address))
         else {
             return;
         };
-        if self.public_address.as_deref() == Some(address) {
+        if self.public_address.as_deref() == Some(address.as_str()) {
             return;
         }
         match self
             .storage
-            .record_gateway_public_address(&batch.gateway_id, address, received_at)
+            .record_gateway_public_address(&batch.gateway_id, &address, received_at)
         {
-            Ok(_) => self.public_address = Some(address.to_owned()),
+            Ok(_) => self.public_address = Some(address),
             Err(error) => {
                 tracing::warn!(%error, "gateway public address could not be recorded");
             }
