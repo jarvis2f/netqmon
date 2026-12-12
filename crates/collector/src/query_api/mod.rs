@@ -460,6 +460,12 @@ async fn overview_status(State(state): State<CollectorState>) -> Response {
             .session_storage_health()
     });
     let storage_warning = session_storage.as_ref().and_then(|health| {
+        if !health.detail_loss.known {
+            return Some(
+                "session detail completeness is unconfirmed; the durable marker is missing or unreadable"
+                    .to_owned(),
+            );
+        }
         if health.detail_loss.rows > 0 {
             return Some(format!(
                 "session detail loss: {} rows / {} bytes between {} and {}; completeness confirmed from {}",

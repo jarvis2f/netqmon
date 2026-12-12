@@ -967,3 +967,52 @@ fn sustained_archive_unavailable_keeps_detail_and_recovers_after_restart() {
         "recovered detail matches the rollup byte for byte"
     );
 }
+
+#[test]
+fn unconfirmed_detail_coverage_when_the_marker_cannot_be_written() {
+    let (dir, mut backend) = setup();
+    let at = NOW;
+    spawn_detail_drop(&mut backend, at, 1_500);
+    let marker = dir.path().join("session-detail-loss.json");
+    assert!(marker.is_file());
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::create_dir(&marker).unwrap();
+
+    // Force another detail drop so the marker is rewritten.
+    let more_at = at + 60 * 60_000;
+    let flows: Vec<FlowDelta> = (0..800u32)
+        .map(|index| {
+            let mut delta = open_download(more_at, 1_000, 10);
+            delta.client_port = 30_000 + index;
+            delta.remote_ip = vec![198, 51, 100, u8::try_from(index % 200).unwrap()];
+            delta
+        })
+        .collect();
+    backend
+        .append_batch(&batch_with(2, more_at, flows), &[], more_at)
+        .unwrap();
+    backend
+        .maintain_retention(more_at + 31 * 60_000, POLICY, 0)
+        .unwrap();
+
+    let health = backend.session_storage_health();
+    assert!(health.detail_loss.rows > 0);
+    assert!(
+        !health.detail_loss.known,
+        "an unwritable marker must not claim complete coverage"
+    );
+    assert!(
+        health
+            .last_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("marker")
+    );
+    drop(backend);
+
+    let backend = TrafficEngine::open(dir.path()).unwrap();
+    assert!(
+        !backend.session_storage_health().detail_loss.known,
+        "restart without a readable marker stays unconfirmed"
+    );
+}

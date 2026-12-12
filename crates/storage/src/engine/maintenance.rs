@@ -63,12 +63,15 @@ impl TrafficEngine {
             flow_sessions_days,
         ];
         let continuing = self.retention_continuation_policy == Some(policy_days);
+        // Clear the previous tick's error first: a successful tick may still
+        // record a marker write failure deeper in the pipeline.
+        self.session_health.last_error = None;
         let started = Instant::now();
         let result = self.maintain_retention_inner(now_ms, policy, flow_sessions_days, continuing);
         self.session_health.last_tick_duration_ms =
             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match &result {
-            Ok(()) => self.session_health.last_error = None,
+            Ok(()) => {}
             Err(error) => {
                 self.session_health.maintenance_failures =
                     self.session_health.maintenance_failures.saturating_add(1);

@@ -311,7 +311,11 @@ fn persist_session_detail_loss(dir: &Path, loss: &SessionDetailLossFile) -> io::
         file.sync_all()?;
     }
     fs::rename(&temporary, dir.join(SESSION_DETAIL_LOSS_FILE))?;
-    File::open(dir)?.sync_all()
+    // Best effort: some filesystems (notably APFS) reject fsync on a directory.
+    if let Ok(directory) = File::open(dir) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
 }
 
 pub struct TrafficEngine {
@@ -334,6 +338,9 @@ pub struct TrafficEngine {
     last_projection_checkpoint_ms: Option<u64>,
     session_health: SessionStorageHealth,
     session_detail_loss: Option<SessionDetailLossFile>,
+    /// False when the marker could not be written; completeness is then
+    /// unconfirmed even though an in-memory summary exists.
+    detail_loss_persisted: bool,
     #[cfg(test)]
     app_client_rebuilds: std::sync::atomic::AtomicU64,
     _writer: File,
@@ -670,6 +677,7 @@ impl TrafficEngine {
             pending_app_client_observations: Vec::new(),
             last_projection_checkpoint_ms: None,
             session_health: SessionStorageHealth::default(),
+            detail_loss_persisted: session_detail_loss.is_some(),
             session_detail_loss,
             #[cfg(test)]
             app_client_rebuilds: std::sync::atomic::AtomicU64::new(0),
@@ -1471,7 +1479,7 @@ impl TrafficEngine {
                 ..SessionDetailLossView::default()
             },
             |loss| SessionDetailLossView {
-                known: true,
+                known: self.detail_loss_persisted,
                 rows: loss.rows,
                 bytes: loss.bytes,
                 first_ms: loss.first_ms,
@@ -1548,13 +1556,17 @@ impl TrafficEngine {
             };
             changed = true;
         }
-        if changed
-            && let Some(loss) = &self.session_detail_loss
-            && let Err(error) = persist_session_detail_loss(self.ingest.directory(), loss)
-        {
-            // Without a durable marker, completeness cannot be claimed after a
-            // restart. Say so immediately.
-            self.session_health.last_error = Some(format!("session detail loss marker: {error}"));
+        if changed && let Some(loss) = &self.session_detail_loss {
+            match persist_session_detail_loss(self.ingest.directory(), loss) {
+                Ok(()) => self.detail_loss_persisted = true,
+                Err(error) => {
+                    // Without a durable marker, completeness cannot be claimed
+                    // after a restart. Say so immediately.
+                    self.detail_loss_persisted = false;
+                    self.session_health.last_error =
+                        Some(format!("session detail loss marker: {error}"));
+                }
+            }
         }
     }
 
