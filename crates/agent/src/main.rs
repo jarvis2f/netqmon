@@ -38,7 +38,6 @@ mod probe;
 mod sample;
 #[cfg(any(target_os = "linux", test, target_family = "unix"))]
 mod telemetry;
-#[cfg(any(target_os = "linux", test, target_family = "unix"))]
 mod topology;
 #[cfg(any(target_os = "linux", test, target_family = "unix"))]
 mod transport;

@@ -1,0 +1,6 @@
+# Set option config_file '/etc/netqmon/topology.toml' in /etc/config/netqmon
+# to apply the topology overrides below.
+#
+# [[topology.networks]]
+# subnet = "192.0.2.0/24"
+# role = "ignore"

@@ -630,20 +630,15 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
             match DhcpEvent::try_from(bytes) {
                 Ok(event) => match parse_packet(&event.payload) {
                     Ok(observation) => {
-                        if observation
-                            .ip
-                            .is_some_and(|ip| dhcp_network.is_excluded_device_address(ip))
-                        {
+                        let Some(address) = observation.device_address(&dhcp_network) else {
                             return 0;
-                        }
+                        };
                         log_debug(
                             dhcp_log_level,
                             format_args!(
                                 "dhcp observation mac={} ip={} hostname={} prl_len={} vendor_class={} client_id_len={}",
                                 observation.mac,
-                                observation
-                                    .ip
-                                    .map_or_else(|| "-".to_owned(), |ip| ip.to_string()),
+                                address,
                                 observation.hostname.as_deref().unwrap_or("-"),
                                 observation.metadata.parameter_request_list.len(),
                                 observation.metadata.vendor_class.as_deref().unwrap_or("-"),
@@ -651,7 +646,13 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                             ),
                         );
                         if let Ok(mut devices) = captured_devices.lock() {
-                            devices.observe_dhcp(observation, SystemTime::now());
+                            devices.observe(
+                                observation.mac,
+                                Some(address),
+                                observation.hostname.as_deref(),
+                                Some(observation.metadata),
+                                SystemTime::now(),
+                            );
                         }
                     }
                     Err(error) => log_warn(

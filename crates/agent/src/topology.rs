@@ -125,19 +125,45 @@ impl NetworkPrefix {
             && Self::new(address, self.prefix_length)
                 .is_ok_and(|candidate| candidate.network == self.network)
     }
+
+    fn is_directed_broadcast(self, address: IpAddr) -> bool {
+        let (IpAddr::V4(network), IpAddr::V4(address), 1..=30) =
+            (self.network, address, self.prefix_length)
+        else {
+            return false;
+        };
+        u32::from(address) == (u32::from(network) | (u32::MAX >> self.prefix_length))
+    }
+
+    pub fn parse_canonical(value: &str) -> Result<Self, String> {
+        let (address, length) = parse_cidr(value)?;
+        let prefix = Self::new(address, length).map_err(|error| error.to_string())?;
+        if address != prefix.network {
+            return Err(format!(
+                "topology ignore subnet {value} has host bits set; use {prefix} for the network or {address}/{} for a single address",
+                if address.is_ipv4() { 32 } else { 128 }
+            ));
+        }
+        Ok(prefix)
+    }
+}
+
+fn parse_cidr(value: &str) -> Result<(IpAddr, u8), String> {
+    let (address, prefix) = value
+        .split_once('/')
+        .ok_or_else(|| format!("network {value} must use CIDR notation"))?;
+    let address = address
+        .parse::<IpAddr>()
+        .map_err(|error| error.to_string())?;
+    let prefix = prefix.parse::<u8>().map_err(|error| error.to_string())?;
+    Ok((address, prefix))
 }
 
 impl FromStr for NetworkPrefix {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let (address, prefix) = value
-            .split_once('/')
-            .ok_or_else(|| format!("network {value} must use CIDR notation"))?;
-        let address = address
-            .parse::<IpAddr>()
-            .map_err(|error| error.to_string())?;
-        let prefix = prefix.parse::<u8>().map_err(|error| error.to_string())?;
+        let (address, prefix) = parse_cidr(value)?;
         Self::new(address, prefix).map_err(|error| error.to_string())
     }
 }
@@ -307,12 +333,38 @@ impl TopologyContext {
         Ok(())
     }
 
+    pub fn classify_address(&self, address: IpAddr) -> (Option<&NetworkSegment>, bool) {
+        let group = address.is_multicast()
+            || matches!(address, IpAddr::V4(address) if address.is_broadcast());
+        let mut best: Option<&NetworkSegment> = None;
+        let mut broadcast_prefix: Option<NetworkPrefix> = None;
+        for segment in &self.snapshot.segments {
+            if !segment.subnet.contains(address) {
+                continue;
+            }
+            if best.is_none_or(|current| {
+                (segment.subnet.prefix_length, segment.source)
+                    >= (current.subnet.prefix_length, current.source)
+            }) {
+                best = Some(segment);
+            }
+            if address.is_ipv4()
+                && segment.role != SegmentRole::Ignore
+                && broadcast_prefix
+                    .is_none_or(|prefix| segment.subnet.prefix_length > prefix.prefix_length)
+            {
+                broadcast_prefix = Some(segment.subnet);
+            }
+        }
+        (
+            best,
+            group || broadcast_prefix.is_some_and(|prefix| prefix.is_directed_broadcast(address)),
+        )
+    }
+
+    #[cfg(test)]
     pub fn segment(&self, address: IpAddr) -> Option<&NetworkSegment> {
-        self.snapshot
-            .segments
-            .iter()
-            .filter(|segment| segment.subnet.contains(address))
-            .max_by_key(|segment| (segment.source, segment.subnet.prefix_length))
+        self.classify_address(address).0
     }
 
     pub fn is_local(&self, address: IpAddr) -> bool {
@@ -320,8 +372,10 @@ impl TopologyContext {
     }
 
     pub fn is_excluded_device_address(&self, address: IpAddr) -> bool {
-        self.segment(address)
-            .is_some_and(|segment| segment.role.is_excluded_crosstalk())
+        let (segment, group) = self.classify_address(address);
+        group
+            || address.is_unspecified()
+            || segment.is_some_and(|segment| segment.role.is_excluded_crosstalk())
     }
 }
 
@@ -475,6 +529,38 @@ mod tests {
                 .role,
             SegmentRole::RoutedLan
         );
+    }
+
+    #[test]
+    fn longest_prefix_wins_even_when_discovered_and_source_breaks_ties() {
+        let lan = NetworkSegment {
+            subnet: "192.168.3.0/24".parse().unwrap(),
+            interface: Some("br-lan".into()),
+            role: SegmentRole::Lan,
+            source: SegmentSource::InterfaceAddress,
+            confidence: 70,
+        };
+        let mut topology = TopologyContext::default();
+        topology.snapshot.segments = vec![
+            lan.clone(),
+            NetworkSegment {
+                subnet: "192.168.0.0/16".parse().unwrap(),
+                interface: None,
+                role: SegmentRole::Ignore,
+                source: SegmentSource::Config,
+                confidence: 100,
+            },
+        ];
+        let client = "192.168.3.10".parse().unwrap();
+        assert!(!topology.is_excluded_device_address(client));
+        assert!(topology.is_excluded_device_address("192.168.216.83".parse().unwrap()));
+
+        topology.snapshot.segments.push(NetworkSegment {
+            role: SegmentRole::Ignore,
+            source: SegmentSource::Config,
+            ..lan
+        });
+        assert!(topology.is_excluded_device_address(client));
     }
 
     #[test]

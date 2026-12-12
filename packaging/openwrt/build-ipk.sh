@@ -36,13 +36,15 @@ trap cleanup EXIT
 
 DATA_DIR="${TMP_DIR}/data"
 CONTROL_DIR="${TMP_DIR}/control"
-mkdir -p "${DATA_DIR}/usr/bin" "${DATA_DIR}/usr/share/netqmon" "${DATA_DIR}/etc/config" "${DATA_DIR}/etc/init.d" "${CONTROL_DIR}" "${OUTPUT_DIR}"
+mkdir -p "${DATA_DIR}/usr/bin" "${DATA_DIR}/usr/share/netqmon" "${DATA_DIR}/etc/config" "${DATA_DIR}/etc/init.d" "${DATA_DIR}/etc/netqmon" "${CONTROL_DIR}" "${OUTPUT_DIR}"
 
 cp "${BINARY_PATH}" "${DATA_DIR}/usr/bin/netqmon-agent"
 chmod 0755 "${DATA_DIR}/usr/bin/netqmon-agent"
 
 cp "${SCRIPT_DIR}/files/etc/config/netqmon" "${DATA_DIR}/etc/config/netqmon"
 chmod 0644 "${DATA_DIR}/etc/config/netqmon"
+cp "${SCRIPT_DIR}/files/etc/netqmon/topology.toml" "${DATA_DIR}/etc/netqmon/topology.toml"
+chmod 0644 "${DATA_DIR}/etc/netqmon/topology.toml"
 
 cp "${SCRIPT_DIR}/files/etc/init.d/netqmon" "${DATA_DIR}/etc/init.d/netqmon"
 chmod 0755 "${DATA_DIR}/etc/init.d/netqmon"
@@ -62,6 +64,7 @@ EOF
 
 cat << EOF > "${CONTROL_DIR}/conffiles"
 /etc/config/netqmon
+/etc/netqmon/topology.toml
 EOF
 
 cat << 'EOF' > "${CONTROL_DIR}/postinst"

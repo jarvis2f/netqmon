@@ -41,7 +41,7 @@ config_get() {
     [[ "$3" != config_file ]] || value="${case_config_file:-}"
     printf -v "$1" '%s' "$value"
 }
-logger() { :; }
+logger() { logged_message="$*"; }
 procd_open_instance() { :; }
 procd_close_instance() { :; }
 procd_append_param() {
@@ -58,6 +58,11 @@ start_service
 [[ "$chosen" == "$PROG" ]]
 [[ "${#command_options[@]}" -eq 0 ]]
 case_config_file="$work/topology override.toml"
+logged_message=
+start_service
+[[ "${#command_options[@]}" -eq 0 ]]
+[[ "$logged_message" == *"using UCI settings"* ]]
+touch "$case_config_file"
 start_service
 [[ "${#command_options[@]}" -eq 2 ]]
 [[ "${command_options[0]}" == --config && "${command_options[1]}" == "$case_config_file" ]]
@@ -102,6 +107,8 @@ start_service
 [[ "$chosen" == "$PROG" ]]
 cmp "$root_dir/packaging/openwrt/files/etc/init.d/netqmon" \
     "$root_dir/packaging/openwrt/netqmon/files/etc/init.d/netqmon"
+cmp "$root_dir/packaging/openwrt/files/etc/netqmon/topology.toml" \
+    "$root_dir/packaging/openwrt/netqmon/files/etc/netqmon/topology.toml"
 cp "$PROG" "$PRIORITY_PROG"
 NETQMON_PRIORITY_BINARY_PATH="$PRIORITY_PROG" \
     bash "$root_dir/packaging/openwrt/build-ipk.sh" "$PROG" x86_64 1.2.3 "$work/packages" >/dev/null
@@ -112,6 +119,11 @@ import tarfile
 from pathlib import Path
 
 root = Path(sys.argv[1])
+with tarfile.open(root / "netqmon-agent_1.2.3_x86_64.ipk", "r:gz") as outer:
+    with tarfile.open(fileobj=io.BytesIO(outer.extractfile("./control.tar.gz").read()), mode="r:gz") as control:
+        assert "/etc/netqmon/topology.toml" in control.extractfile("./conffiles").read().decode().splitlines()
+    with tarfile.open(fileobj=io.BytesIO(outer.extractfile("./data.tar.gz").read()), mode="r:gz") as data:
+        assert data.getmember("./etc/netqmon/topology.toml").isfile()
 with tarfile.open(root / "netqmon-agent-priority_1.2.3_x86_64.ipk", "r:gz") as outer:
     with tarfile.open(fileobj=io.BytesIO(outer.extractfile("./control.tar.gz").read()), mode="r:gz") as control:
         metadata = control.extractfile("./control").read().decode()

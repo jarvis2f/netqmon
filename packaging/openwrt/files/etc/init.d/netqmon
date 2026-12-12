@@ -81,6 +81,10 @@ start_service() {
     config_get diagnostics_enabled main diagnostics_enabled 0
     local config_file
     config_get config_file main config_file ""
+    if [ -n "$config_file" ] && { [ ! -f "$config_file" ] || [ ! -r "$config_file" ]; }; then
+        logger -t netqmon "Agent TOML is missing or unreadable: $config_file; using UCI settings"
+        config_file=
+    fi
 
     case "$sample_enabled" in
         1|true|TRUE|on|ON|yes|YES) sample_bool=true ;;

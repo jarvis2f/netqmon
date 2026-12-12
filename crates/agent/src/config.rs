@@ -654,6 +654,10 @@ impl AgentConfig {
                     "topology network role must be lan, routed_lan, tunnel, wan, ignore, or unknown"
                 );
             }
+            if network.role == "ignore" {
+                crate::topology::NetworkPrefix::parse_canonical(&network.subnet)
+                    .map_err(anyhow::Error::msg)?;
+            }
         }
         Ok(())
     }
@@ -908,6 +912,36 @@ role = "ignore"
             Some("tun0")
         );
         assert_eq!(config.topology_networks[2].role, "ignore");
+    }
+
+    #[test]
+    fn rejects_ignore_cidrs_with_host_bits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        let cli = cli(&["--config", path.to_str().unwrap()]);
+        for (supplied, network, host) in [
+            ("192.168.3.200/24", "192.168.3.0/24", "192.168.3.200/32"),
+            ("fd00::10/64", "fd00::/64", "fd00::10/128"),
+        ] {
+            fs::write(
+                &path,
+                format!("[[topology.networks]]\nsubnet = \"{supplied}\"\nrole = \"ignore\"\n"),
+            )
+            .unwrap();
+            let error = AgentConfig::load_with_env(&cli, |_| None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("host bits set"), "{error}");
+            assert!(error.contains(network), "{error}");
+            assert!(error.contains(host), "{error}");
+
+            fs::write(
+                &path,
+                format!("[[topology.networks]]\nsubnet = \"{host}\"\nrole = \"ignore\"\n"),
+            )
+            .unwrap();
+            assert!(AgentConfig::load_with_env(&cli, |_| None).is_ok());
+        }
     }
 
     #[test]
