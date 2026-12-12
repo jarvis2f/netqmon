@@ -257,11 +257,24 @@ impl StoreQueries {
             let capture_warning = capture_warning(gateway_status, snapshot);
             let gateway = gateway.map(|gateway| {
                 let health = snapshot.gateway_health.as_ref();
+                let record = crate::query_api::stored_gateway_public_address(
+                    &inner.storage,
+                    &gateway.0,
+                );
+                let (public_address, public_address_updated_at) =
+                    crate::query_api::fresh_gateway_public_address(record);
+                let (latitude, longitude) = public_address.as_deref().map_or((None, None), |address| {
+                    crate::query_api::gateway_coordinates(inner.geo_provider.as_ref(), address)
+                });
                 json!({
                     "id": gateway.0,
                     "name": gateway.1,
                     "status": gateway_status,
                     "last_seen": gateway.5,
+                    "public_address": public_address,
+                    "public_address_updated_at": public_address_updated_at,
+                    "latitude": latitude,
+                    "longitude": longitude,
                     "agent_version": health.map_or(gateway.2.as_str(), |value| value.agent_version.as_str()),
                     "kernel_version": health.map_or(gateway.3.as_str(), |value| value.kernel_version.as_str()),
                     "openwrt_version": health.map_or(gateway.4.as_str(), |value| value.openwrt_version.as_str()),

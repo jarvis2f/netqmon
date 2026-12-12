@@ -905,6 +905,7 @@ impl CollectorState {
             pending_probe_requests: Vec::new(),
             policy_flow_contexts: policy::FlowContextCache::default(),
             pending_flow_samples: policy::PendingFlowSamples::default(),
+            public_address: None,
             realtime: RealtimeEngine::default(),
             accepted_batches: 0,
             dedupe_hits: 0,
@@ -1794,6 +1795,7 @@ struct CollectorInner {
     pending_probe_requests: Vec<ProbeRequest>,
     policy_flow_contexts: policy::FlowContextCache,
     pending_flow_samples: policy::PendingFlowSamples,
+    public_address: Option<String>,
     accepted_batches: u64,
     dedupe_hits: u64,
     traffic_bytes: u64,
@@ -1807,20 +1809,57 @@ impl CollectorInner {
         device_identities: &[netqmon_storage::DeviceIdentityUpdate],
         received_at: u64,
     ) -> Result<PersistDisposition, StorageError> {
-        if let (Some(traffic), Storage::Sqlite(sqlite)) = (&self.traffic_store, &mut self.storage) {
+        let disposition = if let (Some(traffic), Storage::Sqlite(sqlite)) =
+            (&self.traffic_store, &mut self.storage)
+        {
             let mut traffic = traffic
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            return sqlite.persist_traffic_batch(
+            sqlite.persist_traffic_batch(
                 &mut traffic.backend,
                 batch,
                 attributions,
                 device_identities,
                 received_at,
-            );
+            )?
+        } else {
+            self.storage.persist_classified_batch(
+                batch,
+                attributions,
+                device_identities,
+                received_at,
+            )?
+        };
+        if disposition == PersistDisposition::Accepted {
+            self.record_public_address(batch, received_at);
         }
-        self.storage
-            .persist_classified_batch(batch, attributions, device_identities, received_at)
+        Ok(disposition)
+    }
+
+    /// Records a normalized address change without failing telemetry: the
+    /// history only places the gateway on the map, and a retried batch would
+    /// be a duplicate. The Agent is not a trust boundary, so private, reserved,
+    /// malformed and overlong values are dropped here.
+    fn record_public_address(&mut self, batch: &TelemetryBatch, received_at: u64) {
+        let Some(address) = batch
+            .health
+            .as_ref()
+            .and_then(|health| netqmon_protocol::normalize_public_address(&health.public_address))
+        else {
+            return;
+        };
+        if self.public_address.as_deref() == Some(address.as_str()) {
+            return;
+        }
+        match self
+            .storage
+            .record_gateway_public_address(&batch.gateway_id, &address, received_at)
+        {
+            Ok(_) => self.public_address = Some(address),
+            Err(error) => {
+                tracing::warn!(%error, "gateway public address could not be recorded");
+            }
+        }
     }
 
     fn reclassify_sample_in_all_directions(

@@ -42,6 +42,8 @@ export interface ThroughputRate {
 interface Props {
   topology: TopologySummary | null;
   agentName: string;
+  /** Gateway WAN address recorded by the controller, when known. */
+  publicAddress?: string | null;
   clients: ClientSummary[];
   realtimeRates: Record<string, ThroughputRate>;
   internet: ThroughputRate;
@@ -391,6 +393,7 @@ function evalCurve(g: EdgeGeometry, s: number) {
 export function ClientTrafficFlowMap({
   topology,
   agentName,
+  publicAddress,
   clients,
   realtimeRates,
   internet,
@@ -462,7 +465,7 @@ export function ClientTrafficFlowMap({
         id: "internet",
         type: "internet",
         name: t("internet"),
-        meta: lt("publicNetwork"),
+        meta: [lt("publicNetwork"), publicAddress].filter(Boolean).join(" · "),
         ...totals,
         x: 0.5,
         y: expanded ? 75 / height : 0.12,
@@ -572,6 +575,7 @@ export function ClientTrafficFlowMap({
     clients,
     height,
     lt,
+    publicAddress,
     realtimeRates,
     segments,
     size.width,

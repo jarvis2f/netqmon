@@ -398,6 +398,13 @@ impl From<rusqlite::Error> for StorageError {
 
 pub type StorageResult<T> = Result<T, StorageError>;
 
+/// Latest recorded gateway WAN address and when it changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GatewayPublicAddressRecord {
+    pub address: String,
+    pub updated_at: u64,
+}
+
 pub trait StorageBackend {
     fn load_setting(&self, key: &str) -> StorageResult<Option<String>>;
     fn save_setting(&mut self, key: &str, value: &str, now_ms: u64) -> StorageResult<()>;
@@ -407,6 +414,27 @@ pub trait StorageBackend {
     ///
     /// Returns an error when backend cannot execute or decode the query.
     fn gateway(&self) -> StorageResult<Option<GatewayRecord>>;
+    /// Records the Gateway public address when it differs from the latest
+    /// stored value, keeping one history row per address change.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the history cannot be read or written.
+    fn record_gateway_public_address(
+        &mut self,
+        gateway_id: &str,
+        address: &str,
+        now_ms: u64,
+    ) -> StorageResult<bool>;
+    /// Returns the latest recorded Gateway public address.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when backend cannot execute or decode the query.
+    fn gateway_public_address(
+        &self,
+        gateway_id: &str,
+    ) -> StorageResult<Option<GatewayPublicAddressRecord>>;
     /// Creates the Gateway if none is enrolled.
     ///
     /// # Errors
@@ -718,6 +746,22 @@ impl Storage {
         StorageBackend::gateway(self)
     }
 
+    pub fn record_gateway_public_address(
+        &mut self,
+        gateway_id: &str,
+        address: &str,
+        now_ms: u64,
+    ) -> StorageResult<bool> {
+        StorageBackend::record_gateway_public_address(self, gateway_id, address, now_ms)
+    }
+
+    pub fn gateway_public_address(
+        &self,
+        gateway_id: &str,
+    ) -> StorageResult<Option<GatewayPublicAddressRecord>> {
+        StorageBackend::gateway_public_address(self, gateway_id)
+    }
+
     pub fn save_gateway(
         &mut self,
         gateway_id: &str,
@@ -937,6 +981,32 @@ impl StorageBackend for Storage {
         match self {
             Self::Sqlite(s) => StorageBackend::gateway(s),
             Self::ClickHouse(c) => StorageBackend::gateway(c),
+        }
+    }
+
+    fn record_gateway_public_address(
+        &mut self,
+        gateway_id: &str,
+        address: &str,
+        now_ms: u64,
+    ) -> StorageResult<bool> {
+        match self {
+            Self::Sqlite(s) => {
+                StorageBackend::record_gateway_public_address(s, gateway_id, address, now_ms)
+            }
+            Self::ClickHouse(c) => {
+                StorageBackend::record_gateway_public_address(c, gateway_id, address, now_ms)
+            }
+        }
+    }
+
+    fn gateway_public_address(
+        &self,
+        gateway_id: &str,
+    ) -> StorageResult<Option<GatewayPublicAddressRecord>> {
+        match self {
+            Self::Sqlite(s) => StorageBackend::gateway_public_address(s, gateway_id),
+            Self::ClickHouse(c) => StorageBackend::gateway_public_address(c, gateway_id),
         }
     }
 

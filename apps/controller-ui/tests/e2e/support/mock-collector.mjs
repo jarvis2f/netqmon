@@ -573,6 +573,8 @@ function gateway(now, scenario) {
     status: offline ? "offline" : "online",
     last_seen: offline ? now - 120_000 : now,
     agent_version: "0.1.0-e2e",
+    public_address: "203.0.113.24",
+    public_address_updated_at: now,
     kernel_version: "6.6.54",
     openwrt_version: "23.05.5",
     offloading_status: hfo ? "enabled" : "disabled",
@@ -940,7 +942,17 @@ function handleInternal(request, response, pathname, params, state) {
       envelope({
         gateway_status: status,
         controller_version: "1.1.0-beta.5",
-        gateway: { id, name, last_seen, offline_after_ms, agent_version },
+        gateway: {
+          id,
+          name,
+          last_seen,
+          offline_after_ms,
+          agent_version,
+          public_address: "203.0.113.24",
+          public_address_updated_at: now,
+          latitude: 31.2304,
+          longitude: 121.4737,
+        },
         topology: realtimeSnapshot(now, scenario).gateway_health.topology,
       }),
     );
@@ -1116,11 +1128,7 @@ function handleInternal(request, response, pathname, params, state) {
         ),
       );
     else if (relation === "domains")
-      json(
-        response,
-        200,
-        maybeTruncated(envelope(domainRows(now)), truncated),
-      );
+      json(response, 200, maybeTruncated(envelope(domainRows(now)), truncated));
     else if (relation === "destinations")
       json(
         response,

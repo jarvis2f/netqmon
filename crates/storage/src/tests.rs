@@ -19,6 +19,105 @@ fn setup() -> SqliteStorage {
 }
 
 #[test]
+fn gateway_public_address_history_records_only_changes() {
+    let mut storage = Storage::Sqlite(setup());
+    assert_eq!(
+        storage.gateway_public_address("gateway-1").unwrap(),
+        None,
+        "no address is recorded before the agent reports one"
+    );
+
+    assert!(
+        storage
+            .record_gateway_public_address("gateway-1", "8.8.8.8", NOW)
+            .unwrap()
+    );
+    assert!(
+        !storage
+            .record_gateway_public_address("gateway-1", "8.8.8.8", NOW + 1_000)
+            .unwrap(),
+        "an unchanged address must not append a history row"
+    );
+    assert!(
+        storage
+            .record_gateway_public_address("gateway-1", "1.1.1.1", NOW + 2_000)
+            .unwrap()
+    );
+    assert!(
+        storage
+            .record_gateway_public_address("gateway-1", "8.8.8.8", NOW + 3_000)
+            .unwrap(),
+        "returning to an earlier address is a change"
+    );
+    assert_eq!(
+        storage
+            .gateway_public_address("gateway-1")
+            .unwrap()
+            .map(|record| record.address),
+        Some("8.8.8.8".to_owned())
+    );
+
+    let rows: Vec<(i64, String, i64)> = storage
+        .connection()
+        .prepare(
+            "SELECT seq, address, updated_at FROM gateway_public_addresses
+             WHERE gateway_id = 'gateway-1' ORDER BY seq",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (1, "8.8.8.8".to_owned(), i64::try_from(NOW).unwrap()),
+            (2, "1.1.1.1".to_owned(), i64::try_from(NOW + 2_000).unwrap()),
+            (3, "8.8.8.8".to_owned(), i64::try_from(NOW + 3_000).unwrap()),
+        ]
+    );
+
+    // A wall-clock step backwards must not hide the newest change: seq orders
+    // the history independently of updated_at.
+    assert!(
+        storage
+            .record_gateway_public_address("gateway-1", "9.9.9.9", NOW - 60_000)
+            .unwrap()
+    );
+    assert_eq!(
+        storage
+            .gateway_public_address("gateway-1")
+            .unwrap()
+            .map(|record| (record.address, record.updated_at)),
+        Some(("9.9.9.9".to_owned(), NOW - 60_000))
+    );
+
+    // Rapid address flapping stays bounded while keeping the newest row.
+    for index in 0..300_u64 {
+        let address = if index % 2 == 0 { "8.8.8.8" } else { "1.1.1.1" };
+        storage
+            .record_gateway_public_address("gateway-1", address, NOW + 10_000 + index)
+            .unwrap();
+    }
+    let retained: i64 = storage
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM gateway_public_addresses WHERE gateway_id = 'gateway-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(retained, 256);
+    assert_eq!(
+        storage
+            .gateway_public_address("gateway-1")
+            .unwrap()
+            .map(|record| record.address),
+        Some("1.1.1.1".to_owned())
+    );
+}
+
+#[test]
 fn generic_settings_and_retention_round_trip() {
     let mut backend = SqliteStorage::open_control_plane_in_memory().unwrap();
     let mut storage = Storage::Sqlite(SqliteStorage::open_control_plane_in_memory().unwrap());
@@ -121,12 +220,13 @@ fn empty_control_plane_migrates_and_configures_pragmas() {
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN (
                 'control_plane_schema_migrations', 'sites', 'gateways', 'users',
                 'auth_sessions', 'devices', 'device_addresses', 'device_evidence',
-                'dns_observations', 'ingest_batches', 'settings', 'self_host_endpoint_evidence')",
+                'dns_observations', 'ingest_batches', 'settings',
+                'self_host_endpoint_evidence', 'gateway_public_addresses')",
             [],
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(count, 12);
+    assert_eq!(count, 13);
     let legacy_tables: i64 = storage
         .connection()
         .query_row(
@@ -177,7 +277,7 @@ fn control_plane_migration_and_gateway_survive_reopen() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(migrations, 1);
+    assert_eq!(migrations, 2);
 }
 
 #[test]

@@ -37,6 +37,8 @@ mod policy;
 #[cfg(any(target_os = "linux", test, target_family = "unix"))]
 mod probe;
 #[cfg(any(target_os = "linux", test, target_family = "unix"))]
+mod public_ip;
+#[cfg(any(target_os = "linux", test, target_family = "unix"))]
 mod sample;
 #[cfg(any(target_os = "linux", test, target_family = "unix"))]
 mod telemetry;

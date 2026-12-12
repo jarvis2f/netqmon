@@ -2,7 +2,12 @@ use super::*;
 
 const CONTROL_PLANE_INITIAL_MIGRATION: &str =
     include_str!("../../../migrations/sqlite/control_plane/0001_initial.sql");
-const CONTROL_PLANE_MIGRATIONS: [(i64, &str); 1] = [(1, CONTROL_PLANE_INITIAL_MIGRATION)];
+const CONTROL_PLANE_PUBLIC_ADDRESSES_MIGRATION: &str =
+    include_str!("../../../migrations/sqlite/control_plane/0002_gateway_public_addresses.sql");
+const CONTROL_PLANE_MIGRATIONS: [(i64, &str); 2] = [
+    (1, CONTROL_PLANE_INITIAL_MIGRATION),
+    (2, CONTROL_PLANE_PUBLIC_ADDRESSES_MIGRATION),
+];
 
 pub(crate) fn control_plane_migrate(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute_batch(
@@ -907,6 +912,71 @@ impl StorageBackend for SqliteStorage {
     }
     fn gateway(&self) -> StorageResult<Option<GatewayRecord>> {
         Self::gateway(self).map_err(Into::into)
+    }
+
+    fn record_gateway_public_address(
+        &mut self,
+        gateway_id: &str,
+        address: &str,
+        now_ms: u64,
+    ) -> StorageResult<bool> {
+        const MAX_ROWS_PER_GATEWAY: i64 = 256;
+        const RETENTION_MS: i64 = 365 * 24 * 60 * 60 * 1_000;
+        let transaction = self.connection.transaction()?;
+        let latest: Option<(i64, String)> = transaction
+            .query_row(
+                "SELECT seq, address FROM gateway_public_addresses
+                 WHERE gateway_id = ?1 ORDER BY seq DESC LIMIT 1",
+                [gateway_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if latest.as_ref().is_some_and(|(_, latest)| latest == address) {
+            return Ok(false);
+        }
+        let seq = latest.map_or(1, |(seq, _)| seq.saturating_add(1));
+        transaction.execute(
+            "INSERT INTO gateway_public_addresses(gateway_id, seq, address, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![gateway_id, seq, address, to_i64(now_ms)],
+        )?;
+        // Bound both the number of changes and the retained history window
+        // while always preserving the newest row.
+        transaction.execute(
+            "DELETE FROM gateway_public_addresses
+             WHERE gateway_id = ?1 AND seq < ?2
+               AND (seq <= ?3 OR updated_at < ?4)",
+            params![
+                gateway_id,
+                seq,
+                seq - MAX_ROWS_PER_GATEWAY,
+                to_i64(now_ms) - RETENTION_MS,
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    fn gateway_public_address(
+        &self,
+        gateway_id: &str,
+    ) -> StorageResult<Option<GatewayPublicAddressRecord>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT address, updated_at FROM gateway_public_addresses
+                 WHERE gateway_id = ?1 ORDER BY seq DESC LIMIT 1",
+                [gateway_id],
+                |row| {
+                    let updated_at: i64 = row.get(1)?;
+                    Ok(GatewayPublicAddressRecord {
+                        address: row.get(0)?,
+                        updated_at: u64::try_from(updated_at)
+                            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, updated_at))?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     fn save_gateway(

@@ -632,6 +632,7 @@
     "mapTitle": "Network Traffic Destination Map",
     "mapSubtitle": "Traffic flow from gateway to external destinations",
     "sourceGateway": "Source: {name}",
+    "sourceGatewayUnknown": "Source: {name} (location unavailable)",
     "download": "Download",
     "upload": "Upload",
     "total": "Total",
