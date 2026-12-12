@@ -406,6 +406,11 @@ pub(super) struct EvictionOutcome {
     /// Session detail dropped only to honour the hard memory ceiling while the
     /// cold archive keeps failing. Rollups keep the bytes.
     pub(super) detail_dropped: u64,
+    /// Bytes carried by the dropped detail rows.
+    pub(super) dropped_bytes: u64,
+    /// Lifetime span of the dropped rows, for the durable coverage marker.
+    pub(super) dropped_first_ms: i64,
+    pub(super) dropped_last_ms: i64,
 }
 
 impl Projection {
@@ -1175,6 +1180,7 @@ impl Projection {
         doomed: HashSet<FlowSessionKey>,
         archived_to_cold: &HashSet<FlowSessionKey>,
         retention_cutoff: Option<i64>,
+        cold_ready: (i64, i64, i64),
         hard_ceiling: usize,
         mut backup: Option<&mut RetentionProjectionBackup>,
     ) -> EvictionOutcome {
@@ -1182,6 +1188,9 @@ impl Projection {
             app_clients: Vec::new(),
             retained_unarchived: 0,
             detail_dropped: 0,
+            dropped_bytes: 0,
+            dropped_first_ms: i64::MAX,
+            dropped_last_ms: i64::MIN,
         };
         for key in doomed {
             if archived_to_cold.contains(&key) {
@@ -1235,10 +1244,32 @@ impl Projection {
         // sessions resident: memory there is bounded by the hot byte budget and
         // ingest backpressure, not by a session count.
         if outcome.retained_unarchived > 0 && self.sessions.len() > hard_ceiling {
+            let (cool_before, stale_cutoff, retained_from) = cold_ready;
+            let expired = |session: &Session| {
+                retention_cutoff.is_some_and(|cutoff| {
+                    let seen = session.fact.ended_at_ms.map_or_else(
+                        || session.fact.last_seen_at_ms,
+                        |end| end.max(session.fact.last_seen_at_ms),
+                    );
+                    i64::try_from(seen).unwrap_or(i64::MAX) < cutoff
+                })
+            };
+            // Only sessions that are already past the archive boundary may be
+            // dropped as a last resort. Active sessions stay resident; their
+            // memory is bounded by the hot byte budget and ingest backpressure.
             let mut oldest: Vec<(u64, std::net::IpAddr, u16, u16, u64, FlowSessionKey)> = self
                 .sessions
                 .iter()
                 .filter(|(_, session)| session.has_traffic())
+                .filter(|(_, session)| {
+                    expired(session)
+                        || Projection::session_cold_ready(
+                            session,
+                            cool_before,
+                            stale_cutoff,
+                            retained_from,
+                        )
+                })
                 .map(|(key, session)| {
                     (
                         session.fact.last_seen_at_ms,
@@ -1259,6 +1290,13 @@ impl Projection {
                     continue;
                 };
                 outcome.detail_dropped += 1;
+                outcome.dropped_bytes = outcome
+                    .dropped_bytes
+                    .saturating_add(session.fact.upload_bytes + session.fact.download_bytes);
+                let started = i64::try_from(session.fact.key.started_at_ms).unwrap_or(i64::MAX);
+                let last = i64::try_from(session.fact.last_seen_at_ms).unwrap_or(i64::MIN);
+                outcome.dropped_first_ms = outcome.dropped_first_ms.min(started);
+                outcome.dropped_last_ms = outcome.dropped_last_ms.max(last);
                 self.summaries.on_removed_non_cold_session(
                     ingest,
                     &self.sessions,

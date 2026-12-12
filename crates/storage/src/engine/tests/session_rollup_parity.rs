@@ -430,6 +430,22 @@ fn open_download(at: u64, bytes: u64, packets: u64) -> FlowDelta {
     delta
 }
 
+fn session_page_sum(backend: &TrafficEngine, from: u64, to: u64) -> u64 {
+    let query = crate::query::QueryEngine::new(crate::query::QueryLimits::default()).unwrap();
+    backend
+        .session_page(
+            &query.session_scan_budget(),
+            Some((from, to)),
+            None,
+            false,
+            10_000,
+        )
+        .unwrap()
+        .iter()
+        .map(|record| record.fact.upload_bytes + record.fact.download_bytes)
+        .sum()
+}
+
 fn session_page_rows(backend: &TrafficEngine, from: u64, to: u64) -> Vec<u64> {
     let query = crate::query::QueryEngine::new(crate::query::QueryLimits::default()).unwrap();
     backend
@@ -538,7 +554,7 @@ fn late_delta_after_archive_recalls_and_conserves_bytes() {
         )
         .unwrap();
     backend
-        .maintain_retention(at + 33 * 60_000, POLICY, 0)
+        .maintain_retention(at + 41 * 60_000, POLICY, 0)
         .unwrap();
 
     assert_eq!(
@@ -623,11 +639,18 @@ fn degraded_ceiling_drops_oldest_detail_when_archive_is_unavailable() {
         .copied()
         .collect();
     let projection = backend.projection.as_mut().unwrap();
+    // Only the first session is past the open-session archive boundary.
+    let cutoffs = (
+        i64::try_from(at + 2_000).unwrap(),
+        i64::try_from(at + 2_000).unwrap(),
+        0,
+    );
     let outcome = projection.evict_sessions(
         &backend.ingest,
         doomed,
         &std::collections::HashSet::new(),
         None,
+        cutoffs,
         1,
         None,
     );
@@ -767,5 +790,180 @@ fn active_sessions_above_max_sessions_are_not_dropped_when_the_archive_is_health
         rollup_totals(&backend, Direction::Download, (at, at + 10 * 60_000)),
         (0, u64::from(count) * 20_000 * 3),
         "no bytes are lost from the rollup"
+    );
+}
+
+#[test]
+fn degraded_ceiling_only_drops_sessions_past_the_archive_boundary() {
+    let (_dir, mut backend) = setup();
+    backend.session_archive = None;
+    let at = NOW;
+    // One archived-boundary session (stale) and one active session.
+    let mut stale = open_download(at, 1_000, 10);
+    stale.client_port = 40_000;
+    stale.last_seen_unix_ms = at + 1_000;
+    let mut active = open_download(at, 1_000, 10);
+    active.client_port = 40_001;
+    active.last_seen_unix_ms = at + 10 * 60_000;
+    backend
+        .append_batch(&batch_with(1, at, vec![stale, active]), &[], at)
+        .unwrap();
+    let doomed: std::collections::HashSet<_> = backend
+        .projection()
+        .unwrap()
+        .sessions
+        .keys()
+        .copied()
+        .collect();
+    // cool_before/stale cutoff are both at+2s: only the stale session qualifies.
+    let cutoffs = (
+        i64::try_from(at + 2_000).unwrap(),
+        i64::try_from(at + 2_000).unwrap(),
+        0,
+    );
+    let projection = backend.projection.as_mut().unwrap();
+    let outcome = projection.evict_sessions(
+        &backend.ingest,
+        doomed,
+        &std::collections::HashSet::new(),
+        None,
+        cutoffs,
+        1,
+        None,
+    );
+    assert_eq!(outcome.retained_unarchived, 2);
+    assert_eq!(outcome.detail_dropped, 1);
+    let remaining: Vec<u16> = backend
+        .projection()
+        .unwrap()
+        .sessions
+        .values()
+        .map(|session| session.fact.key.client_port)
+        .collect();
+    assert_eq!(remaining, vec![40_001], "the active session must survive");
+}
+
+fn spawn_detail_drop(backend: &mut TrafficEngine, at: u64, count: u32) {
+    backend.session_archive = None;
+    let flows: Vec<FlowDelta> = (0..count)
+        .map(|index| {
+            let mut delta = open_download(at, 20_000, 20);
+            delta.client_port = 20_000 + index;
+            delta.remote_ip = vec![198, 51, 100, u8::try_from(index % 200).unwrap()];
+            delta
+        })
+        .collect();
+    backend
+        .append_batch(&batch_with(1, at, flows), &[], at)
+        .unwrap();
+    backend.projection.as_mut().unwrap().max_sessions = 0;
+    backend
+        .maintain_retention(at + 31 * 60_000, POLICY, 0)
+        .unwrap();
+}
+
+#[test]
+fn detail_loss_marker_survives_restart_and_reports_partial_history() {
+    let (dir, mut backend) = setup();
+    let at = NOW;
+    spawn_detail_drop(&mut backend, at, 1_500);
+    let health = backend.session_storage_health();
+    assert!(health.detail_loss.known);
+    assert_eq!(health.detail_loss.rows, 476);
+    assert!(health.detail_loss.bytes > 0);
+    drop(backend);
+
+    let backend = TrafficEngine::open(dir.path()).unwrap();
+    let health = backend.session_storage_health();
+    assert!(health.detail_loss.known, "the marker survives a restart");
+    assert_eq!(health.detail_loss.rows, 476);
+    assert!(health.detail_loss.last_ms.unwrap() >= health.detail_loss.first_ms.unwrap());
+}
+
+#[test]
+fn detail_loss_marker_clears_after_the_range_leaves_retention() {
+    let (_dir, mut backend) = setup();
+    let at = NOW;
+    spawn_detail_drop(&mut backend, at, 1_500);
+    assert!(backend.session_storage_health().detail_loss.rows > 0);
+
+    backend.maintain_retention(at + 2 * DAY, POLICY, 1).unwrap();
+    let health = backend.session_storage_health();
+    assert_eq!(
+        health.detail_loss.rows, 0,
+        "expired range clears the warning"
+    );
+    assert!(health.detail_loss.known);
+    assert!(health.detail_loss.since_ms.unwrap() > 0);
+}
+
+#[test]
+fn detail_loss_is_unconfirmed_until_a_marker_exists() {
+    let (_dir, mut backend) = setup();
+    assert!(!backend.session_storage_health().detail_loss.known);
+    backend.maintain_retention(NOW, POLICY, 0).unwrap();
+    let health = backend.session_storage_health();
+    assert!(health.detail_loss.known);
+    assert_eq!(health.detail_loss.rows, 0);
+    assert!(health.detail_loss.since_ms.is_some());
+}
+
+#[test]
+fn sustained_archive_unavailable_keeps_detail_and_recovers_after_restart() {
+    let (dir, mut backend) = setup();
+    backend.set_test_hot_session_evict_enabled(true);
+    let at = NOW;
+    backend.session_archive = None;
+    // Continuous ingest while the archive cannot persist.
+    for round in 0..3u64 {
+        let ts = at + round * 60_000;
+        let flows: Vec<FlowDelta> = (0..200u32)
+            .map(|index| {
+                let mut delta = open_download(ts, 10_000, 10);
+                delta.client_port = 20_000 + u32::try_from(round).unwrap() * 1_000 + index;
+                delta.remote_ip = vec![198, 51, 100, u8::try_from(index % 200).unwrap()];
+                delta.last_seen_unix_ms = ts + 1_000;
+                delta
+            })
+            .collect();
+        backend
+            .append_batch(&batch_with(round + 1, ts, flows), &[], ts)
+            .unwrap();
+        backend.maintain_retention(ts, POLICY, 0).unwrap();
+    }
+    // Make every session stale and force eviction pressure; nothing can be archived.
+    backend.projection.as_mut().unwrap().max_sessions = 0;
+    backend
+        .maintain_retention(at + 40 * 60_000, POLICY, 0)
+        .unwrap();
+    assert_eq!(
+        backend.projection().unwrap().sessions.len(),
+        600,
+        "no session detail is dropped while the archive is unavailable"
+    );
+    let health = backend.session_storage_health();
+    assert_eq!(health.retained_unarchived, 600);
+    assert_eq!(health.detail_dropped, 0);
+    assert_eq!(
+        rollup_totals(&backend, Direction::Download, (at, at + 41 * 60_000)),
+        (0, 6_000_000)
+    );
+    assert_eq!(session_page_sum(&backend, at, at + 41 * 60_000), 6_000_000);
+    drop(backend);
+
+    // Recovery: the archive is available again after a restart.
+    let mut backend = TrafficEngine::open(dir.path()).unwrap();
+    backend
+        .maintain_retention(at + 41 * 60_000, POLICY, 0)
+        .unwrap();
+    assert_eq!(cold_row_count(&backend), 600);
+    assert!(backend.projection().unwrap().sessions.is_empty());
+    let health = backend.session_storage_health();
+    assert_eq!(health.retained_unarchived, 0);
+    assert_eq!(health.detail_loss.rows, 0);
+    assert_eq!(
+        session_page_sum(&backend, at, at + 42 * 60_000),
+        6_000_000,
+        "recovered detail matches the rollup byte for byte"
     );
 }

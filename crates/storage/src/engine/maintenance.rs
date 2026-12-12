@@ -63,7 +63,18 @@ impl TrafficEngine {
             flow_sessions_days,
         ];
         let continuing = self.retention_continuation_policy == Some(policy_days);
+        let started = Instant::now();
         let result = self.maintain_retention_inner(now_ms, policy, flow_sessions_days, continuing);
+        self.session_health.last_tick_duration_ms =
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match &result {
+            Ok(()) => self.session_health.last_error = None,
+            Err(error) => {
+                self.session_health.maintenance_failures =
+                    self.session_health.maintenance_failures.saturating_add(1);
+                self.session_health.last_error = Some(error.error.to_string());
+            }
+        }
         self.last_retention_post_commit_failure = result
             .as_ref()
             .is_err_and(|error| error.stage == RetentionCommitStage::PostCommit);
@@ -227,9 +238,14 @@ impl TrafficEngine {
                 doomed,
                 &archived_set,
                 retention_cutoff,
+                (cool_before, stale_cutoff, post_session_retained_from_ms),
                 hard_ceiling,
                 backup.as_mut(),
             );
+            let clear_before = retention_cutoff.map_or(post_session_retained_from_ms, |cutoff| {
+                cutoff.max(post_session_retained_from_ms)
+            });
+            self.record_session_storage_health(&outcome, clear_before, now_ms);
             if outcome.retained_unarchived > 0 {
                 tracing::warn!(
                     target: "netqmon::maintenance",
