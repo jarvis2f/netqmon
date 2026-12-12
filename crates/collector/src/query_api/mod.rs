@@ -57,6 +57,7 @@ pub(crate) fn effective_application_id<'a>(
 
 mod execution;
 mod geo_accumulator;
+mod geo_cache;
 pub(crate) mod store;
 
 mod flows;
@@ -71,6 +72,11 @@ pub(crate) fn router() -> Router<CollectorState> {
         .route("/internal/overview/status", get(overview_status))
         .route("/internal/traffic", get(traffic))
         .route("/internal/clients", get(clients))
+        .route(
+            "/internal/clients/{id}/associations/v2",
+            get(client_associations_v2),
+        )
+        .route("/internal/clients/{id}/flows/v2", get(client_flows_v2))
         .route(
             "/internal/clients/{id}",
             get(client_detail).put(update_client_info),
@@ -1130,6 +1136,213 @@ async fn client_related(
     storage_error(TRAFFIC_BACKEND_UNAVAILABLE)
 }
 
+#[allow(clippy::too_many_lines)]
+async fn client_associations_v2(
+    State(state): State<CollectorState>,
+    Path(id): Path<String>,
+    query: Result<Query<RelatedQuery>, QueryRejection>,
+) -> Response {
+    let Ok(id) = id.parse::<i64>() else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client_id",
+            "client id must be an integer",
+        );
+    };
+    if id <= 0 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client_id",
+            "client id must be positive",
+        );
+    }
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(error) => {
+            return api_error(StatusCode::BAD_REQUEST, "invalid_query", &error.body_text());
+        }
+    };
+    let page = match Page::parse(Ok(Query(PageQuery {
+        limit: query.limit,
+        offset: query.offset,
+    }))) {
+        Ok(page) => page,
+        Err(response) => return *response,
+    };
+    let to = query.to.unwrap_or_else(now_ms);
+    let from = query.from.unwrap_or_else(|| to.saturating_sub(DAY_MS));
+    if from >= to {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_time_range",
+            "from must be less than to",
+        );
+    }
+    let scope = match traffic_scope(query.scope.as_deref().unwrap_or("internet")) {
+        Ok(value) => value,
+        Err(message) => return api_error(StatusCode::BAD_REQUEST, "invalid_scope", message),
+    };
+    let (identity, classifier, geo_provider) = {
+        let inner = state.query();
+        let identity = match store::device_identity(inner.storage.connection(), id) {
+            Ok(identity) => identity,
+            Err(error) => return store::respond(Err(error)),
+        };
+        (
+            identity,
+            inner.classifier.clone(),
+            std::sync::Arc::clone(&inner.geo_provider),
+        )
+    };
+    if let Some(traffic_queries) = &state.traffic_queries {
+        return store::serve(traffic_queries, |queries| {
+            store::respond(
+                queries
+                    .client_associations_v2(
+                        &classifier,
+                        geo_provider.as_ref(),
+                        identity.as_ref(),
+                        page,
+                        (from, to),
+                        scope,
+                    )
+                    .map(api_ok),
+            )
+        });
+    }
+    let inner = state.query();
+    if let Some(clickhouse) = inner.storage.clickhouse_storage() {
+        let mut combined = serde_json::Map::new();
+        for relation in ["applications", "domains", "destinations"] {
+            let value = match clickhouse.query_client_related(
+                id,
+                relation,
+                from,
+                to,
+                scope,
+                page.limit,
+                page.offset,
+            ) {
+                Ok(value) => enrich_clickhouse_client_relation(relation, value, &inner.classifier),
+                Err(error) => return storage_error(error),
+            };
+            combined.insert(relation.to_owned(), value);
+        }
+        return api_ok(clickhouse_associations_v2_payload(&combined, from, to));
+    }
+    storage_error(TRAFFIC_BACKEND_UNAVAILABLE)
+}
+
+async fn client_flows_v2(
+    State(state): State<CollectorState>,
+    Path(id): Path<String>,
+    query: Result<Query<RelatedQuery>, QueryRejection>,
+) -> Response {
+    let Ok(id) = id.parse::<i64>() else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client_id",
+            "client id must be an integer",
+        );
+    };
+    if id <= 0 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client_id",
+            "client id must be positive",
+        );
+    }
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(error) => {
+            return api_error(StatusCode::BAD_REQUEST, "invalid_query", &error.body_text());
+        }
+    };
+    let page = match Page::parse(Ok(Query(PageQuery {
+        limit: query.limit,
+        offset: query.offset,
+    }))) {
+        Ok(page) => page,
+        Err(response) => return *response,
+    };
+    let to = query.to.unwrap_or_else(now_ms);
+    let from = query.from.unwrap_or_else(|| to.saturating_sub(DAY_MS));
+    if from >= to {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_time_range",
+            "from must be less than to",
+        );
+    }
+    let scope = match traffic_scope(query.scope.as_deref().unwrap_or("internet")) {
+        Ok(value) => value,
+        Err(message) => return api_error(StatusCode::BAD_REQUEST, "invalid_scope", message),
+    };
+    let (identity, classifier) = {
+        let inner = state.query();
+        let identity = match store::device_identity(inner.storage.connection(), id) {
+            Ok(identity) => identity,
+            Err(error) => return store::respond(Err(error)),
+        };
+        (identity, inner.classifier.clone())
+    };
+    if let Some(traffic_queries) = &state.traffic_queries {
+        return store::serve(traffic_queries, |queries| {
+            store::respond(
+                queries
+                    .client_flows_v2(&classifier, identity.as_ref(), page, (from, to), scope)
+                    .map(api_ok),
+            )
+        });
+    }
+    let inner = state.query();
+    if let Some(clickhouse) = inner.storage.clickhouse_storage() {
+        return match clickhouse.query_client_related(
+            id,
+            "flows",
+            from,
+            to,
+            scope,
+            page.limit,
+            page.offset,
+        ) {
+            Ok(value) => api_ok(clickhouse_flows_v2_payload(value, from, to)),
+            Err(error) => storage_error(error),
+        };
+    }
+    storage_error(TRAFFIC_BACKEND_UNAVAILABLE)
+}
+
+fn clickhouse_flows_v2_payload(value: Value, from: u64, to: u64) -> Value {
+    json!({
+        "items": value.as_array().cloned().unwrap_or_default(),
+        "coverage": {
+            "basis": "session_lifetime",
+            "requested": {"from": from, "to": to},
+            "effective": {"from": from, "to": to},
+            "retained_from": 0,
+            "retention_clipped": false,
+            "confirmed_from": null,
+            "history_unconfirmed": true,
+            "complete": false,
+            "scan_partial": false,
+            "page_truncated": false,
+            "rows_decoded": 0,
+            "rows_matched": 0,
+            "parts_skipped": 0,
+            "detail_loss": {
+                "known": false,
+                "rows": 0,
+                "bytes": 0,
+                "first_ms": null,
+                "last_ms": null,
+                "since_ms": null,
+                "overlaps_window": false,
+            },
+        },
+    })
+}
+
 fn enrich_clickhouse_client_relation(
     relation: &str,
     mut value: Value,
@@ -1162,6 +1375,145 @@ fn enrich_clickhouse_client_relation(
         }
     }
     value
+}
+
+fn clickhouse_association_bucket(items: &[Value]) -> Value {
+    let mut upload = 0_u64;
+    let mut download = 0_u64;
+    let mut packets = 0_u64;
+    let mut flows = 0_u64;
+    let mut first_seen: Option<u64> = None;
+    let mut last_seen: Option<u64> = None;
+    for item in items {
+        let number = |key: &str| item[key].as_u64().unwrap_or(0);
+        upload = upload.saturating_add(number("upload_bytes"));
+        download = download.saturating_add(number("download_bytes"));
+        packets = packets.saturating_add(number("packets"));
+        flows = flows.saturating_add(number("flow_count"));
+        if let Some(value) = item["first_seen"].as_u64() {
+            first_seen = Some(first_seen.map_or(value, |current| current.min(value)));
+        }
+        if let Some(value) = item["last_seen"].as_u64() {
+            last_seen = Some(last_seen.map_or(value, |current| current.max(value)));
+        }
+    }
+    json!({
+        "upload_bytes": upload,
+        "download_bytes": download,
+        "packets": packets,
+        "flow_count": flows,
+        "first_seen": first_seen,
+        "last_seen": last_seen,
+    })
+}
+
+fn clickhouse_association_group(
+    value: &Value,
+    partial: bool,
+    basis: &str,
+    coverage_ref: &str,
+) -> Value {
+    let items = value.as_array().cloned().unwrap_or_default();
+    let total = clickhouse_association_bucket(&items);
+    let empty = clickhouse_association_bucket(&[]);
+    json!({
+        "items": items,
+        "unattributed": {"unknown": empty, "other": empty},
+        "partial": partial,
+        "truncated": false,
+        "total": total,
+        "total_items": items.len(),
+        "basis": basis,
+        "coverage_ref": coverage_ref,
+    })
+}
+
+/// Wrap the ClickHouse relation arrays in the versioned aggregate shape.
+/// ClickHouse has no durable session detail marker, so the session side stays
+/// explicitly unconfirmed instead of being reported as complete.
+fn clickhouse_associations_v2_payload(
+    combined: &serde_json::Map<String, Value>,
+    from: u64,
+    to: u64,
+) -> Value {
+    let group = |key: &str| {
+        combined.get(key).map_or_else(
+            || {
+                clickhouse_association_group(
+                    &Value::Array(Vec::new()),
+                    false,
+                    "rollup_window",
+                    "coverage.rollup",
+                )
+            },
+            |value| clickhouse_association_group(value, false, "rollup_window", "coverage.rollup"),
+        )
+    };
+    let applications = group("applications");
+    let domains = group("domains");
+    let destinations = group("destinations");
+    let totals = combined
+        .get("applications")
+        .and_then(Value::as_array)
+        .map_or_else(
+            || clickhouse_association_bucket(&[]),
+            |items| clickhouse_association_bucket(items),
+        );
+    let session_coverage = json!({
+        "basis": "session_lifetime",
+        "requested": {"from": from, "to": to},
+        "effective": {"from": from, "to": to},
+        "retained_from": 0,
+        "retention_clipped": false,
+        "confirmed_from": null,
+        "history_unconfirmed": true,
+        "complete": false,
+        "scan_partial": false,
+        "page_truncated": false,
+        "rows_decoded": 0,
+        "rows_matched": 0,
+        "parts_skipped": 0,
+        "detail_loss": {
+            "known": false,
+            "rows": 0,
+            "bytes": 0,
+            "first_ms": null,
+            "last_ms": null,
+            "since_ms": null,
+            "overlaps_window": false,
+        },
+    });
+    json!({
+        "contract": "client-associations-v2",
+        "coverage": {
+            "rollup": {
+                "basis": "rollup_window",
+                "requested": {"from": from, "to": to},
+                "effective": {"from": from, "to": to},
+                "complete": false,
+                "precision": null,
+            },
+            "session": session_coverage,
+        },
+        "applications": applications,
+        "domains": domains,
+        "destinations": destinations,
+        "ports": clickhouse_association_group(
+            &Value::Array(Vec::new()),
+            true,
+            "session_lifetime",
+            "coverage.session",
+        ),
+        "session": {
+            "applications": group("applications"),
+            "domains": group("domains"),
+            "destinations": group("destinations"),
+        },
+        "totals": {
+            "rollup": totals,
+            "session": clickhouse_association_bucket(&[]),
+        },
+    })
 }
 
 async fn applications(
@@ -1666,21 +2018,10 @@ fn build_destination_row(
     domain: Option<String>,
     client_count: i64,
     application_id: Option<String>,
+    geo: netqmon_geo::GeoRecord,
     inner: &crate::QueryContext<'_>,
-    lang: Option<&str>,
 ) -> Value {
     let remote_ip = format_ip(address);
-    let geo = remote_ip
-        .parse::<IpAddr>()
-        .ok()
-        .and_then(|ip| match inner.geo_provider.lookup_with_lang(ip, lang) {
-            Ok(record) => record,
-            Err(error) => {
-                tracing::warn!(%ip, %error, "Geo lookup failed");
-                None
-            }
-        })
-        .unwrap_or_default();
     let application_metadata = application_id
         .as_deref()
         .filter(|id| !id.is_empty() && *id != "unknown")

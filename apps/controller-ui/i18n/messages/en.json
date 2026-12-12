@@ -598,7 +598,8 @@
         "applications": "Applications",
         "domains": "Domains",
         "destinations": "Destinations",
-        "flows": "Flows"
+        "flows": "Flows",
+        "ports": "Ports"
       },
       "empty": {
         "noApps": "No applications",
@@ -608,7 +609,38 @@
         "noDestinations": "No destinations",
         "noDestinationsDesc": "No remote endpoints were recorded for this client.",
         "noFlows": "No flows",
-        "noFlowsDesc": "No persisted flows are associated with this client."
+        "noFlowsDesc": "No persisted flows are associated with this client.",
+        "noPorts": "No destination ports",
+        "noPortsDesc": "No remote ports are available for this client in the selected window."
+      },
+      "coverage": {
+        "title": "Session coverage",
+        "retention": "Session detail covers {effectiveFrom} – {effectiveTo}, not the requested {requestedFrom} – {requestedTo}.",
+        "unconfirmed": "Detail completeness is unconfirmed because the durable marker is missing or unreadable.",
+        "detailLoss": "{rows} rows ({bytes}) of session detail were dropped; totals may understate this window.",
+        "partial": "The session scan stopped at its query budget; these totals are a lower bound.",
+        "pageTruncated": "Only the first page of groups is shown; remaining bytes are counted as Other.",
+        "historyUnconfirmed": "Detail completeness is unconfirmed before {from}.",
+        "rollupTitle": "Window traffic coverage",
+        "rollupIncomplete": "Rollup retention does not cover the whole requested window.",
+        "rollupPrecision": "Totals use {tier} rollup buckets ({bucket}); narrower windows may be more precise."
+      },
+      "unattributed": {
+        "title": "Unattributed",
+        "unknown": "Unknown",
+        "other": "Other",
+        "total": "Total",
+        "partial": "Partial scan",
+        "page": "Page truncated"
+      },
+      "ports": {
+        "port": "Port",
+        "firstSeen": "First seen",
+        "lastSeen": "Last seen"
+      },
+      "basis": {
+        "rollup_window": "Rollup window",
+        "session_lifetime": "Session lifetime"
       }
     }
   },
@@ -1359,7 +1391,11 @@
       "updated": "Updated",
       "actions": "Actions"
     },
-    "actions": { "block": "Block", "allow": "Allow", "limit": "Limit" },
+    "actions": {
+      "block": "Block",
+      "allow": "Allow",
+      "limit": "Limit"
+    },
     "execution": {
       "unsupported": "Unsupported",
       "not_deployed": "Not deployed",

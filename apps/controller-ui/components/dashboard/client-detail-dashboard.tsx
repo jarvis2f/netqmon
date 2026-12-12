@@ -10,6 +10,8 @@ import {
   ArrowLeft,
   ArrowUp,
   Database,
+  ExternalLink,
+  Network,
   Pencil,
 } from "lucide-react";
 import { useTranslations } from "use-intl";
@@ -44,7 +46,9 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
+  cloudflareAsnUrl,
   formatBytes,
+  formatDuration,
   formatIdentifier,
   formatPackets,
   formatTimestamp,
@@ -53,13 +57,20 @@ import {
 import type {
   ApiEnvelope,
   ApplicationSummary,
+  AssociationBucket,
+  ClientAssociationGroup,
+  ClientAssociationsPayload,
+  ClientCoverage,
   ClientSummary,
+  RollupCoverage,
   DestinationSummary,
   DomainSummary,
   FlowSummary,
+  PortSummary,
 } from "@/lib/network-types";
 
-type Tab = "overview" | "applications" | "domains" | "destinations" | "flows";
+type Tab =
+  "overview" | "applications" | "domains" | "destinations" | "ports" | "flows";
 interface Address {
   ip: string;
   ip_version: number;
@@ -104,10 +115,9 @@ interface RealtimeSnapshot {
     Partial<Record<Scope | "unknown", number>>
   >;
 }
-interface AssociationsPayload {
-  applications: ApplicationSummary[];
-  domains: DomainSummary[];
-  destinations: DestinationSummary[];
+interface ClientFlowsPayload {
+  items: FlowSummary[];
+  coverage: ClientCoverage;
 }
 interface CachedTabData<T> {
   key: string;
@@ -163,7 +173,7 @@ export function ClientDetailDashboard({
   const [detailLoading, setDetailLoading] = useState(true);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [associations, setAssociations] =
-    useState<CachedTabData<AssociationsPayload> | null>(null);
+    useState<CachedTabData<ClientAssociationsPayload> | null>(null);
   const [associationsLoading, setAssociationsLoading] = useState(false);
   const [associationsError, setAssociationsError] = useState<string | null>(
     null,
@@ -174,7 +184,9 @@ export function ClientDetailDashboard({
   const [associationsFailedKey, setAssociationsFailedKey] = useState<
     string | null
   >(null);
-  const [flows, setFlows] = useState<CachedTabData<FlowSummary[]> | null>(null);
+  const [flows, setFlows] = useState<CachedTabData<ClientFlowsPayload> | null>(
+    null,
+  );
   const [flowsLoading, setFlowsLoading] = useState(false);
   const [flowsError, setFlowsError] = useState<string | null>(null);
   const [flowsRequestKey, setFlowsRequestKey] = useState<string | null>(null);
@@ -201,6 +213,7 @@ export function ClientDetailDashboard({
     { id: "applications", label: t("detail.tabs.applications") },
     { id: "domains", label: t("detail.tabs.domains") },
     { id: "destinations", label: t("detail.tabs.destinations") },
+    { id: "ports", label: t("detail.tabs.ports") },
     { id: "flows", label: t("detail.tabs.flows") },
   ];
 
@@ -218,7 +231,8 @@ export function ClientDetailDashboard({
   const needsAssociations =
     initialTab === "applications" ||
     initialTab === "domains" ||
-    initialTab === "destinations";
+    initialTab === "destinations" ||
+    initialTab === "ports";
 
   // Client, scope or manual reload changes invalidate the lazily loaded tab
   // data. Reset it during render so a returning tab never shows stale rows.
@@ -306,11 +320,11 @@ export function ClientDetailDashboard({
       setAssociationsError(null);
       try {
         const response = await fetch(
-          `/api/clients/${clientId}/associations?limit=100&scope=${scope}`,
+          `/api/clients/${clientId}/associations/v2?limit=100&scope=${scope}`,
           { cache: "no-store", signal: controller.signal },
         );
         const envelope =
-          (await response.json()) as ApiEnvelope<AssociationsPayload>;
+          (await response.json()) as ApiEnvelope<ClientAssociationsPayload>;
         if (!response.ok)
           throw new Error(
             envelope.error?.message ??
@@ -319,7 +333,9 @@ export function ClientDetailDashboard({
         setAssociations({
           key: queryKey,
           data: envelope.data,
-          truncated: envelope.truncated === true,
+          truncated:
+            envelope.truncated === true ||
+            envelope.data.coverage?.session?.scan_partial === true,
         });
         setAssociationsFailedKey(null);
       } catch (loadError) {
@@ -361,10 +377,11 @@ export function ClientDetailDashboard({
       setFlowsError(null);
       try {
         const response = await fetch(
-          `/api/clients/${clientId}/flows?limit=100&scope=${scope}`,
+          `/api/clients/${clientId}/flows/v2?limit=100&scope=${scope}`,
           { cache: "no-store", signal: controller.signal },
         );
-        const envelope = (await response.json()) as ApiEnvelope<FlowSummary[]>;
+        const envelope =
+          (await response.json()) as ApiEnvelope<ClientFlowsPayload>;
         if (!response.ok)
           throw new Error(
             envelope.error?.message ??
@@ -373,7 +390,9 @@ export function ClientDetailDashboard({
         setFlows({
           key: queryKey,
           data: envelope.data,
-          truncated: envelope.truncated === true,
+          truncated:
+            envelope.truncated === true ||
+            envelope.data.coverage?.scan_partial === true,
         });
         setFlowsFailedKey(null);
       } catch (loadError) {
@@ -521,6 +540,153 @@ export function ClientDetailDashboard({
   const setTab = (tab: Tab) =>
     router.replace(`/clients/${clientId}?tab=${tab}`, { scroll: false });
 
+  const bucketBytes = (bucket: AssociationBucket) =>
+    bucket.upload_bytes + bucket.download_bytes;
+
+  const transportName = (protocol: number) =>
+    protocol === 6 ? "TCP" : protocol === 17 ? "UDP" : `IP ${protocol}`;
+
+  const renderRollupCoverage = (coverage: RollupCoverage) => {
+    const messages: string[] = [];
+    if (!coverage.complete) {
+      messages.push(t("detail.coverage.rollupIncomplete"));
+    }
+    if (coverage.precision) {
+      messages.push(
+        t("detail.coverage.rollupPrecision", {
+          tier: coverage.precision.tier,
+          bucket:
+            coverage.precision.bucket_ms !== null
+              ? formatDuration(coverage.precision.bucket_ms / 1_000)
+              : "—",
+        }),
+      );
+    }
+    if (messages.length === 0) return null;
+    return (
+      <div
+        role="status"
+        data-testid="client-rollup-coverage-notice"
+        className="mb-3 flex items-start gap-2 rounded-md border border-border bg-surface-subtle/40 px-3 py-2 text-xs text-foreground-secondary"
+      >
+        <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-foreground-muted" />
+        <div className="space-y-0.5">
+          <p className="font-medium text-foreground">
+            {t("detail.coverage.rollupTitle")}
+          </p>
+          {messages.map((message) => (
+            <p key={message} className="text-foreground-muted">
+              {message}
+            </p>
+          ))}
+        </div>
+      </div>
+    );
+  };
+
+  const renderSessionCoverage = (coverage: ClientCoverage) => {
+    const messages: string[] = [];
+    if (coverage.retention_clipped) {
+      messages.push(
+        t("detail.coverage.retention", {
+          requestedFrom: formatTimestamp(coverage.requested.from, "table"),
+          requestedTo: formatTimestamp(coverage.requested.to, "table"),
+          effectiveFrom: formatTimestamp(coverage.effective.from, "table"),
+          effectiveTo: formatTimestamp(coverage.effective.to, "table"),
+        }),
+      );
+    }
+    if (coverage.detail_loss.known === false) {
+      messages.push(t("detail.coverage.unconfirmed"));
+    } else {
+      if (coverage.history_unconfirmed && coverage.confirmed_from) {
+        messages.push(
+          t("detail.coverage.historyUnconfirmed", {
+            from: formatTimestamp(coverage.confirmed_from, "table"),
+          }),
+        );
+      }
+      if (coverage.detail_loss.rows > 0) {
+        messages.push(
+          t("detail.coverage.detailLoss", {
+            rows: coverage.detail_loss.rows.toLocaleString(),
+            bytes: formatBytes(coverage.detail_loss.bytes),
+          }),
+        );
+      }
+    }
+    if (coverage.scan_partial) messages.push(t("detail.coverage.partial"));
+    if (coverage.page_truncated)
+      messages.push(t("detail.coverage.pageTruncated"));
+    if (messages.length === 0 && coverage.complete) return null;
+    return (
+      <div
+        role="status"
+        data-testid="client-coverage-notice"
+        className="mb-3 flex items-start gap-2 rounded-md border border-warning/30 bg-warning-soft/50 px-3 py-2 text-xs text-foreground-secondary"
+      >
+        <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warning" />
+        <div className="space-y-0.5">
+          <p className="font-medium text-foreground">
+            {t("detail.coverage.title")}
+          </p>
+          {messages.map((message) => (
+            <p key={message} className="text-foreground-muted">
+              {message}
+            </p>
+          ))}
+        </div>
+      </div>
+    );
+  };
+
+  const renderAssociationFootprint = (
+    group: ClientAssociationGroup<unknown>,
+    testId: string,
+  ) => {
+    const unknown = group.unattributed.unknown;
+    const other = group.unattributed.other;
+    return (
+      <div
+        data-testid={`client-unattributed-${testId}`}
+        className="mb-3 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-md border border-border bg-surface-subtle/40 px-3 py-2 text-[10px] text-foreground-muted"
+      >
+        <span className="font-semibold uppercase tracking-wider">
+          {t("detail.unattributed.title")}
+        </span>
+        <span>{t(`detail.basis.${group.basis}`)}</span>
+        <span>
+          {t("detail.unattributed.unknown")}:{" "}
+          <span className="font-mono text-foreground">
+            {formatBytes(bucketBytes(unknown))}
+          </span>
+          {unknown.flow_count > 0 ? ` · ${unknown.flow_count} flows` : ""}
+        </span>
+        <span>
+          {t("detail.unattributed.other")}:{" "}
+          <span className="font-mono text-foreground">
+            {formatBytes(bucketBytes(other))}
+          </span>
+          {other.flow_count > 0 ? ` · ${other.flow_count} flows` : ""}
+        </span>
+        <span>
+          {t("detail.unattributed.total")}:{" "}
+          <span className="font-mono text-foreground">
+            {formatBytes(bucketBytes(group.total))}
+          </span>
+        </span>
+        {group.partial && (
+          <span className="text-warning">
+            {t("detail.unattributed.partial")}
+          </span>
+        )}
+        {group.truncated && (
+          <span className="text-warning">{t("detail.unattributed.page")}</span>
+        )}
+      </div>
+    );
+  };
+
   const applicationColumns: ColumnDef<ApplicationSummary>[] = [
     {
       id: "application",
@@ -605,6 +771,33 @@ export function ClientDetailDashboard({
       ),
     },
     {
+      id: "asn",
+      header: "ASN / ISP",
+      cell: (row) =>
+        row.asn || row.isp ? (
+          <div className="min-w-0">
+            {row.asn ? (
+              <a
+                href={cloudflareAsnUrl(row.asn)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="group inline-flex items-center gap-1 font-mono text-xs text-foreground hover:text-accent hover:underline"
+              >
+                <span>AS{row.asn}</span>
+                <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
+              </a>
+            ) : null}
+            {row.isp && (
+              <div className="truncate text-[10px] text-foreground-muted">
+                {row.isp}
+              </div>
+            )}
+          </div>
+        ) : (
+          <span className="text-foreground-muted">—</span>
+        ),
+    },
+    {
       id: "download",
       header: t("columns.download"),
       align: "right",
@@ -627,6 +820,52 @@ export function ClientDetailDashboard({
       header: t("columns.lastSeen"),
       align: "right",
       cell: (row) => formatTimestamp(row.last_seen, "relative"),
+    },
+  ];
+  const portColumns: ColumnDef<PortSummary>[] = [
+    {
+      id: "port",
+      header: t("detail.ports.port"),
+      cell: (row) => (
+        <div className="flex items-center gap-2 font-mono text-xs">
+          <Network className="size-3 text-foreground-muted" />
+          <span>
+            {transportName(row.protocol)} · {row.port}
+          </span>
+        </div>
+      ),
+    },
+    {
+      id: "first_seen",
+      header: t("detail.ports.firstSeen"),
+      align: "right",
+      cell: (row) =>
+        row.first_seen ? formatTimestamp(row.first_seen, "relative") : "—",
+    },
+    {
+      id: "last_seen",
+      header: t("detail.ports.lastSeen"),
+      align: "right",
+      cell: (row) =>
+        row.last_seen ? formatTimestamp(row.last_seen, "relative") : "—",
+    },
+    {
+      id: "download",
+      header: t("columns.download"),
+      align: "right",
+      cell: (row) => formatBytes(row.download_bytes),
+    },
+    {
+      id: "upload",
+      header: t("columns.upload"),
+      align: "right",
+      cell: (row) => formatBytes(row.upload_bytes),
+    },
+    {
+      id: "flows",
+      header: t("columns.flows"),
+      align: "right",
+      cell: (row) => formatPackets(row.flow_count),
     },
   ];
   const flowColumns: ColumnDef<FlowSummary>[] = [
@@ -715,10 +954,11 @@ export function ClientDetailDashboard({
       if (flowsError) return tabErrorState(flowsError, retryFlows);
       return (
         <>
+          {flowsReady && flows && renderSessionCoverage(flows.data.coverage)}
           {truncationNotice(flowsReady && Boolean(flows?.truncated))}
           <DataTable
             columns={flowColumns}
-            data={flowsReady && flows ? flows.data : []}
+            data={flowsReady && flows ? flows.data.items : []}
             keyExtractor={(row) => row.id}
             loading={detailLoading || tabLoading}
             onRowClick={setSelectedFlow}
@@ -740,15 +980,18 @@ export function ClientDetailDashboard({
     const payload =
       associationsReady && associations ? associations.data : null;
     const notice = truncationNotice(
-      associationsReady && Boolean(associations?.truncated),
+      associationsReady &&
+        Boolean(associations?.truncated) &&
+        !payload?.coverage.session.scan_partial,
     );
     if (initialTab === "applications")
       return (
         <>
+          {payload && renderRollupCoverage(payload.coverage.rollup)}
           {notice}
           <DataTable
             columns={applicationColumns}
-            data={payload?.applications ?? []}
+            data={payload?.applications.items ?? []}
             keyExtractor={(row) => row.application_id}
             loading={detailLoading || tabLoading}
             onRowClick={(row) =>
@@ -764,15 +1007,18 @@ export function ClientDetailDashboard({
               />
             }
           />
+          {payload &&
+            renderAssociationFootprint(payload.applications, "applications")}
         </>
       );
     if (initialTab === "domains")
       return (
         <>
+          {payload && renderRollupCoverage(payload.coverage.rollup)}
           {notice}
           <DataTable
             columns={domainColumns}
-            data={payload?.domains ?? []}
+            data={payload?.domains.items ?? []}
             keyExtractor={(row) => row.domain}
             loading={detailLoading || tabLoading}
             emptyState={
@@ -783,14 +1029,56 @@ export function ClientDetailDashboard({
               />
             }
           />
+          {payload && renderAssociationFootprint(payload.domains, "domains")}
+        </>
+      );
+    if (initialTab === "ports")
+      return (
+        <>
+          {payload && renderSessionCoverage(payload.coverage.session)}
+          {notice}
+          <DataTable
+            columns={portColumns}
+            data={payload?.ports.items ?? []}
+            keyExtractor={(row) => `${row.protocol}:${row.port}`}
+            loading={detailLoading || tabLoading}
+            onRowClick={(row) => {
+              const params = new URLSearchParams();
+              params.set("client", client?.mac ?? "");
+              params.set("port", String(row.port));
+              params.set("protocol", String(row.protocol));
+              if (scope !== "all") params.set("scope", scope);
+              const requested = payload?.coverage.session.requested;
+              if (requested) {
+                params.set("range", "custom");
+                params.set("from", new Date(requested.from).toISOString());
+                params.set("to", new Date(requested.to).toISOString());
+              }
+              router.push(`/flows?${params.toString()}`);
+            }}
+            emptyState={
+              <EmptyState
+                title={t("detail.empty.noPorts")}
+                description={t("detail.empty.noPortsDesc")}
+                className="border-0 bg-transparent"
+              />
+            }
+          />
+          {payload && renderAssociationFootprint(payload.ports, "ports")}
         </>
       );
     return (
       <>
+        {payload && (
+          <>
+            {renderRollupCoverage(payload.coverage.rollup)}
+            {renderSessionCoverage(payload.coverage.session)}
+          </>
+        )}
         {notice}
         <DataTable
           columns={destinationColumns}
-          data={payload?.destinations ?? []}
+          data={payload?.destinations.items ?? []}
           keyExtractor={(row) => row.remote_ip}
           loading={detailLoading || tabLoading}
           emptyState={
@@ -801,6 +1089,8 @@ export function ClientDetailDashboard({
             />
           }
         />
+        {payload &&
+          renderAssociationFootprint(payload.destinations, "destinations")}
       </>
     );
   };

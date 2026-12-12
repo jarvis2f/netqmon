@@ -9,7 +9,7 @@ export interface ApplicationSummary {
   download_bytes: number;
   packets: number;
   flow_count: number;
-  last_seen: number;
+  last_seen: number | null;
   client_count: number;
   confidence?: number;
   classifier_reason?: string;
@@ -76,7 +76,7 @@ export interface DomainSummary {
   download_bytes: number;
   packets: number;
   flow_count: number;
-  last_seen: number;
+  last_seen: number | null;
 }
 
 export interface DestinationSummary {
@@ -90,14 +90,136 @@ export interface DestinationSummary {
   latitude: number | null;
   longitude: number | null;
   asn: number | null;
-  organization: string | null;
+  /** Geo/ASN organization kept for the existing destination views. */
+  organization?: string | null;
+  /** ISP from the same MMDB record, separate from application organizations. */
+  isp?: string | null;
   upload_bytes: number;
   download_bytes: number;
   packets: number;
   flow_count: number;
   client_count: number;
-  last_seen: number;
+  first_seen?: number | null;
+  last_seen: number | null;
   application_name?: string | null;
+}
+
+/** Bytes that are intentionally not represented by a named row. */
+export interface AssociationBucket {
+  upload_bytes: number;
+  download_bytes: number;
+  packets: number;
+  flow_count: number;
+  first_seen: number | null;
+  last_seen: number | null;
+}
+
+export type AssociationBasis = "rollup_window" | "session_lifetime";
+
+export interface ClientAssociationGroup<T> {
+  items: T[];
+  unattributed: {
+    /** Rows without a usable identity, e.g. sessions without a domain. */
+    unknown: AssociationBucket;
+    /** Rows outside the returned page; their bytes remain in `total`. */
+    other: AssociationBucket;
+  };
+  /** The session scan stopped at its deadline; totals are a lower bound. */
+  partial: boolean;
+  /** More group rows exist than this page returned. */
+  truncated: boolean;
+  total: AssociationBucket;
+  total_items: number;
+  /** Whether `total` is a rollup window aggregate or session-lifetime bytes. */
+  basis: AssociationBasis;
+  /** Coverage object this group should be read with. */
+  coverage_ref: "coverage.rollup" | "coverage.session";
+  /** Destination labels come from session rows even when totals are rollups. */
+  labels_basis?: "session_lifetime";
+  labels_coverage_ref?: "coverage.session";
+}
+
+export interface ClientDetailLoss {
+  known: boolean;
+  rows: number;
+  bytes: number;
+  first_ms: number | null;
+  last_ms: number | null;
+  since_ms: number | null;
+  overlaps_window: boolean;
+}
+
+export interface RollupCoverage {
+  basis: "rollup_window";
+  requested: { from: number; to: number };
+  effective: { from: number; to: number };
+  /** True when the available rollup tiers cover the requested window. */
+  complete: boolean;
+  precision: {
+    tier: string;
+    bucket_ms: number | null;
+    effective_from: number | null;
+    effective_to: number | null;
+    slices: Array<{
+      tier: string;
+      bucket_ms: number | null;
+      from: number;
+      to: number | null;
+    }>;
+  } | null;
+}
+
+export interface ClientCoverage {
+  basis: "session_lifetime";
+  requested: { from: number; to: number };
+  /** Session range actually available after retention clipping. */
+  effective: { from: number; to: number };
+  retained_from: number;
+  retention_clipped: boolean;
+  /** Completeness is durable only from this timestamp onward. */
+  confirmed_from: number | null;
+  history_unconfirmed: boolean;
+  complete: boolean;
+  scan_partial: boolean;
+  page_truncated: boolean;
+  rows_decoded: number;
+  rows_matched: number;
+  parts_skipped: number;
+  detail_loss: ClientDetailLoss;
+}
+
+export interface PortSummary {
+  /** IPv4/IPv6 transport protocol number, e.g. 6 = TCP, 17 = UDP. */
+  protocol: number;
+  port: number;
+  upload_bytes: number;
+  download_bytes: number;
+  packets: number;
+  flow_count: number;
+  first_seen: number | null;
+  last_seen: number | null;
+}
+
+export interface ClientAssociationsPayload {
+  contract: "client-associations-v2";
+  applications: ClientAssociationGroup<ApplicationSummary>;
+  domains: ClientAssociationGroup<DomainSummary>;
+  destinations: ClientAssociationGroup<DestinationSummary>;
+  ports: ClientAssociationGroup<PortSummary>;
+  /** Session-based cross-checks; the named tabs use the rollup groups above. */
+  session: {
+    applications: ClientAssociationGroup<ApplicationSummary>;
+    domains: ClientAssociationGroup<DomainSummary>;
+    destinations: ClientAssociationGroup<DestinationSummary>;
+  };
+  totals: {
+    rollup: AssociationBucket;
+    session: AssociationBucket;
+  };
+  coverage: {
+    rollup: RollupCoverage;
+    session: ClientCoverage;
+  };
 }
 
 export interface GeoSummary {
