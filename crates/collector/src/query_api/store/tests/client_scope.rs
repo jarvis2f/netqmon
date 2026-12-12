@@ -214,7 +214,7 @@ async fn unknown_device_returns_empty_association_groups() {
 }
 
 #[tokio::test]
-async fn device_move_in_hot_does_not_resurrect_cold_snapshot() {
+async fn conflicting_device_reobservation_keeps_the_cold_session_sticky() {
     let dir = tempfile::tempdir().unwrap();
     let mut sqlite = SqliteStorage::open_control_plane_in_memory().unwrap();
     sqlite
@@ -241,10 +241,10 @@ async fn device_move_in_hot_does_not_resurrect_cold_snapshot() {
         )
         .unwrap();
     assert_eq!(backend.session_counts_summary().unwrap().cold_total_rows, 1);
-    // Re-observe the same session from device 2 so the hot revision wins.
+    // Re-observe the exact same session key from device 2. The session already
+    // has an identified device, so the conflicting witness must not move it.
     let (mut moved, moved_attributions) = device_batch(2, base + 2 * HOUR, 2, 1);
     moved.flows[0].first_seen_unix_ms = base;
-
     moved.flows[0].last_seen_unix_ms = base + 2 * HOUR;
     assert_eq!(
         sqlite
@@ -259,6 +259,7 @@ async fn device_move_in_hot_does_not_resurrect_cold_snapshot() {
         PersistDisposition::Accepted
     );
     drop(backend);
+
     let state =
         CollectorState::with_storage("test", sqlite, crate::ClassifierHandle::test_default())
             .unwrap()
@@ -266,11 +267,213 @@ async fn device_move_in_hot_does_not_resurrect_cold_snapshot() {
             .unwrap();
     state.lock().geo_provider = Arc::new(FixtureGeo);
     *state.query_geo.write().unwrap() = Arc::new(FixtureGeo);
+
     let window = format!("from={}&to={}", base, base + 3 * HOUR);
     let former = ok(&state, &format!("/internal/clients/1/domains?{window}")).await;
-    assert_eq!(former["data"], json!([]), "stale cold snapshot leaked");
+    assert_eq!(
+        former["data"].as_array().unwrap().len(),
+        1,
+        "the identified device keeps exactly one relation row"
+    );
     let current = ok(&state, &format!("/internal/clients/2/domains?{window}")).await;
-    assert_eq!(current["data"].as_array().unwrap().len(), 1, "{current}");
+    assert_eq!(
+        current["data"],
+        json!([]),
+        "conflicting evidence must not create rows for device 2"
+    );
+
+    let queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
+    let budget = queries.engine.session_scan_budget();
+    let devices = |mac: &[u8]| queries.backend.device_id("fixture-gateway", mac);
+    let device_1 = devices(&DEVICE_A_MAC).unwrap();
+    let device_2 = devices(&device_mac(2)).unwrap();
+    assert_ne!(device_1, device_2);
+    let rows = queries
+        .backend
+        .session_page(&budget, Some((base, base + 3 * HOUR)), None, false, 10)
+        .unwrap();
+    assert_eq!(rows.len(), 1, "no duplicate session row for either device");
+    assert_eq!(rows[0].fact.device_id, device_1);
+    assert_eq!(rows[0].fact.upload_bytes, 200);
+    assert_eq!(rows[0].fact.download_bytes, 100);
+    let mut former_rows = 0usize;
+    queries
+        .backend
+        .visit_client_associations(
+            &budget,
+            (base, base + 3 * HOUR),
+            device_1,
+            None,
+            &mut |_| {
+                former_rows += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(former_rows, 1);
+    let mut current_rows = 0usize;
+    queries
+        .backend
+        .visit_client_associations(
+            &budget,
+            (base, base + 3 * HOUR),
+            device_2,
+            None,
+            &mut |_| {
+                current_rows += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(current_rows, 0);
+}
+
+#[tokio::test]
+async fn unidentified_cold_session_moves_to_confirmed_client_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStorage::open_control_plane_in_memory().unwrap();
+    sqlite
+        .save_gateway("fixture-gateway", "fixture-router", "test", &[7; 32], DAY)
+        .unwrap();
+    let mut backend = TrafficEngine::open(dir.path()).unwrap();
+    let base = 10 * DAY;
+    let retention = TrafficRetention {
+        minute_days: 7,
+        hour_days: 7,
+        day_days: 7,
+    };
+
+    let mut unknown = flow(0, base, 100);
+    unknown.client_mac.clear();
+    unknown.first_seen_unix_ms = base;
+    unknown.last_seen_unix_ms = base;
+    let initial = batch(1, base, vec![unknown]);
+    assert_eq!(
+        sqlite
+            .persist_traffic_batch(&mut backend, &initial, &[], &[], base)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+
+    // Cool contributions while the session is still hot, then archive and evict
+    // it. This is the normal retention cadence and leaves a complete cold row.
+    backend
+        .maintain_retention(base + 2 * MINUTE, retention, 7)
+        .unwrap();
+    backend
+        .maintain_retention(base + HOUR, retention, 7)
+        .unwrap();
+    let summary = backend.session_counts_summary().unwrap();
+    assert_eq!(summary.hot_len, 0);
+    assert_eq!(summary.cold_total_rows, 1);
+    drop(backend);
+
+    // Restart, then re-observe the exact same session key with a confirmed MAC.
+    let mut backend = TrafficEngine::open(dir.path()).unwrap();
+    let confirmed_at = base + 2 * HOUR;
+    let mut confirmed = flow(0, base, 100);
+    confirmed.client_mac = device_mac(2);
+    confirmed.first_seen_unix_ms = base;
+    confirmed.last_seen_unix_ms = confirmed_at;
+    let mut confirmed_batch = batch(2, confirmed_at, vec![confirmed]);
+    confirmed_batch.device_observations = vec![DeviceObservation {
+        mac: device_mac(2),
+        ip: vec![10, 0, 0, 2],
+        hostname: "device-2".into(),
+        last_seen_unix_ms: confirmed_at,
+        dhcp: None,
+    }];
+    assert_eq!(
+        sqlite
+            .persist_traffic_batch(&mut backend, &confirmed_batch, &[], &[], confirmed_at)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+    drop(backend);
+
+    // Restart again, checkpoint the move, then archive/evict so the view is
+    // served by the archived session row rather than a hot shadow.
+    let mut backend = TrafficEngine::open(dir.path()).unwrap();
+    backend
+        .maintain_retention(confirmed_at + 2 * MINUTE, retention, 7)
+        .unwrap();
+    backend
+        .maintain_retention(base + 4 * HOUR, retention, 7)
+        .unwrap();
+    let summary = backend.session_counts_summary().unwrap();
+    assert_eq!(summary.hot_len, 0);
+    assert_eq!(summary.cold_total_rows, 1);
+    drop(backend);
+
+    let state =
+        CollectorState::with_storage("test", sqlite, crate::ClassifierHandle::test_default())
+            .unwrap()
+            .with_traffic_store(dir.path())
+            .unwrap();
+    state.lock().geo_provider = Arc::new(FixtureGeo);
+    *state.query_geo.write().unwrap() = Arc::new(FixtureGeo);
+
+    let window = format!("from={}&to={}&scope=all", base, base + 5 * HOUR);
+    let flows = ok(
+        &state,
+        &format!("/internal/clients/2/flows?{window}&limit=10"),
+    )
+    .await;
+    assert_eq!(
+        flows["data"].as_array().unwrap().len(),
+        1,
+        "the confirmed client must have exactly one session row: {flows}"
+    );
+
+    let queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
+    let budget = queries.engine.session_scan_budget();
+    let device_2 = queries
+        .backend
+        .device_id("fixture-gateway", &device_mac(2))
+        .unwrap();
+    let rows = queries
+        .backend
+        .session_page(&budget, Some((base, base + 5 * HOUR)), None, false, 10)
+        .unwrap();
+    assert_eq!(rows.len(), 1, "no duplicate session row after the move");
+    assert_eq!(rows[0].fact.device_id, device_2);
+    assert_eq!(rows[0].fact.upload_bytes, 200);
+    assert_eq!(rows[0].fact.download_bytes, 100);
+    assert_eq!(rows[0].fact.key.started_at_ms, base);
+
+    let mut unidentified_rows = 0usize;
+    queries
+        .backend
+        .visit_client_associations(
+            &budget,
+            (base, base + 5 * HOUR),
+            DeviceId::UNIDENTIFIED,
+            None,
+            &mut |_| {
+                unidentified_rows += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        unidentified_rows, 0,
+        "the UNIDENTIFIED view must be empty after the move"
+    );
+    let mut destination_rows = 0usize;
+    queries
+        .backend
+        .visit_client_associations(
+            &budget,
+            (base, base + 5 * HOUR),
+            device_2,
+            None,
+            &mut |_| {
+                destination_rows += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(destination_rows, 1, "destination client row count");
 }
 
 /// Behavioral regression: a client relation scan must stay inside a budget that

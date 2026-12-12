@@ -53,6 +53,7 @@ fn bulk_open_sessions(backend: &mut TrafficEngine, at: u64, count: u32) {
 }
 
 const MAC: [u8; 6] = [0x7c, 0x01, 0x3e, 0x7f, 0xbe, 0x20];
+const MAC_B: [u8; 6] = [0x7c, 0x01, 0x3e, 0x7f, 0xbe, 0x21];
 const CLIENT: [u8; 4] = [192, 168, 2, 136];
 const REMOTE: [u8; 4] = [23, 226, 71, 58];
 
@@ -64,6 +65,18 @@ fn device_observation(at: u64) -> DeviceObservation {
         last_seen_unix_ms: at,
         ..DeviceObservation::default()
     }
+}
+
+fn batch_with_mac(sequence: u64, at: u64, flows: Vec<FlowDelta>, mac: &[u8]) -> TelemetryBatch {
+    let mut batch = batch_with(sequence, at, flows);
+    batch.device_observations = vec![DeviceObservation {
+        mac: mac.to_vec(),
+        ip: CLIENT.to_vec(),
+        hostname: "tv".to_owned(),
+        last_seen_unix_ms: at,
+        ..DeviceObservation::default()
+    }];
+    batch
 }
 
 fn flow(at: u64, direction: Direction, mac: &[u8], up: u64, down: u64, packets: u64) -> FlowDelta {
@@ -85,6 +98,20 @@ fn flow(at: u64, direction: Direction, mac: &[u8], up: u64, down: u64, packets: 
         client_mac: mac.to_vec(),
         ..FlowDelta::default()
     }
+}
+
+fn flow_window(
+    first_seen: u64,
+    last_seen: u64,
+    direction: Direction,
+    mac: &[u8],
+    up: u64,
+    down: u64,
+    packets: u64,
+) -> FlowDelta {
+    let mut delta = flow(first_seen, direction, mac, up, down, packets);
+    delta.last_seen_unix_ms = last_seen;
+    delta
 }
 
 fn batch_with(sequence: u64, at: u64, flows: Vec<FlowDelta>) -> TelemetryBatch {
@@ -150,6 +177,15 @@ fn rollup_totals(
         .iter()
         .next()
         .expect("fixture has exactly one device");
+    rollup_totals_for_device(backend, device, direction, window_rows)
+}
+
+fn rollup_totals_for_device(
+    backend: &TrafficEngine,
+    device: DeviceId,
+    direction: Direction,
+    window_rows: (u64, u64),
+) -> (u64, u64) {
     let engine = crate::query::QueryEngine::new(crate::query::QueryLimits::default()).unwrap();
     let plan = crate::query::QueryPlan {
         window: crate::query::TimeWindow {
@@ -252,7 +288,7 @@ fn download_without_client_mac_still_reconciles() {
 }
 
 #[test]
-#[ignore = "P0/B: enabled by the re-attribution fix. Same gateway + same session lifetime (identical started_at) + later client MAC evidence must move the UNIDENTIFIED download bytes to the client."]
+#[ignore = "cross-direction re-attribution requires an explicit connection identity on the wire"]
 fn download_first_then_upload_does_not_lose_bytes() {
     let (_dir, mut backend) = setup();
     let at = NOW;
@@ -277,7 +313,15 @@ fn download_first_then_upload_does_not_lose_bytes() {
                 &batch_with(
                     2,
                     at + 1_000,
-                    vec![flow(at, Direction::Upload, &MAC, 1_000, 0, 10)]
+                    vec![flow_window(
+                        at + 600,
+                        at + 1_000,
+                        Direction::Upload,
+                        &MAC,
+                        1_000,
+                        0,
+                        10
+                    )]
                 ),
                 &[],
                 at + 1_000
@@ -288,6 +332,11 @@ fn download_first_then_upload_does_not_lose_bytes() {
 
     assert_eq!(global_session_totals(&backend, None), (1_000, 5_000_000));
     assert_eq!(
+        session_totals(&backend, Some(Direction::Download)),
+        (0, 5_000_000),
+        "the download session must carry its bytes under the observed client"
+    );
+    assert_eq!(
         rollup_totals(&backend, Direction::Download, (at, at + 60_000)),
         (0, 5_000_000),
         "the rollup row for the observed device must carry the download bytes"
@@ -296,6 +345,503 @@ fn download_first_then_upload_does_not_lose_bytes() {
         rollup_totals(&backend, Direction::Upload, (at, at + 60_000)),
         (1_000, 0)
     );
+    let records = page_records(&backend, at, at + 60_000);
+    let download = direction_records(&records, Direction::Download);
+    let upload = direction_records(&records, Direction::Upload);
+    assert_eq!(download.len(), 1);
+    assert_eq!(upload.len(), 1);
+    assert_ne!(
+        download[0].fact.key.started_at_ms, upload[0].fact.key.started_at_ms,
+        "the agent records a separate first-seen clock per direction"
+    );
+    assert_eq!(download[0].fact.device_id, upload[0].fact.device_id);
+    assert_eq!(
+        contribution_totals(&backend, download[0]).1,
+        5_000_000,
+        "cold/hot contributions must agree with the session bytes"
+    );
+}
+
+/// The agent records `first_seen` per BPF direction, so the client SYN and the
+/// server SYN-ACK/data have different start clocks. The peer must still pair
+/// when the lifetimes overlap and the match is unique.
+#[test]
+#[ignore = "cross-direction re-attribution requires an explicit connection identity on the wire"]
+fn opposite_direction_with_different_first_seen_is_reattributed() {
+    let (_dir, mut backend) = setup();
+    let at = NOW;
+    assert_eq!(
+        backend
+            .append_batch(
+                &batch_with(
+                    1,
+                    at,
+                    vec![flow_window(
+                        at,
+                        at + 30_000,
+                        Direction::Download,
+                        &[],
+                        0,
+                        5_000_000,
+                        3_000
+                    )]
+                ),
+                &[],
+                at + 30_000
+            )
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+    assert_eq!(
+        backend
+            .append_batch(
+                &batch_with(
+                    2,
+                    at + 30_000,
+                    vec![flow_window(
+                        at + 2_000,
+                        at + 30_000,
+                        Direction::Upload,
+                        &MAC,
+                        1_000,
+                        0,
+                        10
+                    )]
+                ),
+                &[],
+                at + 30_000
+            )
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+
+    let records = page_records(&backend, at, at + 60_000);
+    let download = direction_records(&records, Direction::Download);
+    let upload = direction_records(&records, Direction::Upload);
+    assert_eq!(download.len(), 1);
+    assert_eq!(upload.len(), 1);
+    assert_eq!(download[0].fact.key.started_at_ms, at);
+    assert_eq!(upload[0].fact.key.started_at_ms, at + 2_000);
+    assert_ne!(download[0].fact.device_id, DeviceId::UNIDENTIFIED);
+    assert_eq!(download[0].fact.device_id, upload[0].fact.device_id);
+    assert_eq!(
+        rollup_totals(&backend, Direction::Download, (at, at + 60_000)),
+        (0, 5_000_000)
+    );
+}
+
+/// A previous connection that closed before the new one began is not the peer,
+/// even when the new start falls inside the attribution window.
+#[test]
+fn new_connection_on_the_same_tuple_with_close_start_is_not_reattributed() {
+    let (_dir, mut backend) = setup();
+    let at = NOW;
+    assert_eq!(
+        backend
+            .append_batch(
+                &batch_with(
+                    1,
+                    at,
+                    vec![flow_window(
+                        at,
+                        at + 10_000,
+                        Direction::Download,
+                        &[],
+                        0,
+                        5_000_000,
+                        3_000
+                    )]
+                ),
+                &[],
+                at + 10_000
+            )
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+    assert_eq!(
+        backend
+            .append_batch(
+                &batch_with(
+                    2,
+                    at + 11_000,
+                    vec![flow_window(
+                        at + 11_000,
+                        at + 20_000,
+                        Direction::Upload,
+                        &MAC,
+                        1_000,
+                        0,
+                        10
+                    )]
+                ),
+                &[],
+                at + 20_000
+            )
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+
+    let records = page_records(&backend, at, at + 60_000);
+    let download = direction_records(&records, Direction::Download);
+    let upload = direction_records(&records, Direction::Upload);
+    assert_eq!(download.len(), 1);
+    assert_eq!(upload.len(), 1);
+    assert_eq!(
+        download[0].fact.device_id,
+        DeviceId::UNIDENTIFIED,
+        "the closed previous connection must not inherit the new client"
+    );
+    assert_ne!(upload[0].fact.device_id, DeviceId::UNIDENTIFIED);
+}
+
+/// A reused tuple whose previous lifetime ended well before the new one started
+/// is outside the attribution window.
+#[test]
+fn reused_tuple_after_the_attribution_window_is_not_reattributed() {
+    let (_dir, mut backend) = setup();
+    let at = NOW;
+    let mut previous = open_download(at, 5_000_000, 3_000);
+    previous.client_mac.clear();
+    assert_eq!(
+        backend
+            .append_batch(&batch_with(1, at, vec![previous]), &[], at)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+
+    let next_start = at + 2 * 60_000;
+    assert_eq!(
+        backend
+            .append_batch(
+                &batch_with(
+                    2,
+                    next_start,
+                    vec![flow_window(
+                        next_start,
+                        next_start + 10_000,
+                        Direction::Upload,
+                        &MAC,
+                        1_000,
+                        0,
+                        10
+                    )]
+                ),
+                &[],
+                next_start + 10_000
+            )
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+
+    let records = page_records(&backend, at, at + 4 * 60_000);
+    let download = direction_records(&records, Direction::Download);
+    assert_eq!(download.len(), 1);
+    assert_eq!(
+        download[0].fact.device_id,
+        DeviceId::UNIDENTIFIED,
+        "a reused tuple outside the attribution window stays unidentified"
+    );
+}
+
+/// UDP five-tuple reuse after idle: the previous lifetime has different
+/// `started_at_ms`, so the later MAC belongs only to the new lifetime.
+#[test]
+fn udp_tuple_reuse_after_idle_keeps_old_lifetime_unidentified() {
+    let (_dir, mut backend) = setup();
+    let at = NOW;
+    let mut previous = flow_window(at, at + 10_000, Direction::Download, &[], 0, 1_000_000, 600);
+    previous.protocol = 17;
+    assert_eq!(
+        backend
+            .append_batch(&batch_with(1, at, vec![previous]), &[], at + 10_000)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+
+    let new_start = at + 5 * 60_000;
+    let mut next = flow_window(
+        new_start,
+        new_start + 10_000,
+        Direction::Download,
+        &MAC,
+        0,
+        2_000_000,
+        1_200,
+    );
+    next.protocol = 17;
+    assert_eq!(
+        backend
+            .append_batch(
+                &batch_with(2, new_start, vec![next]),
+                &[],
+                new_start + 10_000
+            )
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+
+    let records = page_records(&backend, at, at + 10 * 60_000);
+    let downloads = direction_records(&records, Direction::Download);
+    assert_eq!(downloads.len(), 2);
+    let previous = downloads
+        .iter()
+        .find(|record| record.fact.key.started_at_ms == at)
+        .unwrap();
+    assert_eq!(previous.fact.device_id, DeviceId::UNIDENTIFIED);
+    let next = downloads
+        .iter()
+        .find(|record| record.fact.key.started_at_ms == new_start)
+        .unwrap();
+    assert_ne!(next.fact.device_id, DeviceId::UNIDENTIFIED);
+}
+
+/// An open lifetime with no End followed by a new lifetime is not the same
+/// session, even when the tuple matches.
+#[test]
+fn unended_lifetime_followed_by_new_lifetime_keeps_old_unidentified() {
+    let (_dir, mut backend) = setup();
+    let at = NOW;
+    let mut previous = open_download(at, 5_000_000, 3_000);
+    previous.client_mac.clear();
+    assert_eq!(
+        backend
+            .append_batch(&batch_with(1, at, vec![previous]), &[], at)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+
+    let new_start = at + 2 * 60_000;
+    assert_eq!(
+        backend
+            .append_batch(
+                &batch_with(
+                    2,
+                    new_start,
+                    vec![flow_window(
+                        new_start,
+                        new_start + 10_000,
+                        Direction::Download,
+                        &MAC,
+                        0,
+                        1_000_000,
+                        600
+                    )]
+                ),
+                &[],
+                new_start + 10_000
+            )
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+
+    let records = page_records(&backend, at, at + 4 * 60_000);
+    let downloads = direction_records(&records, Direction::Download);
+    assert_eq!(downloads.len(), 2);
+    let previous = downloads
+        .iter()
+        .find(|record| record.fact.key.started_at_ms == at)
+        .unwrap();
+    assert_eq!(previous.fact.device_id, DeviceId::UNIDENTIFIED);
+}
+
+/// A new agent boot starts a new lifetime identity; the old lifetime keeps its
+/// original UNIDENTIFIED attribution.
+#[test]
+fn agent_restart_with_new_boot_keeps_old_lifetime_unidentified() {
+    let (_dir, mut backend) = setup();
+    let at = NOW;
+    let mut previous = open_download(at, 5_000_000, 3_000);
+    previous.client_mac.clear();
+    assert_eq!(
+        backend
+            .append_batch(&batch_with(1, at, vec![previous]), &[], at)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+
+    let new_start = at + 2 * 60_000;
+    let mut restarted = batch_with(
+        2,
+        new_start,
+        vec![flow_window(
+            new_start,
+            new_start + 10_000,
+            Direction::Download,
+            &MAC,
+            0,
+            1_000_000,
+            600,
+        )],
+    );
+    restarted.boot_id = "boot-2".to_owned();
+    assert_eq!(
+        backend
+            .append_batch(&restarted, &[], new_start + 10_000)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+
+    let records = page_records(&backend, at, at + 4 * 60_000);
+    let downloads = direction_records(&records, Direction::Download);
+    assert_eq!(downloads.len(), 2);
+    let previous = downloads
+        .iter()
+        .find(|record| record.fact.key.started_at_ms == at)
+        .unwrap();
+    assert_eq!(previous.fact.device_id, DeviceId::UNIDENTIFIED);
+}
+
+/// An IP rewrite produces a different session key, so the previous
+/// UNIDENTIFIED lifetime is not moved.
+#[test]
+fn ip_change_on_a_new_key_keeps_old_lifetime_unidentified() {
+    let (_dir, mut backend) = setup();
+    let at = NOW;
+    let mut previous = open_download(at, 5_000_000, 3_000);
+    previous.client_mac.clear();
+    assert_eq!(
+        backend
+            .append_batch(&batch_with(1, at, vec![previous]), &[], at)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+
+    let mut rewritten = flow_window(
+        at,
+        at + 10_000,
+        Direction::Download,
+        &MAC,
+        0,
+        1_000_000,
+        600,
+    );
+    rewritten.client_ip = vec![192, 168, 2, 137];
+    assert_eq!(
+        backend
+            .append_batch(&batch_with(2, at, vec![rewritten]), &[], at + 10_000)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+
+    let records = page_records(&backend, at, at + 60_000);
+    let downloads = direction_records(&records, Direction::Download);
+    assert_eq!(downloads.len(), 2);
+    let previous = downloads
+        .iter()
+        .find(|record| record.fact.key.client_ip == IpAddr::V4(Ipv4Addr::from(CLIENT)))
+        .unwrap();
+    assert_eq!(previous.fact.device_id, DeviceId::UNIDENTIFIED);
+}
+
+/// NAT-like tuple rewrite changes the client port, so the old lifetime is a
+/// different exact key and stays UNIDENTIFIED.
+#[test]
+fn nat_like_tuple_rewrite_keeps_old_lifetime_unidentified() {
+    let (_dir, mut backend) = setup();
+    let at = NOW;
+    let mut previous = open_download(at, 5_000_000, 3_000);
+    previous.client_mac.clear();
+    assert_eq!(
+        backend
+            .append_batch(&batch_with(1, at, vec![previous]), &[], at)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+
+    let mut rewritten = flow_window(
+        at,
+        at + 10_000,
+        Direction::Download,
+        &MAC,
+        0,
+        1_000_000,
+        600,
+    );
+    rewritten.client_port = 40_100;
+    assert_eq!(
+        backend
+            .append_batch(&batch_with(2, at, vec![rewritten]), &[], at + 10_000)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+
+    let records = page_records(&backend, at, at + 60_000);
+    let downloads = direction_records(&records, Direction::Download);
+    assert_eq!(downloads.len(), 2);
+    let previous = downloads
+        .iter()
+        .find(|record| record.fact.key.client_port == 40_000)
+        .unwrap();
+    assert_eq!(previous.fact.device_id, DeviceId::UNIDENTIFIED);
+}
+
+/// Two overlapping opposite lifetimes make the peer ambiguous, so neither may
+/// inherit the observed client.
+#[test]
+fn ambiguous_overlapping_opposite_lifetimes_are_not_reattributed() {
+    let (_dir, mut backend) = setup();
+    let at = NOW;
+    let batch = batch_with(
+        1,
+        at,
+        vec![
+            flow_window(
+                at + 1_000,
+                at + 9_000,
+                Direction::Download,
+                &[],
+                0,
+                2_000_000,
+                1_200,
+            ),
+            flow_window(
+                at + 2_000,
+                at + 10_000,
+                Direction::Download,
+                &[],
+                0,
+                3_000_000,
+                1_800,
+            ),
+        ],
+    );
+    assert_eq!(
+        backend.append_batch(&batch, &[], at).unwrap(),
+        PersistDisposition::Accepted
+    );
+    assert_eq!(
+        backend
+            .append_batch(
+                &batch_with(
+                    2,
+                    at + 10_000,
+                    vec![flow_window(
+                        at,
+                        at + 10_000,
+                        Direction::Upload,
+                        &MAC,
+                        1_000,
+                        0,
+                        10
+                    )]
+                ),
+                &[],
+                at + 10_000
+            )
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+
+    let records = page_records(&backend, at, at + 60_000);
+    let downloads = direction_records(&records, Direction::Download);
+    assert_eq!(downloads.len(), 2);
+    assert!(
+        downloads
+            .iter()
+            .all(|record| record.fact.device_id == DeviceId::UNIDENTIFIED),
+        "an ambiguous peer pair must leave every candidate unidentified"
+    );
+    assert_eq!(backend.projection().unwrap().sessions.len(), 3);
 }
 
 #[test]
@@ -371,6 +917,557 @@ fn same_tuple_different_lifetime_is_not_reattributed() {
     assert_eq!(unidentified.len(), 1, "lifetime A must stay unidentified");
     assert_eq!(unidentified[0].fact.download_bytes, 5_000_000);
     assert_eq!(projection.sessions.len(), 2);
+
+    // Lifetime C: the opposite direction with its own later start is still a
+    // different connection and must not lend its MAC to lifetime A.
+    let elsewhere = at + 20 * 60_000;
+    assert_eq!(
+        backend
+            .append_batch(
+                &batch_with(
+                    3,
+                    elsewhere,
+                    vec![flow(elsewhere, Direction::Upload, &MAC, 1_000, 0, 10)]
+                ),
+                &[],
+                elsewhere
+            )
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+
+    let projection = backend.projection().unwrap();
+    let unidentified: Vec<_> = projection
+        .sessions
+        .values()
+        .filter(|session| session.fact.key.direction == Direction::Download)
+        .filter(|session| session.fact.device_id == DeviceId::UNIDENTIFIED)
+        .collect();
+    assert_eq!(
+        unidentified.len(),
+        1,
+        "opposite-direction evidence from a different lifetime must not re-attribute lifetime A"
+    );
+    assert_eq!(unidentified[0].fact.key.started_at_ms, at);
+    assert_eq!(unidentified[0].fact.download_bytes, 5_000_000);
+    assert_eq!(projection.sessions.len(), 3);
+}
+
+/// Reliability evidence can arrive in the same batch after the unidentified
+/// direction was already created, because flow order within a batch is not a
+/// connection-ordering guarantee.
+#[test]
+#[ignore = "cross-direction re-attribution requires an explicit connection identity on the wire"]
+fn same_batch_evidence_reattributes_the_unidentified_direction() {
+    let (_dir, mut backend) = setup();
+    let at = NOW;
+    let batch = batch_with(
+        1,
+        at,
+        vec![
+            flow_window(at, at + 1_000, Direction::Upload, &MAC, 1_000, 0, 10),
+            flow_window(
+                at + 600,
+                at + 1_500,
+                Direction::Download,
+                &[],
+                0,
+                5_000_000,
+                3_000,
+            ),
+        ],
+    );
+    assert_eq!(
+        backend.append_batch(&batch, &[], at).unwrap(),
+        PersistDisposition::Accepted
+    );
+
+    let records = page_records(&backend, at, at + 60_000);
+    let download = direction_records(&records, Direction::Download);
+    let upload = direction_records(&records, Direction::Upload);
+    assert_eq!(download.len(), 1);
+    assert_eq!(upload.len(), 1);
+    assert_eq!(
+        download[0].fact.device_id, upload[0].fact.device_id,
+        "an already-known peer device applies to the unidentified direction"
+    );
+    assert_ne!(download[0].fact.device_id, DeviceId::UNIDENTIFIED);
+    assert_eq!(
+        rollup_totals(&backend, Direction::Download, (at, at + 60_000)),
+        (0, 5_000_000)
+    );
+}
+
+#[test]
+fn cold_same_key_reattribution_survives_archive_and_restart() {
+    let (dir, mut backend) = setup();
+    let at = NOW;
+    let mut download = open_download(at, 5_000_000, 3_000);
+    download.client_mac.clear();
+    assert_eq!(
+        backend
+            .append_batch(&batch_with(1, at, vec![download]), &[], at)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+    let device = backend.device_id("gateway", &MAC).unwrap();
+    let unknown = page_records(&backend, at, at + 60_000);
+    assert_eq!(
+        direction_records(&unknown, Direction::Download)[0]
+            .fact
+            .device_id,
+        DeviceId::UNIDENTIFIED
+    );
+
+    // Normal retention cadence: contributions cool while the session is still
+    // resident, before the stale-open boundary archives and evicts it.
+    backend.set_test_hot_session_evict_enabled(false);
+    backend
+        .maintain_retention(at + 2 * 60_000, POLICY, 0)
+        .unwrap();
+    assert!(!backend.projection().unwrap().sessions.is_empty());
+    backend.set_test_hot_session_evict_enabled(true);
+    backend.projection.as_mut().unwrap().max_sessions = 0;
+    let archived_at = at + 31 * 60_000;
+    backend.maintain_retention(archived_at, POLICY, 0).unwrap();
+    assert!(
+        backend.projection().unwrap().sessions.is_empty(),
+        "the download-only session is archived before evidence arrives"
+    );
+    let archived = page_records(&backend, at, archived_at);
+    let archived_download = direction_records(&archived, Direction::Download);
+    assert_eq!(archived_download.len(), 1);
+    assert_eq!(archived_download[0].fact.device_id, DeviceId::UNIDENTIFIED);
+    assert_eq!(
+        contribution_totals(&backend, archived_download[0]).1,
+        5_000_000,
+        "the cold contribution archive must own the archived bytes"
+    );
+    drop(backend);
+
+    // Agent restart, then a later delta on the exact same session key carrying
+    // the client MAC. Same gateway, direction, five-tuple and started_at.
+    let mut backend = TrafficEngine::open(dir.path()).unwrap();
+    backend.set_test_hot_session_evict_enabled(true);
+    let evidence_at = at + 32 * 60_000;
+    let evidence = flow_window(
+        at,
+        evidence_at,
+        Direction::Download,
+        &MAC,
+        0,
+        1_000_000,
+        600,
+    );
+    assert_eq!(
+        backend
+            .append_batch(
+                &batch_with(2, evidence_at, vec![evidence]),
+                &[],
+                evidence_at
+            )
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+    backend
+        .maintain_retention(at + 41 * 60_000, POLICY, 0)
+        .unwrap();
+
+    let records = page_records(&backend, at, at + 42 * 60_000);
+    let download = direction_records(&records, Direction::Download);
+    assert_eq!(download.len(), 1, "recall must not duplicate the cold row");
+    assert_eq!(download[0].fact.device_id, device);
+    assert_eq!(download[0].fact.download_bytes, 6_000_000);
+    assert_eq!(
+        rollup_totals(&backend, Direction::Download, (at, at + 42 * 60_000)),
+        (0, 6_000_000),
+        "rollup bytes must agree with the recalled session"
+    );
+    let (contrib_upload, contrib_download, devices) = contribution_totals(&backend, download[0]);
+    assert_eq!(contrib_upload, 0);
+    assert_eq!(contrib_download, 6_000_000);
+    assert!(!devices.is_empty());
+    assert!(devices.iter().all(|device_id| *device_id == device.0));
+    drop(backend);
+
+    // The re-attributed row and its contribution buckets are durable.
+    let backend = TrafficEngine::open(dir.path()).unwrap();
+    let records = page_records(&backend, at, at + 42 * 60_000);
+    let download = direction_records(&records, Direction::Download);
+    assert_eq!(download.len(), 1);
+    assert_eq!(download[0].fact.device_id, device);
+    assert_eq!(download[0].fact.download_bytes, 6_000_000);
+    assert_eq!(contribution_totals(&backend, download[0]).1, 6_000_000);
+    assert_eq!(
+        rollup_totals(&backend, Direction::Download, (at, at + 42 * 60_000)),
+        (0, 6_000_000)
+    );
+}
+
+#[test]
+fn conflicting_same_key_mac_does_not_overwrite_an_identified_device() {
+    let (_dir, mut backend) = setup();
+    let at = NOW;
+    let first = flow_window(
+        at,
+        at + 1_000,
+        Direction::Download,
+        &MAC,
+        0,
+        5_000_000,
+        3_000,
+    );
+    assert_eq!(
+        backend
+            .append_batch(&batch_with(1, at, vec![first]), &[], at + 1_000)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+    let device_a = backend.device_id("gateway", &MAC).unwrap();
+
+    let conflicting = flow_window(
+        at,
+        at + 2_000,
+        Direction::Download,
+        &MAC_B,
+        0,
+        1_000_000,
+        600,
+    );
+    assert_eq!(
+        backend
+            .append_batch(
+                &batch_with_mac(2, at + 2_000, vec![conflicting], &MAC_B),
+                &[],
+                at + 2_000
+            )
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+    let device_b = backend.device_id("gateway", &MAC_B).unwrap();
+    assert_ne!(device_a, device_b);
+
+    let records = page_records(&backend, at, at + 60_000);
+    let download = direction_records(&records, Direction::Download);
+    assert_eq!(download.len(), 1);
+    assert_eq!(
+        download[0].fact.device_id, device_a,
+        "an already-identified session keeps its device on conflicting evidence"
+    );
+    assert_eq!(download[0].fact.download_bytes, 6_000_000);
+    assert_eq!(
+        rollup_totals_for_device(&backend, device_a, Direction::Download, (at, at + 60_000)),
+        (0, 6_000_000)
+    );
+    assert_eq!(
+        rollup_totals_for_device(&backend, device_b, Direction::Download, (at, at + 60_000)),
+        (0, 0),
+        "conflicting evidence must not create rollup bytes for the other device"
+    );
+}
+
+#[test]
+fn cold_conflicting_same_key_mac_does_not_overwrite_an_identified_device() {
+    let (dir, mut backend) = setup();
+    let at = NOW;
+    let first = open_download(at, 5_000_000, 3_000);
+    assert_eq!(
+        backend
+            .append_batch(&batch_with(1, at, vec![first]), &[], at)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+    let device_a = backend.device_id("gateway", &MAC).unwrap();
+
+    // Cool contributions while the identified session is still hot, then
+    // archive and evict it.
+    backend.set_test_hot_session_evict_enabled(false);
+    backend
+        .maintain_retention(at + 2 * 60_000, POLICY, 0)
+        .unwrap();
+    backend.set_test_hot_session_evict_enabled(true);
+    backend.projection.as_mut().unwrap().max_sessions = 0;
+    backend
+        .maintain_retention(at + 31 * 60_000, POLICY, 0)
+        .unwrap();
+    assert!(backend.projection().unwrap().sessions.is_empty());
+    drop(backend);
+
+    let mut backend = TrafficEngine::open(dir.path()).unwrap();
+    backend.set_test_hot_session_evict_enabled(true);
+    let evidence_at = at + 32 * 60_000;
+    let conflicting = flow_window(
+        at,
+        evidence_at,
+        Direction::Download,
+        &MAC_B,
+        0,
+        1_000_000,
+        600,
+    );
+    assert_eq!(
+        backend
+            .append_batch(
+                &batch_with_mac(2, evidence_at, vec![conflicting], &MAC_B),
+                &[],
+                evidence_at
+            )
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+    backend
+        .maintain_retention(at + 41 * 60_000, POLICY, 0)
+        .unwrap();
+
+    let device_b = backend.device_id("gateway", &MAC_B).unwrap();
+    let records = page_records(&backend, at, at + 42 * 60_000);
+    let download = direction_records(&records, Direction::Download);
+    assert_eq!(download.len(), 1);
+    assert_eq!(download[0].fact.device_id, device_a);
+    assert_eq!(download[0].fact.download_bytes, 6_000_000);
+    assert_eq!(
+        rollup_totals_for_device(
+            &backend,
+            device_a,
+            Direction::Download,
+            (at, at + 42 * 60_000)
+        ),
+        (0, 6_000_000)
+    );
+    assert_eq!(
+        rollup_totals_for_device(
+            &backend,
+            device_b,
+            Direction::Download,
+            (at, at + 42 * 60_000)
+        ),
+        (0, 0)
+    );
+    let (_, contrib_download, devices) = contribution_totals(&backend, download[0]);
+    assert_eq!(contrib_download, 6_000_000);
+    assert!(devices.iter().all(|device_id| *device_id == device_a.0));
+}
+
+#[test]
+fn incomplete_cold_contribution_coverage_keeps_the_session_unidentified() {
+    let (dir, mut backend) = setup();
+    let at = NOW;
+    let mut first = open_download(at, 5_000_000, 3_000);
+    first.client_mac.clear();
+    assert_eq!(
+        backend
+            .append_batch(&batch_with(1, at, vec![first]), &[], at)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+
+    // Archive and evict in one tick: the session detail is durable but its
+    // contribution rows never cooled, so the device cannot move consistently.
+    backend.set_test_hot_session_evict_enabled(true);
+    backend.projection.as_mut().unwrap().max_sessions = 0;
+    backend
+        .maintain_retention(at + 31 * 60_000, POLICY, 0)
+        .unwrap();
+    assert!(backend.projection().unwrap().sessions.is_empty());
+    drop(backend);
+
+    let mut backend = TrafficEngine::open(dir.path()).unwrap();
+    let evidence_at = at + 32 * 60_000;
+    let evidence = flow_window(
+        at,
+        evidence_at,
+        Direction::Download,
+        &MAC,
+        0,
+        1_000_000,
+        600,
+    );
+    assert_eq!(
+        backend
+            .append_batch(
+                &batch_with(2, evidence_at, vec![evidence]),
+                &[],
+                evidence_at
+            )
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+
+    let records = page_records(&backend, at, at + 42 * 60_000);
+    let download = direction_records(&records, Direction::Download);
+    assert_eq!(download.len(), 1);
+    assert_eq!(
+        download[0].fact.device_id,
+        DeviceId::UNIDENTIFIED,
+        "missing contribution rows must not move the session device"
+    );
+    assert_eq!(download[0].fact.download_bytes, 6_000_000);
+    let device = backend.device_id("gateway", &MAC).unwrap();
+    assert_eq!(
+        rollup_totals_for_device(
+            &backend,
+            device,
+            Direction::Download,
+            (at, at + 42 * 60_000)
+        ),
+        (0, 0),
+        "rollup bytes stay on the unidentified device when coverage is incomplete"
+    );
+}
+
+#[test]
+fn marked_partial_contributions_keep_the_session_unidentified() {
+    let (_dir, mut backend) = setup();
+    let at = NOW;
+    let mut first = open_download(at, 5_000_000, 3_000);
+    first.client_mac.clear();
+    assert_eq!(
+        backend
+            .append_batch(&batch_with(1, at, vec![first]), &[], at)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+    {
+        let projection = backend.projection.as_mut().unwrap();
+        let session = projection.sessions.values_mut().next().unwrap();
+        session.dropped_contributions = 1;
+    }
+
+    let evidence = flow_window(at, at + 2_000, Direction::Download, &MAC, 0, 1_000_000, 600);
+    assert_eq!(
+        backend
+            .append_batch(&batch_with(2, at + 2_000, vec![evidence]), &[], at + 2_000)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+
+    let records = page_records(&backend, at, at + 60_000);
+    let download = direction_records(&records, Direction::Download);
+    assert_eq!(download.len(), 1);
+    assert_eq!(
+        download[0].fact.device_id,
+        DeviceId::UNIDENTIFIED,
+        "known partial contribution coverage must not move the device"
+    );
+    assert_eq!(download[0].fact.download_bytes, 6_000_000);
+    let device = backend.device_id("gateway", &MAC).unwrap();
+    assert_eq!(
+        rollup_totals_for_device(&backend, device, Direction::Download, (at, at + 60_000)),
+        (0, 0)
+    );
+}
+
+#[test]
+fn repeated_same_key_evidence_is_idempotent_across_restart() {
+    let (dir, mut backend) = setup();
+    let at = NOW;
+    let mut download = open_download(at, 5_000_000, 3_000);
+    download.client_mac.clear();
+    assert_eq!(
+        backend
+            .append_batch(&batch_with(1, at, vec![download]), &[], at)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+    let evidence_at = at + 1_000;
+    let evidence_batch = batch_with(
+        2,
+        evidence_at,
+        vec![flow_window(
+            at,
+            evidence_at,
+            Direction::Download,
+            &MAC,
+            0,
+            1_000_000,
+            600,
+        )],
+    );
+    assert_eq!(
+        backend
+            .append_batch(&evidence_batch, &[], evidence_at)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+    assert_eq!(
+        backend
+            .append_batch(&evidence_batch, &[], evidence_at)
+            .unwrap(),
+        PersistDisposition::Duplicate,
+        "a duplicate identity delta must not add bytes twice"
+    );
+
+    let device = backend.device_id("gateway", &MAC).unwrap();
+    let records = page_records(&backend, at, at + 60_000);
+    assert_eq!(direction_records(&records, Direction::Download).len(), 1);
+    assert_eq!(
+        direction_records(&records, Direction::Download)[0]
+            .fact
+            .device_id,
+        device
+    );
+    let corrections = backend.projection().unwrap().traffic.next_correction_id;
+    let download_bytes = direction_records(&records, Direction::Download)[0]
+        .fact
+        .download_bytes;
+    assert_eq!(download_bytes, 6_000_000);
+
+    // The same client witness arrives again with new traffic on the same key.
+    // It must not move the earlier bytes a second time.
+    let repeated_at = at + 2_000;
+    assert_eq!(
+        backend
+            .append_batch(
+                &batch_with(
+                    3,
+                    repeated_at,
+                    vec![flow_window(
+                        at,
+                        repeated_at,
+                        Direction::Download,
+                        &MAC,
+                        0,
+                        500_000,
+                        300
+                    )]
+                ),
+                &[],
+                repeated_at
+            )
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+    assert_eq!(
+        backend.projection().unwrap().traffic.next_correction_id,
+        corrections,
+        "a repeated witness must not emit another correction pair"
+    );
+    let records = page_records(&backend, at, at + 60_000);
+    let download = direction_records(&records, Direction::Download);
+    assert_eq!(download.len(), 1);
+    assert_eq!(download[0].fact.device_id, device);
+    assert_eq!(download[0].fact.download_bytes, 6_500_000);
+    assert_eq!(
+        rollup_totals(&backend, Direction::Download, (at, at + 60_000)),
+        (0, 6_500_000)
+    );
+    assert_eq!(contribution_totals(&backend, download[0]).1, 6_500_000);
+    drop(backend);
+
+    let backend = TrafficEngine::open(dir.path()).unwrap();
+    let records = page_records(&backend, at, at + 60_000);
+    let download = direction_records(&records, Direction::Download);
+    assert_eq!(
+        download.len(),
+        1,
+        "replay must not duplicate the re-attributed row"
+    );
+    assert_eq!(download[0].fact.device_id, device);
+    assert_eq!(download[0].fact.download_bytes, 6_500_000);
+    assert_eq!(
+        rollup_totals(&backend, Direction::Download, (at, at + 60_000)),
+        (0, 6_500_000)
+    );
 }
 
 /// Reproduces the production gap: an open (never-ended) traffic-bearing
@@ -460,6 +1557,52 @@ fn session_page_rows(backend: &TrafficEngine, from: u64, to: u64) -> Vec<u64> {
         .iter()
         .map(|record| record.fact.download_bytes)
         .collect()
+}
+
+fn page_records(backend: &TrafficEngine, from: u64, to: u64) -> Vec<OwnedSessionRecord> {
+    let query = crate::query::QueryEngine::new(crate::query::QueryLimits::default()).unwrap();
+    backend
+        .session_page(
+            &query.session_scan_budget(),
+            Some((from, to)),
+            None,
+            false,
+            10_000,
+        )
+        .unwrap()
+}
+
+fn direction_records<'a>(
+    records: &'a [OwnedSessionRecord],
+    direction: Direction,
+) -> Vec<&'a OwnedSessionRecord> {
+    records
+        .iter()
+        .filter(|record| record.fact.key.direction == direction)
+        .collect()
+}
+
+fn contribution_totals(
+    backend: &TrafficEngine,
+    record: &OwnedSessionRecord,
+) -> (u64, u64, Vec<u64>) {
+    if let Some(contributions) = &record.contributions
+        && !contributions.is_empty()
+    {
+        let upload = contributions.iter().map(|fact| fact.upload_bytes).sum();
+        let download = contributions.iter().map(|fact| fact.download_bytes).sum();
+        let devices = contributions.iter().map(|fact| fact.device_id.0).collect();
+        return (upload, download, devices);
+    }
+    let session_id = record_cursor(backend, record).1;
+    let rows = backend
+        .contrib_archive
+        .pull_session_contributions(&session_id, None)
+        .unwrap();
+    let upload = rows.iter().map(|row| row.upload_bytes).sum();
+    let download = rows.iter().map(|row| row.download_bytes).sum();
+    let devices = rows.iter().map(|row| row.device_id).collect();
+    (upload, download, devices)
 }
 
 #[test]
