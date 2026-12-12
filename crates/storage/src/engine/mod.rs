@@ -162,6 +162,15 @@ fn hot_session_evict_enabled() -> bool {
     )
 }
 const STALE_OPEN_GRACE_MS: u64 = 30 * 60 * 1_000;
+
+/// Absolute ceiling for resident sessions while the cold session archive is
+/// failing. Reaching it is an explicit degradation: the oldest detail is
+/// dropped with an error log, while rollup bytes stay accounted.
+const SESSION_HARD_CEILING_FACTOR: usize = 2;
+
+/// Floor for the degraded-mode ceiling so a small or zero configured cap cannot
+/// turn a single unarchived session into an immediate detail drop.
+const SESSION_HARD_CEILING_FLOOR: usize = 1_024;
 /// Safety-valve upper bound on retained hot session rows when budget-driven
 /// cold offloading cannot shrink the active window (for example burst un-ended flows).
 const MAX_SESSIONS: usize = 32_768;
@@ -240,6 +249,79 @@ impl AppClientColdCache {
     }
 }
 
+/// Process-local session storage health plus the durable detail-loss marker.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SessionStorageHealth {
+    /// Maintenance ticks that returned an error since process start.
+    pub maintenance_failures: u64,
+    /// Traffic sessions kept hot because their cold row was not durable.
+    pub retained_unarchived: u64,
+    /// Session rows dropped by the degraded ceiling since process start.
+    pub detail_dropped: u64,
+    /// Duration of the last retention tick.
+    pub last_tick_duration_ms: u64,
+    pub last_error: Option<String>,
+    pub detail_loss: SessionDetailLossView,
+}
+
+/// Durable summary of session detail that was dropped while the archive was
+/// unavailable. Fixed size; no per-session state.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SessionDetailLossView {
+    /// False when the marker is missing or unreadable: completeness cannot be
+    /// confirmed for the period before it was written.
+    pub known: bool,
+    pub rows: u64,
+    pub bytes: u64,
+    pub first_ms: Option<i64>,
+    pub last_ms: Option<i64>,
+    /// Completeness is confirmed only from this time onward.
+    pub since_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SessionDetailLossFile {
+    version: u32,
+    rows: u64,
+    bytes: u64,
+    first_ms: Option<i64>,
+    last_ms: Option<i64>,
+    since_ms: i64,
+    updated_ms: i64,
+}
+
+const SESSION_DETAIL_LOSS_FILE: &str = "session-detail-loss.json";
+
+fn read_session_detail_loss(dir: &Path) -> io::Result<Option<SessionDetailLossFile>> {
+    match File::open(dir.join(SESSION_DETAIL_LOSS_FILE)) {
+        Ok(file) => {
+            let loss = serde_json::from_reader::<_, SessionDetailLossFile>(BufReader::new(file))
+                .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+            // An unknown marker version cannot be interpreted: report
+            // unconfirmed instead of assuming the old summary still applies.
+            Ok((loss.version == 1).then_some(loss))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn persist_session_detail_loss(dir: &Path, loss: &SessionDetailLossFile) -> io::Result<()> {
+    let temporary = dir.join(format!("{SESSION_DETAIL_LOSS_FILE}.tmp"));
+    {
+        let mut file = File::create(&temporary)?;
+        serde_json::to_writer(&mut file, loss)
+            .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+        file.sync_all()?;
+    }
+    fs::rename(&temporary, dir.join(SESSION_DETAIL_LOSS_FILE))?;
+    // Best effort: some filesystems (notably APFS) reject fsync on a directory.
+    if let Ok(directory) = File::open(dir) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
 pub struct TrafficEngine {
     ingest: DurabilityPipeline,
     archive: Archive,
@@ -258,6 +340,11 @@ pub struct TrafficEngine {
     app_client_build: std::sync::Mutex<()>,
     pending_app_client_observations: Vec<CachedAppClient>,
     last_projection_checkpoint_ms: Option<u64>,
+    session_health: SessionStorageHealth,
+    session_detail_loss: Option<SessionDetailLossFile>,
+    /// False when the marker could not be written; completeness is then
+    /// unconfirmed even though an in-memory summary exists.
+    detail_loss_persisted: bool,
     #[cfg(test)]
     app_client_rebuilds: std::sync::atomic::AtomicU64,
     _writer: File,
@@ -568,6 +655,13 @@ impl TrafficEngine {
             session_archive.as_ref(),
             &ingest,
         )?;
+        let session_detail_loss = match read_session_detail_loss(ingest.directory()) {
+            Ok(loss) => loss,
+            Err(error) => {
+                tracing::warn!(%error, "session detail loss marker is unreadable");
+                None
+            }
+        };
         Ok(Self {
             ingest,
             archive,
@@ -586,6 +680,9 @@ impl TrafficEngine {
             app_client_build: std::sync::Mutex::new(()),
             pending_app_client_observations: Vec::new(),
             last_projection_checkpoint_ms: None,
+            session_health: SessionStorageHealth::default(),
+            detail_loss_persisted: session_detail_loss.is_some(),
+            session_detail_loss,
             #[cfg(test)]
             app_client_rebuilds: std::sync::atomic::AtomicU64::new(0),
             _writer: writer,
@@ -1138,10 +1235,14 @@ impl TrafficEngine {
                 let archived_candidates =
                     self.maintain_session_archive(observed_at_ms, cutoff, 0, disk_reservation)?;
                 let projection = self.projection()?;
+                let stale_cutoff =
+                    i64::try_from(observed_at_ms.saturating_sub(projection.stale_open_grace_ms))
+                        .map_err(invalid)?;
                 archived_candidates
                     .into_iter()
                     .filter(|candidate| {
-                        *candidate != key && projection.is_hot_evict_eligible(*candidate, cutoff)
+                        *candidate != key
+                            && projection.is_hot_evict_eligible(*candidate, cutoff, stale_cutoff)
                     })
                     .collect()
             } else {
@@ -1372,6 +1473,107 @@ impl TrafficEngine {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Session storage health for status/diagnostics endpoints.
+    #[must_use]
+    pub fn session_storage_health(&self) -> SessionStorageHealth {
+        let mut health = self.session_health.clone();
+        health.detail_loss = self.session_detail_loss.as_ref().map_or_else(
+            || SessionDetailLossView {
+                known: false,
+                ..SessionDetailLossView::default()
+            },
+            |loss| SessionDetailLossView {
+                known: self.detail_loss_persisted,
+                rows: loss.rows,
+                bytes: loss.bytes,
+                first_ms: loss.first_ms,
+                last_ms: loss.last_ms,
+                since_ms: Some(loss.since_ms),
+            },
+        );
+        health
+    }
+
+    /// Fold one eviction outcome into the process health and the durable marker.
+    fn record_session_storage_health(
+        &mut self,
+        outcome: &EvictionOutcome,
+        clear_before: i64,
+        now_ms: u64,
+    ) {
+        self.session_health.retained_unarchived = outcome.retained_unarchived;
+        self.session_health.detail_dropped = self
+            .session_health
+            .detail_dropped
+            .saturating_add(outcome.detail_dropped);
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let mut changed = false;
+        if outcome.detail_dropped > 0 && outcome.dropped_bytes > 0 {
+            let loss = self
+                .session_detail_loss
+                .get_or_insert_with(|| SessionDetailLossFile {
+                    version: 1,
+                    rows: 0,
+                    bytes: 0,
+                    first_ms: None,
+                    last_ms: None,
+                    since_ms: now,
+                    updated_ms: now,
+                });
+            loss.rows = loss.rows.saturating_add(outcome.detail_dropped);
+            loss.bytes = loss.bytes.saturating_add(outcome.dropped_bytes);
+            loss.first_ms = Some(loss.first_ms.map_or(outcome.dropped_first_ms, |first| {
+                first.min(outcome.dropped_first_ms)
+            }));
+            loss.last_ms = Some(loss.last_ms.map_or(outcome.dropped_last_ms, |last| {
+                last.max(outcome.dropped_last_ms)
+            }));
+            loss.updated_ms = now;
+            changed = true;
+        }
+        if self.session_detail_loss.is_none() {
+            // Establish the confirmation window; history before this point is
+            // reported as unconfirmed rather than complete.
+            self.session_detail_loss = Some(SessionDetailLossFile {
+                version: 1,
+                rows: 0,
+                bytes: 0,
+                first_ms: None,
+                last_ms: None,
+                since_ms: now,
+                updated_ms: now,
+            });
+            changed = true;
+        }
+        if let Some(loss) = &mut self.session_detail_loss
+            && loss.last_ms.is_some_and(|last| last < clear_before)
+        {
+            // The affected range has left the session retention window.
+            *loss = SessionDetailLossFile {
+                version: 1,
+                rows: 0,
+                bytes: 0,
+                first_ms: None,
+                last_ms: None,
+                since_ms: now,
+                updated_ms: now,
+            };
+            changed = true;
+        }
+        if changed && let Some(loss) = &self.session_detail_loss {
+            match persist_session_detail_loss(self.ingest.directory(), loss) {
+                Ok(()) => self.detail_loss_persisted = true,
+                Err(error) => {
+                    // Without a durable marker, completeness cannot be claimed
+                    // after a restart. Say so immediately.
+                    self.detail_loss_persisted = false;
+                    self.session_health.last_error =
+                        Some(format!("session detail loss marker: {error}"));
+                }
+            }
+        }
+    }
+
     fn projection(&self) -> io::Result<&Projection> {
         self.projection
             .as_ref()
@@ -1541,10 +1743,14 @@ impl TrafficEngine {
             let archived_candidates =
                 self.maintain_session_archive(received_at_ms, cutoff, 0, disk_reservation)?;
             let projection = self.projection()?;
+            let stale_cutoff =
+                i64::try_from(received_at_ms.saturating_sub(projection.stale_open_grace_ms))
+                    .unwrap_or(i64::MAX);
             archived_candidates
                 .into_iter()
                 .filter(|key| {
-                    !totals.contains_key(key) && projection.is_hot_evict_eligible(*key, cutoff)
+                    !totals.contains_key(key)
+                        && projection.is_hot_evict_eligible(*key, cutoff, stale_cutoff)
                 })
                 .collect()
         } else {

@@ -15,6 +15,7 @@ interface GatewayState {
   agentVersion: string | null;
   releases: Release[] | null;
   releaseCheckStatus: "loading" | "ready" | "error";
+  storageWarning: string | null;
 }
 
 const INITIAL_STATE: GatewayState = {
@@ -25,6 +26,7 @@ const INITIAL_STATE: GatewayState = {
   agentVersion: null,
   releases: null,
   releaseCheckStatus: "loading",
+  storageWarning: null,
 };
 const GatewayStatusContext = createContext(INITIAL_STATE);
 
@@ -111,7 +113,8 @@ function GatewayStatusConnection({ children }: { children: ReactNode }) {
           current.gatewayStatus === next.gatewayStatus &&
           current.streamStatus === next.streamStatus &&
           current.controllerVersion === next.controllerVersion &&
-          current.agentVersion === next.agentVersion
+          current.agentVersion === next.agentVersion &&
+          current.storageWarning === next.storageWarning
           ? current
           : next;
       });
@@ -137,6 +140,7 @@ function GatewayStatusConnection({ children }: { children: ReactNode }) {
               offline_after_ms: number;
               agent_version?: string;
             } | null;
+            storage?: { warning?: string | null } | null;
           };
         };
         if (!active || controller.signal.aborted || document.hidden) return;
@@ -148,6 +152,7 @@ function GatewayStatusConnection({ children }: { children: ReactNode }) {
           gatewayName: gateway?.name || gateway?.id || null,
           controllerVersion: data.controller_version || null,
           agentVersion: gateway?.agent_version || null,
+          storageWarning: data.storage?.warning || null,
         });
         if (!gateway || gateway.last_seen >= lastSeen) {
           lastSeen = gateway?.last_seen ?? 0;
@@ -262,6 +267,7 @@ export function useGatewayStatus() {
     agentVersion: state.agentVersion,
     releases: state.releases,
     releaseCheckStatus: state.releaseCheckStatus,
+    storageWarning: state.storageWarning,
     isLive:
       state.streamStatus === "loading"
         ? ("loading" as const)
