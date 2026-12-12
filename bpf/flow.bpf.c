@@ -403,6 +403,7 @@ enum packet_stage {
     STAGE_OBSERVE_EGRESS,
     STAGE_FINISH_INGRESS,
     STAGE_FINISH_EGRESS,
+    STAGE_FLAGS_EGRESS,
     STAGE_COUNT,
 };
 int netqmon_observe_ingress(struct __sk_buff *skb);
@@ -411,11 +412,14 @@ int netqmon_finish_ingress(struct __sk_buff *skb);
 int netqmon_finish_egress(struct __sk_buff *skb);
 int netqmon_sample_ingress(struct __sk_buff *skb);
 int netqmon_sample_egress(struct __sk_buff *skb);
+int netqmon_flags_egress(struct __sk_buff *skb);
 struct packet_stage_context {
     struct flow_key key;
     __u32 network_offset;
     __u32 original_length;
     __u32 policy_only;
+    __u8 tcp_flags;
+    __u8 reserved[3];
 };
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -435,7 +439,8 @@ struct {
                [STAGE_OBSERVE_INGRESS] = (void *)&netqmon_observe_ingress,
                [STAGE_OBSERVE_EGRESS] = (void *)&netqmon_observe_egress,
                [STAGE_FINISH_INGRESS] = (void *)&netqmon_finish_ingress,
-               [STAGE_FINISH_EGRESS] = (void *)&netqmon_finish_egress},
+               [STAGE_FINISH_EGRESS] = (void *)&netqmon_finish_egress,
+               [STAGE_FLAGS_EGRESS] = (void *)&netqmon_flags_egress},
 };
 static void (*bpf_tail_call)(void *ctx, void *map, __u32 index) = (void *)12;
 static __always_inline int maybe_capture_sample(struct __sk_buff *skb,
@@ -453,6 +458,21 @@ static __always_inline int maybe_capture_sample(struct __sk_buff *skb,
     bpf_tail_call(skb, &packet_stages, key->hook == NETQMON_HOOK_EGRESS
                   ? STAGE_SAMPLE_EGRESS : STAGE_SAMPLE_INGRESS);
     return 0;
+}
+
+/* Policy-only egress skips accounting stages, so hand its TCP flags to a
+ * dedicated stage. Inlining the lookup into both parsers made the verifier
+ * reject MIPS32's main program; the tail call keeps it out of that program. */
+static __always_inline void maybe_record_flow_flags(struct __sk_buff *skb,
+    struct flow_key *key, __u8 tcp_flags)
+{
+    __u32 zero = 0;
+    struct packet_stage_context *ctx = bpf_map_lookup_elem(&packet_context, &zero);
+    if (!ctx)
+        return;
+    ctx->key = *key;
+    ctx->tcp_flags = tcp_flags;
+    bpf_tail_call(skb, &packet_stages, STAGE_FLAGS_EGRESS);
 }
 
 #endif
@@ -825,15 +845,28 @@ static __always_inline __u8 read_tcp_flags(__u8 *cursor, void *data_end)
  * avoid counting forwarded bytes twice. Its TCP flags are still per-direction
  * lifecycle evidence, so widen the existing direction entry without adding
  * bytes or packets. A missing entry is ignored rather than created, which
- * keeps byte accounting and lifecycle evidence independent. */
-static __always_inline void record_flow_flags(struct flow_key *key,
-                                              __u8 tcp_flags)
+ * keeps byte accounting and lifecycle evidence independent.
+ *
+ * Keep one shared copy on normal kernels: inlining a map lookup into both
+ * parsers of both programs enlarged the verifier's main-program state space.
+ * MIPS32 has no BPF-to-BPF calls and inlines this small helper. */
+static NETQMON_BPF_SUBPROGRAM void record_flow_flags(struct flow_key *key,
+                                                     __u8 tcp_flags)
 {
     struct flow_value *existing;
 
     if (!tcp_flags)
         return;
+#ifdef NETQMON_BPF_NO_SUBPROGRAMS
     existing = bpf_map_lookup_elem(&flow_map, key);
+#else
+    /* Older verifiers do not accept a generic subprogram memory argument as a
+     * map key, so hand the lookup a bounded stack copy. */
+    struct flow_key local_key;
+
+    __builtin_memcpy(&local_key, key, sizeof(local_key));
+    existing = bpf_map_lookup_elem(&flow_map, &local_key);
+#endif
     if (existing)
         __sync_fetch_and_or(&existing->tcp_flags, tcp_flags);
 }
@@ -895,8 +928,14 @@ static __always_inline int parse_ipv4(struct __sk_buff *skb, __u8 *cursor,
             }
         }
         if (NETQMON_POLICY_ONLY(policy_only)) {
-            if (key.protocol == IPPROTO_TCP)
-                record_flow_flags(&key, read_tcp_flags(cursor + ihl, data_end));
+            if (hook == NETQMON_HOOK_EGRESS && key.protocol == IPPROTO_TCP) {
+                __u8 flags = read_tcp_flags(cursor + ihl, data_end);
+#ifdef NETQMON_BPF_NO_SUBPROGRAMS
+                maybe_record_flow_flags(skb, &key, flags);
+#else
+                record_flow_flags(&key, flags);
+#endif
+            }
             return TC_ACT_OK;
         }
         if (key.protocol == IPPROTO_TCP) {
@@ -1011,9 +1050,15 @@ static __always_inline int parse_ipv6(struct __sk_buff *skb, __u8 *cursor,
                     }
                 }
                 if (NETQMON_POLICY_ONLY(policy_only)) {
-                    if (next_header == IPPROTO_TCP)
-                        record_flow_flags(&key,
-                                          read_tcp_flags(cursor, data_end));
+                    if (hook == NETQMON_HOOK_EGRESS &&
+                        next_header == IPPROTO_TCP) {
+                        __u8 flags = read_tcp_flags(cursor, data_end);
+#ifdef NETQMON_BPF_NO_SUBPROGRAMS
+                        maybe_record_flow_flags(skb, &key, flags);
+#else
+                        record_flow_flags(&key, flags);
+#endif
+                    }
                     return TC_ACT_OK;
                 }
             }
@@ -1304,6 +1349,24 @@ int netqmon_observe_egress(struct __sk_buff *skb)
     return tail_call_or_drop(skb, action, STAGE_FINISH_EGRESS);
 #else
     return action;
+#endif
+}
+
+SEC("tc")
+int netqmon_flags_egress(struct __sk_buff *skb)
+{
+    __u32 zero = 0;
+    struct packet_stage_context *ctx = bpf_map_lookup_elem(&packet_context, &zero);
+
+    if (ctx) {
+        struct flow_key local_key = ctx->key;
+
+        record_flow_flags(&local_key, ctx->tcp_flags);
+    }
+#ifdef NETQMON_QOS_PRIORITY
+    return tail_call_or_drop(skb, TC_ACT_OK, STAGE_FINISH_EGRESS);
+#else
+    return TC_ACT_OK;
 #endif
 }
 
