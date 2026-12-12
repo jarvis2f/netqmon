@@ -45,6 +45,7 @@ import { SimpleTooltip } from "@/components/ui/tooltip";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { StatusBadge } from "@/components/network/status-badge";
 import { useTheme } from "@/components/theme-provider";
+import { copyText } from "@/lib/clipboard";
 import { formatBytes, formatPercent, formatTimestamp } from "@/lib/formatters";
 import type {
   ApiEnvelope,
@@ -496,43 +497,13 @@ export function SettingsDashboard({ username }: { username: string }) {
     if (!diagnostics) return;
     setCopiedDiag(false);
 
-    const diagnosticsJson = JSON.stringify(diagnostics, null, 2);
-
-    try {
-      let copied = false;
-
-      if (navigator.clipboard?.writeText) {
-        try {
-          await navigator.clipboard.writeText(diagnosticsJson);
-          copied = true;
-        } catch {}
-      }
-
-      if (!copied) {
-        const textarea = document.createElement("textarea");
-        textarea.value = diagnosticsJson;
-        textarea.setAttribute("readonly", "");
-        textarea.style.position = "fixed";
-        textarea.style.opacity = "0";
-        document.body.appendChild(textarea);
-
-        try {
-          textarea.select();
-          copied = document.execCommand("copy");
-        } finally {
-          document.body.removeChild(textarea);
-        }
-      }
-
-      if (!copied) {
-        showToast({ title: t("diagnostics.copyError"), status: "error" });
-        return;
-      }
-      setCopiedDiag(true);
-      setTimeout(() => setCopiedDiag(false), 2000);
-    } catch {
+    const copied = await copyText(JSON.stringify(diagnostics, null, 2));
+    if (!copied) {
       showToast({ title: t("diagnostics.copyError"), status: "error" });
+      return;
     }
+    setCopiedDiag(true);
+    setTimeout(() => setCopiedDiag(false), 2000);
   };
 
   const updateRetentionField = (

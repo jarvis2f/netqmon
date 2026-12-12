@@ -201,18 +201,20 @@ export function PropertyRow({
   };
 
   const textContent = (
-    <span className={cn(mono && "font-mono tabular-nums")}>{value ?? "—"}</span>
+    <span className={cn("min-w-0", mono && "font-mono tabular-nums")}>
+      {value ?? "—"}
+    </span>
   );
 
   return (
     <div
       className={cn(
-        "flex items-center justify-between py-1.5 border-b border-border/50 text-xs",
+        "flex items-center justify-between gap-2 py-1.5 border-b border-border/50 text-xs",
         className,
       )}
     >
       <span className="text-foreground-muted font-medium">{label}</span>
-      <div className="flex items-center gap-1.5 font-medium text-foreground">
+      <div className="flex min-w-0 items-center gap-1.5 font-medium text-foreground">
         {href ? (
           <a
             href={href}

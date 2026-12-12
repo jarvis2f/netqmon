@@ -14,6 +14,7 @@ import { CountryFlag } from "@/components/icons/country-flag";
 import { DataTable, type ColumnDef } from "@/components/data/data-table";
 import { RankList } from "@/components/data/rank-list";
 import { CategoryDistribution } from "@/components/data/category-distribution";
+import { LookupValue } from "@/components/network/lookup-value";
 import { PropertyRow, SidePanel } from "@/components/overlays/side-panel";
 import { EmptyState } from "@/components/states/empty-state";
 import { ErrorState } from "@/components/states/error-state";
@@ -224,39 +225,28 @@ export function DestinationsDashboard({
     {
       id: "ip",
       header: t("columns.ip"),
-      cell: (row) =>
-        !row.domain && !isLocalIp(row.remote_ip) ? (
-          <a
-            href={ipInfoUrl(row.remote_ip)}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={(e) => e.stopPropagation()}
-            className="group inline-flex items-center gap-1 font-mono text-foreground hover:text-accent hover:underline"
-            title={row.remote_ip}
-          >
-            <span>{row.remote_ip}</span>
-            <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-          </a>
-        ) : (
-          <span className="font-mono">{row.remote_ip}</span>
-        ),
+      cell: (row) => (
+        <LookupValue
+          value={row.remote_ip}
+          href={
+            !row.domain && !isLocalIp(row.remote_ip)
+              ? ipInfoUrl(row.remote_ip)
+              : undefined
+          }
+          className="font-mono"
+        />
+      ),
     },
     {
       id: "domain",
       header: t("columns.domain"),
       cell: (row) =>
         row.domain ? (
-          <a
+          <LookupValue
+            value={row.domain}
             href={cloudflareDomainUrl(row.domain)}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={(e) => e.stopPropagation()}
-            className="group inline-flex max-w-64 items-center gap-1 truncate text-foreground hover:text-accent hover:underline"
-            title={row.domain}
-          >
-            <span className="truncate">{row.domain}</span>
-            <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-          </a>
+            className="max-w-64"
+          />
         ) : (
           <span className="text-foreground-muted">{tStatus("unknown")}</span>
         ),
@@ -512,26 +502,30 @@ export function DestinationsDashboard({
               </h3>
               <PropertyRow
                 label={t("properties.ip")}
-                value={selected.remote_ip}
-                href={
-                  !selected.domain && !isLocalIp(selected.remote_ip)
-                    ? ipInfoUrl(selected.remote_ip)
-                    : undefined
+                value={
+                  <LookupValue
+                    value={selected.remote_ip}
+                    href={
+                      !selected.domain && !isLocalIp(selected.remote_ip)
+                        ? ipInfoUrl(selected.remote_ip)
+                        : undefined
+                    }
+                    className="font-mono tabular-nums"
+                  />
                 }
-                external={!selected.domain && !isLocalIp(selected.remote_ip)}
-                copyable
-                mono
               />
               <PropertyRow
                 label={t("properties.domain")}
-                value={selected.domain || tStatus("unknown")}
-                href={
-                  selected.domain
-                    ? cloudflareDomainUrl(selected.domain)
-                    : undefined
+                value={
+                  selected.domain ? (
+                    <LookupValue
+                      value={selected.domain}
+                      href={cloudflareDomainUrl(selected.domain)}
+                    />
+                  ) : (
+                    tStatus("unknown")
+                  )
                 }
-                external
-                copyable={Boolean(selected.domain)}
               />
               <PropertyRow
                 label={t("properties.country")}

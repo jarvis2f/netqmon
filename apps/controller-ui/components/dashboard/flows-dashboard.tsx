@@ -2,13 +2,13 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "@/lib/navigation";
-import { ExternalLink } from "lucide-react";
 import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
 import { ApplicationIcon } from "@/components/icons/application-icon";
 import { CategoryIcon } from "@/components/icons/category-icon";
 import { ClientDeviceIcon } from "@/components/icons/client-device-icon";
 import { ProtocolIcon } from "@/components/icons/protocol-icon";
+import { LookupValue } from "@/components/network/lookup-value";
 import {
   DataTable,
   type ColumnDef,
@@ -537,17 +537,11 @@ export function FlowsDashboard(props: Props) {
               {row.domain}
             </div>
           ) : !isLocalIp(row.remote_ip) ? (
-            <a
+            <LookupValue
+              value={row.remote_ip}
               href={ipInfoUrl(row.remote_ip)}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={(e) => e.stopPropagation()}
-              className="group inline-flex max-w-56 items-center gap-1 truncate font-mono text-foreground hover:text-accent hover:underline"
-              title={row.remote_ip}
-            >
-              <span className="truncate">{row.remote_ip}</span>
-              <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-            </a>
+              className="max-w-56 font-mono"
+            />
           ) : (
             <div className="max-w-56 truncate font-mono" title={row.remote_ip}>
               {row.remote_ip}

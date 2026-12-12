@@ -227,7 +227,11 @@ export function DataTable<T>({
                     onClick={() => onRowClick?.(row)}
                     tabIndex={onRowClick ? 0 : undefined}
                     onKeyDown={(e) => {
-                      if (onRowClick && (e.key === "Enter" || e.key === " ")) {
+                      if (
+                        onRowClick &&
+                        e.target === e.currentTarget &&
+                        (e.key === "Enter" || e.key === " ")
+                      ) {
                         e.preventDefault();
                         onRowClick(row);
                       }

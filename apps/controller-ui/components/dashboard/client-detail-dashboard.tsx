@@ -10,7 +10,6 @@ import {
   ArrowLeft,
   ArrowUp,
   Database,
-  ExternalLink,
   Pencil,
 } from "lucide-react";
 import { useTranslations } from "use-intl";
@@ -23,6 +22,7 @@ import {
 import { DataTable, type ColumnDef } from "@/components/data/data-table";
 import { MetricCard } from "@/components/data/metric-card";
 import { ApplicationIdentity } from "@/components/network/application-identity";
+import { LookupValue } from "@/components/network/lookup-value";
 import { DotStatus } from "@/components/network/status-badge";
 import { FlowPanel } from "@/components/overlays/flow-panel";
 import { EmptyState } from "@/components/states/empty-state";
@@ -162,9 +162,8 @@ export function ClientDetailDashboard({
   const [traffic, setTraffic] = useState<TrafficPayload | null>(null);
   const [detailLoading, setDetailLoading] = useState(true);
   const [detailError, setDetailError] = useState<string | null>(null);
-  const [associations, setAssociations] = useState<
-    CachedTabData<AssociationsPayload> | null
-  >(null);
+  const [associations, setAssociations] =
+    useState<CachedTabData<AssociationsPayload> | null>(null);
   const [associationsLoading, setAssociationsLoading] = useState(false);
   const [associationsError, setAssociationsError] = useState<string | null>(
     null,
@@ -253,10 +252,7 @@ export function ClientDetailDashboard({
         const [detailEnvelope, trafficEnvelope] = (await Promise.all([
           detailResponse.json(),
           trafficResponse.json(),
-        ])) as [
-          ApiEnvelope<ClientDetailPayload>,
-          ApiEnvelope<TrafficPayload>,
-        ];
+        ])) as [ApiEnvelope<ClientDetailPayload>, ApiEnvelope<TrafficPayload>];
         if (!detailResponse.ok)
           throw new Error(
             detailEnvelope.error?.message ??
@@ -416,9 +412,7 @@ export function ClientDetailDashboard({
         null;
       const client = scope === "all" ? clientTraffic : (rates?.[scope] ?? null);
       setRealtime(client);
-      const addresses = new Set(
-        detail.addresses.map((address) => address.ip),
-      );
+      const addresses = new Set(detail.addresses.map((address) => address.ip));
       const count = snapshot.active_flow_counts
         ? Array.from(addresses).reduce(
             (total, address) =>
@@ -570,15 +564,11 @@ export function ClientDetailDashboard({
       id: "domain",
       header: "Domain",
       cell: (row) => (
-        <a
+        <LookupValue
+          value={row.domain}
           href={cloudflareDomainUrl(row.domain)}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="group inline-flex items-center gap-1 font-medium text-foreground hover:text-accent hover:underline"
-        >
-          <span>{row.domain}</span>
-          <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-        </a>
+          className="font-medium"
+        />
       ),
     },
     {
@@ -613,26 +603,17 @@ export function ClientDetailDashboard({
       cell: (row) => (
         <div>
           {row.domain ? (
-            <a
+            <LookupValue
+              value={row.domain}
               href={cloudflareDomainUrl(row.domain)}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="group inline-flex items-center gap-1 font-medium text-foreground hover:text-accent hover:underline"
-            >
-              <span>{row.domain}</span>
-              <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-            </a>
+              className="font-medium"
+            />
           ) : !isLocalIp(row.remote_ip) ? (
-            <a
+            <LookupValue
+              value={row.remote_ip}
               href={ipInfoUrl(row.remote_ip)}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="group inline-flex items-center gap-1 font-mono font-medium text-foreground hover:text-accent hover:underline"
-              title={row.remote_ip}
-            >
-              <span>{row.remote_ip}</span>
-              <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-            </a>
+              className="font-mono font-medium"
+            />
           ) : (
             <div className="font-mono">{row.remote_ip}</div>
           )}
@@ -691,17 +672,11 @@ export function ClientDetailDashboard({
           {row.domain ? (
             <div>{row.domain}</div>
           ) : !isLocalIp(row.remote_ip) ? (
-            <a
+            <LookupValue
+              value={row.remote_ip}
               href={ipInfoUrl(row.remote_ip)}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={(e) => e.stopPropagation()}
-              className="group inline-flex items-center gap-1 font-mono text-foreground hover:text-accent hover:underline"
-              title={row.remote_ip}
-            >
-              <span>{row.remote_ip}</span>
-              <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-            </a>
+              className="font-mono"
+            />
           ) : (
             <div className="font-mono">{row.remote_ip}</div>
           )}
@@ -796,7 +771,8 @@ export function ClientDetailDashboard({
     const tabLoading = associationsLoading || !associationsReady;
     if (associationsError)
       return tabErrorState(associationsError, retryAssociations);
-    const payload = associationsReady && associations ? associations.data : null;
+    const payload =
+      associationsReady && associations ? associations.data : null;
     const notice = truncationNotice(
       associationsReady && Boolean(associations?.truncated),
     );

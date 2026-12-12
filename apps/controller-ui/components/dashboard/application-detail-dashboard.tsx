@@ -9,7 +9,6 @@ import {
   Info,
   Network,
   Users,
-  ExternalLink,
 } from "lucide-react";
 import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
@@ -22,6 +21,7 @@ import {
   type TimeRangeValue,
 } from "@/components/data/time-range-picker";
 import { ApplicationIdentity } from "@/components/network/application-identity";
+import { LookupValue } from "@/components/network/lookup-value";
 import { protocolApplicationName } from "@/lib/application-identity";
 import { FlowPanel } from "@/components/overlays/flow-panel";
 import { EmptyState } from "@/components/states/empty-state";
@@ -360,15 +360,11 @@ export function ApplicationDetailDashboard({
       id: "domain",
       header: "Domain",
       cell: (row) => (
-        <a
+        <LookupValue
+          value={row.domain}
           href={cloudflareDomainUrl(row.domain)}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="group inline-flex items-center gap-1 font-medium text-foreground hover:text-accent hover:underline"
-        >
-          <span>{row.domain}</span>
-          <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-        </a>
+          className="font-medium"
+        />
       ),
     },
     {
@@ -403,26 +399,17 @@ export function ApplicationDetailDashboard({
       cell: (row) => (
         <div>
           {row.domain ? (
-            <a
+            <LookupValue
+              value={row.domain}
               href={cloudflareDomainUrl(row.domain)}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="group inline-flex items-center gap-1 font-medium text-foreground hover:text-accent hover:underline"
-            >
-              <span>{row.domain}</span>
-              <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-            </a>
+              className="font-medium"
+            />
           ) : !isLocalIp(row.remote_ip) ? (
-            <a
+            <LookupValue
+              value={row.remote_ip}
               href={ipInfoUrl(row.remote_ip)}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="group inline-flex items-center gap-1 font-mono font-medium text-foreground hover:text-accent hover:underline"
-              title={row.remote_ip}
-            >
-              <span>{row.remote_ip}</span>
-              <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-            </a>
+              className="font-mono font-medium"
+            />
           ) : (
             <div className="font-medium font-mono">{row.remote_ip}</div>
           )}
@@ -478,17 +465,11 @@ export function ApplicationDetailDashboard({
           {row.domain ? (
             <div>{row.domain}</div>
           ) : !isLocalIp(row.remote_ip) ? (
-            <a
+            <LookupValue
+              value={row.remote_ip}
               href={ipInfoUrl(row.remote_ip)}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={(e) => e.stopPropagation()}
-              className="group inline-flex items-center gap-1 font-mono text-foreground hover:text-accent hover:underline"
-              title={row.remote_ip}
-            >
-              <span>{row.remote_ip}</span>
-              <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-            </a>
+              className="font-mono"
+            />
           ) : (
             <div className="font-mono">{row.remote_ip}</div>
           )}
