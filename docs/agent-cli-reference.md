@@ -274,6 +274,7 @@ Every configuration option can be overridden via environment variables:
 | `NETQMON_TELEMETRY_TIMEOUT_MS` | `telemetry_timeout_ms` | `30000` |
 | `NETQMON_MAX_FLOWS` | `max_flows` | `65536` |
 | `NETQMON_SAMPLE_ENABLED` | `sample_enabled` | `true` |
+| `NETQMON_PUBLIC_ADDRESS_URL` | *(environment only)* | `https://api.ipify.org`; echoes the gateway WAN address used to place it on the map, empty disables discovery |
 | `NETQMON_LOG_LEVEL` | `log_level` | `info` |
 | `NETQMON_SOCKET_PATH` | *(Diagnostics socket)* | `/var/run/netqmon-agent.sock` |
 

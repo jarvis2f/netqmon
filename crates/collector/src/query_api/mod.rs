@@ -399,12 +399,17 @@ struct FlowPageOptions {
 }
 
 async fn overview_status(State(state): State<CollectorState>) -> Response {
-    let topology = state
-        .realtime_snapshot()
+    let snapshot = state.realtime_snapshot();
+    let topology = snapshot
         .gateway_health
         .as_ref()
         .and_then(|health| health.topology.as_ref())
         .map(|topology| json!({ "topology_mode": topology.topology_mode }));
+    let public_address = snapshot
+        .gateway_health
+        .as_ref()
+        .map(|health| health.public_address.clone())
+        .unwrap_or_default();
     let inner = state.query();
     let gateway = if let Some(clickhouse) = inner.storage.clickhouse_storage() {
         match clickhouse.client().query_json(
@@ -452,12 +457,42 @@ async fn overview_status(State(state): State<CollectorState>) -> Response {
         gateway["offline_after_ms"] = json!(offline_after_ms);
         gateway
     });
+    let (latitude, longitude) = if gateway.is_some() {
+        gateway_coordinates(inner.geo_provider.as_ref(), &public_address)
+    } else {
+        (None, None)
+    };
+    let gateway = gateway.map(|mut gateway| {
+        if let Some(object) = gateway.as_object_mut() {
+            object.insert("latitude".to_owned(), json!(latitude));
+            object.insert("longitude".to_owned(), json!(longitude));
+        }
+        gateway
+    });
     api_ok(json!({
         "gateway_status": gateway_status,
         "gateway": gateway,
         "controller_version": env!("CARGO_PKG_VERSION"),
         "topology": topology,
     }))
+}
+
+/// Geolocates the gateway WAN address reported by the agent.
+fn gateway_coordinates(
+    geo_provider: &dyn GeoProvider,
+    public_address: &str,
+) -> (Option<f64>, Option<f64>) {
+    let Some(ip) = public_address.parse::<IpAddr>().ok() else {
+        return (None, None);
+    };
+    match geo_provider.lookup(ip) {
+        Ok(Some(record)) => (record.latitude, record.longitude),
+        Ok(None) => (None, None),
+        Err(error) => {
+            tracing::warn!(%ip, %error, "Gateway geo lookup failed");
+            (None, None)
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -502,6 +537,11 @@ async fn overview(
                 let warning = capture_warning(&gateway_status, &snapshot);
                 if let Some(gateway) = value["gateway"].as_object_mut() {
                     let health = snapshot.gateway_health.as_ref();
+                    let (latitude, longitude) = health.map_or((None, None), |value| {
+                        gateway_coordinates(inner.geo_provider.as_ref(), &value.public_address)
+                    });
+                    gateway.insert("latitude".to_owned(), json!(latitude));
+                    gateway.insert("longitude".to_owned(), json!(longitude));
                     if let Some(health) = health {
                         gateway.insert("agent_version".to_owned(), json!(health.agent_version));
                         gateway.insert("kernel_version".to_owned(), json!(health.kernel_version));

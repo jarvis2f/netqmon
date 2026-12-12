@@ -1,5 +1,15 @@
 use super::*;
 
+/// The V1 baseline predates gateway coordinates: they are additive and stay
+/// null until the agent reports a public address.
+fn with_gateway_location(mut body: serde_json::Value) -> serde_json::Value {
+    if let Some(gateway) = body["data"]["gateway"].as_object_mut() {
+        gateway.insert("latitude".to_owned(), serde_json::Value::Null);
+        gateway.insert("longitude".to_owned(), serde_json::Value::Null);
+    }
+    body
+}
+
 #[tokio::test]
 async fn query_api_parity_against_frozen_sqlite_on_fixtures() {
     let internal = FlowDelta {
@@ -446,7 +456,11 @@ async fn parity_covers_zero_byte_unknown_protocol_null_last_seen_and_paging() {
     let overview = ok(&traffic, "/internal/overview?summary=true").await;
     assert_eq!(
         overview,
-        frozen_v1_http("tests", 499, "/internal/overview?summary=true")
+        with_gateway_location(frozen_v1_http(
+            "tests",
+            499,
+            "/internal/overview?summary=true"
+        ))
     );
     assert_eq!(overview["data"]["device_count"], 1);
     assert_eq!(overview["data"]["application_count"], 2);
@@ -1079,8 +1093,12 @@ async fn overview_uses_traffic_store_when_legacy_tables_empty() {
         FlowAttribution::default(),
     ];
     let (_dir, traffic) = fixture(&[(b1, attrs1), (b2, attrs2)], false);
-    let expected_full = frozen_v1_http("tests", 1156, "/internal/overview");
-    let expected_summary = frozen_v1_http("tests", 1157, "/internal/overview?summary=true");
+    let expected_full = with_gateway_location(frozen_v1_http("tests", 1156, "/internal/overview"));
+    let expected_summary = with_gateway_location(frozen_v1_http(
+        "tests",
+        1157,
+        "/internal/overview?summary=true",
+    ));
 
     assert_no_legacy_tables(&traffic);
 

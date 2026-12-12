@@ -53,7 +53,12 @@ interface DestinationsMapProps {
   loading?: boolean;
   className?: string;
   sourceGatewayName?: string;
-  sourceCoordinates?: { lat: number; lng: number };
+  /**
+   * Gateway coordinates resolved from the public address the agent reports.
+   * `null` means the location is unknown: arcs are omitted rather than drawn
+   * from a guessed origin.
+   */
+  sourceCoordinates: { lat: number; lng: number } | null;
 }
 
 function bezierPoint(c: BezierCurve, t: number): Point {
@@ -91,8 +96,8 @@ export function DestinationsMap({
   onSelectDestination,
   loading = false,
   className = "",
-  sourceGatewayName = "Gateway",
-  sourceCoordinates = { lat: 30.2741, lng: 120.1551 },
+  sourceGatewayName,
+  sourceCoordinates,
 }: DestinationsMapProps) {
   const t = useTranslations("destinations");
   const tStatus = useTranslations("common.status");
@@ -191,10 +196,12 @@ export function DestinationsMap({
       const rect = map.getContainer().getBoundingClientRect();
       svg.setAttribute("viewBox", `0 0 ${rect.width} ${rect.height}`);
 
-      const homePoint = map.latLngToContainerPoint([
-        sourceCoordinates.lat,
-        sourceCoordinates.lng,
-      ]);
+      const homePoint = sourceCoordinates
+        ? map.latLngToContainerPoint([
+            sourceCoordinates.lat,
+            sourceCoordinates.lng,
+          ])
+        : null;
 
       const colors = {
         glow: isDark ? "rgba(0, 229, 255, 0.08)" : "rgba(2, 132, 199, 0.08)",
@@ -219,21 +226,24 @@ export function DestinationsMap({
         labelStroke: isDark ? "#07131f" : "#ffffff",
       };
 
-      const homeHalo = document.createElementNS(SVG_NS, "circle");
-      homeHalo.setAttribute("cx", String(homePoint.x));
-      homeHalo.setAttribute("cy", String(homePoint.y));
-      homeHalo.setAttribute("r", "16");
-      homeHalo.setAttribute("fill", colors.homeHaloFill);
-      homeHalo.setAttribute("stroke", colors.homeHaloStroke);
-      homeHalo.setAttribute("stroke-width", "1.5");
-      svg.appendChild(homeHalo);
+      if (homePoint) {
+        const homeHalo = document.createElementNS(SVG_NS, "circle");
+        homeHalo.setAttribute("cx", String(homePoint.x));
+        homeHalo.setAttribute("cy", String(homePoint.y));
+        homeHalo.setAttribute("r", "16");
+        homeHalo.setAttribute("fill", colors.homeHaloFill);
+        homeHalo.setAttribute("stroke", colors.homeHaloStroke);
+        homeHalo.setAttribute("stroke-width", "1.5");
+        svg.appendChild(homeHalo);
 
-      const homeDot = document.createElementNS(SVG_NS, "circle");
-      homeDot.setAttribute("cx", String(homePoint.x));
-      homeDot.setAttribute("cy", String(homePoint.y));
-      homeDot.setAttribute("r", "5");
-      homeDot.setAttribute("fill", colors.homeDot);
-      svg.appendChild(homeDot);
+        const homeDot = document.createElementNS(SVG_NS, "circle");
+        homeDot.setAttribute("cx", String(homePoint.x));
+        homeDot.setAttribute("cy", String(homePoint.y));
+        homeDot.setAttribute("r", "5");
+        homeDot.setAttribute("fill", colors.homeDot);
+        homeDot.setAttribute("data-origin", "gateway");
+        svg.appendChild(homeDot);
+      }
 
       validItems.forEach((flow) => {
         if (flow.latitude === null || flow.longitude === null) return;
@@ -241,61 +251,106 @@ export function DestinationsMap({
           flow.latitude,
           flow.longitude,
         ]);
-        const curve = getCurve(homePoint, dest);
+        const curve = homePoint ? getCurve(homePoint, dest) : null;
 
-        const down = flow.download_bytes;
-        const up = flow.upload_bytes;
-        const total = down + up;
-        const ratio = Math.max(0, Math.min(1, total / maxTraffic));
-        const width = 1.4 + Math.min(12, Math.pow(ratio, 0.6) * 9);
+        if (curve) {
+          const down = flow.download_bytes;
+          const up = flow.upload_bytes;
+          const total = down + up;
+          const ratio = Math.max(0, Math.min(1, total / maxTraffic));
+          const width = 1.4 + Math.min(12, Math.pow(ratio, 0.6) * 9);
 
-        const glow = document.createElementNS(SVG_NS, "path");
-        glow.setAttribute("d", curvePath(curve));
-        glow.setAttribute("fill", "none");
-        glow.setAttribute("stroke", colors.glow);
-        glow.setAttribute("stroke-width", String(width + 7));
-        glow.setAttribute("stroke-linecap", "round");
-        svg.appendChild(glow);
+          const glow = document.createElementNS(SVG_NS, "path");
+          glow.setAttribute("d", curvePath(curve));
+          glow.setAttribute("fill", "none");
+          glow.setAttribute("stroke", colors.glow);
+          glow.setAttribute("stroke-width", String(width + 7));
+          glow.setAttribute("stroke-linecap", "round");
+          svg.appendChild(glow);
 
-        const base = document.createElementNS(SVG_NS, "path");
-        base.setAttribute("d", curvePath(curve));
-        base.setAttribute("fill", "none");
-        base.setAttribute("stroke", colors.base);
-        base.setAttribute("stroke-width", String(width + 1.2));
-        base.setAttribute("stroke-linecap", "round");
-        svg.appendChild(base);
+          const base = document.createElementNS(SVG_NS, "path");
+          base.setAttribute("d", curvePath(curve));
+          base.setAttribute("fill", "none");
+          base.setAttribute("stroke", colors.base);
+          base.setAttribute("stroke-width", String(width + 1.2));
+          base.setAttribute("stroke-linecap", "round");
+          svg.appendChild(base);
 
-        const dShare = total > 0 ? down / total : 0.5;
-        const downPath = document.createElementNS(SVG_NS, "path");
-        downPath.setAttribute("d", curvePath(curve));
-        downPath.setAttribute("fill", "none");
-        downPath.setAttribute("stroke", colors.download);
-        downPath.setAttribute(
-          "stroke-opacity",
-          String(Math.min(0.75, 0.3 + dShare * 0.45)),
-        );
-        downPath.setAttribute(
-          "stroke-width",
-          String(Math.max(1.2, width * dShare)),
-        );
-        downPath.setAttribute("stroke-linecap", "round");
-        svg.appendChild(downPath);
+          const dShare = total > 0 ? down / total : 0.5;
+          const downPath = document.createElementNS(SVG_NS, "path");
+          downPath.setAttribute("d", curvePath(curve));
+          downPath.setAttribute("fill", "none");
+          downPath.setAttribute("stroke", colors.download);
+          downPath.setAttribute(
+            "stroke-opacity",
+            String(Math.min(0.75, 0.3 + dShare * 0.45)),
+          );
+          downPath.setAttribute(
+            "stroke-width",
+            String(Math.max(1.2, width * dShare)),
+          );
+          downPath.setAttribute("stroke-linecap", "round");
+          svg.appendChild(downPath);
 
-        const uShare = total > 0 ? up / total : 0.5;
-        const upPath = document.createElementNS(SVG_NS, "path");
-        upPath.setAttribute("d", curvePath(curve));
-        upPath.setAttribute("fill", "none");
-        upPath.setAttribute("stroke", colors.upload);
-        upPath.setAttribute(
-          "stroke-opacity",
-          String(Math.min(0.75, 0.3 + uShare * 0.45)),
-        );
-        upPath.setAttribute(
-          "stroke-width",
-          String(Math.max(1.0, width * uShare)),
-        );
-        upPath.setAttribute("stroke-linecap", "round");
-        svg.appendChild(upPath);
+          const uShare = total > 0 ? up / total : 0.5;
+          const upPath = document.createElementNS(SVG_NS, "path");
+          upPath.setAttribute("d", curvePath(curve));
+          upPath.setAttribute("fill", "none");
+          upPath.setAttribute("stroke", colors.upload);
+          upPath.setAttribute(
+            "stroke-opacity",
+            String(Math.min(0.75, 0.3 + uShare * 0.45)),
+          );
+          upPath.setAttribute(
+            "stroke-width",
+            String(Math.max(1.0, width * uShare)),
+          );
+          upPath.setAttribute("stroke-linecap", "round");
+          svg.appendChild(upPath);
+
+          const particleCount = Math.max(
+            2,
+            Math.min(14, Math.round(ratio * 12) + 2),
+          );
+          const dCount = Math.max(1, Math.round(particleCount * dShare));
+          const uCount = Math.max(1, particleCount - dCount);
+
+          for (let i = 0; i < dCount; i++) {
+            const pEl = document.createElementNS(SVG_NS, "circle");
+            pEl.setAttribute("r", "2.2");
+            pEl.setAttribute("fill", colors.download);
+            svg.appendChild(pEl);
+            particlesRef.current.push({
+              el: pEl,
+              curve,
+              dir: "down",
+              t: Math.random(),
+              speed: 0.00008 + Math.random() * 0.0001,
+              throughput: down,
+            });
+            placeParticle(
+              particlesRef.current[particlesRef.current.length - 1],
+            );
+          }
+
+          for (let i = 0; i < uCount; i++) {
+            const pEl = document.createElementNS(SVG_NS, "circle");
+            pEl.setAttribute("r", "2.0");
+            pEl.setAttribute("fill", colors.upload);
+            svg.appendChild(pEl);
+            particlesRef.current.push({
+              el: pEl,
+              curve,
+              dir: "up",
+              t: Math.random(),
+              speed: 0.00008 + Math.random() * 0.0001,
+              throughput: up,
+            });
+            placeParticle(
+              particlesRef.current[particlesRef.current.length - 1],
+            );
+          }
+        }
 
         const destHalo = document.createElementNS(SVG_NS, "circle");
         destHalo.setAttribute("cx", String(dest.x));
@@ -352,45 +407,6 @@ export function DestinationsMap({
         label.setAttribute("style", "pointer-events:none; user-select:none;");
         label.textContent = labelText;
         svg.appendChild(label);
-
-        const particleCount = Math.max(
-          2,
-          Math.min(14, Math.round(ratio * 12) + 2),
-        );
-        const dCount = Math.max(1, Math.round(particleCount * dShare));
-        const uCount = Math.max(1, particleCount - dCount);
-
-        for (let i = 0; i < dCount; i++) {
-          const pEl = document.createElementNS(SVG_NS, "circle");
-          pEl.setAttribute("r", "2.2");
-          pEl.setAttribute("fill", colors.download);
-          svg.appendChild(pEl);
-          particlesRef.current.push({
-            el: pEl,
-            curve,
-            dir: "down",
-            t: Math.random(),
-            speed: 0.00008 + Math.random() * 0.0001,
-            throughput: down,
-          });
-          placeParticle(particlesRef.current[particlesRef.current.length - 1]);
-        }
-
-        for (let i = 0; i < uCount; i++) {
-          const pEl = document.createElementNS(SVG_NS, "circle");
-          pEl.setAttribute("r", "2.0");
-          pEl.setAttribute("fill", colors.upload);
-          svg.appendChild(pEl);
-          particlesRef.current.push({
-            el: pEl,
-            curve,
-            dir: "up",
-            t: Math.random(),
-            speed: 0.00008 + Math.random() * 0.0001,
-            throughput: up,
-          });
-          placeParticle(particlesRef.current[particlesRef.current.length - 1]);
-        }
       });
     };
 
@@ -473,11 +489,17 @@ export function DestinationsMap({
         </div>
       </div>
 
-      <div className="pointer-events-none absolute bottom-4 left-4 z-[500]">
-        <div className="rounded-lg border border-border bg-surface/90 px-3 py-2 text-[11px] text-foreground shadow-sm md:backdrop-blur-md dark:border-white/10 dark:bg-[#050e19]/80 dark:text-foreground-secondary">
-          <span>{t("sourceGateway", { name: sourceGatewayName })}</span>
+      {sourceGatewayName && (
+        <div className="pointer-events-none absolute bottom-4 left-4 z-[500]">
+          <div className="rounded-lg border border-border bg-surface/90 px-3 py-2 text-[11px] text-foreground shadow-sm md:backdrop-blur-md dark:border-white/10 dark:bg-[#050e19]/80 dark:text-foreground-secondary">
+            <span>
+              {sourceCoordinates
+                ? t("sourceGateway", { name: sourceGatewayName })
+                : t("sourceGatewayUnknown", { name: sourceGatewayName })}
+            </span>
+          </div>
         </div>
-      </div>
+      )}
 
       {loading && (
         <div className="absolute inset-0 z-[600] flex items-center justify-center bg-surface/50 md:backdrop-blur-sm dark:bg-[#07131f]/60">

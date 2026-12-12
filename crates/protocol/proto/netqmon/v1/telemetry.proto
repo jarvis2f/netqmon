@@ -207,6 +207,10 @@ message AgentHealth {
   // alias cache reached its fixed capacity.
   uint64 policy_flow_cache_full = 27;
   uint64 policy_flow_partial_coverage = 28;
+  // Gateway WAN public address as observed by an external echo service.
+  // Empty when discovery is disabled, offline, or still pending. The Collector
+  // uses it only to place the gateway on the destination map.
+  string public_address = 29;
 }
 
 message TopologySummary {

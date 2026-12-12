@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, lazy, useEffect, useState } from "react";
+import { Suspense, lazy, useMemo, useEffect, useState } from "react";
 import { Link, useRouter } from "@/lib/navigation";
 import { useLocale, useTranslations } from "use-intl";
 import {
@@ -10,6 +10,7 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { AppLayout } from "@/components/app-shell/app-layout";
+import { useGatewayStatus } from "@/components/app-shell/gateway-status-provider";
 import { CountryFlag } from "@/components/icons/country-flag";
 import { DataTable, type ColumnDef } from "@/components/data/data-table";
 import { RankList } from "@/components/data/rank-list";
@@ -89,6 +90,14 @@ export function DestinationsDashboard({
   const tStatus = useTranslations("common.status");
   const locale = useLocale();
   const router = useRouter();
+  const { gatewayName, gatewayLatitude, gatewayLongitude } = useGatewayStatus();
+  const gatewayCoordinates = useMemo(
+    () =>
+      gatewayLatitude !== null && gatewayLongitude !== null
+        ? { lat: gatewayLatitude, lng: gatewayLongitude }
+        : null,
+    [gatewayLatitude, gatewayLongitude],
+  );
 
   const [items, setItems] = useState<DestinationSummary[]>([]);
   const [mapItems, setMapItems] = useState<DestinationSummary[]>([]);
@@ -456,6 +465,8 @@ export function DestinationsDashboard({
                 items={mapItems}
                 onSelectDestination={(ip) => updateUrl({ ip })}
                 loading={loading}
+                sourceGatewayName={gatewayName ?? undefined}
+                sourceCoordinates={gatewayCoordinates}
               />
             </Suspense>
           ) : (

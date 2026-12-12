@@ -52,6 +52,10 @@ pub(crate) struct GatewayHealthSnapshot {
     pub(crate) agent_version: String,
     pub(crate) kernel_version: String,
     pub(crate) openwrt_version: String,
+    // Gateway WAN address for map placement. Kept out of realtime snapshots so
+    // the address is never published wholesale to UI consumers.
+    #[serde(skip)]
+    pub(crate) public_address: String,
     pub(crate) hardware_flow_offload: String,
     pub(crate) capture_interface: String,
     pub(crate) capture_interfaces: Vec<String>,
@@ -384,6 +388,7 @@ impl RealtimeEngine {
                 agent_version: batch.agent_version.clone(),
                 kernel_version: health.kernel_version.clone(),
                 openwrt_version: health.openwrt_version.clone(),
+                public_address: health.public_address.clone(),
                 hardware_flow_offload:
                     match OffloadStatus::try_from(health.hardware_flow_offload) {
                         Ok(OffloadStatus::Enabled) => "enabled",

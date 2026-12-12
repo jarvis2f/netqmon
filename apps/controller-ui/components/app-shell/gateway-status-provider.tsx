@@ -10,6 +10,8 @@ type GatewayStatus = "online" | "offline" | "degraded" | "loading";
 interface GatewayState {
   gatewayName: string | null;
   gatewayStatus: GatewayStatus;
+  gatewayLatitude: number | null;
+  gatewayLongitude: number | null;
   streamStatus: "live" | "delayed" | "loading";
   controllerVersion: string | null;
   agentVersion: string | null;
@@ -20,6 +22,8 @@ interface GatewayState {
 const INITIAL_STATE: GatewayState = {
   gatewayName: null,
   gatewayStatus: "loading",
+  gatewayLatitude: null,
+  gatewayLongitude: null,
   streamStatus: "loading",
   controllerVersion: null,
   agentVersion: null,
@@ -107,13 +111,18 @@ function GatewayStatusConnection({ children }: { children: ReactNode }) {
       if (!active || document.hidden) return;
       setState((current) => {
         const next = { ...current, ...patch };
-        return current.gatewayName === next.gatewayName &&
+        if (
+          current.gatewayName === next.gatewayName &&
           current.gatewayStatus === next.gatewayStatus &&
+          current.gatewayLatitude === next.gatewayLatitude &&
+          current.gatewayLongitude === next.gatewayLongitude &&
           current.streamStatus === next.streamStatus &&
           current.controllerVersion === next.controllerVersion &&
           current.agentVersion === next.agentVersion
-          ? current
-          : next;
+        ) {
+          return current;
+        }
+        return next;
       });
     };
     const refresh = async () => {
@@ -136,6 +145,8 @@ function GatewayStatusConnection({ children }: { children: ReactNode }) {
               last_seen: number;
               offline_after_ms: number;
               agent_version?: string;
+              latitude?: number | null;
+              longitude?: number | null;
             } | null;
           };
         };
@@ -148,6 +159,10 @@ function GatewayStatusConnection({ children }: { children: ReactNode }) {
           gatewayName: gateway?.name || gateway?.id || null,
           controllerVersion: data.controller_version || null,
           agentVersion: gateway?.agent_version || null,
+          gatewayLatitude:
+            typeof gateway?.latitude === "number" ? gateway.latitude : null,
+          gatewayLongitude:
+            typeof gateway?.longitude === "number" ? gateway.longitude : null,
         });
         if (!gateway || gateway.last_seen >= lastSeen) {
           lastSeen = gateway?.last_seen ?? 0;
@@ -258,6 +273,8 @@ export function useGatewayStatus() {
   return {
     gatewayName: state.gatewayName,
     gatewayStatus: state.gatewayStatus,
+    gatewayLatitude: state.gatewayLatitude,
+    gatewayLongitude: state.gatewayLongitude,
     controllerVersion: state.controllerVersion,
     agentVersion: state.agentVersion,
     releases: state.releases,

@@ -196,6 +196,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         .map_err(|error| AgentError::Runtime(error.to_string()))?;
     let session_boot_id = session_boot_id();
     let flow_policy_boot_id = session_boot_id.clone();
+    let public_address = crate::public_ip::PublicAddress::spawn(Arc::clone(&shutdown));
     let policy_flows_enabled = Arc::new(AtomicBool::new(false));
     let flow_commands_enabled = Arc::new(AtomicBool::new(false));
     let flow_alias_cache = Arc::new(Mutex::new(PolicyFlowAliasCache::default()));
@@ -1503,6 +1504,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                     )),
                     policy_flow_cache_full,
                     policy_flow_partial_coverage,
+                    public_address: public_address.current(),
                 }),
                 ..TelemetryBatch::default()
             };

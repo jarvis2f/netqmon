@@ -940,7 +940,15 @@ function handleInternal(request, response, pathname, params, state) {
       envelope({
         gateway_status: status,
         controller_version: "1.1.0-beta.5",
-        gateway: { id, name, last_seen, offline_after_ms, agent_version },
+        gateway: {
+          id,
+          name,
+          last_seen,
+          offline_after_ms,
+          agent_version,
+          latitude: 31.2304,
+          longitude: 121.4737,
+        },
         topology: realtimeSnapshot(now, scenario).gateway_health.topology,
       }),
     );
@@ -1116,11 +1124,7 @@ function handleInternal(request, response, pathname, params, state) {
         ),
       );
     else if (relation === "domains")
-      json(
-        response,
-        200,
-        maybeTruncated(envelope(domainRows(now)), truncated),
-      );
+      json(response, 200, maybeTruncated(envelope(domainRows(now)), truncated));
     else if (relation === "destinations")
       json(
         response,
