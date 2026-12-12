@@ -294,9 +294,13 @@ const SESSION_DETAIL_LOSS_FILE: &str = "session-detail-loss.json";
 
 fn read_session_detail_loss(dir: &Path) -> io::Result<Option<SessionDetailLossFile>> {
     match File::open(dir.join(SESSION_DETAIL_LOSS_FILE)) {
-        Ok(file) => serde_json::from_reader::<_, SessionDetailLossFile>(BufReader::new(file))
-            .map(Some)
-            .map_err(|error| io::Error::new(ErrorKind::InvalidData, error)),
+        Ok(file) => {
+            let loss = serde_json::from_reader::<_, SessionDetailLossFile>(BufReader::new(file))
+                .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+            // An unknown marker version cannot be interpreted: report
+            // unconfirmed instead of assuming the old summary still applies.
+            Ok((loss.version == 1).then_some(loss))
+        }
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
