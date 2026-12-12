@@ -32,12 +32,11 @@ test("combines flow filters in the URL and keeps list context when a flow opens"
   await expect(page).toHaveURL(/protocol=tcp/);
   await expect(page.getByText("Protocol:")).toBeVisible();
   await expect(page.getByText("TCP").first()).toBeVisible();
-  await expect(
-    page.getByRole("row", { name: /video.youtube.com/ }),
-  ).toBeVisible();
+  const flowRow = page.getByRole("row", { name: /video\.youtube\.com/ });
+  await expect(flowRow).toBeVisible();
 
   const requestsBeforeOpen = flowRequests;
-  await page.getByRole("row", { name: /video.youtube.com/ }).click();
+  await flowRow.getByRole("cell", { name: /Office Laptop/ }).click();
   await expect(page).toHaveURL(/flow=flow-youtube-1/);
   await expect(
     page.getByRole("heading", { name: "video.youtube.com" }),
