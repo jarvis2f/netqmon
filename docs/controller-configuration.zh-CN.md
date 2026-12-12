@@ -63,7 +63,7 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 
 ```text
 <data-root>/
-├── netqmon.db                 # 仅含 SQLite 控制面表（sites、gateways、users、auth_sessions、devices、settings、dns_observations、ingest_batches、control_plane_schema_migrations；不含 flow_sessions/traffic_* 表）
+├── netqmon.db                 # 仅含 SQLite 控制面表（sites、gateways、gateway_public_addresses、users、auth_sessions、devices、settings、dns_observations、ingest_batches、control_plane_schema_migrations；不含 flow_sessions/traffic_* 表）
 ├── netqmon.db-wal             # 控制面 WAL
 ├── netqmon.db-shm             # 控制面 SHM
 ├── netqmon.db.traffic/        # 独立流量数据目录（可通过 NETQMON_TRAFFIC_DATA_DIR 显式指定）

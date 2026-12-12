@@ -2,7 +2,12 @@ use super::*;
 
 const CONTROL_PLANE_INITIAL_MIGRATION: &str =
     include_str!("../../../migrations/sqlite/control_plane/0001_initial.sql");
-const CONTROL_PLANE_MIGRATIONS: [(i64, &str); 1] = [(1, CONTROL_PLANE_INITIAL_MIGRATION)];
+const CONTROL_PLANE_PUBLIC_ADDRESSES_MIGRATION: &str =
+    include_str!("../../../migrations/sqlite/control_plane/0002_gateway_public_addresses.sql");
+const CONTROL_PLANE_MIGRATIONS: [(i64, &str); 2] = [
+    (1, CONTROL_PLANE_INITIAL_MIGRATION),
+    (2, CONTROL_PLANE_PUBLIC_ADDRESSES_MIGRATION),
+];
 
 pub(crate) fn control_plane_migrate(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute_batch(
@@ -907,6 +912,45 @@ impl StorageBackend for SqliteStorage {
     }
     fn gateway(&self) -> StorageResult<Option<GatewayRecord>> {
         Self::gateway(self).map_err(Into::into)
+    }
+
+    fn record_gateway_public_address(
+        &mut self,
+        gateway_id: &str,
+        address: &str,
+        now_ms: u64,
+    ) -> StorageResult<bool> {
+        let transaction = self.connection.transaction()?;
+        let latest: Option<String> = transaction
+            .query_row(
+                "SELECT address FROM gateway_public_addresses
+                 WHERE gateway_id = ?1 ORDER BY updated_at DESC LIMIT 1",
+                [gateway_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if latest.as_deref() == Some(address) {
+            return Ok(false);
+        }
+        transaction.execute(
+            "INSERT INTO gateway_public_addresses(gateway_id, address, updated_at)
+             VALUES (?1, ?2, ?3)",
+            params![gateway_id, address, to_i64(now_ms)],
+        )?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    fn gateway_public_address(&self, gateway_id: &str) -> StorageResult<Option<String>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT address FROM gateway_public_addresses
+                 WHERE gateway_id = ?1 ORDER BY updated_at DESC LIMIT 1",
+                [gateway_id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     fn save_gateway(

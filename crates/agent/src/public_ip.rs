@@ -14,10 +14,16 @@ use std::time::{Duration, Instant};
 
 use reqwest::blocking::Client;
 
-/// Environment override for the public-address echo endpoint. An empty value
+/// Environment override for the public-address echo endpoints. Entries are
+/// separated by commas or whitespace and tried in order. An empty value
 /// disables discovery entirely.
 pub(crate) const ENDPOINT_ENV: &str = "NETQMON_PUBLIC_ADDRESS_URL";
-const DEFAULT_ENDPOINT: &str = "https://api.ipify.org";
+const DEFAULT_ENDPOINTS: [&str; 4] = [
+    "https://api.ipify.org",
+    "https://ifconfig.me/ip",
+    "https://icanhazip.com",
+    "https://checkip.amazonaws.com",
+];
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(900);
 const RETRY_INTERVAL: Duration = Duration::from_secs(60);
@@ -33,13 +39,13 @@ impl PublicAddress {
     /// Starts background discovery when it is not disabled by configuration.
     pub(crate) fn spawn(shutdown: Arc<AtomicBool>) -> Self {
         let current = Arc::new(RwLock::new(String::new()));
-        let Some(endpoint) = endpoint_from_env() else {
+        let Some(endpoints) = endpoints_from_env() else {
             return Self { current };
         };
         let shared = Arc::clone(&current);
         let spawned = thread::Builder::new()
             .name("netqmon-public-address".to_owned())
-            .spawn(move || refresh_loop(&endpoint, &shared, &shutdown));
+            .spawn(move || refresh_loop(&endpoints, &shared, &shutdown));
         if let Err(error) = spawned {
             eprintln!("public address discovery could not start: {error}");
         }
@@ -55,25 +61,40 @@ impl PublicAddress {
     }
 }
 
-fn endpoint_from_env() -> Option<String> {
+fn endpoints_from_env() -> Option<Vec<String>> {
     let Ok(value) = std::env::var(ENDPOINT_ENV) else {
-        return Some(DEFAULT_ENDPOINT.to_owned());
+        return Some(default_endpoints());
     };
-    let endpoint = value.trim();
-    if endpoint.is_empty() {
-        return None;
+    let endpoints = parse_endpoints(&value);
+    if endpoints.is_empty() && !value.trim().is_empty() {
+        eprintln!("{ENDPOINT_ENV} has no absolute HTTP(S) URL; public address discovery is off");
     }
-    let valid = endpoint.parse::<http::Uri>().is_ok_and(|uri| {
-        matches!(uri.scheme_str(), Some("http" | "https")) && uri.authority().is_some()
-    });
-    if !valid {
-        eprintln!("{ENDPOINT_ENV} is not an absolute HTTP(S) URL; public address discovery is off");
-        return None;
-    }
-    Some(endpoint.to_owned())
+    (!endpoints.is_empty()).then_some(endpoints)
 }
 
-fn refresh_loop(endpoint: &str, current: &RwLock<String>, shutdown: &AtomicBool) {
+fn default_endpoints() -> Vec<String> {
+    DEFAULT_ENDPOINTS
+        .iter()
+        .map(|endpoint| (*endpoint).to_owned())
+        .collect()
+}
+
+fn parse_endpoints(value: &str) -> Vec<String> {
+    value
+        .split(|character: char| character == ',' || character.is_ascii_whitespace())
+        .filter(|endpoint| !endpoint.is_empty())
+        .filter(|endpoint| is_http_endpoint(endpoint))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn is_http_endpoint(endpoint: &str) -> bool {
+    endpoint.parse::<http::Uri>().is_ok_and(|uri| {
+        matches!(uri.scheme_str(), Some("http" | "https")) && uri.authority().is_some()
+    })
+}
+
+fn refresh_loop(endpoints: &[String], current: &RwLock<String>, shutdown: &AtomicBool) {
     let client = match Client::builder()
         .connect_timeout(REQUEST_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
@@ -86,15 +107,28 @@ fn refresh_loop(endpoint: &str, current: &RwLock<String>, shutdown: &AtomicBool)
         }
     };
     let mut next = Instant::now();
+    let mut first_endpoint = 0;
     while !shutdown.load(Ordering::Relaxed) {
         let now = Instant::now();
         if now >= next {
-            if let Some(address) = fetch(&client, endpoint) {
+            let mut discovered = None;
+            for offset in 0..endpoints.len() {
+                let index = (first_endpoint + offset) % endpoints.len();
+                if let Some(address) = fetch(&client, &endpoints[index]) {
+                    discovered = Some((address, index));
+                    break;
+                }
+            }
+            if let Some((address, index)) = discovered {
                 if let Ok(mut value) = current.write() {
                     *value = address.to_string();
                 }
+                first_endpoint = index;
                 next = now + REFRESH_INTERVAL;
             } else {
+                // Start from the next endpoint so one failing provider does
+                // not delay every later refresh.
+                first_endpoint = (first_endpoint + 1) % endpoints.len();
                 next = now + RETRY_INTERVAL;
             }
         }
@@ -191,5 +225,22 @@ mod tests {
             Some("8.8.8.8".parse().unwrap())
         );
         assert_eq!(parse_public_address("::ffff:192.168.0.2"), None);
+    }
+
+    #[test]
+    fn parses_ordered_endpoint_lists_and_skips_invalid_entries() {
+        assert_eq!(
+            parse_endpoints(" https://a.example/ip, https://b.example/ip\nhttps://c.example "),
+            vec![
+                "https://a.example/ip".to_owned(),
+                "https://b.example/ip".to_owned(),
+                "https://c.example".to_owned()
+            ]
+        );
+        assert_eq!(
+            parse_endpoints("ftp://a.example/ip,not-a-url, https://b.example"),
+            vec!["https://b.example".to_owned()]
+        );
+        assert!(parse_endpoints("   ,  ").is_empty());
     }
 }

@@ -1310,6 +1310,63 @@ async fn insights_explain_each_capture_quality_warning() {
 }
 
 #[tokio::test]
+async fn gateway_public_address_is_recorded_once_and_exposed_in_status() {
+    let state = query_state();
+    let gateway_id = state.lock().storage.gateway().unwrap().unwrap().id;
+    let batch = TelemetryBatch {
+        gateway_id,
+        boot_id: "boot-public-address".to_owned(),
+        sequence: 2,
+        sent_at: 1_700_000_001_000,
+        agent_version: "0.1.0".to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        health: Some(AgentHealth {
+            observed_at_unix_ms: 1_700_000_001_000,
+            public_address: "8.8.8.8".to_owned(),
+            ..AgentHealth::default()
+        }),
+        ..TelemetryBatch::default()
+    };
+    assert_eq!(
+        state.accept_batch(&batch).unwrap(),
+        BatchDisposition::Accepted
+    );
+    assert_eq!(
+        state.accept_batch(&batch).unwrap(),
+        BatchDisposition::Duplicate,
+        "a replayed batch must not append another history row"
+    );
+    let rows: i64 = state
+        .lock()
+        .storage
+        .connection()
+        .query_row("SELECT COUNT(*) FROM gateway_public_addresses", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 1);
+
+    let status = parse_json(
+        internal_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/overview/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status["data"]["gateway"]["public_address"], "8.8.8.8");
+    assert_eq!(
+        status["data"]["gateway"]["latitude"],
+        serde_json::Value::Null,
+        "disabled GeoIP keeps coordinates unknown instead of guessing"
+    );
+}
+
+#[tokio::test]
 async fn topology_health_is_exposed_in_diagnostics_and_insights() {
     let state = query_state();
     let gateway_id = state.lock().storage.gateway().unwrap().unwrap().id;

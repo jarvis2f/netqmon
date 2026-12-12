@@ -10,6 +10,7 @@ type GatewayStatus = "online" | "offline" | "degraded" | "loading";
 interface GatewayState {
   gatewayName: string | null;
   gatewayStatus: GatewayStatus;
+  gatewayPublicAddress: string | null;
   gatewayLatitude: number | null;
   gatewayLongitude: number | null;
   streamStatus: "live" | "delayed" | "loading";
@@ -22,6 +23,7 @@ interface GatewayState {
 const INITIAL_STATE: GatewayState = {
   gatewayName: null,
   gatewayStatus: "loading",
+  gatewayPublicAddress: null,
   gatewayLatitude: null,
   gatewayLongitude: null,
   streamStatus: "loading",
@@ -114,6 +116,7 @@ function GatewayStatusConnection({ children }: { children: ReactNode }) {
         if (
           current.gatewayName === next.gatewayName &&
           current.gatewayStatus === next.gatewayStatus &&
+          current.gatewayPublicAddress === next.gatewayPublicAddress &&
           current.gatewayLatitude === next.gatewayLatitude &&
           current.gatewayLongitude === next.gatewayLongitude &&
           current.streamStatus === next.streamStatus &&
@@ -145,6 +148,7 @@ function GatewayStatusConnection({ children }: { children: ReactNode }) {
               last_seen: number;
               offline_after_ms: number;
               agent_version?: string;
+              public_address?: string | null;
               latitude?: number | null;
               longitude?: number | null;
             } | null;
@@ -159,6 +163,7 @@ function GatewayStatusConnection({ children }: { children: ReactNode }) {
           gatewayName: gateway?.name || gateway?.id || null,
           controllerVersion: data.controller_version || null,
           agentVersion: gateway?.agent_version || null,
+          gatewayPublicAddress: gateway?.public_address || null,
           gatewayLatitude:
             typeof gateway?.latitude === "number" ? gateway.latitude : null,
           gatewayLongitude:
@@ -273,6 +278,7 @@ export function useGatewayStatus() {
   return {
     gatewayName: state.gatewayName,
     gatewayStatus: state.gatewayStatus,
+    gatewayPublicAddress: state.gatewayPublicAddress,
     gatewayLatitude: state.gatewayLatitude,
     gatewayLongitude: state.gatewayLongitude,
     controllerVersion: state.controllerVersion,

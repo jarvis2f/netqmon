@@ -587,20 +587,22 @@ async fn overview_status_is_small_and_matches_overview() {
             if online { "online" } else { "offline" }
         );
         assert_eq!(status["gateway_status"], full["gateway_status"]);
-        assert_eq!(status["gateway"].as_object().unwrap().len(), 7);
+        assert_eq!(status["gateway"].as_object().unwrap().len(), 8);
         for field in [
             "id",
             "name",
             "last_seen",
             "offline_after_ms",
             "agent_version",
+            "public_address",
             "latitude",
             "longitude",
         ] {
             assert_eq!(status["gateway"][field], full["gateway"][field]);
         }
-        // No agent health has arrived, so the gateway location stays unknown
+        // Nothing has been recorded yet, so the gateway location stays unknown
         // rather than falling back to a guessed coordinate.
+        assert_eq!(status["gateway"]["public_address"], serde_json::Value::Null);
         assert_eq!(status["gateway"]["latitude"], serde_json::Value::Null);
         assert_eq!(status["gateway"]["longitude"], serde_json::Value::Null);
     }

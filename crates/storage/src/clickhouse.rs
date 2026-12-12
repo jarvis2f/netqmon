@@ -69,7 +69,7 @@ const PROTOCOL_ONLY_APPLICATION_MIGRATION: &str =
     include_str!("../../../migrations/clickhouse/0006_protocol_only_app_rollup.sql");
 const PROTOCOL_APPLICATION_ROLLUP_MIGRATION: &str =
     include_str!("../../../migrations/clickhouse/0007_protocol_application_rollup.sql");
-const MIGRATIONS: [(u32, &str); 8] = [
+const MIGRATIONS: [(u32, &str); 9] = [
     (1, INITIAL_MIGRATION),
     (2, PROTOCOL_MIGRATION),
     (3, BATCH_DEDUPLICATION_MIGRATION),
@@ -80,6 +80,10 @@ const MIGRATIONS: [(u32, &str); 8] = [
     (
         8,
         include_str!("../../../migrations/clickhouse/0008_device_type_override.sql"),
+    ),
+    (
+        9,
+        include_str!("../../../migrations/clickhouse/0009_gateway_public_addresses.sql"),
     ),
 ];
 const MINUTE_MS: i64 = 60 * 1_000;
@@ -2834,6 +2838,39 @@ impl StorageBackend for ClickHouseStorage {
         } else {
             Ok(None)
         }
+    }
+
+    fn record_gateway_public_address(
+        &mut self,
+        gateway_id: &str,
+        address: &str,
+        now_ms: u64,
+    ) -> StorageResult<bool> {
+        if StorageBackend::gateway_public_address(self, gateway_id)?.as_deref() == Some(address) {
+            return Ok(false);
+        }
+        let record = json!({
+            "gateway_id": gateway_id,
+            "address": address,
+            "updated_at": to_i64(now_ms),
+        });
+        self.client
+            .insert_json_each_row("gateway_public_addresses", &[record])?;
+        Ok(true)
+    }
+
+    fn gateway_public_address(&self, gateway_id: &str) -> StorageResult<Option<String>> {
+        let sql = format!(
+            "SELECT address FROM gateway_public_addresses
+             WHERE gateway_id = '{}' ORDER BY updated_at DESC LIMIT 1 FORMAT JSON",
+            escape_sql(gateway_id)
+        );
+        let result = self.client.query_json(&sql)?;
+        Ok(result["data"]
+            .as_array()
+            .and_then(|rows| rows.first())
+            .and_then(|row| row["address"].as_str())
+            .map(str::to_owned))
     }
 
     fn save_gateway(

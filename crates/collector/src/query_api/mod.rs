@@ -399,17 +399,12 @@ struct FlowPageOptions {
 }
 
 async fn overview_status(State(state): State<CollectorState>) -> Response {
-    let snapshot = state.realtime_snapshot();
-    let topology = snapshot
+    let topology = state
+        .realtime_snapshot()
         .gateway_health
         .as_ref()
         .and_then(|health| health.topology.as_ref())
         .map(|topology| json!({ "topology_mode": topology.topology_mode }));
-    let public_address = snapshot
-        .gateway_health
-        .as_ref()
-        .map(|health| health.public_address.clone())
-        .unwrap_or_default();
     let inner = state.query();
     let gateway = if let Some(clickhouse) = inner.storage.clickhouse_storage() {
         match clickhouse.client().query_json(
@@ -457,13 +452,26 @@ async fn overview_status(State(state): State<CollectorState>) -> Response {
         gateway["offline_after_ms"] = json!(offline_after_ms);
         gateway
     });
-    let (latitude, longitude) = if gateway.is_some() {
-        gateway_coordinates(inner.geo_provider.as_ref(), &public_address)
-    } else {
-        (None, None)
-    };
+    let gateway_id = gateway
+        .as_ref()
+        .and_then(|gateway| gateway["id"].as_str())
+        .map(str::to_owned);
+    let public_address =
+        gateway_id
+            .as_deref()
+            .and_then(|id| match inner.storage.gateway_public_address(id) {
+                Ok(address) => address,
+                Err(error) => {
+                    tracing::warn!(%error, "Gateway public address history could not be read");
+                    None
+                }
+            });
+    let (latitude, longitude) = public_address.as_deref().map_or((None, None), |address| {
+        gateway_coordinates(inner.geo_provider.as_ref(), address)
+    });
     let gateway = gateway.map(|mut gateway| {
         if let Some(object) = gateway.as_object_mut() {
+            object.insert("public_address".to_owned(), json!(public_address));
             object.insert("latitude".to_owned(), json!(latitude));
             object.insert("longitude".to_owned(), json!(longitude));
         }
@@ -537,9 +545,23 @@ async fn overview(
                 let warning = capture_warning(&gateway_status, &snapshot);
                 if let Some(gateway) = value["gateway"].as_object_mut() {
                     let health = snapshot.gateway_health.as_ref();
-                    let (latitude, longitude) = health.map_or((None, None), |value| {
-                        gateway_coordinates(inner.geo_provider.as_ref(), &value.public_address)
-                    });
+                    let public_address = gateway
+                        .get("id")
+                        .and_then(|id| id.as_str())
+                        .and_then(|id| {
+                            match inner.storage.gateway_public_address(id) {
+                                Ok(address) => address,
+                                Err(error) => {
+                                    tracing::warn!(%error, "Gateway public address history could not be read");
+                                    None
+                                }
+                            }
+                        });
+                    let (latitude, longitude) =
+                        public_address.as_deref().map_or((None, None), |address| {
+                            gateway_coordinates(inner.geo_provider.as_ref(), address)
+                        });
+                    gateway.insert("public_address".to_owned(), json!(public_address));
                     gateway.insert("latitude".to_owned(), json!(latitude));
                     gateway.insert("longitude".to_owned(), json!(longitude));
                     if let Some(health) = health {

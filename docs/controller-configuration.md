@@ -63,7 +63,7 @@ When `NETQMON_STORAGE_BACKEND=local` (default) starts on a clean data root (for 
 
 ```text
 <data-root>/
-├── netqmon.db                 # SQLite control-plane DB only (sites, gateways, users, auth_sessions, devices, settings, dns_observations, ingest_batches, control_plane_schema_migrations; no flow_sessions/traffic_* tables)
+├── netqmon.db                 # SQLite control-plane DB only (sites, gateways, gateway_public_addresses, users, auth_sessions, devices, settings, dns_observations, ingest_batches, control_plane_schema_migrations; no flow_sessions/traffic_* tables)
 ├── netqmon.db-wal             # SQLite control-plane WAL
 ├── netqmon.db-shm             # SQLite control-plane SHM
 ├── netqmon.db.traffic/        # Separate traffic data dir (overridable via NETQMON_TRAFFIC_DATA_DIR)

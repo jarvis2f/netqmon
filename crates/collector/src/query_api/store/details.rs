@@ -257,17 +257,22 @@ impl StoreQueries {
             let capture_warning = capture_warning(gateway_status, snapshot);
             let gateway = gateway.map(|gateway| {
                 let health = snapshot.gateway_health.as_ref();
-                let (latitude, longitude) = health.map_or((None, None), |value| {
-                    crate::query_api::gateway_coordinates(
-                        inner.geo_provider.as_ref(),
-                        &value.public_address,
-                    )
+                let public_address = match inner.storage.gateway_public_address(&gateway.0) {
+                    Ok(address) => address,
+                    Err(error) => {
+                        tracing::warn!(%error, "Gateway public address history could not be read");
+                        None
+                    }
+                };
+                let (latitude, longitude) = public_address.as_deref().map_or((None, None), |address| {
+                    crate::query_api::gateway_coordinates(inner.geo_provider.as_ref(), address)
                 });
                 json!({
                     "id": gateway.0,
                     "name": gateway.1,
                     "status": gateway_status,
                     "last_seen": gateway.5,
+                    "public_address": public_address,
                     "latitude": latitude,
                     "longitude": longitude,
                     "agent_version": health.map_or(gateway.2.as_str(), |value| value.agent_version.as_str()),
