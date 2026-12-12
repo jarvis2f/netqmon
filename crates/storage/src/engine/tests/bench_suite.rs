@@ -395,8 +395,8 @@ fn bench_scenario() {
 
     report["hot_sessions"] = json!(engine.projection().unwrap().sessions.len() as u64);
     report["cold_rows"] = json!(cold_rows(&engine));
-    report["session_bytes"] = json!(session_sum(&engine, at, at + 4 * 60 * MINUTE));
-    report["rollup_bytes"] = json!(rollup_sum(&engine, at, at + 4 * 60 * MINUTE));
+    report["session_bytes"] = json!(session_sum(&engine, at, at + 12 * 60 * MINUTE));
+    report["rollup_bytes"] = json!(rollup_sum(&engine, at, at + 12 * 60 * MINUTE));
     drop(engine);
 
     // Cold start on the populated directory (journal replay + projection).

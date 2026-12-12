@@ -734,3 +734,38 @@ fn repeated_archive_recall_cycles_conserve_bytes_without_duplicates() {
         (0, expected)
     );
 }
+
+#[test]
+fn active_sessions_above_max_sessions_are_not_dropped_when_the_archive_is_healthy() {
+    let (_dir, mut backend) = setup();
+    backend.set_test_hot_session_evict_enabled(true);
+    let at = NOW;
+    let count = 1_500u32;
+    backend.projection.as_mut().unwrap().max_sessions = 100;
+    for round in 0..3u64 {
+        let ts = at + round * 60_000;
+        let flows: Vec<FlowDelta> = (0..count)
+            .map(|index| {
+                let mut delta = open_download(at, 20_000, 20);
+                delta.client_port = 20_000 + index;
+                delta.remote_ip = vec![198, 51, 100, u8::try_from(index % 200).unwrap()];
+                delta.last_seen_unix_ms = ts;
+                delta
+            })
+            .collect();
+        backend
+            .append_batch(&batch_with(round + 1, ts, flows), &[], ts)
+            .unwrap();
+        backend.maintain_retention(ts, POLICY, 0).unwrap();
+    }
+    assert_eq!(
+        backend.projection().unwrap().sessions.len(),
+        count as usize,
+        "active sessions stay resident; the count cap only trims cold-ready rows"
+    );
+    assert_eq!(
+        rollup_totals(&backend, Direction::Download, (at, at + 10 * 60_000)),
+        (0, u64::from(count) * 20_000 * 3),
+        "no bytes are lost from the rollup"
+    );
+}

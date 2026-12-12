@@ -1231,8 +1231,10 @@ impl Projection {
         }
         // Degraded mode: a persistent archive failure must not disable the
         // memory ceiling forever. Drop the oldest detail and report it loudly;
-        // the rollup bytes stay accounted.
-        if self.sessions.len() > hard_ceiling {
+        // the rollup bytes stay accounted. A healthy archive keeps active
+        // sessions resident: memory there is bounded by the hot byte budget and
+        // ingest backpressure, not by a session count.
+        if outcome.retained_unarchived > 0 && self.sessions.len() > hard_ceiling {
             let mut oldest: Vec<(u64, std::net::IpAddr, u16, u16, u64, FlowSessionKey)> = self
                 .sessions
                 .iter()
