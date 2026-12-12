@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::lifecycle::{FlowLifecycleEvent, FlowState};
+use crate::lifecycle::{FlowLifecycleEvent, FlowState, tcp_close_evidence};
 
 pub const FLOW_KEY_SIZE: usize = 44;
 pub const FLOW_VALUE_SIZE: usize = 40;
@@ -140,6 +140,14 @@ struct FlowRuntimeState {
     counters: FlowCounters,
     last_activity: Duration,
     lifecycle_state: FlowState,
+    /// FIN or RST evidence already reported for this flow lifetime, so a
+    /// retransmitted close or the later idle expiry cannot emit End twice.
+    ///
+    /// The kernel accumulates `tcp_flags` for the whole map entry, so a tuple
+    /// reused before that entry expires is not distinguishable from
+    /// post-close traffic. Accounting continues; a fresh `first_seen_ns`
+    /// starts a new lifetime and clears this marker.
+    ended: bool,
 }
 
 #[derive(Debug)]
@@ -204,28 +212,32 @@ impl FlowRuntime {
                 && previous.counters.first_seen_ns != 0
                 && counters.first_seen_ns != previous.counters.first_seen_ns
             {
-                update.lifecycle_events.push(FlowLifecycleEvent {
-                    key: key.clone(),
-                    policy_flow_id: policy_ids_enabled.then(|| {
-                        policy_flow_id(&self.boot_id, &key, previous.counters.first_seen_ns)
-                    }),
-                    first_seen_ns: previous.counters.first_seen_ns,
-                    state: FlowState::End,
-                });
+                if !previous.ended {
+                    update.lifecycle_events.push(FlowLifecycleEvent {
+                        key: key.clone(),
+                        policy_flow_id: policy_ids_enabled.then(|| {
+                            policy_flow_id(&self.boot_id, &key, previous.counters.first_seen_ns)
+                        }),
+                        first_seen_ns: previous.counters.first_seen_ns,
+                        state: FlowState::End,
+                    });
+                }
                 previous.counters = FlowCounters::default();
                 previous.lifecycle_state = FlowState::Idle;
+                previous.ended = false;
             }
             let state = self.flows.entry(key.clone()).or_insert(FlowRuntimeState {
                 counters: FlowCounters::default(),
                 last_activity: now,
                 lifecycle_state: FlowState::Idle,
+                ended: false,
             });
             let packets = monotonic_delta(counters.packets, state.counters.packets);
             let bytes = monotonic_delta(counters.bytes, state.counters.bytes);
             state.counters = counters;
             if packets != 0 || bytes != 0 {
                 state.last_activity = now;
-                if state.lifecycle_state != FlowState::Active {
+                if !state.ended && state.lifecycle_state != FlowState::Active {
                     state.lifecycle_state = FlowState::Active;
                     update.lifecycle_events.push(FlowLifecycleEvent {
                         key: key.clone(),
@@ -244,6 +256,20 @@ impl FlowRuntime {
                     counters,
                 });
             }
+            /* Byte accounting above stays independent from lifecycle evidence.
+             * A FIN/RST recorded by either hook ends only this direction; the
+             * accumulated flag bit makes repeats and retransmits idempotent. */
+            if !state.ended && tcp_close_evidence(counters.tcp_flags) {
+                state.ended = true;
+                state.lifecycle_state = FlowState::End;
+                update.lifecycle_events.push(FlowLifecycleEvent {
+                    key: key.clone(),
+                    policy_flow_id: policy_ids_enabled
+                        .then(|| policy_flow_id(&self.boot_id, &key, counters.first_seen_ns)),
+                    first_seen_ns: counters.first_seen_ns,
+                    state: FlowState::End,
+                });
+            }
         }
 
         let tcp_idle_timeout = self.tcp_idle_timeout;
@@ -256,13 +282,16 @@ impl FlowRuntime {
             };
             let inactive_for = now.saturating_sub(state.last_activity);
             if inactive_for >= timeout {
-                update.lifecycle_events.push(FlowLifecycleEvent {
-                    key: key.clone(),
-                    policy_flow_id: policy_ids_enabled
-                        .then(|| policy_flow_id(&self.boot_id, key, state.counters.first_seen_ns)),
-                    first_seen_ns: state.counters.first_seen_ns,
-                    state: FlowState::End,
-                });
+                if !state.ended {
+                    update.lifecycle_events.push(FlowLifecycleEvent {
+                        key: key.clone(),
+                        policy_flow_id: policy_ids_enabled.then(|| {
+                            policy_flow_id(&self.boot_id, key, state.counters.first_seen_ns)
+                        }),
+                        first_seen_ns: state.counters.first_seen_ns,
+                        state: FlowState::End,
+                    });
+                }
                 false
             } else {
                 if inactive_for > Duration::ZERO && state.lifecycle_state == FlowState::Active {
@@ -330,8 +359,11 @@ impl std::error::Error for FlowDecodeError {}
 #[cfg(test)]
 mod tests {
     use super::{FlowCounters, FlowKey, FlowRuntime, FlowState};
+    use crate::lifecycle::{TCP_FLAG_FIN, TCP_FLAG_RST};
     use std::collections::HashMap;
     use std::time::Duration;
+
+    const TCP_ACK: u64 = 0x10;
 
     #[test]
     fn computes_non_repeating_monotonic_deltas() {
@@ -473,6 +505,215 @@ mod tests {
     }
 
     #[test]
+    fn fin_closes_only_the_direction_that_carried_it() {
+        let upload = tcp_key(1, 40_000, 443);
+        let download = tcp_key(2, 443, 40_000);
+        let mut runtime = FlowRuntime::new(Duration::from_secs(120), Duration::from_secs(30));
+        runtime.update(
+            [
+                (upload.clone(), counters(4, 400, 10, TCP_ACK)),
+                (download.clone(), counters(2, 200, 10, TCP_ACK)),
+            ],
+            Duration::ZERO,
+        );
+
+        let half_closed = runtime.update(
+            [
+                (upload.clone(), counters(5, 440, 10, TCP_ACK | TCP_FLAG_FIN)),
+                (download.clone(), counters(2, 200, 10, TCP_ACK)),
+            ],
+            Duration::from_secs(1),
+        );
+        let ends: Vec<_> = half_closed
+            .lifecycle_events
+            .iter()
+            .filter(|event| event.state == FlowState::End)
+            .collect();
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0].key, upload);
+        assert_eq!(ends[0].first_seen_ns, 10);
+
+        // A single-direction FIN never ends the reverse direction.
+        let reverse = runtime.update(
+            [(
+                download.clone(),
+                counters(3, 260, 10, TCP_ACK | TCP_FLAG_RST),
+            )],
+            Duration::from_secs(2),
+        );
+        let ends: Vec<_> = reverse
+            .lifecycle_events
+            .iter()
+            .filter(|event| event.state == FlowState::End)
+            .collect();
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0].key, download);
+        assert_eq!(ends[0].first_seen_ns, 10);
+    }
+
+    #[test]
+    fn close_evidence_stays_scoped_to_its_interface_key() {
+        let first = tcp_key(1, 40_000, 443);
+        let mut second = first.clone();
+        second.ifindex = 2;
+        let mut runtime = FlowRuntime::new(Duration::from_secs(120), Duration::from_secs(30));
+        runtime.update(
+            [
+                (first.clone(), counters(2, 200, 10, TCP_ACK)),
+                (second.clone(), counters(2, 200, 10, TCP_ACK)),
+            ],
+            Duration::ZERO,
+        );
+
+        let update = runtime.update(
+            [
+                (first.clone(), counters(3, 240, 10, TCP_ACK | TCP_FLAG_FIN)),
+                (second.clone(), counters(2, 200, 10, TCP_ACK)),
+            ],
+            Duration::from_secs(1),
+        );
+        let ends: Vec<_> = update
+            .lifecycle_events
+            .iter()
+            .filter(|event| event.state == FlowState::End)
+            .collect();
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0].key, first);
+        assert_eq!(ends[0].first_seen_ns, 10);
+    }
+
+    #[test]
+    fn repeated_close_evidence_and_expiry_emit_end_once() {
+        let key = tcp_key(1, 40_000, 443);
+        let mut runtime = FlowRuntime::new(Duration::from_secs(120), Duration::from_secs(30));
+        let first = runtime.update(
+            [(key.clone(), counters(3, 300, 10, TCP_ACK | TCP_FLAG_FIN))],
+            Duration::ZERO,
+        );
+        assert_eq!(
+            first
+                .lifecycle_events
+                .iter()
+                .filter(|event| event.state == FlowState::End)
+                .count(),
+            1
+        );
+
+        let repeated = runtime.update(
+            [(
+                key.clone(),
+                counters(3, 300, 10, TCP_ACK | TCP_FLAG_FIN | TCP_FLAG_RST),
+            )],
+            Duration::from_secs(1),
+        );
+        assert!(
+            repeated
+                .lifecycle_events
+                .iter()
+                .all(|event| event.state != FlowState::End)
+        );
+
+        let expired = runtime.update(HashMap::new(), Duration::from_secs(121));
+        assert!(expired.lifecycle_events.is_empty());
+        assert_eq!(runtime.len(), 0);
+    }
+
+    #[test]
+    fn flag_only_close_ends_without_a_traffic_delta() {
+        let key = tcp_key(1, 40_000, 443);
+        let mut runtime = FlowRuntime::new(Duration::from_secs(120), Duration::from_secs(30));
+        runtime.update(
+            [(key.clone(), counters(7, 700, 10, TCP_ACK))],
+            Duration::ZERO,
+        );
+
+        let ack_only = runtime.update(
+            [(key.clone(), counters(7, 700, 10, TCP_ACK))],
+            Duration::ZERO,
+        );
+        assert!(ack_only.lifecycle_events.is_empty());
+        assert!(ack_only.deltas.is_empty());
+
+        // A flag-only counter update must still end the direction, because
+        // lifecycle evidence is independent from the byte delta.
+        let close = runtime.update(
+            [(key.clone(), counters(7, 700, 10, TCP_ACK | TCP_FLAG_FIN))],
+            Duration::from_secs(2),
+        );
+        assert!(close.deltas.is_empty());
+        assert_eq!(close.lifecycle_events.len(), 1);
+        assert_eq!(close.lifecycle_events[0].state, FlowState::End);
+        assert_eq!(close.lifecycle_events[0].first_seen_ns, 10);
+        assert_eq!(close.lifecycle_events[0].key, key);
+    }
+
+    #[test]
+    fn reused_tuple_does_not_repeat_an_already_reported_end() {
+        let key = tcp_key(1, 40_000, 443);
+        let mut runtime = FlowRuntime::new(Duration::from_secs(120), Duration::from_secs(30));
+        runtime.update(
+            [(key.clone(), counters(1, 100, 10, TCP_ACK | TCP_FLAG_FIN))],
+            Duration::ZERO,
+        );
+
+        let reused = runtime.update(
+            [(key.clone(), counters(1, 100, 20, TCP_ACK))],
+            Duration::from_secs(1),
+        );
+        assert!(
+            reused
+                .lifecycle_events
+                .iter()
+                .all(|event| event.state != FlowState::End)
+        );
+        assert!(
+            reused
+                .lifecycle_events
+                .iter()
+                .any(|event| { event.state == FlowState::Active && event.first_seen_ns == 20 })
+        );
+
+        // The old lifetime's FIN must not suppress the new lifetime's own end.
+        let new_close = runtime.update(
+            [(key.clone(), counters(2, 200, 20, TCP_ACK | TCP_FLAG_FIN))],
+            Duration::from_secs(2),
+        );
+        let ends: Vec<_> = new_close
+            .lifecycle_events
+            .iter()
+            .filter(|event| event.state == FlowState::End)
+            .collect();
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0].first_seen_ns, 20);
+    }
+
+    #[test]
+    fn traffic_after_close_keeps_accounting_without_a_second_end() {
+        let key = tcp_key(1, 40_000, 443);
+        let mut runtime = FlowRuntime::new(Duration::from_secs(120), Duration::from_secs(30));
+        runtime.update(
+            [(key.clone(), counters(3, 300, 10, TCP_ACK | TCP_FLAG_FIN))],
+            Duration::ZERO,
+        );
+
+        // Same first_seen means the kernel still reports the same flow
+        // lifetime. A reused tuple cannot be distinguished from retransmits,
+        // so bytes stay accounted but no second End is fabricated.
+        let retransmit = runtime.update(
+            [(key.clone(), counters(4, 400, 10, TCP_ACK | TCP_FLAG_FIN))],
+            Duration::from_secs(1),
+        );
+        assert_eq!(retransmit.deltas.len(), 1);
+        assert_eq!(retransmit.deltas[0].packets, 1);
+        assert!(
+            retransmit
+                .lifecycle_events
+                .iter()
+                .all(|event| event.state != FlowState::End)
+        );
+    }
+
+    #[test]
     fn exact_bpf_key_round_trips_network_order_ports_and_hook() {
         let key = FlowKey {
             ip_version: 6,
@@ -489,6 +730,24 @@ mod tests {
         assert_eq!(&bytes[..8], &[6, 17, 1, 2, 4, 3, 2, 1]);
         assert_eq!(&bytes[40..], &[0x12, 0x34, 0x56, 0x78]);
         assert_eq!(FlowKey::try_from(bytes.as_slice()).unwrap(), key);
+    }
+
+    fn tcp_key(hook: u8, source_port: u16, destination_port: u16) -> FlowKey {
+        let mut key = key(6);
+        key.hook = hook;
+        key.source_port = source_port;
+        key.destination_port = destination_port;
+        key
+    }
+
+    fn counters(packets: u64, bytes: u64, first_seen_ns: u64, tcp_flags: u64) -> FlowCounters {
+        FlowCounters {
+            packets,
+            bytes,
+            first_seen_ns,
+            last_seen_ns: first_seen_ns,
+            tcp_flags,
+        }
     }
 
     fn key(protocol: u8) -> FlowKey {

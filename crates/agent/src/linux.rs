@@ -2117,9 +2117,12 @@ fn print_lifecycle_event(
         log_debug(
             log_level,
             format_args!(
-                "flow lifecycle state={} protocol={} client={}:{} remote={}:{} direction={}",
+                "flow lifecycle state={} protocol={} first_seen_ns={} hook={} ifindex={} client={}:{} remote={}:{} direction={}",
                 event.state,
                 event.key.protocol,
+                event.first_seen_ns,
+                event.key.hook,
+                event.key.ifindex,
                 flow.client_addr,
                 flow.client_port,
                 flow.remote_addr,
