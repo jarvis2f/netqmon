@@ -9,7 +9,7 @@ import {
   ChevronRight,
 } from "lucide-react";
 import { useTranslations } from "use-intl";
-import { cn } from "@/lib/utils";
+import { cn, hasSelectedText } from "@/lib/utils";
 
 export interface ColumnDef<T> {
   id: string;
@@ -224,7 +224,9 @@ export function DataTable<T>({
                 return (
                   <tr
                     key={rowKey}
-                    onClick={() => onRowClick?.(row)}
+                    onClick={(event) => {
+                      if (!hasSelectedText(event.target)) onRowClick?.(row);
+                    }}
                     tabIndex={onRowClick ? 0 : undefined}
                     onKeyDown={(e) => {
                       if (

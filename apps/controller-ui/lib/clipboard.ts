@@ -18,8 +18,14 @@ export async function copyText(text: string): Promise<boolean> {
   document.body.appendChild(textarea);
 
   try {
+    textarea.focus({ preventScroll: true });
     textarea.select();
-    return document.execCommand("copy");
+    textarea.setSelectionRange(0, textarea.value.length);
+    return (
+      textarea.selectionStart === 0 &&
+      textarea.selectionEnd === textarea.value.length &&
+      document.execCommand("copy")
+    );
   } catch {
     return false;
   } finally {

@@ -6,7 +6,7 @@ import { ChevronRight } from "lucide-react";
 import { useTranslations } from "use-intl";
 import { formatBytes, formatBitrate, formatPercent } from "@/lib/formatters";
 import { Card } from "@/components/ui/card";
-import { cn } from "@/lib/utils";
+import { cn, hasSelectedText } from "@/lib/utils";
 
 export interface RankItem {
   id: string;
@@ -26,6 +26,7 @@ interface RankListProps {
   viewAllLabel?: string;
   loading?: boolean;
   onItemClick?: (item: RankItem) => void;
+  renderName?: (item: RankItem) => React.ReactNode;
   className?: string;
   emptyMessage?: string;
   compact?: boolean;
@@ -39,6 +40,7 @@ export function RankList({
   viewAllLabel,
   loading = false,
   onItemClick,
+  renderName,
   className,
   emptyMessage,
   compact = false,
@@ -142,7 +144,9 @@ export function RankList({
             return (
               <div
                 key={itemKey}
-                onClick={() => onItemClick?.(item)}
+                onClick={(event) => {
+                  if (!hasSelectedText(event.target)) onItemClick?.(item);
+                }}
                 className={cn(
                   "group flex flex-col gap-1 rounded p-1 -mx-1 transition-colors",
                   onItemClick && "cursor-pointer hover:bg-surface-hover",
@@ -155,9 +159,11 @@ export function RankList({
                     </span>
                     {item.icon && <span className="shrink-0">{item.icon}</span>}
                     <div className="flex flex-col min-w-0">
-                      <span className="font-medium text-foreground truncate">
-                        {item.name}
-                      </span>
+                      {renderName?.(item) ?? (
+                        <span className="font-medium text-foreground truncate">
+                          {item.name}
+                        </span>
+                      )}
                       {item.subtitle && (
                         <span className="text-[10px] text-foreground-muted truncate">
                           {item.subtitle}

@@ -8,7 +8,7 @@ import { ApplicationIcon } from "@/components/icons/application-icon";
 import { CategoryIcon } from "@/components/icons/category-icon";
 import { ClientDeviceIcon } from "@/components/icons/client-device-icon";
 import { ProtocolIcon } from "@/components/icons/protocol-icon";
-import { LookupValue } from "@/components/network/lookup-value";
+import { DestinationValue } from "@/components/network/lookup-value";
 import {
   DataTable,
   type ColumnDef,
@@ -38,8 +38,6 @@ import {
   formatDuration,
   formatIdentifier,
   formatTimestamp,
-  ipInfoUrl,
-  isLocalIp,
 } from "@/lib/formatters";
 import type { ApiEnvelope, FlowSummary } from "@/lib/network-types";
 
@@ -531,28 +529,11 @@ export function FlowsDashboard(props: Props) {
       id: "destination",
       header: t("columns.destination"),
       cell: (row) => (
-        <div>
-          {row.domain ? (
-            <div className="max-w-56 truncate" title={row.domain}>
-              {row.domain}
-            </div>
-          ) : !isLocalIp(row.remote_ip) ? (
-            <LookupValue
-              value={row.remote_ip}
-              href={ipInfoUrl(row.remote_ip)}
-              className="max-w-56 font-mono"
-            />
-          ) : (
-            <div className="max-w-56 truncate font-mono" title={row.remote_ip}>
-              {row.remote_ip}
-            </div>
-          )}
-          {row.domain && (
-            <div className="font-mono text-[10px] text-foreground-muted">
-              {row.remote_ip}
-            </div>
-          )}
-        </div>
+        <DestinationValue
+          domain={row.domain}
+          ip={row.remote_ip}
+          className="max-w-56"
+        />
       ),
     },
     {

@@ -14,7 +14,7 @@
       "copied": "Copied",
       "copyValue": "Copy {value}",
       "copyFailed": "Could not copy. Select the text to copy it manually.",
-      "lookUpValue": "Look up {value}",
+      "lookUpValue": "Look up {value} on {service} (opens in a new tab)",
       "filter": "Filter",
       "clearAll": "Clear all",
       "viewAll": "View all",

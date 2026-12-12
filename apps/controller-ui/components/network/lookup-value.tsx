@@ -1,87 +1,101 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { Check, Copy, ExternalLink, X } from "lucide-react";
+import { ExternalLink } from "lucide-react";
 import { useTranslations } from "use-intl";
-import { buttonVariants } from "@/components/ui/button";
-import { copyText } from "@/lib/clipboard";
+import {
+  CopyValueButton,
+  valueActionClass,
+} from "@/components/ui/copy-value-button";
+import {
+  cloudflareAsnUrl,
+  cloudflareDomainUrl,
+  ipInfoUrl,
+  isLocalIp,
+} from "@/lib/formatters";
 import { cn } from "@/lib/utils";
-
-const actionClass = buttonVariants({
-  variant: "ghost",
-  size: "icon-xs",
-  className:
-    "text-foreground-muted hover:text-foreground pointer-coarse:size-8",
-});
 
 export function LookupValue({
   value,
-  href,
+  kind,
   className,
 }: {
   value: string;
-  href?: string;
+  kind: "domain" | "ip" | "asn";
   className?: string;
 }) {
   const t = useTranslations("common.actions");
-  const [copyResult, setCopyResult] = useState<{
-    value: string;
-    ok: boolean;
-  } | null>(null);
-
-  useEffect(() => {
-    if (!copyResult) return;
-    const timer = setTimeout(() => setCopyResult(null), 2000);
-    return () => clearTimeout(timer);
-  }, [copyResult]);
-
-  const result = copyResult?.value === value ? copyResult : null;
-  const status = result ? t(result.ok ? "copied" : "copyFailed") : "";
-  const CopyIcon = result ? (result.ok ? Check : X) : Copy;
+  let href: string | undefined;
+  switch (kind) {
+    case "domain":
+      href = cloudflareDomainUrl(value);
+      break;
+    case "ip":
+      if (!isLocalIp(value)) href = ipInfoUrl(value);
+      break;
+    case "asn":
+      href = cloudflareAsnUrl(value);
+      break;
+  }
+  const lookupLabel = t("lookUpValue", {
+    value,
+    service: kind === "ip" ? "IPinfo" : "Cloudflare Radar",
+  });
 
   return (
     <span
       className={cn(
-        "inline-flex max-w-full min-w-0 items-center align-middle",
+        "inline-flex max-w-full min-w-0 items-center gap-1 align-middle pointer-coarse:gap-2",
         className,
       )}
       onClick={(event) => event.stopPropagation()}
     >
-      <span className="cursor-text truncate select-text" title={value}>
+      <span
+        className={cn(
+          "cursor-text truncate select-text",
+          kind === "ip" && "font-mono tabular-nums",
+        )}
+        title={value}
+      >
         {value}
       </span>
-      <button
-        type="button"
-        className={actionClass}
-        aria-label={t("copyValue", { value })}
-        title={status || t("copy")}
-        onClick={async () =>
-          setCopyResult({ value, ok: await copyText(value) })
-        }
-      >
-        <CopyIcon
-          aria-hidden="true"
-          className={cn(
-            "size-3",
-            result && (result.ok ? "text-success" : "text-destructive"),
-          )}
-        />
-      </button>
+      <CopyValueButton value={value} />
       {href && (
         <a
-          className={actionClass}
+          className={valueActionClass}
           href={href}
           target="_blank"
           rel="noopener noreferrer"
-          aria-label={t("lookUpValue", { value })}
-          title={t("lookUpValue", { value })}
+          aria-label={lookupLabel}
+          title={lookupLabel}
         >
-          <ExternalLink aria-hidden="true" className="size-3" />
+          <ExternalLink aria-hidden="true" className="size-3.5" />
         </a>
       )}
-      <span role="status" className="sr-only">
-        {status}
-      </span>
     </span>
+  );
+}
+
+export function DestinationValue({
+  domain,
+  ip,
+  className,
+}: {
+  domain?: string | null;
+  ip: string;
+  className?: string;
+}) {
+  return (
+    <div className={className}>
+      {domain && (
+        <div>
+          <LookupValue value={domain} kind="domain" />
+        </div>
+      )}
+      <LookupValue
+        value={ip}
+        kind="ip"
+        className={domain ? "text-[10px] text-foreground-muted" : undefined}
+      />
+    </div>
   );
 }

@@ -22,7 +22,10 @@ import {
 import { DataTable, type ColumnDef } from "@/components/data/data-table";
 import { MetricCard } from "@/components/data/metric-card";
 import { ApplicationIdentity } from "@/components/network/application-identity";
-import { LookupValue } from "@/components/network/lookup-value";
+import {
+  DestinationValue,
+  LookupValue,
+} from "@/components/network/lookup-value";
 import { DotStatus } from "@/components/network/status-badge";
 import { FlowPanel } from "@/components/overlays/flow-panel";
 import { EmptyState } from "@/components/states/empty-state";
@@ -41,13 +44,10 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
-  cloudflareDomainUrl,
   formatBytes,
   formatIdentifier,
   formatPackets,
   formatTimestamp,
-  ipInfoUrl,
-  isLocalIp,
   splitBitrate,
 } from "@/lib/formatters";
 import type {
@@ -564,11 +564,7 @@ export function ClientDetailDashboard({
       id: "domain",
       header: "Domain",
       cell: (row) => (
-        <LookupValue
-          value={row.domain}
-          href={cloudflareDomainUrl(row.domain)}
-          className="font-medium"
-        />
+        <LookupValue value={row.domain} kind="domain" className="font-medium" />
       ),
     },
     {
@@ -601,28 +597,11 @@ export function ClientDetailDashboard({
       id: "destination",
       header: "Destination",
       cell: (row) => (
-        <div>
-          {row.domain ? (
-            <LookupValue
-              value={row.domain}
-              href={cloudflareDomainUrl(row.domain)}
-              className="font-medium"
-            />
-          ) : !isLocalIp(row.remote_ip) ? (
-            <LookupValue
-              value={row.remote_ip}
-              href={ipInfoUrl(row.remote_ip)}
-              className="font-mono font-medium"
-            />
-          ) : (
-            <div className="font-mono">{row.remote_ip}</div>
-          )}
-          {row.domain && (
-            <div className="font-mono text-[10px] text-foreground-muted">
-              {row.remote_ip}
-            </div>
-          )}
-        </div>
+        <DestinationValue
+          domain={row.domain}
+          ip={row.remote_ip}
+          className="max-w-64 font-medium"
+        />
       ),
     },
     {
@@ -668,24 +647,11 @@ export function ClientDetailDashboard({
       id: "destination",
       header: tFlows("destination"),
       cell: (row) => (
-        <div>
-          {row.domain ? (
-            <div>{row.domain}</div>
-          ) : !isLocalIp(row.remote_ip) ? (
-            <LookupValue
-              value={row.remote_ip}
-              href={ipInfoUrl(row.remote_ip)}
-              className="font-mono"
-            />
-          ) : (
-            <div className="font-mono">{row.remote_ip}</div>
-          )}
-          {row.domain && (
-            <div className="font-mono text-[10px] text-foreground-muted">
-              {row.remote_ip}
-            </div>
-          )}
-        </div>
+        <DestinationValue
+          domain={row.domain}
+          ip={row.remote_ip}
+          className="max-w-64"
+        />
       ),
     },
     {

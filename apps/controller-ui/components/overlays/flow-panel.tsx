@@ -9,15 +9,12 @@ import {
   type FlowDirectionType,
 } from "@/components/network/flow-direction";
 import {
-  cloudflareDomainUrl,
   formatBytes,
   formatDuration,
   formatIdentifier,
   formatPackets,
   formatPercent,
   formatTimestamp,
-  ipInfoUrl,
-  isLocalIp,
 } from "@/lib/formatters";
 import type { FlowSummary } from "@/lib/network-types";
 import { useTopologyLabels } from "@/hooks/use-topology-labels";
@@ -130,26 +127,13 @@ export function FlowPanel({
         )}
         <PropertyRow
           label={t("remote")}
-          value={
-            <LookupValue
-              value={flow.remote_ip}
-              href={
-                !flow.domain && !isLocalIp(flow.remote_ip)
-                  ? ipInfoUrl(flow.remote_ip)
-                  : undefined
-              }
-              className="font-mono tabular-nums"
-            />
-          }
+          value={<LookupValue value={flow.remote_ip} kind="ip" />}
         />
         <PropertyRow
           label={t("domain")}
           value={
             flow.domain ? (
-              <LookupValue
-                value={flow.domain}
-                href={cloudflareDomainUrl(flow.domain)}
-              />
+              <LookupValue value={flow.domain} kind="domain" />
             ) : (
               tStatus("unknown")
             )
