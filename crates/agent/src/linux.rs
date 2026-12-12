@@ -506,6 +506,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
             ),
         );
     }
+    let shared_network = Arc::new(network.clone());
     let policy_receiver = crate::policy::receiver::PolicyReceiver::spawn(
         config.clone(),
         session_boot_id.clone(),
@@ -514,7 +515,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         Arc::clone(&flow_commands_enabled),
         Arc::clone(&flow_alias_cache),
         Arc::clone(&conntrack),
-        Arc::new(network.clone()),
+        Arc::clone(&shared_network),
         flow_verdict_writer,
         Arc::clone(&flow_bpf_ready),
         Arc::clone(&shutdown),
@@ -528,11 +529,15 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         .join(", ");
     let mut ring_buffer_builder = RingBufferBuilder::new();
     let captured_dns_observations = Arc::clone(&dns_observations);
+    let dns_network = Arc::clone(&shared_network);
     let dns_log_level = log_level;
     ring_buffer_builder
         .add(&skeleton.maps.dns_events, move |bytes| {
             match DnsEvent::try_from(bytes) {
                 Ok(event) => {
+                    if dns_network.is_excluded_device_address(event.client_address) {
+                        return 0;
+                    }
                     log_debug(
                         dns_log_level,
                         format_args!(
@@ -621,20 +626,22 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
             .map_err(|error| AgentError::Runtime(error.to_string()))?;
     }
     let captured_devices = Arc::clone(&devices);
+    let dhcp_network = Arc::clone(&shared_network);
     let dhcp_log_level = log_level;
     ring_buffer_builder
         .add(&skeleton.maps.dhcp_events, move |bytes| {
             match DhcpEvent::try_from(bytes) {
                 Ok(event) => match parse_packet(&event.payload) {
                     Ok(observation) => {
+                        let Some(address) = observation.device_address(&dhcp_network) else {
+                            return 0;
+                        };
                         log_debug(
                             dhcp_log_level,
                             format_args!(
                                 "dhcp observation mac={} ip={} hostname={} prl_len={} vendor_class={} client_id_len={}",
                                 observation.mac,
-                                observation
-                                    .ip
-                                    .map_or_else(|| "-".to_owned(), |ip| ip.to_string()),
+                                address,
                                 observation.hostname.as_deref().unwrap_or("-"),
                                 observation.metadata.parameter_request_list.len(),
                                 observation.metadata.vendor_class.as_deref().unwrap_or("-"),
@@ -642,7 +649,13 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                             ),
                         );
                         if let Ok(mut devices) = captured_devices.lock() {
-                            devices.observe_dhcp(observation, SystemTime::now());
+                            devices.observe(
+                                observation.mac,
+                                Some(address),
+                                observation.hostname.as_deref(),
+                                Some(observation.metadata),
+                                SystemTime::now(),
+                            );
                         }
                     }
                     Err(error) => log_warn(
@@ -659,6 +672,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         })
         .map_err(|error| AgentError::Runtime(error.to_string()))?;
     let captured_discovery = Arc::clone(&discovery_observations);
+    let discovery_network = Arc::clone(&shared_network);
     let discovery_log_level = log_level;
     let discovery_processor = Arc::new(Mutex::new(discovery::DiscoveryProcessor::default()));
     let captured_processor = Arc::clone(&discovery_processor);
@@ -666,7 +680,9 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         .add(&skeleton.maps.discovery_events, move |bytes| {
             if let Ok(mut processor) = captured_processor.lock() {
                 let observed_at = telemetry::unix_ms(SystemTime::now());
-                match processor.process(bytes, observed_at, Instant::now()) {
+                match processor.process_with_filter(bytes, observed_at, Instant::now(), |ip| {
+                    !discovery_network.is_excluded_device_address(ip)
+                }) {
                     Ok(observations) => {
                         if let Ok(mut pending) = captured_discovery.lock() {
                             let available = 10_000_usize.saturating_sub(pending.len());
@@ -709,6 +725,8 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
     let mut sample_budget_gc = SampleBudgetGc::default();
     let mut deferred_sample_events = VecDeque::new();
     let mut pending_flows = Vec::new();
+    let mut ignored_flow_bytes = 0_u64;
+    let mut ignored_flow_packets = 0_u64;
     let mut policy_flow_cache_full = 0_u64;
     let mut policy_flow_partial_coverage = 0_u64;
     let mut asymmetry = AsymmetryDetector::default();
@@ -1084,6 +1102,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                     refresh_neighbors(
                         &mut devices,
                         u32::try_from(target_ifindex).unwrap_or_default(),
+                        &network,
                         log_level,
                     );
                 }
@@ -1099,7 +1118,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         if now >= next_dhcp_lease_refresh {
             let refresh_started = Instant::now();
             if let Ok(mut devices) = devices.lock() {
-                refresh_dhcp_leases(&mut devices, log_level);
+                refresh_dhcp_leases(&mut devices, &network, log_level);
             }
             last_dhcp_lease_refresh_duration_us = refresh_started.elapsed().as_micros() as u64;
             diagnostics_hub.update_refresh_durations(
@@ -1177,6 +1196,12 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                         ) {
                             if flow.scope == crate::normalization::FlowScope::RouterLocal {
                                 diagnostics_hub.record_router_local(1, delta.bytes, delta.packets);
+                                continue;
+                            }
+                            if flow.scope == crate::normalization::FlowScope::Ignored {
+                                ignored_flow_bytes = ignored_flow_bytes.saturating_add(delta.bytes);
+                                ignored_flow_packets =
+                                    ignored_flow_packets.saturating_add(delta.packets);
                                 continue;
                             }
                             diagnostics_hub.record_emitted(1, delta.bytes, delta.packets);
@@ -1347,7 +1372,11 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                                 &mut conntrack_refresh_budget,
                             )
                         {
-                            if flow.scope == crate::normalization::FlowScope::RouterLocal {
+                            if matches!(
+                                flow.scope,
+                                crate::normalization::FlowScope::RouterLocal
+                                    | crate::normalization::FlowScope::Ignored
+                            ) {
                                 continue;
                             }
                             if !is_controller_transport(&flow, &controller_endpoints) {
@@ -1434,7 +1463,15 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
             let flow_delta_packets = pending_flows
                 .iter()
                 .fold(0_u64, |total, flow| total.saturating_add(flow.packets));
-            let interface_health = interface_counter.observe(flow_delta_bytes, flow_delta_packets);
+            let filtered_bytes = std::mem::take(&mut ignored_flow_bytes);
+            let filtered_packets = std::mem::take(&mut ignored_flow_packets);
+            if filtered_packets != 0 || filtered_bytes != 0 {
+                diagnostics_hub.record_crosstalk(filtered_bytes, filtered_packets);
+            }
+            let interface_health = interface_counter.observe(
+                flow_delta_bytes.saturating_add(filtered_bytes),
+                flow_delta_packets.saturating_add(filtered_packets),
+            );
             let dns = dns_observations
                 .lock()
                 .map(|mut pending| std::mem::take(&mut *pending))
@@ -1858,11 +1895,19 @@ fn log_debug(configured: LogLevel, args: std::fmt::Arguments<'_>) {
     }
 }
 
-fn refresh_neighbors(cache: &mut DeviceObservationCache, ifindex: u32, log_level: LogLevel) {
+fn refresh_neighbors(
+    cache: &mut DeviceObservationCache,
+    ifindex: u32,
+    network: &TopologyContext,
+    log_level: LogLevel,
+) {
     let observed_at = SystemTime::now();
     match neighbor::discover(ifindex) {
         Ok(entries) => {
             for entry in entries {
+                if network.is_excluded_device_address(entry.ip) {
+                    continue;
+                }
                 cache.observe(entry.mac, Some(entry.ip), None, None, observed_at);
             }
         }
@@ -1870,9 +1915,19 @@ fn refresh_neighbors(cache: &mut DeviceObservationCache, ifindex: u32, log_level
     }
 }
 
-fn refresh_dhcp_leases(cache: &mut DeviceObservationCache, log_level: LogLevel) {
+fn refresh_dhcp_leases(
+    cache: &mut DeviceObservationCache,
+    network: &TopologyContext,
+    log_level: LogLevel,
+) {
     match read_leases(Path::new(DEFAULT_LEASE_PATH)) {
-        Ok(leases) => cache.observe_leases(&leases, SystemTime::now()),
+        Ok(leases) => {
+            let leases = leases
+                .into_iter()
+                .filter(|lease| !network.is_excluded_device_address(lease.ip))
+                .collect::<Vec<_>>();
+            cache.observe_leases(&leases, SystemTime::now());
+        }
         Err(crate::dhcp::DhcpLeaseReadError::Io(error))
             if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => log_warn(

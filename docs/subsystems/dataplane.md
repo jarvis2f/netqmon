@@ -35,3 +35,21 @@ The read-only path probe is intentionally constrained to isolated test netns, ex
 - Existing qdisc topology is not reconstructed or destroyed.
 
 Primary checks: `cargo test -p netqmon-agent`; `tests/integration/bpf_context.py`; `tests/integration/test_multi_interface_extended.sh`; `tests/integration/ifb_egress_compat.sh`; `tests/integration/openwrt_luci_packaging.sh`; `tests/release/test_openwrt_*.py`.
+
+## Shared WAN and LAN bridges
+
+The Agent filters flow telemetry involving a WAN or ignored subnet when neither endpoint belongs to a LAN, routed LAN, tunnel, or the router itself. Multicast and IPv4 broadcast addresses cannot become clients. Traffic from a known client to a multicast or broadcast destination is attributed to that client. WAN and ignored addresses are excluded from DNS and device observations. DHCP Discover packets are skipped because they can arrive before a client address is known. DHCP requests and replies with a usable address still contribute device metadata. Filtered flow bytes and packets still count toward the local interface counter sanity check.
+
+Live IPv6 prefixes on an identified WAN device, including an OpenWrt WAN device without a default route, are treated as WAN. An IPv6 link-local next hop on a separate WAN interface is matched by its exact address. Other link-local unicast remains visible when it cannot be attributed to a WAN or ignored network.
+
+If the upstream subnet is absent from the Agent's WAN topology, add it to the Agent's TOML configuration:
+
+```toml
+[[topology.networks]]
+subnet = "192.168.216.0/24"
+role = "ignore"
+```
+
+The longest matching prefix determines the role. A configured role takes precedence when two entries cover the same prefix. Use the network address for a subnet, or use `/32` for a single IPv4 host and `/128` for a single IPv6 host. The Agent rejects `ignore` CIDRs with host bits set.
+
+Pass the file to `netqmon-agent run --config /etc/netqmon/topology.toml`. For the packaged OpenWrt service, edit the supplied conffile at that path, set `option config_file '/etc/netqmon/topology.toml'` in the `config agent 'main'` section of `/etc/config/netqmon` and restart the service. The service logs a missing or unreadable file and starts with UCI settings. Add custom paths to `/etc/sysupgrade.conf` if they need to survive sysupgrade. Check the override with `netqmon-agent doctor --config /etc/netqmon/topology.toml` and look for **Ignored Networks**. If the capture interface is set in UCI, pass the same interface to `doctor`.

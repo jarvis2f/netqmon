@@ -53,16 +53,33 @@ impl DiscoveryProcessor {
         (self.recent.len(), self.user_agent_recent.len())
     }
 
+    #[cfg(test)]
     pub fn process(
         &mut self,
         bytes: &[u8],
         observed_at: u64,
         now: Instant,
     ) -> Result<Vec<DeviceDiscoveryObservation>, String> {
-        self.counters.discovery_packets += 1;
+        self.process_with_filter(bytes, observed_at, now, |_| true)
+    }
+
+    pub fn process_with_filter(
+        &mut self,
+        bytes: &[u8],
+        observed_at: u64,
+        now: Instant,
+        allow_source_ip: impl FnOnce(std::net::IpAddr) -> bool,
+    ) -> Result<Vec<DeviceDiscoveryObservation>, String> {
         match DiscoveryEvent::try_from(bytes) {
-            Ok(event) => self.process_event(&event, observed_at, now),
+            Ok(event) => {
+                if !allow_source_ip(event.source_ip) {
+                    return Ok(Vec::new());
+                }
+                self.counters.discovery_packets += 1;
+                self.process_event(&event, observed_at, now)
+            }
             Err(error) => {
+                self.counters.discovery_packets += 1;
                 self.counters.discovery_decode_failed += 1;
                 self.failures_since_report += 1;
                 Err(error.to_string())
@@ -806,6 +823,40 @@ mod tests {
         assert_eq!(observations[0].hostname, "printer.local");
         assert_eq!(observations[0].port, 631);
         assert_eq!(observations[0].attributes["md"], "LaserJet");
+    }
+
+    #[test]
+    fn skips_filtered_source_ips_before_dedup_or_parsing() {
+        let mut raw = vec![0; crate::discovery_event::DISCOVERY_EVENT_SIZE];
+        let payload = b"NOTIFY * HTTP/1.1\r\nSERVER: Linux/6.6 UPnP/1.0 Test/1.0\r\n\r\n";
+        let payload_len = u16::try_from(payload.len()).unwrap();
+        raw[16..18].copy_from_slice(&payload_len.to_ne_bytes());
+        raw[18] = 4;
+        raw[20..24].copy_from_slice(&[192, 168, 216, 83]);
+        raw[36..42].copy_from_slice(&[0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        raw[42..44].copy_from_slice(&1900_u16.to_be_bytes());
+        raw[44..46].copy_from_slice(&1900_u16.to_be_bytes());
+        raw[46..48].copy_from_slice(&payload_len.to_ne_bytes());
+        raw[48..48 + payload.len()].copy_from_slice(payload);
+
+        let mut processor = DiscoveryProcessor::default();
+        let now = Instant::now();
+        let filtered = processor
+            .process_with_filter(&raw, 100, now, |ip| {
+                ip != "192.168.216.83".parse::<std::net::IpAddr>().unwrap()
+            })
+            .unwrap();
+        assert!(filtered.is_empty());
+        assert_eq!(processor.counters.discovery_packets, 0);
+        assert_eq!(processor.counters.ssdp_parse_success, 0);
+        assert_eq!(processor.dedup_entries(), (0, 0));
+
+        let allowed = processor
+            .process_with_filter(&raw, 100, now, |_| true)
+            .unwrap();
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(processor.counters.discovery_packets, 1);
+        assert_eq!(processor.counters.ssdp_parse_success, 1);
     }
 
     fn dns_record(message: &mut Vec<u8>, name: &str, record_type: u16, data: &[u8]) {

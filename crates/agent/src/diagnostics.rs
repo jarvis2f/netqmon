@@ -83,6 +83,8 @@ pub struct AgentDiagnostics {
     pub router_local_filtered_flows: u64,
     pub router_local_filtered_bytes: u64,
     pub router_local_filtered_packets: u64,
+    pub crosstalk_filtered_bytes: u64,
+    pub crosstalk_filtered_packets: u64,
     pub queue_depth: u64,
     pub queue_high_watermark: u64,
     pub queue_bytes: u64,
@@ -253,6 +255,17 @@ impl fmt::Display for AgentDiagnostics {
             "  Filtered Packets:           {}",
             self.router_local_filtered_packets
         )?;
+        writeln!(f, "Shared Bridge Filter:")?;
+        writeln!(
+            f,
+            "  Filtered Bytes:             {}",
+            self.crosstalk_filtered_bytes
+        )?;
+        writeln!(
+            f,
+            "  Filtered Packets:           {}",
+            self.crosstalk_filtered_packets
+        )?;
         writeln!(f, "Transport & Queue:")?;
         writeln!(f, "  Queue Depth:                {}", self.queue_depth)?;
         writeln!(
@@ -344,6 +357,8 @@ pub struct DiagnosticsHub {
     router_local_filtered_flows: AtomicU64,
     router_local_filtered_bytes: AtomicU64,
     router_local_filtered_packets: AtomicU64,
+    crosstalk_filtered_bytes: AtomicU64,
+    crosstalk_filtered_packets: AtomicU64,
     conntrack_stats: Arc<ConntrackStats>,
     transport_stats: Arc<TransportStats>,
     conntrack_baseline: Mutex<ConntrackBaseline>,
@@ -396,6 +411,8 @@ impl DiagnosticsHub {
             router_local_filtered_flows: AtomicU64::new(0),
             router_local_filtered_bytes: AtomicU64::new(0),
             router_local_filtered_packets: AtomicU64::new(0),
+            crosstalk_filtered_bytes: AtomicU64::new(0),
+            crosstalk_filtered_packets: AtomicU64::new(0),
             conntrack_stats,
             transport_stats,
             conntrack_baseline: Mutex::new(ConntrackBaseline::default()),
@@ -499,6 +516,13 @@ impl DiagnosticsHub {
             .fetch_add(packets, Ordering::Relaxed);
     }
 
+    pub fn record_crosstalk(&self, bytes: u64, packets: u64) {
+        self.crosstalk_filtered_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+        self.crosstalk_filtered_packets
+            .fetch_add(packets, Ordering::Relaxed);
+    }
+
     pub fn reset(&self) {
         self.cumulative_deltas_emitted.store(0, Ordering::Relaxed);
         self.cumulative_bytes_emitted.store(0, Ordering::Relaxed);
@@ -507,6 +531,8 @@ impl DiagnosticsHub {
         self.router_local_filtered_bytes.store(0, Ordering::Relaxed);
         self.router_local_filtered_packets
             .store(0, Ordering::Relaxed);
+        self.crosstalk_filtered_bytes.store(0, Ordering::Relaxed);
+        self.crosstalk_filtered_packets.store(0, Ordering::Relaxed);
 
         let ct = self.conntrack_stats.snapshot();
         if let Ok(mut base) = self.conntrack_baseline.lock() {
@@ -588,6 +614,8 @@ impl DiagnosticsHub {
             router_local_filtered_packets: self
                 .router_local_filtered_packets
                 .load(Ordering::Relaxed),
+            crosstalk_filtered_bytes: self.crosstalk_filtered_bytes.load(Ordering::Relaxed),
+            crosstalk_filtered_packets: self.crosstalk_filtered_packets.load(Ordering::Relaxed),
             queue_depth: self.transport_stats.queue_depth.load(Ordering::Relaxed),
             queue_high_watermark: self
                 .transport_stats
@@ -892,6 +920,7 @@ mod tests {
         hub.update_poll(10, 250, 10, 5, 1, 0);
         hub.record_emitted(5, 1000, 10);
         hub.record_router_local(2, 400, 4);
+        hub.record_crosstalk(200, 2);
 
         ct_stats.record_hit();
         ct_stats.record_hit();
@@ -912,6 +941,8 @@ mod tests {
         assert_eq!(snap.router_local_filtered_flows, 2);
         assert_eq!(snap.router_local_filtered_bytes, 400);
         assert_eq!(snap.router_local_filtered_packets, 4);
+        assert_eq!(snap.crosstalk_filtered_bytes, 200);
+        assert_eq!(snap.crosstalk_filtered_packets, 2);
         assert_eq!(snap.conntrack_hits, 2);
         assert_eq!(snap.conntrack_misses, 1);
         assert_eq!(snap.transport_sent_batches, 1);
@@ -924,6 +955,8 @@ mod tests {
         assert_eq!(snap_after_reset.cumulative_bytes_emitted, 0);
         assert_eq!(snap_after_reset.cumulative_packets_emitted, 0);
         assert_eq!(snap_after_reset.router_local_filtered_flows, 0);
+        assert_eq!(snap_after_reset.crosstalk_filtered_bytes, 0);
+        assert_eq!(snap_after_reset.crosstalk_filtered_packets, 0);
         assert_eq!(snap_after_reset.conntrack_hits, 0);
         assert_eq!(snap_after_reset.conntrack_misses, 0);
         assert_eq!(snap_after_reset.transport_sent_batches, 0);
