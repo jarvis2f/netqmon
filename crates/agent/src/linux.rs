@@ -692,10 +692,12 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
     );
     let poll_interval = Duration::from_millis(config.poll_interval_ms);
     let batch_interval = Duration::from_millis(config.batch_interval_ms);
+    let asymmetry_window = batch_interval.max(poll_interval);
     let started = Instant::now();
     let boot_epoch_ms = boot_epoch_ms();
     let mut next_poll = Instant::now() + poll_interval;
     let mut next_batch = Instant::now() + batch_interval;
+    let mut next_asymmetry_window = Instant::now() + asymmetry_window;
     let mut next_interface_reconcile = Instant::now() + Duration::from_secs(1);
     let mut last_interface_reconcile_error = None::<String>;
     let mut next_neighbor_refresh = Instant::now();
@@ -1380,7 +1382,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
             }
             next_poll = now + poll_interval;
         }
-        if now >= next_batch {
+        if now >= next_asymmetry_window {
             let asymmetry_transition = asymmetry.evaluate_window();
             match asymmetry_transition {
                 AsymmetryTransition::Triggered => {
@@ -1397,6 +1399,9 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                 AsymmetryTransition::Unchanged => {}
             }
             apply_warning_transition(&mut topology_warnings, asymmetry_transition);
+            next_asymmetry_window = now + asymmetry_window;
+        }
+        if now >= next_batch {
             let sent_at = telemetry::unix_ms(SystemTime::now());
             let sample_events = read_indexed_counter(
                 &skeleton.maps.sample_counters,

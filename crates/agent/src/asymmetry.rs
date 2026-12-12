@@ -45,8 +45,15 @@ impl AsymmetryDetector {
         let original = std::mem::take(&mut self.original_packets);
         let reply = std::mem::take(&mut self.reply_packets);
 
-        let is_asymmetric = original >= MIN_SAMPLE_PACKETS
-            && reply.saturating_mul(ASYMMETRY_RATIO_DIVISOR) < original;
+        if original < MIN_SAMPLE_PACKETS {
+            // Either direction needs a comparable upload sample before we can
+            // infer anything about reply coverage.
+            self.consecutive_asymmetric = 0;
+            self.consecutive_healthy = 0;
+            return AsymmetryTransition::Unchanged;
+        }
+
+        let is_asymmetric = reply.saturating_mul(ASYMMETRY_RATIO_DIVISOR) < original;
         if is_asymmetric {
             self.consecutive_asymmetric = self.consecutive_asymmetric.saturating_add(1);
             self.consecutive_healthy = 0;
@@ -57,17 +64,10 @@ impl AsymmetryDetector {
             return AsymmetryTransition::Unchanged;
         }
 
-        // Idle or low-volume windows reset consecutive asymmetric streaks so
-        // isolated bursts separated by quiet periods cannot accumulate into a
-        // false positive.
         self.consecutive_asymmetric = 0;
-
-        let total_tcp_packets = original.saturating_add(reply);
-        let is_healthy_sample = total_tcp_packets >= MIN_SAMPLE_PACKETS
-            && reply.saturating_mul(ASYMMETRY_RATIO_DIVISOR) >= original;
-        if is_healthy_sample {
+        if self.warning_active {
             self.consecutive_healthy = self.consecutive_healthy.saturating_add(1);
-            if self.warning_active && self.consecutive_healthy >= RECOVERY_CONSECUTIVE_WINDOWS {
+            if self.consecutive_healthy >= RECOVERY_CONSECUTIVE_WINDOWS {
                 self.warning_active = false;
                 self.consecutive_healthy = 0;
                 return AsymmetryTransition::Cleared;
@@ -185,19 +185,26 @@ mod tests {
             assert!(detector.is_warning_active());
         }
 
-        // Healthy windows (including download-heavy traffic) accumulate across idle gaps.
+        // A quiet or download-only window breaks the recovery streak.
         detector.observe(IPPROTO_TCP, Direction::Upload, 100);
         detector.observe(IPPROTO_TCP, Direction::Download, 5);
         assert_eq!(detector.evaluate_window(), AsymmetryTransition::Unchanged);
-
-        // Idle gap preserves healthy recovery progress.
         assert_eq!(detector.evaluate_window(), AsymmetryTransition::Unchanged);
-
-        detector.observe(IPPROTO_TCP, Direction::Upload, 20);
-        detector.observe(IPPROTO_TCP, Direction::Download, 120);
-        assert_eq!(detector.evaluate_window(), AsymmetryTransition::Unchanged);
+        for _ in 0..2 {
+            detector.observe(IPPROTO_TCP, Direction::Upload, 100);
+            detector.observe(IPPROTO_TCP, Direction::Download, 5);
+            assert_eq!(detector.evaluate_window(), AsymmetryTransition::Unchanged);
+        }
+        for _ in 0..3 {
+            detector.observe(IPPROTO_TCP, Direction::Download, 120);
+            assert_eq!(detector.evaluate_window(), AsymmetryTransition::Unchanged);
+        }
+        assert!(detector.is_warning_active());
 
         // An asymmetric relapse resets healthy recovery progress.
+        detector.observe(IPPROTO_TCP, Direction::Upload, 100);
+        detector.observe(IPPROTO_TCP, Direction::Download, 5);
+        assert_eq!(detector.evaluate_window(), AsymmetryTransition::Unchanged);
         detector.observe(IPPROTO_TCP, Direction::Upload, 100);
         detector.observe(IPPROTO_TCP, Direction::Download, 0);
         assert_eq!(detector.evaluate_window(), AsymmetryTransition::Unchanged);
