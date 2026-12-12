@@ -12,6 +12,7 @@ use netqmon_storage::engine::{
     ApplicationId, DeviceId, DictionaryKind, FlowGroupSessionStats, OrganizationId, ProtocolId,
     TrafficEngine, TrafficRetention,
 };
+use netqmon_storage::is_ip_literal_domain;
 use netqmon_storage::query::{
     Dimension, FactKey, FactRow, MAX_PAGE_END, QueryEngine, QueryError, QueryLimits, QueryPlan,
     QueryPruning, RollupPage, RollupProjection, RollupResult, RollupRow, Tier, TimeWindow,
@@ -535,8 +536,12 @@ impl StoreQueries {
         respond((|| {
             let result =
                 self.rollup_page(None, Dimension::Domain, RollupProjection::default(), page)?;
-            let items = result
-                .rows
+            let RollupPage {
+                rows,
+                total,
+                pruning,
+            } = result;
+            let items = rows
                 .into_iter()
                 .map(|row| {
                     let FactKey::Domain(id) = row.traffic.key else {
@@ -547,13 +552,22 @@ impl StoreQueries {
                     } else {
                         self.resolve(DictionaryKind::Domain, id.0)?
                     };
+                    // Legacy rows may still hold an address in the Domain
+                    // dictionary. Hide it from the UI list without rewriting
+                    // or deleting the stored fact.
+                    if is_ip_literal_domain(domain) {
+                        return Ok(None);
+                    }
                     let mut item = metrics(&row.traffic);
                     item["domain"] = json!(domain);
-                    item["last_seen"] = json!(last_minute(row.last_bucket_ms, &result.pruning));
-                    Ok(item)
+                    item["last_seen"] = json!(last_minute(row.last_bucket_ms, &pruning));
+                    Ok(Some(item))
                 })
-                .collect::<Result<Vec<_>, ApiError>>()?;
-            Ok(paged(items, page, result.total, &result.pruning, None))
+                .collect::<Result<Vec<_>, ApiError>>()?
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+            Ok(paged(items, page, total, &pruning, None))
         })())
     }
 

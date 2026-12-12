@@ -1569,3 +1569,49 @@ fn cold_contrib_reattribution_is_idempotent_across_duplicate_evidence_maintain_a
         expected_cold
     );
 }
+
+#[test]
+fn storage_domain_dictionary_normalizes_and_rejects_invalid_values() {
+    let (_dir, mut backend) = setup();
+
+    // A valid domain with an HTTP Host port, uppercase and a root dot is stored
+    // once in canonical form.
+    let normalized = FlowAttribution {
+        domain: Some("Example.COM.:8443".into()),
+        application_id: "https".into(),
+        application_confidence: 0.9,
+        confidence: 0.9,
+        ..FlowAttribution::default()
+    };
+    backend
+        .append_batch(&batch(1, BASE, 10), &[normalized], BASE)
+        .unwrap();
+    let canonical = backend
+        .dictionary_id(Domain, "example.com")
+        .expect("canonical domain is interned");
+    assert!(backend.dictionary_id(Domain, "Example.COM.:8443").is_none());
+    assert!(backend.dictionary_id(Domain, "example.com.").is_none());
+
+    // An address literal is not a domain: no Domain dictionary entry is added
+    // and the fact keeps domain_id zero while application attribution survives.
+    let rejected = FlowAttribution {
+        domain: Some("192.0.2.1".into()),
+        application_id: "plain-ip".into(),
+        application_confidence: 0.9,
+        confidence: 0.9,
+        ..FlowAttribution::default()
+    };
+    backend
+        .append_batch(&batch(2, BASE + HOUR, 20), &[rejected], BASE + HOUR)
+        .unwrap();
+    assert!(backend.dictionary_id(Domain, "192.0.2.1").is_none());
+
+    let facts = sorted_facts(backend.query_window(ALL).unwrap());
+    assert!(facts.iter().any(|fact| fact.domain_id.0 == canonical));
+    assert!(facts.iter().any(|fact| fact.domain_id.0 == 0));
+    assert!(
+        facts
+            .iter()
+            .all(|fact| fact.domain_id.0 == canonical || fact.domain_id.0 == 0)
+    );
+}

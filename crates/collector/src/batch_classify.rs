@@ -1,4 +1,51 @@
 use crate::*;
+use netqmon_storage::normalize_domain;
+
+const MAX_REJECTED_DOMAIN_EVIDENCE_CHARS: usize = 253;
+
+/// One rejected domain candidate, kept as bounded classification evidence.
+#[derive(Clone)]
+struct RejectedDomain {
+    source: &'static str,
+    value: String,
+}
+
+fn record_rejected_domain(list: &mut Vec<RejectedDomain>, source: &'static str, raw: &str) {
+    let value: String = raw
+        .trim()
+        .chars()
+        .take(MAX_REJECTED_DOMAIN_EVIDENCE_CHARS)
+        .collect();
+    if value.is_empty()
+        || list
+            .iter()
+            .any(|entry| entry.source == source && entry.value == value)
+    {
+        return;
+    }
+    list.push(RejectedDomain { source, value });
+}
+
+fn normalize_domain_candidate(
+    rejected: &mut Vec<RejectedDomain>,
+    source: &'static str,
+    raw: Option<String>,
+) -> Option<String> {
+    let raw = raw?;
+    if let Some(domain) = normalize_domain(&raw) {
+        Some(domain)
+    } else {
+        record_rejected_domain(rejected, source, &raw);
+        None
+    }
+}
+
+/// Canonicalize a resolver result while keeping an invalid raw value available
+/// for classification evidence. Callers that persist or display the value run
+/// `normalize_domain` again, so the raw value never becomes a stored domain.
+fn canonical_or_raw(value: String) -> String {
+    normalize_domain(&value).unwrap_or(value)
+}
 
 #[allow(clippy::too_many_lines)]
 #[cfg(test)]
@@ -48,14 +95,15 @@ pub(crate) fn resolve_batch_domains(
                 flow.last_seen_unix_ms
             };
             if let Some(domain) = index.resolve(&flow.client_ip, &flow.remote_ip, at) {
-                return Ok(Some(domain.to_owned()));
+                return Ok(Some(canonical_or_raw(domain.to_owned())));
             }
             let key = (&flow.client_ip, &flow.remote_ip, at);
             if let Some(domain) = cached.get(&key) {
                 return Ok(domain.clone());
             }
-            let domain =
-                storage.resolve_domain(&batch.gateway_id, &flow.client_ip, &flow.remote_ip, at)?;
+            let domain = storage
+                .resolve_domain(&batch.gateway_id, &flow.client_ip, &flow.remote_ip, at)?
+                .map(canonical_or_raw);
             cached.insert(key, domain.clone());
             Ok(domain)
         })
@@ -77,7 +125,12 @@ pub(crate) fn resolve_evicted_dns_domains(
     let mut lookup_ids: HashMap<(Vec<u8>, Vec<u8>, u64, u64), usize> = HashMap::new();
     let mut lookups = Vec::new();
     for (index, flow) in batch.flows.iter().enumerate() {
-        if domains.get(index).is_some_and(Option::is_some) {
+        if domains
+            .get(index)
+            .and_then(Option::as_deref)
+            .and_then(normalize_domain)
+            .is_some()
+        {
             continue;
         }
         let dpi_result = analyses
@@ -86,7 +139,8 @@ pub(crate) fn resolve_evicted_dns_domains(
             .and_then(|analysis| analysis.dpi.as_ref());
         if dpi_result
             .and_then(|dpi| dpi.metadata.get("hostname"))
-            .is_some_and(|hostname| !hostname.is_empty())
+            .and_then(|hostname| normalize_domain(hostname))
+            .is_some()
         {
             continue;
         }
@@ -105,6 +159,7 @@ pub(crate) fn resolve_evicted_dns_domains(
                         flow.last_seen_unix_ms
                     },
                 )
+                .and_then(normalize_domain)
                 .is_some()
         {
             continue;
@@ -192,7 +247,8 @@ pub(crate) fn resolve_evicted_dns_domains(
             (Some(stored), _) => Some(stored.0),
             (None, Some(current)) => Some(current.0),
             (None, None) => None,
-        };
+        }
+        .map(canonical_or_raw);
     }
     Ok(result)
 }
@@ -223,6 +279,9 @@ pub(crate) fn classify_resolved_batch(
     let remote_asns = lookup_batch_remote_asns(geo_provider, batch);
     let mut observed_at = Vec::with_capacity(flow_count);
     let mut resolved_domains = Vec::with_capacity(flow_count);
+    let mut hostnames: Vec<Option<String>> = Vec::with_capacity(flow_count);
+    let mut rejected_domains: Vec<Vec<RejectedDomain>> =
+        (0..flow_count).map(|_| Vec::new()).collect();
     let mut dpi_results = Vec::with_capacity(flow_count);
     let mut signature_matches_per_flow = Vec::with_capacity(flow_count);
     let mut ambiguous_signature_ids_per_flow = Vec::with_capacity(flow_count);
@@ -251,41 +310,66 @@ pub(crate) fn classify_resolved_batch(
             .push(ambiguous_signature_application_ids(&signature_matches));
         signature_matches_per_flow.push(signature_matches);
 
-        let mut domain = domains.get(index).cloned().flatten();
+        // Every domain source flows through `normalize_domain`: DNS answers,
+        // evicted-history DNS, the nDPI hostname and the SNI hostname selected
+        // below. Rejected values are kept as bounded classification evidence
+        // instead of being used as a domain or dropped silently.
+        let hostname = if let Some(raw) = dpi_result
+            .and_then(|result| result.metadata.get("hostname"))
+            .map(String::as_str)
+            .filter(|host| !host.is_empty())
+        {
+            if let Some(hostname) = normalize_domain(raw) {
+                Some(hostname)
+            } else {
+                record_rejected_domain(&mut rejected_domains[index], "dpi_hostname", raw);
+                None
+            }
+        } else {
+            None
+        };
+        hostnames.push(hostname);
+
+        let mut domain = normalize_domain_candidate(
+            &mut rejected_domains[index],
+            "dns",
+            domains.get(index).cloned().flatten(),
+        );
         if domain.is_none() {
-            domain = dpi_result
-                .and_then(|r| r.metadata.get("hostname"))
-                .filter(|host| !host.is_empty())
-                .cloned();
+            domain.clone_from(&hostnames[index]);
         }
         if domain.is_none() {
             let encrypted = dpi_result
                 .is_some_and(|result| matches!(result.protocol.as_str(), "tls" | "quic"))
                 || (flow.protocol == 17 && flow.remote_port == 443);
             if encrypted {
-                domain = dns_domains
-                    .resolve(
-                        &batch.gateway_id,
-                        &flow.client_ip,
-                        &flow.remote_ip,
-                        flow_observed_at,
-                    )
-                    .map(str::to_owned)
-                    .or_else(|| recent_dns_domains.get(index).cloned().flatten());
+                if domain.is_none() {
+                    domain = normalize_domain_candidate(
+                        &mut rejected_domains[index],
+                        "dns",
+                        dns_domains
+                            .resolve(
+                                &batch.gateway_id,
+                                &flow.client_ip,
+                                &flow.remote_ip,
+                                flow_observed_at,
+                            )
+                            .map(str::to_owned),
+                    );
+                }
+                if domain.is_none() {
+                    domain = normalize_domain_candidate(
+                        &mut rejected_domains[index],
+                        "dns_evicted",
+                        recent_dns_domains.get(index).cloned().flatten(),
+                    );
+                }
             }
         }
         resolved_domains.push(domain);
         remote_ips.push(decode_ip(&flow.remote_ip));
     }
 
-    let hostnames: Vec<_> = dpi_results
-        .iter()
-        .map(|result| {
-            result
-                .and_then(|result| result.metadata.get("hostname"))
-                .map(String::as_str)
-        })
-        .collect();
     let mut inputs: Vec<Option<ClassificationInput<'_>>> = Vec::with_capacity(flow_count);
     let mut cache_keys = vec![None; flow_count];
     let mut live: Vec<usize> = Vec::with_capacity(flow_count);
@@ -334,7 +418,7 @@ pub(crate) fn classify_resolved_batch(
                 flow,
                 &input,
                 domains.get(index).and_then(|domain| domain.as_deref()),
-                hostnames[index],
+                hostnames[index].as_deref(),
             );
             if let Some(key) = &cache_keys[index]
                 && let Some((result, selected_hostname)) = cache.get(key, classifier)
@@ -404,6 +488,7 @@ pub(crate) fn classify_resolved_batch(
             continue;
         }
         if let Some(hostname) = hostnames[index]
+            .as_deref()
             .filter(|h| !h.is_empty() && resolved_domains[index].as_deref() != Some(*h))
         {
             host_candidates.push((index, hostname));
@@ -538,7 +623,7 @@ pub(crate) fn classify_resolved_batch(
     let mut attributions = Vec::with_capacity(flow_count);
     for index in 0..flow_count {
         let domain = if use_hostname[index] {
-            hostnames[index].map(str::to_owned)
+            hostnames[index].clone()
         } else {
             resolved_domains[index].take()
         };
@@ -650,6 +735,17 @@ pub(crate) fn classify_resolved_batch(
                     "type": "ambiguous_application_signatures",
                     "value": ambiguous_signature_ids,
                     "source": "payload_signature",
+                    "weight": 0.0
+                }),
+            );
+        }
+        for rejected in &rejected_domains[index] {
+            attribution.evidence_json = append_evidence(
+                &attribution.evidence_json,
+                json!({
+                    "type": "rejected_domain",
+                    "value": rejected.value,
+                    "source": rejected.source,
                     "weight": 0.0
                 }),
             );
