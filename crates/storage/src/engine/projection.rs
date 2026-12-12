@@ -398,6 +398,16 @@ impl Serialize for DeviceEntriesView<'_> {
     }
 }
 
+/// Outcome of one eviction pass.
+pub(super) struct EvictionOutcome {
+    pub(super) app_clients: Vec<CachedAppClient>,
+    /// Traffic-bearing sessions kept because their cold row was not durable.
+    pub(super) retained_unarchived: u64,
+    /// Session detail dropped only to honour the hard memory ceiling while the
+    /// cold archive keeps failing. Rollups keep the bytes.
+    pub(super) detail_dropped: u64,
+}
+
 impl Projection {
     #[cfg(test)]
     pub(super) fn save(
@@ -607,15 +617,18 @@ impl Projection {
         Ok(total)
     }
 
-    pub(super) fn is_hot_evict_eligible(&self, key: FlowSessionKey, cool_before: i64) -> bool {
+    pub(super) fn is_hot_evict_eligible(
+        &self,
+        key: FlowSessionKey,
+        cool_before: i64,
+        stale_cutoff: i64,
+    ) -> bool {
         let Some(session) = self.sessions.get(&key) else {
             return false;
         };
-        if session.cursor_id.is_none() || session.fact.ended_at_ms.is_none() {
-            return false;
-        }
-        let last_seen = last_seen_sort_value(session.fact.last_seen_at_ms);
-        if last_seen >= cool_before {
+        // Ended sessions cool with the attribution window; an open session is
+        // only eligible once it is stale. Both must already be archived.
+        if !Self::session_cold_ready(session, cool_before, stale_cutoff, i64::MIN) {
             return false;
         }
         if session
@@ -1056,7 +1069,38 @@ impl Projection {
         }
     }
 
-    pub(super) fn sessions_to_evict(&self, now: u64, days: u32) -> HashSet<FlowSessionKey> {
+    /// A session row is safe to archive once it can no longer take new
+    /// contributions and it is still inside the session retention window.
+    ///
+    /// Ended sessions cool down with the attribution window. Open sessions need
+    /// the longer stale grace so that a short idle gap does not split one
+    /// connection into repeated archive/recall cycles.
+    pub(super) fn session_cold_ready(
+        session: &Session,
+        cool_before: i64,
+        stale_cutoff: i64,
+        retained_from: i64,
+    ) -> bool {
+        if session.cursor_id.is_none() {
+            return false;
+        }
+        let last_seen = last_seen_sort_value(session.fact.last_seen_at_ms);
+        if last_seen < retained_from {
+            return false;
+        }
+        if session.fact.ended_at_ms.is_some() {
+            last_seen < cool_before
+        } else {
+            last_seen < stale_cutoff
+        }
+    }
+
+    pub(super) fn sessions_to_evict(
+        &self,
+        now: u64,
+        days: u32,
+        retained_from: i64,
+    ) -> HashSet<FlowSessionKey> {
         let correction_cutoff = now.saturating_sub(crate::aggregate::ATTRIBUTION_WINDOW_MS as u64);
         let stale_cutoff = now.saturating_sub(self.stale_open_grace_ms);
         let recent_evidence = |session: &Session| {
@@ -1093,13 +1137,20 @@ impl Projection {
         }
         let remaining = self.sessions.len().saturating_sub(doomed.len());
         if remaining > self.max_sessions {
+            // Only cold-ready sessions may be trimmed here: an active session
+            // that cannot be archived must not be dropped to satisfy a count.
             let mut candidates: Vec<(bool, u64, FlowSessionKey)> = self
                 .sessions
                 .iter()
                 .filter(|(key, session)| {
                     !doomed.contains(key)
-                        && session.fact.last_seen_at_ms < correction_cutoff
                         && !recent_evidence(session)
+                        && Self::session_cold_ready(
+                            session,
+                            correction_cutoff as i64,
+                            stale_cutoff as i64,
+                            retained_from,
+                        )
                 })
                 .map(|(key, session)| {
                     (
@@ -1123,23 +1174,48 @@ impl Projection {
         ingest: &DurabilityPipeline,
         doomed: HashSet<FlowSessionKey>,
         archived_to_cold: &HashSet<FlowSessionKey>,
+        retention_cutoff: Option<i64>,
+        hard_ceiling: usize,
         mut backup: Option<&mut RetentionProjectionBackup>,
-    ) -> Vec<CachedAppClient> {
-        let mut app_clients = Vec::new();
+    ) -> EvictionOutcome {
+        let mut outcome = EvictionOutcome {
+            app_clients: Vec::new(),
+            retained_unarchived: 0,
+            detail_dropped: 0,
+        };
         for key in doomed {
             if archived_to_cold.contains(&key) {
                 if let Some(session) = self.sessions.get(&key)
                     && let Some(entry) = Self::cached_app_client_entry(session)
                 {
-                    app_clients.push(entry);
+                    outcome.app_clients.push(entry);
                 }
                 self.evict_hot_session_to_cold(key);
                 continue;
             }
+            let expired = self.sessions.get(&key).is_some_and(|session| {
+                retention_cutoff.is_some_and(|cutoff| {
+                    let seen = session.fact.ended_at_ms.map_or_else(
+                        || session.fact.last_seen_at_ms,
+                        |end| end.max(session.fact.last_seen_at_ms),
+                    );
+                    i64::try_from(seen).unwrap_or(i64::MAX) < cutoff
+                })
+            });
+            let Some(session) = self.sessions.get(&key) else {
+                continue;
+            };
+            if session.has_traffic() && !expired {
+                // Never drop detail whose cold row is not durable yet. The
+                // caller retries on the next maintenance tick.
+                outcome.retained_unarchived += 1;
+                continue;
+            }
+            let has_traffic = session.has_traffic();
             let Some(session) = self.remove_session(key) else {
                 continue;
             };
-            if session.has_traffic() {
+            if has_traffic {
                 self.summaries.on_removed_non_cold_session(
                     ingest,
                     &self.sessions,
@@ -1153,7 +1229,48 @@ impl Projection {
                 backup.sessions.push(session);
             }
         }
-        app_clients
+        // Degraded mode: a persistent archive failure must not disable the
+        // memory ceiling forever. Drop the oldest detail and report it loudly;
+        // the rollup bytes stay accounted.
+        if self.sessions.len() > hard_ceiling {
+            let mut oldest: Vec<(u64, std::net::IpAddr, u16, u16, u64, FlowSessionKey)> = self
+                .sessions
+                .iter()
+                .filter(|(_, session)| session.has_traffic())
+                .map(|(key, session)| {
+                    (
+                        session.fact.last_seen_at_ms,
+                        key.remote_ip,
+                        key.client_port,
+                        key.remote_port,
+                        key.started_at_ms,
+                        *key,
+                    )
+                })
+                .collect();
+            oldest.sort_unstable_by_key(|(seen, ip, cport, rport, started, _)| {
+                (*seen, *ip, *cport, *rport, *started)
+            });
+            let excess = self.sessions.len() - hard_ceiling;
+            for (_, _, _, _, _, key) in oldest.into_iter().take(excess) {
+                let Some(session) = self.remove_session(key) else {
+                    continue;
+                };
+                outcome.detail_dropped += 1;
+                self.summaries.on_removed_non_cold_session(
+                    ingest,
+                    &self.sessions,
+                    &self.sessions_by_remote_ip,
+                    self.has_archived_sessions,
+                    &session.fact,
+                    &session.attribution,
+                );
+                if let Some(backup) = &mut backup {
+                    backup.sessions.push(session);
+                }
+            }
+        }
+        outcome
     }
 
     pub(super) fn apply(

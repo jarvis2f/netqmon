@@ -180,7 +180,10 @@ impl TrafficEngine {
         let archived_set: HashSet<FlowSessionKey> = archived_candidates.iter().copied().collect();
         let hot_evict_enabled = self.hot_session_evict_enabled();
         let mut projection = self.projection.take().expect("validated projection");
-        let doomed = projection.sessions_to_evict(now_ms, flow_sessions_days);
+        let stale_cutoff = i64::try_from(now_ms.saturating_sub(projection.stale_open_grace_ms))
+            .unwrap_or(i64::MAX);
+        let doomed =
+            projection.sessions_to_evict(now_ms, flow_sessions_days, post_session_retained_from_ms);
         let mut backup = self
             .session_archive
             .is_none()
@@ -199,10 +202,40 @@ impl TrafficEngine {
                 projection.has_archived_sessions = true;
             }
             let evicted = !doomed.is_empty();
-            let cold_app_clients =
-                projection.evict_sessions(&self.ingest, doomed, &archived_set, backup.as_mut());
+            let retention_cutoff = (flow_sessions_days != 0).then(|| {
+                i64::try_from(now_ms.saturating_sub(u64::from(flow_sessions_days) * 86_400_000))
+                    .unwrap_or(i64::MAX)
+            });
+            let hard_ceiling = projection
+                .max_sessions
+                .saturating_mul(SESSION_HARD_CEILING_FACTOR)
+                .max(SESSION_HARD_CEILING_FLOOR);
+            let outcome = projection.evict_sessions(
+                &self.ingest,
+                doomed,
+                &archived_set,
+                retention_cutoff,
+                hard_ceiling,
+                backup.as_mut(),
+            );
+            if outcome.retained_unarchived > 0 {
+                tracing::warn!(
+                    target: "netqmon::maintenance",
+                    tick_id,
+                    retained_unarchived = outcome.retained_unarchived,
+                    "cold session archive is incomplete; keeping hot session detail for retry"
+                );
+            }
+            if outcome.detail_dropped > 0 {
+                tracing::error!(
+                    target: "netqmon::maintenance",
+                    tick_id,
+                    detail_dropped = outcome.detail_dropped,
+                    "hot session ceiling exceeded while the cold archive is unavailable;                      session detail dropped, rollup bytes preserved"
+                );
+            }
             self.pending_app_client_observations
-                .extend(cold_app_clients);
+                .extend(outcome.app_clients);
             if flow_sessions_days != 0 {
                 let cutoff = now_ms.saturating_sub(u64::from(flow_sessions_days) * 86_400_000);
                 projection.prune_summaries_before(&self.ingest, cutoff);
@@ -217,7 +250,7 @@ impl TrafficEngine {
             let hot_evict_keys: HashSet<FlowSessionKey> = if hot_evict_enabled {
                 archived_candidates
                     .into_iter()
-                    .filter(|key| projection.is_hot_evict_eligible(*key, cool_before))
+                    .filter(|key| projection.is_hot_evict_eligible(*key, cool_before, stale_cutoff))
                     .collect()
             } else {
                 HashSet::new()
@@ -471,6 +504,10 @@ impl TrafficEngine {
             state.sessions_retained_from_ms = previous_cutoff.max(cutoff);
         }
 
+        let stale_cutoff = {
+            let projection = self.projection()?;
+            i64::try_from(now_ms.saturating_sub(projection.stale_open_grace_ms)).map_err(invalid)?
+        };
         let mut rows = Vec::new();
         let mut archived_candidates = Vec::new();
         for (&key, session) in &self.projection()?.sessions {
@@ -478,7 +515,11 @@ impl TrafficEngine {
                 continue;
             };
             let last_seen = last_seen_sort_value(session.fact.last_seen_at_ms);
-            if session.fact.ended_at_ms.is_none() || last_seen < state.sessions_retained_from_ms {
+            // A row already in the archive is refreshed whenever its revision
+            // moves. First-time archiving is gated on readiness: ended sessions
+            // cool with the attribution window, open sessions only after the
+            // stale grace. Archiving never implies the connection ended.
+            if last_seen < state.sessions_retained_from_ms {
                 continue;
             }
             let existing = snapshot
@@ -496,10 +537,14 @@ impl TrafficEngine {
             let needs_archive = match &existing {
                 Some(row) => row.revision < session.fact.revision,
                 None => {
-                    last_seen < cool_before
-                        && session
-                            .recent_evidence_at_ms
-                            .is_none_or(|at| at < cool_before)
+                    Projection::session_cold_ready(
+                        session,
+                        cool_before,
+                        stale_cutoff,
+                        state.sessions_retained_from_ms,
+                    ) && session
+                        .recent_evidence_at_ms
+                        .is_none_or(|at| at < cool_before)
                 }
             };
             if needs_archive {

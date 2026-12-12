@@ -162,6 +162,15 @@ fn hot_session_evict_enabled() -> bool {
     )
 }
 const STALE_OPEN_GRACE_MS: u64 = 30 * 60 * 1_000;
+
+/// Absolute ceiling for resident sessions while the cold session archive is
+/// failing. Reaching it is an explicit degradation: the oldest detail is
+/// dropped with an error log, while rollup bytes stay accounted.
+const SESSION_HARD_CEILING_FACTOR: usize = 2;
+
+/// Floor for the degraded-mode ceiling so a small or zero configured cap cannot
+/// turn a single unarchived session into an immediate detail drop.
+const SESSION_HARD_CEILING_FLOOR: usize = 1_024;
 /// Safety-valve upper bound on retained hot session rows when budget-driven
 /// cold offloading cannot shrink the active window (for example burst un-ended flows).
 const MAX_SESSIONS: usize = 32_768;
@@ -1138,10 +1147,14 @@ impl TrafficEngine {
                 let archived_candidates =
                     self.maintain_session_archive(observed_at_ms, cutoff, 0, disk_reservation)?;
                 let projection = self.projection()?;
+                let stale_cutoff =
+                    i64::try_from(observed_at_ms.saturating_sub(projection.stale_open_grace_ms))
+                        .map_err(invalid)?;
                 archived_candidates
                     .into_iter()
                     .filter(|candidate| {
-                        *candidate != key && projection.is_hot_evict_eligible(*candidate, cutoff)
+                        *candidate != key
+                            && projection.is_hot_evict_eligible(*candidate, cutoff, stale_cutoff)
                     })
                     .collect()
             } else {
@@ -1541,10 +1554,14 @@ impl TrafficEngine {
             let archived_candidates =
                 self.maintain_session_archive(received_at_ms, cutoff, 0, disk_reservation)?;
             let projection = self.projection()?;
+            let stale_cutoff =
+                i64::try_from(received_at_ms.saturating_sub(projection.stale_open_grace_ms))
+                    .unwrap_or(i64::MAX);
             archived_candidates
                 .into_iter()
                 .filter(|key| {
-                    !totals.contains_key(key) && projection.is_hot_evict_eligible(*key, cutoff)
+                    !totals.contains_key(key)
+                        && projection.is_hot_evict_eligible(*key, cutoff, stale_cutoff)
                 })
                 .collect()
         } else {

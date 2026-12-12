@@ -9,6 +9,48 @@
 
 use super::*;
 use netqmon_protocol::v1::DeviceObservation;
+use std::time::Instant;
+
+fn dir_bytes(path: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| {
+            let Ok(meta) = entry.metadata() else { return 0 };
+            if meta.is_dir() {
+                dir_bytes(&entry.path())
+            } else {
+                meta.len()
+            }
+        })
+        .sum()
+}
+
+fn cold_row_count(backend: &TrafficEngine) -> u64 {
+    backend
+        .session_archive
+        .as_ref()
+        .and_then(|archive| archive.pin_for_query().ok().flatten())
+        .map_or(0, |pin| pin.manifest.total_rows)
+}
+
+fn bulk_open_sessions(backend: &mut TrafficEngine, at: u64, count: u32) {
+    let flows: Vec<FlowDelta> = (0..count)
+        .map(|index| {
+            let mut delta = open_download(at, 20_000, 20);
+            delta.client_port = 20_000 + index;
+            delta.remote_ip = vec![198, 51, 100, u8::try_from(index % 200).unwrap()];
+            delta.remote_port = 65;
+            delta.protocol = 17;
+            delta
+        })
+        .collect();
+    backend
+        .append_batch(&batch_with(1, at, flows), &[], at)
+        .unwrap();
+}
 
 const MAC: [u8; 6] = [0x7c, 0x01, 0x3e, 0x7f, 0xbe, 0x20];
 const CLIENT: [u8; 4] = [192, 168, 2, 136];
@@ -335,7 +377,6 @@ fn same_tuple_different_lifetime_is_not_reattributed() {
 /// download session is evicted by the stale-open rule without ever reaching the
 /// cold session archive, while its contributions and rollups keep the bytes.
 #[test]
-#[ignore = "P0/A2 root cause repro: open sessions are never archived (maintenance.rs skips ended_at.is_none()) and stale-open eviction drops them. Enable with the archive-before-evict fix."]
 fn stale_open_session_with_traffic_is_preserved_in_cold_archive() {
     let (_dir, mut backend) = setup();
     backend.set_test_hot_session_evict_enabled(true);
@@ -380,5 +421,316 @@ fn stale_open_session_with_traffic_is_preserved_in_cold_archive() {
         rollup_totals(&backend, Direction::Download, (at, at + HOUR)),
         (0, 5_000_000),
         "rollup bytes must stay equal to the archived session bytes"
+    );
+}
+
+fn open_download(at: u64, bytes: u64, packets: u64) -> FlowDelta {
+    let mut delta = flow(at, Direction::Download, &MAC, 0, bytes, packets);
+    delta.lifecycle = FlowLifecycle::Active as i32;
+    delta
+}
+
+fn session_page_rows(backend: &TrafficEngine, from: u64, to: u64) -> Vec<u64> {
+    let query = crate::query::QueryEngine::new(crate::query::QueryLimits::default()).unwrap();
+    backend
+        .session_page(
+            &query.session_scan_budget(),
+            Some((from, to)),
+            None,
+            false,
+            10,
+        )
+        .unwrap()
+        .iter()
+        .map(|record| record.fact.download_bytes)
+        .collect()
+}
+
+#[test]
+fn max_sessions_pressure_archives_open_sessions_before_eviction() {
+    let (_dir, mut backend) = setup();
+    backend.set_test_hot_session_evict_enabled(true);
+    let at = NOW;
+    assert_eq!(
+        backend
+            .append_batch(
+                &batch_with(1, at, vec![open_download(at, 5_000_000, 3_000)]),
+                &[],
+                at
+            )
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+    backend.projection.as_mut().unwrap().max_sessions = 0;
+    let now = at + 31 * 60_000;
+    backend.maintain_retention(now, POLICY, 0).unwrap();
+
+    assert!(
+        backend.projection().unwrap().sessions.is_empty(),
+        "cold-ready open sessions are evicted under the session cap"
+    );
+    assert_eq!(session_page_rows(&backend, at, now).len(), 1);
+    assert_eq!(
+        rollup_totals(&backend, Direction::Download, (at, now)),
+        (0, 5_000_000)
+    );
+}
+
+#[test]
+fn archive_unavailable_keeps_traffic_session_detail() {
+    let (_dir, mut backend) = setup();
+    backend.set_test_hot_session_evict_enabled(true);
+    // No cold session archive: nothing can be made durable.
+    backend.session_archive = None;
+    let at = NOW;
+    backend
+        .append_batch(
+            &batch_with(1, at, vec![open_download(at, 5_000_000, 3_000)]),
+            &[],
+            at,
+        )
+        .unwrap();
+    backend.projection.as_mut().unwrap().max_sessions = 0;
+
+    backend
+        .maintain_retention(at + 31 * 60_000, POLICY, 0)
+        .unwrap();
+
+    assert_eq!(
+        backend.projection().unwrap().sessions.len(),
+        1,
+        "a traffic session must not be dropped while its cold row is not durable"
+    );
+    assert_eq!(
+        rollup_totals(&backend, Direction::Download, (at, at + 31 * 60_000)),
+        (0, 5_000_000)
+    );
+}
+
+#[test]
+fn late_delta_after_archive_recalls_and_conserves_bytes() {
+    let (_dir, mut backend) = setup();
+    backend.set_test_hot_session_evict_enabled(true);
+    let at = NOW;
+    backend
+        .append_batch(
+            &batch_with(1, at, vec![open_download(at, 5_000_000, 3_000)]),
+            &[],
+            at,
+        )
+        .unwrap();
+    backend.projection.as_mut().unwrap().max_sessions = 0;
+    let archived_at = at + 31 * 60_000;
+    backend.maintain_retention(archived_at, POLICY, 0).unwrap();
+    assert!(backend.projection().unwrap().sessions.is_empty());
+    assert_eq!(session_page_rows(&backend, at, archived_at).len(), 1);
+
+    // Same five-tuple and same lifetime (identical started_at): the session is
+    // recalled from cold and updated by revision.
+    let mut late = open_download(at, 0, 600);
+    late.download_bytes = 1_000_000;
+    late.last_seen_unix_ms = at + 32 * 60_000;
+    backend
+        .append_batch(
+            &batch_with(2, at + 32 * 60_000, vec![late]),
+            &[],
+            at + 32 * 60_000,
+        )
+        .unwrap();
+    backend
+        .maintain_retention(at + 33 * 60_000, POLICY, 0)
+        .unwrap();
+
+    assert_eq!(
+        session_page_rows(&backend, at, at + 33 * 60_000).len(),
+        1,
+        "recall must not duplicate the session row"
+    );
+    assert_eq!(
+        rollup_totals(&backend, Direction::Download, (at, at + 33 * 60_000)),
+        (0, 6_000_000),
+        "recalled bytes must not be counted twice"
+    );
+}
+
+#[test]
+fn restart_after_archive_keeps_one_row_and_the_same_bytes() {
+    let (dir, mut backend) = setup();
+    backend.set_test_hot_session_evict_enabled(true);
+    let at = NOW;
+    backend
+        .append_batch(
+            &batch_with(1, at, vec![open_download(at, 5_000_000, 3_000)]),
+            &[],
+            at,
+        )
+        .unwrap();
+    backend.projection.as_mut().unwrap().max_sessions = 0;
+    backend
+        .maintain_retention(at + 31 * 60_000, POLICY, 0)
+        .unwrap();
+    assert!(backend.projection().unwrap().sessions.is_empty());
+    drop(backend);
+
+    let backend = TrafficEngine::open(dir.path()).unwrap();
+    assert_eq!(
+        session_page_rows(&backend, at, at + 31 * 60_000).len(),
+        1,
+        "the archived session survives a restart exactly once"
+    );
+    assert_eq!(
+        rollup_totals(&backend, Direction::Download, (at, at + 31 * 60_000)),
+        (0, 5_000_000)
+    );
+}
+
+#[test]
+fn retention_expiry_still_reclaims_without_archive() {
+    let (_dir, mut backend) = setup();
+    backend.session_archive = None;
+    let at = NOW;
+    let mut delta = flow(at, Direction::Download, &MAC, 0, 5_000_000, 3_000);
+    delta.lifecycle = FlowLifecycle::Ended as i32;
+    backend
+        .append_batch(&batch_with(1, at, vec![delta]), &[], at)
+        .unwrap();
+
+    backend.maintain_retention(at + 2 * DAY, POLICY, 1).unwrap();
+    assert!(
+        backend.projection().unwrap().sessions.is_empty(),
+        "expired sessions are reclaimed by retention"
+    );
+}
+
+#[test]
+fn degraded_ceiling_drops_oldest_detail_when_archive_is_unavailable() {
+    let (_dir, mut backend) = setup();
+    backend.session_archive = None;
+    let at = NOW;
+    for index in 0..2u64 {
+        let ts = at + index * 1_000;
+        let mut delta = open_download(ts, 1_000, 10);
+        delta.client_port = 40_000 + u32::try_from(index).unwrap();
+        backend
+            .append_batch(&batch_with(index + 1, ts, vec![delta]), &[], ts)
+            .unwrap();
+    }
+    let doomed: std::collections::HashSet<_> = backend
+        .projection()
+        .unwrap()
+        .sessions
+        .keys()
+        .copied()
+        .collect();
+    let projection = backend.projection.as_mut().unwrap();
+    let outcome = projection.evict_sessions(
+        &backend.ingest,
+        doomed,
+        &std::collections::HashSet::new(),
+        None,
+        1,
+        None,
+    );
+    assert_eq!(outcome.retained_unarchived, 2);
+    assert_eq!(outcome.detail_dropped, 1);
+    assert_eq!(backend.projection().unwrap().sessions.len(), 1);
+}
+
+#[test]
+fn archived_session_storage_growth_is_bounded() {
+    let (dir, mut backend) = setup();
+    let at = NOW;
+    let count = 200u32;
+    bulk_open_sessions(&mut backend, at, count);
+    let before = dir_bytes(dir.path());
+    backend
+        .maintain_retention(at + 31 * 60_000, POLICY, 0)
+        .unwrap();
+    let after = dir_bytes(dir.path());
+    let rows = cold_row_count(&backend);
+    let delta = after.saturating_sub(before);
+    println!(
+        "archived_rows={rows} archive_growth_bytes={delta} bytes_per_row={:.1}",
+        delta as f64 / rows.max(1) as f64
+    );
+    assert_eq!(rows, u64::from(count));
+    assert!(
+        delta < u64::from(count) * 4_096,
+        "cold archive growth per session row must stay bounded"
+    );
+}
+
+#[test]
+#[ignore = "operator benchmark: run with --ignored --nocapture"]
+fn maintenance_tick_archives_many_stale_open_sessions() {
+    let (dir, mut backend) = setup();
+    let at = NOW;
+    let count = 2_000u32;
+    bulk_open_sessions(&mut backend, at, count);
+    let before = dir_bytes(dir.path());
+    let started = Instant::now();
+    backend
+        .maintain_retention(at + 31 * 60_000, POLICY, 0)
+        .unwrap();
+    let elapsed = started.elapsed();
+    let after = dir_bytes(dir.path());
+    println!(
+        "open_sessions={count} tick_ms={:.1} hot={} cold_rows={} dir_delta={} bytes_per_row={:.1}",
+        elapsed.as_secs_f64() * 1e3,
+        backend.projection().unwrap().sessions.len(),
+        cold_row_count(&backend),
+        after.saturating_sub(before),
+        after.saturating_sub(before) as f64 / cold_row_count(&backend).max(1) as f64
+    );
+    assert!(backend.projection().unwrap().sessions.is_empty());
+}
+
+#[test]
+fn repeated_archive_recall_cycles_conserve_bytes_without_duplicates() {
+    let (_dir, mut backend) = setup();
+    backend.set_test_hot_session_evict_enabled(true);
+    let at = NOW;
+    backend
+        .append_batch(
+            &batch_with(1, at, vec![open_download(at, 1_000_000, 100)]),
+            &[],
+            at,
+        )
+        .unwrap();
+    backend.projection.as_mut().unwrap().max_sessions = 0;
+
+    let mut expected = 1_000_000u64;
+    let step = 31 * 60_000;
+    for round in 1..=3u64 {
+        let archive_at = at + round * step;
+        backend.maintain_retention(archive_at, POLICY, 0).unwrap();
+        assert!(
+            backend.projection().unwrap().sessions.is_empty(),
+            "round {round}: the recalled session is archived and evicted again"
+        );
+        let mut late = open_download(at, 0, 100);
+        late.download_bytes = 500_000;
+        late.last_seen_unix_ms = archive_at + 1_000;
+        backend
+            .append_batch(
+                &batch_with(round + 1, archive_at + 1_000, vec![late]),
+                &[],
+                archive_at + 1_000,
+            )
+            .unwrap();
+        expected += 500_000;
+        let page = session_page_rows(&backend, at, at + 5 * step);
+        assert_eq!(page.len(), 1, "round {round}: no duplicate rows");
+        assert_eq!(page[0], expected, "round {round}: bytes are conserved");
+    }
+    backend
+        .maintain_retention(at + 4 * step, POLICY, 0)
+        .unwrap();
+    let page = session_page_rows(&backend, at, at + 5 * step);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0], expected);
+    assert_eq!(
+        rollup_totals(&backend, Direction::Download, (at, at + 5 * step)),
+        (0, expected)
     );
 }

@@ -16,6 +16,8 @@ as an argument.
 - `nqm_assoc` – times the client-association scan with production query limits.
 - `nqm_fanout` – offline replay of a behavioural P2P-upload fingerprint across
   all clients.
+- `nqm_contrib` (see above) and the `session_rollup_parity` ignored benchmark
+  measure maintenance cost and cold-archive growth for stale open sessions.
 - `../geo/examples/asn_dump.rs` – ASN/ISP distribution of a destination list.
 
 Rules:
