@@ -22,6 +22,9 @@ use netqmon_protocol::v1::{
 use nix::net::if_::if_nametoindex;
 use signal_hook::consts::{SIGINT, SIGTERM};
 
+use crate::asymmetry::{
+    ASYMMETRIC_ROUTING_WARNING, AsymmetryDetector, AsymmetryTransition, apply_warning_transition,
+};
 use crate::bpf::FlowSkelBuilder;
 use crate::config::{AgentConfig, AttachOrder, LogLevel, TcxOrder};
 use crate::conntrack::{ConntrackContext, ConntrackStats, SharedConntrack};
@@ -689,10 +692,12 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
     );
     let poll_interval = Duration::from_millis(config.poll_interval_ms);
     let batch_interval = Duration::from_millis(config.batch_interval_ms);
+    let asymmetry_window = batch_interval.max(poll_interval);
     let started = Instant::now();
     let boot_epoch_ms = boot_epoch_ms();
     let mut next_poll = Instant::now() + poll_interval;
     let mut next_batch = Instant::now() + batch_interval;
+    let mut next_asymmetry_window = Instant::now() + asymmetry_window;
     let mut next_interface_reconcile = Instant::now() + Duration::from_secs(1);
     let mut last_interface_reconcile_error = None::<String>;
     let mut next_neighbor_refresh = Instant::now();
@@ -1175,7 +1180,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                                 continue;
                             }
                             diagnostics_hub.record_emitted(1, delta.bytes, delta.packets);
-                            asymmetry.observe(flow.direction, delta.packets);
+                            asymmetry.observe(delta.key.protocol, flow.direction, delta.packets);
                             let resolved_mac = device_snapshot.get(&flow.client_addr).copied();
                             let client_mac = resolved_mac
                                 .map_or_else(|| "unknown".to_owned(), |mac| mac.to_string());
@@ -1377,15 +1382,26 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
             }
             next_poll = now + poll_interval;
         }
-        if now >= next_batch {
-            if asymmetry.take_warning() {
-                const WARNING: &str =
-                    "Asymmetric routing suspected: reply packet coverage is below 5%.";
-                log_warn(log_level, format_args!("{WARNING}"));
-                if !topology_warnings.iter().any(|value| value == WARNING) {
-                    topology_warnings.push(WARNING.to_owned());
+        if now >= next_asymmetry_window {
+            let asymmetry_transition = asymmetry.evaluate_window();
+            match asymmetry_transition {
+                AsymmetryTransition::Triggered => {
+                    log_warn(log_level, format_args!("{ASYMMETRIC_ROUTING_WARNING}"));
                 }
+                AsymmetryTransition::Cleared => {
+                    log_info(
+                        log_level,
+                        format_args!(
+                            "Asymmetric routing warning cleared: TCP reply packet coverage recovered."
+                        ),
+                    );
+                }
+                AsymmetryTransition::Unchanged => {}
             }
+            apply_warning_transition(&mut topology_warnings, asymmetry_transition);
+            next_asymmetry_window = now + asymmetry_window;
+        }
+        if now >= next_batch {
             let sent_at = telemetry::unix_ms(SystemTime::now());
             let sample_events = read_indexed_counter(
                 &skeleton.maps.sample_counters,
@@ -1672,12 +1688,6 @@ fn hook_description(ingress: bool, egress: bool, target_count: usize) -> &'stati
     }
 }
 
-#[derive(Default)]
-struct AsymmetryDetector {
-    original_packets: u64,
-    reply_packets: u64,
-}
-
 fn topology_summary(
     network: &TopologyContext,
     backend: tc::ActiveBackend,
@@ -1765,29 +1775,6 @@ fn wire_offload(value: Option<bool>) -> OffloadStatus {
         Some(true) => OffloadStatus::Enabled,
         Some(false) => OffloadStatus::Disabled,
         None => OffloadStatus::Unspecified,
-    }
-}
-
-impl AsymmetryDetector {
-    fn observe(&mut self, direction: crate::normalization::Direction, packets: u64) {
-        match direction {
-            crate::normalization::Direction::Upload => {
-                self.original_packets = self.original_packets.saturating_add(packets)
-            }
-            crate::normalization::Direction::Download => {
-                self.reply_packets = self.reply_packets.saturating_add(packets)
-            }
-            crate::normalization::Direction::Internal
-            | crate::normalization::Direction::Unknown => {}
-        }
-    }
-
-    fn take_warning(&mut self) -> bool {
-        let warning = self.original_packets >= 100
-            && self.reply_packets.saturating_mul(20) < self.original_packets;
-        self.original_packets = 0;
-        self.reply_packets = 0;
-        warning
     }
 }
 
@@ -2704,13 +2691,12 @@ fn classify_tc_error(interface: &str, error: libbpf_rs::Error) -> AgentError {
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentError, AsymmetryDetector, BpfStage, ConntrackRefreshBudget, CounterSanityStatus,
-        PendingSampleEvents, SAMPLE_EVENT_HEADER_SIZE, SAMPLE_EVENT_MAX_PAYLOAD_SIZE,
-        classify_bpf_error, classify_map_error, classify_tc_error, counter_sanity_status,
+        AgentError, BpfStage, ConntrackRefreshBudget, CounterSanityStatus, PendingSampleEvents,
+        SAMPLE_EVENT_HEADER_SIZE, SAMPLE_EVENT_MAX_PAYLOAD_SIZE, classify_bpf_error,
+        classify_map_error, classify_tc_error, counter_sanity_status,
         firewall_hw_flow_offload_enabled, flow_is_idle, hook_description, observation_hooks,
     };
     use crate::flow::{FlowCounters, FlowKey};
-    use crate::normalization::Direction;
     use libbpf_rs::Error as LibbpfError;
     use nix::libc::{EINVAL, ENOSYS, EPERM};
 
@@ -2800,21 +2786,6 @@ config defaults
             counter_sanity_status(512 * 1024, 64 * 1024, 64 * 1024, 4),
             CounterSanityStatus::Degraded
         );
-    }
-
-    #[test]
-    fn warns_only_for_a_large_batch_with_less_than_five_percent_replies() {
-        let mut detector = AsymmetryDetector::default();
-        detector.observe(Direction::Upload, 99);
-        assert!(!detector.take_warning());
-
-        detector.observe(Direction::Upload, 100);
-        detector.observe(Direction::Download, 4);
-        assert!(detector.take_warning());
-
-        detector.observe(Direction::Upload, 100);
-        detector.observe(Direction::Download, 5);
-        assert!(!detector.take_warning());
     }
 
     #[test]
