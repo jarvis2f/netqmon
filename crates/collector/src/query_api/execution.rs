@@ -41,8 +41,9 @@ fn lane_for_path(path: &str) -> QueryLane {
         "/internal/overview" | "/internal/overview/status" | "/internal/settings/license" => {
             QueryLane::Status
         }
-        // `/internal/clients/{id}/behaviors` reads a bounded in-memory cache
-        // and intentionally stays on the Interactive lane, never Analysis.
+        // `/internal/clients/{id}/behaviors` and `/internal/insights/behaviors`
+        // read a bounded in-memory cache and intentionally stay on the
+        // Interactive lane, never Analysis.
         _ => QueryLane::Interactive,
     }
 }
@@ -480,14 +481,13 @@ mod tests {
 
     #[test]
     fn client_behaviors_uses_interactive_lane_not_analysis() {
-        assert_eq!(
-            lane_for_path("/internal/clients/42/behaviors"),
-            QueryLane::Interactive
-        );
-        assert_ne!(
-            lane_for_path("/internal/clients/42/behaviors"),
-            QueryLane::Analysis
-        );
+        for path in [
+            "/internal/clients/42/behaviors",
+            "/internal/insights/behaviors",
+        ] {
+            assert_eq!(lane_for_path(path), QueryLane::Interactive, "{path}");
+            assert_ne!(lane_for_path(path), QueryLane::Analysis, "{path}");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -516,24 +516,30 @@ mod tests {
                 .route(
                     "/internal/clients/{id}/behaviors",
                     get(|| async { StatusCode::OK }),
+                )
+                .route(
+                    "/internal/insights/behaviors",
+                    get(|| async { StatusCode::OK }),
                 ),
             2,
         )
         .with_state(CollectorState::new("test"));
         let slow = tokio::spawn(router.clone().oneshot(request("/internal/insights")));
         entered.notified().await;
-        let fast = tokio::time::timeout(
-            Duration::from_secs(1),
-            router.oneshot(request("/internal/clients/42/behaviors")),
-        )
+        let fast = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(
+                router
+                    .clone()
+                    .oneshot(request("/internal/clients/42/behaviors")),
+                router.oneshot(request("/internal/insights/behaviors")),
+            )
+        })
         .await;
         resume.send(()).unwrap();
         assert_eq!(slow.await.unwrap().unwrap().status(), StatusCode::OK);
-        assert_eq!(
-            fast.expect("slow analysis must not block client behaviors")
-                .unwrap()
-                .status(),
-            StatusCode::OK
-        );
+        let (client_behaviors, insights_behaviors) =
+            fast.expect("slow analysis must not block behavior cache endpoints");
+        assert_eq!(client_behaviors.unwrap().status(), StatusCode::OK);
+        assert_eq!(insights_behaviors.unwrap().status(), StatusCode::OK);
     }
 }

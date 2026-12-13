@@ -19,6 +19,7 @@ use super::scheduler::{Abort, BehaviorTickEvaluation, BehaviorTickSink, WindowEv
 use super::state_machine::{BehaviorLifecycleState, History, Slot, SlotOutcome};
 
 pub(crate) const MAX_CLIENT_ITEMS: usize = 64;
+pub(crate) const MAX_SUMMARY_ITEMS: usize = 8;
 type Device = (GatewayId, DeviceId);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
@@ -39,6 +40,26 @@ pub(crate) struct ClientBehaviorSnapshot {
     pub computed_at_ms: Option<i64>,
     pub items: Vec<BehaviorItem>,
     pub truncated: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct BehaviorSummarySnapshot {
+    pub availability_state: AvailabilityState,
+    pub window: Option<BehaviorWindow>,
+    pub coverage: Option<BehaviorCoverage>,
+    pub computed_at_ms: Option<i64>,
+    pub items: Vec<BehaviorItem>,
+    pub active_count: usize,
+    pub truncated: bool,
+}
+
+fn summary_state_rank(state: BehaviorLifecycleState) -> Option<u8> {
+    match state {
+        BehaviorLifecycleState::Active => Some(0),
+        BehaviorLifecycleState::Observing => Some(1),
+        BehaviorLifecycleState::Stale => Some(2),
+        BehaviorLifecycleState::Resolved => None,
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -231,6 +252,103 @@ impl BehaviorCacheHandle {
                     }
                 }
             }
+        }
+        snapshot
+    }
+
+    /// Bounded read-only summary across identified devices, hard-capped at
+    /// `MAX_SUMMARY_ITEMS` (`8`), prioritizing `active` items in deterministic
+    /// order and excluding `resolved` and `DeviceId::UNIDENTIFIED` entries.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn snapshot_summary(&self) -> BehaviorSummarySnapshot {
+        self.snapshot_summary_bounded(Some(MAX_SUMMARY_ITEMS))
+    }
+
+    /// Returns all sorted summary candidates (already bounded by cache limit,
+    /// excluding `resolved` and `DeviceId::UNIDENTIFIED`) so HTTP handlers can
+    /// skip unresolvable SQLite clients before applying the `MAX_SUMMARY_ITEMS`
+    /// cap without holding the cache read lock during SQLite lookups.
+    pub(crate) fn snapshot_summary_candidates(&self) -> BehaviorSummarySnapshot {
+        self.snapshot_summary_bounded(None)
+    }
+
+    fn snapshot_summary_bounded(&self, limit: Option<usize>) -> BehaviorSummarySnapshot {
+        let mut snapshot = BehaviorSummarySnapshot {
+            availability_state: self.inactive,
+            window: None,
+            coverage: None,
+            computed_at_ms: None,
+            items: Vec::new(),
+            active_count: 0,
+            truncated: false,
+        };
+        let Some(shared) = &self.shared else {
+            return snapshot;
+        };
+        let state = shared
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(latest) = &state.latest else {
+            return snapshot;
+        };
+        let mut coverage = (*latest.coverage).clone();
+        if !latest.skipped.is_empty() {
+            coverage.completeness = BehaviorCompleteness::Partial;
+            coverage.scan_partial = true;
+            coverage
+                .reason_codes
+                .insert(Reason::BudgetCandidatesExceeded);
+        }
+        snapshot.window = Some(latest.window);
+        snapshot.coverage = Some(coverage);
+        snapshot.computed_at_ms = Some(latest.computed_at_ms);
+        if state.ready {
+            snapshot.availability_state = AvailabilityState::Ready;
+            let mut candidates: Vec<(u8, &Key, &History)> = state
+                .entries
+                .iter()
+                .filter_map(|(key, history)| {
+                    if key.device.1 == DeviceId::UNIDENTIFIED {
+                        return None;
+                    }
+                    let rank = summary_state_rank(history.fold.state)?;
+                    Some((rank, key, history))
+                })
+                .collect();
+            snapshot.active_count = candidates
+                .iter()
+                .filter(|(_, _, history)| history.fold.state == BehaviorLifecycleState::Active)
+                .count();
+            candidates.sort_by(|(rank_a, key_a, hist_a), (rank_b, key_b, hist_b)| {
+                rank_a
+                    .cmp(rank_b)
+                    .then_with(|| {
+                        hist_b
+                            .fold
+                            .last_evaluated_window_end_ms
+                            .cmp(&hist_a.fold.last_evaluated_window_end_ms)
+                    })
+                    .then_with(|| {
+                        hist_b
+                            .fold
+                            .consecutive_hits
+                            .cmp(&hist_a.fold.consecutive_hits)
+                    })
+                    .then_with(|| key_a.behavior_id.cmp(&key_b.behavior_id))
+                    .then_with(|| key_a.device.cmp(&key_b.device))
+                    .then_with(|| key_a.stable_group_id.cmp(&key_b.stable_group_id))
+                    .then_with(|| key_a.rule_version.cmp(&key_b.rule_version))
+            });
+            if let Some(max_items) = limit
+                && candidates.len() > max_items
+            {
+                snapshot.truncated = true;
+                candidates.truncate(max_items);
+            }
+            snapshot.items = candidates
+                .into_iter()
+                .map(|(_, key, history)| key.item(history))
+                .collect();
         }
         snapshot
     }

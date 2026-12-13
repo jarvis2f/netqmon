@@ -269,7 +269,23 @@
     "captureNoTelemetry": "尚未报告抓包健康遥测数据",
     "offlineThreshold": "在离线阈值时间内未收到网关遥测",
     "decodeError": "实时快照数据无法解析",
-    "loadError": "无法加载概览数据"
+    "loadError": "无法加载概览数据",
+    "behaviors": {
+      "title": "流量行为观测（10 分钟 Internet）",
+      "badge": "中性观测",
+      "viewInInsights": "在洞察中查看",
+      "activeCount": "{count} 项活跃",
+      "moreCount": "另有 {count} 项",
+      "moreTruncated": "另有 {count}+ 项",
+      "truncatedBadge": "仅展示前段条目",
+      "remoteIps": "{count} 个远端 IP",
+      "activeMinutes": "活跃 {active}/{total} 分钟",
+      "uploadMetric": "上传 {bytes}",
+      "downloadMetric": "下载 {bytes}",
+      "coverageNotice": "当前窗口覆盖状态为“{completeness}”，观测结果可能不完整。",
+      "footerNote": "仅展示最近 10 分钟 Internet 流量模式的中性观测，不作为告警或应用识别标签；各条目字节可能重叠，不计入总流量或覆盖率。",
+      "openClientAria": "查看 {client} 的 {behavior} 行为详情"
+    }
   },
   "traffic": {
     "title": "流量",
@@ -950,6 +966,28 @@
     "evidence": "观测证据",
     "encryptedDnsDisclaimer": "此结果来自传输层/服务商规则推断。netqmon 不会解密加密 DNS 内容，也不会从此观测中断言具体域名。",
     "inspectAria": "查看 {title} 的证据详情",
+    "behaviors": {
+      "title": "流量行为观测（10 分钟 Internet）",
+      "subtitle": "来自最近完成的 10 分钟 Internet 窗口的有界摘要。仅为中性流量模式观测，不触发告警，也不推断应用身份。",
+      "neutralBadge": "中性观测",
+      "activeCount": "{count} 项活跃",
+      "truncatedBadge": "已截断，仅展示前 {shown} 项",
+      "openClient": "查看客户端行为",
+      "openClientAria": "打开 {client} 的 {behavior} 行为标签页",
+      "remoteIps": "{count} 个远端 IP",
+      "activeMinutes": "活跃 {active}/{total} 分钟",
+      "uploadMetric": "上传 {bytes}",
+      "downloadMetric": "下载 {bytes}",
+      "alsoInMultiPeerBadge": "同时在 10 分钟多节点上传行为中观测到",
+      "coexistenceHeading": "已与目标扇出异常关联分组",
+      "coexistenceDescription": "以下多节点上传行为所属客户端同时出现在下方洞察列表的“目标扇出异常”中，此处合并关联展示以避免重复的扇出提示。",
+      "inspectFanoutInsight": "查看扇出洞察详情",
+      "scopeDistinctionTitle": "口径区分",
+      "scopeDistinctionNote": "目标扇出异常（destination.fanout_spike）观测洞察窗口内客户端联系的不同远端 IP 数量（>= 50/100 个）；多节点上传（multi_peer_upload）观测最近 10 分钟 Internet 单客户端端口的上传分布特征（>= 500 个远端 IP、>= 64 MiB 上传、上传占比 >= 70%、Top-10 对端占比 <= 50%）。两者均为中性流量观测，不构成告警或应用识别标签。",
+      "sidePanelCoexistenceTitle": "关联的 10 分钟多节点上传观测",
+      "sidePanelCoexistenceDesc": "该客户端同时命中了 10 分钟 Internet 多节点上传行为（{summary}）。",
+      "footerNote": "行为观测摘要不改变洞察条数、总流量统计或识别覆盖率，也不推断具体应用、用途或恶意属性。"
+    },
     "categories": {
       "device": "设备",
       "traffic": "流量",

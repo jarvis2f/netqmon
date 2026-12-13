@@ -18,6 +18,7 @@ import {
   GatewayHealth,
   type GatewayHealthData,
 } from "@/components/dashboard/gateway-health";
+import { OverviewBehaviorsCard } from "@/components/dashboard/behavior-summary-section";
 import { ApplicationIcon } from "@/components/icons/application-icon";
 import { ClientDeviceIcon } from "@/components/icons/client-device-icon";
 import { CountryFlag } from "@/components/icons/country-flag";
@@ -26,7 +27,10 @@ import {
   type TrafficDataPoint,
 } from "@/components/data/traffic-chart";
 import { formatIdentifier, splitBitrate } from "@/lib/formatters";
-import type { IconMetadata } from "@/lib/network-types";
+import type {
+  IconMetadata,
+  InsightsBehaviorsSummaryPayload,
+} from "@/lib/network-types";
 
 const MAX_REALTIME_POINTS = 900;
 
@@ -145,6 +149,8 @@ export function OverviewDashboard({ username }: { username: string }) {
     Partial<Record<RankingResource, string>>
   >({});
   const [gateway, setGateway] = useState<GatewayHealthData | null>(null);
+  const [behaviorSummary, setBehaviorSummary] =
+    useState<InsightsBehaviorsSummaryPayload | null>(null);
   const mounted = useRef(true);
 
   const rankItems = useCallback(
@@ -427,10 +433,28 @@ export function OverviewDashboard({ username }: { username: string }) {
       }
     }
 
+    async function loadBehaviorSummary() {
+      try {
+        const response = await fetch("/api/insights/behaviors", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!response.ok) return;
+        const payload =
+          (await response.json()) as ApiEnvelope<InsightsBehaviorsSummaryPayload>;
+        if (active() && payload.data) {
+          setBehaviorSummary(payload.data);
+        }
+      } catch {
+        // Optional neutral observation strip: keep Overview untouched on error.
+      }
+    }
+
     void loadOverview();
     void loadRank("applications");
     void loadRank("clients");
     void loadRank("destinations");
+    void loadBehaviorSummary();
     const stopRealtime = subscribeVisibleEventSource(
       "/api/realtime?summary=true",
       (events) => {
@@ -629,6 +653,8 @@ export function OverviewDashboard({ username }: { username: string }) {
           }
         />
       </div>
+
+      <OverviewBehaviorsCard summary={behaviorSummary} />
 
       <GatewayHealth gateway={gateway} />
     </AppLayout>

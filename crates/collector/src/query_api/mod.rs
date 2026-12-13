@@ -99,6 +99,10 @@ pub(crate) fn router() -> Router<CollectorState> {
         .route("/internal/destinations", get(destinations))
         .route("/internal/geo", get(geo_summary))
         .route("/internal/insights", get(insights))
+        .route(
+            "/internal/insights/behaviors",
+            get(behaviors::insights_behaviors),
+        )
         .route("/internal/flows", get(flows))
         .route("/internal/flows/{id}", get(flow_detail))
         .route(

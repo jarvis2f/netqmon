@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
@@ -10,23 +10,35 @@ use netqmon_storage::behavior::{
     BehaviorFeatureSummary, BehaviorGroupKey, BehaviorReasonCode, BehaviorRuleId, BehaviorScope,
     BehaviorWindow,
 };
-use netqmon_storage::engine::{DictionaryKind, GatewayId};
+use netqmon_storage::engine::{DeviceId, DictionaryKind, GatewayId};
 use netqmon_storage::query::lock_for_query;
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::CollectorState;
-use crate::behavior::cache::{AvailabilityState, BehaviorItem, ClientBehaviorSnapshot};
+use crate::behavior::cache::{
+    AvailabilityState, BehaviorItem, BehaviorSummarySnapshot, ClientBehaviorSnapshot,
+    MAX_SUMMARY_ITEMS,
+};
 use crate::behavior::state_machine::BehaviorLifecycleState;
 
-use super::{TRAFFIC_BACKEND_UNAVAILABLE, api_error, storage_error, store, success};
+use super::{
+    TRAFFIC_BACKEND_UNAVAILABLE, api_error, format_ip, format_mac, storage_error, store, success,
+};
 
 const CONTRACT_NAME: &str = "client-behaviors-v1";
+const SUMMARY_CONTRACT_NAME: &str = "insights-behaviors-summary-v1";
 
 /// Rejects every query parameter so callers cannot attempt ad-hoc window or
 /// scope scans through the read-only in-memory behavior cache endpoint.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ClientBehaviorsQuery {}
+
+/// Rejects every query parameter on `/internal/insights/behaviors`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InsightsBehaviorsQuery {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 struct BehaviorWindowBounds {
@@ -118,10 +130,17 @@ impl BehaviorCoveragePayload {
     }
 
     fn from_snapshot(snapshot: &ClientBehaviorSnapshot) -> Self {
-        if let Some(coverage) = &snapshot.coverage {
+        Self::from_optional(snapshot.coverage.as_ref(), snapshot.availability_state)
+    }
+
+    fn from_optional(
+        coverage: Option<&BehaviorCoverage>,
+        availability_state: AvailabilityState,
+    ) -> Self {
+        if let Some(coverage) = coverage {
             return Self::from_coverage(coverage, false);
         }
-        let reason = match snapshot.availability_state {
+        let reason = match availability_state {
             AvailabilityState::UnsupportedBackend => Some(BehaviorReasonCode::UnsupportedBackend),
             AvailabilityState::NotReady => Some(BehaviorReasonCode::NotReady),
             AvailabilityState::Disabled | AvailabilityState::Ready => None,
@@ -295,6 +314,274 @@ pub(super) async fn client_behaviors(
     success(ClientBehaviorsData::from_snapshot(snapshot), None, None)
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+struct BehaviorSummaryClient {
+    id: i64,
+    name: String,
+    mac: Option<String>,
+    ip: Option<String>,
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize)]
+struct InsightsBehaviorSummaryItemPayload {
+    client: BehaviorSummaryClient,
+    #[serde(flatten)]
+    behavior: BehaviorItemPayload,
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize)]
+struct InsightsBehaviorsSummaryData {
+    contract: &'static str,
+    availability_state: AvailabilityState,
+    scope: BehaviorScope,
+    window: Option<BehaviorWindowBounds>,
+    computed_at_ms: Option<i64>,
+    coverage: BehaviorCoveragePayload,
+    active_count: usize,
+    truncated: bool,
+    items: Vec<InsightsBehaviorSummaryItemPayload>,
+}
+
+impl InsightsBehaviorsSummaryData {
+    fn from_resolved(
+        snapshot: &BehaviorSummarySnapshot,
+        items: Vec<InsightsBehaviorSummaryItemPayload>,
+        active_count: usize,
+        truncated: bool,
+    ) -> Self {
+        Self {
+            contract: SUMMARY_CONTRACT_NAME,
+            availability_state: snapshot.availability_state,
+            scope: BehaviorScope::Internet,
+            window: snapshot.window.map(Into::into),
+            computed_at_ms: snapshot.computed_at_ms,
+            coverage: BehaviorCoveragePayload::from_optional(
+                snapshot.coverage.as_ref(),
+                snapshot.availability_state,
+            ),
+            active_count,
+            truncated,
+            items,
+        }
+    }
+
+    fn unsupported_backend() -> Self {
+        Self {
+            contract: SUMMARY_CONTRACT_NAME,
+            availability_state: AvailabilityState::UnsupportedBackend,
+            scope: BehaviorScope::Internet,
+            window: None,
+            computed_at_ms: None,
+            coverage: BehaviorCoveragePayload::unavailable(Some(
+                BehaviorReasonCode::UnsupportedBackend,
+            )),
+            active_count: 0,
+            truncated: false,
+            items: Vec::new(),
+        }
+    }
+
+    fn disabled() -> Self {
+        Self {
+            contract: SUMMARY_CONTRACT_NAME,
+            availability_state: AvailabilityState::Disabled,
+            scope: BehaviorScope::Internet,
+            window: None,
+            computed_at_ms: None,
+            coverage: BehaviorCoveragePayload::unavailable(None),
+            active_count: 0,
+            truncated: false,
+            items: Vec::new(),
+        }
+    }
+}
+
+fn item_device(item: &BehaviorItem) -> (GatewayId, DeviceId) {
+    match item.group {
+        BehaviorGroupKey::Device(d) => (d.gateway_id, d.device_id),
+        BehaviorGroupKey::Port(p) => (p.gateway_id, p.device_id),
+    }
+}
+
+fn resolve_engine_summary_identities(
+    queries: &store::StoreQueries,
+    unique_devices: &BTreeSet<(GatewayId, DeviceId)>,
+) -> HashMap<(GatewayId, DeviceId), (String, Vec<u8>)> {
+    let mut resolved = HashMap::with_capacity(unique_devices.len());
+    for &(gw_id, dev_id) in unique_devices {
+        if dev_id == DeviceId::UNIDENTIFIED {
+            continue;
+        }
+        let Some((gateway_str, mac)) = queries.backend.device_identity(dev_id) else {
+            continue;
+        };
+        if queries
+            .backend
+            .dictionary_id(DictionaryKind::Gateway, gateway_str)
+            != Some(gw_id.0)
+        {
+            continue;
+        }
+        resolved.insert((gw_id, dev_id), (gateway_str.to_owned(), mac.to_vec()));
+    }
+    resolved
+}
+
+fn resolve_sqlite_summary_clients(
+    connection: &rusqlite::Connection,
+    engine_identities: &HashMap<(GatewayId, DeviceId), (String, Vec<u8>)>,
+) -> Result<HashMap<(GatewayId, DeviceId), BehaviorSummaryClient>, rusqlite::Error> {
+    let mut stmt = connection.prepare(
+        "SELECT d.id,
+                COALESCE(NULLIF(TRIM(d.display_name), ''), NULLIF(TRIM(d.hostname), ''), ''),
+                d.mac,
+                (SELECT ip FROM device_addresses
+                 WHERE device_addresses.device_id = d.id
+                 ORDER BY last_seen DESC, ip_version ASC LIMIT 1)
+         FROM devices d
+         WHERE d.gateway_id = ?1 AND d.mac = ?2",
+    )?;
+    let mut resolved = HashMap::with_capacity(engine_identities.len());
+    for (device_key, (gateway_str, mac)) in engine_identities {
+        let client = stmt
+            .query_row(params![gateway_str, mac.as_slice()], |row| {
+                let client_id: i64 = row.get(0)?;
+                let raw_name: String = row.get(1)?;
+                let mac_bytes: Vec<u8> = row.get(2)?;
+                let ip_bytes: Option<Vec<u8>> = row.get(3)?;
+                let mac_text = (!mac_bytes.is_empty()).then(|| format_mac(&mac_bytes));
+                let name = if !raw_name.is_empty() {
+                    raw_name
+                } else if let Some(mac_label) = &mac_text {
+                    mac_label.clone()
+                } else {
+                    format!("Client #{client_id}")
+                };
+                Ok(BehaviorSummaryClient {
+                    id: client_id,
+                    name,
+                    mac: mac_text,
+                    ip: ip_bytes.as_deref().map(format_ip),
+                })
+            })
+            .optional()?;
+        if let Some(client) = client {
+            resolved.insert(*device_key, client);
+        }
+    }
+    Ok(resolved)
+}
+
+pub(super) async fn insights_behaviors(
+    State(state): State<CollectorState>,
+    query: Result<Query<InsightsBehaviorsQuery>, QueryRejection>,
+) -> Response {
+    if let Err(error) = query {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_query", &error.body_text());
+    }
+
+    // ClickHouse panic guard: branch on backend BEFORE ever touching SQLite.
+    if state.behavior_cache.is_unsupported_backend() {
+        return success(
+            InsightsBehaviorsSummaryData::unsupported_backend(),
+            None,
+            None,
+        );
+    }
+
+    {
+        let inner = state.query();
+        if inner.storage.clickhouse_storage().is_some()
+            || inner.storage.sqlite_connection().is_none()
+        {
+            return success(
+                InsightsBehaviorsSummaryData::unsupported_backend(),
+                None,
+                None,
+            );
+        }
+    }
+
+    if state.behavior_cache.is_disabled() {
+        return success(InsightsBehaviorsSummaryData::disabled(), None, None);
+    }
+
+    let mut snapshot = state.behavior_cache.snapshot_summary_candidates();
+    if snapshot.availability_state != AvailabilityState::Ready || snapshot.items.is_empty() {
+        return success(
+            InsightsBehaviorsSummaryData::from_resolved(&snapshot, Vec::new(), 0, false),
+            None,
+            None,
+        );
+    }
+
+    let Some(traffic_queries) = &state.traffic_queries else {
+        return storage_error(TRAFFIC_BACKEND_UNAVAILABLE);
+    };
+
+    let unique_devices: BTreeSet<(GatewayId, DeviceId)> =
+        snapshot.items.iter().map(item_device).collect();
+
+    let engine_identities = match lock_for_query(traffic_queries) {
+        Ok(queries) => resolve_engine_summary_identities(&queries, &unique_devices),
+        Err(error) => return store::respond(Err(error.into())),
+    };
+
+    let sqlite_clients = {
+        let inner = state.query();
+        if inner.storage.clickhouse_storage().is_some() {
+            return success(
+                InsightsBehaviorsSummaryData::unsupported_backend(),
+                None,
+                None,
+            );
+        }
+        let Some(connection) = inner.storage.sqlite_connection() else {
+            return success(
+                InsightsBehaviorsSummaryData::unsupported_backend(),
+                None,
+                None,
+            );
+        };
+        match resolve_sqlite_summary_clients(connection, &engine_identities) {
+            Ok(resolved) => resolved,
+            Err(error) => return storage_error(error),
+        }
+    };
+
+    let mut items = Vec::with_capacity(MAX_SUMMARY_ITEMS);
+    let mut active_count = 0_usize;
+    let mut truncated = false;
+    for item in std::mem::take(&mut snapshot.items) {
+        let device_key = item_device(&item);
+        let Some(mut client) = sqlite_clients.get(&device_key).cloned() else {
+            continue;
+        };
+        if client.ip.is_none()
+            && let BehaviorGroupKey::Port(port_group) = item.group
+        {
+            client.ip = Some(port_group.client_ip.get().to_string());
+        }
+        if item.state == BehaviorLifecycleState::Active {
+            active_count += 1;
+        }
+        if items.len() < MAX_SUMMARY_ITEMS {
+            items.push(InsightsBehaviorSummaryItemPayload {
+                client,
+                behavior: item.into(),
+            });
+        } else {
+            truncated = true;
+        }
+    }
+
+    success(
+        InsightsBehaviorsSummaryData::from_resolved(&snapshot, items, active_count, truncated),
+        None,
+        None,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -330,7 +617,7 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::behavior::BehaviorConfig;
-    use crate::behavior::cache::{BehaviorCache, MAX_CLIENT_ITEMS};
+    use crate::behavior::cache::{BehaviorCache, MAX_CLIENT_ITEMS, MAX_SUMMARY_ITEMS};
     use crate::behavior::metrics::BehaviorMetricsSnapshot;
     use crate::behavior::scheduler::{BehaviorTickEvaluation, BehaviorTickSink, WindowEvaluation};
     use crate::classifier::ClassifierHandle;
@@ -1512,5 +1799,484 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{uri}");
             assert_eq!(body["schema_version"], 1, "{uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn insights_behaviors_api_proxy_enforces_session_cookie_auth_and_forwards_queries() {
+        let (state, _, _, _) = state_with_tracked_client();
+        let cookie = issue_ui_cookie(&state);
+        let dist = tempdir().unwrap();
+        let internal = internal_router(state.clone());
+        let ui_app =
+            ui::listener::router(dist.path(), state, Arc::from(TEST_SESSION_SECRET), internal);
+
+        let uri = "/api/insights/behaviors";
+        let (unauth_status, unauth_body, _) = send(&ui_app, Method::GET, uri, None).await;
+        assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
+        assert_eq!(unauth_body, json!({ "error": "unauthorized" }));
+        assert!(unauth_body.get("schema_version").is_none());
+
+        let (auth_status, auth_body, _) =
+            send(&ui_app, Method::GET, uri, Some(cookie.as_str())).await;
+        assert_eq!(auth_status, StatusCode::OK);
+        assert_eq!(auth_body["schema_version"], 1);
+        assert_eq!(
+            auth_body["data"]["contract"],
+            "insights-behaviors-summary-v1"
+        );
+        assert_eq!(auth_body["data"]["availability_state"], "disabled");
+        assert_eq!(auth_body["data"]["scope"], "internet");
+        assert_eq!(auth_body["data"]["active_count"], 0);
+        assert_eq!(auth_body["data"]["truncated"], false);
+        assert_eq!(auth_body["data"]["items"], json!([]));
+
+        let (bad_query_status, bad_query_body, _) = send(
+            &ui_app,
+            Method::GET,
+            "/api/insights/behaviors?limit=5",
+            Some(cookie.as_str()),
+        )
+        .await;
+        assert_eq!(bad_query_status, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_query_body["schema_version"], 1);
+        assert_eq!(bad_query_body["error"]["code"], "invalid_query");
+    }
+
+    #[tokio::test]
+    async fn insights_behaviors_rejects_unknown_query_params_and_writes() {
+        let (state, _, _, _) = state_with_tracked_client();
+        let app = internal_router(state);
+
+        for query in [
+            "from=0&to=600000",
+            "limit=8",
+            "scope=all",
+            "extra=1",
+            "foo=",
+        ] {
+            let uri = format!("/internal/insights/behaviors?{query}");
+            let (status, body, _) = send(&app, Method::GET, &uri, None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(body["schema_version"], 1);
+            assert_eq!(body["error"]["code"], "invalid_query");
+        }
+
+        let (post_status, _, _) =
+            send(&app, Method::POST, "/internal/insights/behaviors", None).await;
+        assert_eq!(post_status, StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn insights_behaviors_clickhouse_returns_unsupported_backend_without_panic_or_queries() {
+        let (config, query_count, stop, handle) = mock_clickhouse();
+        let clickhouse = ClickHouseStorage::open(config).expect("mock clickhouse should open");
+        let state = CollectorState::with_geo_provider(
+            TEST_ENROLLMENT_TOKEN,
+            Storage::clickhouse(clickhouse),
+            ClassifierHandle::test_default(),
+            Arc::new(DisabledGeoProvider),
+            PathBuf::from(DEFAULT_GEO_DIRECTORY),
+            DeviceIdentifier::load(Path::new("/missing/netqmon-test-mac-prefixes.json")),
+            IconCacheConfig::default(),
+            Arc::new(PolicyService::open_in_memory().unwrap()),
+            false,
+        )
+        .unwrap();
+
+        let queries_before = query_count.load(Ordering::SeqCst);
+        let app = internal_router(state.clone());
+
+        let (bad_status, bad_body, _) = send(
+            &app,
+            Method::GET,
+            "/internal/insights/behaviors?limit=5",
+            None,
+        )
+        .await;
+        assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_body["error"]["code"], "invalid_query");
+
+        let (status, body, _) = send(&app, Method::GET, "/internal/insights/behaviors", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["schema_version"], 1);
+        assert_eq!(body["data"]["contract"], "insights-behaviors-summary-v1");
+        assert_eq!(body["data"]["availability_state"], "unsupported_backend");
+        assert_eq!(body["data"]["scope"], "internet");
+        assert_eq!(body["data"]["window"], Value::Null);
+        assert_eq!(body["data"]["computed_at_ms"], Value::Null);
+        assert_eq!(body["data"]["active_count"], 0);
+        assert_eq!(body["data"]["truncated"], false);
+        assert_eq!(body["data"]["items"], json!([]));
+        assert_eq!(body["data"]["coverage"]["completeness"], "unavailable");
+        assert_eq!(
+            body["data"]["coverage"]["reason_codes"],
+            json!(["unsupported_backend"])
+        );
+        assert_eq!(
+            query_count.load(Ordering::SeqCst),
+            queries_before,
+            "ClickHouse backend must perform zero SQL queries for insights behaviors"
+        );
+
+        // Defense-in-depth guard even if behavior_cache were not pre-marked unsupported.
+        let mut overridden = state;
+        overridden.behavior_cache = crate::behavior::BehaviorCacheHandle::default();
+        let overridden_app = internal_router(overridden);
+        let (guard_status, guard_body, _) = send(
+            &overridden_app,
+            Method::GET,
+            "/internal/insights/behaviors",
+            None,
+        )
+        .await;
+        assert_eq!(guard_status, StatusCode::OK);
+        assert_eq!(
+            guard_body["data"]["availability_state"],
+            "unsupported_backend"
+        );
+        assert_eq!(
+            guard_body["data"]["coverage"]["reason_codes"],
+            json!(["unsupported_backend"])
+        );
+        assert_eq!(query_count.load(Ordering::SeqCst), queries_before);
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn insights_behaviors_handles_availability_states_client_resolution_and_8_item_cap() {
+        let (mut state, client_id, gw_id, dev_id) = state_with_tracked_client();
+
+        // 1. Disabled
+        let app = internal_router(state.clone());
+        let (status, body, _) = send(&app, Method::GET, "/internal/insights/behaviors", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["availability_state"], "disabled");
+        assert_eq!(body["data"]["items"], json!([]));
+        assert_eq!(body["data"]["active_count"], 0);
+
+        // 2. NotReady before any tick
+        let config = BehaviorConfig {
+            enabled: true,
+            ..BehaviorConfig::default()
+        };
+        let cache = BehaviorCache::new(&config);
+        state.behavior_cache = cache.handle();
+        let app = internal_router(state.clone());
+        let (status, body, _) = send(&app, Method::GET, "/internal/insights/behaviors", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["availability_state"], "not_ready");
+        assert_eq!(
+            body["data"]["coverage"]["reason_codes"],
+            json!(["not_ready"])
+        );
+        assert_eq!(body["data"]["items"], json!([]));
+
+        // 3. Ready + complete-empty
+        let w0 = BehaviorWindow::new(BASE_FROM, BASE_TO).unwrap();
+        publish_tick(
+            &cache,
+            WindowEvaluation {
+                output: BehaviorEvaluationOutput {
+                    window: w0,
+                    coverage: complete_coverage(w0),
+                    records: Vec::new(),
+                    rows_examined: 4,
+                    groups_tracked: 0,
+                    peer_entries_tracked: 0,
+                    estimated_memory_bytes: 0,
+                },
+                evaluated: vec![(gw_id, dev_id)],
+                skipped: Vec::new(),
+            },
+        );
+        let (status, body, _) = send(&app, Method::GET, "/internal/insights/behaviors", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["availability_state"], "ready");
+        assert_eq!(body["data"]["coverage"]["completeness"], "complete");
+        assert_eq!(body["data"]["items"], json!([]));
+        assert_eq!(body["data"]["active_count"], 0);
+        assert_eq!(body["data"]["truncated"], false);
+
+        // 4. Hard 8-item cap with active prioritization, UNIDENTIFIED & unresolvable
+        //    device skipping, and no forbidden keys.
+        let unresolvable_dev = DeviceId(99_999);
+        let w1 = BehaviorWindow::new(BASE_FROM + MINUTE, BASE_TO + MINUTE).unwrap();
+        let mut r1 = vec![
+            device_record(
+                w1,
+                gw_id,
+                DeviceId::UNIDENTIFIED,
+                BehaviorRuleId::SustainedUpload,
+                90_000_000,
+            ),
+            device_record(
+                w1,
+                gw_id,
+                unresolvable_dev,
+                BehaviorRuleId::SustainedUpload,
+                90_000_000,
+            ),
+        ];
+        // 6 ports hit in w1 + w2 -> active; 4 more ports hit only in w2 -> observing = 10 total.
+        for port in 20_000_u16..20_006 {
+            r1.push(port_record(w1, gw_id, dev_id, port));
+        }
+        r1.sort_by_key(|r| r.group);
+        publish_tick(
+            &cache,
+            WindowEvaluation {
+                output: BehaviorEvaluationOutput {
+                    window: w1,
+                    coverage: complete_coverage(w1),
+                    records: r1,
+                    rows_examined: 100,
+                    groups_tracked: 8,
+                    peer_entries_tracked: 512,
+                    estimated_memory_bytes: 32_000,
+                },
+                evaluated: vec![
+                    (gw_id, DeviceId::UNIDENTIFIED),
+                    (gw_id, unresolvable_dev),
+                    (gw_id, dev_id),
+                ],
+                skipped: Vec::new(),
+            },
+        );
+
+        let w2 = BehaviorWindow::new(BASE_FROM + 2 * MINUTE, BASE_TO + 2 * MINUTE).unwrap();
+        let mut r2 = vec![
+            device_record(
+                w2,
+                gw_id,
+                DeviceId::UNIDENTIFIED,
+                BehaviorRuleId::SustainedUpload,
+                90_000_000,
+            ),
+            device_record(
+                w2,
+                gw_id,
+                unresolvable_dev,
+                BehaviorRuleId::SustainedUpload,
+                90_000_000,
+            ),
+        ];
+        for port in 20_000_u16..20_010 {
+            r2.push(port_record(w2, gw_id, dev_id, port));
+        }
+        r2.sort_by_key(|r| r.group);
+        publish_tick(
+            &cache,
+            WindowEvaluation {
+                output: BehaviorEvaluationOutput {
+                    window: w2,
+                    coverage: complete_coverage(w2),
+                    records: r2,
+                    rows_examined: 120,
+                    groups_tracked: 12,
+                    peer_entries_tracked: 512,
+                    estimated_memory_bytes: 40_000,
+                },
+                evaluated: vec![
+                    (gw_id, DeviceId::UNIDENTIFIED),
+                    (gw_id, unresolvable_dev),
+                    (gw_id, dev_id),
+                ],
+                skipped: Vec::new(),
+            },
+        );
+
+        // Verify direct BehaviorCacheHandle::snapshot_summary respects MAX_SUMMARY_ITEMS too.
+        let direct = cache.handle().snapshot_summary();
+        assert_eq!(direct.items.len(), MAX_SUMMARY_ITEMS);
+        assert!(direct.truncated);
+        assert!(
+            direct
+                .items
+                .iter()
+                .all(|item| super::item_device(item).1 != DeviceId::UNIDENTIFIED)
+        );
+
+        let (status, body, byte_len) =
+            send(&app, Method::GET, "/internal/insights/behaviors", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["schema_version"], 1);
+        assert_eq!(body["data"]["contract"], "insights-behaviors-summary-v1");
+        assert_eq!(body["data"]["availability_state"], "ready");
+        assert_eq!(body["data"]["active_count"], 6);
+        assert_eq!(body["data"]["truncated"], true);
+        let items = body["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), MAX_SUMMARY_ITEMS);
+        assert!(items[..6].iter().all(|item| item["state"] == "active"));
+        assert!(items[6..].iter().all(|item| item["state"] == "observing"));
+        for item in items {
+            assert_eq!(item["client"]["id"], client_id);
+            assert_eq!(item["client"]["name"], "client-a");
+            assert_eq!(item["client"]["ip"], "192.0.2.10");
+        }
+        assert!(byte_len < 64 * 1024);
+        assert_no_forbidden_keys(&body);
+        let serialized = body.to_string();
+        assert!(!serialized.contains("/data/") && !serialized.contains(".parquet"));
+
+        // 5. Partial coverage propagation when any candidate was skipped.
+        let w3 = BehaviorWindow::new(BASE_FROM + 3 * MINUTE, BASE_TO + 3 * MINUTE).unwrap();
+        publish_tick(
+            &cache,
+            WindowEvaluation {
+                output: BehaviorEvaluationOutput {
+                    window: w3,
+                    coverage: complete_coverage(w3),
+                    records: Vec::new(),
+                    rows_examined: 0,
+                    groups_tracked: 0,
+                    peer_entries_tracked: 0,
+                    estimated_memory_bytes: 0,
+                },
+                evaluated: Vec::new(),
+                skipped: vec![(gw_id, dev_id)],
+            },
+        );
+        let (partial_status, partial_body, _) =
+            send(&app, Method::GET, "/internal/insights/behaviors", None).await;
+        assert_eq!(partial_status, StatusCode::OK);
+        assert_eq!(partial_body["data"]["coverage"]["completeness"], "partial");
+        assert_eq!(partial_body["data"]["coverage"]["complete"], false);
+        assert_eq!(
+            partial_body["data"]["coverage"]["reason_codes"],
+            json!(["budget_candidates_exceeded"])
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn existing_insights_endpoint_output_is_unchanged_when_behaviors_are_active() {
+        let (mut state, client_id, gw_id, dev_id) = state_with_tracked_client();
+        let enrollment_gw: String = {
+            let inner = state.query();
+            inner
+                .storage
+                .sqlite_connection()
+                .unwrap()
+                .query_row(
+                    "SELECT gateway_id FROM devices WHERE id = ?1",
+                    [client_id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        // Ingest 60 distinct remote IPs so existing destination.fanout_spike fires.
+        let timestamp = 1_700_000_060_000_u64;
+        let mac = vec![0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let flows: Vec<FlowDelta> = (1_u8..=60)
+            .map(|octet| FlowDelta {
+                ip_version: 4,
+                protocol: 6,
+                client_ip: vec![192, 0, 2, 10],
+                client_port: 51_413,
+                remote_ip: vec![198, 51, 100, octet],
+                remote_port: 443,
+                direction: Direction::Upload as i32,
+                upload_bytes: 4_096,
+                download_bytes: 512,
+                packets: 4,
+                first_seen_unix_ms: timestamp,
+                last_seen_unix_ms: timestamp,
+                lifecycle: FlowLifecycle::Ended as i32,
+                client_mac: mac.clone(),
+                scope: FlowScope::Internet as i32,
+                path_type: PathType::Forwarded as i32,
+                nat: NatType::Snat as i32,
+                source_segment: "192.0.2.0/24".to_owned(),
+                destination_segment: "internet".to_owned(),
+                ..FlowDelta::default()
+            })
+            .collect();
+        let batch = TelemetryBatch {
+            gateway_id: enrollment_gw,
+            boot_id: "boot-tb31".to_owned(),
+            sequence: 2,
+            sent_at: timestamp,
+            agent_version: "0.1.0".to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            flows,
+            ..TelemetryBatch::default()
+        };
+        assert_eq!(
+            state.accept_batch(&batch).unwrap(),
+            BatchDisposition::Accepted
+        );
+
+        let insights_uri = format!(
+            "/internal/insights?from={}&to={}&limit=100",
+            timestamp - 3_600_000,
+            timestamp + 60_000
+        );
+        let app_before = internal_router(state.clone());
+        let (before_status, before_body, _) =
+            send(&app_before, Method::GET, &insights_uri, None).await;
+        assert_eq!(before_status, StatusCode::OK);
+        assert!(
+            before_body["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["code"] == "destination.fanout_spike"),
+            "baseline fixture must trigger existing destination.fanout_spike insight"
+        );
+
+        // Enable and populate active multi_peer_upload behavior on the same client.
+        let config = BehaviorConfig {
+            enabled: true,
+            ..BehaviorConfig::default()
+        };
+        let cache = BehaviorCache::new(&config);
+        for step in [0_i64, 1] {
+            let w =
+                BehaviorWindow::new(BASE_FROM + step * MINUTE, BASE_TO + step * MINUTE).unwrap();
+            publish_tick(
+                &cache,
+                WindowEvaluation {
+                    output: BehaviorEvaluationOutput {
+                        window: w,
+                        coverage: complete_coverage(w),
+                        records: vec![port_record(w, gw_id, dev_id, 51_413)],
+                        rows_examined: 600,
+                        groups_tracked: 1,
+                        peer_entries_tracked: 512,
+                        estimated_memory_bytes: 32_000,
+                    },
+                    evaluated: vec![(gw_id, dev_id)],
+                    skipped: Vec::new(),
+                },
+            );
+        }
+        state.behavior_cache = cache.handle();
+        let app_after = internal_router(state);
+
+        let (after_status, after_body, _) =
+            send(&app_after, Method::GET, &insights_uri, None).await;
+        assert_eq!(after_status, StatusCode::OK);
+        assert_eq!(
+            before_body, after_body,
+            "existing /internal/insights output must remain 100% unchanged when behaviors are active"
+        );
+
+        let (summary_status, summary_body, _) = send(
+            &app_after,
+            Method::GET,
+            "/internal/insights/behaviors",
+            None,
+        )
+        .await;
+        assert_eq!(summary_status, StatusCode::OK);
+        assert_eq!(summary_body["data"]["active_count"], 1);
+        assert_eq!(
+            summary_body["data"]["items"][0]["behavior_id"],
+            "multi_peer_upload"
+        );
+        assert_eq!(summary_body["data"]["items"][0]["client"]["id"], client_id);
     }
 }

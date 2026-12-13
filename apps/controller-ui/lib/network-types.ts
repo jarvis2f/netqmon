@@ -338,6 +338,29 @@ export interface ClientBehaviorsPayload {
   items: BehaviorItem[];
 }
 
+export interface BehaviorSummaryClient {
+  id: number;
+  name: string;
+  mac: string | null;
+  ip: string | null;
+}
+
+export interface InsightsBehaviorSummaryItem extends BehaviorItem {
+  client: BehaviorSummaryClient;
+}
+
+export interface InsightsBehaviorsSummaryPayload {
+  contract: "insights-behaviors-summary-v1";
+  availability_state: BehaviorAvailabilityState;
+  scope: BehaviorScope;
+  window: BehaviorWindowBounds | null;
+  computed_at_ms: number | null;
+  coverage: BehaviorCoverage;
+  active_count: number;
+  truncated: boolean;
+  items: InsightsBehaviorSummaryItem[];
+}
+
 export interface GeoSummary {
   enabled: boolean;
   top_countries: Array<{

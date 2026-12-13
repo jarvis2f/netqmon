@@ -1091,6 +1091,55 @@ function handleInternal(request, response, pathname, params, state) {
     json(response, 200, envelope(applicationRows(now)));
     return true;
   }
+  if (path === "insights/behaviors" && request.method === "GET") {
+    if (Array.from(params.keys()).length > 0) {
+      json(response, 400, {
+        schema_version: 1,
+        error: {
+          code: "invalid_query",
+          message: "unknown query parameters are not allowed",
+        },
+      });
+      return true;
+    }
+    json(
+      response,
+      200,
+      envelope({
+        contract: "insights-behaviors-summary-v1",
+        availability_state: "disabled",
+        scope: "internet",
+        window: null,
+        computed_at_ms: null,
+        coverage: {
+          basis: "contribution_minute",
+          requested: null,
+          effective: null,
+          retained_from: null,
+          retention_clipped: false,
+          confirmed_from: null,
+          history_unconfirmed: true,
+          complete: false,
+          scan_partial: false,
+          detail_loss: {
+            known: false,
+            rows: 0,
+            bytes: 0,
+            first_ms: null,
+            last_ms: null,
+            since_ms: null,
+            overlaps_window: false,
+          },
+          completeness: "unavailable",
+          reason_codes: [],
+        },
+        active_count: 0,
+        truncated: false,
+        items: [],
+      }),
+    );
+    return true;
+  }
   if (path === "insights" && request.method === "GET") {
     json(
       response,
