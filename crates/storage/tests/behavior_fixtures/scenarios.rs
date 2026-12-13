@@ -22,7 +22,7 @@ use netqmon_storage::engine::{ApplicationId, DeviceId, GatewayId};
 
 use super::dictionary::{
     GATEWAY_MULTI, GATEWAY_SECONDARY, KNOWN_CALL_APP, KNOWN_GAME_APP, KNOWN_SYNC_APP,
-    KNOWN_UPDATE_APP, KNOWN_WEB_APP,
+    KNOWN_UPDATE_APP, KNOWN_WEB_APP, UNKNOWN_APP,
 };
 use super::{
     CoverageSpec, ExpectedFeatures, FixtureWriter, GroupLabel, Rules, Scenario, TrafficContext,
@@ -51,6 +51,8 @@ pub fn dataset() -> Vec<Scenario> {
         negative_concentrated_upload(),
         negative_internal_scope(),
         threshold_multi_peer_exact(),
+        threshold_multi_peer_exact_edges(),
+        threshold_multi_peer_minute_bytes_below(),
         threshold_multi_peer_peers_below(),
         threshold_multi_peer_bytes_below(),
         threshold_multi_peer_top10_above(),
@@ -59,6 +61,7 @@ pub fn dataset() -> Vec<Scenario> {
         threshold_sustained_upload_exact(),
         threshold_sustained_upload_bytes_below(),
         threshold_sustained_upload_minutes_below(),
+        threshold_sustained_upload_minute_bytes_below(),
         threshold_sustained_upload_share_below(),
         threshold_sustained_download_exact(),
         threshold_sustained_download_bytes_below(),
@@ -284,6 +287,12 @@ fn window_boundaries() -> Scenario {
             .slice(super::NOON_MS, peer_ip(1), Direction::Upload, 4_096)
             .with_start(first - 3_600_000),
     );
+    // An explicit zero-byte slice in-window must add nothing to ledger, peers or groups.
+    writer.push(
+        context
+            .slice(super::NOON_MS, peer_ip(2), Direction::Upload, 0)
+            .with_start(first),
+    );
     Scenario {
         name: "window_boundaries",
         description: "5/10/30 minute windows over minutes before, at and after the half-open bounds.",
@@ -360,6 +369,9 @@ fn identity_edges() -> Scenario {
     let mapped_client: IpAddr = "::ffff:192.0.2.10"
         .parse()
         .expect("documented v4-mapped address");
+    let mapped_remote: IpAddr = "::ffff:203.0.113.9"
+        .parse()
+        .expect("documented v4-mapped remote address");
     let context = TrafficContext {
         gateway_id: GATEWAY_MULTI,
         device_id: DeviceId(42),
@@ -383,7 +395,7 @@ fn identity_edges() -> Scenario {
         }
         .slice(
             minute_at(window, 0),
-            doc_v4(2, 9),
+            mapped_remote,
             Direction::Download,
             2_000,
         )
@@ -423,6 +435,7 @@ fn identity_edges() -> Scenario {
             client_ip: doc_v4(0, 11),
             client_port: 0,
             protocol: 17,
+            application_id: UNKNOWN_APP,
             is_unknown: true,
             ..context
         }
@@ -705,6 +718,7 @@ fn revision_and_retention() -> Scenario {
     // Pre-correction row replaced by copy-on-write revision.
     writer.push_superseded(
         TrafficContext {
+            application_id: UNKNOWN_APP,
             is_unknown: true,
             ..context
         }
@@ -933,7 +947,7 @@ fn negative_concentrated_upload() -> Scenario {
         spread(10_000_000, 600),
         10,
         10,
-        ApplicationId(0),
+        KNOWN_SYNC_APP,
         false,
         Rules {
             multi_peer_upload: false,
@@ -1213,4 +1227,308 @@ fn threshold_sustained_download_share_below() -> Scenario {
         Rules::NONE,
     )
     .build()
+}
+
+fn threshold_multi_peer_exact_edges() -> Scenario {
+    // Exactly 500 peers, 70,000,000 B upload + 30,000,000 B download (exact 70% share),
+    // exact 50% top-10 share (35,000,000 B across top 10 peers), exact 5 active minutes
+    // (minute 4 has exact 65,536 B, minute 5 has 65,535 B so it stays inactive).
+    let window = noon_window(WINDOW_10M_MS);
+    let mut writer = FixtureWriter::new(vec![window]);
+    let gateway_id = GATEWAY_MULTI;
+    let device_id = DeviceId(102);
+    let context = TrafficContext {
+        gateway_id,
+        device_id,
+        scope: BehaviorScope::Internet,
+        client_ip: doc_v4(0, 22),
+        client_port: 50_022,
+        protocol: 6,
+        application_id: KNOWN_SYNC_APP,
+        is_unknown: false,
+    };
+    let start = u64::try_from(window.from_ms()).expect("nonnegative window");
+    let peers = peer_list(500);
+
+    // Top 10 peers: 3,500,000 B each across minutes 0..4 (875,000 B/min each).
+    for peer in &peers[..10] {
+        for m in 0..4 {
+            writer.push(
+                context
+                    .slice(minute_at(window, m), *peer, Direction::Upload, 875_000)
+                    .with_start(start),
+            );
+        }
+    }
+    // Remaining 490 peers: 35,000,000 B total.
+    // Put exact 65,536 B on minute 4 (peer 10), 65,535 B on minute 5 (peer 11),
+    // and distribute the rest across minutes 0..4.
+    writer.push(
+        context
+            .slice(minute_at(window, 4), peers[10], Direction::Upload, 65_536)
+            .with_start(start),
+    );
+    writer.push(
+        context
+            .slice(minute_at(window, 5), peers[11], Direction::Upload, 65_535)
+            .with_start(start),
+    );
+    let remaining_total = 35_000_000_u64 - 65_536 - 65_535;
+    let remaining_shares = spread(remaining_total, 488);
+    for (idx, (peer, bytes)) in peers[12..].iter().zip(remaining_shares).enumerate() {
+        writer.push(
+            context
+                .slice(minute_at(window, idx % 4), *peer, Direction::Upload, bytes)
+                .with_start(start),
+        );
+    }
+    // Download 30,000,000 B on peer 0 in minute 0 -> exact 70% upload share.
+    writer.push(
+        context
+            .slice(
+                minute_at(window, 0),
+                peers[0],
+                Direction::Download,
+                30_000_000,
+            )
+            .with_start(start),
+    );
+
+    let features = ExpectedFeatures {
+        upload_bytes: 70_000_000,
+        download_bytes: 30_000_000,
+        active_upload_minutes: 5,
+        active_download_minutes: 1,
+        distinct_remote_ips: 500,
+        distinct_remote_ports: 1,
+        unique_sessions: 501,
+        bidirectional_peers: 1,
+        top10_peer_upload_bytes: 35_000_000,
+        unknown_bytes: 0,
+    };
+    let device_group = BehaviorGroupKey::Device(DeviceGroupKey {
+        gateway_id,
+        device_id,
+        scope: BehaviorScope::Internet,
+    });
+    let port_group = BehaviorGroupKey::Port(PortGroupKey {
+        gateway_id,
+        device_id,
+        client_ip: context.client_ip.into(),
+        protocol: context.protocol,
+        client_port: context.client_port,
+        scope: BehaviorScope::Internet,
+    });
+    Scenario {
+        name: "threshold_multi_peer_exact_edges",
+        description: "Exact 70% upload share, exact 50% top-10 share, exact 5 active minutes with 65,536 B active and 65,535 B inactive minutes.",
+        windows: vec![window],
+        inputs: writer.inputs,
+        ledger: writer.ledger,
+        out_of_window: writer.out_of_window,
+        labels: vec![
+            GroupLabel {
+                group: device_group,
+                features,
+                rules: Rules::NONE.to_map(),
+            },
+            GroupLabel {
+                group: port_group,
+                features,
+                rules: Rules {
+                    multi_peer_upload: true,
+                    ..Rules::NONE
+                }
+                .to_map(),
+            },
+        ],
+        complete_labels: true,
+        coverage: None,
+        superseded: Vec::new(),
+    }
+}
+
+fn threshold_multi_peer_minute_bytes_below() -> Scenario {
+    // Same as exact edges except minute 4 has 65,535 B (one byte below active minute floor),
+    // leaving only 4 active minutes -> MultiPeerUpload misses.
+    let window = noon_window(WINDOW_10M_MS);
+    let mut writer = FixtureWriter::new(vec![window]);
+    let gateway_id = GATEWAY_MULTI;
+    let device_id = DeviceId(103);
+    let context = TrafficContext {
+        gateway_id,
+        device_id,
+        scope: BehaviorScope::Internet,
+        client_ip: doc_v4(0, 23),
+        client_port: 50_023,
+        protocol: 6,
+        application_id: KNOWN_SYNC_APP,
+        is_unknown: false,
+    };
+    let start = u64::try_from(window.from_ms()).expect("nonnegative window");
+    let peers = peer_list(500);
+
+    for peer in &peers[..10] {
+        for m in 0..4 {
+            writer.push(
+                context
+                    .slice(minute_at(window, m), *peer, Direction::Upload, 875_000)
+                    .with_start(start),
+            );
+        }
+    }
+    writer.push(
+        context
+            .slice(minute_at(window, 4), peers[10], Direction::Upload, 65_535)
+            .with_start(start),
+    );
+    let remaining_shares = spread(35_000_000_u64 - 65_535, 489);
+    for (idx, (peer, bytes)) in peers[11..].iter().zip(remaining_shares).enumerate() {
+        writer.push(
+            context
+                .slice(minute_at(window, idx % 4), *peer, Direction::Upload, bytes)
+                .with_start(start),
+        );
+    }
+    writer.push(
+        context
+            .slice(
+                minute_at(window, 0),
+                peers[0],
+                Direction::Download,
+                30_000_000,
+            )
+            .with_start(start),
+    );
+
+    let features = ExpectedFeatures {
+        upload_bytes: 70_000_000,
+        download_bytes: 30_000_000,
+        active_upload_minutes: 4,
+        active_download_minutes: 1,
+        distinct_remote_ips: 500,
+        distinct_remote_ports: 1,
+        unique_sessions: 501,
+        bidirectional_peers: 1,
+        top10_peer_upload_bytes: 35_000_000,
+        unknown_bytes: 0,
+    };
+    let device_group = BehaviorGroupKey::Device(DeviceGroupKey {
+        gateway_id,
+        device_id,
+        scope: BehaviorScope::Internet,
+    });
+    let port_group = BehaviorGroupKey::Port(PortGroupKey {
+        gateway_id,
+        device_id,
+        client_ip: context.client_ip.into(),
+        protocol: context.protocol,
+        client_port: context.client_port,
+        scope: BehaviorScope::Internet,
+    });
+    Scenario {
+        name: "threshold_multi_peer_minute_bytes_below",
+        description: "500 peers and 70% share, but fifth upload minute is 65,535 B (one byte below active minute floor).",
+        windows: vec![window],
+        inputs: writer.inputs,
+        ledger: writer.ledger,
+        out_of_window: writer.out_of_window,
+        labels: vec![
+            GroupLabel {
+                group: device_group,
+                features,
+                rules: Rules::NONE.to_map(),
+            },
+            GroupLabel {
+                group: port_group,
+                features,
+                rules: Rules::NONE.to_map(),
+            },
+        ],
+        complete_labels: true,
+        coverage: None,
+        superseded: Vec::new(),
+    }
+}
+
+fn threshold_sustained_upload_minute_bytes_below() -> Scenario {
+    // 75,000,000 B upload across 8 minutes where minute 7 has 65,535 B -> only 7 active minutes.
+    let window = noon_window(WINDOW_10M_MS);
+    let mut writer = FixtureWriter::new(vec![window]);
+    let gateway_id = GATEWAY_MULTI;
+    let device_id = DeviceId(104);
+    let context = TrafficContext {
+        gateway_id,
+        device_id,
+        scope: BehaviorScope::Internet,
+        client_ip: doc_v4(0, 24),
+        client_port: 50_024,
+        protocol: 6,
+        application_id: KNOWN_SYNC_APP,
+        is_unknown: false,
+    };
+    let start = u64::try_from(window.from_ms()).expect("nonnegative window");
+    let peer = peer_ip(0);
+    let big_minutes = split_total(SUSTAINED_EXACT - 65_535, 7);
+    for (m, bytes) in big_minutes.into_iter().enumerate() {
+        writer.push(
+            context
+                .slice(minute_at(window, m), peer, Direction::Upload, bytes)
+                .with_start(start),
+        );
+    }
+    writer.push(
+        context
+            .slice(minute_at(window, 7), peer, Direction::Upload, 65_535)
+            .with_start(start),
+    );
+
+    let features = ExpectedFeatures {
+        upload_bytes: SUSTAINED_EXACT,
+        download_bytes: 0,
+        active_upload_minutes: 7,
+        active_download_minutes: 0,
+        distinct_remote_ips: 1,
+        distinct_remote_ports: 1,
+        unique_sessions: 1,
+        bidirectional_peers: 0,
+        top10_peer_upload_bytes: SUSTAINED_EXACT,
+        unknown_bytes: 0,
+    };
+    let device_group = BehaviorGroupKey::Device(DeviceGroupKey {
+        gateway_id,
+        device_id,
+        scope: BehaviorScope::Internet,
+    });
+    let port_group = BehaviorGroupKey::Port(PortGroupKey {
+        gateway_id,
+        device_id,
+        client_ip: context.client_ip.into(),
+        protocol: context.protocol,
+        client_port: context.client_port,
+        scope: BehaviorScope::Internet,
+    });
+    Scenario {
+        name: "threshold_sustained_upload_minute_bytes_below",
+        description: "75 MB upload with eighth minute at 65,535 B (one byte below active minute floor), leaving 7 active minutes.",
+        windows: vec![window],
+        inputs: writer.inputs,
+        ledger: writer.ledger,
+        out_of_window: writer.out_of_window,
+        labels: vec![
+            GroupLabel {
+                group: device_group,
+                features,
+                rules: Rules::NONE.to_map(),
+            },
+            GroupLabel {
+                group: port_group,
+                features,
+                rules: Rules::NONE.to_map(),
+            },
+        ],
+        complete_labels: true,
+        coverage: None,
+        superseded: Vec::new(),
+    }
 }

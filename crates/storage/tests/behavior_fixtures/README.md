@@ -87,9 +87,9 @@ satisfies a ratio.
 | `sustained_download` | device group, `Internet`, `600_000 ms` | `download_bytes >= 75_000_000`; `active_download_minutes >= 8`; `download * 100 >= total * 80` |
 
 `total` is `upload_bytes + download_bytes`. Rules are evaluated only for a
-complete Internet ten-minute group of the matching granularity. Every other
-group gets an explicit versioned miss, never a silent omission. Threshold
-fixtures use inclusive `>=`/`<=` limits plus one-unit-below cases.
+complete Internet ten-minute group of the matching granularity and identified
+device; incomplete evidence or ineligible groups emit an empty rules map.
+Threshold fixtures use inclusive `>=`/`<=` limits plus one-unit-below cases.
 
 ## Fixture manifest
 
@@ -125,9 +125,9 @@ observed values on mismatch.
 
 | Scenario | SHA-256 |
 |---|---|
-| `window_boundaries` | `72615ffc20a561e4d62ba9ffd76f461e3c28c44a14fc91a63d725a505ab91345` |
+| `window_boundaries` | `c78b4d96592dc48978db773726a823fd89d659e619e5c97aa5fcf4f5f7d1eb0d` |
 | `cross_midnight` | `78e85bc5be52cad99e109b0d283a9985d9877b9256b632cff33d0d1bb30e64d1` |
-| `identity_edges` | `f1f8dfbc07648a2f3cf17dadad201bd0e26ee7a0e01209371746a71b35578501` |
+| `identity_edges` | `3f577daf0e9cfb828ca1389c7a3f8044da9dc5f3b2f17cf597b69821aff2bfe6` |
 | `revision_and_retention` | `6943022f328a5cfdcc62bc4f741eacd2878a68e387422f3f0b28643a504d3667` |
 | `positive_multi_peer_known_app` | `fde32565631a769f491914174517e3f4e9ae91d31710ee279ece65fb5369be41` |
 | `positive_multi_peer_unknown_app` | `6f65cefd85c25d7cddfa80f2828c9a0cd9703e118bff174999e29fa36dcca84f` |
@@ -136,9 +136,11 @@ observed values on mismatch.
 | `negative_high_fanout_browsing` | `5bd4cdd79772c1e5431766fd2085a5cd26662647a6dbcc5bc6bbfcca9453912f` |
 | `negative_bidirectional_call` | `213b7496fecce8fa19f7b208f2e1ce65d669519a02cd4f1dce66329bf8715e62` |
 | `negative_gaming_quic` | `4732330a1773ae9adb95ec6e26cbd61926675f52c8b868bf75a9ed93f19eee08` |
-| `negative_concentrated_upload` | `3764ccae5a4e1bc7956cc95bd553429fb1c38181ac687d055f83af8df0f0421a` |
+| `negative_concentrated_upload` | `b6738e5044604084264b103ad21c64f8a9eff183688145628c1d2e3a511a8fb2` |
 | `negative_internal_scope` | `bd98b936f1c0370044571919bf6eea535213aed4cffd096a17f181c8e6016f1e` |
 | `threshold_multi_peer_exact` | `c02d19508b848c2163616a44f07d779c51a2fa759a9fa4e6f162cf6f145d58d5` |
+| `threshold_multi_peer_exact_edges` | `08fcc59a84386e9aee9b28aedaddf180622575d52ad7acdc82e352d25cb8bad1` |
+| `threshold_multi_peer_minute_bytes_below` | `b8a2e9691dc85baa4d37ba36fac4044652369a6d63afd47de9ed64456a6e7312` |
 | `threshold_multi_peer_peers_below` | `d033179d479a7371ea0ed3324d3067fbcfc16eeb98e08d47748a2bb6d4038ca8` |
 | `threshold_multi_peer_bytes_below` | `3848d28d9b84d5312ae690e54fa857a317187397075975cada4858a43bad5239` |
 | `threshold_multi_peer_top10_above` | `05eadda9fa39cb383a8bd4e8a89ee230bf2ee614e6ad69c75819a46349808ae0` |
@@ -147,6 +149,7 @@ observed values on mismatch.
 | `threshold_sustained_upload_exact` | `6ab22ec17a8453877f3e6ccf6d2a65f2986f2925ffc0954904855118c6ef134c` |
 | `threshold_sustained_upload_bytes_below` | `45fc23f03b6313092df5cce4dbc16e2afe1477029808fecc5f52d518e3746b6f` |
 | `threshold_sustained_upload_minutes_below` | `a29aee8a2e641bbdf38ca689aefe2be6dabf581e43e935613f8fef156eb6098d` |
+| `threshold_sustained_upload_minute_bytes_below` | `98c08a6c867a37aeaf43c1034fc3be68257176a881f75d26e662d1a4928dca05` |
 | `threshold_sustained_upload_share_below` | `b51893413832299976eeb7f5996dc033d9a2c3eeabcd2fbd22bde7c313276351` |
 | `threshold_sustained_download_exact` | `4cade0a3b22f5717a333079ec1ef413ee9adfe766cc89222f0047d43d1a97b1c` |
 | `threshold_sustained_download_bytes_below` | `728fa4fde787d52ff69c60bef092f3166bdba6179ab67965bbb73046e49b28ce` |
@@ -154,7 +157,7 @@ observed values on mismatch.
 | `threshold_sustained_download_share_below` | `324a2b26126bf7f0a274588c6decd82c743a352a115851f40723b2d980486e5d` |
 
 Dataset digest:
-`b00ff1034b0692e6d6a50ca9c1bc5d416af61a9979f72a3e924e76fa64c829d8`.
+`5ff85a39bb83a73946f7ac9ff4dde6b76f9de254c59195993b636c152ee208ca`.
 
 ## Reuse contract
 

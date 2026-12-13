@@ -39,3 +39,11 @@ pub fn application_label(application_id: ApplicationId) -> Option<&'static str> 
         .find(|(id, _, _)| *id == application_id)
         .map(|(_, label, _)| *label)
 }
+
+/// Derives `is_unknown` authoritatively from `APPLICATION_DICTIONARY`.
+pub fn is_unknown_application(application_id: ApplicationId) -> bool {
+    APPLICATION_DICTIONARY
+        .iter()
+        .find(|(id, _, _)| *id == application_id)
+        .map_or(true, |(_, _, is_unknown)| *is_unknown)
+}

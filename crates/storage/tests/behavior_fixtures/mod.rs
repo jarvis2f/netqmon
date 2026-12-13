@@ -201,27 +201,29 @@ impl FixtureWriter {
 
     pub fn push(&mut self, slice: Slice) -> FeatureInput {
         let input = Self::materialize(&slice);
-        for window in &self.windows {
-            if window.contains_minute(input.window_minute_ms) {
-                self.ledger
-                    .entry(LedgerKey {
-                        window: *window,
-                        gateway_id: input.gateway_id,
-                        device_id: input.device_id,
-                        minute_ms: input.window_minute_ms,
-                        scope: input.scope,
-                    })
-                    .or_default()
+        if input.upload_bytes > 0 || input.download_bytes > 0 {
+            for window in &self.windows {
+                if window.contains_minute(input.window_minute_ms) {
+                    self.ledger
+                        .entry(LedgerKey {
+                            window: *window,
+                            gateway_id: input.gateway_id,
+                            device_id: input.device_id,
+                            minute_ms: input.window_minute_ms,
+                            scope: input.scope,
+                        })
+                        .or_default()
+                        .add(input.upload_bytes, input.download_bytes);
+                }
+            }
+            if !self
+                .windows
+                .iter()
+                .any(|window| window.contains_minute(input.window_minute_ms))
+            {
+                self.out_of_window
                     .add(input.upload_bytes, input.download_bytes);
             }
-        }
-        if !self
-            .windows
-            .iter()
-            .any(|window| window.contains_minute(input.window_minute_ms))
-        {
-            self.out_of_window
-                .add(input.upload_bytes, input.download_bytes);
         }
         self.inputs.push(input.clone());
         input
@@ -235,6 +237,16 @@ impl FixtureWriter {
     }
 
     fn materialize(slice: &Slice) -> FeatureInput {
+        assert_eq!(
+            slice.client_ip.is_ipv4(),
+            slice.remote_ip.is_ipv4(),
+            "client_ip and remote_ip must share address family for valid session_id"
+        );
+        assert_eq!(
+            slice.is_unknown,
+            dictionary::is_unknown_application(slice.application_id),
+            "slice is_unknown must match application dictionary"
+        );
         let started_at_ms = if slice.started_at_ms == 0 {
             u64::try_from(slice.minute_ms).unwrap_or(0)
         } else {
@@ -557,13 +569,13 @@ fn hex_digest(bytes: &[u8]) -> String {
 
 /// Pinned digest of [`dataset`]. Update it together with any fixture change.
 pub const PINNED_DATASET_DIGEST: &str =
-    "b00ff1034b0692e6d6a50ca9c1bc5d416af61a9979f72a3e924e76fa64c829d8";
+    "5ff85a39bb83a73946f7ac9ff4dde6b76f9de254c59195993b636c152ee208ca";
 
 /// Pinned per-scenario digests of the canonical input streams.
 pub const PINNED_SCENARIO_DIGESTS: &[(&str, &str)] = &[
     (
         "window_boundaries",
-        "72615ffc20a561e4d62ba9ffd76f461e3c28c44a14fc91a63d725a505ab91345",
+        "c78b4d96592dc48978db773726a823fd89d659e619e5c97aa5fcf4f5f7d1eb0d",
     ),
     (
         "cross_midnight",
@@ -571,7 +583,7 @@ pub const PINNED_SCENARIO_DIGESTS: &[(&str, &str)] = &[
     ),
     (
         "identity_edges",
-        "f1f8dfbc07648a2f3cf17dadad201bd0e26ee7a0e01209371746a71b35578501",
+        "3f577daf0e9cfb828ca1389c7a3f8044da9dc5f3b2f17cf597b69821aff2bfe6",
     ),
     (
         "revision_and_retention",
@@ -607,7 +619,7 @@ pub const PINNED_SCENARIO_DIGESTS: &[(&str, &str)] = &[
     ),
     (
         "negative_concentrated_upload",
-        "3764ccae5a4e1bc7956cc95bd553429fb1c38181ac687d055f83af8df0f0421a",
+        "b6738e5044604084264b103ad21c64f8a9eff183688145628c1d2e3a511a8fb2",
     ),
     (
         "negative_internal_scope",
@@ -616,6 +628,14 @@ pub const PINNED_SCENARIO_DIGESTS: &[(&str, &str)] = &[
     (
         "threshold_multi_peer_exact",
         "c02d19508b848c2163616a44f07d779c51a2fa759a9fa4e6f162cf6f145d58d5",
+    ),
+    (
+        "threshold_multi_peer_exact_edges",
+        "08fcc59a84386e9aee9b28aedaddf180622575d52ad7acdc82e352d25cb8bad1",
+    ),
+    (
+        "threshold_multi_peer_minute_bytes_below",
+        "b8a2e9691dc85baa4d37ba36fac4044652369a6d63afd47de9ed64456a6e7312",
     ),
     (
         "threshold_multi_peer_peers_below",
@@ -648,6 +668,10 @@ pub const PINNED_SCENARIO_DIGESTS: &[(&str, &str)] = &[
     (
         "threshold_sustained_upload_minutes_below",
         "a29aee8a2e641bbdf38ca689aefe2be6dabf581e43e935613f8fef156eb6098d",
+    ),
+    (
+        "threshold_sustained_upload_minute_bytes_below",
+        "98c08a6c867a37aeaf43c1034fc3be68257176a881f75d26e662d1a4928dca05",
     ),
     (
         "threshold_sustained_upload_share_below",

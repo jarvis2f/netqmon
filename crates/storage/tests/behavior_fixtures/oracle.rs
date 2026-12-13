@@ -20,6 +20,7 @@ use netqmon_storage::behavior::{
     BehaviorRuleHit, BehaviorRuleId, BehaviorScope, BehaviorWindow, CanonicalIp, DeviceGroupKey,
     FeatureInput, PortGroupKey,
 };
+use netqmon_storage::engine::DeviceId;
 
 use super::{
     ACTIVE_MINUTE_BYTES, CoverageSpec, LedgerBytes, LedgerKey, MULTI_PEER_MAX_TOP10_SHARE_PCT,
@@ -37,7 +38,7 @@ pub fn reconcile_ledger(
 ) -> BTreeMap<LedgerKey, LedgerBytes> {
     let mut ledger: BTreeMap<LedgerKey, LedgerBytes> = BTreeMap::new();
     for input in inputs {
-        if !window.contains_minute(input.window_minute_ms) {
+        if !window.contains_minute(input.window_minute_ms) || accounted_bytes(input) == 0 {
             continue;
         }
         ledger
@@ -88,19 +89,41 @@ pub fn feature_summary(
         if accounted_bytes(input) == 0 {
             continue;
         }
-        summary.upload_bytes += input.upload_bytes;
-        summary.download_bytes += input.download_bytes;
-        *upload_by_minute.entry(input.window_minute_ms).or_default() += input.upload_bytes;
-        *download_by_minute
+        summary.upload_bytes = summary
+            .upload_bytes
+            .checked_add(input.upload_bytes)
+            .expect("upload bytes overflow");
+        summary.download_bytes = summary
+            .download_bytes
+            .checked_add(input.download_bytes)
+            .expect("download bytes overflow");
+        let up_min = upload_by_minute.entry(input.window_minute_ms).or_default();
+        *up_min = up_min
+            .checked_add(input.upload_bytes)
+            .expect("minute upload overflow");
+        let down_min = download_by_minute
             .entry(input.window_minute_ms)
-            .or_default() += input.download_bytes;
+            .or_default();
+        *down_min = down_min
+            .checked_add(input.download_bytes)
+            .expect("minute download overflow");
         let peer = peers.entry(input.remote_ip).or_default();
-        peer.0 += input.upload_bytes;
-        peer.1 += input.download_bytes;
+        peer.0 = peer
+            .0
+            .checked_add(input.upload_bytes)
+            .expect("peer upload overflow");
+        peer.1 = peer
+            .1
+            .checked_add(input.download_bytes)
+            .expect("peer download overflow");
         remote_ports.insert(input.remote_port);
         sessions.insert(input.session_id.clone());
         if input.is_unknown {
-            summary.unknown_bytes += input.upload_bytes + input.download_bytes;
+            let slice_total = accounted_bytes(input);
+            summary.unknown_bytes = summary
+                .unknown_bytes
+                .checked_add(slice_total)
+                .expect("unknown bytes overflow");
         }
     }
     summary.active_upload_minutes = active_minute_count(&upload_by_minute);
@@ -120,14 +143,18 @@ pub fn feature_summary(
     summary
 }
 
-/// Rule ids evaluated for a complete Internet ten-minute group. A device group
-/// only carries the sustained rules; a port group only the multi-peer rule.
+/// Rule ids evaluated for a complete Internet ten-minute group with an
+/// identified device. A device group only carries the sustained rules; a port
+/// group only carries the multi-peer rule.
 pub fn applicable_rules(
     window: BehaviorWindow,
     group: &BehaviorGroupKey,
 ) -> BTreeSet<BehaviorRuleId> {
     let mut rules = BTreeSet::new();
-    if window.duration_ms() != WINDOW_10M_MS || scope_of(group) != BehaviorScope::Internet {
+    if window.duration_ms() != WINDOW_10M_MS
+        || scope_of(group) != BehaviorScope::Internet
+        || device_id_of(group) == DeviceId::UNIDENTIFIED
+    {
         return rules;
     }
     match group {
@@ -142,52 +169,61 @@ pub fn applicable_rules(
     rules
 }
 
-/// Versioned per-rule verdict for one group. Every rule gets an explicit entry;
-/// an ineligible rule is an explicit miss rather than a silent omission.
+/// Returns `true` only when `coverage` is complete and matches `window`.
+pub fn is_complete_coverage(window: BehaviorWindow, coverage: &BehaviorCoverage) -> bool {
+    coverage.completeness == BehaviorCompleteness::Complete
+        && coverage.requested_from_ms == window.from_ms()
+        && coverage.requested_to_ms == window.to_ms()
+        && coverage.effective_from_ms == window.from_ms()
+        && coverage.effective_to_ms == window.to_ms()
+        && !coverage.retention_clipped
+        && !coverage.history_unconfirmed
+        && !coverage.scan_partial
+        && coverage.detail_loss.known
+        && coverage
+            .detail_loss
+            .since_ms
+            .is_some_and(|since| since <= coverage.effective_from_ms)
+        && !coverage.detail_loss.overlaps_window
+        && coverage.reason_codes.is_empty()
+}
+
+/// Versioned per-rule verdicts matching the shared contract: returns an empty
+/// map when coverage is incomplete or no rules apply, and emits only the
+/// applicable rule IDs for eligible Internet ten-minute groups.
 pub fn rule_verdicts(
     window: BehaviorWindow,
+    coverage: &BehaviorCoverage,
     group: &BehaviorGroupKey,
     features: &BehaviorFeatureSummary,
 ) -> BTreeMap<BehaviorRuleId, BehaviorRuleHit> {
-    let applicable = applicable_rules(window, group);
-    let multi = applicable.contains(&BehaviorRuleId::MultiPeerUpload);
-    let upload = applicable.contains(&BehaviorRuleId::SustainedUpload);
-    let download = applicable.contains(&BehaviorRuleId::SustainedDownload);
-    let hits = [
-        (
-            BehaviorRuleId::MultiPeerUpload,
-            multi && multi_peer_hit(features),
-        ),
-        (
-            BehaviorRuleId::SustainedUpload,
-            upload
-                && sustained_hit(
-                    features.upload_bytes,
-                    features.download_bytes,
-                    features.active_upload_minutes,
-                ),
-        ),
-        (
-            BehaviorRuleId::SustainedDownload,
-            download
-                && sustained_hit(
-                    features.download_bytes,
-                    features.upload_bytes,
-                    features.active_download_minutes,
-                ),
-        ),
-    ];
-    hits.into_iter()
-        .map(|(rule, hit)| {
-            (
-                rule,
-                BehaviorRuleHit {
-                    rule_version: RULE_VERSION.to_owned(),
-                    hit,
-                },
-            )
-        })
-        .collect()
+    let mut verdicts = BTreeMap::new();
+    if !is_complete_coverage(window, coverage) {
+        return verdicts;
+    }
+    for rule in applicable_rules(window, group) {
+        let hit = match rule {
+            BehaviorRuleId::MultiPeerUpload => multi_peer_hit(features),
+            BehaviorRuleId::SustainedUpload => sustained_hit(
+                features.upload_bytes,
+                features.download_bytes,
+                features.active_upload_minutes,
+            ),
+            BehaviorRuleId::SustainedDownload => sustained_hit(
+                features.download_bytes,
+                features.upload_bytes,
+                features.active_download_minutes,
+            ),
+        };
+        verdicts.insert(
+            rule,
+            BehaviorRuleHit {
+                rule_version: RULE_VERSION.to_owned(),
+                hit,
+            },
+        );
+    }
+    verdicts
 }
 
 /// Complete coverage for an unclipped, lossless synthetic cut.
@@ -198,11 +234,19 @@ pub fn complete_coverage(window: BehaviorWindow) -> BehaviorCoverage {
         requested_to_ms: window.to_ms(),
         effective_from_ms: window.from_ms(),
         effective_to_ms: window.to_ms(),
-        retained_from_ms: None,
+        retained_from_ms: Some(window.from_ms()),
         retention_clipped: false,
         history_unconfirmed: false,
         scan_partial: false,
-        detail_loss: BehaviorDetailLoss::default(),
+        detail_loss: BehaviorDetailLoss {
+            known: true,
+            rows: 0,
+            bytes: 0,
+            first_ms: None,
+            last_ms: None,
+            since_ms: Some(window.from_ms()),
+            overlaps_window: false,
+        },
         completeness: BehaviorCompleteness::Complete,
         reason_codes: BTreeSet::new(),
     }
@@ -244,7 +288,8 @@ pub fn expected_coverage(effective: BehaviorWindow, spec: &CoverageSpec) -> Beha
     }
 }
 
-/// One JSONL record per observable group, sorted by `(window, group)`.
+/// One JSONL record per observable Internet group, sorted by `(window, group)`,
+/// matching the shared replay contract (`BehaviorEvaluator`).
 pub fn records_for_window(
     window: BehaviorWindow,
     inputs: &[FeatureInput],
@@ -252,9 +297,10 @@ pub fn records_for_window(
 ) -> Vec<BehaviorJsonlRecord> {
     group_keys(inputs, window)
         .into_iter()
+        .filter(|group| scope_of(group) == BehaviorScope::Internet)
         .map(|group| {
             let features = feature_summary(inputs, window, &group);
-            let rules = rule_verdicts(window, &group, &features);
+            let rules = rule_verdicts(window, coverage, &group, &features);
             BehaviorJsonlRecord {
                 window,
                 group,
@@ -284,7 +330,10 @@ pub fn expected_records(
 }
 
 fn accounted_bytes(input: &FeatureInput) -> u64 {
-    input.upload_bytes + input.download_bytes
+    input
+        .upload_bytes
+        .checked_add(input.download_bytes)
+        .expect("slice bytes overflow")
 }
 
 fn device_group(input: &FeatureInput) -> BehaviorGroupKey {
@@ -328,6 +377,13 @@ fn scope_of(group: &BehaviorGroupKey) -> BehaviorScope {
     match group {
         BehaviorGroupKey::Device(key) => key.scope,
         BehaviorGroupKey::Port(key) => key.scope,
+    }
+}
+
+fn device_id_of(group: &BehaviorGroupKey) -> DeviceId {
+    match group {
+        BehaviorGroupKey::Device(key) => key.device_id,
+        BehaviorGroupKey::Port(key) => key.device_id,
     }
 }
 
