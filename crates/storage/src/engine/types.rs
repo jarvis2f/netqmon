@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain::normalize_domain;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FlowGroupSessionStats {
@@ -314,8 +315,11 @@ impl Event {
                 (Organization, attr.organization_id.clone()),
                 (Protocol, attr.protocol_id.clone()),
             ]);
-            if let Some(domain) = &attr.domain {
-                values.insert((Domain, domain.clone()));
+            if let Some(domain) = attr.domain.as_deref().and_then(normalize_domain) {
+                // Hard guard: only canonical, non-address domain values enter
+                // the Domain dictionary. The collector normalizes first; this
+                // protects against any other writer.
+                values.insert((Domain, domain));
             }
         }
         values
@@ -377,6 +381,11 @@ impl Flow {
         {
             return Err(invalid("attribution confidence must be finite"));
         }
+        // Storage boundary guard: a domain persisted as a fact must also be a
+        // valid Domain dictionary entry. Invalid candidates are dropped rather
+        // than stored, keeping collector evidence (application/protocol) intact.
+        let mut attribution = attribution.clone();
+        attribution.domain = attribution.domain.as_deref().and_then(normalize_domain);
         Ok(Self {
             protocol: u8::try_from(flow.protocol).map_err(invalid)?,
             client_ip,
@@ -393,7 +402,7 @@ impl Flow {
             upload_bytes: flow.upload_bytes,
             download_bytes: flow.download_bytes,
             packets: flow.packets,
-            attribution: attribution.clone(),
+            attribution,
             path_type: flow.path_type,
             nat: flow.nat,
             source_segment: flow.source_segment.clone(),

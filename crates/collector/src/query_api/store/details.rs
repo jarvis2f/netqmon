@@ -8,6 +8,7 @@ use netqmon_storage::engine::{
     ApplicationId, CategoryId, ClientAssociationRecord, DeviceId, DictionaryKind, GatewayId,
     ProtocolId, SessionDictMatch, SessionPageFilter,
 };
+use netqmon_storage::is_ip_literal_domain;
 use netqmon_storage::query::{
     Dimension, FactKey, MAX_PAGE_END, QueryError, QueryPruning, RollupProjection, RollupRow,
     TimeWindow, chart_bucket_ms,
@@ -835,10 +836,11 @@ impl StoreQueries {
                             .or_default()
                             .add_values(&record)?;
                     }
-                    if let Some(domain) = record
-                        .domain
-                        .filter(|domain| !domain.is_empty() && *domain != "unknown")
-                    {
+                    if let Some(domain) = record.domain.filter(|domain| {
+                        // Legacy IP-literal domains are hidden and counted as
+                        // unattributed, never dropped, so bytes stay conserved.
+                        !domain.is_empty() && *domain != "unknown" && !is_ip_literal_domain(domain)
+                    }) {
                         domains
                             .entry(ClientAssociationKey::Domain(domain.to_owned()))
                             .or_default()
@@ -1133,7 +1135,12 @@ impl StoreQueries {
             } else {
                 self.resolve(DictionaryKind::Domain, id.0)
                     .ok()
-                    .filter(|domain| !domain.is_empty() && *domain != "unknown")
+                    .filter(|domain| {
+                        // Legacy rows may still hold an address in the Domain
+                        // dictionary. Treat it as absent so its bytes land in
+                        // the unattributed bucket instead of a fake domain.
+                        !domain.is_empty() && *domain != "unknown" && !is_ip_literal_domain(domain)
+                    })
             };
             if let Some(domain) = domain {
                 groups
@@ -1941,8 +1948,11 @@ impl StoreQueries {
                 let FactKey::Domain(dom_id) = row.traffic.key else {
                     unreachable!("domain rollup returns domain keys");
                 };
-                if dom_id.0 != 0 && !self.resolve(DictionaryKind::Domain, dom_id.0)?.is_empty() {
-                    domain_count += 1;
+                if dom_id.0 != 0 {
+                    let domain = self.resolve(DictionaryKind::Domain, dom_id.0)?;
+                    if !domain.is_empty() && !is_ip_literal_domain(domain) {
+                        domain_count += 1;
+                    }
                 }
             }
 
@@ -2166,7 +2176,8 @@ impl StoreQueries {
                             continue;
                         }
                         let domain = self.resolve(DictionaryKind::Domain, dom_id.0)?;
-                        if domain.is_empty() || domain == "unknown" {
+                        if domain.is_empty() || domain == "unknown" || is_ip_literal_domain(domain)
+                        {
                             continue;
                         }
                         let mut item = metrics(&row.traffic);
@@ -2381,7 +2392,8 @@ impl StoreQueries {
                 };
                 let domain = (group.domain_id.0 != 0)
                     .then(|| self.resolve(DictionaryKind::Domain, group.domain_id.0))
-                    .transpose()?;
+                    .transpose()?
+                    .filter(|domain| !is_ip_literal_domain(domain));
                 total_recent += group.count;
                 let (eff_app, _) = effective_application_id(app_id, proto_id);
                 if eff_app == "unknown" {
