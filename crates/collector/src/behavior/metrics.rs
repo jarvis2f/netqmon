@@ -19,6 +19,10 @@ pub(crate) struct BehaviorMetricsSnapshot {
     pub store_lock_hold_us: u64,
     pub cold_rows_decoded: u64,
     pub budget_hits: u64,
+    pub cached_entries: usize,
+    pub cache_evictions: u64,
+    pub stale_transitions: u64,
+    pub late_refolds: u64,
 }
 
 /// Loss must be observable even when the channel itself has no room.

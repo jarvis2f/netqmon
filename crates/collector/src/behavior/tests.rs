@@ -14,7 +14,9 @@ use netqmon_storage::engine::{
 };
 use netqmon_storage::{FlowAttribution, PersistDisposition};
 
-use super::scheduler::BehaviorTickEvaluation;
+use super::cache::{AvailabilityState, BehaviorCache};
+use super::metrics::BehaviorMetricsSnapshot;
+use super::scheduler::{Abort, BehaviorTickEvaluation, BehaviorTickSink};
 use super::*;
 use crate::CollectorState;
 
@@ -29,8 +31,15 @@ impl BehaviorTickSink for Sink {
     fn generation(&self) -> u64 {
         1
     }
-    fn publish(&self, tick: BehaviorTickEvaluation) {
+    fn publish(
+        &self,
+        tick: BehaviorTickEvaluation,
+        _: &mut BehaviorMetricsSnapshot,
+        check: impl Fn() -> Result<(), Abort>,
+    ) -> Result<(), Abort> {
+        check()?;
         self.0.lock().unwrap().push(tick);
+        Ok(())
     }
 }
 
@@ -74,18 +83,38 @@ fn default_off_and_clickhouse_do_not_even_need_a_runtime() {
     let config = BehaviorConfig::default();
     assert!(!config.enabled);
     assert_eq!(config.rule_config.rule_version, "tb-v1");
-    assert!(start(StorageBackendMode::Local, config.clone(), Shadow).is_none());
-    assert!(
-        start(
+    for (backend, enabled, expected) in [
+        (
+            StorageBackendMode::Local,
+            false,
+            AvailabilityState::Disabled,
+        ),
+        (
             StorageBackendMode::ClickHouse,
+            true,
+            AvailabilityState::UnsupportedBackend,
+        ),
+        (
+            StorageBackendMode::ClickHouse,
+            false,
+            AvailabilityState::UnsupportedBackend,
+        ),
+    ] {
+        let (cache, runtime) = start(
+            backend,
             BehaviorConfig {
-                enabled: true,
-                ..config
+                enabled,
+                ..config.clone()
             },
-            Shadow
-        )
-        .is_none()
-    );
+        );
+        assert!(runtime.is_none());
+        assert_eq!(
+            cache
+                .snapshot_for_client(None, DeviceId(1))
+                .availability_state,
+            expected
+        );
+    }
 }
 
 #[tokio::test]
@@ -600,8 +629,8 @@ async fn cancellation_deadline_and_changed_generation_publish_nothing() {
             enabled: true,
             ..BehaviorConfig::default()
         },
-        Shadow,
     )
+    .1
     .unwrap();
     tokio::task::yield_now().await;
     idle.cancel.cancel();
@@ -679,3 +708,5 @@ async fn failed_outer_commit_and_metadata_retry_cannot_leak_or_replay_a_delta() 
     );
     assert_eq!(worker.metrics.handoff_dropped_events, 1);
 }
+
+mod lifecycle;

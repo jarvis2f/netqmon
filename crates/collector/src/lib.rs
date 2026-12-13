@@ -320,7 +320,7 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
             ConfigError(format!("failed to initialize policy storage: {error}"))
         })?);
 
-    let state = initialize_collector_state(
+    let mut state = initialize_collector_state(
         &config,
         storage,
         classifier.clone(),
@@ -373,12 +373,10 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
 
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let behavior = behavior::start(
-        config.storage_backend,
-        behavior::BehaviorConfig::from_env(),
-        behavior::Shadow,
-    )
-    .map(|(handoff, worker)| {
+    let (cache, runtime) =
+        behavior::start(config.storage_backend, behavior::BehaviorConfig::from_env());
+    state.behavior_cache = cache;
+    let behavior = runtime.map(|(handoff, worker)| {
         state.lock().behavior = Some(handoff);
         worker
     });
@@ -771,6 +769,7 @@ struct CollectorState {
     retention_lock: Arc<tokio::sync::Mutex<()>>,
     query_storage: Option<Arc<Mutex<Storage>>>,
     traffic_queries: Option<Arc<Mutex<query_api::store::StoreQueries>>>,
+    behavior_cache: behavior::BehaviorCacheHandle,
     query_classifier: ClassifierHandle,
     query_geo: Arc<RwLock<Arc<dyn GeoProvider>>>,
     last_compaction_ms: Arc<std::sync::atomic::AtomicU64>,
@@ -974,6 +973,7 @@ impl CollectorState {
             retention_lock: Arc::new(tokio::sync::Mutex::new(())),
             query_storage,
             traffic_queries: None,
+            behavior_cache: behavior::BehaviorCacheHandle::default(),
             query_classifier,
             query_geo,
             last_compaction_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),

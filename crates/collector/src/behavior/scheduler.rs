@@ -27,6 +27,7 @@ pub(crate) struct WindowEvaluation {
 
 pub(crate) struct BehaviorTickEvaluation {
     pub generation: u64,
+    pub computed_at_ms: i64,
     pub rule_version: String,
     pub current: WindowEvaluation,
     /// Replacements in ascending window-end order. No state transitions here.
@@ -35,27 +36,14 @@ pub(crate) struct BehaviorTickEvaluation {
 
 /// One immutable rule configuration per generation. A replacement worker's
 /// sink must advance the generation before retiring the previous worker.
-pub(crate) trait BehaviorTickSink: Send + Sync + 'static {
+pub(super) trait BehaviorTickSink: Send + Sync + 'static {
     fn generation(&self) -> u64;
-    fn publish(&self, tick: BehaviorTickEvaluation);
-}
-
-pub(crate) struct Shadow;
-
-impl BehaviorTickSink for Shadow {
-    fn generation(&self) -> u64 {
-        0
-    }
-
-    fn publish(&self, tick: BehaviorTickEvaluation) {
-        tracing::debug!(
-            generation = tick.generation,
-            version = tick.rule_version,
-            replacements = tick.late.len(),
-            records = tick.current.output.records.len(),
-            "traffic behavior shadow evaluation"
-        );
-    }
+    fn publish(
+        &self,
+        tick: BehaviorTickEvaluation,
+        metrics: &mut BehaviorMetricsSnapshot,
+        check: impl Fn() -> Result<(), Abort>,
+    ) -> Result<(), Abort>;
 }
 
 pub(super) struct Scheduler {
@@ -68,7 +56,8 @@ pub(super) struct Scheduler {
     published_ends: [Option<i64>; 3],
 }
 
-enum Abort {
+#[derive(Debug)]
+pub(super) enum Abort {
     Cancelled,
     Deadline,
 }
@@ -174,7 +163,7 @@ impl Scheduler {
             deadline: start + self.config.tick_deadline,
         };
         let result = self
-            .evaluate(floor(now), generation, &guard)
+            .evaluate(now, generation, &guard)
             .await
             .and_then(|tick| {
                 let cursor = tick.current.evaluated.last().copied().or(self.cursor);
@@ -182,13 +171,17 @@ impl Scheduler {
                 metrics.completed(&tick);
                 // Nothing in the sink may observe a stale or aborted tick, including
                 // its late replacements. Advance rotation only after publication.
-                if sink.generation() != generation
-                    || self.loss.batches.load(Ordering::Acquire) != drops
-                {
+                let check = || {
+                    if self.loss.batches.load(Ordering::Acquire) != drops {
+                        return Err(Abort::Cancelled);
+                    }
+                    guard.check()
+                };
+                if sink.generation() != generation {
                     return Err(Abort::Cancelled);
                 }
-                guard.check()?;
-                sink.publish(tick);
+                check()?;
+                sink.publish(tick, &mut metrics, check)?;
                 Ok((cursor, metrics))
             });
         match result {
@@ -217,11 +210,12 @@ impl Scheduler {
 
     async fn evaluate(
         &self,
-        end: i64,
+        now: i64,
         generation: u64,
         guard: &Guard<'_>,
     ) -> Result<BehaviorTickEvaluation, Abort> {
         guard.check()?;
+        let end = floor(now);
         let bounds = |to| {
             BehaviorWindow::new(to - STANDARD_WINDOW_DURATION_MS, to).map_err(|_| Abort::Cancelled)
         };
@@ -242,6 +236,7 @@ impl Scheduler {
         }
         Ok(BehaviorTickEvaluation {
             generation,
+            computed_at_ms: now,
             rule_version: self.config.rule_config.rule_version.clone(),
             current,
             late,

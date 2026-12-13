@@ -3,11 +3,14 @@
 //!
 //! Set `NETQMON_TRAFFIC_BEHAVIOR_ENABLED=true` to opt in. Other settings
 //! under the same prefix are `TICK_INTERVAL_SECONDS`, `TICK_DEADLINE_MS`,
-//! `MAX_CANDIDATES_PER_TICK`, `MAX_MEMORY_BYTES` and `LATE_RECOMPUTE_MINUTES`.
+//! `MAX_CANDIDATES_PER_TICK`, `MAX_MEMORY_BYTES`, `LATE_RECOMPUTE_MINUTES`,
+//! `STALE_TOLERANCE_MS`, `CACHE_TTL_MS` and `MAX_CACHED_ENTRIES`.
 //! A rule change starts a fresh worker generation with a new configuration.
+pub(crate) mod cache;
 mod cancel;
 mod metrics;
 mod scheduler;
+pub(crate) mod state_machine;
 mod window;
 
 #[cfg(test)]
@@ -22,13 +25,14 @@ use tokio::sync::mpsc;
 
 use crate::query_api::store::StoreQueries;
 use crate::{StorageBackendMode, unix_time_ms};
+pub(crate) use cache::BehaviorCacheHandle;
 use cancel::CancellationToken;
 use metrics::Loss;
-pub(super) use scheduler::Shadow;
-use scheduler::{BehaviorTickSink, Scheduler};
+use scheduler::Scheduler;
 
 const MINUTE: i64 = 60_000;
 const MEMORY_LIMIT: u64 = 16 * 1024 * 1024;
+const CACHE_ENTRY_BYTES: u64 = 4096;
 const QUEUE_DEPTH: usize = 4;
 const MAX_GATEWAY_BYTES: usize = 256;
 
@@ -40,6 +44,9 @@ pub(crate) struct BehaviorConfig {
     pub max_memory_bytes: u64,
     pub tick_deadline: Duration,
     pub late_recompute_minutes: u64,
+    pub max_cached_entries: usize,
+    pub stale_tolerance_ms: i64,
+    pub cache_ttl_ms: i64,
     pub rule_config: BehaviorRuleConfig,
 }
 
@@ -52,6 +59,9 @@ impl Default for BehaviorConfig {
             max_memory_bytes: MEMORY_LIMIT,
             tick_deadline: Duration::from_millis(200),
             late_recompute_minutes: 2,
+            max_cached_entries: 1024,
+            stale_tolerance_ms: 3 * MINUTE,
+            cache_ttl_ms: 30 * MINUTE,
             rule_config: BehaviorRuleConfig::default(),
         }
     }
@@ -71,8 +81,21 @@ impl BehaviorConfig {
             )
             .unwrap(),
             late_recompute_minutes: number("LATE_RECOMPUTE_MINUTES", 2).min(2),
+            max_cached_entries: usize::try_from(number("MAX_CACHED_ENTRIES", 1024).clamp(1, 1024))
+                .unwrap(),
+            stale_tolerance_ms: i64::try_from(number("STALE_TOLERANCE_MS", 180_000))
+                .unwrap_or(i64::MAX),
+            cache_ttl_ms: i64::try_from(number("CACHE_TTL_MS", 1_800_000)).unwrap_or(i64::MAX),
             ..Self::default()
         }
+    }
+
+    // Reserve up to a quarter for six shared slots per key, the staged
+    // replacement, both tree indexes, skipped identities and allocator overhead.
+    fn cache_limit(&self) -> usize {
+        self.max_cached_entries
+            .min(1024)
+            .min(usize::try_from(self.max_memory_bytes / 4 / CACHE_ENTRY_BYTES).unwrap_or(1024))
     }
 
     // Reserve space for the queue, one producer and one receiver. Power-of-two
@@ -171,10 +194,12 @@ pub(super) struct Worker {
 pub(super) fn start(
     backend: StorageBackendMode,
     mut config: BehaviorConfig,
-    sink: impl BehaviorTickSink,
-) -> Option<(Handoff, Worker)> {
-    if !config.enabled || backend != StorageBackendMode::Local {
-        return None;
+) -> (BehaviorCacheHandle, Option<(Handoff, Worker)>) {
+    if backend != StorageBackendMode::Local {
+        return (BehaviorCacheHandle::unsupported(), None);
+    }
+    if !config.enabled {
+        return (BehaviorCacheHandle::default(), None);
     }
     config.max_memory_bytes = config.max_memory_bytes.min(MEMORY_LIMIT);
     config.max_candidates_per_tick = config.max_candidates_per_tick.clamp(1, 32);
@@ -182,7 +207,9 @@ pub(super) fn start(
     config.tick_interval = config.tick_interval.max(Duration::from_millis(1));
     let (handoff, receiver) = Handoff::channel(&config);
     let cancel = CancellationToken::new();
+    let sink = cache::BehaviorCache::new(&config);
+    let handle = sink.handle();
     let scheduler = Scheduler::new(config, now_ms(), handoff.loss.clone(), cancel.clone());
     let task = tokio::spawn(scheduler.run(receiver, sink));
-    Some((handoff, Worker { cancel, task }))
+    (handle, Some((handoff, Worker { cancel, task })))
 }

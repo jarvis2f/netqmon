@@ -7,7 +7,7 @@ use netqmon_storage::behavior::{
 };
 use netqmon_storage::engine::{BehaviorChange, FlowSessionKey, InternetSlice, session_id_string};
 
-use super::{BehaviorConfig, MAX_GATEWAY_BYTES, MINUTE};
+use super::{BehaviorConfig, CACHE_ENTRY_BYTES, MAX_GATEWAY_BYTES, MINUTE};
 
 type Key = (FlowSessionKey, InternetSlice);
 
@@ -127,7 +127,8 @@ impl Window {
             observed_since_ms: floor(now.saturating_add(MINUTE - 1)),
             lost_through: None,
             bytes: 0,
-            limit: (config.max_memory_bytes * 3 / 4).saturating_sub(FIXED_BYTES),
+            limit: (config.max_memory_bytes * 3 / 4)
+                .saturating_sub(FIXED_BYTES + config.cache_limit() as u64 * CACHE_ENTRY_BYTES),
         }
     }
 
