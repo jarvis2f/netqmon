@@ -2474,10 +2474,40 @@ impl PriorityRuntime {
         client_mac: &str,
         upload: bool,
         ifindex: u32,
-    ) -> Option<u32> {
-        let active = self.active.as_ref()?;
+    ) -> crate::policy::shape_tags::ShapeClassLookup {
+        use crate::policy::shape_tags::ShapeClassLookup;
+
+        let Some(active) = self.active.as_ref() else {
+            return ShapeClassLookup::Unresolved;
+        };
         if self.emergency_disabled {
-            return None;
+            return ShapeClassLookup::Unresolved;
+        }
+        let matching = active
+            .application_classes
+            .iter()
+            .filter(|application| {
+                application.mac.eq_ignore_ascii_case(client_mac)
+                    && policy_ids
+                        .iter()
+                        .any(|policy_id| policy_id == &application.policy_id)
+            })
+            .collect::<Vec<_>>();
+        if matching.is_empty() {
+            return ShapeClassLookup::Unresolved;
+        }
+        let limited = matching
+            .into_iter()
+            .filter(|application| {
+                if upload {
+                    application.upload_bps.is_some()
+                } else {
+                    application.download_bps.is_some()
+                }
+            })
+            .collect::<Vec<_>>();
+        if limited.is_empty() {
+            return ShapeClassLookup::DirectionNotLimited;
         }
         if upload {
             if !self
@@ -2486,7 +2516,7 @@ impl PriorityRuntime {
                 .iter()
                 .any(|port| port.ifindex == ifindex)
             {
-                return None;
+                return ShapeClassLookup::Unresolved;
             }
         } else if self
             .layout
@@ -2494,22 +2524,10 @@ impl PriorityRuntime {
             .get(&client_mac.to_ascii_lowercase())
             .is_none_or(|port| port.ifindex != ifindex)
         {
-            return None;
+            return ShapeClassLookup::Unresolved;
         }
-        active
-            .application_classes
-            .iter()
-            .filter(|application| {
-                application.mac.eq_ignore_ascii_case(client_mac)
-                    && policy_ids
-                        .iter()
-                        .any(|policy_id| policy_id == &application.policy_id)
-                    && if upload {
-                        application.upload_bps.is_some()
-                    } else {
-                        application.download_bps.is_some()
-                    }
-            })
+        limited
+            .into_iter()
             .min_by(|a, b| {
                 let a_rate = if upload { a.upload_bps } else { a.download_bps };
                 let b_rate = if upload { b.upload_bps } else { b.download_bps };
@@ -2527,6 +2545,7 @@ impl PriorityRuntime {
                     .ok()
                     .map(classid::ClassId::raw)
             })
+            .map_or(ShapeClassLookup::Unresolved, ShapeClassLookup::ClassId)
     }
 
     pub(crate) fn application_policy_references_valid(
