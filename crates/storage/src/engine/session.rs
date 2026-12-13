@@ -402,7 +402,20 @@ impl Session {
         } else {
             merged_attribution.merge(incoming)
         };
-        let new_device_id = target_device_id.unwrap_or(self.fact.device_id);
+        let mut new_device_id = target_device_id
+            .filter(|_| self.fact.device_id == DeviceId::UNIDENTIFIED)
+            .unwrap_or(self.fact.device_id);
+        if let Some(target) = target_device_id
+            && self.fact.device_id != DeviceId::UNIDENTIFIED
+            && target != self.fact.device_id
+        {
+            tracing::debug!(
+                key = ?self.fact.key,
+                current = self.fact.device_id.0,
+                evidence = target.0,
+                "ignoring conflicting client identity for an already-identified session"
+            );
+        }
         let new_scope = target_scope.unwrap_or(self.fact.scope);
         let device_changed = self.has_traffic() && new_device_id != self.fact.device_id;
         let scope_changed = self.has_traffic() && new_scope != self.fact.scope;
@@ -440,65 +453,94 @@ impl Session {
         let mut loaded_cold = None;
         let mut updated_insights = None;
 
+        // A device change is only safe when every contribution that carries the
+        // session's traffic can move with it. Missing hot/cold rows would leave
+        // rollup bytes on the old device, so keep the existing device instead.
+        let mut covered = [0u64; 3];
+        for value in self.contributions.0.values() {
+            covered[0] = covered[0].saturating_add(value.total.upload_bytes);
+            covered[1] = covered[1].saturating_add(value.total.download_bytes);
+            covered[2] = covered[2].saturating_add(value.total.packets);
+        }
         if self.has_traffic()
             && let Some(contrib_archive) = contrib_archive.as_deref()
         {
             let session_id = self.session_id(ingest)?;
             if let Some(loaded) = contrib_archive.load_session_buckets(&session_id, day_from)? {
-                let mut cold_changed = false;
                 for row in &loaded.rows {
-                    let (old_key, tally, tracked) = cold_row_to_contribution(row)?;
-                    let updated_key = ContributionKey {
-                        scope: new_scope,
-                        device_id: new_device_id,
-                        application_id: new_app_id,
-                        category_id: new_cat_id,
-                        organization_id: new_org_id,
-                        protocol_id: new_proto_id,
-                        domain_id: new_domain_id,
-                        traffic_role: new_role,
-                        ..old_key
-                    };
-                    let start = old_key.minute_start_ms;
-                    let previous = old_key.fact(tally, Tier::Minute, start);
-                    let updated = updated_key.fact(tally, Tier::Minute, start);
-                    let old_insight_key =
-                        insight_key(&self.fact.key, &previous, old_key.insight_meta())?;
-                    let new_insight_key =
-                        insight_key(&self.fact.key, &updated, updated_key.insight_meta())?;
-                    let next_tracked = if tracked && old_insight_key != new_insight_key {
-                        reassign_insight(
-                            updated_insights.get_or_insert_with(|| insights.clone()),
-                            old_insight_key,
-                            new_insight_key,
-                            tally,
-                            observed_at_ms,
-                        )?
-                    } else {
-                        tracked
-                    };
-                    let changed = updated_key != old_key || next_tracked != tracked;
-                    cold_changed |= changed;
-                    let next_version = if changed {
-                        row.contrib_version.saturating_add(1)
-                    } else {
-                        row.contrib_version
-                    };
-                    match updated_cold_rows.entry((updated_key, next_tracked)) {
-                        Entry::Vacant(entry) => {
-                            entry.insert((tally, next_version));
-                        }
-                        Entry::Occupied(mut entry) => {
-                            let (acc_tally, acc_ver) = entry.get_mut();
-                            *acc_tally = acc_tally.checked_add(tally)?;
-                            *acc_ver = (*acc_ver).max(next_version);
-                        }
+                    covered[0] = covered[0].saturating_add(row.upload_bytes);
+                    covered[1] = covered[1].saturating_add(row.download_bytes);
+                    covered[2] = covered[2].saturating_add(row.packets);
+                }
+                loaded_cold = Some((session_id, loaded));
+            }
+        }
+        if new_device_id != self.fact.device_id
+            && (self.dropped_contributions != 0 || covered != self.traffic())
+        {
+            tracing::debug!(
+                key = ?self.fact.key,
+                current = self.fact.device_id.0,
+                evidence = new_device_id.0,
+                "keeping session device unchanged: contributions do not cover all traffic"
+            );
+            new_device_id = self.fact.device_id;
+        }
+
+        if let Some((session_id, loaded)) = loaded_cold.take() {
+            let mut cold_changed = false;
+            for row in &loaded.rows {
+                let (old_key, tally, tracked) = cold_row_to_contribution(row)?;
+                let updated_key = ContributionKey {
+                    scope: new_scope,
+                    device_id: new_device_id,
+                    application_id: new_app_id,
+                    category_id: new_cat_id,
+                    organization_id: new_org_id,
+                    protocol_id: new_proto_id,
+                    domain_id: new_domain_id,
+                    traffic_role: new_role,
+                    ..old_key
+                };
+                let start = old_key.minute_start_ms;
+                let previous = old_key.fact(tally, Tier::Minute, start);
+                let updated = updated_key.fact(tally, Tier::Minute, start);
+                let old_insight_key =
+                    insight_key(&self.fact.key, &previous, old_key.insight_meta())?;
+                let new_insight_key =
+                    insight_key(&self.fact.key, &updated, updated_key.insight_meta())?;
+                let next_tracked = if tracked && old_insight_key != new_insight_key {
+                    reassign_insight(
+                        updated_insights.get_or_insert_with(|| insights.clone()),
+                        old_insight_key,
+                        new_insight_key,
+                        tally,
+                        observed_at_ms,
+                    )?
+                } else {
+                    tracked
+                };
+                let changed = updated_key != old_key || next_tracked != tracked;
+                cold_changed |= changed;
+                let next_version = if changed {
+                    row.contrib_version.saturating_add(1)
+                } else {
+                    row.contrib_version
+                };
+                match updated_cold_rows.entry((updated_key, next_tracked)) {
+                    Entry::Vacant(entry) => {
+                        entry.insert((tally, next_version));
                     }
-                    cold_transfers.push((old_key, updated_key, tally));
+                    Entry::Occupied(mut entry) => {
+                        let (acc_tally, acc_ver) = entry.get_mut();
+                        *acc_tally = acc_tally.checked_add(tally)?;
+                        *acc_ver = (*acc_ver).max(next_version);
+                    }
                 }
-                if cold_changed || updated_cold_rows.len() != loaded.rows.len() {
-                    loaded_cold = Some((session_id, loaded));
-                }
+                cold_transfers.push((old_key, updated_key, tally));
+            }
+            if cold_changed || updated_cold_rows.len() != loaded.rows.len() {
+                loaded_cold = Some((session_id, loaded));
             }
         }
 
