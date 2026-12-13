@@ -1217,6 +1217,11 @@ int netqmon_egress(struct __sk_buff *skb)
 #if defined(NETQMON_QOS_PATH_PROBE) && !defined(NETQMON_QOS_PRIORITY)
     qos_path_observe(skb, NETQMON_HOOK_EGRESS);
 #endif
+    /* This hook is a duplicate observation: the packet already entered an
+     * observed interface, so that ingress hook accounted its bytes and TCP
+     * flags. Do not record flags again here. This FlowKey differs by hook,
+     * ifindex and possibly NAT, so a second entry would not carry the
+     * accounted direction's lifecycle evidence and would double count. */
     int policy_only = !should_account_egress(skb);
     if (policy_only) {
         if (!flow_policy_state.enabled)
