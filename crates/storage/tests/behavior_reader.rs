@@ -861,3 +861,76 @@ fn rotated_dictionary_and_new_segment_are_both_verified() {
     edit(&base, |m| m["through"] = json!(9999));
     rejected(root);
 }
+
+#[test]
+fn sessions_retained_floor_marks_older_window_unconfirmed() {
+    let (dir, mut engine) = setup();
+    let mut ended = flow(T, 8, Direction::Upload, 42);
+    ended.lifecycle = FlowLifecycle::Ended as i32;
+    append(&mut engine, "gw", 0, vec![ended]);
+    append(
+        &mut engine,
+        "gw",
+        1,
+        vec![flow(T + M, 9, Direction::Upload, 24)],
+    );
+    checkpoint(&mut engine, T + 3 * M);
+    let root = dir.path();
+    let session_manifest = root.join("sessions-archive/manifest-1.json");
+    assert!(session_manifest.exists());
+
+    // Advance sessions_retained_from_ms past T while contrib retention stays at T.
+    edit(&session_manifest, |m| {
+        m["state"]["sessions_retained_from_ms"] = json!(T + M);
+    });
+
+    let r = reader(root);
+    let older = read(&r, T, T + M);
+    reasons(&older, &[Reason::HistoryUnconfirmed]);
+    assert!(older.coverage.history_unconfirmed);
+    assert_eq!(totals(&older), (42, 0));
+
+    let newer = read(&r, T + M, T + 2 * M);
+    reasons(&newer, &[]);
+    assert!(!newer.coverage.history_unconfirmed);
+    assert_eq!(totals(&newer), (24, 0));
+}
+
+#[test]
+fn cold_session_drops_survive_hot_restart_reset() {
+    let (dir, mut engine) = setup();
+    let mut first_flow = flow(T, 11, Direction::Upload, 55);
+    first_flow.lifecycle = FlowLifecycle::Ended as i32;
+    append(&mut engine, "gw", 0, vec![first_flow]);
+    checkpoint(&mut engine, T + 3 * M);
+    // Reopen engine (simulates restart where hot Session::dropped_contributions resets to 0)
+    // and add a late active increment for the same session so it is resident in BOTH hot
+    // projection (with dropped_contributions: 0) and cold sessions-archive.
+    drop(engine);
+    let mut reopened = TrafficEngine::open(dir.path()).unwrap();
+    append(
+        &mut reopened,
+        "gw",
+        1,
+        vec![flow(T + 3 * M, 11, Direction::Upload, 15)],
+    );
+    checkpoint(&mut reopened, T + 5 * M);
+    drop(reopened);
+
+    let root = dir.path();
+    let session_head = root.join("sessions-archive").join(format!(
+        "manifest-{}.json",
+        capture(root).session_generation.unwrap()
+    ));
+    rewrite_column(
+        root,
+        &session_head,
+        "dropped_contributions",
+        Arc::new(arrow_array::UInt64Array::from(vec![2])),
+    );
+    let inv = capture(root);
+    assert_eq!(inv.session_drops.as_ref().unwrap().dropped_contributions, 2);
+    let out = read(&reader(root), T, T + M);
+    reasons(&out, &[Reason::DroppedContributions]);
+    assert_eq!(totals(&out), (55, 0));
+}

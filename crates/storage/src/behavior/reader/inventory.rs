@@ -14,7 +14,7 @@ use crate::cold::contrib::contrib_batch;
 use crate::cold::manifest::{
     ArchiveKind, ColdManifest, ColdState, ContribArchiveState, SessionArchiveState, hour_floor,
 };
-use crate::engine::{self, FrozenSession, session_id_string};
+use crate::engine::{self, FrozenSession};
 use crate::ingest::FrozenDictionary;
 use crate::manifest::{PartFileIdentity, fingerprint, read_manifest};
 
@@ -256,7 +256,6 @@ fn cold_head<S: ColdState>(root: &Path, enabled: bool) -> io::Result<Option<Cold
 fn session_drops(
     root: &Path,
     manifest: &ColdManifest<SessionArchiveState>,
-    hot: &HashSet<String>,
 ) -> io::Result<SessionDrops> {
     let mut summary = SessionDrops::default();
     for part in &manifest.entries {
@@ -310,14 +309,20 @@ fn session_drops(
             count += batch.num_rows() as u64;
             for i in 0..batch.num_rows() {
                 let id = ids.value(i);
-                if last.value(i) >= manifest.state.sessions_retained_from_ms
-                    && !hot.contains(id)
+                let started = first.value(i);
+                let last_seen = last.value(i);
+                check(
+                    started >= 0
+                        && started <= last_seen
+                        && hour_floor(last_seen) == part.hour_bucket_ms,
+                )?;
+                if last_seen >= manifest.state.sessions_retained_from_ms
                     && manifest
                         .superseded_sessions
                         .get(id)
                         .is_none_or(|&seq| part.seq >= seq)
                 {
-                    summary.observe(drops.value(i), first.value(i), last.value(i))?;
+                    summary.observe(drops.value(i), started, last_seen)?;
                 }
             }
         }
@@ -404,19 +409,11 @@ pub(super) fn load(
         retained = retained.max(head.state.retained_from_ms);
     }
     let mut drops = SessionDrops::default();
+    let mut sessions_retained = None;
     if let Some(head) = &sessions {
         check(head.state.checkpoint <= Some(checkpoint) && head.state.through <= state.through)?;
-        let hot_ids = hot
-            .iter()
-            .filter_map(|s| {
-                let key = s.fact.key;
-                Some(session_id_string(
-                    &key,
-                    dict.resolve(engine::DictionaryKind::Gateway, key.gateway_id.0)?,
-                ))
-            })
-            .collect();
-        drops = session_drops(root, head, &hot_ids)?;
+        sessions_retained = Some(head.state.sessions_retained_from_ms);
+        drops = session_drops(root, head)?;
     }
     let inventory = FrozenSnapshotInventory {
         version: 1,
@@ -445,6 +442,7 @@ pub(super) fn load(
         hot,
         contrib,
         retained,
+        sessions_retained,
         loss: engine::frozen_detail_loss(root),
         drops,
     };

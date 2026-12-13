@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use parquet::arrow::arrow_reader::{
-    ArrowReaderMetadata, ParquetRecordBatchReaderBuilder as Builder,
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder as Builder,
 };
 use serde::Serialize;
 
@@ -113,6 +113,7 @@ pub struct FrozenBehaviorReader {
     hot: Vec<FrozenSession>,
     contrib: Option<ColdManifest<ContribArchiveState>>,
     retained: i64,
+    sessions_retained: Option<i64>,
     loss: SessionDetailLossView,
     drops: SessionDrops,
 }
@@ -207,9 +208,12 @@ impl FrozenBehaviorReader {
                 .zip(loss.last_ms)
                 .is_none_or(|(first, last)| first < to && last >= from);
         let drops = &self.drops;
+        let session_history_clipped =
+            from < to && self.sessions_retained.is_some_and(|floor| floor > from);
         let unconfirmed = !loss.known
             || loss.since_ms.is_none_or(|since| since < 0 || since > from)
-            || self.inventory.session_drops.is_none();
+            || self.inventory.session_drops.is_none()
+            || session_history_clipped;
         let mut coverage = BehaviorCoverage {
             basis: BehaviorBasis::ContributionMinute,
             requested_from_ms: window.from_ms(),
@@ -304,8 +308,8 @@ impl FrozenBehaviorReader {
             .join(&part.filename);
         let started = Instant::now();
         let file = File::open(&path)?;
-        let metadata =
-            ArrowReaderMetadata::load(&file, Default::default()).map_err(io::Error::other)?;
+        let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::default())
+            .map_err(io::Error::other)?;
         let mut decode = started.elapsed();
         let mut complete = true;
         'groups: for (index, group) in metadata.metadata().row_groups().iter().enumerate() {
@@ -379,10 +383,12 @@ impl FrozenBehaviorReader {
         row: ColdContribRow,
     ) -> io::Result<bool> {
         let minute = row.minute_start_ms;
+        let (part_min, part_max) = part.time_bounds();
         check(
             row.gateway_id == part.gateway_id
                 && minute >= 0
                 && minute % MINUTE_MS == 0
+                && (part_min..=part_max).contains(&minute)
                 && row.hour_bucket_ms() == part.hour_bucket_ms
                 && row.min_event_at_ms >= minute
                 && row.max_event_at_ms - minute < MINUTE_MS,
@@ -506,8 +512,11 @@ impl Scan {
             || self.hit(Reason::BudgetTimeExceeded)
     }
     fn admit(&mut self, rows: u64) -> bool {
-        let remaining =
-            self.budget.max_rows - self.result.stats.hot_rows - self.result.stats.cold_rows_decoded;
+        let remaining = self
+            .budget
+            .max_rows
+            .saturating_sub(self.result.stats.hot_rows)
+            .saturating_sub(self.result.stats.cold_rows_decoded);
         self.time_left() && (remaining >= rows || self.hit(Reason::BudgetRowsExceeded))
     }
     fn reserve(&mut self, bytes: u64) -> bool {
