@@ -183,7 +183,11 @@ fn byte_for_byte_jsonl_parity_across_all_30_scenarios() {
             let expected_records = oracle::records_for_window(window, &fixture.inputs, &base_cov);
 
             let actual_jsonl = encode_jsonl(&output.records).expect("encode actual jsonl");
-            let expected_jsonl = encode_jsonl(&expected_records).expect("encode oracle jsonl");
+            let mut expected_jsonl = String::new();
+            for rec in &expected_records {
+                expected_jsonl.push_str(&serde_json::to_string(rec).expect("serialize oracle rec"));
+                expected_jsonl.push('\n');
+            }
             assert_eq!(
                 actual_jsonl, expected_jsonl,
                 "{}: byte-for-byte JSONL mismatch for {window:?}",
@@ -429,14 +433,27 @@ fn confusion_matrix_and_sensitivity_report() {
         .map(|cfg| (cfg.rule_version.clone(), Vec::new()))
         .collect();
 
+    let mut reason_counts: BTreeMap<BehaviorReasonCode, usize> = BTreeMap::new();
     for fixture in &scenarios {
         for &window in &fixture.windows {
             total_windows += 1;
             let base_cov = scenario_coverage(fixture, window);
-            if base_cov.completeness == BehaviorCompleteness::Partial {
+            let actual_eval = evaluate_behavior(
+                window,
+                base_cov.clone(),
+                budget,
+                configs[0].clone(),
+                &fixture.inputs,
+            );
+            if actual_eval.coverage.completeness == BehaviorCompleteness::Partial {
                 partial_windows += 1;
+                for &reason in &actual_eval.coverage.reason_codes {
+                    *reason_counts.entry(reason).or_default() += 1;
+                }
             }
-            if !fixture.complete_labels || base_cov.completeness != BehaviorCompleteness::Complete {
+            if !fixture.complete_labels
+                || actual_eval.coverage.completeness != BehaviorCompleteness::Complete
+            {
                 continue;
             }
             labeled_scenarios += 1;
@@ -502,8 +519,21 @@ fn confusion_matrix_and_sensitivity_report() {
     let partial_rate = partial_windows as f64 * 100.0 / total_windows as f64;
     println!(
         "[TB-14 CONFUSION] scenarios={} complete_labeled_scenarios={labeled_scenarios} \
-         total_windows={total_windows} partial_windows={partial_windows} ({partial_rate:.2}%)",
+         total_windows={total_windows} partial_windows={partial_windows} ({partial_rate:.2}%) \
+         reason_counts={reason_counts:?}",
         scenarios.len()
+    );
+    assert_eq!(
+        reason_counts.get(&BehaviorReasonCode::RetentionClipped),
+        Some(&1)
+    );
+    assert_eq!(
+        reason_counts.get(&BehaviorReasonCode::DroppedContributions),
+        Some(&1)
+    );
+    assert_eq!(
+        reason_counts.get(&BehaviorReasonCode::DetailLossOverlap),
+        Some(&1)
     );
 
     for cfg in &configs {

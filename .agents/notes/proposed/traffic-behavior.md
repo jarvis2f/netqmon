@@ -124,17 +124,18 @@ plus a 5-minute second-hour partition:
 |---|---|---:|---:|---:|---:|---|
 | Sparse (180 rows/h) | 10m (`50..60`) | 1 | 180 | 30 | 6.0× | `complete` |
 | Regular (18,000 rows/h) | 10m (`50..60`) | 2 | 18,000 | 3,000 | 6.0× | `complete` |
-| Busy (54,000 rows/h) | 10m (`50..60`) | 4 | 54,000 | 9,000 | 6.0× | Breaches 50k; stops at 3 RGs / 49,152 rows (`partial`, `budget_rows_exceeded`) |
-| Busy (54,000 rows/h) | 5m (`55..60`) | 4 | 54,000 | 4,500 | 12.0× | Breaches 50k (`partial`, `budget_rows_exceeded`) |
-| Busy (54,000 rows/h) | 30m (`30..60`) | 4 | 54,000 | 27,000 | 2.0× | Breaches 50k (`partial`, `budget_rows_exceeded`) |
-| Busy cross-hour | 10m (`55..65`) | 5 | 58,500 | 9,000 | 6.5× | Breaches 50k (`partial`, `budget_rows_exceeded`) |
+| Busy (54,000 rows/h) | 10m (`50..60`) | 4 | 54,000 | 9,000 | 6.0× | Directly measured: stops at 3 RGs / 49,152 rows (`partial`, `budget_rows_exceeded`) |
+| Busy (54,000 rows/h) | 5m (`55..60`) | 4 | 54,000 | 4,500 | 12.0× | Exceeds 50k full scan (truncation inferred from 54,000 > 50,000) |
+| Busy (54,000 rows/h) | 30m (`30..60`) | 4 | 54,000 | 27,000 | 2.0× | Exceeds 50k full scan (truncation inferred from 54,000 > 50,000) |
+| Busy cross-hour | 10m (`55..65`) | 5 | 58,500 | 9,000 | 6.5× | Exceeds 50k full scan (truncation inferred from 58,500 > 50,000) |
 
 Because `(session_key_hash, minute_start_ms)` distributes every minute across
 all row groups in an hour part, reading a 10-minute window decodes the entire
 hour (`6.0×` within an hour, `6.5×` across an hour boundary, `12.0×` for 5m).
-On the busy workload, enforcing the 50,000-row budget halts admission after 3
-row groups (`49,152` decoded rows, `8,190` matched), degrading every tick to
-`partial` with `budget_rows_exceeded` and suppressing all rule hits.
+On the measured busy synthetic 10-minute workload, enforcing the 50,000-row
+budget halts admission after 3 row groups (`49,152` decoded rows, `8,190`
+matched), degrading the scan to `partial` with `budget_rows_exceeded` and
+suppressing all rule hits.
 
 ### Phase 1 offline integration and replay evidence (`TB-14`)
 

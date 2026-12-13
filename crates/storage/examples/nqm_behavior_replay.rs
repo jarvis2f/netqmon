@@ -85,17 +85,19 @@ struct EvaluationReport {
     rule_counts: BTreeMap<BehaviorRuleId, RuleOutcomeCounts>,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Eq, PartialEq, Serialize)]
 struct SensitivityRuleDelta {
     gained_hits: usize,
     lost_hits: usize,
     hit_delta: i64,
+    unavailable_comparisons: usize,
 }
 
 #[derive(Debug, Serialize)]
 struct SensitivityVariantReport {
     rule_version: String,
     completeness: BehaviorCompleteness,
+    comparison_available: bool,
     records_emitted: usize,
     rule_counts: BTreeMap<BehaviorRuleId, RuleOutcomeCounts>,
     deltas_vs_baseline: BTreeMap<BehaviorRuleId, SensitivityRuleDelta>,
@@ -123,26 +125,56 @@ struct ReplaySummaryReport {
     read_stats: ReadStatsReport,
 }
 
+fn checked_add_flag(lhs: u64, rhs: u64, overflow: &mut bool) -> u64 {
+    if let Some(sum) = lhs.checked_add(rhs) {
+        sum
+    } else {
+        *overflow = true;
+        lhs.saturating_add(rhs)
+    }
+}
+
 fn build_ledger_report(ledger: &BehaviorLedgerSummary) -> LedgerReport {
     let mut by_scope: BTreeMap<BehaviorScope, LedgerScopeTotals> = BTreeMap::new();
     let mut total_upload_bytes = 0_u64;
     let mut total_download_bytes = 0_u64;
     let mut total_unknown_bytes = 0_u64;
+    let mut counter_overflow = ledger.counter_overflow;
 
     for (key, totals) in &ledger.totals {
-        total_upload_bytes = total_upload_bytes.saturating_add(totals.upload_bytes);
-        total_download_bytes = total_download_bytes.saturating_add(totals.download_bytes);
-        total_unknown_bytes = total_unknown_bytes.saturating_add(totals.unknown_bytes);
+        total_upload_bytes = checked_add_flag(
+            total_upload_bytes,
+            totals.upload_bytes,
+            &mut counter_overflow,
+        );
+        total_download_bytes = checked_add_flag(
+            total_download_bytes,
+            totals.download_bytes,
+            &mut counter_overflow,
+        );
+        total_unknown_bytes = checked_add_flag(
+            total_unknown_bytes,
+            totals.unknown_bytes,
+            &mut counter_overflow,
+        );
 
         let scope_entry = by_scope.entry(key.scope).or_default();
         scope_entry.cells += 1;
-        scope_entry.upload_bytes = scope_entry.upload_bytes.saturating_add(totals.upload_bytes);
-        scope_entry.download_bytes = scope_entry
-            .download_bytes
-            .saturating_add(totals.download_bytes);
-        scope_entry.unknown_bytes = scope_entry
-            .unknown_bytes
-            .saturating_add(totals.unknown_bytes);
+        scope_entry.upload_bytes = checked_add_flag(
+            scope_entry.upload_bytes,
+            totals.upload_bytes,
+            &mut counter_overflow,
+        );
+        scope_entry.download_bytes = checked_add_flag(
+            scope_entry.download_bytes,
+            totals.download_bytes,
+            &mut counter_overflow,
+        );
+        scope_entry.unknown_bytes = checked_add_flag(
+            scope_entry.unknown_bytes,
+            totals.unknown_bytes,
+            &mut counter_overflow,
+        );
     }
 
     LedgerReport {
@@ -150,7 +182,7 @@ fn build_ledger_report(ledger: &BehaviorLedgerSummary) -> LedgerReport {
         total_upload_bytes,
         total_download_bytes,
         total_unknown_bytes,
-        counter_overflow: ledger.counter_overflow,
+        counter_overflow,
         by_scope,
     }
 }
@@ -229,44 +261,65 @@ fn hit_map(records: &[BehaviorJsonlRecord]) -> BTreeMap<(BehaviorGroupKey, Behav
 }
 
 fn build_sensitivity_report(
-    baseline_records: &[BehaviorJsonlRecord],
+    baseline: &BehaviorEvaluationOutput,
     matrix: &[SensitivityEvaluation],
 ) -> Vec<SensitivityVariantReport> {
-    let base_hits = hit_map(baseline_records);
+    let base_complete = baseline.coverage.completeness == BehaviorCompleteness::Complete;
+    let base_hits = hit_map(&baseline.records);
     matrix
         .iter()
         .map(|variant| {
+            let variant_complete =
+                variant.output.coverage.completeness == BehaviorCompleteness::Complete;
+            let comparison_available = base_complete && variant_complete;
             let variant_hits = hit_map(&variant.output.records);
             let mut deltas: BTreeMap<BehaviorRuleId, SensitivityRuleDelta> = ALL_RULES
                 .into_iter()
                 .map(|rule| (rule, SensitivityRuleDelta::default()))
                 .collect();
 
-            for (&(group, rule), &var_hit) in &variant_hits {
-                let base_hit = base_hits.get(&(group, rule)).copied().unwrap_or(false);
-                if let Some(delta) = deltas.get_mut(&rule) {
-                    if var_hit && !base_hit {
-                        delta.gained_hits += 1;
-                        delta.hit_delta += 1;
-                    } else if !var_hit && base_hit {
-                        delta.lost_hits += 1;
-                        delta.hit_delta -= 1;
+            if comparison_available {
+                for (&(group, rule), &var_hit) in &variant_hits {
+                    if let Some(delta) = deltas.get_mut(&rule) {
+                        if let Some(&base_hit) = base_hits.get(&(group, rule)) {
+                            if var_hit && !base_hit {
+                                delta.gained_hits += 1;
+                                delta.hit_delta += 1;
+                            } else if !var_hit && base_hit {
+                                delta.lost_hits += 1;
+                                delta.hit_delta -= 1;
+                            }
+                        } else {
+                            delta.unavailable_comparisons += 1;
+                        }
                     }
                 }
-            }
-            for (&(group, rule), &base_hit) in &base_hits {
-                if base_hit
-                    && !variant_hits.contains_key(&(group, rule))
-                    && let Some(delta) = deltas.get_mut(&rule)
-                {
-                    delta.lost_hits += 1;
-                    delta.hit_delta -= 1;
+                for &(group, rule) in base_hits.keys() {
+                    if !variant_hits.contains_key(&(group, rule))
+                        && let Some(delta) = deltas.get_mut(&rule)
+                    {
+                        delta.unavailable_comparisons += 1;
+                    }
+                }
+            } else {
+                for &(_, rule) in base_hits.keys() {
+                    if let Some(delta) = deltas.get_mut(&rule) {
+                        delta.unavailable_comparisons += 1;
+                    }
+                }
+                for &(group, rule) in variant_hits.keys() {
+                    if !base_hits.contains_key(&(group, rule))
+                        && let Some(delta) = deltas.get_mut(&rule)
+                    {
+                        delta.unavailable_comparisons += 1;
+                    }
                 }
             }
 
             SensitivityVariantReport {
                 rule_version: variant.rule_version.clone(),
                 completeness: variant.output.coverage.completeness,
+                comparison_available,
                 records_emitted: variant.output.records.len(),
                 rule_counts: summarize_rule_counts(&variant.output.records),
                 deltas_vs_baseline: deltas,
@@ -373,7 +426,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .first()
                     .map(|first| first.output.clone())
                     .ok_or("sensitivity matrix produced no baseline")?;
-                let report = build_sensitivity_report(&baseline.records, &matrix);
+                let report = build_sensitivity_report(&baseline, &matrix);
                 (baseline, Some(report))
             } else {
                 let baseline = evaluate_behavior(
@@ -419,4 +472,118 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use netqmon_storage::behavior::rules::{
+        BehaviorLedgerKey, BehaviorLedgerTotals, complete_coverage,
+    };
+    use netqmon_storage::behavior::{
+        BehaviorFeatureSummary, BehaviorReasonCode, BehaviorRuleHit, DeviceGroupKey,
+    };
+
+    use super::*;
+
+    #[test]
+    fn ledger_report_propagates_cross_device_aggregate_overflow() {
+        let mut ledger = BehaviorLedgerSummary::default();
+        ledger.totals.insert(
+            BehaviorLedgerKey {
+                gateway_id: GatewayId(1),
+                device_id: DeviceId(1),
+                scope: BehaviorScope::Internet,
+                window_minute_ms: 0,
+            },
+            BehaviorLedgerTotals {
+                upload_bytes: u64::MAX,
+                download_bytes: 0,
+                unknown_bytes: 0,
+            },
+        );
+        ledger.totals.insert(
+            BehaviorLedgerKey {
+                gateway_id: GatewayId(1),
+                device_id: DeviceId(2),
+                scope: BehaviorScope::Internet,
+                window_minute_ms: 0,
+            },
+            BehaviorLedgerTotals {
+                upload_bytes: 1,
+                download_bytes: 0,
+                unknown_bytes: 0,
+            },
+        );
+        assert!(!ledger.counter_overflow);
+
+        let report = build_ledger_report(&ledger);
+        assert!(report.counter_overflow);
+        assert_eq!(report.total_upload_bytes, u64::MAX);
+        assert_eq!(
+            report.by_scope[&BehaviorScope::Internet].upload_bytes,
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn sensitivity_report_marks_budget_truncated_variant_unavailable_instead_of_lost_hits() {
+        let window = BehaviorWindow::new(0, 600_000).unwrap();
+        let complete = complete_coverage(window);
+        let group = BehaviorGroupKey::Device(DeviceGroupKey {
+            gateway_id: GatewayId(1),
+            device_id: DeviceId(10),
+            scope: BehaviorScope::Internet,
+        });
+        let baseline = BehaviorEvaluationOutput {
+            window,
+            coverage: complete.clone(),
+            records: vec![BehaviorJsonlRecord {
+                window,
+                group,
+                coverage: complete,
+                features: BehaviorFeatureSummary::default(),
+                rules: BTreeMap::from([(
+                    BehaviorRuleId::SustainedUpload,
+                    BehaviorRuleHit {
+                        rule_version: "tb-v1".to_owned(),
+                        hit: true,
+                    },
+                )]),
+            }],
+            rows_examined: 1,
+            groups_tracked: 1,
+            peer_entries_tracked: 1,
+            estimated_memory_bytes: 512,
+        };
+
+        let mut partial_cov = complete_coverage(window);
+        partial_cov.completeness = BehaviorCompleteness::Partial;
+        partial_cov.scan_partial = true;
+        partial_cov.reason_codes = BTreeSet::from([BehaviorReasonCode::BudgetMemoryExceeded]);
+        let truncated_variant = SensitivityEvaluation {
+            rule_version: "tb-v1-truncated".to_owned(),
+            config: BehaviorRuleConfig::default(),
+            output: BehaviorEvaluationOutput {
+                window,
+                coverage: partial_cov,
+                records: Vec::new(),
+                rows_examined: 1,
+                groups_tracked: 1,
+                peer_entries_tracked: 1,
+                estimated_memory_bytes: 512,
+            },
+        };
+
+        let report = build_sensitivity_report(&baseline, &[truncated_variant]);
+        assert_eq!(report.len(), 1);
+        assert!(!report[0].comparison_available);
+        assert_eq!(report[0].completeness, BehaviorCompleteness::Partial);
+        let sustained = &report[0].deltas_vs_baseline[&BehaviorRuleId::SustainedUpload];
+        assert_eq!(sustained.gained_hits, 0);
+        assert_eq!(sustained.lost_hits, 0);
+        assert_eq!(sustained.hit_delta, 0);
+        assert_eq!(sustained.unavailable_comparisons, 1);
+    }
 }
