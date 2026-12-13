@@ -222,6 +222,122 @@ export interface ClientAssociationsPayload {
   };
 }
 
+export type BehaviorAvailabilityState =
+  "disabled" | "unsupported_backend" | "not_ready" | "ready";
+
+export type BehaviorScope =
+  "internet" | "internal" | "tunnel" | "unknown" | "unspecified";
+
+export type BehaviorRuleId =
+  "multi_peer_upload" | "sustained_upload" | "sustained_download";
+
+export type BehaviorLifecycleState =
+  "observing" | "active" | "resolved" | "stale";
+
+export type BehaviorCompleteness =
+  "complete" | "partial" | "stale" | "unavailable";
+
+export type BehaviorReasonCode =
+  | "invalid_window"
+  | "unaligned_window"
+  | "parse_session_id_failed"
+  | "missing_dictionary_entry"
+  | "dropped_contributions"
+  | "detail_loss_overlap"
+  | "retention_clipped"
+  | "history_unconfirmed"
+  | "scan_partial"
+  | "budget_rows_exceeded"
+  | "budget_memory_exceeded"
+  | "budget_time_exceeded"
+  | "budget_candidates_exceeded"
+  | "budget_groups_exceeded"
+  | "budget_peers_exceeded"
+  | "counter_overflow"
+  | "snapshot_inconsistent"
+  | "unsupported_backend"
+  | "not_ready"
+  | "cancelled"
+  | (string & {});
+
+export interface BehaviorWindowBounds {
+  from_ms: number;
+  to_ms: number;
+}
+
+export interface BehaviorCoverage {
+  basis: "contribution_minute" | (string & {});
+  requested: BehaviorWindowBounds | null;
+  effective: BehaviorWindowBounds | null;
+  retained_from: number | null;
+  retention_clipped: boolean;
+  confirmed_from: number | null;
+  history_unconfirmed: boolean;
+  complete: boolean;
+  scan_partial: boolean;
+  detail_loss: ClientDetailLoss;
+  completeness: BehaviorCompleteness;
+  reason_codes: BehaviorReasonCode[];
+}
+
+export interface BehaviorDeviceGroupKey {
+  kind: "device";
+  gateway_id: number;
+  device_id: number;
+  scope: BehaviorScope;
+}
+
+export interface BehaviorPortGroupKey {
+  kind: "port";
+  gateway_id: number;
+  device_id: number;
+  client_ip: string;
+  protocol: number;
+  client_port: number;
+  scope: BehaviorScope;
+}
+
+export type BehaviorGroupKey = BehaviorDeviceGroupKey | BehaviorPortGroupKey;
+
+export interface BehaviorFeatureSummary {
+  upload_bytes: number;
+  download_bytes: number;
+  active_upload_minutes: number;
+  active_download_minutes: number;
+  distinct_remote_ips: number;
+  distinct_remote_ports: number;
+  unique_sessions: number;
+  bidirectional_peers: number;
+  top10_peer_upload_bytes: number;
+  unknown_bytes: number;
+}
+
+export interface BehaviorItem {
+  behavior_id: BehaviorRuleId | (string & {});
+  state: BehaviorLifecycleState;
+  rule_version: string;
+  stable_group_id: string;
+  group: BehaviorGroupKey;
+  window: BehaviorWindowBounds;
+  consecutive_hits: number;
+  consecutive_misses: number;
+  active_since_window_end_ms: number | null;
+  last_evaluated_window_end_ms: number;
+  evidence: BehaviorFeatureSummary | null;
+  coverage: BehaviorCoverage;
+}
+
+export interface ClientBehaviorsPayload {
+  contract: "client-behaviors-v1";
+  availability_state: BehaviorAvailabilityState;
+  scope: BehaviorScope;
+  window: BehaviorWindowBounds | null;
+  computed_at_ms: number | null;
+  coverage: BehaviorCoverage;
+  truncated: boolean;
+  items: BehaviorItem[];
+}
+
 export interface GeoSummary {
   enabled: boolean;
   top_countries: Array<{

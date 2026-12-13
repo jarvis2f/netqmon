@@ -1331,7 +1331,94 @@ function handleInternal(request, response, pathname, params, state) {
           truncated,
         ),
       );
-    else
+    else if (relation === "behaviors") {
+      if (Array.from(params.keys()).length > 0) {
+        json(response, 400, {
+          schema_version: 1,
+          error: {
+            code: "invalid_query",
+            message: "unknown query parameters are not allowed",
+          },
+        });
+      } else {
+        const windowTo = Math.floor(now / 60_000) * 60_000;
+        const windowFrom = windowTo - 600_000;
+        const windowBounds = { from_ms: windowFrom, to_ms: windowTo };
+        const completeCoverage = {
+          basis: "contribution_minute",
+          requested: windowBounds,
+          effective: windowBounds,
+          retained_from: windowFrom - 86_400_000,
+          retention_clipped: false,
+          confirmed_from: windowFrom - 86_400_000,
+          history_unconfirmed: false,
+          complete: true,
+          scan_partial: false,
+          detail_loss: {
+            known: true,
+            rows: 0,
+            bytes: 0,
+            first_ms: null,
+            last_ms: null,
+            since_ms: windowFrom - 86_400_000,
+            overlaps_window: false,
+          },
+          completeness: "complete",
+          reason_codes: [],
+        };
+        json(
+          response,
+          200,
+          envelope({
+            contract: "client-behaviors-v1",
+            availability_state: "ready",
+            scope: "internet",
+            window: windowBounds,
+            computed_at_ms: windowTo + 5_000,
+            coverage: completeCoverage,
+            truncated: false,
+            items:
+              client.id === 101
+                ? [
+                    {
+                      behavior_id: "multi_peer_upload",
+                      state: "active",
+                      rule_version: "tb-v1",
+                      stable_group_id: "port:192.0.2.10:6:51413",
+                      group: {
+                        kind: "port",
+                        gateway_id: 1,
+                        device_id: client.id,
+                        client_ip: "192.0.2.10",
+                        protocol: 6,
+                        client_port: 51413,
+                        scope: "internet",
+                      },
+                      window: windowBounds,
+                      consecutive_hits: 2,
+                      consecutive_misses: 0,
+                      active_since_window_end_ms: windowTo - 60_000,
+                      last_evaluated_window_end_ms: windowTo,
+                      evidence: {
+                        upload_bytes: 94_371_840,
+                        download_bytes: 12_582_912,
+                        active_upload_minutes: 8,
+                        active_download_minutes: 4,
+                        distinct_remote_ips: 612,
+                        distinct_remote_ports: 540,
+                        unique_sessions: 780,
+                        bidirectional_peers: 84,
+                        top10_peer_upload_bytes: 18_874_368,
+                        unknown_bytes: 73_400_320,
+                      },
+                      coverage: completeCoverage,
+                    },
+                  ]
+                : [],
+          }),
+        );
+      }
+    } else
       json(response, 404, {
         schema_version: 1,
         error: { message: "not found" },

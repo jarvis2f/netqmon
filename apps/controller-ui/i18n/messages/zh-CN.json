@@ -600,7 +600,8 @@
         "domains": "域名",
         "destinations": "目标",
         "flows": "连接流",
-        "ports": "端口"
+        "ports": "端口",
+        "behaviors": "行为"
       },
       "empty": {
         "noApps": "无应用",
@@ -642,6 +643,124 @@
       "basis": {
         "rollup_window": "汇总窗口",
         "session_lifetime": "会话生命周期"
+      },
+      "behaviors": {
+        "title": "最近完成的 10 分钟 Internet 行为分析",
+        "subtitle": "基于最近已完成 10 分钟窗口内已入账 Internet 流量的中性行为模式观测。",
+        "computedAt": "更新于 {time}",
+        "scopeNotice": {
+          "title": "行为分析当前仅覆盖 Internet 范围",
+          "description": "当前顶部所选的“{selectedScope}”范围不适用于行为分析，本页继续展示最近完成的 10 分钟 Internet 行为分析，不会按其他范围重新查询。"
+        },
+        "availability": {
+          "disabledTitle": "行为分析未启用",
+          "disabledDesc": "采集器配置中当前关闭了后台 10 分钟行为评估功能。",
+          "unsupportedTitle": "当前存储后端不支持行为分析",
+          "unsupportedDesc": "基于分钟贡献账本的行为分析目前仅支持本地存储后端。",
+          "notReadyTitle": "正在等待启动后攒满 10 分钟完整 Internet 观测",
+          "notReadyDesc": "采集器启动后需先累计满一个完整的 10 分钟 Internet 窗口，之后才会输出行为评估结果。"
+        },
+        "empty": {
+          "completeTitle": "最近完成的 10 分钟 Internet 窗口内未观测到持续传输或多节点行为",
+          "completeDesc": "该窗口已完成完整评估，未命中多节点上传、持续上传或持续下载模式。",
+          "incompleteTitle": "最近 10 分钟 Internet 窗口的行为评估不完整",
+          "incompleteDesc": "由于当前窗口覆盖状态为部分、过期或不可用，空列表不能代表不存在相关行为。"
+        },
+        "truncated": {
+          "title": "行为条目已截断",
+          "description": "该客户端的行为条目数已达到单客户端返回上限，可能还有更多被观测分组未展示。"
+        },
+        "completeness": {
+          "complete": "完整",
+          "partial": "部分",
+          "stale": "已过期",
+          "unavailable": "不可用"
+        },
+        "coverage": {
+          "heading": {
+            "complete": "窗口覆盖状态",
+            "partial": "窗口覆盖不完整",
+            "stale": "行为评估已过期",
+            "unavailable": "窗口覆盖不可用"
+          },
+          "scanPartial": "后台评估触及扫描或候选预算上限，观测结果可能不完整。"
+        },
+        "reasons": {
+          "invalid_window": "窗口边界无效",
+          "unaligned_window": "窗口未对齐整分钟",
+          "parse_session_id_failed": "会话标识解析失败",
+          "missing_dictionary_entry": "字典引用缺失",
+          "dropped_contributions": "存在被丢弃的贡献行",
+          "detail_loss_overlap": "明细缺失与窗口重叠",
+          "retention_clipped": "受数据保留边界截断",
+          "history_unconfirmed": "历史完整性尚未确认",
+          "scan_partial": "部分扫描",
+          "budget_rows_exceeded": "达到行读取预算上限",
+          "budget_memory_exceeded": "达到内存预算上限",
+          "budget_time_exceeded": "达到耗时预算上限",
+          "budget_candidates_exceeded": "达到候选轮转上限",
+          "budget_groups_exceeded": "达到分组追踪上限",
+          "budget_peers_exceeded": "达到对端追踪上限",
+          "counter_overflow": "触发计数器溢出保护",
+          "snapshot_inconsistent": "快照一致性校验失败",
+          "unsupported_backend": "不支持当前存储后端",
+          "not_ready": "正在累计 10 分钟窗口",
+          "cancelled": "评估已取消"
+        },
+        "rules": {
+          "multi_peer_upload": {
+            "name": "多节点上传",
+            "summary": "观测到单一客户端端口在窗口内向大量不同远端 IP 持续上传流量。"
+          },
+          "sustained_upload": {
+            "name": "持续上传",
+            "summary": "观测到设备在 10 分钟窗口的多数分钟内持续产生较高 Internet 上传流量。"
+          },
+          "sustained_download": {
+            "name": "持续下载",
+            "summary": "观测到设备在 10 分钟窗口的多数分钟内持续产生较高 Internet 下载流量。"
+          }
+        },
+        "states": {
+          "active": "活跃",
+          "observing": "观察中",
+          "resolved": "已结束",
+          "stale": "已过期"
+        },
+        "group": {
+          "device": "设备级",
+          "port": "客户端端口"
+        },
+        "lifecycle": {
+          "consecutiveHits": "连续命中 {count} 次",
+          "consecutiveMisses": "连续未命中 {count} 次",
+          "activeSince": "自 {time} 起活跃"
+        },
+        "metrics": {
+          "upload": "上传",
+          "download": "下载",
+          "shareOfTraffic": "占窗口流量 {share}",
+          "distinctRemoteIps": "不同远端 IP",
+          "distinctRemotePorts": "{count} 个远端端口",
+          "directedSessions": "有向会话数",
+          "bidirectionalPeers": "{count} 个双向对端",
+          "activeUploadMinutes": "活跃上传分钟",
+          "minutesRatio": "{active} / {total} 分钟",
+          "activeDownloadMinutesShort": "活跃下载：{active} / {total} 分钟",
+          "top10PeerUploadShare": "Top-10 对端上传占比",
+          "unknownBytesShare": "未归属流量占比",
+          "bidirectionalShare": "双向对端占比"
+        },
+        "evidenceUnavailable": "最近一次评估窗口未记录特征明细快照。",
+        "drilldownLabel": "窗口内相关流量",
+        "drilldownHint": "打开该客户端在同一 10 分钟窗口内的 Internet 连接流（并非精确客户端端口子集）。",
+        "methodology": {
+          "title": "观测口径与解释说明",
+          "notClassification": "行为观测仅描述流量通信模式，不代表应用、PCDN 或恶意软件识别结论。",
+          "overlappingTraffic": "不同行为卡片覆盖的流量可能存在重叠，请勿将不同卡片的字节数直接加总。",
+          "directedSessions": "会话数为有向会话计数（单条双向连接最多计为 2 个有向会话）。",
+          "notCompleteMap": "观测到的远端对端仅反映已入账流量，不构成完整网络地图。"
+        }
       }
     }
   },

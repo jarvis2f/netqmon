@@ -600,7 +600,8 @@
         "domains": "Domains",
         "destinations": "Destinations",
         "flows": "Flows",
-        "ports": "Ports"
+        "ports": "Ports",
+        "behaviors": "Behaviors"
       },
       "empty": {
         "noApps": "No applications",
@@ -642,6 +643,124 @@
       "basis": {
         "rollup_window": "Rollup window",
         "session_lifetime": "Session lifetime"
+      },
+      "behaviors": {
+        "title": "Latest completed 10-minute Internet behavior analysis",
+        "subtitle": "Neutral traffic-pattern observations from accounted Internet traffic in the latest completed 10-minute window.",
+        "computedAt": "Updated {time}",
+        "scopeNotice": {
+          "title": "Behavior analysis currently covers Internet scope only",
+          "description": "The selected {selectedScope} scope does not apply here. Showing the latest completed 10-minute Internet behavior analysis without re-querying."
+        },
+        "availability": {
+          "disabledTitle": "Behavior analysis is disabled",
+          "disabledDesc": "Background 10-minute behavior evaluation is turned off in collector configuration.",
+          "unsupportedTitle": "Behavior analysis is not supported on this storage backend",
+          "unsupportedDesc": "Contribution-minute behavior analysis is currently supported only on the local storage backend.",
+          "notReadyTitle": "Waiting for 10 complete minutes of Internet observations after startup",
+          "notReadyDesc": "Behavior evaluation starts once the collector has recorded a full 10-minute completed Internet window after startup."
+        },
+        "empty": {
+          "completeTitle": "No sustained or multi-peer behaviors observed in the latest completed 10-minute Internet window",
+          "completeDesc": "The window was completely evaluated and no multi-peer upload, sustained upload, or sustained download patterns matched.",
+          "incompleteTitle": "Behavior evaluation is incomplete for the latest 10-minute Internet window",
+          "incompleteDesc": "Coverage for this window is partial, stale, or unavailable, so an empty list does not confirm the absence of behavior."
+        },
+        "truncated": {
+          "title": "Behavior list truncated",
+          "description": "This client reached the per-client behavior response limit; additional observed behavior groups may not be shown."
+        },
+        "completeness": {
+          "complete": "Complete",
+          "partial": "Partial",
+          "stale": "Stale",
+          "unavailable": "Unavailable"
+        },
+        "coverage": {
+          "heading": {
+            "complete": "Window coverage",
+            "partial": "Partial window coverage",
+            "stale": "Stale behavior evaluation",
+            "unavailable": "Window coverage unavailable"
+          },
+          "scanPartial": "The background evaluation hit a scan or candidate budget limit; observations may be incomplete."
+        },
+        "reasons": {
+          "invalid_window": "Invalid window bounds",
+          "unaligned_window": "Window not aligned to whole minutes",
+          "parse_session_id_failed": "Session identity decode error",
+          "missing_dictionary_entry": "Missing dictionary reference",
+          "dropped_contributions": "Dropped contribution rows",
+          "detail_loss_overlap": "Detail loss overlaps window",
+          "retention_clipped": "Clipped by retention boundary",
+          "history_unconfirmed": "History completeness unconfirmed",
+          "scan_partial": "Partial scan",
+          "budget_rows_exceeded": "Row read budget reached",
+          "budget_memory_exceeded": "Memory budget reached",
+          "budget_time_exceeded": "Evaluation time budget reached",
+          "budget_candidates_exceeded": "Candidate rotation cap reached",
+          "budget_groups_exceeded": "Group tracking cap reached",
+          "budget_peers_exceeded": "Peer tracking cap reached",
+          "counter_overflow": "Counter overflow guard triggered",
+          "snapshot_inconsistent": "Snapshot consistency check failed",
+          "unsupported_backend": "Unsupported storage backend",
+          "not_ready": "Warming up 10-minute window",
+          "cancelled": "Evaluation cancelled"
+        },
+        "rules": {
+          "multi_peer_upload": {
+            "name": "Multi-Peer Upload",
+            "summary": "Observed upload-heavy traffic from one client port distributed across many distinct remote IPs."
+          },
+          "sustained_upload": {
+            "name": "Sustained Upload",
+            "summary": "Observed sustained Internet upload volume across most minutes of the 10-minute window."
+          },
+          "sustained_download": {
+            "name": "Sustained Download",
+            "summary": "Observed sustained Internet download volume across most minutes of the 10-minute window."
+          }
+        },
+        "states": {
+          "active": "Active",
+          "observing": "Observing",
+          "resolved": "Resolved",
+          "stale": "Stale"
+        },
+        "group": {
+          "device": "Device scope",
+          "port": "Client port"
+        },
+        "lifecycle": {
+          "consecutiveHits": "{count} consecutive hits",
+          "consecutiveMisses": "{count} consecutive misses",
+          "activeSince": "Active since {time}"
+        },
+        "metrics": {
+          "upload": "Upload",
+          "download": "Download",
+          "shareOfTraffic": "{share} of window traffic",
+          "distinctRemoteIps": "Distinct Remote IPs",
+          "distinctRemotePorts": "{count} remote ports",
+          "directedSessions": "Directed Sessions",
+          "bidirectionalPeers": "{count} bidirectional peers",
+          "activeUploadMinutes": "Active Upload Minutes",
+          "minutesRatio": "{active} / {total} min",
+          "activeDownloadMinutesShort": "Download active: {active} / {total} min",
+          "top10PeerUploadShare": "Top-10 Peer Upload Share",
+          "unknownBytesShare": "Unknown Bytes Share",
+          "bidirectionalShare": "Bidirectional Peer Share"
+        },
+        "evidenceUnavailable": "No feature measurement snapshot was recorded for the latest evaluated window.",
+        "drilldownLabel": "Related traffic in window",
+        "drilldownHint": "Opens this client's Internet flows for the same 10-minute window (not an exact client-port subset).",
+        "methodology": {
+          "title": "Observation scope & interpretation notes",
+          "notClassification": "Behavior observation describes traffic patterns only and is not application, PCDN, or malware identification.",
+          "overlappingTraffic": "Different behavior cards may cover overlapping traffic; do not sum bytes across cards.",
+          "directedSessions": "Session counts reflect directed unique sessions (a bidirectional connection may count up to 2).",
+          "notCompleteMap": "Observed remote peers reflect accounted traffic only and are not a complete network map."
+        }
       }
     }
   },

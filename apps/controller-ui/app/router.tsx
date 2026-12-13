@@ -46,6 +46,7 @@ const CLIENT_DETAIL_TABS = new Set([
   "destinations",
   "ports",
   "flows",
+  "behaviors",
 ]);
 const APPLICATION_DETAIL_TABS = new Set([
   "overview",
@@ -218,6 +219,7 @@ function ClientDetailRoute() {
           | "destinations"
           | "ports"
           | "flows"
+          | "behaviors"
       }
     />
   );

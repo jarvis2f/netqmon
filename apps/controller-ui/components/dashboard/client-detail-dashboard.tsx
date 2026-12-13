@@ -17,6 +17,7 @@ import {
 import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
 import { EditClientDialog } from "@/components/dashboard/edit-client-dialog";
+import { ClientBehaviorsPanel } from "@/components/dashboard/client-behaviors-panel";
 import {
   AnimatedToastStack,
   useAnimatedToastStack,
@@ -60,6 +61,7 @@ import type {
   AssociationBucket,
   ClientAssociationGroup,
   ClientAssociationsPayload,
+  ClientBehaviorsPayload,
   ClientCoverage,
   ClientSummary,
   RollupCoverage,
@@ -70,7 +72,13 @@ import type {
 } from "@/lib/network-types";
 
 type Tab =
-  "overview" | "applications" | "domains" | "destinations" | "ports" | "flows";
+  | "overview"
+  | "applications"
+  | "domains"
+  | "destinations"
+  | "ports"
+  | "flows"
+  | "behaviors";
 interface Address {
   ip: string;
   ip_version: number;
@@ -191,9 +199,18 @@ export function ClientDetailDashboard({
   const [flowsError, setFlowsError] = useState<string | null>(null);
   const [flowsRequestKey, setFlowsRequestKey] = useState<string | null>(null);
   const [flowsFailedKey, setFlowsFailedKey] = useState<string | null>(null);
+  const [behaviors, setBehaviors] =
+    useState<CachedTabData<ClientBehaviorsPayload> | null>(null);
+  const [behaviorsLoading, setBehaviorsLoading] = useState(false);
+  const [behaviorsError, setBehaviorsError] = useState<string | null>(null);
+  const [behaviorsFailedKey, setBehaviorsFailedKey] = useState<string | null>(
+    null,
+  );
+  const [behaviorsCacheKey, setBehaviorsCacheKey] = useState("");
   const [cacheQueryKey, setCacheQueryKey] = useState("");
   const associationsRequest = useRef<AbortController | null>(null);
   const flowsRequest = useRef<AbortController | null>(null);
+  const behaviorsRequest = useRef<AbortController | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [selectedFlow, setSelectedFlow] = useState<FlowSummary | null>(null);
   const [streamConnected, setStreamConnected] = useState(false);
@@ -215,6 +232,7 @@ export function ClientDetailDashboard({
     { id: "destinations", label: t("detail.tabs.destinations") },
     { id: "ports", label: t("detail.tabs.ports") },
     { id: "flows", label: t("detail.tabs.flows") },
+    { id: "behaviors", label: t("detail.tabs.behaviors") },
   ];
 
   useEffect(() => {
@@ -228,6 +246,7 @@ export function ClientDetailDashboard({
   }, []);
 
   const queryKey = `${clientId}:${scope}:${reloadKey}`;
+  const behaviorsQueryKey = `${clientId}:${reloadKey}`;
   const needsAssociations =
     initialTab === "applications" ||
     initialTab === "domains" ||
@@ -248,6 +267,16 @@ export function ClientDetailDashboard({
     setFlowsError(null);
     setFlowsRequestKey(null);
     setFlowsFailedKey(null);
+  }
+
+  // Behavior analysis is fixed to Internet scope, so only client or reload
+  // changes invalidate its cache (scope changes do NOT refetch).
+  if (behaviorsCacheKey !== behaviorsQueryKey) {
+    setBehaviorsCacheKey(behaviorsQueryKey);
+    setBehaviors(null);
+    setBehaviorsLoading(false);
+    setBehaviorsError(null);
+    setBehaviorsFailedKey(null);
   }
 
   useEffect(() => {
@@ -417,6 +446,75 @@ export function ClientDetailDashboard({
     initialTab,
     queryKey,
     scope,
+    t,
+  ]);
+
+  useEffect(() => {
+    if (initialTab !== "behaviors") return;
+    if (behaviors?.key === behaviorsQueryKey) return;
+    if (behaviorsFailedKey === behaviorsQueryKey) return;
+    behaviorsRequest.current?.abort();
+    const controller = new AbortController();
+    behaviorsRequest.current = controller;
+    async function load() {
+      setBehaviorsLoading(true);
+      setBehaviorsError(null);
+      try {
+        // Zero query parameters: backend enforces deny_unknown_fields (400 on any query param).
+        const response = await fetch(`/api/clients/${clientId}/behaviors`, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        let envelope: ApiEnvelope<ClientBehaviorsPayload> | null = null;
+        try {
+          envelope =
+            (await response.json()) as ApiEnvelope<ClientBehaviorsPayload>;
+        } catch {
+          envelope = null;
+        }
+        if (!response.ok) {
+          const rawError = (envelope as { error?: unknown } | null)?.error;
+          const message =
+            typeof rawError === "string" ? rawError : envelope?.error?.message;
+          throw new Error(
+            message ?? `Client behaviors request failed (${response.status})`,
+          );
+        }
+        if (!envelope?.data) {
+          throw new Error("Invalid client behaviors response");
+        }
+        setBehaviors({
+          key: behaviorsQueryKey,
+          data: envelope.data,
+          truncated:
+            envelope.truncated === true || envelope.data.truncated === true,
+        });
+        setBehaviorsFailedKey(null);
+      } catch (loadError) {
+        if (controller.signal.aborted) return;
+        setBehaviorsFailedKey(behaviorsQueryKey);
+        setBehaviorsError(
+          loadError instanceof Error ? loadError.message : t("unavailable"),
+        );
+      } finally {
+        if (!controller.signal.aborted) {
+          setBehaviorsLoading(false);
+        }
+      }
+    }
+    void load();
+    return () => {
+      controller.abort();
+      if (behaviorsRequest.current === controller) {
+        behaviorsRequest.current = null;
+      }
+    };
+  }, [
+    behaviors,
+    behaviorsFailedKey,
+    behaviorsQueryKey,
+    clientId,
+    initialTab,
     t,
   ]);
 
@@ -919,6 +1017,7 @@ export function ClientDetailDashboard({
 
   const associationsReady = associations?.key === queryKey;
   const flowsReady = flows?.key === queryKey;
+  const behaviorsReady = behaviors?.key === behaviorsQueryKey;
   const truncationNotice = (visible: boolean) =>
     visible ? (
       <div
@@ -947,8 +1046,26 @@ export function ClientDetailDashboard({
   );
   const retryAssociations = () => setAssociationsFailedKey(null);
   const retryFlows = () => setFlowsFailedKey(null);
+  const retryBehaviors = () => {
+    setBehaviorsError(null);
+    setBehaviorsFailedKey(null);
+  };
 
   const tabContent = () => {
+    if (initialTab === "behaviors") {
+      return (
+        <ClientBehaviorsPanel
+          clientId={clientId}
+          clientMac={client?.mac}
+          clientIp={detail?.addresses[0]?.ip ?? client?.ip ?? null}
+          selectedScope={scope}
+          payload={behaviorsReady && behaviors ? behaviors.data : null}
+          loading={behaviorsLoading || !behaviorsReady}
+          error={behaviorsError}
+          onRetry={retryBehaviors}
+        />
+      );
+    }
     if (initialTab === "flows") {
       const tabLoading = flowsLoading || !flowsReady;
       if (flowsError) return tabErrorState(flowsError, retryFlows);

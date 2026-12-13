@@ -98,12 +98,58 @@ const listVariantClasses: Record<TabVariant, string> = {
 
 export type TabsListProps = React.HTMLAttributes<HTMLDivElement>;
 
-export function TabsList({ children, className, ...props }: TabsListProps) {
+export function TabsList({
+  children,
+  className,
+  onKeyDown,
+  ...props
+}: TabsListProps) {
   const { variant } = useTabs();
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    onKeyDown?.(event);
+    if (event.defaultPrevented) return;
+    if (
+      event.key !== "ArrowRight" &&
+      event.key !== "ArrowLeft" &&
+      event.key !== "Home" &&
+      event.key !== "End"
+    ) {
+      return;
+    }
+
+    const tabs = Array.from(
+      event.currentTarget.querySelectorAll<HTMLButtonElement>(
+        '[role="tab"]:not(:disabled)',
+      ),
+    );
+    if (tabs.length === 0) return;
+
+    const currentIndex = tabs.indexOf(
+      document.activeElement as HTMLButtonElement,
+    );
+    if (currentIndex === -1) return;
+
+    let nextIndex = currentIndex;
+    if (event.key === "ArrowRight") {
+      nextIndex = (currentIndex + 1) % tabs.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (currentIndex - 1 + tabs.length) % tabs.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = tabs.length - 1;
+    }
+
+    event.preventDefault();
+    tabs[nextIndex]?.focus();
+  };
+
   return (
     <div
       role="tablist"
       data-slot="tabs-list"
+      onKeyDown={handleKeyDown}
       className={cn(listVariantClasses[variant], className)}
       {...props}
     >
@@ -166,7 +212,7 @@ export const TabsTrigger = React.forwardRef<
         data-slot="tabs-trigger"
         onClick={handleClick}
         className={cn(
-          "relative isolate inline-flex min-h-8 items-center px-3 pb-2 pt-1 text-xs font-medium transition-colors outline-none cursor-pointer",
+          "relative isolate inline-flex min-h-8 items-center px-3 pb-2 pt-1 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/60 cursor-pointer",
           isActive
             ? "text-foreground font-semibold"
             : "text-foreground-secondary hover:text-foreground",
@@ -206,7 +252,7 @@ export const TabsTrigger = React.forwardRef<
       whileTap={reduce || disabled ? undefined : { scale: 0.97 }}
       transition={SPRING_PRESS}
       className={cn(
-        "relative isolate inline-flex items-center justify-center whitespace-nowrap px-3 py-1.5 text-xs font-medium outline-none transition-colors cursor-pointer",
+        "relative isolate inline-flex items-center justify-center whitespace-nowrap px-3 py-1.5 text-xs font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring/60 transition-colors cursor-pointer",
         isActive
           ? "text-white font-medium"
           : "text-foreground-secondary hover:text-foreground hover:bg-surface-hover/60",
