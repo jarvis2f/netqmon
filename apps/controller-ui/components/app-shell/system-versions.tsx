@@ -13,6 +13,7 @@ export function SystemVersions() {
     gatewayStatus,
     releases,
     releaseCheckStatus,
+    storageWarning,
   } = useGatewayStatus();
 
   return (
@@ -96,6 +97,20 @@ export function SystemVersions() {
           </div>
         );
       })}
+      {storageWarning && (
+        <div
+          role="status"
+          data-testid="storage-warning"
+          className="flex flex-col gap-0.5 rounded-md border border-warning/30 bg-warning-soft/50 px-2 py-1.5"
+        >
+          <span className="text-[11px] font-medium leading-none text-foreground">
+            {t("storageWarning")}
+          </span>
+          <span className="text-[10px] leading-snug text-foreground-muted">
+            {storageWarning}
+          </span>
+        </div>
+      )}
     </dl>
   );
 }

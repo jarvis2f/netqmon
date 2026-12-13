@@ -479,11 +479,49 @@ async fn overview_status(State(state): State<CollectorState>) -> Response {
         }
         gateway
     });
+    let session_storage = state.traffic_queries.as_ref().map(|queries| {
+        queries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .backend
+            .session_storage_health()
+    });
+    let storage_warning = session_storage.as_ref().and_then(|health| {
+        if !health.detail_loss.known {
+            return Some(
+                "session detail completeness is unconfirmed; the durable marker is missing or unreadable"
+                    .to_owned(),
+            );
+        }
+        if health.detail_loss.rows > 0 {
+            return Some(format!(
+                "session detail loss: {} rows / {} bytes between {} and {}; completeness confirmed from {}",
+                health.detail_loss.rows,
+                health.detail_loss.bytes,
+                health.detail_loss.first_ms.unwrap_or_default(),
+                health.detail_loss.last_ms.unwrap_or_default(),
+                health.detail_loss.since_ms.unwrap_or_default(),
+            ));
+        }
+        if health.retained_unarchived > 0 {
+            return Some(format!(
+                "{} session rows are waiting for the cold archive",
+                health.retained_unarchived
+            ));
+        }
+        health.last_error.as_ref().map(|error| {
+            format!("session archive maintenance failed {error}")
+        })
+    });
     api_ok(json!({
         "gateway_status": gateway_status,
         "gateway": gateway,
         "controller_version": env!("CARGO_PKG_VERSION"),
         "topology": topology,
+        "storage": {
+            "session_archive": session_storage,
+            "warning": storage_warning,
+        },
     }))
 }
 
