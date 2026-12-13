@@ -329,5 +329,7 @@ pub struct BehaviorSnapshotReadStats {
     pub budget_hits: BTreeSet<BehaviorReasonCode>,
 }
 
+pub mod rules;
+
 #[cfg(test)]
 mod tests;
