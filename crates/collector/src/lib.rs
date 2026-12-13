@@ -902,6 +902,7 @@ impl CollectorState {
             gateway_id: record.id,
             agent_token_hash: record.agent_token_hash,
         });
+        let is_clickhouse = storage.clickhouse_storage().is_some();
         let query_storage = storage
             .query_reader()?
             .map(|reader| Arc::new(Mutex::new(reader)));
@@ -973,7 +974,11 @@ impl CollectorState {
             retention_lock: Arc::new(tokio::sync::Mutex::new(())),
             query_storage,
             traffic_queries: None,
-            behavior_cache: behavior::BehaviorCacheHandle::default(),
+            behavior_cache: if is_clickhouse {
+                behavior::BehaviorCacheHandle::unsupported()
+            } else {
+                behavior::BehaviorCacheHandle::default()
+            },
             query_classifier,
             query_geo,
             last_compaction_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),

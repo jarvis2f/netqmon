@@ -11,16 +11,18 @@ use netqmon_storage::behavior::{
     BehaviorReasonCode as Reason, BehaviorRuleId, BehaviorWindow,
 };
 use netqmon_storage::engine::{DeviceId, GatewayId};
+use serde::Serialize;
 
 use super::BehaviorConfig;
 use super::metrics::BehaviorMetricsSnapshot;
 use super::scheduler::{Abort, BehaviorTickEvaluation, BehaviorTickSink, WindowEvaluation};
 use super::state_machine::{BehaviorLifecycleState, History, Slot, SlotOutcome};
 
-const MAX_CLIENT_ITEMS: usize = 64;
+pub(crate) const MAX_CLIENT_ITEMS: usize = 64;
 type Device = (GatewayId, DeviceId);
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum AvailabilityState {
     #[default]
     Disabled,
@@ -130,16 +132,54 @@ pub(crate) struct BehaviorCacheHandle {
 }
 
 impl BehaviorCacheHandle {
-    pub(super) fn unsupported() -> Self {
+    pub(crate) fn unsupported() -> Self {
         Self {
             inactive: AvailabilityState::UnsupportedBackend,
             shared: None,
         }
     }
 
-    // The HTTP consumer lands separately. None selects all gateways without
-    // merging their histories. Always prioritize active groups before capping.
-    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_unsupported_backend(&self) -> bool {
+        self.shared.is_none() && self.inactive == AvailabilityState::UnsupportedBackend
+    }
+
+    pub(crate) fn is_disabled(&self) -> bool {
+        self.shared.is_none() && self.inactive == AvailabilityState::Disabled
+    }
+
+    /// Snapshot for a client that exists in SQLite control-plane metadata but
+    /// has not yet been assigned an engine `DeviceId` / `GatewayId`.
+    /// Preserves availability state and latest window coverage without
+    /// querying `DeviceId::UNIDENTIFIED`.
+    pub(crate) fn snapshot_for_untracked_client(&self) -> ClientBehaviorSnapshot {
+        let mut snapshot = ClientBehaviorSnapshot {
+            availability_state: self.inactive,
+            window: None,
+            coverage: None,
+            computed_at_ms: None,
+            items: Vec::new(),
+            truncated: false,
+        };
+        let Some(shared) = &self.shared else {
+            return snapshot;
+        };
+        let state = shared
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(latest) = &state.latest else {
+            return snapshot;
+        };
+        snapshot.window = Some(latest.window);
+        snapshot.coverage = Some((*latest.coverage).clone());
+        snapshot.computed_at_ms = Some(latest.computed_at_ms);
+        if state.ready {
+            snapshot.availability_state = AvailabilityState::Ready;
+        }
+        snapshot
+    }
+
+    // None selects all gateways without merging their histories. Always
+    // prioritize active groups before capping.
     pub(crate) fn snapshot_for_client(
         &self,
         gateway_id: Option<GatewayId>,
@@ -196,7 +236,7 @@ impl BehaviorCacheHandle {
     }
 }
 
-pub(super) struct BehaviorCache {
+pub(crate) struct BehaviorCache {
     shared: Arc<RwLock<State>>,
     limit: usize,
     tolerance: i64,

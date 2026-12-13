@@ -41,6 +41,8 @@ fn lane_for_path(path: &str) -> QueryLane {
         "/internal/overview" | "/internal/overview/status" | "/internal/settings/license" => {
             QueryLane::Status
         }
+        // `/internal/clients/{id}/behaviors` reads a bounded in-memory cache
+        // and intentionally stays on the Interactive lane, never Analysis.
         _ => QueryLane::Interactive,
     }
 }
@@ -474,5 +476,64 @@ mod tests {
         .expect("analysis lane permit must be released after worker panic")
         .unwrap();
         assert_eq!(recovered.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn client_behaviors_uses_interactive_lane_not_analysis() {
+        assert_eq!(
+            lane_for_path("/internal/clients/42/behaviors"),
+            QueryLane::Interactive
+        );
+        assert_ne!(
+            lane_for_path("/internal/clients/42/behaviors"),
+            QueryLane::Analysis
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_analysis_does_not_block_client_behaviors() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::clone(&entered);
+        let (resume, wait) = std::sync::mpsc::channel();
+        let wait = Arc::new(std::sync::Mutex::new(wait));
+        let router = wrap_with_parallelism(
+            Router::new()
+                .route(
+                    "/internal/insights",
+                    get(move || {
+                        let notify = Arc::clone(&notify);
+                        let wait = Arc::clone(&wait);
+                        async move {
+                            notify.notify_one();
+                            wait.lock()
+                                .unwrap()
+                                .recv_timeout(Duration::from_secs(2))
+                                .unwrap();
+                            StatusCode::OK
+                        }
+                    }),
+                )
+                .route(
+                    "/internal/clients/{id}/behaviors",
+                    get(|| async { StatusCode::OK }),
+                ),
+            2,
+        )
+        .with_state(CollectorState::new("test"));
+        let slow = tokio::spawn(router.clone().oneshot(request("/internal/insights")));
+        entered.notified().await;
+        let fast = tokio::time::timeout(
+            Duration::from_secs(1),
+            router.oneshot(request("/internal/clients/42/behaviors")),
+        )
+        .await;
+        resume.send(()).unwrap();
+        assert_eq!(slow.await.unwrap().unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            fast.expect("slow analysis must not block client behaviors")
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
     }
 }

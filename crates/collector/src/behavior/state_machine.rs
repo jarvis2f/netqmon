@@ -5,10 +5,12 @@ use std::sync::Arc;
 use netqmon_storage::behavior::{
     BehaviorCoverage, BehaviorFeatureSummary, BehaviorGroupKey, BehaviorReasonCode, BehaviorWindow,
 };
+use serde::Serialize;
 
 const K: usize = 6;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum BehaviorLifecycleState {
     #[default]
     Observing,

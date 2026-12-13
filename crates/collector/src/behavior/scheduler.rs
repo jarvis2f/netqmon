@@ -36,7 +36,7 @@ pub(crate) struct BehaviorTickEvaluation {
 
 /// One immutable rule configuration per generation. A replacement worker's
 /// sink must advance the generation before retiring the previous worker.
-pub(super) trait BehaviorTickSink: Send + Sync + 'static {
+pub(crate) trait BehaviorTickSink: Send + Sync + 'static {
     fn generation(&self) -> u64;
     fn publish(
         &self,
@@ -57,7 +57,7 @@ pub(super) struct Scheduler {
 }
 
 #[derive(Debug)]
-pub(super) enum Abort {
+pub(crate) enum Abort {
     Cancelled,
     Deadline,
 }

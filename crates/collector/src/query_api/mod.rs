@@ -55,6 +55,7 @@ pub(crate) fn effective_application_id<'a>(
     }
 }
 
+mod behaviors;
 mod execution;
 mod geo_accumulator;
 mod geo_cache;
@@ -72,6 +73,10 @@ pub(crate) fn router() -> Router<CollectorState> {
         .route("/internal/overview/status", get(overview_status))
         .route("/internal/traffic", get(traffic))
         .route("/internal/clients", get(clients))
+        .route(
+            "/internal/clients/{id}/behaviors",
+            get(behaviors::client_behaviors),
+        )
         .route(
             "/internal/clients/{id}/associations/v2",
             get(client_associations_v2),

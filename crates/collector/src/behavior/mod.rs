@@ -8,8 +8,8 @@
 //! A rule change starts a fresh worker generation with a new configuration.
 pub(crate) mod cache;
 mod cancel;
-mod metrics;
-mod scheduler;
+pub(crate) mod metrics;
+pub(crate) mod scheduler;
 pub(crate) mod state_machine;
 mod window;
 
