@@ -90,8 +90,8 @@ jobs:
           cargo metadata --locked --no-deps --format-version 1 >/dev/null
           python3 scripts/checks/contracts.py versions
 
-  rust:
-    name: Rust
+  rust-lint:
+    name: Rust Lint
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -112,59 +112,74 @@ jobs:
             exit 1
           fi
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-
-      - name: Install eBPF build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends --yes \
-            clang \
-            llvm \
-            autoconf automake libtool pkg-config \
-            ethtool iproute2 iperf3 jq netcat-openbsd nftables ripgrep \
-            libelf-dev \
-            linux-tools-common linux-tools-generic \
-            zlib1g-dev
-
-      - name: Restore pinned nDPI build
-        id: ndpi
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/netqmon-ndpi
-          key: ndpi-${{ hashFiles('scripts/build-ndpi.sh') }}
-
-      - name: Build pinned nDPI
-        if: steps.ndpi.outputs.cache-hit != 'true'
-        run: scripts/build-ndpi.sh "$HOME/.cache/netqmon-ndpi"
-
-      - name: Install pinned nDPI
-        run: |
-          sudo cp -a "$HOME/.cache/netqmon-ndpi/." /usr/local/
-          sudo ldconfig
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          # PR runs restore the default-branch cache; only main writes new ones.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Set up Rust CI environment
+        uses: ./.github/actions/rust-ci-setup
 
       - name: Check formatting
         run: cargo fmt --all --check
 
+      - name: Check Clippy
+        run: cargo clippy --workspace --all-targets --all-features
+
+  rust-unit:
+    name: Rust Unit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Rust CI environment
+        uses: ./.github/actions/rust-ci-setup
+        with:
+          # This job builds the dependency artifacts every other Rust job
+          # restores, so it owns the shared cache.
+          save_cache: 'true'
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Test workspace
+        # nextest runs the test binaries in parallel instead of serially, and
+        # covers every package's unit and integration tests under the
+        # workspace feature unification. The former per-package reruns (UI,
+        # realtime, storage, classifier IPC, protobuf) only repeated these
+        # tests. nextest already reports every failing area.
+        run: cargo nextest run --workspace
+
+      - name: Test workspace doctests
+        # nextest does not execute doctests, so keep cargo test for them.
+        run: cargo test --workspace --doc
+
+      - name: Check and test Collector without the local traffic backend
+        run: |
+          cargo check --locked -p netqmon-collector --no-default-features
+          cargo nextest run --locked -p netqmon-collector --no-default-features --lib
+
+  rust-integration:
+    name: Rust Integration
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Rust CI environment
+        uses: ./.github/actions/rust-ci-setup
+
       - name: Build agent and eBPF object
         run: cargo build --package netqmon-agent
 
+      - name: Build Collector, load generator, and mock classifierd
+        run: cargo build --package netqmon-collector --bins --examples --package netqmon-classifier-client --example mock-classifierd
+
+      # Agent data path: eBPF loading, TC ownership, qdisc policy and the
+      # privileged lifecycle scripts that drive target/debug/netqmon-agent.
       - name: Test BPF context compatibility and MIPS32 call-free stages
         run: sudo python3 tests/integration/bpf_context.py
 
       - name: Test restricted BPF token loader regressions
         run: bash tests/integration/bpf_token.sh
-
-      - name: Check Clippy
-        run: cargo clippy --workspace --all-targets --all-features
 
       - name: Test client-total priority backend
         run: |
@@ -207,32 +222,6 @@ jobs:
       - name: Test bounded bidirectional packet sampling
         run: sudo bash tests/integration/flow_sample.sh target/debug/netqmon-agent
 
-      - name: Build Collector, load generator, and mock classifierd
-        run: cargo build --package netqmon-collector --bins --examples --package netqmon-classifier-client --example mock-classifierd
-
-      - name: Test workspace
-        # Covers every package's unit and integration tests under the
-        # workspace feature unification. The former per-package reruns (UI,
-        # realtime, storage, classifier IPC, protobuf) only repeated tests
-        # already executed here, so they were removed instead of recompiling
-        # and re-running the same binaries. --no-fail-fast keeps the previous
-        # behaviour of reporting every failing area in one run.
-        run: cargo test --workspace --no-fail-fast
-
-      - name: Check and test Collector without the local traffic backend
-        run: |
-          cargo check --locked -p netqmon-collector --no-default-features
-          cargo test --locked -p netqmon-collector --no-default-features --lib
-
-      - name: Test Geo database updater
-        run: bash tests/integration/geo_update.sh
-
-      - name: Test Collector ingestion
-        run: bash tests/integration/collector_ingestion.sh target/debug/netqmon-collector target/debug/netqmon-loadgen target/debug/examples/mock-classifierd
-
-      - name: Test Phase 22 end-to-end pipeline
-        run: sudo bash tests/integration/phase22_e2e.sh target/debug/netqmon-collector target/debug/netqmon-loadgen target/debug/netqmon-agent target/debug/examples/mock-classifierd
-
       - name: Test TC hook lifecycle
         run: sudo bash tests/integration/tc_hook.sh target/debug/netqmon-agent
 
@@ -265,6 +254,17 @@ jobs:
 
       - name: Test IPv6 parser
         run: sudo bash tests/integration/ipv6_parser.sh target/debug/netqmon-agent
+
+      # Collector pipeline: ingestion, enrichment and the end-to-end run that
+      # also drives the agent binary.
+      - name: Test Geo database updater
+        run: bash tests/integration/geo_update.sh
+
+      - name: Test Collector ingestion
+        run: bash tests/integration/collector_ingestion.sh target/debug/netqmon-collector target/debug/netqmon-loadgen target/debug/examples/mock-classifierd
+
+      - name: Test Phase 22 end-to-end pipeline
+        run: sudo bash tests/integration/phase22_e2e.sh target/debug/netqmon-collector target/debug/netqmon-loadgen target/debug/netqmon-agent target/debug/examples/mock-classifierd
 
   frontend:
     name: Frontend

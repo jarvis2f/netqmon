@@ -1,0 +1,62 @@
+name: Set up Rust CI environment
+description: >-
+  Install the Rust toolchain, eBPF build dependencies and the pinned nDPI
+  install tree, then restore the shared cargo caches used by the Rust jobs.
+
+inputs:
+  save_cache:
+    description: >-
+      Allow this job to write the shared cargo cache. Only the unit-test job
+      sets this, and only default-branch runs actually persist a cache.
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy, rustfmt
+
+    - name: Install eBPF build dependencies
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install --no-install-recommends --yes \
+          clang \
+          llvm \
+          autoconf automake libtool pkg-config \
+          ethtool iproute2 iperf3 jq netcat-openbsd nftables ripgrep \
+          libelf-dev \
+          linux-tools-common linux-tools-generic \
+          zlib1g-dev
+
+    - name: Restore pinned nDPI build
+      id: ndpi
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/netqmon-ndpi
+        key: ndpi-${{ hashFiles('scripts/build-ndpi.sh') }}
+
+    - name: Build pinned nDPI
+      if: steps.ndpi.outputs.cache-hit != 'true'
+      shell: bash
+      run: scripts/build-ndpi.sh "$HOME/.cache/netqmon-ndpi"
+
+    - name: Install pinned nDPI
+      shell: bash
+      run: |
+        sudo cp -a "$HOME/.cache/netqmon-ndpi/." /usr/local/
+        sudo ldconfig
+
+    - name: Cache Rust build artifacts
+      uses: Swatinem/rust-cache@v2
+      with:
+        # All Rust jobs share one cache so a split job still reuses the
+        # dependency artifacts compiled by the others. Only the unit-test job
+        # saves it, and only from default-branch runs, so PR runs cannot
+        # thrash the repository cache budget.
+        shared-key: ci-rust
+        add-job-id-key: false
+        save-if: ${{ inputs.save_cache == 'true' && github.ref == 'refs/heads/main' }}
