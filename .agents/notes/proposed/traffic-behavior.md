@@ -114,28 +114,70 @@ Page statistics exist, but hash
 order can spread a minute or device across every group. Three full groups of
 16,384 rows consume 49,152 rows. Four consume 65,536.
 
-A synthetic baseline probe produced a single 53,100-row part. The existing
-`nqm_contrib` example decoded the entire part for 8,100 matching rows in a
-ten-minute window (6.56×). This already exceeds the row limit for a full
-scan. The example filters after decoding and bypasses manifest visibility.
-The result only demonstrates the cost of this scan on this fixture. It does
-not measure a projected reader or establish the cost of A.
+TB-11 (`crates/storage/tests/behavior_reader.rs::cpart_amplification`) measured
+the verified `FrozenBehaviorReader` across sparse (1 port × 3 directions = 180
+rows/hour), regular (100 ports × 3 directions = 18,000 rows/hour), and busy
+(300 ports × 3 directions = 54,000 rows/hour) synthetic single-hour partitions
+plus a 5-minute second-hour partition:
 
-1. Replay identical seeded 5/10/30-minute windows, including sparse, busy,
-   high fan-out, cross-hour, COW, hot/cold and zero-match cases. Compare cold
-   and warm caches, concurrent reads, late updates, restart and candidate
-   overflow. Record fixture hash, generation, builds and limits.
-2. For each tick record hot rows examined, physical cold groups and rows decoded
-   before filtering (including rereads), cold rows matched, bytes, peak working
-   set, lock wait/hold and decode time, limits hit, cancellations and skipped
-   candidates. Report decoded / matched alongside raw counts. Leave the ratio
-   undefined at zero matches. Include partial and skipped rounds. Stop before
-   starting work that cannot fit the remaining allowance.
-3. Compare the same release build off/on and clean main on isolated Linux
-   (2 vCPU, 1 GiB, no swap). Warm up five minutes and alternate at least three
-   runs of at least twenty steady minutes each. Use real telemetry ACKs and
-   concurrent client v2 and Insights queries. Record absolute values and P99
-   analysis time alongside the gates below.
+| Workload | Window | Row groups read | Cold rows decoded | Cold rows matched | Read amplification | Default 50,000-row budget outcome |
+|---|---|---:|---:|---:|---:|---|
+| Sparse (180 rows/h) | 10m (`50..60`) | 1 | 180 | 30 | 6.0× | `complete` |
+| Regular (18,000 rows/h) | 10m (`50..60`) | 2 | 18,000 | 3,000 | 6.0× | `complete` |
+| Busy (54,000 rows/h) | 10m (`50..60`) | 4 | 54,000 | 9,000 | 6.0× | Breaches 50k; stops at 3 RGs / 49,152 rows (`partial`, `budget_rows_exceeded`) |
+| Busy (54,000 rows/h) | 5m (`55..60`) | 4 | 54,000 | 4,500 | 12.0× | Breaches 50k (`partial`, `budget_rows_exceeded`) |
+| Busy (54,000 rows/h) | 30m (`30..60`) | 4 | 54,000 | 27,000 | 2.0× | Breaches 50k (`partial`, `budget_rows_exceeded`) |
+| Busy cross-hour | 10m (`55..65`) | 5 | 58,500 | 9,000 | 6.5× | Breaches 50k (`partial`, `budget_rows_exceeded`) |
+
+Because `(session_key_hash, minute_start_ms)` distributes every minute across
+all row groups in an hour part, reading a 10-minute window decodes the entire
+hour (`6.0×` within an hour, `6.5×` across an hour boundary, `12.0×` for 5m).
+On the busy workload, enforcing the 50,000-row budget halts admission after 3
+row groups (`49,152` decoded rows, `8,190` matched), degrading every tick to
+`partial` with `budget_rows_exceeded` and suppressing all rule hits.
+
+### Phase 1 offline integration and replay evidence (`TB-14`)
+
+`crates/storage/tests/behavior_replay.rs` and
+`crates/storage/examples/nqm_behavior_replay.rs` integrate `FrozenBehaviorReader`
+(`TB-11`), `BehaviorEvaluator` / `summarize_ledger` (`TB-12`), and the 30-scenario
+synthetic fixture set and independent oracle (`TB-13`, pinned dataset SHA-256
+`5ff85a39bb83a73946f7ac9ff4dde6b76f9de254c59195993b636c152ee208ca`):
+
+- **Zero-diff ledger reconciliation**: across all 30 scenarios, 34 windows
+  (5m/8m-clipped/10m/30m), and 345 `(window, gateway, device, minute, scope)`
+  cells (`1,504,324,006` upload bytes, `649,286,941` download bytes),
+  `summarize_ledger` matches `oracle::reconcile_ledger` with `0` byte difference.
+- **Byte-for-byte JSONL parity & determinism**: `evaluate_behavior` matches
+  `oracle::records_for_window` byte-for-byte across all 30 scenarios / 34 windows
+  (74 JSONL records), including `complete` and `partial` coverage
+  (`revision_and_retention` plus forced `ScanPartial`), `DeviceId::UNIDENTIFIED`,
+  non-Internet scopes, and reversed input order.
+- **Candidate pre-filter recall**: `is_device_candidate_for_rule` achieves
+  `100.00%` recall (`0` missed golden positives) across all labeled scenarios
+  (`MultiPeerUpload` 4/4, `SustainedUpload` 5/5, `SustainedDownload` 2/2),
+  filtering 29 Internet devices down to 20 candidates overall (16/8/4 per rule).
+- **Synthetic confusion matrix & sensitivity (`tb-v1` over 26 complete labeled
+  10m scenarios; 1/34 partial window = `2.94%`)**:
+  - `tb-v1` (baseline): `MultiPeerUpload` TP=4/FP=0/FN=0/TN=22, `SustainedUpload`
+    TP=5/FP=0/FN=0/TN=21, `SustainedDownload` TP=2/FP=0/FN=0/TN=24 (100% synthetic
+    precision and recall).
+  - `tb-v1-active-gt0` (`> 0 B/min`): introduces 2 false positives on below-floor
+    minute-byte edge cases (`threshold_multi_peer_minute_bytes_below`,
+    `threshold_sustained_upload_minute_bytes_below`), confirming the necessity of
+    the `64 KiB/min` active-minute floor.
+  - `tb-v1-active-high` (`256 KiB/min` / `750 KB/min`): drops 1 true positive on
+    `threshold_multi_peer_exact_edges` (`MultiPeerUpload` recall `75.00%`).
+  - `tb-v1-top10-total` (total-byte denominator): `0` verdict deltas against
+    `tb-v1` on the synthetic suite.
+- **End-to-end frozen snapshot replay (`TrafficEngine` → `FrozenBehaviorReader` →
+  `BehaviorEvaluator`)**: on a multi-device frozen snapshot spanning the
+  `CONTRIBUTION_COOLING_WINDOW_MS` hot/cold boundary, cross-direction
+  `Upload`/`Download`/`Unspecified` traffic, `Internal` scope, `DeviceId::UNIDENTIFIED`,
+  and a COW reclassification on a cooled session, repeated 5m/10m/30m replays
+  produce byte-identical JSONL, `0`-diff ledger reconciliation against
+  `TrafficEngine::query_window`, exact expected rule hits/misses on 10m, empty
+  rule maps on 5m/30m, and verified COW attribution updates without double counting.
 
 ## Decision and implementation reference
 
@@ -147,22 +189,60 @@ reason codes and rule IDs. Record explicit versioned misses. Omit unevaluated
 rules. Preserve window coverage separately when no group exists. Keep
 `BehaviorSnapshotReadStats` out of deterministic output.
 
-Evaluate A first, using the same contribution stream for device totals and
-port evidence. For a 60-second tick over the latest ten closed minutes, allow
-at most 32 candidates, 50,000 decoded rows, 16 MiB additional working set and
-1,024 cached results. The initial budget conservatively charges hot rows to
-that same row limit, caps groups at 1,024 and total group-peer entries at
-50,000, and uses the 200 ms P95 target as a provisional cancellation deadline.
-These last bounds are engineering defaults subject to measurement. Do not
-queue overruns or publish incomplete evidence as a hit or a recovery.
+### Phase 2 live read-path decision: Option B (Collector-side bounded 10-minute hot sliding window)
 
-Require zero per-key ledger differences and zero missed golden candidates.
-Require analysis P95 at most 200 ms, peak RSS growth at most 16 MiB, CPU
-core-seconds and ACK P99 regressions at most 5% each and query P95 regression
-at most 10%. Require no new timeouts, retries or freshness stalls. If A cannot
-finish required workloads within these bounds or isolate the lock, evaluate
-B against the same gates. If neither passes, remain offline. TB-11 measures
-the read path and TB-14 selects a candidate. Live analysis remains unapproved.
+Based on the `TB-11` read-amplification measurements and `TB-14` end-to-end
+replay evidence above, **Option A (short snapshot + off-lock `cpart` cold scan)
+is rejected for live 60-second ticks**, and **Option B (Collector-side bounded
+10-minute hot in-memory sliding window) is selected for Phase 2 (`TB-21` /
+`TB-22`)**:
+
+1. **Why Option A is rejected for live ticks**: `cpart` is partitioned by
+   `(gateway, hour)` and sorted by `(session_key_hash, minute_start_ms)`.
+   Even a single busy hour (`54,000` rows/hour) incurs `6.0×`–`12.0×` read
+   amplification and breaches the `50,000`-row/round budget on every tick
+   (stopping at 3 row groups / `49,152` rows with `partial` /
+   `budget_rows_exceeded`). Scaling to busier gateways or cross-hour windows
+   (`58,500` decoded rows / `6.5×`) makes Option A unable to produce complete
+   verdicts within budget while also risking pin contention on compaction.
+   `FrozenBehaviorReader` remains the authoritative offline replay, audit, and
+   regression-verification path.
+2. **Concrete Option B invariants for `TB-21` / `TB-22`**:
+   - **Lock-isolated bounded handoff**: ingest and reclassification publish
+     committed, deduplicated Internet minute deltas (and correction legs) over
+     a non-blocking bounded channel after commit, strictly outside the
+     `StoreQueries` mutex. Ingest never blocks on analysis; analysis never
+     acquires `StoreQueries` for Parquet decode, sorting, or rule evaluation.
+   - **Per-minute ring rotation within `<= 16 MiB`**: the Collector worker
+     maintains a per-minute sliding ring covering the 10 closed minutes plus
+     the currently open minute and up to 2 closed minutes of late-arrival /
+     reclassification history. All per-minute state, candidate state, and the
+     `<= 1,024`-entry result cache share a strict `<= 16 MiB` working-set cap.
+   - **Zero new persistent tables**: no SQLite or Parquet schema migrations, no
+     extended raw retention, and no durable behavior-detail table. Disabling
+     the feature flag (default `off`) spawns zero background tasks and adds
+     zero extra I/O or handoff allocations.
+   - **Cold-start `not_ready` semantics**: after process restart or ring reset,
+     availability remains `not_ready` until 10 complete consecutive UTC minutes
+     have accumulated without gaps.
+   - **Fail-closed `Partial` / `Budget*` degradation**: channel backpressure,
+     dropped handoff messages, lost correction legs, or memory/group/peer/time
+     budget exhaustion mark affected windows `partial` with explicit
+     `reason_codes` (`BudgetMemoryExceeded`, `BudgetGroupsExceeded`,
+     `BudgetPeersExceeded`, `BudgetTimeExceeded`, `ScanPartial`), suppress new
+     rule hits, and never advance a `resolved` transition from incomplete data.
+   - **Natural Phase 5 ClickHouse parity (`TB-43`)**: feeding Option B from
+     committed Collector telemetry/correction deltas decouples live 10-minute
+     behavior analysis from backend-specific cold storage layouts, providing a
+     unified live path for Local and future ClickHouse parity without adding
+     ClickHouse scan load. Until `TB-43` is separately verified, ClickHouse
+     remains `unavailable` (`unsupported_backend`) with zero background scans.
+
+Phase 2 remains subject to the isolated Linux 2 vCPU / 1 GiB A/B performance
+gates (analysis P95 `<= 200 ms`, peak RSS growth `<= 16 MiB`, CPU core-seconds
+and ACK P99 regressions `<= 5%` each, query P95 regression `<= 10%`, zero
+freshness stalls, and zero ledger drift). Live analysis stays behind a
+default-off feature flag until Phase 4 sign-off.
 
 ## Reasons for declining alternatives
 
@@ -273,9 +353,11 @@ hot, matching the pre-cooling 12,000/6,000. The first clean loss marker had
 `history_unconfirmed` even though the byte totals match. Seed the marker
 before the first event when testing complete coverage.
 
-Still needed are frozen-copy fault tests, per-minute oracle parity, read
-amplification and lock measurements, deterministic rule calibration, isolated
-Linux load tests, independent review and a separate ClickHouse parity study.
+Still needed are Phase 2 Option B Collector worker & sliding-window state
+machine (`TB-21`/`TB-22`), isolated 2 vCPU / 1 GiB Linux A/B load tests
+(`TB-41`), API and Client Behaviors UI (`TB-31`/`TB-32`), independent cross-model
+review, authorized sanitized real-sample validation where available, and the
+separate Phase 5 ClickHouse parity study (`TB-43`).
 
 ## Source paths and revision
 

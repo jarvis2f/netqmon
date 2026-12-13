@@ -653,6 +653,8 @@ impl BehaviorEvaluator {
 
         if record.scope != BehaviorScope::Internet
             || !self.window.contains_minute(record.window_minute_ms)
+            || record.window_minute_ms < self.coverage.effective_from_ms
+            || record.window_minute_ms >= self.coverage.effective_to_ms
             || (record.upload_bytes == 0 && record.download_bytes == 0)
         {
             return;
@@ -1078,7 +1080,14 @@ fn has_budget_truncation(coverage: &BehaviorCoverage) -> bool {
 }
 
 fn normalize_coverage_for_window(window: BehaviorWindow, coverage: &mut BehaviorCoverage) {
-    if coverage.requested_from_ms != window.from_ms() || coverage.requested_to_ms != window.to_ms()
+    let is_clipped_effective_window = coverage.retention_clipped
+        && coverage.effective_from_ms == window.from_ms()
+        && coverage.effective_to_ms == window.to_ms()
+        && coverage.requested_from_ms < coverage.effective_from_ms
+        && coverage.requested_to_ms == coverage.effective_to_ms;
+    if !is_clipped_effective_window
+        && (coverage.requested_from_ms != window.from_ms()
+            || coverage.requested_to_ms != window.to_ms())
     {
         coverage
             .reason_codes
@@ -1132,7 +1141,7 @@ fn normalize_coverage_for_window(window: BehaviorWindow, coverage: &mut Behavior
             .reason_codes
             .insert(BehaviorReasonCode::HistoryUnconfirmed);
     }
-    if coverage.scan_partial {
+    if coverage.scan_partial && coverage.reason_codes.is_empty() {
         coverage
             .reason_codes
             .insert(BehaviorReasonCode::ScanPartial);
