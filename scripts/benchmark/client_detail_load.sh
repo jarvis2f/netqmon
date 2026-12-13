@@ -29,6 +29,8 @@ RETENTION_TIMEOUT_SECS="${NETQMON_BENCH_RETENTION_TIMEOUT:-120}"
 QUERY_TIMEOUT_SECS=30
 SPAN_MS=72000000
 FLOW_BATCH=100
+INCLUDE_BEHAVIORS=false
+COLLECTOR_ENV=()
 
 usage() {
   cat <<'EOF'
@@ -61,6 +63,10 @@ Options:
   --base-ts UNIX_MS            First session anchor (default: now - 23h)
   --query-token TOKEN          Bearer token for the internal API
                                (default: $NETQMON_QUERY_TOKEN)
+  --include-behaviors          Also query /internal/clients/{id}/behaviors
+                               (default: false for clean main baselines)
+  --collector-env KEY=VAL      Pass an extra environment variable to
+                               netqmon-collector (repeatable; e.g. A/B flags)
   -h, --help                   Show help
 
 Outputs (under --output-dir):
@@ -75,7 +81,7 @@ Outputs (under --output-dir):
   clients.json                 /internal/clients?limit=5 snapshot
   applications.json            client applications non-empty assertion
   queries.jsonl                {"endpoint","time_total","http_code"} per request
-  summary.json                 per-endpoint P50/P95, non-2xx and slow-path counts
+  summary.json                 per-endpoint P50/P95/P99, non-2xx and slow-path counts
 
 Notes:
   * The phase 2 loadgen replays the whole dataset at --rate, which normally
@@ -102,6 +108,20 @@ while [[ $# -gt 0 ]]; do
     --duration-secs) DURATION_SECS="$2"; shift 2 ;;
     --base-ts) BASE_TS="$2"; shift 2 ;;
     --query-token) QUERY_TOKEN="$2"; shift 2 ;;
+    --include-behaviors) INCLUDE_BEHAVIORS=true; shift ;;
+    --collector-env)
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --collector-env requires KEY=VAL" >&2
+        usage >&2
+        exit 2
+      fi
+      if ! [[ "$2" =~ ^[A-Za-z_][A-Za-z0-9_]*=.*$ ]]; then
+        echo "ERROR: --collector-env must be KEY=VAL with a valid variable name, got '$2'" >&2
+        exit 2
+      fi
+      COLLECTOR_ENV+=("$2")
+      shift 2
+      ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -245,16 +265,18 @@ else
   CLASSIFIER_PID=$!
 fi
 
-NETQMON_UI_ADDR=off \
-NETQMON_STORAGE_BACKEND=local \
-NETQMON_TRAFFIC_DATA_DIR="${DATA_DIR}/netqmon.db.traffic" \
-NETQMON_COLLECTOR_PUBLIC_ADDR="${PUBLIC_ADDR}" \
-NETQMON_COLLECTOR_INTERNAL_ADDR="${INTERNAL_ADDR}" \
-NETQMON_COLLECTOR_ENROLLMENT_TOKEN="${ENROLLMENT_TOKEN}" \
-NETQMON_COLLECTOR_DATABASE_PATH="${DATA_DIR}/netqmon.db" \
-NETQMON_COLLECTOR_POLICY_DB_PATH="${DATA_DIR}/netqmon-policies.db" \
-NETQMON_CLASSIFIER_SOCKET="${CLASSIFIER_SOCK}" \
-NETQMON_LICENSE_STATE_PATH="${DATA_DIR}/license.json" \
+env \
+  NETQMON_UI_ADDR=off \
+  NETQMON_STORAGE_BACKEND=local \
+  NETQMON_TRAFFIC_DATA_DIR="${DATA_DIR}/netqmon.db.traffic" \
+  NETQMON_COLLECTOR_PUBLIC_ADDR="${PUBLIC_ADDR}" \
+  NETQMON_COLLECTOR_INTERNAL_ADDR="${INTERNAL_ADDR}" \
+  NETQMON_COLLECTOR_ENROLLMENT_TOKEN="${ENROLLMENT_TOKEN}" \
+  NETQMON_COLLECTOR_DATABASE_PATH="${DATA_DIR}/netqmon.db" \
+  NETQMON_COLLECTOR_POLICY_DB_PATH="${DATA_DIR}/netqmon-policies.db" \
+  NETQMON_CLASSIFIER_SOCKET="${CLASSIFIER_SOCK}" \
+  NETQMON_LICENSE_STATE_PATH="${DATA_DIR}/license.json" \
+  ${COLLECTOR_ENV[@]+"${COLLECTOR_ENV[@]}"} \
   "${COLLECTOR_BIN}" > "${COLLECTOR_LOG}" 2>&1 &
 COLLECTOR_PID=$!
 
@@ -410,7 +432,12 @@ ENDPOINTS=(
   "/internal/clients/${CLIENT_ID}/domains?limit=100&scope=all&from=${CLIENTS_FROM}&to=${CLIENTS_TO}"
   "/internal/clients/${CLIENT_ID}/destinations?limit=100&scope=all&from=${CLIENTS_FROM}&to=${CLIENTS_TO}"
   "/internal/clients/${CLIENT_ID}/flows?limit=100&scope=all&from=${CLIENTS_FROM}&to=${CLIENTS_TO}"
+  "/internal/clients/${CLIENT_ID}/associations/v2?limit=100&scope=all&from=${CLIENTS_FROM}&to=${CLIENTS_TO}"
+  "/internal/clients/${CLIENT_ID}/flows/v2?limit=100&scope=all&from=${CLIENTS_FROM}&to=${CLIENTS_TO}"
 )
+if [[ "${INCLUDE_BEHAVIORS}" == "true" ]]; then
+  ENDPOINTS+=("/internal/clients/${CLIENT_ID}/behaviors")
+fi
 query_once() {
   local path="$1" result time_total http_code
   if result=$(curl -sS -K "${CURL_CONFIG}" -o /dev/null \
@@ -451,14 +478,14 @@ METRICS_PID=""
 
 echo "== summarising queries and collector log"
 python3 - "${QUERIES_JSONL}" "${COLLECTOR_LOG}" "${SUMMARY_JSON}" \
-  "${CLIENT_ID}" "${DURATION_SECS}" "${RATE}" "${LOADGEN_TERMINATED}" <<'PY'
+  "${CLIENT_ID}" "${DURATION_SECS}" "${RATE}" "${LOADGEN_TERMINATED}" "${INCLUDE_BEHAVIORS}" <<'PY'
 import json
 import os
 import re
 import sys
 
 queries_path, log_path, summary_path = sys.argv[1:4]
-client_id, duration_secs, rate, loadgen_terminated = sys.argv[4:8]
+client_id, duration_secs, rate, loadgen_terminated, include_behaviors = sys.argv[4:9]
 out_dir = os.path.dirname(os.path.abspath(summary_path))
 
 records = []
@@ -491,6 +518,7 @@ for endpoint, items in sorted(by_endpoint.items()):
         "samples": len(latencies),
         "p50_ms": percentile(latencies, 0.50),
         "p95_ms": percentile(latencies, 0.95),
+        "p99_ms": percentile(latencies, 0.99),
         "max_ms": round(latencies[-1], 3) if latencies else None,
         "non_2xx": sum(
             1 for item in items if not 200 <= int(item["http_code"]) < 300
@@ -520,6 +548,7 @@ summary = {
     "client_id": int(client_id),
     "duration_secs": int(duration_secs),
     "rate": int(rate),
+    "include_behaviors": include_behaviors == "true",
     "query_count": len(records),
     "loadgen_terminated_by_script": loadgen_terminated == "true",
     "endpoints": endpoints,
