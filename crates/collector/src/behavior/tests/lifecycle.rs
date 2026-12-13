@@ -501,7 +501,7 @@ async fn scheduler_retracts_both_hits_after_late_loss_and_drops_cancelled_update
         SlotOutcome::Partial(BTreeSet::from([Reason::DroppedContributions]))
     );
     assert_eq!(corrected.consecutive_hits, 0);
-    assert_eq!(corrected.last_evaluated_window_end_ms, TO + MINUTE);
+    assert_eq!(corrected.last_evaluated_window_end_ms, TO + 2 * MINUTE);
 
     let read = || cache.handle().snapshot_for_client(None, DeviceId(1));
     let previous = read();
@@ -509,4 +509,52 @@ async fn scheduler_retracts_both_hits_after_late_loss_and_drops_cancelled_update
     worker.tick(TO + 20 * MINUTE, 1, &cache).await;
     assert_eq!(worker.metrics.ticks_cancelled, 1);
     assert_eq!(previous, read());
+}
+
+#[test]
+fn window_wide_partial_breaks_hit_and_miss_streaks_when_evaluated_is_empty() {
+    let mut f = Fixture::default();
+    let cache = BehaviorCache::new(&f.config);
+
+    // Hit(0) -> window-wide Partial(1, evaluated=[]) -> Hit(2) must NOT promote to Active.
+    push(&cache, &mut f.metrics, window(0, &[1]));
+    assert_eq!(item(&cache).state, Observing);
+    assert_eq!(item(&cache).consecutive_hits, 1);
+
+    push(
+        &cache,
+        &mut f.metrics,
+        partial(1, Reason::DroppedContributions),
+    );
+    assert_eq!(item(&cache).state, Observing);
+    assert_eq!(item(&cache).consecutive_hits, 0);
+    assert_eq!(item(&cache).last_evaluated_window_end_ms, TO + MINUTE);
+
+    push(&cache, &mut f.metrics, window(2, &[1]));
+    assert_eq!(item(&cache).state, Observing);
+    assert_eq!(item(&cache).consecutive_hits, 1);
+
+    // Promote to Active with a second consecutive hit at minute 3.
+    push(&cache, &mut f.metrics, window(3, &[1]));
+    assert_eq!(item(&cache).state, Active);
+
+    // Active -> Miss(4) -> Miss(5) -> window-wide Partial(6, evaluated=[]) -> Miss(7)
+    // must NOT transition to Resolved across the Partial window.
+    push(&cache, &mut f.metrics, window(4, &[]));
+    push(&cache, &mut f.metrics, window(5, &[]));
+    assert_eq!(item(&cache).state, Active);
+    assert_eq!(item(&cache).consecutive_misses, 2);
+
+    push(
+        &cache,
+        &mut f.metrics,
+        partial(6, Reason::DroppedContributions),
+    );
+    assert_eq!(item(&cache).state, Active);
+    assert_eq!(item(&cache).consecutive_misses, 0);
+    assert_eq!(item(&cache).last_evaluated_window_end_ms, TO + 6 * MINUTE);
+
+    push(&cache, &mut f.metrics, window(7, &[]));
+    assert_eq!(item(&cache).state, Active);
+    assert_eq!(item(&cache).consecutive_misses, 1);
 }

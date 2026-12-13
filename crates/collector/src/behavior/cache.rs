@@ -271,9 +271,10 @@ impl BehaviorCache {
                     // necessary byte floor on a fully observed window.
                     SlotOutcome::CompleteMiss
                 }
-            } else if evaluation.evaluated.contains(&key.device) || history.contains(end) {
-                // A late loss invalidates an earlier verdict even when the
-                // evaluator had to discard every record for this window.
+            } else if !late || evaluation.evaluated.contains(&key.device) || history.contains(end) {
+                // Current non-skipped degraded windows always record Partial so
+                // hit/miss streaks break cleanly; late partial re-evaluations
+                // only update evaluated devices or existing slots.
                 SlotOutcome::Partial(coverage.reason_codes.clone())
             } else {
                 continue;

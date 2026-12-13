@@ -180,7 +180,14 @@ impl Window {
         if event.minute_ms < self.first_ms() {
             return;
         }
-        let index = usize::try_from((event.minute_ms - self.first_ms()) / MINUTE).unwrap();
+        let Some(offset_ms) = event.minute_ms.checked_sub(self.first_ms()) else {
+            self.mark_loss(event.minute_ms);
+            return;
+        };
+        let Ok(index) = usize::try_from(offset_ms / MINUTE) else {
+            self.mark_loss(event.minute_ms);
+            return;
+        };
         let Some(bucket) = self.buckets.get_mut(index) else {
             self.mark_loss(event.minute_ms);
             return;
