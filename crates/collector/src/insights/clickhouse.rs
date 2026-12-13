@@ -69,13 +69,17 @@ pub(crate) fn detect(
     }
 
     let upload_threshold = i64::try_from(high_upload_threshold_bytes).unwrap_or(i64::MAX);
+    let internet_scope = netqmon_protocol::v1::FlowScope::Internet as i32;
+    // Internet egress only. `traffic_device_minute` has no scope column, so the
+    // scope-bearing series is used. It keeps the application dimension, which
+    // means unknown-application rows still contribute to the device total.
     let upload_sql = format!(
         "SELECT d.id, d.mac, coalesce(d.display_name, d.hostname, 'Unknown device') AS name,
                 t.upload_bytes, t.last_seen, coalesce(a.ip, '') AS ip
          FROM (
              SELECT device_id, sum(upload_bytes) AS upload_bytes, max(timestamp) AS last_seen
-             FROM traffic_device_minute
-             WHERE timestamp >= {from} AND timestamp < {to}
+             FROM traffic_scope_minute
+             WHERE timestamp >= {from} AND timestamp < {to} AND scope = {internet_scope}
              GROUP BY device_id HAVING upload_bytes >= {upload_threshold}
          ) AS t
          INNER JOIN devices AS d FINAL ON d.id = t.device_id
