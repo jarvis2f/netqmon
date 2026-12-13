@@ -836,10 +836,11 @@ impl StoreQueries {
                             .or_default()
                             .add_values(&record)?;
                     }
-                    if let Some(domain) = record
-                        .domain
-                        .filter(|domain| !domain.is_empty() && *domain != "unknown")
-                    {
+                    if let Some(domain) = record.domain.filter(|domain| {
+                        // Legacy IP-literal domains are hidden and counted as
+                        // unattributed, never dropped, so bytes stay conserved.
+                        !domain.is_empty() && *domain != "unknown" && !is_ip_literal_domain(domain)
+                    }) {
                         domains
                             .entry(ClientAssociationKey::Domain(domain.to_owned()))
                             .or_default()
@@ -1134,7 +1135,12 @@ impl StoreQueries {
             } else {
                 self.resolve(DictionaryKind::Domain, id.0)
                     .ok()
-                    .filter(|domain| !domain.is_empty() && *domain != "unknown")
+                    .filter(|domain| {
+                        // Legacy rows may still hold an address in the Domain
+                        // dictionary. Treat it as absent so its bytes land in
+                        // the unattributed bucket instead of a fake domain.
+                        !domain.is_empty() && *domain != "unknown" && !is_ip_literal_domain(domain)
+                    })
             };
             if let Some(domain) = domain {
                 groups
