@@ -41,6 +41,7 @@ impl Default for Projection {
 }
 
 pub(super) struct TrafficProjection {
+    pub(super) behavior: Option<Box<BehaviorChanges>>,
     pub(super) layout: TierLayout,
     pub(super) aggregate: HotAggregator,
     pub(super) dirty_archive: BTreeSet<i64>,
@@ -51,6 +52,7 @@ pub(super) struct TrafficProjection {
 impl Default for TrafficProjection {
     fn default() -> Self {
         Self {
+            behavior: None,
             layout: TierLayout::default(),
             aggregate: HotAggregator::default(),
             dirty_archive: BTreeSet::new(),

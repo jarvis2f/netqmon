@@ -1,5 +1,6 @@
 mod auth;
 mod batch_classify;
+mod behavior;
 mod classification_cache;
 mod classifier;
 mod cloud_reporting;
@@ -372,6 +373,16 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
 
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let behavior = behavior::start(
+        config.storage_backend,
+        behavior::BehaviorConfig::from_env(),
+        behavior::Shadow,
+    )
+    .map(|(handoff, worker)| {
+        state.lock().behavior = Some(handoff);
+        worker
+    });
+    let cancellation = behavior.as_ref().map(|worker| worker.cancel.clone());
     let shutdown = async move {
         #[cfg(unix)]
         tokio::select! {
@@ -380,6 +391,9 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
         }
         #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
+        if let Some(token) = cancellation {
+            token.cancel();
+        }
     }
     .shared();
 
@@ -401,14 +415,17 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
         }
     };
     tokio::pin!(serving);
-    tokio::select! {
-        result = &mut serving => result?,
+    let result = tokio::select! {
+        result = &mut serving => result,
         () = shutdown.clone() => {
-            if let Ok(result) = tokio::time::timeout(Duration::from_secs(4), serving).await {
-                result?;
-            }
+            tokio::time::timeout(Duration::from_secs(4), serving).await.unwrap_or(Ok(()))
         }
+    };
+    if let Some(worker) = behavior {
+        worker.cancel.cancel();
+        worker.task.await?;
     }
+    result?;
     Ok(())
 }
 
@@ -895,6 +912,7 @@ impl CollectorState {
             gateway,
             storage,
             traffic_store: None,
+            behavior: None,
             classifier,
             geo_provider,
             geo_directory,
@@ -1787,6 +1805,7 @@ struct CollectorInner {
     gateway: Option<GatewayCredential>,
     storage: Storage,
     traffic_store: Option<Arc<Mutex<query_api::store::StoreQueries>>>,
+    behavior: Option<behavior::Handoff>,
     classifier: ClassifierHandle,
     geo_provider: Arc<dyn GeoProvider>,
     geo_directory: PathBuf,
@@ -1816,15 +1835,19 @@ impl CollectorInner {
         let disposition = if let (Some(traffic), Storage::Sqlite(sqlite)) =
             (&self.traffic_store, &mut self.storage)
         {
-            let mut traffic = traffic
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            sqlite.persist_traffic_batch(
-                &mut traffic.backend,
-                batch,
-                attributions,
-                device_identities,
-                received_at,
+            behavior::write(
+                self.behavior.as_ref(),
+                traffic,
+                &batch.gateway_id,
+                |backend| {
+                    sqlite.persist_traffic_batch(
+                        backend,
+                        batch,
+                        attributions,
+                        device_identities,
+                        received_at,
+                    )
+                },
             )?
         } else {
             self.storage.persist_classified_batch(
@@ -1873,25 +1896,23 @@ impl CollectorInner {
         attribution: &FlowAttribution,
     ) -> Result<(), StorageError> {
         if let Some(traffic) = &self.traffic_store {
-            let mut traffic = traffic
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let observed_at = unix_time_ms();
-            let mut flow = flow.clone();
-            // Flow samples do not carry direction. Match the exact lifetime in
-            // each direction, as ClickHouse does for active flows.
-            for direction in [
-                Direction::Unspecified,
-                Direction::Upload,
-                Direction::Download,
-            ] {
-                flow.direction = direction.into();
-                traffic
-                    .backend
-                    .reclassify_flow(gateway, &flow, attribution, observed_at)
-                    .map_err(StorageError::Traffic)?;
-            }
-            return Ok(());
+            return behavior::write(self.behavior.as_ref(), traffic, gateway, |backend| {
+                let observed_at = unix_time_ms();
+                let mut flow = flow.clone();
+                // Flow samples do not carry direction. Match the exact lifetime in
+                // each direction, as ClickHouse does for active flows.
+                for direction in [
+                    Direction::Unspecified,
+                    Direction::Upload,
+                    Direction::Download,
+                ] {
+                    flow.direction = direction.into();
+                    backend
+                        .reclassify_flow(gateway, &flow, attribution, observed_at)
+                        .map_err(StorageError::Traffic)?;
+                }
+                Ok(())
+            });
         }
         self.storage.reclassify_flow(gateway, flow, attribution)
     }
