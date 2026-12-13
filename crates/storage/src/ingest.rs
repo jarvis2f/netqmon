@@ -950,6 +950,100 @@ fn invalid_data(message: &str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
 }
 
+/// Sealed dictionary only. No writer, recovery, lock or publish capability.
+pub(crate) struct FrozenDictionary(DictionaryRefs);
+
+impl FrozenDictionary {
+    pub(crate) fn resolve(&self, kind: DictionaryKind, id: u64) -> Option<&str> {
+        self.0.get(kind, id).map(AsRef::as_ref)
+    }
+
+    pub(crate) fn id(&self, kind: DictionaryKind, value: &str) -> Option<u64> {
+        self.0.id(kind, value)
+    }
+
+    /// Unlike writable recovery, require exact lengths and an already durable
+    /// dedup state. Rotation changes segment identity without advancing dedup.
+    pub(crate) fn load(dir: &Path, through: Option<u64>) -> io::Result<Self> {
+        let seal: Seal = serde_json::from_reader(File::open(dir.join(SEAL))?)?;
+        let (saved, checkpoint): (Seal, DedupCheckpoint) =
+            serde_json::from_reader(File::open(dir.join(CHECKPOINT))?)?;
+        let rotated = seal.segment_start.is_some_and(|start| {
+            start.checked_sub(1) == seal.last_seq
+                && seal.journal_len == 0
+                && seal.batch_log_len == 0
+                && saved.segment_start < Some(start)
+        });
+        if seal.version != VERSION
+            || seal.first_seq != crate::engine::FIRST_SEQ
+            || through != seal.last_seq
+            || saved.version != VERSION
+            || saved.first_seq != seal.first_seq
+            || saved.last_seq != through
+            || (saved != seal && !rotated)
+        {
+            return Err(invalid_data("inconsistent frozen seal or checkpoint"));
+        }
+        let prefix = |path: PathBuf, start, len| {
+            if fs::metadata(&path)?.len() != len {
+                return Err(invalid_data("unsealed or missing journal bytes"));
+            }
+            JournalReader::segment_prefix(&path, start, len)
+        };
+        let mut journal = prefix(
+            seal.journal_path(dir),
+            seal.segment_start.unwrap_or(seal.first_seq),
+            seal.journal_len,
+        )?;
+        let mut batches = prefix(seal.batch_path(dir), 0, seal.batch_log_len)?;
+        let tombstones = load_tombstones(dir)?;
+        let mut refs = DictionaryRefs::default();
+        let mut dedup = DedupState::default();
+        let mut base_through = None;
+        if let Some(start) = seal.segment_start {
+            let base: SegmentBase = serde_json::from_reader(io::BufReader::new(File::open(
+                dir.join(format!("ingest-base-{start}.json")),
+            )?))?;
+            if base.through.checked_add(1) != Some(start)
+                || Some(base.through) > through
+                || base
+                    .refs
+                    .iter()
+                    .any(|r| base.last_id.get(&r.kind) < Some(&r.id))
+            {
+                return Err(invalid_data("invalid segment base"));
+            }
+            base_through = Some(base.through);
+            dedup = DedupState::restore(&base.dedup.to_bytes()?)?;
+            refs.insert_refs(&base.refs)?;
+        }
+        while let Some(record) = batches.read_next()? {
+            let batch: BatchMetadata<BatchIdentity, Vec<DictRef>> =
+                serde_json::from_slice(&record.payload)?;
+            let event = journal
+                .read_next()?
+                .ok_or_else(|| invalid_data("missing traffic event"))?;
+            if batch.record_count != 1
+                || batch.journal_end != journal.valid_len()
+                || dedup.observe(&batch.identity) != DedupOutcome::Accepted
+            {
+                return Err(invalid_data("invalid frozen traffic batch"));
+            }
+            crate::engine::verify_event(&event.payload, &batch.identity)?;
+            tombstones.stage_replayed_refs(&mut refs, &batch.dict_refs)?;
+        }
+        if journal.report().last_seq.or(base_through) != through
+            || journal.valid_len() != seal.journal_len
+            || batches.valid_len() != seal.batch_log_len
+            || dedup.checkpoint().to_bytes()? != checkpoint.to_bytes()?
+        {
+            return Err(invalid_data("frozen journal does not match checkpoint"));
+        }
+        apply_tombstones(&mut refs, &tombstones);
+        Ok(Self(refs))
+    }
+}
+
 #[cfg(test)]
 #[path = "ingest/tests.rs"]
 mod tests;

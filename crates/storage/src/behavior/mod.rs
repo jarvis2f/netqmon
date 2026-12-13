@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::{ApplicationId, DeviceId, GatewayId};
 
+pub mod reader;
 const MINUTE_MS: i64 = 60_000;
 
 /// Non-empty UTC epoch millisecond interval `[from_ms, to_ms)` of whole minutes.
