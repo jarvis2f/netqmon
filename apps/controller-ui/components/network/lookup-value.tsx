@@ -1,5 +1,6 @@
 "use client";
 
+import { Popover } from "@base-ui/react/popover";
 import { ExternalLink } from "lucide-react";
 import { useTranslations } from "use-intl";
 import {
@@ -45,34 +46,56 @@ export function LookupValue({
 
   return (
     <span
-      className={cn(
-        "inline-flex max-w-full min-w-0 items-center gap-1 align-middle pointer-coarse:gap-2",
-        className,
-      )}
+      className={cn("inline-flex max-w-full min-w-0 align-middle", className)}
       onClick={(event) => event.stopPropagation()}
     >
-      <span
-        className={cn(
-          "cursor-text truncate select-text",
-          kind === "ip" && "font-mono tabular-nums",
-        )}
-        title={value}
-      >
-        {value}
-      </span>
-      <CopyValueButton value={value} />
-      {href && (
-        <a
-          className={valueActionClass}
-          href={href}
-          target="_blank"
-          rel="noopener noreferrer"
-          aria-label={lookupLabel}
-          title={lookupLabel}
+      <Popover.Root>
+        <Popover.Trigger
+          render={<span />}
+          nativeButton={false}
+          openOnHover
+          delay={150}
+          closeDelay={150}
+          className={cn(
+            "min-w-0 cursor-text truncate rounded-sm select-text focus-visible:outline-2 focus-visible:outline-ring",
+            kind === "ip" && "font-mono tabular-nums",
+          )}
         >
-          <ExternalLink aria-hidden="true" className="size-3.5" />
-        </a>
-      )}
+          {value}
+        </Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Positioner side="right" sideOffset={6} className="z-[60]">
+            <Popover.Popup
+              aria-label={t("valueActions", { value })}
+              className={cn(
+                "flex items-center gap-0.5 rounded-md bg-popover p-0.5 text-popover-foreground shadow-sm ring-1 ring-border/70 outline-none",
+                "motion-safe:data-open:transition-opacity motion-safe:duration-100 data-starting-style:opacity-0",
+                "pointer-fine:[&>:is(button,a)]:size-6 pointer-coarse:gap-2",
+              )}
+            >
+              <CopyValueButton value={value} />
+              {href && (
+                <>
+                  <span
+                    aria-hidden="true"
+                    className="h-3 w-px shrink-0 bg-border/70"
+                  />
+                  <a
+                    className={valueActionClass}
+                    href={href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    aria-label={lookupLabel}
+                    title={lookupLabel}
+                  >
+                    <ExternalLink aria-hidden="true" className="size-3.5" />
+                  </a>
+                </>
+              )}
+            </Popover.Popup>
+          </Popover.Positioner>
+        </Popover.Portal>
+      </Popover.Root>
     </span>
   );
 }

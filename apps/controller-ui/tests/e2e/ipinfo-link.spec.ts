@@ -16,6 +16,38 @@ test.beforeEach(async ({ page, request }) => {
   await login(page);
 });
 
+test("keeps address actions hidden until hover without moving the value", async ({
+  page,
+}) => {
+  await page.goto("/flows");
+  const value = page.getByText(ip, { exact: true });
+  const copy = page.getByRole("button", { name: `Copy ${ip}` });
+  const link = page.getByRole("link", { name: ipLookupLabel });
+  await expect(value).toBeVisible();
+  const before = await value.boundingBox();
+  await expect(copy).toBeHidden();
+  await expect(link).toBeHidden();
+
+  await value.hover();
+  await expect(copy).toBeVisible();
+  await expect(link).toBeVisible();
+  const popup = page.getByRole("dialog", { name: `Actions for ${ip}` });
+  const placed = (await popup.boundingBox())!;
+  expect(placed.x).toBeGreaterThanOrEqual(before!.x + before!.width);
+  expect(placed.y + placed.height / 2).toBeCloseTo(
+    before!.y + before!.height / 2,
+    0,
+  );
+  expect(placed.height).toBeLessThanOrEqual(28);
+  await copy.hover();
+  await expect(copy).toBeVisible();
+  expect(await value.boundingBox()).toEqual(before);
+
+  await page.getByRole("heading", { level: 1 }).hover();
+  await expect(copy).toBeHidden();
+  await expect(link).toBeHidden();
+});
+
 for (const path of [
   "/destinations?view=table",
   "/flows",
@@ -27,6 +59,7 @@ for (const path of [
   }) => {
     await page.goto(path);
 
+    await page.getByRole("button", { name: ip, exact: true }).hover();
     const copy = page.getByRole("button", { name: `Copy ${ip}` });
     const link = page.getByRole("link", { name: ipLookupLabel });
     await expect(copy).toBeVisible();
@@ -45,8 +78,11 @@ test("copies an IP with the keyboard and keeps the flow row available", async ({
   const copy = page.getByRole("button", { name: `Copy ${ip}` });
   const link = page.getByRole("link", { name: ipLookupLabel });
   const heading = page.getByRole("heading", { name: ip });
-  const text = page.getByText(ip, { exact: true });
-  await text.click();
+  const trigger = page.getByRole("button", { name: ip, exact: true });
+  await trigger.focus();
+  await expect(copy).toBeHidden();
+  await trigger.press("Enter");
+  await expect(copy).toBeFocused();
   await expect(heading).toHaveCount(0);
   expect(context.pages()).toHaveLength(1);
 
@@ -67,11 +103,15 @@ test("copies an IP with the keyboard and keeps the flow row available", async ({
   await page.getByRole("cell", { name: "192.168.2.77" }).click();
   await expect(heading).toBeVisible();
   await expect(page.getByText("No matching evidence")).toBeVisible();
-  const panel = page.getByRole("dialog");
-  await expect(panel.getByRole("button", { name: `Copy ${ip}` })).toBeVisible();
-  await expect(
-    panel.getByRole("link", { name: ipLookupLabel }),
-  ).toHaveAttribute("href", ipUrl);
+  const panel = page.getByRole("dialog", { name: ip, exact: true });
+  const panelTrigger = panel.getByRole("button", { name: ip, exact: true });
+  await panelTrigger.press("Enter");
+  await expect(copy).toBeVisible();
+  await expect(link).toHaveAttribute("href", ipUrl);
+  await copy.press("Escape");
+  await expect(copy).toBeHidden();
+  await expect(panel).toBeVisible();
+  await expect(panelTrigger).toBeFocused();
 });
 
 test("copies with the fallback when the clipboard write API rejects", async ({
@@ -85,6 +125,7 @@ test("copies with the fallback when the clipboard write API rejects", async ({
     });
   });
   await page.goto("/flows");
+  await page.getByRole("button", { name: ip, exact: true }).hover();
 
   const copy = page.getByRole("button", { name: `Copy ${ip}` });
   await copy.click();
@@ -145,7 +186,7 @@ test("dragging an address selection across cells leaves the table row closed", a
 }) => {
   await page.goto("/destinations?view=table");
   const row = page.getByRole("row").filter({
-    has: page.getByRole("button", { name: "Copy 104.18.32.47" }),
+    has: page.getByText("104.18.32.47", { exact: true }),
   });
   const address = row.getByText("104.18.32.47", { exact: true });
   const nextCell = row.getByRole("cell").nth(1);
@@ -161,7 +202,7 @@ test("dragging an address selection across cells leaves the table row closed", a
   expect(await page.evaluate(() => getSelection()?.toString())).toContain(
     "104.18.32.47",
   );
-  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.locator('[aria-modal="true"]')).toHaveCount(0);
   await expect(page).toHaveURL(/\/destinations\?view=table$/);
   await row.getByRole("cell", { name: "United States (US)" }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
@@ -172,6 +213,7 @@ test("offers domain lookups in flow rows and the overview ranking", async ({
 }) => {
   for (const path of ["/flows", "/netqmon"]) {
     await page.goto(path);
+    await page.getByRole("button", { name: domain, exact: true }).hover();
     await expect(
       page.getByRole("button", { name: `Copy ${domain}` }),
     ).toBeVisible();
@@ -203,27 +245,26 @@ test("uses the English Radar route for ASN rows, panels, and rankings", async ({
   const ranking = page
     .getByRole("heading", { name: "Top ASNs" })
     .locator("../..");
-  await expect(
-    ranking.getByRole("link", { name: asnLookupLabel }),
-  ).toHaveAttribute("href", asnUrl);
+  const copy = page.getByRole("button", { name: `Copy ${asn}` });
+  const link = page.getByRole("link", { name: asnLookupLabel });
+  await ranking.getByRole("button", { name: asn, exact: true }).hover();
+  await expect(link).toHaveAttribute("href", asnUrl);
   const row = page.getByRole("row").filter({
-    has: page.getByRole("button", { name: `Copy ${asn}` }),
+    has: page.getByRole("button", { name: asn, exact: true }),
   });
-  await expect(row.getByRole("link", { name: asnLookupLabel })).toHaveAttribute(
-    "href",
-    asnUrl,
-  );
-  await row.getByRole("button", { name: `Copy ${asn}` }).click();
+  await row.getByRole("button", { name: asn, exact: true }).hover();
+  await expect(
+    page.getByRole("dialog", { name: `Actions for ${asn}` }),
+  ).toHaveCount(1);
+  await expect(link).toHaveAttribute("href", asnUrl);
+  await copy.click();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(asn);
-  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.locator('[aria-modal="true"]')).toHaveCount(0);
   await row.getByRole("cell", { name: "United States (US)" }).click();
-  const panel = page.getByRole("dialog");
-  await expect(
-    panel.getByRole("button", { name: `Copy ${asn}` }),
-  ).toBeVisible();
-  await expect(
-    panel.getByRole("link", { name: asnLookupLabel }),
-  ).toHaveAttribute("href", asnUrl);
+  const panel = page.locator('[aria-modal="true"]');
+  await panel.getByRole("button", { name: asn, exact: true }).hover();
+  await expect(copy).toBeVisible();
+  await expect(link).toHaveAttribute("href", asnUrl);
 });
 
 test.describe("mobile domain lookup", () => {
@@ -240,7 +281,10 @@ test.describe("mobile domain lookup", () => {
     await page.goto("/destinations?view=table");
     await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
 
+    const trigger = page.getByRole("button", { name: domain, exact: true });
     const copy = page.getByRole("button", { name: `复制 ${domain}` });
+    await expect(copy).toBeHidden();
+    await trigger.tap();
     const lookupLabel = `在 Cloudflare Radar 查询 ${domain}（在新标签页打开）`;
     const link = page.getByRole("link", { name: lookupLabel });
     await expect(link).toHaveAttribute("href", domainUrl);
@@ -266,14 +310,11 @@ test.describe("mobile domain lookup", () => {
     await expect(popup).toHaveURL(domainUrl);
     await popup.close();
 
-    const row = page.getByRole("row").filter({ has: copy });
+    const row = page.getByRole("row").filter({ has: trigger });
     await row.getByRole("cell", { name: "United States (US)" }).tap();
-    const panel = page.getByRole("dialog");
-    await expect(
-      panel.getByRole("button", { name: `复制 ${domain}` }),
-    ).toBeVisible();
-    await expect(
-      panel.getByRole("link", { name: lookupLabel }),
-    ).toHaveAttribute("href", domainUrl);
+    const panel = page.locator('[aria-modal="true"]');
+    await panel.getByRole("button", { name: domain, exact: true }).tap();
+    await expect(copy).toBeVisible();
+    await expect(link).toHaveAttribute("href", domainUrl);
   });
 });
