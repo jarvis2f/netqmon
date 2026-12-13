@@ -5,7 +5,6 @@
 //! emitted rule verdicts and degrades coverage to `partial` with explicit reason codes.
 
 use std::borrow::Borrow;
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -54,6 +53,9 @@ const EST_PEER_ENTRY_BYTES: u64 = 96;
 const EST_REMOTE_PORT_ENTRY_BYTES: u64 = 32;
 const EST_MINUTE_ENTRY_BYTES: u64 = 48;
 const EST_SESSION_BASE_BYTES: u64 = 64;
+const EST_OUTPUT_RECORD_BASE_BYTES: u64 = 384;
+const EST_RULE_HIT_BASE_BYTES: u64 = 48;
+const EST_REASON_CODE_ENTRY_BYTES: u64 = 8;
 
 /// Explicit threshold definition for counting an active minute.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -232,15 +234,38 @@ pub fn complete_coverage(window: BehaviorWindow) -> BehaviorCoverage {
     }
 }
 
-/// Returns `true` when coverage is complete and carries no degradation signals.
+/// Returns `true` when coverage is internally complete and carries no degradation signals.
 #[must_use]
 pub fn is_coverage_complete(coverage: &BehaviorCoverage) -> bool {
     coverage.completeness == BehaviorCompleteness::Complete
+        && coverage.effective_from_ms == coverage.requested_from_ms
+        && coverage.effective_to_ms == coverage.requested_to_ms
         && !coverage.retention_clipped
         && !coverage.history_unconfirmed
         && !coverage.scan_partial
+        && coverage.detail_loss.known
+        && coverage
+            .detail_loss
+            .since_ms
+            .is_some_and(|since| since <= coverage.effective_from_ms)
         && !coverage.detail_loss.overlaps_window
+        && !(coverage.detail_loss.rows > 0
+            && (coverage.detail_loss.first_ms.is_none() || coverage.detail_loss.last_ms.is_none()))
         && coverage.reason_codes.is_empty()
+}
+
+/// Returns `true` when coverage is complete and its requested and effective bounds exactly
+/// match `window`.
+#[must_use]
+pub fn is_coverage_complete_for_window(
+    window: BehaviorWindow,
+    coverage: &BehaviorCoverage,
+) -> bool {
+    coverage.requested_from_ms == window.from_ms()
+        && coverage.requested_to_ms == window.to_ms()
+        && coverage.effective_from_ms == window.from_ms()
+        && coverage.effective_to_ms == window.to_ms()
+        && is_coverage_complete(coverage)
 }
 
 /// Fixed-point evaluation of `MultiPeerUpload` on port-level features.
@@ -329,8 +354,9 @@ fn evaluate_sustained_direction(
             >= total.saturating_mul(u128::from(config.sustained_min_share_pct))
 }
 
-/// Evaluates applicable rules for one group, returning an empty map when coverage is incomplete
-/// or the window duration does not match `config.required_window_ms`.
+/// Evaluates applicable rules for one group, returning an empty map when coverage is incomplete,
+/// the group is non-Internet or unidentified, or the window duration does not match
+/// `config.required_window_ms`.
 #[must_use]
 pub fn evaluate_rules_for_group(
     window: BehaviorWindow,
@@ -340,7 +366,12 @@ pub fn evaluate_rules_for_group(
     config: &BehaviorRuleConfig,
 ) -> BTreeMap<BehaviorRuleId, BehaviorRuleHit> {
     let mut rules = BTreeMap::new();
-    if !is_coverage_complete(coverage) {
+    if !is_coverage_complete_for_window(window, coverage) {
+        return rules;
+    }
+    if group_scope(group) != BehaviorScope::Internet
+        || group_device_id(group) == DeviceId::UNIDENTIFIED
+    {
         return rules;
     }
     if let Some(required_ms) = config.required_window_ms
@@ -538,18 +569,21 @@ impl GroupAccumulator {
         }
 
         let mut bidirectional_peers = 0_u64;
-        let mut peer_uploads: Vec<(Reverse<u64>, CanonicalIp)> =
-            Vec::with_capacity(self.peers.len());
+        let mut top10: [Option<(u64, CanonicalIp)>; 10] = [None; 10];
+        let mut top10_len = 0_usize;
         for (&remote_ip, traffic) in &self.peers {
             if traffic.upload_bytes > 0 && traffic.download_bytes > 0 {
                 bidirectional_peers += 1;
             }
-            peer_uploads.push((Reverse(traffic.upload_bytes), remote_ip));
+            insert_top10(
+                &mut top10,
+                &mut top10_len,
+                (traffic.upload_bytes, remote_ip),
+            );
         }
-        peer_uploads.sort_unstable();
 
         let mut top10_peer_upload_bytes = 0_u64;
-        for (Reverse(bytes), _) in peer_uploads.into_iter().take(10) {
+        for &(bytes, _) in top10.iter().take(top10_len).flatten() {
             top10_peer_upload_bytes = checked_add_flag(top10_peer_upload_bytes, bytes, overflow);
         }
 
@@ -591,7 +625,7 @@ impl BehaviorEvaluator {
         config: BehaviorRuleConfig,
     ) -> Self {
         let mut coverage = base_coverage;
-        normalize_coverage(&mut coverage);
+        normalize_coverage_for_window(window, &mut coverage);
         Self {
             window,
             coverage,
@@ -607,6 +641,10 @@ impl BehaviorEvaluator {
 
     /// Streams one `FeatureInput` slice into the evaluator, enforcing all configured budgets.
     pub fn push(&mut self, record: &FeatureInput) {
+        if self.rows_examined > self.budget.max_rows {
+            self.mark_budget_exceeded(BehaviorReasonCode::BudgetRowsExceeded);
+            return;
+        }
         self.rows_examined = self.rows_examined.saturating_add(1);
         if self.rows_examined > self.budget.max_rows {
             self.mark_budget_exceeded(BehaviorReasonCode::BudgetRowsExceeded);
@@ -638,7 +676,8 @@ impl BehaviorEvaluator {
         self.apply_to_group(port_key, record);
     }
 
-    /// Streams an iterator of `FeatureInput` items into the evaluator.
+    /// Streams an iterator of `FeatureInput` items into the evaluator, stopping immediately
+    /// after the overflow probe beyond `budget.max_rows`.
     pub fn extend<I>(&mut self, records: I)
     where
         I: IntoIterator,
@@ -646,13 +685,32 @@ impl BehaviorEvaluator {
     {
         for record in records {
             self.push(record.borrow());
+            if self.rows_examined > self.budget.max_rows {
+                break;
+            }
         }
     }
 
     /// Finalizes feature summaries, evaluates applicable rules, and emits deterministic records
     /// sorted by `(window, group)`.
+    ///
+    /// When any resource budget truncation occurs, partial per-group state would depend on
+    /// input arrival order, so `records` is cleared while preserving `coverage` and runtime
+    /// diagnostics for deterministic degraded output.
     #[must_use]
     pub fn finish(mut self) -> BehaviorEvaluationOutput {
+        if has_budget_truncation(&self.coverage) {
+            return BehaviorEvaluationOutput {
+                window: self.window,
+                coverage: self.coverage,
+                records: Vec::new(),
+                rows_examined: self.rows_examined,
+                groups_tracked: self.groups.len(),
+                peer_entries_tracked: self.peer_entries_tracked,
+                estimated_memory_bytes: self.estimated_memory_bytes,
+            };
+        }
+
         let mut summaries = Vec::with_capacity(self.groups.len());
         let mut summarize_overflow = self.counter_overflow;
 
@@ -669,7 +727,12 @@ impl BehaviorEvaluator {
             self.mark_counter_overflow();
         }
 
-        let mut records = Vec::with_capacity(summaries.len());
+        let mut records = Vec::new();
+        let reason_codes_mem = u64::try_from(self.coverage.reason_codes.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(EST_REASON_CODE_ENTRY_BYTES);
+        let version_len = u64::try_from(self.config.rule_version.len()).unwrap_or(u64::MAX);
+
         for (group, features) in summaries {
             let rules = evaluate_rules_for_group(
                 self.window,
@@ -678,6 +741,16 @@ impl BehaviorEvaluator {
                 &features,
                 &self.config,
             );
+            let rules_mem = u64::try_from(rules.len())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(EST_RULE_HIT_BASE_BYTES.saturating_add(version_len));
+            let record_mem = EST_OUTPUT_RECORD_BASE_BYTES
+                .saturating_add(reason_codes_mem)
+                .saturating_add(rules_mem);
+            if !self.try_charge_memory(record_mem) {
+                records.clear();
+                break;
+            }
             records.push(BehaviorJsonlRecord {
                 window: self.window,
                 group,
@@ -807,7 +880,8 @@ where
     evaluator.finish()
 }
 
-/// Evaluates `inputs` across each configuration in `configs` for sensitivity studies.
+/// Evaluates `inputs` across each configuration in `configs` for sensitivity studies in a
+/// single bounded pass without collecting the entire iterator up front.
 #[must_use]
 pub fn evaluate_sensitivity_matrix<'a, I>(
     window: BehaviorWindow,
@@ -819,22 +893,33 @@ pub fn evaluate_sensitivity_matrix<'a, I>(
 where
     I: IntoIterator<Item = &'a FeatureInput>,
 {
-    let collected: Vec<&'a FeatureInput> = inputs.into_iter().collect();
+    if configs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut evaluators: Vec<BehaviorEvaluator> = configs
+        .iter()
+        .map(|config| BehaviorEvaluator::new(window, base_coverage.clone(), budget, config.clone()))
+        .collect();
+
+    let mut rows_seen = 0_u64;
+    for record in inputs {
+        rows_seen = rows_seen.saturating_add(1);
+        for evaluator in &mut evaluators {
+            evaluator.push(record);
+        }
+        if rows_seen > budget.max_rows {
+            break;
+        }
+    }
+
     configs
         .iter()
-        .map(|config| {
-            let output = evaluate_behavior(
-                window,
-                base_coverage.clone(),
-                budget,
-                config.clone(),
-                collected.iter().copied(),
-            );
-            SensitivityEvaluation {
-                rule_version: config.rule_version.clone(),
-                config: config.clone(),
-                output,
-            }
+        .zip(evaluators)
+        .map(|(config, evaluator)| SensitivityEvaluation {
+            rule_version: config.rule_version.clone(),
+            config: config.clone(),
+            output: evaluator.finish(),
         })
         .collect()
 }
@@ -935,13 +1020,125 @@ const fn checked_add_flag(lhs: u64, rhs: u64, overflow: &mut bool) -> u64 {
     }
 }
 
-fn normalize_coverage(coverage: &mut BehaviorCoverage) {
+const fn group_scope(group: BehaviorGroupKey) -> BehaviorScope {
+    match group {
+        BehaviorGroupKey::Device(key) => key.scope,
+        BehaviorGroupKey::Port(key) => key.scope,
+    }
+}
+
+const fn group_device_id(group: BehaviorGroupKey) -> DeviceId {
+    match group {
+        BehaviorGroupKey::Device(key) => key.device_id,
+        BehaviorGroupKey::Port(key) => key.device_id,
+    }
+}
+
+fn insert_top10(
+    top10: &mut [Option<(u64, CanonicalIp)>; 10],
+    len: &mut usize,
+    candidate: (u64, CanonicalIp),
+) {
+    let mut pos = *len;
+    while pos > 0 {
+        let prev = top10[pos - 1].expect("initialized prefix");
+        let candidate_beats_prev =
+            candidate.0 > prev.0 || (candidate.0 == prev.0 && candidate.1 < prev.1);
+        if candidate_beats_prev {
+            pos -= 1;
+        } else {
+            break;
+        }
+    }
+    if pos >= top10.len() {
+        return;
+    }
+    let new_len = (*len + 1).min(top10.len());
+    let mut idx = new_len - 1;
+    while idx > pos {
+        top10[idx] = top10[idx - 1];
+        idx -= 1;
+    }
+    top10[pos] = Some(candidate);
+    *len = new_len;
+}
+
+fn has_budget_truncation(coverage: &BehaviorCoverage) -> bool {
+    coverage.reason_codes.iter().any(|code| {
+        matches!(
+            code,
+            BehaviorReasonCode::BudgetRowsExceeded
+                | BehaviorReasonCode::BudgetMemoryExceeded
+                | BehaviorReasonCode::BudgetTimeExceeded
+                | BehaviorReasonCode::BudgetCandidatesExceeded
+                | BehaviorReasonCode::BudgetGroupsExceeded
+                | BehaviorReasonCode::BudgetPeersExceeded
+        )
+    })
+}
+
+fn normalize_coverage_for_window(window: BehaviorWindow, coverage: &mut BehaviorCoverage) {
+    if coverage.requested_from_ms != window.from_ms() || coverage.requested_to_ms != window.to_ms()
+    {
+        coverage
+            .reason_codes
+            .insert(BehaviorReasonCode::InvalidWindow);
+    }
+    if coverage.effective_from_ms != window.from_ms() || coverage.effective_to_ms != window.to_ms()
+    {
+        if coverage.retention_clipped
+            || coverage
+                .retained_from_ms
+                .is_some_and(|retained| retained > window.from_ms())
+        {
+            coverage.retention_clipped = true;
+            coverage
+                .reason_codes
+                .insert(BehaviorReasonCode::RetentionClipped);
+        } else {
+            coverage.scan_partial = true;
+            coverage
+                .reason_codes
+                .insert(BehaviorReasonCode::ScanPartial);
+        }
+    }
+    if !coverage.detail_loss.known
+        || coverage
+            .detail_loss
+            .since_ms
+            .is_none_or(|since| since > coverage.effective_from_ms)
+    {
+        coverage.history_unconfirmed = true;
+        coverage
+            .reason_codes
+            .insert(BehaviorReasonCode::HistoryUnconfirmed);
+    }
+    if coverage.detail_loss.overlaps_window
+        || (coverage.detail_loss.rows > 0
+            && (coverage.detail_loss.first_ms.is_none() || coverage.detail_loss.last_ms.is_none()))
+    {
+        coverage.detail_loss.overlaps_window = true;
+        coverage
+            .reason_codes
+            .insert(BehaviorReasonCode::DetailLossOverlap);
+    }
+    if coverage.retention_clipped {
+        coverage
+            .reason_codes
+            .insert(BehaviorReasonCode::RetentionClipped);
+    }
+    if coverage.history_unconfirmed {
+        coverage
+            .reason_codes
+            .insert(BehaviorReasonCode::HistoryUnconfirmed);
+    }
+    if coverage.scan_partial {
+        coverage
+            .reason_codes
+            .insert(BehaviorReasonCode::ScanPartial);
+    }
     if coverage.completeness == BehaviorCompleteness::Complete
-        && (coverage.retention_clipped
-            || coverage.history_unconfirmed
-            || coverage.scan_partial
-            || coverage.detail_loss.overlaps_window
-            || !coverage.reason_codes.is_empty())
+        && !is_coverage_complete_for_window(window, coverage)
     {
         coverage.completeness = BehaviorCompleteness::Partial;
     }

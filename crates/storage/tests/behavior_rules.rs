@@ -10,9 +10,9 @@ use netqmon_storage::behavior::rules::{
     BehaviorLedgerKey, BehaviorLedgerTotals, BehaviorRuleConfig, DEFAULT_ACTIVE_MINUTE_BYTES,
     DEFAULT_MULTI_PEER_MIN_UPLOAD_BYTES, DEFAULT_RULE_VERSION, DEFAULT_SUSTAINED_MIN_BYTES,
     complete_coverage, default_sensitivity_configs, encode_jsonl, evaluate_behavior,
-    evaluate_multi_peer_upload, evaluate_sensitivity_matrix, evaluate_sustained_download,
-    evaluate_sustained_upload, is_device_any_rule_candidate, is_device_candidate_for_rule,
-    summarize_ledger,
+    evaluate_multi_peer_upload, evaluate_rules_for_group, evaluate_sensitivity_matrix,
+    evaluate_sustained_download, evaluate_sustained_upload, is_device_any_rule_candidate,
+    is_device_candidate_for_rule, summarize_ledger,
 };
 use netqmon_storage::behavior::{
     BehaviorBudget, BehaviorCompleteness, BehaviorContribRecord, BehaviorDetailLoss,
@@ -182,11 +182,7 @@ fn build_multi_peer_slices(
             "minute {m} got {total} < {minute_bytes}"
         );
     }
-    if below_threshold_minute_bytes > 0 && active_minutes < 10 {
-        // Add a tiny upload on an inactive minute (within existing peer 0 so distinct_remote_ips stays exact).
-        let extra = below_threshold_minute_bytes.min(per_peer_upload[0]);
-        let _ = extra;
-    }
+    let _ = below_threshold_minute_bytes;
 
     if total_download_bytes > 0 {
         slices.push(make_slice(
@@ -1217,9 +1213,9 @@ fn cross_gateway_isolation_unidentified_device_and_port_zero() {
         })
         .unwrap();
     assert_eq!(gw1_dev.features.upload_bytes, 80_000_000);
-    assert!(gw1_dev.rules[&BehaviorRuleId::SustainedUpload].hit);
+    assert!(gw1_dev.rules.is_empty());
     assert_eq!(gw2_dev.features.upload_bytes, 1_000_000);
-    assert!(!gw2_dev.rules[&BehaviorRuleId::SustainedUpload].hit);
+    assert!(gw2_dev.rules.is_empty());
 
     let gw1_port = out
         .records
@@ -1237,6 +1233,73 @@ fn cross_gateway_isolation_unidentified_device_and_port_zero() {
         })
         .unwrap();
     assert_eq!(gw1_port.features.upload_bytes, 80_000_000);
+    assert!(gw1_port.rules.is_empty());
+
+    // Two unrelated unidentified clients on the same gateway contributing 40 MB across
+    // 4 disjoint minutes each must NOT combine into a spurious SustainedUpload hit,
+    // while their ledger totals reconcile with 0 diff.
+    let mut two_unidentified = Vec::new();
+    for m in 0..4 {
+        two_unidentified.push(make_slice(
+            m,
+            GatewayId(1),
+            DeviceId::UNIDENTIFIED,
+            BehaviorScope::Internet,
+            doc_client_ip(10),
+            12_000,
+            doc_remote_ip(1),
+            443,
+            6,
+            Direction::Upload,
+            1_000,
+            10_000_000,
+            0,
+            false,
+        ));
+    }
+    for m in 4..8 {
+        two_unidentified.push(make_slice(
+            m,
+            GatewayId(1),
+            DeviceId::UNIDENTIFIED,
+            BehaviorScope::Internet,
+            doc_client_ip(11),
+            12_001,
+            doc_remote_ip(2),
+            443,
+            6,
+            Direction::Upload,
+            1_000,
+            10_000_000,
+            0,
+            false,
+        ));
+    }
+    let out_two = evaluate_behavior(
+        window,
+        complete_coverage(window),
+        BehaviorBudget::default(),
+        BehaviorRuleConfig::default(),
+        &two_unidentified,
+    );
+    let combined_unid = out_two
+        .records
+        .iter()
+        .find(|r| {
+            r.group
+                == BehaviorGroupKey::Device(DeviceGroupKey {
+                    gateway_id: GatewayId(1),
+                    device_id: DeviceId::UNIDENTIFIED,
+                    scope: BehaviorScope::Internet,
+                })
+        })
+        .unwrap();
+    assert_eq!(combined_unid.features.upload_bytes, 80_000_000);
+    assert_eq!(combined_unid.features.active_upload_minutes, 8);
+    assert!(combined_unid.rules.is_empty());
+    let two_ledger = summarize_ledger(window, &two_unidentified);
+    let two_ledger_upload: u64 = two_ledger.totals.values().map(|v| v.upload_bytes).sum();
+    assert_eq!(two_ledger_upload, 80_000_000);
 
     // Ledger reconciliation for Internet scope matches DeviceGroupKey sums with 0 diff
     let ledger = summarize_ledger(window, &slices);
@@ -1665,4 +1728,291 @@ fn sensitivity_matrix_diverges_on_borderline_inputs() {
     assert!(port_hit_c("tb-v1-active-gt0"));
     assert!(!port_hit_c("tb-v1-active-high"));
     assert!(port_hit_c("tb-v1-top10-total"));
+}
+
+#[test]
+fn incomplete_coverage_and_mismatched_windows_suppress_verdicts() {
+    let window = std_window();
+    let config = BehaviorRuleConfig::default();
+    let slices = build_multi_peer_slices(500, 70_000_000, 0, 30_000_000, 5, 65_536, 0);
+
+    // 1. detail_loss.known == false -> HistoryUnconfirmed + Partial + empty rules
+    let mut unknown_loss = complete_coverage(window);
+    unknown_loss.detail_loss.known = false;
+    let out_unknown = evaluate_behavior(
+        window,
+        unknown_loss,
+        BehaviorBudget::default(),
+        config.clone(),
+        &slices,
+    );
+    assert_eq!(
+        out_unknown.coverage.completeness,
+        BehaviorCompleteness::Partial
+    );
+    assert!(out_unknown.coverage.history_unconfirmed);
+    assert!(
+        out_unknown
+            .coverage
+            .reason_codes
+            .contains(&BehaviorReasonCode::HistoryUnconfirmed)
+    );
+    assert!(!out_unknown.records.is_empty());
+    for rec in &out_unknown.records {
+        assert!(rec.rules.is_empty());
+    }
+
+    // 2. detail_loss.since_ms > effective_from_ms -> HistoryUnconfirmed + Partial + empty rules
+    let mut late_since = complete_coverage(window);
+    late_since.detail_loss.since_ms = Some(window.from_ms() + 1);
+    let out_late = evaluate_behavior(
+        window,
+        late_since,
+        BehaviorBudget::default(),
+        config.clone(),
+        &slices,
+    );
+    assert_eq!(
+        out_late.coverage.completeness,
+        BehaviorCompleteness::Partial
+    );
+    assert!(
+        out_late
+            .coverage
+            .reason_codes
+            .contains(&BehaviorReasonCode::HistoryUnconfirmed)
+    );
+    for rec in &out_late.records {
+        assert!(rec.rules.is_empty());
+    }
+
+    // 3. Mismatched effective window bounds -> Partial + empty rules
+    let mut mismatched = complete_coverage(window);
+    mismatched.effective_from_ms = window.from_ms() + MINUTE_MS;
+    let out_mismatch = evaluate_behavior(
+        window,
+        mismatched,
+        BehaviorBudget::default(),
+        config.clone(),
+        &slices,
+    );
+    assert_eq!(
+        out_mismatch.coverage.completeness,
+        BehaviorCompleteness::Partial
+    );
+    for rec in &out_mismatch.records {
+        assert!(rec.rules.is_empty());
+    }
+
+    // 4. Direct evaluate_rules_for_group rejects non-Internet scope & unidentified devices
+    let complete = complete_coverage(window);
+    let qualifying = BehaviorFeatureSummary {
+        upload_bytes: 80_000_000,
+        download_bytes: 0,
+        active_upload_minutes: 8,
+        active_download_minutes: 0,
+        distinct_remote_ips: 500,
+        distinct_remote_ports: 1,
+        unique_sessions: 500,
+        bidirectional_peers: 0,
+        top10_peer_upload_bytes: 10_000_000,
+        unknown_bytes: 0,
+    };
+    let non_internet = BehaviorGroupKey::Device(DeviceGroupKey {
+        gateway_id: GatewayId(1),
+        device_id: DeviceId(10),
+        scope: BehaviorScope::Internal,
+    });
+    assert!(
+        evaluate_rules_for_group(window, &complete, non_internet, &qualifying, &config).is_empty()
+    );
+    let unidentified = BehaviorGroupKey::Device(DeviceGroupKey {
+        gateway_id: GatewayId(1),
+        device_id: DeviceId::UNIDENTIFIED,
+        scope: BehaviorScope::Internet,
+    });
+    assert!(
+        evaluate_rules_for_group(window, &complete, unidentified, &qualifying, &config).is_empty()
+    );
+
+    // 5. Zero-denominator branches with relaxed prerequisites
+    let relaxed = BehaviorRuleConfig {
+        multi_peer_min_remote_ips: 0,
+        multi_peer_min_upload_bytes: 0,
+        multi_peer_min_active_minutes: 0,
+        sustained_min_bytes: 0,
+        sustained_min_active_minutes: 0,
+        ..config
+    };
+    let zero_features = BehaviorFeatureSummary::default();
+    assert!(!evaluate_multi_peer_upload(&zero_features, &relaxed));
+    assert!(!evaluate_sustained_upload(&zero_features, &relaxed));
+    assert!(!evaluate_sustained_download(&zero_features, &relaxed));
+}
+
+#[test]
+fn bounded_iterator_consumption_and_order_independent_truncation() {
+    let window = std_window();
+    let coverage = complete_coverage(window);
+    let config = BehaviorRuleConfig::default();
+
+    let mut slices = Vec::new();
+    for dev in 1..=6_u32 {
+        slices.push(make_slice(
+            0,
+            GatewayId(1),
+            DeviceId(u64::from(dev)),
+            BehaviorScope::Internet,
+            doc_client_ip(u8::try_from(dev).unwrap()),
+            40_000 + u16::try_from(dev).unwrap(),
+            doc_remote_ip(dev),
+            443,
+            17,
+            Direction::Upload,
+            1_000,
+            200_000,
+            0,
+            false,
+        ));
+    }
+
+    // Iterator that panics if advanced past max_rows + 1 (overflow probe).
+    let max_rows = 2_u64;
+    let bounded_iter = slices.iter().enumerate().map(|(idx, item)| {
+        assert!(
+            (idx as u64) <= max_rows,
+            "iterator advanced past max_rows + 1 at index {idx}"
+        );
+        item
+    });
+    let row_budget = BehaviorBudget {
+        max_rows,
+        ..BehaviorBudget::default()
+    };
+    let out = evaluate_behavior(
+        window,
+        coverage.clone(),
+        row_budget,
+        config.clone(),
+        bounded_iter,
+    );
+    assert_eq!(out.rows_examined, max_rows + 1);
+    assert!(out.records.is_empty());
+    assert!(
+        out.coverage
+            .reason_codes
+            .contains(&BehaviorReasonCode::BudgetRowsExceeded)
+    );
+
+    // Same bounded-consumption guarantee for evaluate_sensitivity_matrix.
+    let configs = default_sensitivity_configs();
+    let bounded_matrix_iter = slices.iter().enumerate().map(|(idx, item)| {
+        assert!(
+            (idx as u64) <= max_rows,
+            "sensitivity iterator advanced past max_rows + 1 at index {idx}"
+        );
+        item
+    });
+    let matrix =
+        evaluate_sensitivity_matrix(window, &coverage, row_budget, &configs, bounded_matrix_iter);
+    assert_eq!(matrix.len(), configs.len());
+    for eval in &matrix {
+        assert!(eval.output.records.is_empty());
+        assert!(
+            eval.output
+                .coverage
+                .reason_codes
+                .contains(&BehaviorReasonCode::BudgetRowsExceeded)
+        );
+    }
+
+    // Order independence under each budget truncation (forward vs reversed vs shuffled).
+    let mut reversed = slices.clone();
+    reversed.reverse();
+    let mut shuffled = slices.clone();
+    shuffle_deterministic(&mut shuffled, 0xA11C_E55E_1234_5678);
+
+    for budget in [
+        BehaviorBudget {
+            max_rows: 1,
+            ..BehaviorBudget::default()
+        },
+        BehaviorBudget {
+            max_groups: 2,
+            ..BehaviorBudget::default()
+        },
+        BehaviorBudget {
+            max_peers: 2,
+            ..BehaviorBudget::default()
+        },
+        BehaviorBudget {
+            max_memory_bytes: 512,
+            ..BehaviorBudget::default()
+        },
+    ] {
+        let out_fwd = evaluate_behavior(window, coverage.clone(), budget, config.clone(), &slices);
+        let out_rev =
+            evaluate_behavior(window, coverage.clone(), budget, config.clone(), &reversed);
+        let out_shuf =
+            evaluate_behavior(window, coverage.clone(), budget, config.clone(), &shuffled);
+        assert_eq!(
+            encode_jsonl(&out_fwd.records).unwrap(),
+            encode_jsonl(&out_rev.records).unwrap()
+        );
+        assert_eq!(
+            encode_jsonl(&out_fwd.records).unwrap(),
+            encode_jsonl(&out_shuf.records).unwrap()
+        );
+        assert_eq!(out_fwd.coverage, out_rev.coverage);
+        assert_eq!(out_fwd.coverage, out_shuf.coverage);
+        assert!(out_fwd.records.is_empty());
+    }
+}
+
+#[test]
+fn finalization_memory_accounting_enforces_budget_with_large_rule_version() {
+    let window = std_window();
+    let coverage = complete_coverage(window);
+    let slices = vec![make_slice(
+        0,
+        GatewayId(1),
+        DeviceId(20),
+        BehaviorScope::Internet,
+        doc_client_ip(20),
+        45_000,
+        doc_remote_ip(1),
+        443,
+        6,
+        Direction::Upload,
+        1_000,
+        100_000,
+        0,
+        false,
+    )];
+
+    // Enough memory for accumulating 2 groups + 1 peer, but NOT for emitting records with
+    // a 4 KiB rule_version string cloned across emitted rule verdicts.
+    let large_version_config = BehaviorRuleConfig {
+        rule_version: "v".repeat(4_096),
+        ..BehaviorRuleConfig::default()
+    };
+    let tight_budget = BehaviorBudget {
+        max_memory_bytes: 2_048,
+        ..BehaviorBudget::default()
+    };
+    let out = evaluate_behavior(
+        window,
+        coverage,
+        tight_budget,
+        large_version_config,
+        &slices,
+    );
+    assert_eq!(out.coverage.completeness, BehaviorCompleteness::Partial);
+    assert!(
+        out.coverage
+            .reason_codes
+            .contains(&BehaviorReasonCode::BudgetMemoryExceeded)
+    );
+    assert!(out.records.is_empty());
+    assert!(out.estimated_memory_bytes <= tight_budget.max_memory_bytes);
 }
