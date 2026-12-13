@@ -58,6 +58,7 @@ pub use crate::fact::{
 };
 pub use crate::store::TimeWindow;
 
+mod behavior;
 mod client_scan;
 mod maintenance;
 mod projection;
@@ -66,6 +67,7 @@ mod session_query;
 mod summaries;
 mod types;
 
+pub use behavior::{BehaviorChange, BehaviorChanges, InternetSlice};
 pub use client_scan::ClientAssociationRecord;
 use projection::*;
 use session::*;
