@@ -114,7 +114,7 @@ const detailTables = [
     headers: {
       applications: ["Name", ...trafficHeaders],
       domains: ["Domain", ...trafficHeaders],
-      destinations: ["Destination", ...trafficHeaders],
+      destinations: ["Destination", "ASN / ISP", ...trafficHeaders],
       flows: [
         "Time",
         "Classification",

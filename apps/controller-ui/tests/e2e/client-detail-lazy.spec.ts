@@ -8,8 +8,8 @@ function requestPath(request: Request) {
 const clientPage = "/clients/101";
 const detailPath = "/api/clients/101";
 const trafficPath = "/api/clients/101/traffic";
-const associationsPath = "/api/clients/101/associations";
-const flowsPath = "/api/clients/101/flows";
+const associationsPath = "/api/clients/101/associations/v2";
+const flowsPath = "/api/clients/101/flows/v2";
 
 test.beforeEach(async ({ page, request }) => {
   await setCollectorScenario(request, "live");
@@ -38,9 +38,7 @@ test("loads only detail and traffic before a tab is opened", async ({
   await Promise.all([detailLoaded, trafficLoaded]);
   await expect(page.getByText("Known addresses")).toBeVisible();
 
-  expect(requested.filter((path) => path.includes("associations"))).toEqual(
-    [],
-  );
+  expect(requested.filter((path) => path.includes("associations"))).toEqual([]);
   expect(requested.filter((path) => path.includes("flows"))).toEqual([]);
   expect(new Set(requested)).toEqual(new Set([detailPath, trafficPath]));
 });
@@ -66,6 +64,9 @@ test("loads associations once and shares them across relation tabs", async ({
   await page.getByRole("tab", { name: "Applications" }).click();
   await associationsLoaded;
   await expect(page.getByRole("row", { name: /youtube/i })).toBeVisible();
+  await expect(
+    page.getByTestId("client-unattributed-applications"),
+  ).toBeVisible();
   expect(associationRequests).toHaveLength(1);
 
   await page.getByRole("tab", { name: "Domains" }).click();
@@ -74,6 +75,8 @@ test("loads associations once and shares them across relation tabs", async ({
   ).toBeVisible();
   await page.getByRole("tab", { name: "Destinations" }).click();
   await expect(page.getByRole("row", { name: /chatgpt\.com/ })).toBeVisible();
+  await page.getByRole("tab", { name: "Ports" }).click();
+  await expect(page.getByRole("row", { name: /443/ })).toBeVisible();
   await page.getByRole("tab", { name: "Applications" }).click();
   await expect(page.getByRole("row", { name: /youtube/i })).toBeVisible();
 
@@ -149,7 +152,7 @@ test("loads flows only when the flows tab is opened", async ({ page }) => {
 });
 
 test("warns when association results are truncated", async ({ page }) => {
-  await page.route("**/api/clients/101/associations*", async (route) => {
+  await page.route("**/api/clients/101/associations/v2*", async (route) => {
     const url = new URL(route.request().url());
     url.searchParams.set("truncated", "1");
     await route.continue({ url: url.toString() });
@@ -159,9 +162,7 @@ test("warns when association results are truncated", async ({ page }) => {
 
   const notice = page.getByTestId("client-detail-truncated");
   await expect(notice).toBeVisible();
-  await expect(
-    notice.getByText("Results may be incomplete"),
-  ).toBeVisible();
+  await expect(notice.getByText("Results may be incomplete")).toBeVisible();
   await expect(notice).toHaveCount(1);
   await expect(page.getByRole("row", { name: /youtube/i })).toBeVisible();
 });

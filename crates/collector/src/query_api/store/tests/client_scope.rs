@@ -196,6 +196,45 @@ async fn client_associations_match_the_three_legacy_relations() {
 }
 
 #[tokio::test]
+async fn client_associations_v2_is_explicitly_versioned_and_keeps_legacy_arrays() {
+    let (_dir, state) = cooled_client_fixture();
+    let window = format!("from={}&to={}", 10 * DAY, 10 * DAY + 12 * HOUR);
+    let legacy = ok(
+        &state,
+        &format!("/internal/clients/1/associations?{window}"),
+    )
+    .await;
+    assert!(legacy["data"]["applications"].is_array());
+    assert!(legacy["data"]["domains"].is_array());
+    assert!(legacy["data"]["destinations"].is_array());
+
+    let v2 = ok(
+        &state,
+        &format!("/internal/clients/1/associations/v2?{window}"),
+    )
+    .await;
+    let data = &v2["data"];
+    assert_eq!(data["contract"], "client-associations-v2");
+    for group in ["applications", "domains", "destinations"] {
+        assert_eq!(data[group]["basis"], "rollup_window", "{group}");
+        assert_eq!(data[group]["coverage_ref"], "coverage.rollup", "{group}");
+        assert!(data[group]["items"].is_array(), "{group}");
+    }
+    assert_eq!(data["ports"]["basis"], "session_lifetime");
+    assert_eq!(data["ports"]["coverage_ref"], "coverage.session");
+    assert_eq!(data["coverage"]["rollup"]["basis"], "rollup_window");
+    assert_eq!(data["coverage"]["session"]["basis"], "session_lifetime");
+    for group in ["applications", "domains", "destinations"] {
+        assert_eq!(
+            data["session"][group]["basis"], "session_lifetime",
+            "{group}"
+        );
+    }
+    assert!(data["totals"]["rollup"].is_object());
+    assert!(data["totals"]["session"].is_object());
+}
+
+#[tokio::test]
 async fn unknown_device_returns_empty_association_groups() {
     let (_dir, state) = cooled_client_fixture();
     let body = ok(
@@ -210,6 +249,32 @@ async fn unknown_device_returns_empty_association_groups() {
     assert_eq!(
         body["data"],
         json!({ "applications": [], "domains": [], "destinations": [] })
+    );
+}
+
+#[tokio::test]
+async fn unknown_device_returns_empty_v2_groups() {
+    let (_dir, state) = cooled_client_fixture();
+    let body = ok(
+        &state,
+        &format!(
+            "/internal/clients/999/associations/v2?from={}&to={}",
+            10 * DAY,
+            10 * DAY + HOUR
+        ),
+    )
+    .await;
+    for relation in ["applications", "domains", "destinations", "ports"] {
+        assert_eq!(body["data"][relation]["items"], json!([]), "{relation}");
+        assert_eq!(body["data"][relation]["total_items"], 0, "{relation}");
+    }
+    assert_eq!(
+        body["data"]["coverage"]["session"]["requested"]["from"],
+        10 * DAY
+    );
+    assert_eq!(
+        body["data"]["coverage"]["session"]["requested"]["to"],
+        10 * DAY + HOUR
     );
 }
 
