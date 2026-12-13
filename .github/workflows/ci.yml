@@ -129,14 +129,30 @@ jobs:
             linux-tools-common linux-tools-generic \
             zlib1g-dev
 
+      - name: Restore pinned nDPI build
+        id: ndpi
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/netqmon-ndpi
+          key: ndpi-${{ hashFiles('scripts/build-ndpi.sh') }}
+
       - name: Build pinned nDPI
-        run: sudo scripts/build-ndpi.sh /usr/local && sudo ldconfig
+        if: steps.ndpi.outputs.cache-hit != 'true'
+        run: scripts/build-ndpi.sh "$HOME/.cache/netqmon-ndpi"
+
+      - name: Install pinned nDPI
+        run: |
+          sudo cp -a "$HOME/.cache/netqmon-ndpi/." /usr/local/
+          sudo ldconfig
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          # PR runs restore the default-branch cache; only main writes new ones.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
         run: cargo fmt --all --check
-
-      - name: Check workspace
-        run: cargo check --workspace
 
       - name: Build agent and eBPF object
         run: cargo build --package netqmon-agent
@@ -195,34 +211,21 @@ jobs:
         run: cargo build --package netqmon-collector --bins --examples --package netqmon-classifier-client --example mock-classifierd
 
       - name: Test workspace
-        run: cargo test --workspace
-
-      - name: Test Collector UI listener, auth, and API
-        run: cargo test --package netqmon-collector ui_
+        # Covers every package's unit and integration tests under the
+        # workspace feature unification. The former per-package reruns (UI,
+        # realtime, storage, classifier IPC, protobuf) only repeated tests
+        # already executed here, so they were removed instead of recompiling
+        # and re-running the same binaries. --no-fail-fast keeps the previous
+        # behaviour of reporting every failing area in one run.
+        run: cargo test --workspace --no-fail-fast
 
       - name: Check and test Collector without the local traffic backend
         run: |
           cargo check --locked -p netqmon-collector --no-default-features
           cargo test --locked -p netqmon-collector --no-default-features --lib
 
-      - name: Check and test storage
-        run: |
-          cargo check --locked -p netqmon-storage
-          cargo test --locked -p netqmon-storage
-
-      - name: Test classifier IPC integration and DNS attribution
-        run: cargo test --package netqmon-classifier-client --package netqmon-collector
-
       - name: Test Geo database updater
         run: bash tests/integration/geo_update.sh
-
-      - name: Test realtime state, SSE, and internal query API
-        run: |
-          cargo test --package netqmon-collector realtime
-          cargo test --package netqmon-collector internal_query_api
-
-      - name: Test protobuf metadata and compression round-trip
-        run: cargo test --package netqmon-protocol --package netqmon-collector
 
       - name: Test Collector ingestion
         run: bash tests/integration/collector_ingestion.sh target/debug/netqmon-collector target/debug/netqmon-loadgen target/debug/examples/mock-classifierd
