@@ -173,6 +173,7 @@ test("settings report a failed copy when both clipboard methods fail", async ({
     document.execCommand = () => false;
   });
   await page.goto("/settings");
+  await page.getByRole("tab", { name: "License" }).click();
 
   const copy = page.getByRole("button", { name: "Copy Installation ID" });
   await copy.click();
