@@ -446,7 +446,8 @@ async fn hot_and_cooled_evidence_and_scope_moves_replace_late_windows_once() {
 #[tokio::test]
 async fn backpressure_and_closed_channel_preserve_commits_and_signal_loss() {
     let (state, mut worker, receiver) = fixture();
-    for seq in 1..=5 {
+    let total_before_close = QUEUE_DEPTH as u64 + 1;
+    for seq in 1..=total_before_close {
         assert_eq!(
             persist(
                 &state,
@@ -460,7 +461,7 @@ async fn backpressure_and_closed_channel_preserve_commits_and_signal_loss() {
     drop(receiver);
     persist(
         &state,
-        6,
+        total_before_close + 1,
         vec![flow(1, 1, 9, Direction::Upload, 80_000_000, 1)],
     );
     let tick = evaluate(&mut worker, TO).await;
@@ -485,7 +486,7 @@ async fn backpressure_and_closed_channel_preserve_commits_and_signal_loss() {
         .unwrap();
     assert_eq!(
         actual.iter().map(|row| row.upload_bytes).sum::<u64>(),
-        480_000_000
+        (total_before_close + 1) * 80_000_000
     );
     assert!(
         evaluate(&mut worker, TO + 10 * MINUTE)
@@ -687,6 +688,178 @@ async fn failed_outer_commit_and_metadata_retry_cannot_leak_or_replay_a_delta() 
         BTreeSet::from([Reason::DroppedContributions])
     );
     assert_eq!(worker.metrics.handoff_dropped_events, 1);
+}
+
+#[tokio::test]
+async fn configurable_memory_limit_scales_window_budget_up_to_hard_cap() {
+    let default_worker = scheduler(BehaviorConfig::default(), FROM);
+    let expanded_worker = scheduler(
+        BehaviorConfig {
+            max_memory_bytes: 64 * 1024 * 1024,
+            ..BehaviorConfig::default()
+        },
+        FROM,
+    );
+    assert!(expanded_worker.window.limit > default_worker.window.limit * 4);
+
+    let (cache, runtime) = start(BehaviorConfig {
+        enabled: true,
+        max_memory_bytes: MAX_MEMORY_LIMIT * 4,
+        ..BehaviorConfig::default()
+    });
+    let (handoff, worker) = runtime.expect("enabled behavior must start a worker");
+    let capped_config = BehaviorConfig {
+        max_memory_bytes: MAX_MEMORY_LIMIT,
+        ..BehaviorConfig::default()
+    };
+    assert_eq!(handoff.limit(), capped_config.event_limit());
+    assert_eq!(
+        cache
+            .snapshot_for_client(None, DeviceId(1))
+            .availability_state,
+        AvailabilityState::NotReady
+    );
+    worker.cancel.cancel();
+}
+
+#[tokio::test]
+async fn attribution_reclassifications_reuse_slot_budget_without_false_overflow() {
+    let mut worker = scheduler(
+        BehaviorConfig {
+            max_memory_bytes: 64 * 1024,
+            ..BehaviorConfig::default()
+        },
+        FROM,
+    );
+    worker.window.rotate(TO);
+    let gw: Arc<str> = GW.into();
+    let max_rows = (worker.window.limit / window::ROW_BYTES).max(1);
+    assert!(max_rows >= 4, "64 KiB budget should hold several rows");
+    for i in 1..=max_rows {
+        let mut initial = change(i, TO - MINUTE);
+        initial.after = Some(InternetSlice {
+            device_id: DeviceId(1),
+            application_id: ApplicationId(1),
+            is_unknown: true,
+        });
+        initial.upload = 1_024;
+        worker.window.apply(&gw, initial);
+    }
+    let charged_at_capacity = worker.window.bytes;
+    // Re-attribute every tracked row multiple times at full window capacity:
+    // total insertions exceed window.limit by 5x without expanding live rows.
+    for round in 0..5u64 {
+        for i in 1..=max_rows {
+            let mut update = change(i, TO - MINUTE);
+            update.before = Some(InternetSlice {
+                device_id: DeviceId(1),
+                application_id: ApplicationId(1 + round),
+                is_unknown: round == 0,
+            });
+            update.after = Some(InternetSlice {
+                device_id: DeviceId(1),
+                application_id: ApplicationId(2 + round),
+                is_unknown: false,
+            });
+            update.upload = 1_024;
+            worker.window.apply(&gw, update);
+        }
+    }
+    assert_eq!(worker.window.bytes, charged_at_capacity);
+    let window = BehaviorWindow::new(FROM, TO).unwrap();
+    let window_coverage = worker.window.coverage(window);
+    assert_eq!(window_coverage.completeness, BehaviorCompleteness::Complete);
+    assert!(window_coverage.reason_codes.is_empty());
+
+    // With headroom left for evaluator scratch, full tick evaluation also succeeds
+    // even after re-attributing far more events than window.limit would allow without reuse.
+    let mut eval_worker = scheduler(
+        BehaviorConfig {
+            max_memory_bytes: 128 * 1024,
+            ..BehaviorConfig::default()
+        },
+        FROM,
+    );
+    eval_worker.window.rotate(TO);
+    let half_rows = ((eval_worker.window.limit / 2) / window::ROW_BYTES).max(4);
+    for i in 1..=half_rows {
+        let mut initial = change(i, TO - MINUTE);
+        initial.after = Some(InternetSlice {
+            device_id: DeviceId(1),
+            application_id: ApplicationId(1),
+            is_unknown: true,
+        });
+        initial.upload = 1_024;
+        eval_worker.window.apply(&gw, initial);
+    }
+    for round in 0..6u64 {
+        for i in 1..=half_rows {
+            let mut update = change(i, TO - MINUTE);
+            update.before = Some(InternetSlice {
+                device_id: DeviceId(1),
+                application_id: ApplicationId(1 + round),
+                is_unknown: round == 0,
+            });
+            update.after = Some(InternetSlice {
+                device_id: DeviceId(1),
+                application_id: ApplicationId(2 + round),
+                is_unknown: false,
+            });
+            update.upload = 1_024;
+            eval_worker.window.apply(&gw, update);
+        }
+    }
+    let tick = evaluate(&mut eval_worker, TO).await;
+    assert_eq!(
+        tick.current.output.coverage.completeness,
+        BehaviorCompleteness::Complete
+    );
+    assert!(tick.current.output.coverage.reason_codes.is_empty());
+}
+
+#[tokio::test]
+async fn busy_gateway_ten_minute_window_completes_within_default_budget() {
+    let mut worker = scheduler(BehaviorConfig::default(), FROM);
+    worker.window.rotate(TO);
+    let gw: Arc<str> = GW.into();
+    // Simulate ~1,200 unique sessions/minute across a full 10-minute window plus
+    // classification updates on half of them (~18,000 change events total).
+    for minute in 0..10 {
+        let minute_ms = FROM + minute * MINUTE;
+        for session_idx in 0..1_200u64 {
+            let id = (minute as u64) * 10_000 + session_idx + 1;
+            let mut initial = change(id, minute_ms);
+            initial.after = Some(InternetSlice {
+                device_id: DeviceId((session_idx % 64) + 1),
+                application_id: ApplicationId(0),
+                is_unknown: true,
+            });
+            initial.upload = 4_096;
+            initial.download = 16_384;
+            worker.window.apply(&gw, initial);
+            if session_idx % 2 == 0 {
+                let mut reclass = initial;
+                reclass.before = initial.after;
+                reclass.after = Some(InternetSlice {
+                    device_id: DeviceId((session_idx % 64) + 1),
+                    application_id: ApplicationId(42),
+                    is_unknown: false,
+                });
+                worker.window.apply(&gw, reclass);
+            }
+        }
+    }
+    assert!(worker.window.bytes <= worker.window.limit);
+    let cache = BehaviorCache::new(&BehaviorConfig::default());
+    let handle = cache.handle();
+    worker.tick(TO, 1, &cache).await;
+    let summary = handle.snapshot_summary();
+    assert_eq!(summary.availability_state, AvailabilityState::Ready);
+    assert_eq!(
+        summary.coverage.as_ref().unwrap().completeness,
+        BehaviorCompleteness::Complete
+    );
+    assert!(summary.coverage.as_ref().unwrap().reason_codes.is_empty());
 }
 
 mod clickhouse_parity;

@@ -180,7 +180,7 @@ netqmon-migrate --from /data/netqmon.db --to /data/netqmon-1.2.db
 | `NETQMON_TRAFFIC_BEHAVIOR_TICK_INTERVAL_SECONDS` | `60` | 评估周期（秒，范围 `1..=3600`）。 |
 | `NETQMON_TRAFFIC_BEHAVIOR_TICK_DEADLINE_MS` | `200` | 单轮评估软截止时间（毫秒，范围 `1..=60000`）；超限时降级为 `partial`，绝不阻塞遥测写入。 |
 | `NETQMON_TRAFFIC_BEHAVIOR_MAX_CANDIDATES_PER_TICK` | `32` | 单轮最大候选组评估数（范围 `1..=32`），带公平轮转游标防止饿死。 |
-| `NETQMON_TRAFFIC_BEHAVIOR_MAX_MEMORY_BYTES` | `16777216` | 热态滑窗与缓存的内存上限（字节，上限 `16 MiB`）。 |
+| `NETQMON_TRAFFIC_BEHAVIOR_MAX_MEMORY_BYTES` | `16777216` | 热态滑窗与缓存的内存上限（字节，默认 `16 MiB`，最高可配置至 `256 MiB`）。 |
 | `NETQMON_TRAFFIC_BEHAVIOR_LATE_RECOMPUTE_MINUTES` | `2` | 迟到流量重算窗口上限（分钟，上限 `2`）。 |
 | `NETQMON_TRAFFIC_BEHAVIOR_STALE_TOLERANCE_MS` | `180000` | 缓存结果标记为 `stale` 的超时阈值（毫秒）。 |
 | `NETQMON_TRAFFIC_BEHAVIOR_CACHE_TTL_MS` | `1800000` | 缓存条目最大存活时间（毫秒，默认 `30` 分钟）。 |
