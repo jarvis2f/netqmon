@@ -10,6 +10,7 @@ This directory contains benchmark dataset generation, unified process/storage me
   - Disk usage: SQLite main DB & WAL actual/logical bytes, `page_count * page_size` logical bytes, `dbstat` breakdown, and total `--storage-root` directory usage
   - Linux cgroup v2 memory/swap/oom metrics (`null` + reason on macOS)
 - `linux_baseline.sh`: Linux x86_64 baseline runner (validated on Debian 12) wrapped in `systemd-run -p CPUQuota=200% -p MemoryMax=1G -p MemorySwapMax=0`, guarded by `flock` and `uptime` load check. An earlier name of this script referenced one internal test host; any older note pointing at a differently named `*_baseline.sh` in this directory describes the same runner.
+- `client_detail_load.sh`: Linux client detail concurrency probe that seeds synthetic sessions, triggers retention to cold Parquet archives, and measures endpoint latencies during concurrent ingest.
 - `accuracy_report.py`: scores a run against a labelled session set (unknown rate, top-1 accuracy, per-session diff) and supports a negative-control mode for the recognition audit.
 
 Run three independent sequential repetitions for synthetic dataset validation:
@@ -92,3 +93,36 @@ python3 scripts/benchmark/accuracy_report.py --labels /tmp/replay-labels.csv \
 Start each replay with a fresh collector data directory and the classifier
 configured. Keep the CSV in its original order so replay client tuples match
 the labels, and check the accepted session count before scoring.
+
+### Client detail concurrency probe
+
+`client_detail_load.sh` targets an isolated Linux host and benchmarks client
+detail query latency while concurrent ingest runs. By default it queries:
+
+- `/internal/clients/{id}`
+- `/internal/clients/{id}/traffic?limit=100&from=...&to=...`
+- `/internal/clients/{id}/applications?limit=100&scope=all&from=...&to=...`
+- `/internal/clients/{id}/domains?limit=100&scope=all&from=...&to=...`
+- `/internal/clients/{id}/destinations?limit=100&scope=all&from=...&to=...`
+- `/internal/clients/{id}/flows?limit=100&scope=all&from=...&to=...`
+- `/internal/clients/{id}/associations/v2?limit=100&scope=all&from=...&to=...`
+- `/internal/clients/{id}/flows/v2?limit=100&scope=all&from=...&to=...`
+
+Use `--include-behaviors` to also probe `/internal/clients/{id}/behaviors`
+(disabled by default so clean `main` baseline runs incur zero 404s). Use
+repeatable `--collector-env KEY=VAL` arguments to pass environment overrides
+(such as behavior feature toggles) directly to `netqmon-collector` during A/B
+comparisons. `summary.json` records `"include_behaviors"` and per-endpoint
+`"p50_ms"`, `"p95_ms"`, `"p99_ms"`, `"max_ms"`, `"non_2xx"`, and
+`"status_counts"`.
+
+For A/B comparisons against a clean `main` baseline (without `--include-behaviors`)
+and same-commit `off` vs `on` runs on a feature branch (with `--include-behaviors`):
+
+```sh
+# Feature off vs feature on at the same commit (replace <FEATURE_ENV> with the active toggle):
+bash scripts/benchmark/client_detail_load.sh ... \
+  --include-behaviors --collector-env <FEATURE_ENV>=false
+bash scripts/benchmark/client_detail_load.sh ... \
+  --include-behaviors --collector-env <FEATURE_ENV>=true
+```

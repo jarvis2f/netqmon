@@ -173,6 +173,24 @@ Coverage and empty reports:
 - Manual runs use their own report ID and rolling 24-hour window. They do not advance the automatic checkpoint, consume its pending report or change its retry backoff, so a manual report cannot suppress that day's automatic report.
 - With the default `flow_sessions_days=1`, the start of the previous UTC day is already outside the retention window when the report runs, so routine reports are partially truncated. Set the session retention policy to `flow_sessions_days=2` when full-day coverage is required; this increases archived session disk usage.
 
+### 2.8 Traffic Behavior Analysis (Experimental)
+
+Optional in-memory 10-minute sliding-window analysis of Internet-scoped communication patterns (multi-peer upload, sustained upload, sustained download). Off by default, persists no extra tables or files, and requires no schema migration on upgrade or downgrade. Supported for live telemetry on both `local` and `clickhouse` storage backends.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `NETQMON_TRAFFIC_BEHAVIOR_ENABLED` | `false` | Opt-in toggle (`true` or `1`) to enable the bounded background behavior worker. When disabled, zero background tasks or behavior queries run. |
+| `NETQMON_TRAFFIC_BEHAVIOR_TICK_INTERVAL_SECONDS` | `60` | Evaluation cadence in seconds (clamped to `1..=3600`). |
+| `NETQMON_TRAFFIC_BEHAVIOR_TICK_DEADLINE_MS` | `200` | Soft per-tick budget in milliseconds (clamped to `1..=60000`). Exceeding the deadline degrades the window to `partial` rather than blocking ingest. |
+| `NETQMON_TRAFFIC_BEHAVIOR_MAX_CANDIDATES_PER_TICK` | `32` | Maximum candidate groups evaluated per tick with fair round-robin rotation (`1..=32`). |
+| `NETQMON_TRAFFIC_BEHAVIOR_MAX_MEMORY_BYTES` | `16777216` | Upper bound in bytes for the hot sliding window and cache (`<= 16 MiB`). |
+| `NETQMON_TRAFFIC_BEHAVIOR_LATE_RECOMPUTE_MINUTES` | `2` | Maximum late-arrival re-fold window in minutes (`<= 2`). |
+| `NETQMON_TRAFFIC_BEHAVIOR_STALE_TOLERANCE_MS` | `180000` | Threshold in milliseconds before cached observations are surfaced as `stale`. |
+| `NETQMON_TRAFFIC_BEHAVIOR_CACHE_TTL_MS` | `1800000` | Maximum cache entry lifetime in milliseconds (`30` minutes default). |
+| `NETQMON_TRAFFIC_BEHAVIOR_MAX_CACHED_ENTRIES` | `1024` | Hard cap on cached client/port behavior entries (`1..=1024`). |
+
+Behavior observations describe observed communication patterns only; they are not application, PCDN, or malware identification.
+
 ---
 
 ## 3. Production Deployment Example

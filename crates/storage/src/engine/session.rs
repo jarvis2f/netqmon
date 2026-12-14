@@ -604,6 +604,9 @@ impl Session {
         self.fact.domain_id = new_domain_id;
 
         for (old_key, updated_key, tally) in cold_transfers {
+            if let Some(changes) = &mut traffic.behavior {
+                changes.record(ingest, self.fact.key, Some(old_key), updated_key, tally);
+            }
             reattribute_contribution_traffic(
                 old_key,
                 updated_key,
@@ -640,6 +643,9 @@ impl Session {
                 insights,
                 archive,
             )?;
+            if let Some(changes) = &mut traffic.behavior {
+                changes.record(ingest, self.fact.key, Some(key), updated_key, value.total);
+            }
             if !kept {
                 value.insight = TrackedInsight::None;
             }
@@ -697,6 +703,9 @@ impl Session {
                 insight: TrackedInsight::All,
             },
         )?;
+        if let Some(changes) = &mut projection.behavior {
+            changes.record(ingest, self.fact.key, None, key, total);
+        }
         Ok(Some(insight_key(
             &self.fact.key,
             &fact,

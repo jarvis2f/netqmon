@@ -883,7 +883,7 @@ fn superseded_key(gateway_id: u64, hour_bucket_ms: i64, session_id: &str) -> Str
     format!("{gateway_id}:{hour_bucket_ms}:{session_id}")
 }
 
-fn is_superseded(
+pub(crate) fn is_superseded(
     map: &BTreeMap<String, u64>,
     gateway_id: u64,
     hour_bucket_ms: i64,
@@ -1324,7 +1324,7 @@ impl CidxLookup {
     }
 }
 
-fn contrib_batch(rows: &[ColdContribRow]) -> io::Result<RecordBatch> {
+pub(crate) fn contrib_batch(rows: &[ColdContribRow]) -> io::Result<RecordBatch> {
     macro_rules! col {
         ($name:expr, $array:ident, |$r:ident| $val:expr) => {
             (
@@ -1416,7 +1416,7 @@ fn read_all_contrib_rows(path: &Path) -> io::Result<Vec<ColdContribRow>> {
     Ok(rows)
 }
 
-fn decode_contrib_row(batch: &RecordBatch, row: usize) -> io::Result<ColdContribRow> {
+pub(crate) fn decode_contrib_row(batch: &RecordBatch, row: usize) -> io::Result<ColdContribRow> {
     macro_rules! req {
         ($name:expr, $array:ident) => {
             batch

@@ -170,6 +170,24 @@ netqmon-migrate --from /data/netqmon.db --to /data/netqmon-1.2.db
 - 手动上报使用独立的上报 ID 与最近 24 小时窗口，不会推进自动上报的检查点、占用其待上报记录或改变其重试退避，因此手动上报不会抑制当天的自动上报。
 - 默认 `flow_sessions_days=1` 时，自动上报运行前上一个 UTC 日的开头已被保留策略淘汰，因此日常上报必然带部分覆盖截断。需要全天覆盖时，把会话保留策略设为 `flow_sessions_days=2`；这会增加会话归档的磁盘占用。
 
+### 2.8 流量行为分析（实验性）
+
+可选：基于有界 10 分钟内存滑窗的公网通信行为模式观测（多节点上传、持续上传、持续下载）。默认关闭，不新增持久化表或文件，升级与降级均无需数据库迁移；在 `local` 与 `clickhouse` 存储后端均支持实时遥测分析。
+
+| 环境变量 | 默认值 | 作用说明 |
+| :--- | :--- | :--- |
+| `NETQMON_TRAFFIC_BEHAVIOR_ENABLED` | `false` | 显式启用开关（`true` 或 `1`）。关闭时零后台任务、零额外行为查询。 |
+| `NETQMON_TRAFFIC_BEHAVIOR_TICK_INTERVAL_SECONDS` | `60` | 评估周期（秒，范围 `1..=3600`）。 |
+| `NETQMON_TRAFFIC_BEHAVIOR_TICK_DEADLINE_MS` | `200` | 单轮评估软截止时间（毫秒，范围 `1..=60000`）；超限时降级为 `partial`，绝不阻塞遥测写入。 |
+| `NETQMON_TRAFFIC_BEHAVIOR_MAX_CANDIDATES_PER_TICK` | `32` | 单轮最大候选组评估数（范围 `1..=32`），带公平轮转游标防止饿死。 |
+| `NETQMON_TRAFFIC_BEHAVIOR_MAX_MEMORY_BYTES` | `16777216` | 热态滑窗与缓存的内存上限（字节，上限 `16 MiB`）。 |
+| `NETQMON_TRAFFIC_BEHAVIOR_LATE_RECOMPUTE_MINUTES` | `2` | 迟到流量重算窗口上限（分钟，上限 `2`）。 |
+| `NETQMON_TRAFFIC_BEHAVIOR_STALE_TOLERANCE_MS` | `180000` | 缓存结果标记为 `stale` 的超时阈值（毫秒）。 |
+| `NETQMON_TRAFFIC_BEHAVIOR_CACHE_TTL_MS` | `1800000` | 缓存条目最大存活时间（毫秒，默认 `30` 分钟）。 |
+| `NETQMON_TRAFFIC_BEHAVIOR_MAX_CACHED_ENTRIES` | `1024` | 缓存客户端/端口行为条目上限（范围 `1..=1024`）。 |
+
+行为观测仅描述通信流量模式，不代表应用、PCDN 或恶意软件识别结论。
+
 ---
 
 ## 3. 典型部署配置示例

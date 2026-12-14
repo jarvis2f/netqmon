@@ -473,7 +473,7 @@ pub fn session_id_string(key: &FlowSessionKey, gateway: &str) -> String {
     )
 }
 
-pub(super) fn parse_session_id(id: &str) -> Option<(&str, FlowSessionKey)> {
+pub(crate) fn parse_session_id(id: &str) -> Option<(&str, FlowSessionKey)> {
     pub(super) fn parse_hex_ip(text: &str, expected_v4: bool) -> Option<IpAddr> {
         let inner = text.strip_prefix('[')?.strip_suffix(']')?;
         let expected_len = if expected_v4 { 4 } else { 16 };

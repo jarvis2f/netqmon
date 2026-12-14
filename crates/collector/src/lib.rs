@@ -1,5 +1,6 @@
 mod auth;
 mod batch_classify;
+mod behavior;
 mod classification_cache;
 mod classifier;
 mod cloud_reporting;
@@ -62,6 +63,7 @@ use netqmon_protocol::v1::{
 use netqmon_protocol::{
     ContentEncoding, DecodeError, PROTOCOL_VERSION, decode_telemetry_batch, validate_batch_metadata,
 };
+use netqmon_storage::engine::GatewayId;
 use netqmon_storage::{
     ClickHouseConfig, ClickHouseStorage, DEFAULT_DATABASE_PATH, FlowAttribution,
     PersistDisposition, RecentDomainLookup, SqliteStorage, Storage, StorageError,
@@ -319,7 +321,7 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
             ConfigError(format!("failed to initialize policy storage: {error}"))
         })?);
 
-    let state = initialize_collector_state(
+    let mut state = initialize_collector_state(
         &config,
         storage,
         classifier.clone(),
@@ -372,6 +374,13 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
 
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let (cache, runtime) = behavior::start(behavior::BehaviorConfig::from_env());
+    state.behavior_cache = cache;
+    let behavior = runtime.map(|(handoff, worker)| {
+        state.lock().behavior = Some(handoff);
+        worker
+    });
+    let cancellation = behavior.as_ref().map(|worker| worker.cancel.clone());
     let shutdown = async move {
         #[cfg(unix)]
         tokio::select! {
@@ -380,6 +389,9 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
         }
         #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
+        if let Some(token) = cancellation {
+            token.cancel();
+        }
     }
     .shared();
 
@@ -401,14 +413,17 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
         }
     };
     tokio::pin!(serving);
-    tokio::select! {
-        result = &mut serving => result?,
+    let result = tokio::select! {
+        result = &mut serving => result,
         () = shutdown.clone() => {
-            if let Ok(result) = tokio::time::timeout(Duration::from_secs(4), serving).await {
-                result?;
-            }
+            tokio::time::timeout(Duration::from_secs(4), serving).await.unwrap_or(Ok(()))
         }
+    };
+    if let Some(worker) = behavior {
+        worker.cancel.cancel();
+        worker.task.await?;
     }
+    result?;
     Ok(())
 }
 
@@ -754,6 +769,7 @@ struct CollectorState {
     retention_lock: Arc<tokio::sync::Mutex<()>>,
     query_storage: Option<Arc<Mutex<Storage>>>,
     traffic_queries: Option<Arc<Mutex<query_api::store::StoreQueries>>>,
+    behavior_cache: behavior::BehaviorCacheHandle,
     query_classifier: ClassifierHandle,
     query_geo: Arc<RwLock<Arc<dyn GeoProvider>>>,
     last_compaction_ms: Arc<std::sync::atomic::AtomicU64>,
@@ -895,6 +911,7 @@ impl CollectorState {
             gateway,
             storage,
             traffic_store: None,
+            behavior: None,
             classifier,
             geo_provider,
             geo_directory,
@@ -956,6 +973,7 @@ impl CollectorState {
             retention_lock: Arc::new(tokio::sync::Mutex::new(())),
             query_storage,
             traffic_queries: None,
+            behavior_cache: behavior::BehaviorCacheHandle::default(),
             query_classifier,
             query_geo,
             last_compaction_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1787,6 +1805,7 @@ struct CollectorInner {
     gateway: Option<GatewayCredential>,
     storage: Storage,
     traffic_store: Option<Arc<Mutex<query_api::store::StoreQueries>>>,
+    behavior: Option<behavior::Handoff>,
     classifier: ClassifierHandle,
     geo_provider: Arc<dyn GeoProvider>,
     geo_directory: PathBuf,
@@ -1816,28 +1835,88 @@ impl CollectorInner {
         let disposition = if let (Some(traffic), Storage::Sqlite(sqlite)) =
             (&self.traffic_store, &mut self.storage)
         {
-            let mut traffic = traffic
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            sqlite.persist_traffic_batch(
-                &mut traffic.backend,
-                batch,
-                attributions,
-                device_identities,
-                received_at,
+            behavior::write(
+                self.behavior.as_ref(),
+                traffic,
+                &batch.gateway_id,
+                |backend| {
+                    sqlite.persist_traffic_batch(
+                        backend,
+                        batch,
+                        attributions,
+                        device_identities,
+                        received_at,
+                    )
+                },
             )?
         } else {
-            self.storage.persist_classified_batch(
+            let clickhouse_backend = self.storage.clickhouse_storage().is_some();
+            let disposition = self.storage.persist_classified_batch(
                 batch,
                 attributions,
                 device_identities,
                 received_at,
-            )?
+            )?;
+            // Live behavior on ClickHouse consumes only committed batches. The
+            // producer never scans ClickHouse; a failed reconstruction marks the
+            // covered minutes degraded instead of inventing a complete window.
+            if clickhouse_backend && disposition == PersistDisposition::Accepted {
+                self.forward_clickhouse_behavior(batch, attributions, received_at);
+            }
+            disposition
         };
         if disposition == PersistDisposition::Accepted {
             self.record_public_address(batch, received_at);
         }
         Ok(disposition)
+    }
+
+    /// Forwards a committed `ClickHouse` batch into the bounded behavior window.
+    ///
+    /// Runs after the write returns `Accepted`, so an uncommitted or duplicate
+    /// batch never contributes. The known-device lookup is bounded and only
+    /// issued while the feature is enabled; a failure records handoff loss
+    /// rather than publishing a partial feed as complete.
+    fn forward_clickhouse_behavior(
+        &self,
+        batch: &TelemetryBatch,
+        attributions: &[FlowAttribution],
+        received_at: u64,
+    ) {
+        let Some(handoff) = self.behavior.as_ref() else {
+            return;
+        };
+        let Some(clickhouse) = self.storage.clickhouse_storage() else {
+            return;
+        };
+        let macs = batch
+            .flows
+            .iter()
+            .map(|flow| flow.client_mac.clone())
+            .collect::<Vec<_>>();
+        let changes = match clickhouse.behavior_known_device_macs(&batch.gateway_id, &macs) {
+            Ok(known) => netqmon_storage::engine::clickhouse_behavior_changes(
+                GatewayId(netqmon_storage::clickhouse::behavior_gateway_id(
+                    &batch.gateway_id,
+                )),
+                &batch.flows,
+                attributions,
+                batch.sent_at,
+                received_at,
+                handoff.limit(),
+                |mac| known.contains(mac),
+            ),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    gateway_id = %batch.gateway_id,
+                    "could not resolve committed devices for behavior analysis"
+                );
+                handoff.record_loss(1, i64::try_from(batch.sent_at).unwrap_or(i64::MAX));
+                return;
+            }
+        };
+        handoff.send_clickhouse(&batch.gateway_id, changes);
     }
 
     /// Records a normalized address change without failing telemetry: the
@@ -1873,25 +1952,23 @@ impl CollectorInner {
         attribution: &FlowAttribution,
     ) -> Result<(), StorageError> {
         if let Some(traffic) = &self.traffic_store {
-            let mut traffic = traffic
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let observed_at = unix_time_ms();
-            let mut flow = flow.clone();
-            // Flow samples do not carry direction. Match the exact lifetime in
-            // each direction, as ClickHouse does for active flows.
-            for direction in [
-                Direction::Unspecified,
-                Direction::Upload,
-                Direction::Download,
-            ] {
-                flow.direction = direction.into();
-                traffic
-                    .backend
-                    .reclassify_flow(gateway, &flow, attribution, observed_at)
-                    .map_err(StorageError::Traffic)?;
-            }
-            return Ok(());
+            return behavior::write(self.behavior.as_ref(), traffic, gateway, |backend| {
+                let observed_at = unix_time_ms();
+                let mut flow = flow.clone();
+                // Flow samples do not carry direction. Match the exact lifetime in
+                // each direction, as ClickHouse does for active flows.
+                for direction in [
+                    Direction::Unspecified,
+                    Direction::Upload,
+                    Direction::Download,
+                ] {
+                    flow.direction = direction.into();
+                    backend
+                        .reclassify_flow(gateway, &flow, attribution, observed_at)
+                        .map_err(StorageError::Traffic)?;
+                }
+                Ok(())
+            });
         }
         self.storage.reclassify_flow(gateway, flow, attribution)
     }

@@ -540,6 +540,17 @@ struct IngestBatchKey<'a> {
     sequence: u64,
 }
 
+/// Client identity resolved from committed ClickHouse rows for the read-only
+/// behavior endpoints.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClickHouseBehaviorClient {
+    pub id: i64,
+    pub gateway_id: String,
+    pub mac: Vec<u8>,
+    pub name: String,
+    pub ip: Option<String>,
+}
+
 impl ClickHouseStorage {
     pub(crate) fn query_reader(&self) -> Self {
         Self {
@@ -1730,6 +1741,139 @@ impl ClickHouseStorage {
         );
         self.execute_mutation(&sql)?;
         Ok(true)
+    }
+
+    /// Minimal client identity resolved from committed ClickHouse rows for the
+    /// read-only behavior endpoints.
+    ///
+    /// The collector must never open a SQLite connection on this backend, so
+    /// identity, display name and primary address are read directly from the
+    /// `devices` and `device_addresses` tables with a bounded timeout and row
+    /// cap. The same MAC may appear under more than one gateway; callers match
+    /// on both fields and never merge their histories.
+    ///
+    /// # Errors
+    ///
+    /// Returns backend errors from the bounded device or address lookups.
+    pub fn behavior_clients(&self, ids: &[i64]) -> StorageResult<Vec<ClickHouseBehaviorClient>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique_ids = ids.to_vec();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+        unique_ids.truncate(1024);
+        let id_list = unique_ids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let client = self.client.with_timeout_ms(2_000);
+        let sql = format!(
+            "SELECT id, gateway_id, mac, hostname, display_name
+             FROM devices FINAL WHERE id IN ({id_list})
+             ORDER BY id, gateway_id LIMIT 1024 FORMAT JSON"
+        );
+        let result = client.query_json(&sql)?;
+        let Some(rows) = result["data"].as_array() else {
+            return Ok(Vec::new());
+        };
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let address_sql = format!(
+            "SELECT device_id, ip FROM device_addresses FINAL
+             WHERE device_id IN ({id_list})
+             ORDER BY device_id, last_seen DESC, ip
+             LIMIT 1 BY device_id LIMIT 1024 FORMAT JSON"
+        );
+        let addresses = client.query_json(&address_sql)?;
+        let mut primary_ip = HashMap::<i64, Option<String>>::new();
+        if let Some(address_rows) = addresses["data"].as_array() {
+            for address in address_rows {
+                primary_ip
+                    .entry(json_i64(&address["device_id"]))
+                    .or_insert_with(|| {
+                        address["ip"]
+                            .as_str()
+                            .and_then(|hex| from_hex(hex).ok())
+                            .map(|bytes| format_ip_bytes(&bytes))
+                    });
+            }
+        }
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let id = json_i64(&row["id"]);
+                let mac = row["mac"]
+                    .as_str()
+                    .and_then(|hex| from_hex(hex).ok())
+                    .unwrap_or_default();
+                let name =
+                    first_non_empty(&[row["display_name"].as_str(), row["hostname"].as_str()])
+                        .unwrap_or_else(|| match mac.len() {
+                            6 => format_mac_bytes(&mac),
+                            _ => format!("Client #{id}"),
+                        });
+                ClickHouseBehaviorClient {
+                    id,
+                    gateway_id: row["gateway_id"].as_str().unwrap_or_default().to_owned(),
+                    mac,
+                    name,
+                    ip: primary_ip.get(&id).cloned().flatten(),
+                }
+            })
+            .collect())
+    }
+
+    /// Resolves which of the supplied MACs belong to a registered device on
+    /// the gateway. Used by the live behavior feed to mirror the Local
+    /// projection's `DeviceId::UNIDENTIFIED` rule without reading the journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns backend errors from the bounded device lookup.
+    pub fn behavior_known_device_macs(
+        &self,
+        gateway_id: &str,
+        macs: &[Vec<u8>],
+    ) -> StorageResult<HashSet<Vec<u8>>> {
+        let mut unique_macs = macs
+            .iter()
+            .filter(|mac| mac.len() == 6)
+            .map(|mac| to_hex(mac))
+            .collect::<Vec<_>>();
+        unique_macs.sort_unstable();
+        unique_macs.dedup();
+        if unique_macs.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let escaped_gateway = escape_sql(gateway_id);
+        let client = self.client.with_timeout_ms(2_000);
+        let mut known = HashSet::new();
+        for chunk in unique_macs.chunks(512) {
+            let mac_list = chunk
+                .iter()
+                .map(|mac| format!("'{mac}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT mac FROM devices FINAL
+                 WHERE gateway_id = '{escaped_gateway}' AND mac IN ({mac_list})
+                 ORDER BY mac LIMIT 512 FORMAT JSON"
+            );
+            let result = client.query_json(&sql)?;
+            for mac in result["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row["mac"].as_str())
+                .filter_map(|hex| from_hex(hex).ok())
+            {
+                known.insert(mac);
+            }
+        }
+        Ok(known)
     }
 
     /// Queries one of the client detail relations exposed by the collector API.
@@ -4077,13 +4221,42 @@ pub fn from_hex(s: &str) -> StorageResult<Vec<u8>> {
         .collect()
 }
 
-fn device_id_from_mac(mac: &[u8]) -> i64 {
+/// Stable 64-bit identifier for a MAC-addressed device.
+///
+/// This is the same value persisted in `devices.id`, so a live behavior feed
+/// reconstructed from a committed batch groups under the identifier clients
+/// already use.
+#[must_use]
+pub fn behavior_device_id(mac: &[u8]) -> u64 {
+    fnv1a(mac) & 0x7fff_ffff_ffff_ffff
+}
+
+/// Stable non-zero identifier for a gateway name.
+///
+/// ClickHouse keeps gateways as text. The bounded behavior cache still needs a
+/// numeric key that never merges two gateways, so it derives one from the name.
+#[must_use]
+pub fn behavior_gateway_id(gateway: &str) -> u64 {
+    fnv1a(gateway.as_bytes()).max(1)
+}
+
+/// Stable identifier for an application attribution.
+#[must_use]
+pub fn behavior_application_id(application: &str) -> u64 {
+    fnv1a(application.as_bytes())
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in mac {
+    for &b in bytes {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    (hash & 0x7fff_ffff_ffff_ffff) as i64
+    hash
+}
+
+fn device_id_from_mac(mac: &[u8]) -> i64 {
+    behavior_device_id(mac) as i64
 }
 
 fn ip_version(ip: &[u8]) -> Option<u8> {
@@ -4156,6 +4329,15 @@ fn format_mac_bytes(bytes: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect::<Vec<_>>()
         .join(":")
+}
+
+fn first_non_empty(values: &[Option<&str>]) -> Option<String> {
+    values
+        .iter()
+        .flatten()
+        .map(|value| value.trim())
+        .find(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 #[cfg(test)]

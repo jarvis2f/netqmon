@@ -58,6 +58,7 @@ pub use crate::fact::{
 };
 pub use crate::store::TimeWindow;
 
+mod behavior;
 mod client_scan;
 mod maintenance;
 mod projection;
@@ -66,6 +67,7 @@ mod session_query;
 mod summaries;
 mod types;
 
+pub use behavior::{BehaviorChange, BehaviorChanges, InternetSlice, clickhouse_behavior_changes};
 pub use client_scan::ClientAssociationRecord;
 use projection::*;
 use session::*;
@@ -79,8 +81,8 @@ pub use types::{
     SessionDictMatch, SessionPageFilter, SessionPageFilteredStats, session_id_string,
 };
 
-const FIRST_SEQ: u64 = 0;
-const PROJECTION_VERSION: u32 = 5;
+pub(crate) const FIRST_SEQ: u64 = 0;
+pub(crate) const PROJECTION_VERSION: u32 = 5;
 
 fn projection_checkpoint_interval_ms() -> u64 {
     std::env::var("NETQMON_PROJECTION_CHECKPOINT_INTERVAL_MS")
@@ -2730,6 +2732,62 @@ fn session_query_io_error(error: QueryError) -> io::Error {
 
 fn invalid(error: impl ToString) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, error.to_string())
+}
+
+pub(crate) use types::parse_session_id;
+
+/// Read the serialized counter directly. Session recovery intentionally skips it.
+#[derive(Deserialize)]
+pub(crate) struct FrozenSession {
+    pub fact: FlowSessionFact,
+    contributions: HotContributionMap,
+    pub dropped_contributions: u64,
+}
+
+impl FrozenSession {
+    pub(crate) fn minutes(&self) -> impl Iterator<Item = TrafficFact> + '_ {
+        self.contributions
+            .0
+            .iter()
+            .map(|(key, value)| key.fact(value.total, Tier::Minute, key.minute_start_ms))
+    }
+}
+
+pub(crate) fn frozen_minute(row: &ColdContribRow) -> io::Result<TrafficFact> {
+    let (key, total, _) = cold_row_to_contribution(row)?;
+    Ok(key.fact(total, Tier::Minute, key.minute_start_ms))
+}
+
+pub(crate) fn frozen_detail_loss(dir: &Path) -> SessionDetailLossView {
+    read_session_detail_loss(dir).ok().flatten().map_or_else(
+        SessionDetailLossView::default,
+        |loss| SessionDetailLossView {
+            known: loss.state == SessionDetailLossState::Clean,
+            rows: loss.rows,
+            bytes: loss.bytes,
+            first_ms: loss.first_ms,
+            last_ms: loss.last_ms,
+            since_ms: Some(loss.since_ms),
+        },
+    )
+}
+
+pub(crate) fn verify_event(payload: &[u8], batch: &BatchIdentity) -> io::Result<()> {
+    let matches = match serde_json::from_slice::<Event>(payload)? {
+        Event::Batch { gateway, boot, .. } => {
+            !gateway.is_empty()
+                && !boot.is_empty()
+                && gateway == batch.gateway_id
+                && boot == batch.boot_id
+        }
+        Event::Evidence { .. } => {
+            batch.gateway_id.is_empty() && batch.boot_id == "evidence" && !batch.one_based
+        }
+    };
+    if !matches {
+        return Err(invalid("journal event identity mismatch"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

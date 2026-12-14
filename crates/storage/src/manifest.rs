@@ -665,7 +665,7 @@ impl Inventory {
     }
 }
 
-fn read_manifest(generation: u64, file: &File) -> io::Result<Manifest> {
+pub(crate) fn read_manifest(generation: u64, file: &File) -> io::Result<Manifest> {
     let manifest: Manifest = serde_json::from_reader(BufReader::new(file))?;
     if manifest.generation != generation || generation == 0 {
         return Err(invalid_data("manifest generation disagrees with filename"));

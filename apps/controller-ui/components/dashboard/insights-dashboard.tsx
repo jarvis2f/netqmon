@@ -5,7 +5,9 @@ import {
   Activity,
   ChevronRight,
   CircleHelp,
+  Info,
   Laptop,
+  Link2,
   Network,
   Radio,
   RefreshCw,
@@ -18,15 +20,23 @@ import {
 } from "lucide-react";
 import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
+import {
+  InsightsBehaviorsSection,
+  formatBehaviorMetricsSummary,
+  isFanoutBehaviorOverlap,
+} from "@/components/dashboard/behavior-summary-section";
 import { PropertyRow, SidePanel } from "@/components/overlays/side-panel";
 import { EmptyState } from "@/components/states/empty-state";
 import { ErrorState } from "@/components/states/error-state";
 import { SkeletonBox } from "@/components/states/loading-state";
 import { formatBytes, formatPercent, formatTimestamp } from "@/lib/formatters";
+import { Link } from "@/lib/navigation";
 import type {
   ApiEnvelope,
   Insight,
   InsightCategory,
+  InsightsBehaviorSummaryItem,
+  InsightsBehaviorsSummaryPayload,
 } from "@/lib/network-types";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
@@ -267,6 +277,8 @@ export function InsightsDashboard({ username }: { username: string }) {
   const tObj = t as unknown as TranslationObject;
 
   const [items, setItems] = useState<Insight[]>([]);
+  const [behaviorSummary, setBehaviorSummary] =
+    useState<InsightsBehaviorsSummaryPayload | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
   const [selected, setSelected] = useState<Insight | null>(null);
   const [loading, setLoading] = useState(true);
@@ -326,6 +338,31 @@ export function InsightsDashboard({ username }: { username: string }) {
     return () => controller.abort();
   }, [reloadKey, t]);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    async function loadBehaviors() {
+      try {
+        const response = await fetch("/api/insights/behaviors", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          if (!controller.signal.aborted) setBehaviorSummary(null);
+          return;
+        }
+        const envelope =
+          (await response.json()) as ApiEnvelope<InsightsBehaviorsSummaryPayload>;
+        if (!controller.signal.aborted) {
+          setBehaviorSummary(envelope.data ?? null);
+        }
+      } catch {
+        if (!controller.signal.aborted) setBehaviorSummary(null);
+      }
+    }
+    void loadBehaviors();
+    return () => controller.abort();
+  }, [reloadKey]);
+
   const visible = useMemo(
     () =>
       items.filter((item) => {
@@ -354,6 +391,31 @@ export function InsightsDashboard({ username }: { username: string }) {
     () => (selected ? resolveInsightText(selected, t) : null),
     [selected, t],
   );
+
+  const overlappingBehaviorsByInsightId = useMemo(() => {
+    const map = new Map<string, InsightsBehaviorSummaryItem[]>();
+    if (
+      !behaviorSummary ||
+      behaviorSummary.availability_state !== "ready" ||
+      behaviorSummary.items.length === 0
+    ) {
+      return map;
+    }
+    for (const insight of items) {
+      if (insight.code !== "destination.fanout_spike") continue;
+      const matches = behaviorSummary.items.filter((behavior) =>
+        isFanoutBehaviorOverlap(insight, behavior),
+      );
+      if (matches.length > 0) {
+        map.set(insight.id, matches);
+      }
+    }
+    return map;
+  }, [behaviorSummary, items]);
+
+  const selectedMatchedBehaviors = selected
+    ? overlappingBehaviorsByInsightId.get(selected.id)
+    : undefined;
 
   return (
     <AppLayout
@@ -411,6 +473,12 @@ export function InsightsDashboard({ username }: { username: string }) {
           />
         </div>
       </section>
+
+      <InsightsBehaviorsSection
+        summary={behaviorSummary}
+        insights={items}
+        onInspectInsight={setSelected}
+      />
 
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Tabs
@@ -487,6 +555,9 @@ export function InsightsDashboard({ username }: { username: string }) {
                     typeof tObj.has === "function" && tObj.has(sourceKey)
                       ? translate(sourceKey)
                       : item.source;
+                  const matchedBehaviors = overlappingBehaviorsByInsightId.get(
+                    item.id,
+                  );
 
                   return (
                     <button
@@ -512,6 +583,15 @@ export function InsightsDashboard({ username }: { username: string }) {
                           <span className="rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-foreground-muted">
                             {meta.label}
                           </span>
+                          {matchedBehaviors && matchedBehaviors.length > 0 && (
+                            <span
+                              data-testid="insight-fanout-behavior-badge"
+                              className="inline-flex items-center gap-1 rounded border border-accent/35 bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent"
+                            >
+                              <Link2 className="size-2.5" aria-hidden="true" />
+                              {t("behaviors.alsoInMultiPeerBadge")}
+                            </span>
+                          )}
                         </span>
                         <span className="mt-1 block max-w-4xl text-[11px] leading-5 text-foreground-secondary">
                           {reason}
@@ -637,6 +717,51 @@ export function InsightsDashboard({ username }: { username: string }) {
                 );
               })}
             </section>
+            {selectedMatchedBehaviors &&
+              selectedMatchedBehaviors.length > 0 && (
+                <section
+                  data-testid="sidepanel-fanout-coexistence"
+                  className="rounded-md border border-accent/35 bg-accent-soft/30 p-3 space-y-2"
+                >
+                  <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.12em] text-accent">
+                    <Link2 className="size-3.5" aria-hidden="true" />
+                    {t("behaviors.sidePanelCoexistenceTitle")}
+                  </div>
+                  <p className="text-xs leading-5 text-foreground-secondary">
+                    {t("behaviors.sidePanelCoexistenceDesc", {
+                      summary: formatBehaviorMetricsSummary(
+                        selectedMatchedBehaviors[0],
+                        {
+                          remoteIps: (count) =>
+                            t("behaviors.remoteIps", { count }),
+                          activeMinutes: (active, total) =>
+                            t("behaviors.activeMinutes", { active, total }),
+                          uploadMetric: (bytes) =>
+                            t("behaviors.uploadMetric", { bytes }),
+                          downloadMetric: (bytes) =>
+                            t("behaviors.downloadMetric", { bytes }),
+                        },
+                      ),
+                    })}
+                  </p>
+                  <p className="flex items-start gap-1.5 text-[11px] leading-relaxed text-foreground-muted">
+                    <Info
+                      className="mt-0.5 size-3 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span>{t("behaviors.scopeDistinctionNote")}</span>
+                  </p>
+                  <div>
+                    <Link
+                      href={`/clients/${selectedMatchedBehaviors[0].client.id}?tab=behaviors`}
+                      className="inline-flex items-center gap-1 rounded border border-accent/35 bg-surface px-2.5 py-1 text-[11px] font-medium text-accent transition-colors hover:bg-surface-hover"
+                    >
+                      <span>{t("behaviors.openClient")}</span>
+                      <ChevronRight className="size-3" aria-hidden="true" />
+                    </Link>
+                  </div>
+                </section>
+              )}
             {selected.category === "dns" && (
               <p className="rounded-md border border-border bg-surface-subtle p-3 text-[11px] leading-5 text-foreground-muted">
                 {t("encryptedDnsDisclaimer")}
