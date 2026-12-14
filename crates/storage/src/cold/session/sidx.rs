@@ -192,6 +192,33 @@ pub(crate) fn lookup_in_sidx(
     result
 }
 
+/// Opens `.sidx` once, loads its header and bloom filter once, and returns all
+/// candidate session IDs present in this part.
+pub(super) fn lookup_matching_ids_in_sidx<'a>(
+    path: &Path,
+    candidates: &[(u64, &'a str)],
+) -> io::Result<Vec<&'a str>> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let hdr = read_sidx_header(&mut file, len)?;
+    let bloom = read_sidx_bloom(&mut file, &hdr)?;
+    let mut hits = Vec::new();
+    let result = (|| -> io::Result<()> {
+        for &(hash, id) in candidates {
+            if lookup_sidx_entry(&mut file, &hdr, &bloom, hash, id)?.is_some() {
+                hits.push(id);
+            }
+        }
+        Ok(())
+    })();
+    crate::page_cache::completed_read(path, len);
+    result?;
+    Ok(hits)
+}
+
 pub(super) struct IndexReader<'a> {
     pub(super) file: File,
     pub(super) budget: Option<&'a SessionScanBudget>,

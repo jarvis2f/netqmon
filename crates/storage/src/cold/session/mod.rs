@@ -532,6 +532,10 @@ pub(crate) struct SessionArchive {
     store: ColdManifestStore<SessionArchiveState>,
     cow_threshold: usize,
     superseded_cache: Mutex<SupersededPartitionCache>,
+    /// Counts `.sidx` file opens in COW and compaction paths so tests can verify
+    /// batching and `started_at_ms` range pruning.
+    #[cfg(test)]
+    sidx_opens: std::sync::atomic::AtomicU64,
 }
 
 impl SessionArchive {
@@ -552,9 +556,16 @@ impl SessionArchive {
                 store,
                 cow_threshold: DEFAULT_SESSION_COW_THRESHOLD,
                 superseded_cache: Mutex::new(SupersededPartitionCache::default()),
+                #[cfg(test)]
+                sidx_opens: std::sync::atomic::AtomicU64::new(0),
             },
             manifest,
         ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_sidx_opens(&self) -> u64 {
+        self.sidx_opens.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -644,12 +655,29 @@ impl SessionArchive {
         let mut updates_by_partition: BTreeMap<(u64, i64), BTreeMap<String, ColdSessionRow>> =
             BTreeMap::new();
         let mut touched_ids: BTreeSet<String> = remove_ids.clone();
+        // Track exact (gateway_id, started_at_ms) per touched session ID when unambiguous
+        // so unrelated historical parts can be skipped before opening their `.sidx` files.
+        let mut touched_meta: BTreeMap<String, (Option<u64>, Option<i64>)> = BTreeMap::new();
+        for id in remove_ids {
+            touched_meta.insert(id.clone(), (None, parse_started_at_from_session_id(id)));
+        }
         for row in updates {
             row.validate()?;
             if row.last_seen_at_ms < new_state.sessions_retained_from_ms {
                 continue;
             }
             touched_ids.insert(row.session_id.clone());
+            touched_meta
+                .entry(row.session_id.clone())
+                .and_modify(|(gw, start)| {
+                    if *gw != Some(row.gateway_id) {
+                        *gw = None;
+                    }
+                    if *start != Some(row.started_at_ms) {
+                        *start = None;
+                    }
+                })
+                .or_insert((Some(row.gateway_id), Some(row.started_at_ms)));
             updates_by_partition
                 .entry((row.gateway_id, row.hour_bucket_ms()))
                 .or_default()
@@ -660,6 +688,17 @@ impl SessionArchive {
                     }
                 })
                 .or_insert_with(|| row.clone());
+        }
+
+        let mut touched_by_start: BTreeMap<i64, Vec<(Option<u64>, u64, &str)>> = BTreeMap::new();
+        let mut touched_without_start: Vec<(Option<u64>, u64, &str)> = Vec::new();
+        for (id, &(gw, start)) in &touched_meta {
+            let item = (gw, xxh3_64(id.as_bytes()), id.as_str());
+            if let Some(started_at) = start {
+                touched_by_start.entry(started_at).or_default().push(item);
+            } else {
+                touched_without_start.push(item);
+            }
         }
 
         let mut kept_entries = Vec::new();
@@ -697,14 +736,53 @@ impl SessionArchive {
             let mut total_hit_rows = 0usize;
 
             for entry in &parts {
-                self.store.verify_entry_cached(entry)?;
                 let mut part_hits = Vec::new();
                 if !touched_ids.is_empty() {
-                    let sidx_path = self.directory().join(&entry.index_filename);
-                    for id in &touched_ids {
-                        let hash = xxh3_64(id.as_bytes());
-                        if lookup_in_sidx(&sidx_path, hash, id)?.is_some() {
-                            part_hits.push(id.clone());
+                    let mut candidates: Vec<(u64, &str)> = Vec::new();
+                    match entry.stats {
+                        ColdPartStats::Sessions {
+                            min_started_at_ms,
+                            max_started_at_ms,
+                            ..
+                        } => {
+                            for (_, items) in
+                                touched_by_start.range(min_started_at_ms..=max_started_at_ms)
+                            {
+                                for &(opt_gw, hash, id) in items {
+                                    if opt_gw.is_none_or(|g| g == entry.gateway_id) {
+                                        candidates.push((hash, id));
+                                    }
+                                }
+                            }
+                            for &(opt_gw, hash, id) in &touched_without_start {
+                                if opt_gw.is_none_or(|g| g == entry.gateway_id) {
+                                    candidates.push((hash, id));
+                                }
+                            }
+                        }
+                        _ => {
+                            for items in touched_by_start.values() {
+                                for &(opt_gw, hash, id) in items {
+                                    if opt_gw.is_none_or(|g| g == entry.gateway_id) {
+                                        candidates.push((hash, id));
+                                    }
+                                }
+                            }
+                            for &(opt_gw, hash, id) in &touched_without_start {
+                                if opt_gw.is_none_or(|g| g == entry.gateway_id) {
+                                    candidates.push((hash, id));
+                                }
+                            }
+                        }
+                    }
+                    if !candidates.is_empty() {
+                        self.store.verify_index_cached(entry)?;
+                        #[cfg(test)]
+                        self.sidx_opens
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let sidx_path = self.directory().join(&entry.index_filename);
+                        for hit in lookup_matching_ids_in_sidx(&sidx_path, &candidates)? {
+                            part_hits.push(hit.to_owned());
                         }
                     }
                 }
@@ -735,6 +813,7 @@ impl SessionArchive {
                 hit_parts.sort_by_key(|(p, _)| p.seq);
                 let mut merged: BTreeMap<String, (u64, ColdSessionRow)> = BTreeMap::new();
                 for (part, _) in &hit_parts {
+                    self.store.verify_data_cached(part)?;
                     for row in self.read_part_all(part)? {
                         if row.last_seen_at_ms < new_state.sessions_retained_from_ms {
                             continue;
@@ -950,25 +1029,67 @@ impl SessionArchive {
         next_entries.sort_by_key(|e| (e.gateway_id, e.hour_bucket_ms, e.seq));
 
         let mut next_superseded = manifest.superseded_sessions.clone();
-        let mut to_prune = Vec::new();
-        for (id, &min_seq) in &next_superseded {
-            let hash = xxh3_64(id.as_bytes());
-            let mut still_masked_part = false;
-            for entry in &next_entries {
-                if entry.seq < min_seq
-                    && lookup_in_sidx(&self.directory().join(&entry.index_filename), hash, id)?
-                        .is_some()
-                {
-                    still_masked_part = true;
-                    break;
+        if !next_superseded.is_empty() {
+            let mut sup_by_start: BTreeMap<i64, Vec<(u64, u64, &str)>> = BTreeMap::new();
+            let mut sup_without_start: Vec<(u64, u64, &str)> = Vec::new();
+            for (id, &min_seq) in &next_superseded {
+                let item = (min_seq, xxh3_64(id.as_bytes()), id.as_str());
+                if let Some(start) = parse_started_at_from_session_id(id) {
+                    sup_by_start.entry(start).or_default().push(item);
+                } else {
+                    sup_without_start.push(item);
                 }
             }
-            if !still_masked_part {
-                to_prune.push(id.clone());
+            let mut still_masked: BTreeSet<String> = BTreeSet::new();
+            for entry in &next_entries {
+                let mut candidates: Vec<(u64, &str)> = Vec::new();
+                match entry.stats {
+                    ColdPartStats::Sessions {
+                        min_started_at_ms,
+                        max_started_at_ms,
+                        ..
+                    } => {
+                        for (_, items) in sup_by_start.range(min_started_at_ms..=max_started_at_ms)
+                        {
+                            for &(min_seq, hash, id) in items {
+                                if entry.seq < min_seq && !still_masked.contains(id) {
+                                    candidates.push((hash, id));
+                                }
+                            }
+                        }
+                        for &(min_seq, hash, id) in &sup_without_start {
+                            if entry.seq < min_seq && !still_masked.contains(id) {
+                                candidates.push((hash, id));
+                            }
+                        }
+                    }
+                    _ => {
+                        for items in sup_by_start.values() {
+                            for &(min_seq, hash, id) in items {
+                                if entry.seq < min_seq && !still_masked.contains(id) {
+                                    candidates.push((hash, id));
+                                }
+                            }
+                        }
+                        for &(min_seq, hash, id) in &sup_without_start {
+                            if entry.seq < min_seq && !still_masked.contains(id) {
+                                candidates.push((hash, id));
+                            }
+                        }
+                    }
+                }
+                if !candidates.is_empty() {
+                    self.store.verify_index_cached(entry)?;
+                    #[cfg(test)]
+                    self.sidx_opens
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let sidx_path = self.directory().join(&entry.index_filename);
+                    for hit in lookup_matching_ids_in_sidx(&sidx_path, &candidates)? {
+                        still_masked.insert(hit.to_owned());
+                    }
+                }
             }
-        }
-        for id in to_prune {
-            next_superseded.remove(&id);
+            next_superseded.retain(|id, _| still_masked.contains(id));
         }
 
         let next_manifest = ColdManifest::new(
@@ -1438,7 +1559,7 @@ impl SessionArchive {
         candidates.sort_by_key(|entry| std::cmp::Reverse(entry.seq));
 
         for entry in candidates {
-            store.verify_entry_cached(entry)?;
+            store.verify_index_cached(entry)?;
             let sidx_path = dir.join(&entry.index_filename);
             let Some((row_group, row_offset)) = lookup_in_sidx(&sidx_path, target_hash, session_id)
                 .inspect_err(|_| {
@@ -1447,6 +1568,7 @@ impl SessionArchive {
             else {
                 continue;
             };
+            store.verify_data_cached(entry)?;
             let part_path = dir.join(&entry.filename);
             let row =
                 read_single_session_row(&part_path, row_group, row_offset).inspect_err(|_| {

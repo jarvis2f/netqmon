@@ -1319,3 +1319,163 @@ fn contrib_pull_verifies_only_index_for_non_matching_parts_and_detects_corrupt_m
     );
     fs::write(&other_idx, other_idx_backup).unwrap();
 }
+
+#[test]
+fn session_cow_skips_unrelated_historical_parts_and_batches_sidx_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _) = SessionArchive::open(dir.path()).unwrap();
+    let old_hour = 2 * HOUR_MS;
+    let mid_hour = 6 * HOUR_MS;
+    let fresh_hour = 10 * HOUR_MS;
+
+    let g1 = archive
+        .cow_replace(
+            None,
+            &[
+                make_session(1, old_hour + 1_000, old_hour + 5_000, 1),
+                make_session(1, old_hour + 2_000, old_hour + 6_000, 2),
+            ],
+            &BTreeSet::new(),
+            SessionArchiveState::default(),
+        )
+        .unwrap();
+
+    let mid_first = make_session(1, mid_hour + 1_000, mid_hour + 10_000, 10);
+    let mid_last = make_session(1, mid_hour + 20_000, mid_hour + 30_000, 11);
+    let g2 = archive
+        .cow_replace(
+            Some(g1.generation),
+            &[mid_first.clone(), mid_last.clone()],
+            &BTreeSet::new(),
+            SessionArchiveState::default(),
+        )
+        .unwrap();
+    let mid_entry = g2
+        .entries
+        .iter()
+        .find(|e| e.hour_bucket_ms == mid_hour)
+        .unwrap()
+        .clone();
+    let mid_sidx = archive.directory().join(&mid_entry.index_filename);
+    let mid_data = archive.directory().join(&mid_entry.filename);
+
+    // 1. Archiving 16 fresh sessions from `fresh_hour` must skip both unrelated
+    // historical parts completely (0 `.sidx` opens).
+    let opens_before_fresh = archive.test_sidx_opens();
+    let fresh_rows: Vec<ColdSessionRow> = (0..16u64)
+        .map(|i| {
+            make_session(
+                1,
+                fresh_hour + (i as i64) * 1_000,
+                fresh_hour + (i as i64) * 1_000 + 500,
+                100 + i,
+            )
+        })
+        .collect();
+    let g3 = archive
+        .cow_replace(
+            Some(g2.generation),
+            &fresh_rows,
+            &BTreeSet::new(),
+            SessionArchiveState::default(),
+        )
+        .unwrap();
+    assert_eq!(g3.entries.len(), 3);
+    assert_eq!(
+        archive.test_sidx_opens(),
+        opens_before_fresh,
+        "fresh sessions outside historical started_at_ms ranges must open 0 sidx files"
+    );
+
+    // 2. Archiving 16 brand-new sessions whose `started_at_ms` all fall inside `mid_hour`'s
+    // [min_started_at_ms, max_started_at_ms] must open `mid_hour`'s `.sidx` exactly ONCE
+    // (batched), not 16 times, and still skip `old_hour` and `fresh_hour`.
+    let opens_before_overlap = archive.test_sidx_opens();
+    let overlapping_misses: Vec<ColdSessionRow> = (0..16u64)
+        .map(|i| {
+            make_session(
+                1,
+                mid_hour + 2_000 + (i as i64) * 500,
+                fresh_hour + 50_000 + (i as i64) * 100,
+                200 + i,
+            )
+        })
+        .collect();
+    let g4 = archive
+        .cow_replace(
+            Some(g3.generation),
+            &overlapping_misses,
+            &BTreeSet::new(),
+            SessionArchiveState::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        archive.test_sidx_opens(),
+        opens_before_overlap + 1,
+        "overlapping batch must open the candidate sidx exactly once"
+    );
+
+    // 3. Point lookup of a non-matching session whose started_at falls in `mid_hour`
+    // only verifies `.sidx` and does NOT hash `mid_hour`'s `.parquet` when missed.
+    let mid_data_backup = fs::read(&mid_data).unwrap();
+    flip_middle_byte(&mid_data);
+    assert!(
+        archive
+            .lookup_session("gw1:4:6:[c0,0,2,99]:55555:[c6,33,64,1]:443:1:21605000")
+            .unwrap()
+            .is_none()
+    );
+
+    // 4. Updating an existing session in `mid_hour` hits `mid_hour`'s sidx and rewrites
+    // its Parquet, so the corrupted Parquet MUST fail closed with InvalidData.
+    let mut mid_updated = mid_first.clone();
+    mid_updated.revision += 1;
+    mid_updated.upload_bytes += 500;
+    assert_eq!(
+        archive
+            .cow_replace(
+                Some(g4.generation),
+                std::slice::from_ref(&mid_updated),
+                &BTreeSet::new(),
+                SessionArchiveState::default(),
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+    fs::write(&mid_data, mid_data_backup).unwrap();
+
+    // 5. Corrupting `mid_hour`'s sidx MUST fail closed when a candidate overlaps its range.
+    let mid_sidx_backup = fs::read(&mid_sidx).unwrap();
+    flip_middle_byte(&mid_sidx);
+    assert_eq!(
+        archive
+            .cow_replace(
+                Some(g4.generation),
+                std::slice::from_ref(&mid_updated),
+                &BTreeSet::new(),
+                SessionArchiveState::default(),
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+    fs::write(&mid_sidx, mid_sidx_backup).unwrap();
+
+    // 6. With files restored, batched update in `mid_hour` succeeds and preserves latest revision.
+    let g5 = archive
+        .cow_replace(
+            Some(g4.generation),
+            &[mid_updated.clone()],
+            &BTreeSet::new(),
+            SessionArchiveState::default(),
+        )
+        .unwrap();
+    assert_eq!(g5.generation, g4.generation + 1);
+    let fetched = archive
+        .lookup_session(&mid_updated.session_id)
+        .unwrap()
+        .expect("updated session must be readable");
+    assert_eq!(fetched.revision, mid_updated.revision);
+    assert_eq!(fetched.upload_bytes, mid_updated.upload_bytes);
+}
