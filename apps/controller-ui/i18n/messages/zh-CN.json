@@ -1380,7 +1380,7 @@
     },
     "iconCache": {
       "title": "图标缓存",
-      "description": "存储在 Collector 内存中的远程 favicon 缓存。",
+      "description": "持久化存储在 Collector 磁盘中的远程 favicon 缓存。",
       "badge": "展示层",
       "cardDescription": "通过 Collector 图标服务获取的外部图标。",
       "clear": "清空图标缓存",

@@ -1380,7 +1380,7 @@
     },
     "iconCache": {
       "title": "Icon Cache",
-      "description": "Remote favicon cache stored in Collector memory.",
+      "description": "Remote favicon cache persisted on Collector disk.",
       "badge": "Presentation",
       "cardDescription": "External icons fetched through the Collector icon service.",
       "clear": "Clear icon cache",
