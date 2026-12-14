@@ -1239,19 +1239,24 @@ impl TrafficEngine {
         let old_attr_bytes = attribution_string_bytes(&existing.attribution);
         let new_attr_bytes = attribution_string_bytes(&merged);
         let recalled_bytes = recalled.as_ref().map_or(0, session_estimated_bytes);
-        let session_window = Some((
-            layout.day_from(),
-            existing
-                .fact
-                .last_seen_at_ms
-                .saturating_add(3_600_000)
-                .cast_signed(),
-        ));
-        let batch_output = self.contrib_cow_output(
-            std::iter::once(existing.session_id(&self.ingest)?),
-            layout.day_from(),
-            session_window,
-        )?;
+        let observed_at_i64 = i64::try_from(observed_at_ms).map_err(invalid)?;
+        let batch_output = if existing.cold_contrib_possible(observed_at_i64) {
+            let session_window = Some((
+                existing.cold_contrib_from_ms(layout.day_from()),
+                existing
+                    .fact
+                    .last_seen_at_ms
+                    .saturating_add(3_600_000)
+                    .cast_signed(),
+            ));
+            self.contrib_cow_output(
+                std::iter::once(existing.session_id(&self.ingest)?),
+                layout.day_from(),
+                session_window,
+            )?
+        } else {
+            0
+        };
         disk_reservation.reserve(batch_output)?;
 
         let event = Event::Evidence {
@@ -1823,7 +1828,10 @@ impl TrafficEngine {
                     || changed_keys.contains(&key)
                 {
                     changed_keys.insert(key);
-                    possible_corrections.push(session.session_id(&self.ingest)?);
+                    let received_at_i64 = i64::try_from(received_at_ms).map_err(invalid)?;
+                    if session.cold_contrib_possible(received_at_i64) {
+                        possible_corrections.push(session.session_id(&self.ingest)?);
+                    }
                 }
             } else if !delta_has_traffic {
                 let mut attribution = FlowAttribution::default();
@@ -1855,9 +1863,12 @@ impl TrafficEngine {
                     } else {
                         Vec::new()
                     };
+                    let received_at_i64 = i64::try_from(received_at_ms).map_err(invalid)?;
                     for candidate in candidates {
-                        possible_corrections
-                            .push(projection.sessions[&candidate].session_id(&self.ingest)?);
+                        let candidate_session = &projection.sessions[&candidate];
+                        if candidate_session.cold_contrib_possible(received_at_i64) {
+                            possible_corrections.push(candidate_session.session_id(&self.ingest)?);
+                        }
                     }
                 }
             }
@@ -2167,7 +2178,7 @@ impl TrafficEngine {
                 continue;
             }
             let store = self.contrib_archive.store();
-            store.verify_entry_cached(entry)?;
+            store.verify_index_cached(entry)?;
             let path = store.directory().join(&entry.index_filename);
             let mut index = CidxLookup::open(&path)?;
             for (&hash, (_, rows, previous_bytes, partitions)) in matches {

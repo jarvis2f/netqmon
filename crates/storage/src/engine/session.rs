@@ -305,6 +305,22 @@ impl Session {
         )
     }
 
+    pub(super) fn cold_contrib_possible(&self, observed_at_ms: i64) -> bool {
+        if !self.has_traffic() {
+            return false;
+        }
+        let first_minute_ms =
+            Tier::Minute.floor(i64::try_from(self.fact.key.started_at_ms).unwrap_or(0));
+        let cooling_cutoff_ms = observed_at_ms.saturating_sub(CONTRIBUTION_COOLING_WINDOW_MS);
+        first_minute_ms < cooling_cutoff_ms
+    }
+
+    pub(super) fn cold_contrib_from_ms(&self, day_from: i64) -> i64 {
+        let earliest_ms =
+            i64::try_from(self.fact.key.started_at_ms.min(self.fact.last_seen_at_ms)).unwrap_or(0);
+        Tier::Minute.floor(earliest_ms).max(day_from)
+    }
+
     pub(super) fn policy_lifecycle_key(&self) -> Option<PolicyLifecycleKey> {
         self.fact.policy_flow.map(|policy| PolicyLifecycleKey {
             gateway_id: self.fact.key.gateway_id,
@@ -463,10 +479,7 @@ impl Session {
         // session that started inside it cannot have cold rows yet. New flows
         // create such sessions constantly, and probing the archive for them
         // scans every part that covers the session hash.
-        let first_minute_ms =
-            Tier::Minute.floor(i64::try_from(self.fact.key.started_at_ms).unwrap_or(0));
-        let cooling_cutoff_ms = observed_at_ms.saturating_sub(CONTRIBUTION_COOLING_WINDOW_MS);
-        let cold_rows_possible = first_minute_ms < cooling_cutoff_ms;
+        let cold_rows_possible = self.cold_contrib_possible(observed_at_ms);
 
         // A device change is only safe when every contribution that carries the
         // session's traffic can move with it. Missing hot/cold rows would leave
@@ -479,11 +492,11 @@ impl Session {
         }
         if cold_rows_possible
             && cold_keys_may_change
-            && self.has_traffic()
             && let Some(contrib_archive) = contrib_archive.as_deref()
         {
             let session_id = self.session_id(ingest)?;
-            if let Some(loaded) = contrib_archive.load_session_buckets(&session_id, day_from)? {
+            let cold_from_ms = self.cold_contrib_from_ms(day_from);
+            if let Some(loaded) = contrib_archive.load_session_buckets(&session_id, cold_from_ms)? {
                 for row in &loaded.rows {
                     covered[0] = covered[0].saturating_add(row.upload_bytes);
                     covered[1] = covered[1].saturating_add(row.download_bytes);

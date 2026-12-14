@@ -394,7 +394,6 @@ impl ContribArchive {
             let mut total_hit_rows = 0usize;
 
             for entry in &parts {
-                self.store.verify_entry_cached(entry)?;
                 let mut part_hits = Vec::new();
                 if !touched_ids.is_empty() {
                     let cidx_path = self.directory().join(&entry.index_filename);
@@ -406,10 +405,15 @@ impl ContribArchive {
                     else {
                         return Err(invalid_data("expected contrib stats"));
                     };
+                    let mut index_verified = false;
                     for id in &touched_ids {
                         let hash = xxh3_64(id.as_bytes());
                         if hash < min_session_hash || hash > max_session_hash {
                             continue;
+                        }
+                        if !index_verified {
+                            self.store.verify_index_cached(entry)?;
+                            index_verified = true;
                         }
                         let slices = lookup_in_cidx(&cidx_path, hash)?;
                         if !slices.is_empty() {
@@ -445,6 +449,7 @@ impl ContribArchive {
                 hit_parts.sort_by_key(|(p, _)| p.seq);
                 let mut retained_rows = Vec::new();
                 for (part, _) in &hit_parts {
+                    self.store.verify_data_cached(part)?;
                     for row in self.read_part_all(part)? {
                         if row.minute_start_ms < new_state.retained_from_ms {
                             continue;
@@ -598,15 +603,24 @@ impl ContribArchive {
                 .push(entry.clone());
         }
 
-        let target = by_part.into_iter().find(|(_, parts)| {
-            let has_delta = parts.iter().any(|p| p.is_cow_delta);
-            let total_rows: u64 = parts.iter().map(|p| p.row_count).sum();
-            (parts.len() > 1 || has_delta) && total_rows <= MAX_COMPACTION_WORKING_SET_ROWS
-        });
-        let Some(((gw, hour), mut parts)) = target else {
+        let target = by_part
+            .into_iter()
+            .filter_map(|(key, parts)| {
+                let (selected, full_partition) = select_compaction_batch(&parts)?;
+                Some((key, parts.len(), selected, full_partition))
+            })
+            .max_by(|(key_a, total_a, sel_a, _), (key_b, total_b, sel_b, _)| {
+                sel_a
+                    .len()
+                    .cmp(&sel_b.len())
+                    .then_with(|| total_a.cmp(total_b))
+                    .then_with(|| key_b.cmp(key_a))
+            });
+        let Some(((gw, hour), _, mut parts, full_partition)) = target else {
             return Ok(false);
         };
         parts.sort_by_key(|p| p.seq);
+        let selected_seqs: BTreeSet<u64> = parts.iter().map(|p| p.seq).collect();
 
         let mut merged = Vec::new();
         for part in &parts {
@@ -631,14 +645,18 @@ impl ContribArchive {
         let mut next_entries: Vec<ColdPartEntry> = manifest
             .entries
             .iter()
-            .filter(|e| !(e.gateway_id == gw && e.hour_bucket_ms == hour))
+            .filter(|e| {
+                !(e.gateway_id == gw && e.hour_bucket_ms == hour && selected_seqs.contains(&e.seq))
+            })
             .cloned()
             .collect();
 
         let mut next_seq = manifest.next_seq;
         let mut next_superseded = manifest.superseded_sessions.clone();
-        let prefix = format!("{gw}:{hour}:");
-        next_superseded.retain(|k, _| !k.starts_with(&prefix));
+        if full_partition {
+            let prefix = format!("{gw}:{hour}:");
+            next_superseded.retain(|k, _| !k.starts_with(&prefix));
+        }
 
         if !merged.is_empty() {
             sort_contrib_rows(&mut merged);
@@ -775,7 +793,7 @@ impl ContribArchive {
             ) {
                 continue;
             }
-            store.verify_entry_cached(entry)?;
+            store.verify_index_cached(entry)?;
             let cidx_path = dir.join(&entry.index_filename);
             let slices = lookup_in_cidx(&cidx_path, target_hash).inspect_err(|_| {
                 let _ = store.invalidate_and_verify(entry);
@@ -783,6 +801,7 @@ impl ContribArchive {
             if slices.is_empty() {
                 continue;
             }
+            store.verify_data_cached(entry)?;
             let part_path = dir.join(&entry.filename);
             for (rg, offset, count) in slices {
                 let rows = read_contrib_slice(&part_path, rg, offset, count).inspect_err(|_| {
@@ -877,6 +896,30 @@ fn list_contrib_manifests(dir: &Path) -> io::Result<BTreeMap<u64, PathBuf>> {
         }
     }
     Ok(manifests)
+}
+
+fn select_compaction_batch(parts: &[ColdPartEntry]) -> Option<(Vec<ColdPartEntry>, bool)> {
+    let has_delta = parts.iter().any(|p| p.is_cow_delta);
+    let total_rows: u64 = parts.iter().map(|p| p.row_count).sum();
+    if (parts.len() > 1 || has_delta) && total_rows <= MAX_COMPACTION_WORKING_SET_ROWS {
+        return Some((parts.to_vec(), true));
+    }
+
+    let mut ordered: Vec<&ColdPartEntry> = parts.iter().collect();
+    ordered.sort_by_key(|p| (p.row_count, p.seq));
+    let mut selected = Vec::new();
+    let mut selected_rows = 0u64;
+    for part in ordered {
+        if selected_rows.saturating_add(part.row_count) <= MAX_COMPACTION_WORKING_SET_ROWS {
+            selected_rows = selected_rows.saturating_add(part.row_count);
+            selected.push(part.clone());
+        }
+    }
+    if selected.len() > 1 || (selected.len() == 1 && selected[0].is_cow_delta) {
+        let full_partition = selected.len() == parts.len();
+        return Some((selected, full_partition));
+    }
+    None
 }
 
 fn superseded_key(gateway_id: u64, hour_bucket_ms: i64, session_id: &str) -> String {
