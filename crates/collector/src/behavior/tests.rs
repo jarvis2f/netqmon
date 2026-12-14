@@ -1044,5 +1044,107 @@ async fn scaled_memory_config_scales_evaluator_budget_and_exposes_metrics() {
     assert!(metrics.window_memory_bytes > 0);
 }
 
+#[test]
+fn rule_config_from_version_selects_tb_v2_by_default_and_honors_tb_v1() {
+    use netqmon_storage::behavior::rules::{
+        BehaviorRuleConfig, DEFAULT_RULE_VERSION, TB_V2_RULE_VERSION,
+    };
+
+    let default_live = super::rule_config_from_version(None);
+    assert_eq!(default_live, BehaviorRuleConfig::tb_v2());
+    assert_eq!(default_live.rule_version, TB_V2_RULE_VERSION);
+
+    assert_eq!(
+        super::rule_config_from_version(Some("")),
+        BehaviorRuleConfig::tb_v2()
+    );
+    assert_eq!(
+        super::rule_config_from_version(Some("tb-v2")),
+        BehaviorRuleConfig::tb_v2()
+    );
+    let legacy = super::rule_config_from_version(Some("tb-v1"));
+    assert_eq!(legacy, BehaviorRuleConfig::default());
+    assert_eq!(legacy.rule_version, DEFAULT_RULE_VERSION);
+    assert!(!legacy.enable_sustained_bidirectional);
+    assert!(!legacy.enable_device_multi_peer_upload);
+
+    // Unknown versions safely fall back to tb-v2.
+    assert_eq!(
+        super::rule_config_from_version(Some("tb-v99")),
+        BehaviorRuleConfig::tb_v2()
+    );
+}
+
+#[tokio::test]
+async fn tb_v2_scheduler_detects_bidirectional_and_cross_port_multi_peer_without_group_overflow() {
+    let config = BehaviorConfig {
+        rule_config: netqmon_storage::behavior::rules::BehaviorRuleConfig::tb_v2(),
+        ..BehaviorConfig::default()
+    };
+    let mut worker = scheduler(config.clone(), FROM);
+    worker.window.rotate(TO);
+    let gw: Arc<str> = GW.into();
+
+    // Device 1: Sustained bidirectional (60 MB up + 60 MB down over 8 minutes -> 50% each).
+    for minute in 0..8_i64 {
+        let minute_ms = FROM + minute * MINUTE;
+        let mut ev = change(1, minute_ms);
+        ev.upload = 7_500_000;
+        ev.download = 7_500_000;
+        worker.window.apply(&gw, ev);
+    }
+
+    // Device 2: Cross-port multi-peer uploader (220 remote IPs across 220 distinct ephemeral
+    // local ports, ~340 KiB each = ~74.8 MiB upload across 6 minutes, 10 MiB download).
+    for idx in 0..220_u16 {
+        let minute_ms = FROM + i64::from(idx % 6) * MINUTE;
+        let mut ev = change(2, minute_ms);
+        ev.session.client_ip = "192.0.2.2".parse().unwrap();
+        ev.session.client_port = 30_000 + idx;
+        ev.session.remote_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            198,
+            51,
+            100,
+            u8::try_from(idx % 250 + 1).unwrap(),
+        ));
+        ev.session.started_at_ms = minute_ms.unsigned_abs() + u64::from(idx);
+        ev.upload = 340_000;
+        ev.download = if idx == 0 { 10_000_000 } else { 0 };
+        worker.window.apply(&gw, ev);
+    }
+
+    let output = evaluate(&mut worker, TO).await.current.output;
+    assert_eq!(output.coverage.completeness, BehaviorCompleteness::Complete);
+    assert!(output.coverage.reason_codes.is_empty());
+    // Only the 2 device groups should be tracked (no ephemeral port explosion).
+    assert_eq!(output.groups_tracked, 2);
+
+    let dev1 = output
+        .records
+        .iter()
+        .find(|r| {
+            matches!(
+                r.group,
+                netqmon_storage::behavior::BehaviorGroupKey::Device(d) if d.device_id == DeviceId(1)
+            )
+        })
+        .expect("device 1 evaluated");
+    assert!(dev1.rules[&BehaviorRuleId::SustainedBidirectional].hit);
+    assert!(!dev1.rules[&BehaviorRuleId::SustainedUpload].hit);
+    assert!(!dev1.rules[&BehaviorRuleId::SustainedDownload].hit);
+
+    let dev2 = output
+        .records
+        .iter()
+        .find(|r| {
+            matches!(
+                r.group,
+                netqmon_storage::behavior::BehaviorGroupKey::Device(d) if d.device_id == DeviceId(2)
+            )
+        })
+        .expect("device 2 evaluated");
+    assert!(dev2.rules[&BehaviorRuleId::DeviceMultiPeerUpload].hit);
+}
+
 mod clickhouse_parity;
 mod lifecycle;

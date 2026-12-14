@@ -175,11 +175,12 @@ Coverage and empty reports:
 
 ### 2.8 Traffic Behavior Analysis (Experimental)
 
-Optional in-memory 10-minute sliding-window analysis of Internet-scoped communication patterns (multi-peer upload, sustained upload, sustained download). Off by default, persists no extra tables or files, and requires no schema migration on upgrade or downgrade. Supported for live telemetry on both `local` and `clickhouse` storage backends.
+Optional bounded 10-minute sliding-window analysis of Internet-scoped communication patterns (`tb-v2`: multi-peer upload, sustained upload, sustained download, sustained bidirectional traffic, and cross-port multi-peer upload). Off by default; when enabled, confirmed `active` episodes are persisted asynchronously to `behavior_episodes` for 24h/7d/30d history queries. Supported for live telemetry on both `local` and `clickhouse` storage backends.
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `NETQMON_TRAFFIC_BEHAVIOR_ENABLED` | `false` | Opt-in toggle (`true` or `1`) to enable the bounded background behavior worker. When disabled, zero background tasks or behavior queries run. |
+| `NETQMON_TRAFFIC_BEHAVIOR_RULE_VERSION` | `tb-v2` | Rule preset to evaluate (`tb-v2` enables all 5 rules including `sustained_bidirectional` and `device_multi_peer_upload`; set `tb-v1` for the original 3-rule baseline). |
 | `NETQMON_TRAFFIC_BEHAVIOR_TICK_INTERVAL_SECONDS` | `60` | Evaluation cadence in seconds (clamped to `1..=3600`). |
 | `NETQMON_TRAFFIC_BEHAVIOR_TICK_DEADLINE_MS` | `200` | Soft per-tick budget in milliseconds (clamped to `1..=60000`). Exceeding the deadline degrades the window to `partial` rather than blocking ingest. |
 | `NETQMON_TRAFFIC_BEHAVIOR_MAX_CANDIDATES_PER_TICK` | `32` | Maximum candidate groups evaluated per tick with fair round-robin rotation (`1..=32`). |

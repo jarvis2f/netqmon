@@ -710,13 +710,17 @@ fn parse_history_params(
     if let Some(ref behavior_id) = params.behavior_id
         && !matches!(
             behavior_id.as_str(),
-            "multi_peer_upload" | "sustained_upload" | "sustained_download"
+            "multi_peer_upload"
+                | "sustained_upload"
+                | "sustained_download"
+                | "sustained_bidirectional"
+                | "device_multi_peer_upload"
         )
     {
         return Err(Box::new(api_error(
             StatusCode::BAD_REQUEST,
             "invalid_behavior_id",
-            "behavior_id must be multi_peer_upload, sustained_upload, or sustained_download",
+            "behavior_id must be multi_peer_upload, sustained_upload, sustained_download, sustained_bidirectional, or device_multi_peer_upload",
         )));
     }
     let has_bounds = params.from.is_some() || params.to.is_some();
@@ -3207,6 +3211,23 @@ mod tests {
         assert_eq!(iitems.len(), 1);
         assert_eq!(iitems[0]["client"]["id"], client_id);
         assert_eq!(iitems[0]["peak_evidence"]["upload_bytes"], 250_000_000);
+
+        // New tb-v2 behavior_id filters are accepted by history endpoints.
+        for valid_id in ["sustained_bidirectional", "device_multi_peer_upload"] {
+            let (st, body, _) = send(
+                &app,
+                Method::GET,
+                &format!("/internal/clients/{client_id}/behavior-history?window=7d&behavior_id={valid_id}"),
+                None,
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::OK,
+                "expected 200 for behavior_id={valid_id}"
+            );
+            assert_eq!(body["data"]["items"].as_array().unwrap().len(), 0);
+        }
 
         // Validation rejects bad windows, limits, and unknown params.
         for bad_uri in [

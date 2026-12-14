@@ -78,6 +78,8 @@ fn behavior_rule_str(rule: BehaviorRuleId) -> &'static str {
         BehaviorRuleId::MultiPeerUpload => "multi_peer_upload",
         BehaviorRuleId::SustainedUpload => "sustained_upload",
         BehaviorRuleId::SustainedDownload => "sustained_download",
+        BehaviorRuleId::SustainedBidirectional => "sustained_bidirectional",
+        BehaviorRuleId::DeviceMultiPeerUpload => "device_multi_peer_upload",
     }
 }
 

@@ -735,6 +735,14 @@
           "sustained_download": {
             "name": "持续下载",
             "summary": "观测到设备在 10 分钟窗口的多数分钟内持续产生较高 Internet 下载流量。"
+          },
+          "sustained_bidirectional": {
+            "name": "持续双向大流量",
+            "summary": "观测到设备在 10 分钟窗口的多数分钟内同时持续产生较高的 Internet 上传与下载流量。"
+          },
+          "device_multi_peer_upload": {
+            "name": "跨端口多节点上传",
+            "summary": "观测到设备在窗口内跨多个本地端口向大量不同远端 IP 持续分散上传流量。"
           }
         },
         "states": {

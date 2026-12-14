@@ -172,11 +172,12 @@ netqmon-migrate --from /data/netqmon.db --to /data/netqmon-1.2.db
 
 ### 2.8 流量行为分析（实验性）
 
-可选：基于有界 10 分钟内存滑窗的公网通信行为模式观测（多节点上传、持续上传、持续下载）。默认关闭，不新增持久化表或文件，升级与降级均无需数据库迁移；在 `local` 与 `clickhouse` 存储后端均支持实时遥测分析。
+可选：基于有界 10 分钟内存滑窗的公网通信行为模式观测（`tb-v2`：多节点上传、持续上传、持续下载、持续双向大流量、跨端口多节点上传）。默认关闭；启用后已确认进入 `active` 状态的行为事件会异步落库至 `behavior_episodes` 以支持 24h/7d/30d 历史回看。在 `local` 与 `clickhouse` 存储后端均支持实时遥测分析。
 
 | 环境变量 | 默认值 | 作用说明 |
 | :--- | :--- | :--- |
 | `NETQMON_TRAFFIC_BEHAVIOR_ENABLED` | `false` | 显式启用开关（`true` 或 `1`）。关闭时零后台任务、零额外行为查询。 |
+| `NETQMON_TRAFFIC_BEHAVIOR_RULE_VERSION` | `tb-v2` | 启用的行为规则集版本（`tb-v2` 启用全部 5 条规则，含 `sustained_bidirectional` 与 `device_multi_peer_upload`；可设为 `tb-v1` 回退至原始 3 条基线规则）。 |
 | `NETQMON_TRAFFIC_BEHAVIOR_TICK_INTERVAL_SECONDS` | `60` | 评估周期（秒，范围 `1..=3600`）。 |
 | `NETQMON_TRAFFIC_BEHAVIOR_TICK_DEADLINE_MS` | `200` | 单轮评估软截止时间（毫秒，范围 `1..=60000`）；超限时降级为 `partial`，绝不阻塞遥测写入。 |
 | `NETQMON_TRAFFIC_BEHAVIOR_MAX_CANDIDATES_PER_TICK` | `32` | 单轮最大候选组评估数（范围 `1..=32`），带公平轮转游标防止饿死。 |

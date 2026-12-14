@@ -6,9 +6,10 @@
 //! backend; the worker never scans it.
 //!
 //! Set `NETQMON_TRAFFIC_BEHAVIOR_ENABLED=true` to opt in. Other settings
-//! under the same prefix are `TICK_INTERVAL_SECONDS`, `TICK_DEADLINE_MS`,
-//! `MAX_CANDIDATES_PER_TICK`, `MAX_MEMORY_BYTES`, `LATE_RECOMPUTE_MINUTES`,
-//! `STALE_TOLERANCE_MS`, `CACHE_TTL_MS` and `MAX_CACHED_ENTRIES`.
+//! under the same prefix are `RULE_VERSION`, `TICK_INTERVAL_SECONDS`,
+//! `TICK_DEADLINE_MS`, `MAX_CANDIDATES_PER_TICK`, `MAX_MEMORY_BYTES`,
+//! `LATE_RECOMPUTE_MINUTES`, `STALE_TOLERANCE_MS`, `CACHE_TTL_MS`,
+//! `MAX_CACHED_ENTRIES`, and `HISTORY_DAYS`.
 //! A rule change starts a fresh worker generation with a new configuration.
 pub(crate) mod cache;
 mod cancel;
@@ -102,7 +103,7 @@ impl BehaviorConfig {
                     .clamp(1, u64::from(MAX_HISTORY_RETENTION_DAYS)),
             )
             .unwrap(),
-            ..Self::default()
+            rule_config: rule_config_from_version(read("RULE_VERSION").as_deref()),
         }
     }
 
@@ -125,6 +126,20 @@ impl BehaviorConfig {
 
 fn now_ms() -> i64 {
     i64::try_from(unix_time_ms()).unwrap_or(i64::MAX)
+}
+
+pub(crate) fn rule_config_from_version(value: Option<&str>) -> BehaviorRuleConfig {
+    match value.map(str::trim) {
+        Some("tb-v1") => BehaviorRuleConfig::default(),
+        None | Some("" | "tb-v2") => BehaviorRuleConfig::tb_v2(),
+        Some(other) => {
+            tracing::warn!(
+                rule_version = other,
+                "unknown NETQMON_TRAFFIC_BEHAVIOR_RULE_VERSION; defaulting to tb-v2"
+            );
+            BehaviorRuleConfig::tb_v2()
+        }
+    }
 }
 
 pub(crate) struct Batch {

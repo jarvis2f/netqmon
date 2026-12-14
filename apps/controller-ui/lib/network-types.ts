@@ -229,7 +229,11 @@ export type BehaviorScope =
   "internet" | "internal" | "tunnel" | "unknown" | "unspecified";
 
 export type BehaviorRuleId =
-  "multi_peer_upload" | "sustained_upload" | "sustained_download";
+  | "multi_peer_upload"
+  | "sustained_upload"
+  | "sustained_download"
+  | "sustained_bidirectional"
+  | "device_multi_peer_upload";
 
 export type BehaviorLifecycleState =
   "observing" | "active" | "resolved" | "stale";

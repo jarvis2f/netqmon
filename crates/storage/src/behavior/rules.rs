@@ -19,6 +19,8 @@ use crate::engine::{DeviceId, GatewayId};
 
 /// Default rule version identifier for Phase 1 fixed-point behavior rules.
 pub const DEFAULT_RULE_VERSION: &str = "tb-v1";
+/// Extended rule version enabling `SustainedBidirectional` and `DeviceMultiPeerUpload`.
+pub const TB_V2_RULE_VERSION: &str = "tb-v2";
 
 /// Standard evaluation window duration in milliseconds (10 minutes).
 pub const STANDARD_WINDOW_DURATION_MS: i64 = 600_000;
@@ -40,6 +42,22 @@ pub const DEFAULT_SUSTAINED_MIN_BYTES: u64 = 75_000_000;
 pub const DEFAULT_SUSTAINED_MIN_ACTIVE_MINUTES: u64 = 8;
 /// Default minimum directional share percentage (`dir * 100 >= total * 80`).
 pub const DEFAULT_SUSTAINED_MIN_SHARE_PCT: u64 = 80;
+
+/// Default minimum bytes in EACH direction for `SustainedBidirectional` (50 MB up & 50 MB down).
+pub const DEFAULT_BIDIRECTIONAL_MIN_DIRECTION_BYTES: u64 = 50_000_000;
+/// Default minimum active minutes in EACH direction for `SustainedBidirectional`.
+pub const DEFAULT_BIDIRECTIONAL_MIN_ACTIVE_MINUTES: u64 = 7;
+
+/// Default minimum distinct remote IPs for `DeviceMultiPeerUpload`.
+pub const DEFAULT_DEVICE_MULTI_PEER_MIN_REMOTE_IPS: u64 = 200;
+/// Default minimum upload bytes for `DeviceMultiPeerUpload` (64 MiB).
+pub const DEFAULT_DEVICE_MULTI_PEER_MIN_UPLOAD_BYTES: u64 = 67_108_864;
+/// Default minimum upload share percentage for `DeviceMultiPeerUpload` (`upload * 100 >= total * 60`).
+pub const DEFAULT_DEVICE_MULTI_PEER_MIN_UPLOAD_PCT: u64 = 60;
+/// Default maximum Top-10 peer upload share percentage for `DeviceMultiPeerUpload`.
+pub const DEFAULT_DEVICE_MULTI_PEER_MAX_TOP10_PCT: u64 = 50;
+/// Default minimum active upload minutes for `DeviceMultiPeerUpload`.
+pub const DEFAULT_DEVICE_MULTI_PEER_MIN_ACTIVE_MINUTES: u64 = 5;
 
 /// Default per-minute byte threshold for an active minute (64 KiB/min).
 pub const DEFAULT_ACTIVE_MINUTE_BYTES: u64 = 65_536;
@@ -105,6 +123,52 @@ pub struct BehaviorRuleConfig {
     pub sustained_min_active_minutes: u64,
     pub sustained_active_minute_threshold: ActiveMinuteThreshold,
     pub sustained_min_share_pct: u64,
+    #[serde(default)]
+    pub enable_sustained_bidirectional: bool,
+    #[serde(default = "default_bidirectional_min_direction_bytes")]
+    pub bidirectional_min_direction_bytes: u64,
+    #[serde(default = "default_bidirectional_min_active_minutes")]
+    pub bidirectional_min_active_minutes: u64,
+    #[serde(default)]
+    pub enable_device_multi_peer_upload: bool,
+    #[serde(default = "default_device_multi_peer_min_remote_ips")]
+    pub device_multi_peer_min_remote_ips: u64,
+    #[serde(default = "default_device_multi_peer_min_upload_bytes")]
+    pub device_multi_peer_min_upload_bytes: u64,
+    #[serde(default = "default_device_multi_peer_min_upload_pct")]
+    pub device_multi_peer_min_upload_pct: u64,
+    #[serde(default = "default_device_multi_peer_max_top10_pct")]
+    pub device_multi_peer_max_top10_pct: u64,
+    #[serde(default = "default_device_multi_peer_min_active_minutes")]
+    pub device_multi_peer_min_active_minutes: u64,
+}
+
+const fn default_bidirectional_min_direction_bytes() -> u64 {
+    DEFAULT_BIDIRECTIONAL_MIN_DIRECTION_BYTES
+}
+
+const fn default_bidirectional_min_active_minutes() -> u64 {
+    DEFAULT_BIDIRECTIONAL_MIN_ACTIVE_MINUTES
+}
+
+const fn default_device_multi_peer_min_remote_ips() -> u64 {
+    DEFAULT_DEVICE_MULTI_PEER_MIN_REMOTE_IPS
+}
+
+const fn default_device_multi_peer_min_upload_bytes() -> u64 {
+    DEFAULT_DEVICE_MULTI_PEER_MIN_UPLOAD_BYTES
+}
+
+const fn default_device_multi_peer_min_upload_pct() -> u64 {
+    DEFAULT_DEVICE_MULTI_PEER_MIN_UPLOAD_PCT
+}
+
+const fn default_device_multi_peer_max_top10_pct() -> u64 {
+    DEFAULT_DEVICE_MULTI_PEER_MAX_TOP10_PCT
+}
+
+const fn default_device_multi_peer_min_active_minutes() -> u64 {
+    DEFAULT_DEVICE_MULTI_PEER_MIN_ACTIVE_MINUTES
 }
 
 impl Default for BehaviorRuleConfig {
@@ -127,6 +191,29 @@ impl Default for BehaviorRuleConfig {
                 DEFAULT_ACTIVE_MINUTE_BYTES,
             ),
             sustained_min_share_pct: DEFAULT_SUSTAINED_MIN_SHARE_PCT,
+            enable_sustained_bidirectional: false,
+            bidirectional_min_direction_bytes: DEFAULT_BIDIRECTIONAL_MIN_DIRECTION_BYTES,
+            bidirectional_min_active_minutes: DEFAULT_BIDIRECTIONAL_MIN_ACTIVE_MINUTES,
+            enable_device_multi_peer_upload: false,
+            device_multi_peer_min_remote_ips: DEFAULT_DEVICE_MULTI_PEER_MIN_REMOTE_IPS,
+            device_multi_peer_min_upload_bytes: DEFAULT_DEVICE_MULTI_PEER_MIN_UPLOAD_BYTES,
+            device_multi_peer_min_upload_pct: DEFAULT_DEVICE_MULTI_PEER_MIN_UPLOAD_PCT,
+            device_multi_peer_max_top10_pct: DEFAULT_DEVICE_MULTI_PEER_MAX_TOP10_PCT,
+            device_multi_peer_min_active_minutes: DEFAULT_DEVICE_MULTI_PEER_MIN_ACTIVE_MINUTES,
+        }
+    }
+}
+
+impl BehaviorRuleConfig {
+    /// Returns the extended `tb-v2` rule configuration enabling `SustainedBidirectional`
+    /// and `DeviceMultiPeerUpload` in addition to the three `tb-v1` rules.
+    #[must_use]
+    pub fn tb_v2() -> Self {
+        Self {
+            rule_version: TB_V2_RULE_VERSION.to_owned(),
+            enable_sustained_bidirectional: true,
+            enable_device_multi_peer_upload: true,
+            ..Self::default()
         }
     }
 }
@@ -179,6 +266,15 @@ pub const fn is_device_candidate_for_rule(
         }
         BehaviorRuleId::SustainedUpload => device_upload_bytes >= config.sustained_min_bytes,
         BehaviorRuleId::SustainedDownload => device_download_bytes >= config.sustained_min_bytes,
+        BehaviorRuleId::SustainedBidirectional => {
+            config.enable_sustained_bidirectional
+                && device_upload_bytes >= config.bidirectional_min_direction_bytes
+                && device_download_bytes >= config.bidirectional_min_direction_bytes
+        }
+        BehaviorRuleId::DeviceMultiPeerUpload => {
+            config.enable_device_multi_peer_upload
+                && device_upload_bytes >= config.device_multi_peer_min_upload_bytes
+        }
     }
 }
 
@@ -215,6 +311,16 @@ pub const fn is_device_any_rule_candidate(
         config,
     ) || is_device_candidate_for_rule(
         BehaviorRuleId::SustainedDownload,
+        device_upload_bytes,
+        device_download_bytes,
+        config,
+    ) || is_device_candidate_for_rule(
+        BehaviorRuleId::SustainedBidirectional,
+        device_upload_bytes,
+        device_download_bytes,
+        config,
+    ) || is_device_candidate_for_rule(
+        BehaviorRuleId::DeviceMultiPeerUpload,
         device_upload_bytes,
         device_download_bytes,
         config,
@@ -348,6 +454,62 @@ pub fn evaluate_sustained_download(
     )
 }
 
+/// Fixed-point evaluation of `SustainedBidirectional` on device-level features.
+///
+/// Matches devices sustaining high volume and active minutes in BOTH upload and
+/// download directions simultaneously, where single-direction share rules miss.
+#[must_use]
+pub fn evaluate_sustained_bidirectional(
+    features: &BehaviorFeatureSummary,
+    config: &BehaviorRuleConfig,
+) -> bool {
+    features.upload_bytes >= config.bidirectional_min_direction_bytes
+        && features.download_bytes >= config.bidirectional_min_direction_bytes
+        && features.active_upload_minutes >= config.bidirectional_min_active_minutes
+        && features.active_download_minutes >= config.bidirectional_min_active_minutes
+}
+
+/// Fixed-point evaluation of `DeviceMultiPeerUpload` on device-level features.
+///
+/// Matches devices distributing upload bytes across many remote IPs across
+/// multiple local client ports, complementing single-port `MultiPeerUpload`.
+#[must_use]
+pub fn evaluate_device_multi_peer_upload(
+    features: &BehaviorFeatureSummary,
+    config: &BehaviorRuleConfig,
+) -> bool {
+    if features.distinct_remote_ips < config.device_multi_peer_min_remote_ips {
+        return false;
+    }
+    if features.upload_bytes < config.device_multi_peer_min_upload_bytes {
+        return false;
+    }
+    if features.active_upload_minutes < config.device_multi_peer_min_active_minutes {
+        return false;
+    }
+
+    let upload = u128::from(features.upload_bytes);
+    let total = upload + u128::from(features.download_bytes);
+    if total == 0 {
+        return false;
+    }
+    if upload.saturating_mul(100)
+        < total.saturating_mul(u128::from(config.device_multi_peer_min_upload_pct))
+    {
+        return false;
+    }
+
+    let top10_denom = match config.multi_peer_top10_denominator {
+        Top10Denominator::UploadBytes => upload,
+        Top10Denominator::TotalBytes => total,
+    };
+    if top10_denom == 0 {
+        return false;
+    }
+    u128::from(features.top10_peer_upload_bytes).saturating_mul(100)
+        <= top10_denom.saturating_mul(u128::from(config.device_multi_peer_max_top10_pct))
+}
+
 fn evaluate_sustained_direction(
     dir_bytes: u64,
     other_bytes: u64,
@@ -419,6 +581,24 @@ pub fn evaluate_rules_for_group(
                     hit: evaluate_sustained_download(features, config),
                 },
             );
+            if config.enable_sustained_bidirectional {
+                rules.insert(
+                    BehaviorRuleId::SustainedBidirectional,
+                    BehaviorRuleHit {
+                        rule_version: config.rule_version.clone(),
+                        hit: evaluate_sustained_bidirectional(features, config),
+                    },
+                );
+            }
+            if config.enable_device_multi_peer_upload {
+                rules.insert(
+                    BehaviorRuleId::DeviceMultiPeerUpload,
+                    BehaviorRuleHit {
+                        rule_version: config.rule_version.clone(),
+                        hit: evaluate_device_multi_peer_upload(features, config),
+                    },
+                );
+            }
         }
     }
 

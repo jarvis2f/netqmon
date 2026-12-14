@@ -3,6 +3,7 @@
 import {
   Activity,
   AlertTriangle,
+  ArrowLeftRight,
   ChevronRight,
   Download,
   Globe,
@@ -38,6 +39,8 @@ const KNOWN_BEHAVIOR_IDS = new Set([
   "multi_peer_upload",
   "sustained_upload",
   "sustained_download",
+  "sustained_bidirectional",
+  "device_multi_peer_upload",
 ]);
 
 const KNOWN_REASON_CODES = new Set([
@@ -110,9 +113,15 @@ function windowMinutes(bounds: BehaviorWindowBounds): number {
 }
 
 function behaviorIcon(behaviorId: string) {
-  if (behaviorId === "multi_peer_upload") return Share2;
+  if (
+    behaviorId === "multi_peer_upload" ||
+    behaviorId === "device_multi_peer_upload"
+  ) {
+    return Share2;
+  }
   if (behaviorId === "sustained_upload") return Upload;
   if (behaviorId === "sustained_download") return Download;
+  if (behaviorId === "sustained_bidirectional") return ArrowLeftRight;
   return Activity;
 }
 
@@ -159,7 +168,8 @@ export function isFanoutBehaviorOverlap(
 ): boolean {
   if (
     insight.code !== "destination.fanout_spike" ||
-    behavior.behavior_id !== "multi_peer_upload"
+    (behavior.behavior_id !== "multi_peer_upload" &&
+      behavior.behavior_id !== "device_multi_peer_upload")
   ) {
     return false;
   }
@@ -205,12 +215,31 @@ export function formatBehaviorMetricsSummary(
     : (item.last_hit_window ?? item.window);
   if (metricsEvidence) {
     const totalMin = windowMinutes(metricsWindow);
-    if (item.behavior_id === "multi_peer_upload") {
+    if (
+      item.behavior_id === "multi_peer_upload" ||
+      item.behavior_id === "device_multi_peer_upload"
+    ) {
       parts.push(
         labels.remoteIps(metricsEvidence.distinct_remote_ips.toLocaleString()),
       );
       parts.push(
         labels.uploadMetric(formatBytes(metricsEvidence.upload_bytes)),
+      );
+    } else if (item.behavior_id === "sustained_bidirectional") {
+      parts.push(
+        labels.uploadMetric(formatBytes(metricsEvidence.upload_bytes)),
+      );
+      parts.push(
+        labels.downloadMetric(formatBytes(metricsEvidence.download_bytes)),
+      );
+      parts.push(
+        labels.activeMinutes(
+          Math.min(
+            metricsEvidence.active_upload_minutes,
+            metricsEvidence.active_download_minutes,
+          ),
+          totalMin,
+        ),
       );
     } else if (item.behavior_id === "sustained_download") {
       parts.push(
@@ -806,7 +835,10 @@ export function InsightsBehaviorsSection({
               }
               if (ev) {
                 const totalMin = windowMinutes(ep.peak_window);
-                if (ep.behavior_id === "multi_peer_upload") {
+                if (
+                  ep.behavior_id === "multi_peer_upload" ||
+                  ep.behavior_id === "device_multi_peer_upload"
+                ) {
                   bits.push(
                     t("behaviors.remoteIps", {
                       count: ev.distinct_remote_ips.toLocaleString(),
@@ -815,6 +847,26 @@ export function InsightsBehaviorsSection({
                   bits.push(
                     t("behaviors.uploadMetric", {
                       bytes: formatBytes(ev.upload_bytes),
+                    }),
+                  );
+                } else if (ep.behavior_id === "sustained_bidirectional") {
+                  bits.push(
+                    t("behaviors.uploadMetric", {
+                      bytes: formatBytes(ev.upload_bytes),
+                    }),
+                  );
+                  bits.push(
+                    t("behaviors.downloadMetric", {
+                      bytes: formatBytes(ev.download_bytes),
+                    }),
+                  );
+                  bits.push(
+                    t("behaviors.activeMinutes", {
+                      active: Math.min(
+                        ev.active_upload_minutes,
+                        ev.active_download_minutes,
+                      ),
+                      total: totalMin,
                     }),
                   );
                 } else if (ep.behavior_id === "sustained_download") {

@@ -59,7 +59,12 @@ pub(super) struct Fold {
 fn primary_metric_bytes(rule: BehaviorRuleId, features: &BehaviorFeatureSummary) -> u64 {
     match rule {
         BehaviorRuleId::SustainedDownload => features.download_bytes,
-        BehaviorRuleId::SustainedUpload | BehaviorRuleId::MultiPeerUpload => features.upload_bytes,
+        BehaviorRuleId::SustainedUpload
+        | BehaviorRuleId::MultiPeerUpload
+        | BehaviorRuleId::DeviceMultiPeerUpload => features.upload_bytes,
+        BehaviorRuleId::SustainedBidirectional => features
+            .upload_bytes
+            .saturating_add(features.download_bytes),
     }
 }
 

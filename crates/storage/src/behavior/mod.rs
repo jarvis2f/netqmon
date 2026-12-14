@@ -112,6 +112,8 @@ pub enum BehaviorRuleId {
     MultiPeerUpload,
     SustainedUpload,
     SustainedDownload,
+    SustainedBidirectional,
+    DeviceMultiPeerUpload,
 }
 
 /// Completeness describes the observable ledger at the selected snapshot.

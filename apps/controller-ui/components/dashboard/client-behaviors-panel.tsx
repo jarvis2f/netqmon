@@ -4,6 +4,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowDown,
+  ArrowLeftRight,
   ArrowUp,
   CheckCircle2,
   Clock,
@@ -67,6 +68,8 @@ const KNOWN_BEHAVIOR_IDS = new Set([
   "multi_peer_upload",
   "sustained_upload",
   "sustained_download",
+  "sustained_bidirectional",
+  "device_multi_peer_upload",
 ]);
 
 const KNOWN_REASON_CODES = new Set([
@@ -174,9 +177,15 @@ function buildFlowsDrilldownHref(
 }
 
 function behaviorIcon(behaviorId: string) {
-  if (behaviorId === "multi_peer_upload") return Share2;
+  if (
+    behaviorId === "multi_peer_upload" ||
+    behaviorId === "device_multi_peer_upload"
+  ) {
+    return Share2;
+  }
   if (behaviorId === "sustained_upload") return Upload;
   if (behaviorId === "sustained_download") return Download;
+  if (behaviorId === "sustained_bidirectional") return ArrowLeftRight;
   return Activity;
 }
 
@@ -985,12 +994,31 @@ export function ClientBehaviorsPanel({
                 );
               }
               if (evidence) {
-                if (episode.behavior_id === "multi_peer_upload") {
+                if (
+                  episode.behavior_id === "multi_peer_upload" ||
+                  episode.behavior_id === "device_multi_peer_upload"
+                ) {
                   metricBits.push(
                     `${formatPackets(evidence.distinct_remote_ips)} IPs`,
                   );
                   metricBits.push(
                     `${t("detail.behaviors.metrics.upload")} ${formatBytes(evidence.upload_bytes)}`,
+                  );
+                } else if (episode.behavior_id === "sustained_bidirectional") {
+                  metricBits.push(
+                    `${t("detail.behaviors.metrics.upload")} ${formatBytes(evidence.upload_bytes)}`,
+                  );
+                  metricBits.push(
+                    `${t("detail.behaviors.metrics.download")} ${formatBytes(evidence.download_bytes)}`,
+                  );
+                  metricBits.push(
+                    t("detail.behaviors.metrics.minutesRatio", {
+                      active: Math.min(
+                        evidence.active_upload_minutes,
+                        evidence.active_download_minutes,
+                      ),
+                      total: peakTotalMin,
+                    }),
                   );
                 } else if (episode.behavior_id === "sustained_download") {
                   metricBits.push(
