@@ -449,6 +449,7 @@ export interface FlowSummary {
   direction: number;
   domain: string | null;
   organization?: string;
+  organization_name?: string | null;
   application: string;
   application_name?: string | null;
   icon?: IconMetadata | null;
