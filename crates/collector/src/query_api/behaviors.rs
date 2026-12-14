@@ -561,6 +561,8 @@ pub(super) async fn insights_behaviors(
         let device_ids = unique_devices
             .iter()
             .map(|(_, device)| i64::try_from(device.0).unwrap_or(i64::MAX))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect::<Vec<_>>();
         let clients = {
             let query = state.query();

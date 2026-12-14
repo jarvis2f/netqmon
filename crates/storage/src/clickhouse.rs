@@ -1759,7 +1759,11 @@ impl ClickHouseStorage {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let id_list = ids
+        let mut unique_ids = ids.to_vec();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+        unique_ids.truncate(1024);
+        let id_list = unique_ids
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
@@ -1780,7 +1784,8 @@ impl ClickHouseStorage {
         let address_sql = format!(
             "SELECT device_id, ip FROM device_addresses FINAL
              WHERE device_id IN ({id_list})
-             ORDER BY device_id, last_seen DESC, ip FORMAT JSON"
+             ORDER BY device_id, last_seen DESC, ip
+             LIMIT 1 BY device_id LIMIT 1024 FORMAT JSON"
         );
         let addresses = client.query_json(&address_sql)?;
         let mut primary_ip = HashMap::<i64, Option<String>>::new();
@@ -1833,33 +1838,42 @@ impl ClickHouseStorage {
         gateway_id: &str,
         macs: &[Vec<u8>],
     ) -> StorageResult<HashSet<Vec<u8>>> {
-        let macs = macs
+        let mut unique_macs = macs
             .iter()
             .filter(|mac| mac.len() == 6)
             .map(|mac| to_hex(mac))
-            .collect::<HashSet<_>>();
-        if macs.is_empty() {
+            .collect::<Vec<_>>();
+        unique_macs.sort_unstable();
+        unique_macs.dedup();
+        if unique_macs.is_empty() {
             return Ok(HashSet::new());
         }
-        let mac_list = macs
-            .iter()
-            .map(|mac| format!("'{mac}'"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "SELECT mac FROM devices FINAL
-             WHERE gateway_id = '{}' AND mac IN ({mac_list})
-             ORDER BY mac LIMIT 1024 FORMAT JSON",
-            escape_sql(gateway_id)
-        );
-        let result = self.client.with_timeout_ms(2_000).query_json(&sql)?;
-        Ok(result["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|row| row["mac"].as_str())
-            .filter_map(|hex| from_hex(hex).ok())
-            .collect())
+        let escaped_gateway = escape_sql(gateway_id);
+        let client = self.client.with_timeout_ms(2_000);
+        let mut known = HashSet::new();
+        for chunk in unique_macs.chunks(512) {
+            let mac_list = chunk
+                .iter()
+                .map(|mac| format!("'{mac}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT mac FROM devices FINAL
+                 WHERE gateway_id = '{escaped_gateway}' AND mac IN ({mac_list})
+                 ORDER BY mac LIMIT 512 FORMAT JSON"
+            );
+            let result = client.query_json(&sql)?;
+            for mac in result["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row["mac"].as_str())
+                .filter_map(|hex| from_hex(hex).ok())
+            {
+                known.insert(mac);
+            }
+        }
+        Ok(known)
     }
 
     /// Queries one of the client detail relations exposed by the collector API.
