@@ -1216,9 +1216,32 @@
   "settings": {
     "title": "设置",
     "subtitle": "管理网关偏好、遥测存储保留、分类规则、Geo 数据库与系统诊断",
+    "groups": {
+      "configuration": "配置管理",
+      "system": "系统与诊断"
+    },
+    "summary": {
+      "license": "授权版本",
+      "storage": "数据存储",
+      "recognition": "识别与地理库",
+      "gateway": "网关与数据面",
+      "community": "社区版",
+      "pro": "专业版",
+      "geoOn": "Geo 已启用",
+      "geoOff": "Geo 未启用",
+      "warningsCount": "{count} 项告警",
+      "healthy": "正常",
+      "database": "数据库"
+    },
+    "sections": {
+      "storageDescription": "配置历史遥测数据保留周期，并管理 Collector 的远程图标缓存。",
+      "recognitionDescription": "管理流量分类规则、GeoIP 与 ASN 地理库，以及匿名未识别项上报。"
+    },
     "tabs": {
       "general": "偏好设置",
       "license": "许可证",
+      "storage": "存储与缓存",
+      "recognition": "识别与地理库",
       "iconCache": "图标缓存",
       "retention": "存储与保留",
       "classification": "分类规则",
@@ -1239,7 +1262,9 @@
       "account": "当前账户",
       "accountDescription": "当前控制台会话登录身份。",
       "role": "系统权限",
-      "adminRole": "系统管理员 (Admin)"
+      "adminRole": "系统管理员 (Admin)",
+      "sessionStatus": "会话状态",
+      "authenticated": "已认证"
     },
     "license": {
       "title": "许可证与版本",
@@ -1286,6 +1311,8 @@
       "buildDate": "发布/构建日期",
       "fileSize": "文件体积",
       "lastModified": "修改时间",
+      "records": "记录数",
+      "sourceLabel": "数据来源",
       "source": "官方源",
       "autoSourceNotice": "自动从 GeoLite2 同步镜像源拉取最新的 City 与 ASN 数据库，并原子更新至本地目录。"
     },
@@ -1331,6 +1358,11 @@
       "enabled": "已启用",
       "disabled": "未启用",
       "gatewayInfo": "网关硬件与系统",
+      "gatewayDescription": "边缘探针标识、Agent 版本与 Linux 内核信息。",
+      "collectorTitle": "Collector 与存储",
+      "collectorDescription": "Collector 运行态、存储后端与实时遥测指标。",
+      "online": "在线",
+      "rawPayload": "原始诊断遥测数据 (JSON)",
       "gatewayName": "网关名称",
       "gatewayId": "网关 ID",
       "agentVersion": "Agent 版本",
@@ -1384,7 +1416,10 @@
       "badge": "展示层",
       "cardDescription": "通过 Collector 图标服务获取的外部图标。",
       "clear": "清空图标缓存",
+      "confirmTitle": "确认清空图标缓存？",
+      "confirmAction": "确认清空",
       "confirmClear": "确认清空已缓存的外部图标？\n\n当前可见的图标可能会在需要时重新下载。",
+      "usage": "容量占用",
       "clearSuccess": "图标缓存已清空",
       "clearError": "清空图标缓存失败",
       "loadError": "加载图标缓存统计失败",
@@ -1401,6 +1436,8 @@
       "title": "数据保留",
       "description": "配置历史数据保留时长。设置为 0 表示永久保留，DNS 观测记录除外（0 表示仅保留至 TTL 到期）。",
       "storageOverview": "存储概况",
+      "rawDataGroup": "原始明细数据",
+      "rollupGroup": "聚合汇总数据",
       "presets": "快速预设策略",
       "presetStandard": "标准策略 (30天)",
       "presetCompact": "精简策略 (7天)",
@@ -1465,7 +1502,10 @@
       "dropRate": "Sample 丢弃率",
       "theoretical": "理论最大带宽",
       "basis": "根据实际采样量、网络流量和丢弃情况评估影响。理论上限按当前 Flow 预算与近期新增 Flow 速率计算；新增 Flow 数根据观测到的五元组估算。",
-      "privacy": "启用采样会捕获部分原始网络载荷，仅在 Collector 内存中用于 DPI。分析后释放原始载荷，不持久化、不写日志，也不通过 API 返回。可在 Agent 或 LuCI 中调整采样配置。"
+      "privacy": "启用采样会捕获部分原始网络载荷，仅在 Collector 内存中用于 DPI。分析后释放原始载荷，不持久化、不写日志，也不通过 API 返回。可在 Agent 或 LuCI 中调整采样配置。",
+      "showDetails": "展开详细采样遥测",
+      "hideDetails": "收起详细采样遥测",
+      "engineStatus": "DPI 引擎"
     }
   },
   "policies": {

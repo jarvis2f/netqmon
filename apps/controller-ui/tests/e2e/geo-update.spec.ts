@@ -5,6 +5,7 @@ test.beforeEach(async ({ page, request }) => {
   await setCollectorScenario(request, "live");
   await login(page);
   await page.goto("/settings");
+  await page.getByRole("tab", { name: "Recognition & Geo" }).click();
   await expect(
     page.locator("#section-geo").getByText("Disabled", { exact: true }),
   ).toBeVisible();
