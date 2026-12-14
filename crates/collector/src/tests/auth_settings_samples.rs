@@ -349,7 +349,7 @@ async fn settings_icon_cache_endpoints_report_and_clear_stats() {
     assert_eq!(json["entry_count"], 0);
     assert_eq!(json["weighted_size_bytes"], 0);
     assert_eq!(json["capacity_bytes"], 32 * 1024 * 1024);
-    assert_eq!(json["positive_ttl_seconds"], 24 * 60 * 60);
+    assert_eq!(json["positive_ttl_seconds"], 30 * 24 * 60 * 60);
     assert_eq!(json["negative_ttl_seconds"], 60 * 60);
 
     let response = router

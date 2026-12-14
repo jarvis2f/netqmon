@@ -569,7 +569,7 @@ impl CollectorConfig {
         let mac_dataset_source_url =
             get_var_string(&mut get_var, "NETQMON_COLLECTOR_MAC_DATASET_SOURCE_URL")
                 .unwrap_or_else(|| DEFAULT_MAC_DATASET_SOURCE_URL.to_owned());
-        let icon_cache_config = IconCacheConfig::from_env();
+        let icon_cache_config = IconCacheConfig::from_env_with(&mut get_var, &database_path);
         Ok(Self {
             public_addr,
             internal_addr,
@@ -683,7 +683,7 @@ fn initialize_collector_state(
         geo_provider,
         config.geo_directory.clone(),
         device_identifier,
-        config.icon_cache_config,
+        config.icon_cache_config.clone(),
         policy_service,
         flow_sample_matching_enabled,
     )

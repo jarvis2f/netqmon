@@ -42,6 +42,12 @@ In a standard deployment (such as via `docker-compose.yml`), the Controller cont
 | `NETQMON_TRAFFIC_DATA_DIR` | `<NETQMON_COLLECTOR_DATABASE_PATH>.traffic` | Dedicated directory for local traffic storage (`journal-*.log`, `ingest-seal.json`, `ingest-checkpoint.json`, `ingest-batches.log`, `.traffic-writer.lock`, and `traffic-archive/` containing `manifest-*.json` and `part-*.parquet`). Used by read, write, and maintenance paths when `NETQMON_STORAGE_BACKEND=local`. |
 | `NETQMON_HOT_SESSION_MAX_BYTES` | `67108864` (64 MiB) | Maximum resident bytes for hot flow sessions in the local backend. When the budget is exhausted, ingest rejects telemetry with `503 CapacityExhausted: hot session budget exceeded`, and the gateway and its clients appear offline until sessions are archived or the limit is raised. Raise it for busy gateways (for example `268435456` / 256 MiB). The value bounds memory and does not change retention. |
 | `NETQMON_LICENSE_STATE_PATH` | `/data/license.json` | Persistent license identity and installation credential state. Keep this path on the persistent `/data` volume so the installation ID survives container replacement. |
+| `NETQMON_ICON_CACHE_PATH` | `<parent of NETQMON_COLLECTOR_DATABASE_PATH>/icon-cache.db` (e.g. `/data/icon-cache.db`) | SQLite file path for the persistent remote favicon cache (survives restarts; set to `memory` or `:memory:` for in-memory only). |
+| `NETQMON_ICON_CACHE_MAX_BYTES` | `33554432` (32 MiB) | Maximum total weighted size in bytes for cached remote icons before LRU eviction. |
+| `NETQMON_ICON_CACHE_TTL_SECONDS` | `2592000` | Positive cache TTL in seconds for fetched remote icons (default 30 days). |
+| `NETQMON_ICON_NEGATIVE_TTL_SECONDS` | `3600` | Negative cache TTL in seconds for domains whose icon fetch returned not found or failed (default 1 hour). |
+| `NETQMON_ICON_MAX_OBJECT_BYTES` | `524288` (512 KiB) | Maximum byte size accepted for a single fetched icon. |
+| `NETQMON_ICON_FETCH_TIMEOUT_MS` | `3000` | HTTP request timeout in milliseconds when fetching a remote icon. |
 | `NETQMON_CLICKHOUSE_URL` | `http://clickhouse:8123` | ClickHouse HTTP endpoint URL (applicable when `NETQMON_STORAGE_BACKEND=clickhouse`). |
 | `NETQMON_CLICKHOUSE_DATABASE` | `default` | ClickHouse database name. |
 | `NETQMON_CLICKHOUSE_USER` | `default` | ClickHouse authentication username (optional). |
@@ -76,6 +82,7 @@ When `NETQMON_STORAGE_BACKEND=local` (default) starts on a clean data root (for 
 │       ├── manifest-*.json    # Atomic published snapshot manifests
 │       └── part-*.parquet     # Immutable ZSTD Parquet traffic parts
 ├── netqmon-policies.db        # Independent policy SQLite DB (NETQMON_COLLECTOR_POLICY_DB_PATH)
+├── icon-cache.db              # Persistent remote favicon cache SQLite DB (NETQMON_ICON_CACHE_PATH)
 └── license.json               # License identity state (NETQMON_LICENSE_STATE_PATH)
 ```
 

@@ -32,9 +32,10 @@ pub(crate) struct IconService {
 
 impl IconService {
     pub(crate) fn new(config: IconCacheConfig) -> Self {
+        let fetch_timeout = config.fetch_timeout;
         Self {
             cache: IconCache::new(config),
-            provider: Arc::new(FaviconImProvider::new(config.fetch_timeout)),
+            provider: Arc::new(FaviconImProvider::new(fetch_timeout)),
         }
     }
 

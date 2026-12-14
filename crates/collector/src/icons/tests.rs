@@ -205,6 +205,268 @@ fn repository_xiaohongshu_icon_metadata_keeps_remote_candidate() {
 }
 
 #[tokio::test]
+async fn disk_cache_persists_hits_and_misses_across_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("nested").join("icon-cache.db");
+
+    {
+        let provider = Arc::new(MockProvider::default());
+        provider.hit("discord.com", b"icon-bytes");
+        provider.miss("missing.example");
+        let cache = IconCache::new(IconCacheConfig {
+            db_path: Some(db_path.clone()),
+            ..IconCacheConfig::default()
+        });
+        assert!(cache.is_disk_backed());
+
+        let hit = cache
+            .get_or_fetch("favicon-im", "discord.com", provider.clone())
+            .await;
+        assert!(matches!(
+            hit,
+            CachedIcon::Hit { ref bytes, ref content_type }
+                if bytes.as_ref() == b"icon-bytes" && content_type == "image/png"
+        ));
+        let miss = cache
+            .get_or_fetch("favicon-im", "missing.example", provider.clone())
+            .await;
+        assert!(matches!(miss, CachedIcon::Miss));
+        assert_eq!(provider.count("discord.com"), 1);
+        assert_eq!(provider.count("missing.example"), 1);
+    }
+
+    assert!(db_path.is_file());
+
+    let reopened_provider = Arc::new(MockProvider::default());
+    reopened_provider.hit("discord.com", b"different-bytes");
+    reopened_provider.hit("missing.example", b"now-present");
+    let reopened = IconCache::new(IconCacheConfig {
+        db_path: Some(db_path),
+        ..IconCacheConfig::default()
+    });
+    assert!(reopened.is_disk_backed());
+
+    let stats = reopened.stats().await;
+    assert_eq!(stats.entry_count, 2);
+    assert_eq!(stats.weighted_size_bytes, (b"icon-bytes".len() + 1) as u64);
+
+    let hit = reopened
+        .get_or_fetch("favicon-im", "discord.com", reopened_provider.clone())
+        .await;
+    assert!(matches!(
+        hit,
+        CachedIcon::Hit { ref bytes, ref content_type }
+            if bytes.as_ref() == b"icon-bytes" && content_type == "image/png"
+    ));
+    let miss = reopened
+        .get_or_fetch("favicon-im", "missing.example", reopened_provider.clone())
+        .await;
+    assert!(matches!(miss, CachedIcon::Miss));
+    assert_eq!(reopened_provider.count("discord.com"), 0);
+    assert_eq!(reopened_provider.count("missing.example"), 0);
+}
+
+#[tokio::test]
+async fn disk_cache_clear_persists_across_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("icon-cache.db");
+
+    {
+        let provider = Arc::new(MockProvider::default());
+        provider.hit("a.example", b"aaaa");
+        let cache = IconCache::new(IconCacheConfig {
+            db_path: Some(db_path.clone()),
+            ..IconCacheConfig::default()
+        });
+        let _ = cache
+            .get_or_fetch("favicon-im", "a.example", provider.clone())
+            .await;
+        assert_eq!(cache.stats().await.entry_count, 1);
+        let cleared = cache.clear().await;
+        assert_eq!(cleared.entry_count, 0);
+        assert_eq!(cleared.weighted_size_bytes, 0);
+    }
+
+    let provider = Arc::new(MockProvider::default());
+    provider.hit("a.example", b"bbbb");
+    let reopened = IconCache::new(IconCacheConfig {
+        db_path: Some(db_path),
+        ..IconCacheConfig::default()
+    });
+    assert_eq!(reopened.stats().await.entry_count, 0);
+    let icon = reopened
+        .get_or_fetch("favicon-im", "a.example", provider.clone())
+        .await;
+    assert!(matches!(
+        icon,
+        CachedIcon::Hit { ref bytes, .. } if bytes.as_ref() == b"bbbb"
+    ));
+    assert_eq!(provider.count("a.example"), 1);
+}
+
+#[tokio::test]
+async fn disk_cache_enforces_lower_capacity_on_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("icon-cache.db");
+
+    {
+        let provider = Arc::new(MockProvider::default());
+        provider.hit("a.example", b"aaaa");
+        provider.hit("b.example", b"bbbb");
+        provider.hit("c.example", b"cccc");
+        let cache = IconCache::new(IconCacheConfig {
+            db_path: Some(db_path.clone()),
+            max_bytes: 12,
+            ..IconCacheConfig::default()
+        });
+        for host in ["a.example", "b.example", "c.example"] {
+            let _ = cache
+                .get_or_fetch("favicon-im", host, provider.clone())
+                .await;
+        }
+        cache.touch("favicon-im:a.example").await;
+        cache.touch("favicon-im:c.example").await;
+    }
+
+    let reopened = IconCache::new(IconCacheConfig {
+        db_path: Some(db_path),
+        max_bytes: 8,
+        ..IconCacheConfig::default()
+    });
+    let stats = reopened.stats().await;
+    assert_eq!(stats.entry_count, 2);
+    assert_eq!(stats.weighted_size_bytes, 8);
+    assert!(reopened.contains_key("favicon-im:a.example").await);
+    assert!(!reopened.contains_key("favicon-im:b.example").await);
+    assert!(reopened.contains_key("favicon-im:c.example").await);
+}
+
+#[tokio::test]
+async fn disk_cache_recovers_from_corrupt_database_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("icon-cache.db");
+    std::fs::write(&db_path, b"not a valid sqlite database").expect("seed corrupt file");
+
+    let provider = Arc::new(MockProvider::default());
+    provider.hit("recovered.example", b"ok");
+
+    {
+        let cache = IconCache::new(IconCacheConfig {
+            db_path: Some(db_path.clone()),
+            ..IconCacheConfig::default()
+        });
+        assert!(cache.is_disk_backed());
+        let icon = cache
+            .get_or_fetch("favicon-im", "recovered.example", provider.clone())
+            .await;
+        assert!(matches!(icon, CachedIcon::Hit { .. }));
+    }
+
+    let reopened_provider = Arc::new(MockProvider::default());
+    let reopened = IconCache::new(IconCacheConfig {
+        db_path: Some(db_path),
+        ..IconCacheConfig::default()
+    });
+    assert!(reopened.is_disk_backed());
+    let icon = reopened
+        .get_or_fetch("favicon-im", "recovered.example", reopened_provider.clone())
+        .await;
+    assert!(matches!(icon, CachedIcon::Hit { .. }));
+    assert_eq!(reopened_provider.count("recovered.example"), 0);
+}
+
+#[tokio::test]
+async fn disk_cache_falls_back_to_memory_when_path_is_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = IconCache::new(IconCacheConfig {
+        db_path: Some(dir.path().to_path_buf()),
+        ..IconCacheConfig::default()
+    });
+    assert!(!cache.is_disk_backed());
+
+    let provider = Arc::new(MockProvider::default());
+    provider.hit("fallback.example", b"mem");
+    let _ = cache
+        .get_or_fetch("favicon-im", "fallback.example", provider.clone())
+        .await;
+    let _ = cache
+        .get_or_fetch("favicon-im", "fallback.example", provider.clone())
+        .await;
+    assert_eq!(provider.count("fallback.example"), 1);
+}
+
+#[tokio::test]
+async fn disk_cache_expires_entries_past_ttl_across_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("icon-cache.db");
+
+    {
+        let provider = Arc::new(MockProvider::default());
+        provider.hit("short.example", b"v1");
+        let cache = IconCache::new(IconCacheConfig {
+            db_path: Some(db_path.clone()),
+            positive_ttl: Duration::from_millis(20),
+            ..IconCacheConfig::default()
+        });
+        let _ = cache
+            .get_or_fetch("favicon-im", "short.example", provider.clone())
+            .await;
+        assert_eq!(provider.count("short.example"), 1);
+    }
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let provider = Arc::new(MockProvider::default());
+    provider.hit("short.example", b"v2");
+    let reopened = IconCache::new(IconCacheConfig {
+        db_path: Some(db_path),
+        positive_ttl: Duration::from_secs(60),
+        ..IconCacheConfig::default()
+    });
+    assert_eq!(reopened.stats().await.entry_count, 0);
+    let icon = reopened
+        .get_or_fetch("favicon-im", "short.example", provider.clone())
+        .await;
+    assert!(matches!(
+        icon,
+        CachedIcon::Hit { ref bytes, .. } if bytes.as_ref() == b"v2"
+    ));
+    assert_eq!(provider.count("short.example"), 1);
+}
+
+#[test]
+fn config_from_env_resolves_default_custom_and_memory_paths() {
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    let db_path = Path::new("/data/netqmon.db");
+    let default_cfg = IconCacheConfig::from_env_with(&mut |_| None, db_path);
+    assert_eq!(
+        default_cfg.db_path,
+        Some(PathBuf::from("/data/icon-cache.db"))
+    );
+
+    let custom_cfg = IconCacheConfig::from_env_with(
+        &mut |key| {
+            (key == "NETQMON_ICON_CACHE_PATH").then(|| OsString::from("/var/cache/icons.db"))
+        },
+        db_path,
+    );
+    assert_eq!(
+        custom_cfg.db_path,
+        Some(PathBuf::from("/var/cache/icons.db"))
+    );
+
+    for value in ["memory", "MEMORY", ":memory:"] {
+        let mem_cfg = IconCacheConfig::from_env_with(
+            &mut |key| (key == "NETQMON_ICON_CACHE_PATH").then(|| OsString::from(value)),
+            db_path,
+        );
+        assert_eq!(mem_cfg.db_path, None, "expected None for {value}");
+    }
+}
+
+#[tokio::test]
 #[ignore = "manual p2a-4 measurement"]
 async fn p2a4_measure_icon_cache() {
     use std::mem::size_of;
