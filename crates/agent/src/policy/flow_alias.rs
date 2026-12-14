@@ -1723,7 +1723,9 @@ mod tests {
         super::super::shape_tags::select_priority_shape_tags(
             cache.aliases(id).unwrap(),
             |alias| cache.shape_direction(id, alias),
-            |_, upload| Some(if upload { 52 } else { 51 }),
+            |_, upload| {
+                super::super::shape_tags::ShapeClassLookup::ClassId(if upload { 52 } else { 51 })
+            },
         )
         .tags
     }

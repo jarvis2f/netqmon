@@ -27,7 +27,7 @@ mod qdisc;
 #[cfg(target_os = "linux")]
 pub(crate) mod receiver;
 pub(crate) mod schedule;
-mod shape_tags;
+pub(crate) mod shape_tags;
 mod shaper;
 mod state;
 

@@ -6,6 +6,14 @@ use super::flow_alias::AliasDirection;
 
 #[cfg(feature = "qos-client-priority")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShapeClassLookup {
+    ClassId(u32),
+    DirectionNotLimited,
+    Unresolved,
+}
+
+#[cfg(feature = "qos-client-priority")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ShapeTagGap {
     DirectionUnknown,
     ClassUnresolved,
@@ -22,7 +30,7 @@ pub(super) struct ShapeTags {
 pub(super) fn select_priority_shape_tags(
     aliases: &[FlowKey],
     mut direction: impl FnMut(&FlowKey) -> Option<AliasDirection>,
-    mut classid: impl FnMut(&FlowKey, bool) -> Option<u32>,
+    mut classid: impl FnMut(&FlowKey, bool) -> ShapeClassLookup,
 ) -> ShapeTags {
     let mut selection = ShapeTags::default();
     for alias in aliases {
@@ -36,8 +44,9 @@ pub(super) fn select_priority_shape_tags(
             _ => continue,
         };
         match classid(alias, upload) {
-            Some(classid) => selection.tags.push((alias.clone(), classid)),
-            None => selection.unresolved.push(ShapeTagGap::ClassUnresolved),
+            ShapeClassLookup::ClassId(classid) => selection.tags.push((alias.clone(), classid)),
+            ShapeClassLookup::DirectionNotLimited => {}
+            ShapeClassLookup::Unresolved => selection.unresolved.push(ShapeTagGap::ClassUnresolved),
         }
     }
     selection.tags.sort_by_key(|(alias, _)| {
@@ -130,7 +139,7 @@ mod tests {
                     None
                 }
             },
-            |_, upload| Some(if upload { 52 } else { 51 }),
+            |_, upload| ShapeClassLookup::ClassId(if upload { 52 } else { 51 }),
         );
         assert_eq!(selection.tags, vec![(lan, 52)]);
         assert_eq!(selection.unresolved, vec![ShapeTagGap::DirectionUnknown]);
@@ -156,7 +165,7 @@ mod tests {
                     alias if alias == &download_lan => Some(AliasDirection::Download),
                     _ => None,
                 },
-                |_, upload| Some(if upload { 52 } else { 51 }),
+                |_, upload| ShapeClassLookup::ClassId(if upload { 52 } else { 51 }),
             )
         };
         for order in [
@@ -201,10 +210,72 @@ mod tests {
                     Some(AliasDirection::Upload)
                 }
             },
-            |_, upload| Some(if upload { 52 } else { 51 }),
+            |_, upload| ShapeClassLookup::ClassId(if upload { 52 } else { 51 }),
         );
         assert_eq!(selection.tags, vec![(upload_lan, 52), (download_lan, 51)]);
         assert!(selection.unresolved.is_empty());
+    }
+
+    #[test]
+    fn unidirectional_limit_does_not_mark_unlimited_direction_as_unresolved() {
+        let upload_lan = flow_key(1, 1);
+        let download_lan = flow_key(2, 1);
+        let aliases = [upload_lan.clone(), download_lan.clone()];
+
+        let download_only = select_priority_shape_tags(
+            &aliases,
+            |alias| {
+                if alias == &upload_lan {
+                    Some(AliasDirection::Upload)
+                } else {
+                    Some(AliasDirection::Download)
+                }
+            },
+            |_, upload| {
+                if upload {
+                    ShapeClassLookup::DirectionNotLimited
+                } else {
+                    ShapeClassLookup::ClassId(51)
+                }
+            },
+        );
+        assert_eq!(download_only.tags, vec![(download_lan.clone(), 51)]);
+        assert!(download_only.unresolved.is_empty());
+
+        let upload_only = select_priority_shape_tags(
+            &aliases,
+            |alias| {
+                if alias == &upload_lan {
+                    Some(AliasDirection::Upload)
+                } else {
+                    Some(AliasDirection::Download)
+                }
+            },
+            |_, upload| {
+                if upload {
+                    ShapeClassLookup::ClassId(52)
+                } else {
+                    ShapeClassLookup::DirectionNotLimited
+                }
+            },
+        );
+        assert_eq!(upload_only.tags, vec![(upload_lan.clone(), 52)]);
+        assert!(upload_only.unresolved.is_empty());
+
+        // When only the unlimited direction's alias is known, no tag is installed.
+        let missing_limited_direction = select_priority_shape_tags(
+            &[upload_lan],
+            |_| Some(AliasDirection::Upload),
+            |_, upload| {
+                if upload {
+                    ShapeClassLookup::DirectionNotLimited
+                } else {
+                    ShapeClassLookup::ClassId(51)
+                }
+            },
+        );
+        assert!(missing_limited_direction.tags.is_empty());
+        assert!(missing_limited_direction.unresolved.is_empty());
     }
 
     #[test]
@@ -213,7 +284,7 @@ mod tests {
         let selection = select_priority_shape_tags(
             &[lan.clone()],
             |_| Some(AliasDirection::Upload),
-            |_, _| None,
+            |_, _| ShapeClassLookup::Unresolved,
         );
         assert!(selection.tags.is_empty());
         assert_eq!(selection.unresolved, vec![ShapeTagGap::ClassUnresolved]);
@@ -229,8 +300,11 @@ mod tests {
             "application_class_unresolved"
         );
 
-        let unshaped =
-            select_priority_shape_tags(&[lan], |_| Some(AliasDirection::Unshaped), |_, _| None);
+        let unshaped = select_priority_shape_tags(
+            &[lan],
+            |_| Some(AliasDirection::Unshaped),
+            |_, _| ShapeClassLookup::Unresolved,
+        );
         assert!(unshaped.tags.is_empty());
         assert!(unshaped.unresolved.is_empty());
     }
