@@ -411,6 +411,41 @@ pub struct GatewayPublicAddressRecord {
     pub updated_at: u64,
 }
 
+/// One persisted traffic behavior episode spanning activation through resolution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BehaviorEpisodeRecord {
+    pub gateway_id: String,
+    pub device_mac: Vec<u8>,
+    pub behavior_id: String,
+    pub stable_group_id: String,
+    pub rule_version: String,
+    pub active_since_window_end_ms: i64,
+    pub group_kind: String,
+    pub client_ip: Option<String>,
+    pub protocol: Option<u8>,
+    pub client_port: Option<u16>,
+    pub state: String,
+    pub started_at_ms: i64,
+    pub ended_at_ms: Option<i64>,
+    pub last_evaluated_window_end_ms: i64,
+    pub peak_consecutive_hits: u64,
+    pub peak_window_from_ms: i64,
+    pub peak_window_to_ms: i64,
+    pub peak_evidence_json: String,
+    pub updated_at_ms: i64,
+}
+
+/// Bounded filter for persisted behavior episode history queries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BehaviorEpisodeQuery {
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub gateway_id: Option<String>,
+    pub device_mac: Option<Vec<u8>>,
+    pub behavior_id: Option<String>,
+    pub limit: usize,
+}
+
 pub trait StorageBackend {
     fn load_setting(&self, key: &str) -> StorageResult<Option<String>>;
     fn save_setting(&mut self, key: &str, value: &str, now_ms: u64) -> StorageResult<()>;
@@ -441,6 +476,43 @@ pub trait StorageBackend {
         &self,
         gateway_id: &str,
     ) -> StorageResult<Option<GatewayPublicAddressRecord>>;
+    /// Inserts or updates one persisted traffic behavior episode.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when backend cannot persist the episode row.
+    fn upsert_behavior_episode(&mut self, record: &BehaviorEpisodeRecord) -> StorageResult<()>;
+    /// Retracts a previously persisted episode invalidated by a late window refold.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when backend cannot remove or tombstone the episode.
+    #[allow(clippy::too_many_arguments)]
+    fn retract_behavior_episode(
+        &mut self,
+        gateway_id: &str,
+        device_mac: &[u8],
+        behavior_id: &str,
+        stable_group_id: &str,
+        rule_version: &str,
+        active_since_window_end_ms: i64,
+        updated_at_ms: i64,
+    ) -> StorageResult<()>;
+    /// Queries bounded persisted behavior episodes overlapping `[from_ms, to_ms)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when backend cannot execute or decode the query.
+    fn query_behavior_episodes(
+        &self,
+        query: &BehaviorEpisodeQuery,
+    ) -> StorageResult<Vec<BehaviorEpisodeRecord>>;
+    /// Deletes persisted behavior episodes older than `cutoff_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when backend cannot execute the retention cleanup.
+    fn prune_behavior_episodes(&mut self, cutoff_ms: i64) -> StorageResult<u64>;
     /// Creates the Gateway if none is enrolled.
     ///
     /// # Errors
@@ -768,6 +840,44 @@ impl Storage {
         StorageBackend::gateway_public_address(self, gateway_id)
     }
 
+    pub fn upsert_behavior_episode(&mut self, record: &BehaviorEpisodeRecord) -> StorageResult<()> {
+        StorageBackend::upsert_behavior_episode(self, record)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn retract_behavior_episode(
+        &mut self,
+        gateway_id: &str,
+        device_mac: &[u8],
+        behavior_id: &str,
+        stable_group_id: &str,
+        rule_version: &str,
+        active_since_window_end_ms: i64,
+        updated_at_ms: i64,
+    ) -> StorageResult<()> {
+        StorageBackend::retract_behavior_episode(
+            self,
+            gateway_id,
+            device_mac,
+            behavior_id,
+            stable_group_id,
+            rule_version,
+            active_since_window_end_ms,
+            updated_at_ms,
+        )
+    }
+
+    pub fn query_behavior_episodes(
+        &self,
+        query: &BehaviorEpisodeQuery,
+    ) -> StorageResult<Vec<BehaviorEpisodeRecord>> {
+        StorageBackend::query_behavior_episodes(self, query)
+    }
+
+    pub fn prune_behavior_episodes(&mut self, cutoff_ms: i64) -> StorageResult<u64> {
+        StorageBackend::prune_behavior_episodes(self, cutoff_ms)
+    }
+
     pub fn save_gateway(
         &mut self,
         gateway_id: &str,
@@ -1013,6 +1123,64 @@ impl StorageBackend for Storage {
         match self {
             Self::Sqlite(s) => StorageBackend::gateway_public_address(s, gateway_id),
             Self::ClickHouse(c) => StorageBackend::gateway_public_address(c, gateway_id),
+        }
+    }
+
+    fn upsert_behavior_episode(&mut self, record: &BehaviorEpisodeRecord) -> StorageResult<()> {
+        match self {
+            Self::Sqlite(s) => StorageBackend::upsert_behavior_episode(s, record),
+            Self::ClickHouse(c) => StorageBackend::upsert_behavior_episode(c, record),
+        }
+    }
+
+    fn retract_behavior_episode(
+        &mut self,
+        gateway_id: &str,
+        device_mac: &[u8],
+        behavior_id: &str,
+        stable_group_id: &str,
+        rule_version: &str,
+        active_since_window_end_ms: i64,
+        updated_at_ms: i64,
+    ) -> StorageResult<()> {
+        match self {
+            Self::Sqlite(s) => StorageBackend::retract_behavior_episode(
+                s,
+                gateway_id,
+                device_mac,
+                behavior_id,
+                stable_group_id,
+                rule_version,
+                active_since_window_end_ms,
+                updated_at_ms,
+            ),
+            Self::ClickHouse(c) => StorageBackend::retract_behavior_episode(
+                c,
+                gateway_id,
+                device_mac,
+                behavior_id,
+                stable_group_id,
+                rule_version,
+                active_since_window_end_ms,
+                updated_at_ms,
+            ),
+        }
+    }
+
+    fn query_behavior_episodes(
+        &self,
+        query: &BehaviorEpisodeQuery,
+    ) -> StorageResult<Vec<BehaviorEpisodeRecord>> {
+        match self {
+            Self::Sqlite(s) => StorageBackend::query_behavior_episodes(s, query),
+            Self::ClickHouse(c) => StorageBackend::query_behavior_episodes(c, query),
+        }
+    }
+
+    fn prune_behavior_episodes(&mut self, cutoff_ms: i64) -> StorageResult<u64> {
+        match self {
+            Self::Sqlite(s) => StorageBackend::prune_behavior_episodes(s, cutoff_ms),
+            Self::ClickHouse(c) => StorageBackend::prune_behavior_episodes(c, cutoff_ms),
         }
     }
 

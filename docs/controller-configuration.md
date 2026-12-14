@@ -188,6 +188,7 @@ Optional in-memory 10-minute sliding-window analysis of Internet-scoped communic
 | `NETQMON_TRAFFIC_BEHAVIOR_STALE_TOLERANCE_MS` | `180000` | Threshold in milliseconds before cached observations are surfaced as `stale`. |
 | `NETQMON_TRAFFIC_BEHAVIOR_CACHE_TTL_MS` | `1800000` | Maximum cache entry lifetime in milliseconds (`30` minutes default). |
 | `NETQMON_TRAFFIC_BEHAVIOR_MAX_CACHED_ENTRIES` | `1024` | Hard cap on cached client/port behavior entries (`1..=1024`). |
+| `NETQMON_TRAFFIC_BEHAVIOR_HISTORY_DAYS` | `30` | Retention window in days (`1..=365`) for persisted confirmed behavior episodes (`behavior_episodes`). |
 
 Behavior observations describe observed communication patterns only; they are not application, PCDN, or malware identification.
 

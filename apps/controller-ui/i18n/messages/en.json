@@ -771,6 +771,22 @@
         "lastHitEvidenceNotice": "Showing features from the last matched window ({window}); the latest evaluated window did not trigger this rule.",
         "drilldownLabel": "Related traffic in window",
         "drilldownHint": "Opens this client's Internet flows for the same 10-minute window (not an exact client-port subset).",
+        "history": {
+          "title": "Behavior History",
+          "subtitle": "Persisted confirmed behavior episodes (retained up to {days} days).",
+          "windows": {
+            "24h": "24h",
+            "7d": "7d",
+            "30d": "30d"
+          },
+          "empty": "No confirmed behavior episodes recorded in this window.",
+          "truncated": "Showing the latest {count} episodes.",
+          "peakHits": "Peak {count} consecutive windows",
+          "peakWindowLabel": "Peak 10m window",
+          "ongoing": "Ongoing",
+          "drilldownPeak": "Peak window flows",
+          "loadError": "Could not load behavior history."
+        },
         "methodology": {
           "title": "Observation scope & interpretation notes",
           "notClassification": "Behavior observation describes traffic patterns only and is not application, PCDN, or malware identification.",
@@ -987,6 +1003,11 @@
       "scopeDistinctionNote": "Destination Fanout Anomaly (destination.fanout_spike) observes clients contacting >= 50/100 distinct remote IPs across the Insights window, whereas Multi-Peer Upload (multi_peer_upload) observes 10-minute Internet client-port upload distribution (>= 500 remote IPs, >= 64 MiB upload, >= 70% upload share, Top-10 peers <= 50%). Both are neutral traffic observations rather than alerts or application labels.",
       "sidePanelCoexistenceTitle": "Related 10m Multi-Peer Upload observation",
       "sidePanelCoexistenceDesc": "This client also matched a 10-minute Internet Multi-Peer Upload behavior ({summary}).",
+      "historyTitle": "Recent Behavior History",
+      "historyRetention": "Retained {days}d",
+      "historyEmpty": "No persisted behavior episodes in this window.",
+      "historyOngoing": "Ongoing",
+      "historyPeakHits": "Peak {count} hits",
       "footerNote": "Behavior highlights do not alter Insight counts, traffic totals, or recognition coverage, and do not infer application identity or intent."
     },
     "categories": {

@@ -771,6 +771,22 @@
         "lastHitEvidenceNotice": "当前展示最近一次命中窗口（{window}）的特征明细；最新评估窗口未触发该规则。",
         "drilldownLabel": "窗口内相关流量",
         "drilldownHint": "打开该客户端在同一 10 分钟窗口内的 Internet 连接流（并非精确客户端端口子集）。",
+        "history": {
+          "title": "行为历史记录",
+          "subtitle": "已落库保存的确认行为事件（最长保留 {days} 天）。",
+          "windows": {
+            "24h": "24小时",
+            "7d": "7天",
+            "30d": "30天"
+          },
+          "empty": "所选时间范围内暂无已确认的行为历史记录。",
+          "truncated": "仅展示最近 {count} 条记录。",
+          "peakHits": "峰值连续命中 {count} 轮",
+          "peakWindowLabel": "峰值 10 分钟窗口",
+          "ongoing": "持续中",
+          "drilldownPeak": "查看峰值流量",
+          "loadError": "无法加载行为历史记录。"
+        },
         "methodology": {
           "title": "观测口径与解释说明",
           "notClassification": "行为观测仅描述流量通信模式，不代表应用、PCDN 或恶意软件识别结论。",
@@ -987,6 +1003,11 @@
       "scopeDistinctionNote": "目标扇出异常（destination.fanout_spike）观测洞察窗口内客户端联系的不同远端 IP 数量（>= 50/100 个）；多节点上传（multi_peer_upload）观测最近 10 分钟 Internet 单客户端端口的上传分布特征（>= 500 个远端 IP、>= 64 MiB 上传、上传占比 >= 70%、Top-10 对端占比 <= 50%）。两者均为中性流量观测，不构成告警或应用识别标签。",
       "sidePanelCoexistenceTitle": "关联的 10 分钟多节点上传观测",
       "sidePanelCoexistenceDesc": "该客户端同时命中了 10 分钟 Internet 多节点上传行为（{summary}）。",
+      "historyTitle": "近期行为历史",
+      "historyRetention": "保留 {days} 天",
+      "historyEmpty": "所选时间范围内暂无持久化行为记录。",
+      "historyOngoing": "持续中",
+      "historyPeakHits": "峰值命中 {count} 轮",
       "footerNote": "行为观测摘要不改变洞察条数、总流量统计或识别覆盖率，也不推断具体应用、用途或恶意属性。"
     },
     "categories": {

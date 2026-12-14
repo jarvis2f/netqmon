@@ -4,9 +4,12 @@ const CONTROL_PLANE_INITIAL_MIGRATION: &str =
     include_str!("../../../migrations/sqlite/control_plane/0001_initial.sql");
 const CONTROL_PLANE_PUBLIC_ADDRESSES_MIGRATION: &str =
     include_str!("../../../migrations/sqlite/control_plane/0002_gateway_public_addresses.sql");
-const CONTROL_PLANE_MIGRATIONS: [(i64, &str); 2] = [
+const CONTROL_PLANE_BEHAVIOR_EPISODES_MIGRATION: &str =
+    include_str!("../../../migrations/sqlite/control_plane/0003_behavior_episodes.sql");
+const CONTROL_PLANE_MIGRATIONS: [(i64, &str); 3] = [
     (1, CONTROL_PLANE_INITIAL_MIGRATION),
     (2, CONTROL_PLANE_PUBLIC_ADDRESSES_MIGRATION),
+    (3, CONTROL_PLANE_BEHAVIOR_EPISODES_MIGRATION),
 ];
 
 pub(crate) fn control_plane_migrate(connection: &Connection) -> rusqlite::Result<()> {
@@ -977,6 +980,159 @@ impl StorageBackend for SqliteStorage {
                 },
             )
             .optional()?)
+    }
+
+    fn upsert_behavior_episode(&mut self, record: &BehaviorEpisodeRecord) -> StorageResult<()> {
+        self.connection.execute(
+            "INSERT INTO behavior_episodes(
+                gateway_id, device_mac, behavior_id, stable_group_id, rule_version,
+                active_since_window_end_ms, group_kind, client_ip, protocol, client_port,
+                state, started_at_ms, ended_at_ms, last_evaluated_window_end_ms,
+                peak_consecutive_hits, peak_window_from_ms, peak_window_to_ms,
+                peak_evidence_json, updated_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17,
+                ?18, ?19
+             )
+             ON CONFLICT(
+                gateway_id, device_mac, behavior_id, stable_group_id,
+                rule_version, active_since_window_end_ms
+             ) DO UPDATE SET
+                state = excluded.state,
+                started_at_ms = excluded.started_at_ms,
+                ended_at_ms = excluded.ended_at_ms,
+                last_evaluated_window_end_ms = excluded.last_evaluated_window_end_ms,
+                peak_consecutive_hits = excluded.peak_consecutive_hits,
+                peak_window_from_ms = excluded.peak_window_from_ms,
+                peak_window_to_ms = excluded.peak_window_to_ms,
+                peak_evidence_json = excluded.peak_evidence_json,
+                updated_at_ms = excluded.updated_at_ms
+             WHERE excluded.updated_at_ms >= behavior_episodes.updated_at_ms",
+            params![
+                record.gateway_id,
+                record.device_mac,
+                record.behavior_id,
+                record.stable_group_id,
+                record.rule_version,
+                record.active_since_window_end_ms,
+                record.group_kind,
+                record.client_ip,
+                record.protocol.map(i64::from),
+                record.client_port.map(i64::from),
+                record.state,
+                record.started_at_ms,
+                record.ended_at_ms,
+                record.last_evaluated_window_end_ms,
+                i64::try_from(record.peak_consecutive_hits).unwrap_or(i64::MAX),
+                record.peak_window_from_ms,
+                record.peak_window_to_ms,
+                record.peak_evidence_json,
+                record.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn retract_behavior_episode(
+        &mut self,
+        gateway_id: &str,
+        device_mac: &[u8],
+        behavior_id: &str,
+        stable_group_id: &str,
+        rule_version: &str,
+        active_since_window_end_ms: i64,
+        _updated_at_ms: i64,
+    ) -> StorageResult<()> {
+        self.connection.execute(
+            "DELETE FROM behavior_episodes
+             WHERE gateway_id = ?1 AND device_mac = ?2 AND behavior_id = ?3
+               AND stable_group_id = ?4 AND rule_version = ?5
+               AND active_since_window_end_ms = ?6",
+            params![
+                gateway_id,
+                device_mac,
+                behavior_id,
+                stable_group_id,
+                rule_version,
+                active_since_window_end_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn query_behavior_episodes(
+        &self,
+        query: &BehaviorEpisodeQuery,
+    ) -> StorageResult<Vec<BehaviorEpisodeRecord>> {
+        let limit = i64::try_from(query.limit.clamp(1, 200)).unwrap_or(200);
+        let mut stmt = self.connection.prepare(
+            "SELECT gateway_id, device_mac, behavior_id, stable_group_id, rule_version,
+                    active_since_window_end_ms, group_kind, client_ip, protocol, client_port,
+                    state, started_at_ms, ended_at_ms, last_evaluated_window_end_ms,
+                    peak_consecutive_hits, peak_window_from_ms, peak_window_to_ms,
+                    peak_evidence_json, updated_at_ms
+             FROM behavior_episodes
+             WHERE last_evaluated_window_end_ms >= ?1
+               AND started_at_ms < ?2
+               AND (?3 IS NULL OR gateway_id = ?3)
+               AND (?4 IS NULL OR device_mac = ?4)
+               AND (?5 IS NULL OR behavior_id = ?5)
+             ORDER BY last_evaluated_window_end_ms DESC, started_at_ms DESC,
+                      gateway_id ASC, device_mac ASC, behavior_id ASC, stable_group_id ASC
+             LIMIT ?6",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                query.from_ms,
+                query.to_ms,
+                query.gateway_id.as_deref(),
+                query.device_mac.as_deref(),
+                query.behavior_id.as_deref(),
+                limit,
+            ],
+            |row| {
+                let protocol: Option<i64> = row.get(8)?;
+                let client_port: Option<i64> = row.get(9)?;
+                let peak_hits: i64 = row.get(14)?;
+                Ok(BehaviorEpisodeRecord {
+                    gateway_id: row.get(0)?,
+                    device_mac: row.get(1)?,
+                    behavior_id: row.get(2)?,
+                    stable_group_id: row.get(3)?,
+                    rule_version: row.get(4)?,
+                    active_since_window_end_ms: row.get(5)?,
+                    group_kind: row.get(6)?,
+                    client_ip: row.get(7)?,
+                    protocol: protocol.and_then(|v| u8::try_from(v).ok()),
+                    client_port: client_port.and_then(|v| u16::try_from(v).ok()),
+                    state: row.get(10)?,
+                    started_at_ms: row.get(11)?,
+                    ended_at_ms: row.get(12)?,
+                    last_evaluated_window_end_ms: row.get(13)?,
+                    peak_consecutive_hits: u64::try_from(peak_hits).unwrap_or(0),
+                    peak_window_from_ms: row.get(15)?,
+                    peak_window_to_ms: row.get(16)?,
+                    peak_evidence_json: row.get(17)?,
+                    updated_at_ms: row.get(18)?,
+                })
+            },
+        )?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(row?);
+        }
+        Ok(records)
+    }
+
+    fn prune_behavior_episodes(&mut self, cutoff_ms: i64) -> StorageResult<u64> {
+        let deleted = self.connection.execute(
+            "DELETE FROM behavior_episodes WHERE last_evaluated_window_end_ms < ?1",
+            params![cutoff_ms],
+        )?;
+        Ok(u64::try_from(deleted).unwrap_or(0))
     }
 
     fn save_gateway(

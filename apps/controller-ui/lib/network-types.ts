@@ -363,6 +363,54 @@ export interface InsightsBehaviorsSummaryPayload {
   items: InsightsBehaviorSummaryItem[];
 }
 
+export type BehaviorHistoryWindowPreset = "24h" | "7d" | "30d";
+
+export interface BehaviorEpisodeGroup {
+  kind: "device" | "port";
+  client_ip?: string;
+  protocol?: number;
+  client_port?: number;
+}
+
+export interface BehaviorEpisode {
+  behavior_id: BehaviorRuleId | (string & {});
+  state: BehaviorLifecycleState | (string & {});
+  rule_version: string;
+  stable_group_id: string;
+  group: BehaviorEpisodeGroup;
+  started_at_ms: number;
+  ended_at_ms: number | null;
+  active_since_window_end_ms: number;
+  last_evaluated_window_end_ms: number;
+  peak_consecutive_hits: number;
+  peak_window: BehaviorWindowBounds;
+  peak_evidence: BehaviorFeatureSummary | null;
+}
+
+export interface ClientBehaviorHistoryPayload {
+  contract: "client-behaviors-history-v1";
+  availability_state: BehaviorAvailabilityState;
+  scope: BehaviorScope;
+  window: BehaviorWindowBounds | null;
+  retention_days: number;
+  truncated: boolean;
+  items: BehaviorEpisode[];
+}
+
+export interface InsightsBehaviorHistoryItem extends BehaviorEpisode {
+  client: BehaviorSummaryClient;
+}
+
+export interface InsightsBehaviorHistoryPayload {
+  contract: "insights-behaviors-history-v1";
+  availability_state: BehaviorAvailabilityState;
+  scope: BehaviorScope;
+  window: BehaviorWindowBounds | null;
+  retention_days: number;
+  truncated: boolean;
+  items: InsightsBehaviorHistoryItem[];
+}
+
 export interface GeoSummary {
   enabled: boolean;
   top_countries: Array<{

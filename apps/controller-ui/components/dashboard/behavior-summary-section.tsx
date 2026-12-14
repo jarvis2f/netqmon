@@ -21,10 +21,12 @@ import { Link } from "@/lib/navigation";
 import type {
   BehaviorCompleteness,
   BehaviorCoverage,
+  BehaviorHistoryWindowPreset,
   BehaviorLifecycleState,
   BehaviorReasonCode,
   BehaviorWindowBounds,
   Insight,
+  InsightsBehaviorHistoryPayload,
   InsightsBehaviorSummaryItem,
   InsightsBehaviorsSummaryPayload,
 } from "@/lib/network-types";
@@ -429,23 +431,36 @@ export function OverviewBehaviorsCard({
   );
 }
 
+const HISTORY_WINDOWS: BehaviorHistoryWindowPreset[] = ["24h", "7d", "30d"];
+
 export function InsightsBehaviorsSection({
   summary,
+  history = null,
+  historyWindow = "24h",
+  onHistoryWindowChange,
   insights,
   onInspectInsight,
 }: {
   summary: InsightsBehaviorsSummaryPayload | null;
+  history?: InsightsBehaviorHistoryPayload | null;
+  historyWindow?: BehaviorHistoryWindowPreset;
+  onHistoryWindowChange?: (window: BehaviorHistoryWindowPreset) => void;
   insights: Insight[];
   onInspectInsight: (insight: Insight) => void;
 }) {
   const t = useTranslations("insights");
   const tClients = useTranslations("clients");
 
-  if (
-    !summary ||
-    summary.availability_state !== "ready" ||
-    summary.items.length === 0
-  ) {
+  const hasLiveSummary =
+    Boolean(summary) &&
+    summary!.availability_state === "ready" &&
+    summary!.items.length > 0;
+  const hasHistory =
+    Boolean(history) &&
+    history!.availability_state === "ready" &&
+    history!.items.length > 0;
+
+  if (!hasLiveSummary && !hasHistory) {
     return null;
   }
 
@@ -459,7 +474,7 @@ export function InsightsBehaviorsSection({
     insight: Insight;
   }> = [];
 
-  for (const behavior of summary.items) {
+  for (const behavior of hasLiveSummary ? summary!.items : []) {
     const matchedInsight = fanoutInsights.find((insight) =>
       isFanoutBehaviorOverlap(insight, behavior),
     );
@@ -470,7 +485,8 @@ export function InsightsBehaviorsSection({
     }
   }
 
-  const showCoverage = coverageNeedsNotice(summary.coverage);
+  const showCoverage =
+    hasLiveSummary && summary ? coverageNeedsNotice(summary.coverage) : false;
 
   const behaviorName = (behaviorId: string): string =>
     KNOWN_BEHAVIOR_IDS.has(behaviorId)
@@ -510,12 +526,12 @@ export function InsightsBehaviorsSection({
               />
               {t("behaviors.neutralBadge")}
             </span>
-            {summary.active_count > 0 && (
+            {hasLiveSummary && summary && summary.active_count > 0 && (
               <span className="rounded border border-accent/30 bg-accent-soft px-1.5 py-0.5 font-mono text-[10px] font-medium text-accent">
                 {t("behaviors.activeCount", { count: summary.active_count })}
               </span>
             )}
-            {summary.truncated && (
+            {hasLiveSummary && summary && summary.truncated && (
               <span
                 data-testid="insights-behaviors-truncated"
                 className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] text-foreground-muted"
@@ -529,7 +545,7 @@ export function InsightsBehaviorsSection({
           </p>
         </div>
 
-        {summary.window && (
+        {summary?.window && (
           <span
             className="shrink-0 font-mono text-[10px] text-foreground-muted"
             title={formatWindowUtc(summary.window)}
@@ -539,7 +555,7 @@ export function InsightsBehaviorsSection({
         )}
       </div>
 
-      {showCoverage && (
+      {showCoverage && summary && (
         <div
           role="status"
           data-testid="insights-behaviors-coverage-notice"
@@ -733,6 +749,159 @@ export function InsightsBehaviorsSection({
               </Link>
             );
           })}
+        </div>
+      )}
+
+      {hasHistory && history && (
+        <div
+          data-testid="insights-behavior-history"
+          className="border-t border-border"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-surface-subtle/30 px-4 py-2">
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-semibold text-foreground">
+                {t("behaviors.historyTitle")}
+              </span>
+              <span className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] text-foreground-muted">
+                {t("behaviors.historyRetention", {
+                  days: history.retention_days,
+                })}
+              </span>
+            </div>
+            {onHistoryWindowChange && (
+              <div className="inline-flex items-center rounded border border-border bg-surface p-0.5">
+                {HISTORY_WINDOWS.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    data-testid={`insights-history-window-${preset}`}
+                    onClick={() => onHistoryWindowChange(preset)}
+                    className={cn(
+                      "rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors cursor-pointer",
+                      historyWindow === preset
+                        ? "bg-accent-soft text-accent"
+                        : "text-foreground-muted hover:text-foreground",
+                    )}
+                  >
+                    {tClients(`detail.behaviors.history.windows.${preset}`)}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="divide-y divide-border">
+            {history.items.slice(0, 10).map((ep) => {
+              const Icon = behaviorIcon(ep.behavior_id);
+              const ruleLabel = behaviorName(ep.behavior_id);
+              const ev = ep.peak_evidence;
+              const bits: string[] = [];
+              if (
+                ep.group.kind === "port" &&
+                ep.group.protocol !== undefined &&
+                ep.group.client_port !== undefined
+              ) {
+                bits.push(
+                  `${transportLabel(ep.group.protocol)} :${ep.group.client_port}`,
+                );
+              }
+              if (ev) {
+                const totalMin = windowMinutes(ep.peak_window);
+                if (ep.behavior_id === "multi_peer_upload") {
+                  bits.push(
+                    t("behaviors.remoteIps", {
+                      count: ev.distinct_remote_ips.toLocaleString(),
+                    }),
+                  );
+                  bits.push(
+                    t("behaviors.uploadMetric", {
+                      bytes: formatBytes(ev.upload_bytes),
+                    }),
+                  );
+                } else if (ep.behavior_id === "sustained_download") {
+                  bits.push(
+                    t("behaviors.downloadMetric", {
+                      bytes: formatBytes(ev.download_bytes),
+                    }),
+                  );
+                  bits.push(
+                    t("behaviors.activeMinutes", {
+                      active: ev.active_download_minutes,
+                      total: totalMin,
+                    }),
+                  );
+                } else {
+                  bits.push(
+                    t("behaviors.uploadMetric", {
+                      bytes: formatBytes(ev.upload_bytes),
+                    }),
+                  );
+                  bits.push(
+                    t("behaviors.activeMinutes", {
+                      active: ev.active_upload_minutes,
+                      total: totalMin,
+                    }),
+                  );
+                }
+              }
+              const knownState =
+                ep.state === "active" ||
+                ep.state === "observing" ||
+                ep.state === "resolved" ||
+                ep.state === "stale";
+              return (
+                <Link
+                  key={`${ep.client.id}:${ep.behavior_id}:${ep.stable_group_id}:${ep.active_since_window_end_ms}`}
+                  href={`/clients/${ep.client.id}?tab=behaviors`}
+                  data-testid="insights-behavior-history-item"
+                  className="group flex items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors hover:bg-surface-hover"
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <span className="flex size-7 shrink-0 items-center justify-center rounded-[5px] bg-surface-subtle text-foreground-secondary">
+                      <Icon className="size-3.5" aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-xs font-semibold text-foreground">
+                          {ep.client.name}
+                        </span>
+                        <span className="text-[11px] text-foreground-secondary">
+                          · {ruleLabel}
+                        </span>
+                        {knownState && (
+                          <span
+                            className={cn(
+                              "rounded border px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider",
+                              neutralStateBadgeStyle(
+                                ep.state as BehaviorLifecycleState,
+                              ),
+                            )}
+                          >
+                            {tClients(`detail.behaviors.states.${ep.state}`)}
+                          </span>
+                        )}
+                        <span className="font-mono text-[10px] text-foreground-muted">
+                          {t("behaviors.historyPeakHits", {
+                            count: ep.peak_consecutive_hits,
+                          })}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 truncate font-mono text-[10px] text-foreground-muted">
+                        {formatTimestamp(ep.started_at_ms, "date")} –{" "}
+                        {ep.ended_at_ms !== null
+                          ? formatTimestamp(ep.ended_at_ms, "date")
+                          : t("behaviors.historyOngoing")}
+                        {bits.length > 0 ? ` · ${bits.join(" · ")}` : ""}
+                      </div>
+                    </div>
+                  </div>
+                  <ChevronRight
+                    className="size-3.5 shrink-0 text-foreground-muted transition-transform group-hover:translate-x-0.5"
+                    aria-hidden="true"
+                  />
+                </Link>
+              );
+            })}
+          </div>
         </div>
       )}
 

@@ -185,6 +185,7 @@ netqmon-migrate --from /data/netqmon.db --to /data/netqmon-1.2.db
 | `NETQMON_TRAFFIC_BEHAVIOR_STALE_TOLERANCE_MS` | `180000` | 缓存结果标记为 `stale` 的超时阈值（毫秒）。 |
 | `NETQMON_TRAFFIC_BEHAVIOR_CACHE_TTL_MS` | `1800000` | 缓存条目最大存活时间（毫秒，默认 `30` 分钟）。 |
 | `NETQMON_TRAFFIC_BEHAVIOR_MAX_CACHED_ENTRIES` | `1024` | 缓存客户端/端口行为条目上限（范围 `1..=1024`）。 |
+| `NETQMON_TRAFFIC_BEHAVIOR_HISTORY_DAYS` | `30` | 已确认行为事件历史（`behavior_episodes`）的落库保留天数（范围 `1..=365`）。 |
 
 行为观测仅描述通信流量模式，不代表应用、PCDN 或恶意软件识别结论。
 

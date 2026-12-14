@@ -791,6 +791,94 @@ test.describe("Client Detail Behaviors Tab", () => {
     );
   });
 
+  test("renders persisted behavior history and switches 24h/7d windows cleanly", async ({
+    page,
+  }) => {
+    const historyWindowsRequested: string[] = [];
+    const peakWindow = {
+      from_ms: WINDOW_FROM - 3_600_000,
+      to_ms: WINDOW_TO - 3_600_000,
+    };
+
+    await page.route(`**${BEHAVIORS_PATH}*`, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(makeBehaviorsEnvelope({ items: [] })),
+      });
+    });
+    await page.route("**/api/clients/101/behavior-history*", async (route) => {
+      const url = new URL(route.request().url());
+      const win = url.searchParams.get("window") ?? "24h";
+      historyWindowsRequested.push(win);
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          schema_version: 1,
+          data: {
+            contract: "client-behaviors-history-v1",
+            availability_state: "ready",
+            scope: "internet",
+            window: { from_ms: WINDOW_TO - 86_400_000, to_ms: WINDOW_TO },
+            retention_days: 30,
+            truncated: false,
+            items:
+              win === "7d"
+                ? [
+                    {
+                      behavior_id: "sustained_download",
+                      state: "resolved",
+                      rule_version: "tb-v1",
+                      stable_group_id: "device",
+                      group: { kind: "device" },
+                      started_at_ms: peakWindow.from_ms,
+                      ended_at_ms: peakWindow.to_ms + 180_000,
+                      active_since_window_end_ms: peakWindow.to_ms,
+                      last_evaluated_window_end_ms: peakWindow.to_ms + 180_000,
+                      peak_consecutive_hits: 7,
+                      peak_window: peakWindow,
+                      peak_evidence: {
+                        upload_bytes: 1_500_000,
+                        download_bytes: 900_000_000,
+                        active_upload_minutes: 0,
+                        active_download_minutes: 10,
+                        distinct_remote_ips: 25,
+                        distinct_remote_ports: 4,
+                        unique_sessions: 420,
+                        bidirectional_peers: 8,
+                        top10_peer_upload_bytes: 1_200_000,
+                        unknown_bytes: 0,
+                      },
+                    },
+                  ]
+                : [],
+          },
+          pagination: null,
+        }),
+      });
+    });
+
+    await page.goto(CLIENT_PAGE);
+    await page.getByRole("tab", { name: "Behaviors" }).click();
+
+    await expect(page.getByTestId("behavior-history-section")).toBeVisible();
+    await expect(page.getByTestId("behavior-history-empty")).toBeVisible();
+
+    await page.getByTestId("behavior-history-window-7d").click();
+    const item = page.getByTestId("behavior-history-item");
+    await expect(item).toBeVisible();
+    await expect(item).toContainText("Peak 7 consecutive windows");
+
+    const href = await item
+      .getByTestId("behavior-history-drilldown")
+      .getAttribute("href");
+    expect(href).toContain(
+      `from=${encodeURIComponent(new Date(peakWindow.from_ms).toISOString())}`,
+    );
+    expect(historyWindowsRequested).toEqual(["24h", "7d"]);
+  });
+
   test("records interactive walkthrough video when TB32_EVIDENCE_DIR is configured", async ({
     browser,
     request,

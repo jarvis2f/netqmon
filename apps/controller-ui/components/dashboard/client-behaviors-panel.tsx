@@ -34,10 +34,12 @@ import { Link } from "@/lib/navigation";
 import type {
   BehaviorCompleteness,
   BehaviorCoverage,
+  BehaviorEpisode,
+  BehaviorHistoryWindowPreset,
   BehaviorItem,
-  BehaviorLifecycleState,
   BehaviorReasonCode,
   BehaviorWindowBounds,
+  ClientBehaviorHistoryPayload,
   ClientBehaviorsPayload,
 } from "@/lib/network-types";
 import { cn } from "@/lib/utils";
@@ -53,6 +55,12 @@ interface ClientBehaviorsPanelProps {
   loading: boolean;
   error: string | null;
   onRetry: () => void;
+  historyPayload?: ClientBehaviorHistoryPayload | null;
+  historyWindow?: BehaviorHistoryWindowPreset;
+  historyLoading?: boolean;
+  historyError?: string | null;
+  onHistoryWindowChange?: (window: BehaviorHistoryWindowPreset) => void;
+  onHistoryRetry?: () => void;
 }
 
 const KNOWN_BEHAVIOR_IDS = new Set([
@@ -172,7 +180,27 @@ function behaviorIcon(behaviorId: string) {
   return Activity;
 }
 
-function lifecycleBadgeStyle(state: BehaviorLifecycleState): string {
+const HISTORY_WINDOWS: BehaviorHistoryWindowPreset[] = ["24h", "7d", "30d"];
+
+function buildEpisodeFlowsHref(
+  episode: BehaviorEpisode,
+  clientMac?: string | null,
+  clientIp?: string | null,
+): string {
+  const params = new URLSearchParams();
+  const clientFilter =
+    clientMac ||
+    (episode.group.kind === "port" ? episode.group.client_ip : clientIp) ||
+    "";
+  if (clientFilter) params.set("client", clientFilter);
+  params.set("scope", "internet");
+  params.set("range", "custom");
+  params.set("from", new Date(episode.peak_window.from_ms).toISOString());
+  params.set("to", new Date(episode.peak_window.to_ms).toISOString());
+  return `/flows?${params.toString()}`;
+}
+
+function lifecycleBadgeStyle(state: string): string {
   switch (state) {
     case "active":
       return "border-warning/40 bg-warning-soft text-warning";
@@ -182,6 +210,8 @@ function lifecycleBadgeStyle(state: BehaviorLifecycleState): string {
       return "border-success/35 bg-success-soft text-success";
     case "stale":
       return "border-warning/35 bg-surface-subtle text-warning";
+    default:
+      return "border-border bg-surface-subtle text-foreground-secondary";
   }
 }
 
@@ -270,6 +300,12 @@ export function ClientBehaviorsPanel({
   loading,
   error,
   onRetry,
+  historyPayload = null,
+  historyWindow = "24h",
+  historyLoading = false,
+  historyError = null,
+  onHistoryWindowChange,
+  onHistoryRetry,
 }: ClientBehaviorsPanelProps) {
   const t = useTranslations("clients");
 
@@ -844,6 +880,215 @@ export function ClientBehaviorsPanel({
     );
   }
 
+  const renderHistorySection = () => {
+    if (!onHistoryWindowChange && !historyPayload) return null;
+    if (
+      historyPayload &&
+      (historyPayload.availability_state === "disabled" ||
+        historyPayload.availability_state === "unsupported_backend")
+    ) {
+      return null;
+    }
+    const retentionDays = historyPayload?.retention_days ?? 30;
+    const episodes = historyPayload?.items ?? [];
+
+    return (
+      <section
+        data-testid="behavior-history-section"
+        aria-label={t("detail.behaviors.history.title")}
+        className="overflow-hidden rounded-md border border-border bg-surface"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-subtle/40 px-4 py-2.5">
+          <div className="min-w-0">
+            <h3 className="text-xs font-semibold tracking-tight text-foreground">
+              {t("detail.behaviors.history.title")}
+            </h3>
+            <p className="text-[11px] text-foreground-muted">
+              {t("detail.behaviors.history.subtitle", { days: retentionDays })}
+            </p>
+          </div>
+          {onHistoryWindowChange && (
+            <div
+              role="group"
+              aria-label={t("detail.behaviors.history.title")}
+              className="inline-flex items-center rounded border border-border bg-surface p-0.5"
+            >
+              {HISTORY_WINDOWS.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  data-testid={`behavior-history-window-${preset}`}
+                  onClick={() => onHistoryWindowChange(preset)}
+                  className={cn(
+                    "rounded px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer",
+                    historyWindow === preset
+                      ? "bg-accent-soft text-accent"
+                      : "text-foreground-muted hover:text-foreground",
+                  )}
+                >
+                  {t(`detail.behaviors.history.windows.${preset}`)}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {historyError ? (
+          <div className="flex items-center justify-between gap-2 px-4 py-3 text-xs text-foreground-secondary">
+            <span>
+              {historyError || t("detail.behaviors.history.loadError")}
+            </span>
+            {onHistoryRetry && (
+              <button
+                type="button"
+                onClick={onHistoryRetry}
+                className="rounded border border-border bg-surface-subtle px-2 py-1 text-[11px] font-medium text-foreground hover:bg-surface-hover cursor-pointer"
+              >
+                {t("detail.behaviors.drilldownLabel")}
+              </button>
+            )}
+          </div>
+        ) : historyLoading ? (
+          <div className="space-y-2 p-4" data-testid="behavior-history-loading">
+            <SkeletonBox className="h-10 w-full" />
+            <SkeletonBox className="h-10 w-full" />
+          </div>
+        ) : episodes.length === 0 ? (
+          <div
+            data-testid="behavior-history-empty"
+            className="px-4 py-4 text-xs text-foreground-muted"
+          >
+            {t("detail.behaviors.history.empty")}
+          </div>
+        ) : (
+          <div
+            className="divide-y divide-border"
+            data-testid="behavior-history-list"
+          >
+            {episodes.map((episode) => {
+              const Icon = behaviorIcon(episode.behavior_id);
+              const evidence = episode.peak_evidence;
+              const peakTotalMin = windowMinutes(episode.peak_window);
+              const knownState =
+                episode.state === "active" ||
+                episode.state === "observing" ||
+                episode.state === "resolved" ||
+                episode.state === "stale";
+              const metricBits: string[] = [];
+              if (
+                episode.group.kind === "port" &&
+                episode.group.protocol !== undefined &&
+                episode.group.client_port !== undefined
+              ) {
+                metricBits.push(
+                  `${transportLabel(episode.group.protocol)} :${episode.group.client_port}`,
+                );
+              }
+              if (evidence) {
+                if (episode.behavior_id === "multi_peer_upload") {
+                  metricBits.push(
+                    `${formatPackets(evidence.distinct_remote_ips)} IPs`,
+                  );
+                  metricBits.push(
+                    `${t("detail.behaviors.metrics.upload")} ${formatBytes(evidence.upload_bytes)}`,
+                  );
+                } else if (episode.behavior_id === "sustained_download") {
+                  metricBits.push(
+                    `${t("detail.behaviors.metrics.download")} ${formatBytes(evidence.download_bytes)}`,
+                  );
+                  metricBits.push(
+                    t("detail.behaviors.metrics.minutesRatio", {
+                      active: evidence.active_download_minutes,
+                      total: peakTotalMin,
+                    }),
+                  );
+                } else {
+                  metricBits.push(
+                    `${t("detail.behaviors.metrics.upload")} ${formatBytes(evidence.upload_bytes)}`,
+                  );
+                  metricBits.push(
+                    t("detail.behaviors.metrics.minutesRatio", {
+                      active: evidence.active_upload_minutes,
+                      total: peakTotalMin,
+                    }),
+                  );
+                }
+              }
+
+              return (
+                <div
+                  key={`${episode.behavior_id}:${episode.stable_group_id}:${episode.rule_version}:${episode.active_since_window_end_ms}`}
+                  data-testid="behavior-history-item"
+                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                >
+                  <div className="flex min-w-0 items-start gap-2.5">
+                    <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-md border border-border bg-surface-subtle text-foreground-secondary">
+                      <Icon className="size-3.5" aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-semibold text-foreground">
+                          {behaviorName(episode.behavior_id)}
+                        </span>
+                        <span
+                          className={cn(
+                            "rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide",
+                            lifecycleBadgeStyle(episode.state),
+                          )}
+                        >
+                          {knownState
+                            ? t(`detail.behaviors.states.${episode.state}`)
+                            : formatIdentifier(episode.state)}
+                        </span>
+                        <span className="font-mono text-[10px] text-foreground-muted">
+                          {t("detail.behaviors.history.peakHits", {
+                            count: episode.peak_consecutive_hits,
+                          })}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-foreground-secondary">
+                        <span>
+                          {formatTimestamp(episode.started_at_ms, "date")} –{" "}
+                          {episode.ended_at_ms !== null
+                            ? formatTimestamp(episode.ended_at_ms, "date")
+                            : t("detail.behaviors.history.ongoing")}
+                        </span>
+                      </div>
+                      {metricBits.length > 0 && (
+                        <div className="font-mono text-[11px] text-foreground-muted">
+                          {t("detail.behaviors.history.peakWindowLabel")}:{" "}
+                          {metricBits.join(" · ")}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <Link
+                    href={buildEpisodeFlowsHref(episode, clientMac, clientIp)}
+                    data-testid="behavior-history-drilldown"
+                    className={cn(
+                      buttonVariants({ variant: "outline", size: "sm" }),
+                      "shrink-0 gap-1.5 text-xs",
+                    )}
+                  >
+                    <span>{t("detail.behaviors.history.drilldownPeak")}</span>
+                    <ExternalLink className="size-3.5" />
+                  </Link>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {historyPayload?.truncated && (
+          <div className="border-t border-border bg-surface-subtle/30 px-4 py-1.5 text-[11px] text-foreground-muted">
+            {t("detail.behaviors.history.truncated", {
+              count: episodes.length,
+            })}
+          </div>
+        )}
+      </section>
+    );
+  };
+
   if (payload.availability_state === "not_ready") {
     return (
       <div className="space-y-3" data-testid="behaviors-state-not-ready">
@@ -855,6 +1100,7 @@ export function ClientBehaviorsPanel({
           title={t("detail.behaviors.availability.notReadyTitle")}
           description={t("detail.behaviors.availability.notReadyDesc")}
         />
+        {renderHistorySection()}
         {methodologyNotice}
       </div>
     );
@@ -910,6 +1156,8 @@ export function ClientBehaviorsPanel({
           {payload.items.map(renderCard)}
         </div>
       )}
+
+      {renderHistorySection()}
 
       {methodologyNotice}
     </div>

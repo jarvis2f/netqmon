@@ -24,9 +24,10 @@ use serde_json::{Value, json};
 
 use crate::domain::is_ip_literal_domain;
 use crate::{
-    ActiveFlow, DeviceEvidenceRecord, DeviceIdentityUpdate, FlowAttribution, FlowKey,
-    GatewayPublicAddressRecord, GatewayRecord, PersistDisposition, RetentionPolicy, SessionRecord,
-    StorageBackend, StorageError, StorageResult, TrafficTotal, UserRecord, flow_lifecycle_end_at,
+    ActiveFlow, BehaviorEpisodeQuery, BehaviorEpisodeRecord, DeviceEvidenceRecord,
+    DeviceIdentityUpdate, FlowAttribution, FlowKey, GatewayPublicAddressRecord, GatewayRecord,
+    PersistDisposition, RetentionPolicy, SessionRecord, StorageBackend, StorageError,
+    StorageResult, TrafficTotal, UserRecord, flow_lifecycle_end_at,
 };
 
 fn flow_scope_name(value: i32) -> &'static str {
@@ -70,7 +71,7 @@ const PROTOCOL_ONLY_APPLICATION_MIGRATION: &str =
     include_str!("../../../migrations/clickhouse/0006_protocol_only_app_rollup.sql");
 const PROTOCOL_APPLICATION_ROLLUP_MIGRATION: &str =
     include_str!("../../../migrations/clickhouse/0007_protocol_application_rollup.sql");
-const MIGRATIONS: [(u32, &str); 9] = [
+const MIGRATIONS: [(u32, &str); 10] = [
     (1, INITIAL_MIGRATION),
     (2, PROTOCOL_MIGRATION),
     (3, BATCH_DEDUPLICATION_MIGRATION),
@@ -85,6 +86,10 @@ const MIGRATIONS: [(u32, &str); 9] = [
     (
         9,
         include_str!("../../../migrations/clickhouse/0009_gateway_public_addresses.sql"),
+    ),
+    (
+        10,
+        include_str!("../../../migrations/clickhouse/0010_behavior_episodes.sql"),
     ),
 ];
 const MINUTE_MS: i64 = 60 * 1_000;
@@ -3048,6 +3053,148 @@ impl StorageBackend for ClickHouseStorage {
                 address: row["address"].as_str().unwrap_or_default().to_owned(),
                 updated_at: json_u64(&row["updated_at"]),
             }))
+    }
+
+    fn upsert_behavior_episode(&mut self, record: &BehaviorEpisodeRecord) -> StorageResult<()> {
+        let row = json!({
+            "gateway_id": record.gateway_id,
+            "device_mac": to_hex(&record.device_mac),
+            "behavior_id": record.behavior_id,
+            "stable_group_id": record.stable_group_id,
+            "rule_version": record.rule_version,
+            "active_since_window_end_ms": record.active_since_window_end_ms,
+            "group_kind": record.group_kind,
+            "client_ip": record.client_ip,
+            "protocol": record.protocol,
+            "client_port": record.client_port,
+            "state": record.state,
+            "retracted": 0_u8,
+            "started_at_ms": record.started_at_ms,
+            "ended_at_ms": record.ended_at_ms,
+            "last_evaluated_window_end_ms": record.last_evaluated_window_end_ms,
+            "peak_consecutive_hits": record.peak_consecutive_hits,
+            "peak_window_from_ms": record.peak_window_from_ms,
+            "peak_window_to_ms": record.peak_window_to_ms,
+            "peak_evidence_json": record.peak_evidence_json,
+            "updated_at_ms": record.updated_at_ms,
+        });
+        self.client
+            .with_timeout_ms(2_000)
+            .insert_json_each_row("behavior_episodes", &[row])
+    }
+
+    fn retract_behavior_episode(
+        &mut self,
+        gateway_id: &str,
+        device_mac: &[u8],
+        behavior_id: &str,
+        stable_group_id: &str,
+        rule_version: &str,
+        active_since_window_end_ms: i64,
+        updated_at_ms: i64,
+    ) -> StorageResult<()> {
+        let row = json!({
+            "gateway_id": gateway_id,
+            "device_mac": to_hex(device_mac),
+            "behavior_id": behavior_id,
+            "stable_group_id": stable_group_id,
+            "rule_version": rule_version,
+            "active_since_window_end_ms": active_since_window_end_ms,
+            "group_kind": "device",
+            "client_ip": Value::Null,
+            "protocol": Value::Null,
+            "client_port": Value::Null,
+            "state": "retracted",
+            "retracted": 1_u8,
+            "started_at_ms": active_since_window_end_ms,
+            "ended_at_ms": active_since_window_end_ms,
+            "last_evaluated_window_end_ms": active_since_window_end_ms,
+            "peak_consecutive_hits": 0_u64,
+            "peak_window_from_ms": active_since_window_end_ms,
+            "peak_window_to_ms": active_since_window_end_ms,
+            "peak_evidence_json": "{}",
+            "updated_at_ms": updated_at_ms,
+        });
+        self.client
+            .with_timeout_ms(2_000)
+            .insert_json_each_row("behavior_episodes", &[row])
+    }
+
+    fn query_behavior_episodes(
+        &self,
+        query: &BehaviorEpisodeQuery,
+    ) -> StorageResult<Vec<BehaviorEpisodeRecord>> {
+        let limit = query.limit.clamp(1, 200);
+        let mut filters = vec![
+            "retracted = 0".to_owned(),
+            format!("last_evaluated_window_end_ms >= {}", query.from_ms),
+            format!("started_at_ms < {}", query.to_ms),
+        ];
+        if let Some(gateway_id) = &query.gateway_id {
+            filters.push(format!("gateway_id = '{}'", escape_sql(gateway_id)));
+        }
+        if let Some(device_mac) = &query.device_mac {
+            filters.push(format!("device_mac = '{}'", to_hex(device_mac)));
+        }
+        if let Some(behavior_id) = &query.behavior_id {
+            filters.push(format!("behavior_id = '{}'", escape_sql(behavior_id)));
+        }
+        let sql = format!(
+            "SELECT gateway_id, device_mac, behavior_id, stable_group_id, rule_version,
+                    active_since_window_end_ms, group_kind, client_ip, protocol, client_port,
+                    state, started_at_ms, ended_at_ms, last_evaluated_window_end_ms,
+                    peak_consecutive_hits, peak_window_from_ms, peak_window_to_ms,
+                    peak_evidence_json, updated_at_ms
+             FROM behavior_episodes FINAL
+             WHERE {}
+             ORDER BY last_evaluated_window_end_ms DESC, started_at_ms DESC,
+                      gateway_id ASC, device_mac ASC, behavior_id ASC, stable_group_id ASC
+             LIMIT {limit} FORMAT JSON",
+            filters.join(" AND ")
+        );
+        let result = self.client.with_timeout_ms(2_000).query_json(&sql)?;
+        let Some(rows) = result["data"].as_array() else {
+            return Ok(Vec::new());
+        };
+        Ok(rows
+            .iter()
+            .map(|row| BehaviorEpisodeRecord {
+                gateway_id: row["gateway_id"].as_str().unwrap_or_default().to_owned(),
+                device_mac: row["device_mac"]
+                    .as_str()
+                    .and_then(|hex| from_hex(hex).ok())
+                    .unwrap_or_default(),
+                behavior_id: row["behavior_id"].as_str().unwrap_or_default().to_owned(),
+                stable_group_id: row["stable_group_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                rule_version: row["rule_version"].as_str().unwrap_or_default().to_owned(),
+                active_since_window_end_ms: json_i64(&row["active_since_window_end_ms"]),
+                group_kind: row["group_kind"].as_str().unwrap_or_default().to_owned(),
+                client_ip: row["client_ip"].as_str().map(ToOwned::to_owned),
+                protocol: row["protocol"].as_u64().and_then(|v| u8::try_from(v).ok()),
+                client_port: row["client_port"]
+                    .as_u64()
+                    .and_then(|v| u16::try_from(v).ok()),
+                state: row["state"].as_str().unwrap_or_default().to_owned(),
+                started_at_ms: json_i64(&row["started_at_ms"]),
+                ended_at_ms: (!row["ended_at_ms"].is_null()).then(|| json_i64(&row["ended_at_ms"])),
+                last_evaluated_window_end_ms: json_i64(&row["last_evaluated_window_end_ms"]),
+                peak_consecutive_hits: json_u64(&row["peak_consecutive_hits"]),
+                peak_window_from_ms: json_i64(&row["peak_window_from_ms"]),
+                peak_window_to_ms: json_i64(&row["peak_window_to_ms"]),
+                peak_evidence_json: row["peak_evidence_json"]
+                    .as_str()
+                    .unwrap_or("{}")
+                    .to_owned(),
+                updated_at_ms: json_i64(&row["updated_at_ms"]),
+            })
+            .collect())
+    }
+
+    fn prune_behavior_episodes(&mut self, _cutoff_ms: i64) -> StorageResult<u64> {
+        Ok(0)
     }
 
     fn save_gateway(
