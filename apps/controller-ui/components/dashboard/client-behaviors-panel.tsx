@@ -149,6 +149,7 @@ function buildFlowsDrilldownHref(
   item: BehaviorItem,
   clientMac?: string | null,
   clientIp?: string | null,
+  windowOverride?: BehaviorWindowBounds,
 ): string {
   const params = new URLSearchParams();
   const clientFilter =
@@ -158,8 +159,9 @@ function buildFlowsDrilldownHref(
   if (clientFilter) params.set("client", clientFilter);
   params.set("scope", "internet");
   params.set("range", "custom");
-  params.set("from", new Date(item.window.from_ms).toISOString());
-  params.set("to", new Date(item.window.to_ms).toISOString());
+  const targetWindow = windowOverride ?? item.window;
+  params.set("from", new Date(targetWindow.from_ms).toISOString());
+  params.set("to", new Date(targetWindow.to_ms).toISOString());
   return `/flows?${params.toString()}`;
 }
 
@@ -496,12 +498,23 @@ export function ClientBehaviorsPanel({
   const renderCard = (item: BehaviorItem) => {
     const Icon = behaviorIcon(item.behavior_id);
     const summary = behaviorSummary(item.behavior_id);
-    const drilldownHref = buildFlowsDrilldownHref(item, clientMac, clientIp);
-    const evidence = item.evidence;
+    const evidence = item.evidence ?? item.last_hit_evidence ?? null;
+    const isFallbackEvidence =
+      !item.evidence && Boolean(item.last_hit_evidence);
+    const evidenceWindow =
+      isFallbackEvidence && item.last_hit_window
+        ? item.last_hit_window
+        : item.window;
+    const drilldownHref = buildFlowsDrilldownHref(
+      item,
+      clientMac,
+      clientIp,
+      evidenceWindow,
+    );
     const totalBytes = evidence
       ? evidence.upload_bytes + evidence.download_bytes
       : 0;
-    const totalMinutes = windowMinutes(item.window);
+    const totalMinutes = windowMinutes(evidenceWindow);
     const itemCoverageNeedsNotice = hasCoverageIssues(item.coverage);
 
     return (
@@ -608,127 +621,142 @@ export function ClientBehaviorsPanel({
         </div>
 
         {evidence ? (
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-4">
-            <div className="rounded border border-border bg-surface-subtle/50 px-3 py-2 min-w-0">
-              <div className="flex items-center gap-1 text-[10px] uppercase tracking-wider text-foreground-muted">
-                <ArrowUp className="size-3 shrink-0 text-chart-upload" />
-                <span className="truncate">
-                  {t("detail.behaviors.metrics.upload")}
+          <div className="space-y-2">
+            {isFallbackEvidence && (
+              <div
+                data-testid="behavior-last-hit-notice"
+                className="flex items-center gap-1.5 rounded border border-border bg-surface-subtle/60 px-2.5 py-1.5 text-[11px] text-foreground-muted"
+              >
+                <Clock className="size-3 shrink-0" aria-hidden="true" />
+                <span>
+                  {t("detail.behaviors.lastHitEvidenceNotice", {
+                    window: formatWindowLocal(evidenceWindow),
+                  })}
                 </span>
               </div>
-              <div className="mt-1 font-mono text-sm font-semibold text-foreground tabular-nums">
-                {formatBytes(evidence.upload_bytes)}
+            )}
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-4">
+              <div className="rounded border border-border bg-surface-subtle/50 px-3 py-2 min-w-0">
+                <div className="flex items-center gap-1 text-[10px] uppercase tracking-wider text-foreground-muted">
+                  <ArrowUp className="size-3 shrink-0 text-chart-upload" />
+                  <span className="truncate">
+                    {t("detail.behaviors.metrics.upload")}
+                  </span>
+                </div>
+                <div className="mt-1 font-mono text-sm font-semibold text-foreground tabular-nums">
+                  {formatBytes(evidence.upload_bytes)}
+                </div>
+                <div className="text-[11px] text-foreground-muted tabular-nums">
+                  {t("detail.behaviors.metrics.shareOfTraffic", {
+                    share: safeShare(evidence.upload_bytes, totalBytes),
+                  })}
+                </div>
               </div>
-              <div className="text-[11px] text-foreground-muted tabular-nums">
-                {t("detail.behaviors.metrics.shareOfTraffic", {
-                  share: safeShare(evidence.upload_bytes, totalBytes),
-                })}
-              </div>
-            </div>
 
-            <div className="rounded border border-border bg-surface-subtle/50 px-3 py-2 min-w-0">
-              <div className="flex items-center gap-1 text-[10px] uppercase tracking-wider text-foreground-muted">
-                <ArrowDown className="size-3 shrink-0 text-chart-download" />
-                <span className="truncate">
-                  {t("detail.behaviors.metrics.download")}
-                </span>
+              <div className="rounded border border-border bg-surface-subtle/50 px-3 py-2 min-w-0">
+                <div className="flex items-center gap-1 text-[10px] uppercase tracking-wider text-foreground-muted">
+                  <ArrowDown className="size-3 shrink-0 text-chart-download" />
+                  <span className="truncate">
+                    {t("detail.behaviors.metrics.download")}
+                  </span>
+                </div>
+                <div className="mt-1 font-mono text-sm font-semibold text-foreground tabular-nums">
+                  {formatBytes(evidence.download_bytes)}
+                </div>
+                <div className="text-[11px] text-foreground-muted tabular-nums">
+                  {t("detail.behaviors.metrics.shareOfTraffic", {
+                    share: safeShare(evidence.download_bytes, totalBytes),
+                  })}
+                </div>
               </div>
-              <div className="mt-1 font-mono text-sm font-semibold text-foreground tabular-nums">
-                {formatBytes(evidence.download_bytes)}
-              </div>
-              <div className="text-[11px] text-foreground-muted tabular-nums">
-                {t("detail.behaviors.metrics.shareOfTraffic", {
-                  share: safeShare(evidence.download_bytes, totalBytes),
-                })}
-              </div>
-            </div>
 
-            <div className="rounded border border-border bg-surface-subtle/50 px-3 py-2 min-w-0">
-              <div className="truncate text-[10px] uppercase tracking-wider text-foreground-muted">
-                {t("detail.behaviors.metrics.distinctRemoteIps")}
+              <div className="rounded border border-border bg-surface-subtle/50 px-3 py-2 min-w-0">
+                <div className="truncate text-[10px] uppercase tracking-wider text-foreground-muted">
+                  {t("detail.behaviors.metrics.distinctRemoteIps")}
+                </div>
+                <div className="mt-1 font-mono text-sm font-semibold text-foreground tabular-nums">
+                  {formatPackets(evidence.distinct_remote_ips)}
+                </div>
+                <div className="text-[11px] text-foreground-muted tabular-nums">
+                  {t("detail.behaviors.metrics.distinctRemotePorts", {
+                    count: formatPackets(evidence.distinct_remote_ports),
+                  })}
+                </div>
               </div>
-              <div className="mt-1 font-mono text-sm font-semibold text-foreground tabular-nums">
-                {formatPackets(evidence.distinct_remote_ips)}
-              </div>
-              <div className="text-[11px] text-foreground-muted tabular-nums">
-                {t("detail.behaviors.metrics.distinctRemotePorts", {
-                  count: formatPackets(evidence.distinct_remote_ports),
-                })}
-              </div>
-            </div>
 
-            <div className="rounded border border-border bg-surface-subtle/50 px-3 py-2 min-w-0">
-              <div className="truncate text-[10px] uppercase tracking-wider text-foreground-muted">
-                {t("detail.behaviors.metrics.directedSessions")}
+              <div className="rounded border border-border bg-surface-subtle/50 px-3 py-2 min-w-0">
+                <div className="truncate text-[10px] uppercase tracking-wider text-foreground-muted">
+                  {t("detail.behaviors.metrics.directedSessions")}
+                </div>
+                <div className="mt-1 font-mono text-sm font-semibold text-foreground tabular-nums">
+                  {formatPackets(evidence.unique_sessions)}
+                </div>
+                <div className="text-[11px] text-foreground-muted tabular-nums">
+                  {t("detail.behaviors.metrics.bidirectionalPeers", {
+                    count: formatPackets(evidence.bidirectional_peers),
+                  })}
+                </div>
               </div>
-              <div className="mt-1 font-mono text-sm font-semibold text-foreground tabular-nums">
-                {formatPackets(evidence.unique_sessions)}
-              </div>
-              <div className="text-[11px] text-foreground-muted tabular-nums">
-                {t("detail.behaviors.metrics.bidirectionalPeers", {
-                  count: formatPackets(evidence.bidirectional_peers),
-                })}
-              </div>
-            </div>
 
-            <div className="rounded border border-border bg-surface-subtle/50 px-3 py-2 min-w-0">
-              <div className="truncate text-[10px] uppercase tracking-wider text-foreground-muted">
-                {t("detail.behaviors.metrics.activeUploadMinutes")}
+              <div className="rounded border border-border bg-surface-subtle/50 px-3 py-2 min-w-0">
+                <div className="truncate text-[10px] uppercase tracking-wider text-foreground-muted">
+                  {t("detail.behaviors.metrics.activeUploadMinutes")}
+                </div>
+                <div className="mt-1 font-mono text-sm font-semibold text-foreground tabular-nums">
+                  {t("detail.behaviors.metrics.minutesRatio", {
+                    active: evidence.active_upload_minutes,
+                    total: totalMinutes,
+                  })}
+                </div>
+                <div className="text-[11px] text-foreground-muted tabular-nums">
+                  {t("detail.behaviors.metrics.activeDownloadMinutesShort", {
+                    active: evidence.active_download_minutes,
+                    total: totalMinutes,
+                  })}
+                </div>
               </div>
-              <div className="mt-1 font-mono text-sm font-semibold text-foreground tabular-nums">
-                {t("detail.behaviors.metrics.minutesRatio", {
-                  active: evidence.active_upload_minutes,
-                  total: totalMinutes,
-                })}
-              </div>
-              <div className="text-[11px] text-foreground-muted tabular-nums">
-                {t("detail.behaviors.metrics.activeDownloadMinutesShort", {
-                  active: evidence.active_download_minutes,
-                  total: totalMinutes,
-                })}
-              </div>
-            </div>
 
-            <div className="rounded border border-border bg-surface-subtle/50 px-3 py-2 min-w-0">
-              <div className="truncate text-[10px] uppercase tracking-wider text-foreground-muted">
-                {t("detail.behaviors.metrics.top10PeerUploadShare")}
+              <div className="rounded border border-border bg-surface-subtle/50 px-3 py-2 min-w-0">
+                <div className="truncate text-[10px] uppercase tracking-wider text-foreground-muted">
+                  {t("detail.behaviors.metrics.top10PeerUploadShare")}
+                </div>
+                <div className="mt-1 font-mono text-sm font-semibold text-foreground tabular-nums">
+                  {safeShare(
+                    evidence.top10_peer_upload_bytes,
+                    evidence.upload_bytes,
+                  )}
+                </div>
+                <div className="text-[11px] text-foreground-muted tabular-nums">
+                  {formatBytes(evidence.top10_peer_upload_bytes)}
+                </div>
               </div>
-              <div className="mt-1 font-mono text-sm font-semibold text-foreground tabular-nums">
-                {safeShare(
-                  evidence.top10_peer_upload_bytes,
-                  evidence.upload_bytes,
-                )}
-              </div>
-              <div className="text-[11px] text-foreground-muted tabular-nums">
-                {formatBytes(evidence.top10_peer_upload_bytes)}
-              </div>
-            </div>
 
-            <div className="rounded border border-border bg-surface-subtle/50 px-3 py-2 min-w-0">
-              <div className="truncate text-[10px] uppercase tracking-wider text-foreground-muted">
-                {t("detail.behaviors.metrics.unknownBytesShare")}
+              <div className="rounded border border-border bg-surface-subtle/50 px-3 py-2 min-w-0">
+                <div className="truncate text-[10px] uppercase tracking-wider text-foreground-muted">
+                  {t("detail.behaviors.metrics.unknownBytesShare")}
+                </div>
+                <div className="mt-1 font-mono text-sm font-semibold text-foreground tabular-nums">
+                  {safeShare(evidence.unknown_bytes, totalBytes)}
+                </div>
+                <div className="text-[11px] text-foreground-muted tabular-nums">
+                  {formatBytes(evidence.unknown_bytes)}
+                </div>
               </div>
-              <div className="mt-1 font-mono text-sm font-semibold text-foreground tabular-nums">
-                {safeShare(evidence.unknown_bytes, totalBytes)}
-              </div>
-              <div className="text-[11px] text-foreground-muted tabular-nums">
-                {formatBytes(evidence.unknown_bytes)}
-              </div>
-            </div>
 
-            <div className="rounded border border-border bg-surface-subtle/50 px-3 py-2 min-w-0">
-              <div className="truncate text-[10px] uppercase tracking-wider text-foreground-muted">
-                {t("detail.behaviors.metrics.bidirectionalShare")}
-              </div>
-              <div className="mt-1 font-mono text-sm font-semibold text-foreground tabular-nums">
-                {safeShare(
-                  evidence.bidirectional_peers,
-                  evidence.distinct_remote_ips,
-                )}
-              </div>
-              <div className="text-[11px] text-foreground-muted tabular-nums">
-                {formatPackets(evidence.bidirectional_peers)} /{" "}
-                {formatPackets(evidence.distinct_remote_ips)}
+              <div className="rounded border border-border bg-surface-subtle/50 px-3 py-2 min-w-0">
+                <div className="truncate text-[10px] uppercase tracking-wider text-foreground-muted">
+                  {t("detail.behaviors.metrics.bidirectionalShare")}
+                </div>
+                <div className="mt-1 font-mono text-sm font-semibold text-foreground tabular-nums">
+                  {safeShare(
+                    evidence.bidirectional_peers,
+                    evidence.distinct_remote_ips,
+                  )}
+                </div>
+                <div className="text-[11px] text-foreground-muted tabular-nums">
+                  {formatPackets(evidence.bidirectional_peers)} /{" "}
+                  {formatPackets(evidence.distinct_remote_ips)}
+                </div>
               </div>
             </div>
           </div>

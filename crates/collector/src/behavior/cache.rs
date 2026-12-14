@@ -76,6 +76,8 @@ pub(crate) struct BehaviorItem {
     pub group: BehaviorGroupKey,
     pub outcome: SlotOutcome,
     pub features: Option<BehaviorFeatureSummary>,
+    pub last_hit_window: Option<BehaviorWindow>,
+    pub last_hit_features: Option<BehaviorFeatureSummary>,
     pub coverage: BehaviorCoverage,
 }
 
@@ -125,6 +127,8 @@ impl Key {
             group: slot.group,
             outcome: slot.outcome.clone(),
             features: slot.measured.then_some(slot.features),
+            last_hit_window: fold.last_hit_window,
+            last_hit_features: fold.last_hit_features,
             coverage: (*slot.coverage).clone(),
         }
     }
@@ -143,6 +147,7 @@ struct State {
     version: String,
     ready: bool,
     latest: Option<Arc<Latest>>,
+    metrics: Option<BehaviorMetricsSnapshot>,
     entries: BTreeMap<Key, History>,
 }
 
@@ -167,6 +172,15 @@ impl BehaviorCacheHandle {
 
     pub(crate) fn is_disabled(&self) -> bool {
         self.shared.is_none() && self.inactive == AvailabilityState::Disabled
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn metrics_snapshot(&self) -> Option<BehaviorMetricsSnapshot> {
+        self.shared
+            .as_ref()?
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .metrics
     }
 
     /// Snapshot for a client that exists in SQLite control-plane metadata but
@@ -587,6 +601,7 @@ impl BehaviorTickSink for BehaviorCache {
         }
         self.apply_window(&mut next, &mut tick.current, false, &mut staged);
         staged.cached_entries = next.entries.len();
+        next.metrics = Some(staged);
         let coverage = tick.current.output.coverage;
         next.ready |= is_coverage_complete_for_window(window, &coverage);
         next.latest = Some(Arc::new(Latest {

@@ -768,6 +768,7 @@
           "bidirectionalShare": "双向对端占比"
         },
         "evidenceUnavailable": "最近一次评估窗口未记录特征明细快照。",
+        "lastHitEvidenceNotice": "当前展示最近一次命中窗口（{window}）的特征明细；最新评估窗口未触发该规则。",
         "drilldownLabel": "窗口内相关流量",
         "drilldownHint": "打开该客户端在同一 10 分钟窗口内的 Internet 连接流（并非精确客户端端口子集）。",
         "methodology": {

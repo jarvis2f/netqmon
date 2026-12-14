@@ -324,6 +324,8 @@ export interface BehaviorItem {
   active_since_window_end_ms: number | null;
   last_evaluated_window_end_ms: number;
   evidence: BehaviorFeatureSummary | null;
+  last_hit_window?: BehaviorWindowBounds | null;
+  last_hit_evidence?: BehaviorFeatureSummary | null;
   coverage: BehaviorCoverage;
 }
 

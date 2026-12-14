@@ -768,6 +768,7 @@
           "bidirectionalShare": "Bidirectional Peer Share"
         },
         "evidenceUnavailable": "No feature measurement snapshot was recorded for the latest evaluated window.",
+        "lastHitEvidenceNotice": "Showing features from the last matched window ({window}); the latest evaluated window did not trigger this rule.",
         "drilldownLabel": "Related traffic in window",
         "drilldownHint": "Opens this client's Internet flows for the same 10-minute window (not an exact client-port subset).",
         "methodology": {

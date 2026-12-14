@@ -182,6 +182,20 @@ pub const fn is_device_candidate_for_rule(
     }
 }
 
+/// Mathematically proven necessary condition pre-filter for port-level
+/// `MultiPeerUpload` evaluation.
+///
+/// Only ports whose total Internet upload bytes meet `multi_peer_min_upload_bytes`
+/// can ever match `MultiPeerUpload`; skipping lower-volume ephemeral client ports
+/// preserves 100% recall while avoiding group-budget exhaustion on busy clients.
+#[must_use]
+pub const fn is_port_candidate_for_multi_peer(
+    port_upload_bytes: u64,
+    config: &BehaviorRuleConfig,
+) -> bool {
+    port_upload_bytes >= config.multi_peer_min_upload_bytes
+}
+
 /// Returns `true` if a device meets the necessary byte precondition for at least one rule.
 #[must_use]
 pub const fn is_device_any_rule_candidate(
@@ -641,6 +655,13 @@ impl BehaviorEvaluator {
 
     /// Streams one `FeatureInput` slice into the evaluator, enforcing all configured budgets.
     pub fn push(&mut self, record: &FeatureInput) {
+        self.push_with_port_tracking(record, true);
+    }
+
+    /// Streams one `FeatureInput` slice into the evaluator, optionally skipping
+    /// `PortGroupKey` accumulation when the caller has already proven via
+    /// [`is_port_candidate_for_multi_peer`] that the port cannot match `MultiPeerUpload`.
+    pub fn push_with_port_tracking(&mut self, record: &FeatureInput, track_port: bool) {
         if self.rows_examined > self.budget.max_rows {
             self.mark_budget_exceeded(BehaviorReasonCode::BudgetRowsExceeded);
             return;
@@ -665,17 +686,19 @@ impl BehaviorEvaluator {
             device_id: record.device_id,
             scope: BehaviorScope::Internet,
         });
-        let port_key = BehaviorGroupKey::Port(PortGroupKey {
-            gateway_id: record.gateway_id,
-            device_id: record.device_id,
-            client_ip: record.client_ip,
-            protocol: record.protocol,
-            client_port: record.client_port,
-            scope: BehaviorScope::Internet,
-        });
-
         self.apply_to_group(device_key, record);
-        self.apply_to_group(port_key, record);
+
+        if track_port {
+            let port_key = BehaviorGroupKey::Port(PortGroupKey {
+                gateway_id: record.gateway_id,
+                device_id: record.device_id,
+                client_ip: record.client_ip,
+                protocol: record.protocol,
+                client_port: record.client_port,
+                scope: BehaviorScope::Internet,
+            });
+            self.apply_to_group(port_key, record);
+        }
     }
 
     /// Streams an iterator of `FeatureInput` items into the evaluator, stopping immediately

@@ -738,6 +738,59 @@ test.describe("Client Detail Behaviors Tab", () => {
     }
   });
 
+  test("renders last matched window features and drilldown link when latest window has no evidence", async ({
+    page,
+  }) => {
+    const lastHitWindow = {
+      from_ms: WINDOW_FROM - 180_000,
+      to_ms: WINDOW_TO - 180_000,
+    };
+    const resolvedWithFallback = {
+      ...makePopulatedItems()[2],
+      last_hit_window: lastHitWindow,
+      last_hit_evidence: {
+        upload_bytes: 2_000_000,
+        download_bytes: 835_896_469,
+        active_upload_minutes: 0,
+        active_download_minutes: 10,
+        distinct_remote_ips: 34,
+        distinct_remote_ports: 6,
+        unique_sessions: 1_178,
+        bidirectional_peers: 12,
+        top10_peer_upload_bytes: 1_900_000,
+        unknown_bytes: 12_000_000,
+      },
+    };
+
+    await page.route(`**${BEHAVIORS_PATH}*`, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(
+          makeBehaviorsEnvelope({ items: [resolvedWithFallback] }),
+        ),
+      });
+    });
+
+    await page.goto(CLIENT_PAGE);
+    await page.getByRole("tab", { name: "Behaviors" }).click();
+
+    const card = page.getByTestId("behavior-card-sustained_download");
+    await expect(card).toBeVisible();
+    await expect(card.getByTestId("behavior-last-hit-notice")).toBeVisible();
+    await expect(card).toContainText("1,178");
+
+    const href = await card
+      .getByTestId("behavior-drilldown-link")
+      .getAttribute("href");
+    expect(href).toContain(
+      `from=${encodeURIComponent(new Date(lastHitWindow.from_ms).toISOString())}`,
+    );
+    expect(href).toContain(
+      `to=${encodeURIComponent(new Date(lastHitWindow.to_ms).toISOString())}`,
+    );
+  });
+
   test("records interactive walkthrough video when TB32_EVIDENCE_DIR is configured", async ({
     browser,
     request,

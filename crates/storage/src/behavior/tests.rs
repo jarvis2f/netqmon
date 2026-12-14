@@ -163,3 +163,73 @@ fn default_budget_bounds_each_resource() {
     assert_eq!(budget.max_groups, 1_024);
     assert_eq!(budget.max_peers, 50_000);
 }
+
+#[test]
+fn port_candidate_prefilter_and_selective_port_tracking_preserve_device_verdicts() {
+    use crate::behavior::rules::{
+        BehaviorEvaluator, BehaviorRuleConfig, DEFAULT_MULTI_PEER_MIN_UPLOAD_BYTES,
+        complete_coverage, is_port_candidate_for_multi_peer,
+    };
+
+    let config = BehaviorRuleConfig::default();
+    assert!(!is_port_candidate_for_multi_peer(
+        DEFAULT_MULTI_PEER_MIN_UPLOAD_BYTES - 1,
+        &config
+    ));
+    assert!(is_port_candidate_for_multi_peer(
+        DEFAULT_MULTI_PEER_MIN_UPLOAD_BYTES,
+        &config
+    ));
+
+    let window = BehaviorWindow::new(0, 600_000).unwrap();
+    let mut evaluator = BehaviorEvaluator::new(
+        window,
+        complete_coverage(window),
+        BehaviorBudget::default(),
+        config,
+    );
+    for minute in 0..10_i64 {
+        for idx in 0..150_u16 {
+            let key = FlowSessionKey {
+                gateway_id: GatewayId(1),
+                ip_version: IpVersion::V4,
+                protocol: 6,
+                client_ip: "192.0.2.1".parse().unwrap(),
+                client_port: 10_000 + minute as u16 * 150 + idx,
+                remote_ip: "198.51.100.1".parse().unwrap(),
+                remote_port: 443,
+                direction: Direction::Download,
+                started_at_ms: (minute * 60_000) as u64 + u64::from(idx),
+            };
+            let input = FeatureInput {
+                window_minute_ms: minute * 60_000,
+                gateway_id: key.gateway_id,
+                device_id: DeviceId(1),
+                scope: BehaviorScope::Internet,
+                session_id: session_id_string(&key, "fixture"),
+                client_ip: key.client_ip.into(),
+                client_port: key.client_port,
+                remote_ip: key.remote_ip.into(),
+                remote_port: key.remote_port,
+                protocol: key.protocol,
+                direction: key.direction,
+                started_at_ms: key.started_at_ms,
+                upload_bytes: 0,
+                download_bytes: 60_000,
+                application_id: ApplicationId(1),
+                is_unknown: false,
+            };
+            evaluator.push_with_port_tracking(&input, false);
+        }
+    }
+    let output = evaluator.finish();
+    assert_eq!(output.coverage.completeness, BehaviorCompleteness::Complete);
+    assert!(output.coverage.reason_codes.is_empty());
+    assert_eq!(output.groups_tracked, 1);
+    assert_eq!(output.records.len(), 1);
+    assert!(matches!(
+        output.records[0].group,
+        BehaviorGroupKey::Device(_)
+    ));
+    assert!(output.records[0].rules[&BehaviorRuleId::SustainedDownload].hit);
+}

@@ -162,6 +162,10 @@ struct BehaviorItemPayload {
     active_since_window_end_ms: Option<i64>,
     last_evaluated_window_end_ms: i64,
     evidence: Option<BehaviorFeatureSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_hit_window: Option<BehaviorWindowBounds>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_hit_evidence: Option<BehaviorFeatureSummary>,
     coverage: BehaviorCoveragePayload,
 }
 
@@ -180,6 +184,8 @@ impl From<BehaviorItem> for BehaviorItemPayload {
             active_since_window_end_ms: item.active_since_window_end_ms,
             last_evaluated_window_end_ms: item.last_evaluated_window_end_ms,
             evidence: item.features,
+            last_hit_window: item.last_hit_window.map(Into::into),
+            last_hit_evidence: item.last_hit_features,
             coverage: BehaviorCoveragePayload::from_coverage(&item.coverage, stale),
         }
     }
@@ -1576,6 +1582,8 @@ mod tests {
             assert_eq!(item["consecutive_misses"], 3);
             assert_eq!(item["active_since_window_end_ms"], Value::Null);
             assert_eq!(item["evidence"], Value::Null);
+            assert!(item["last_hit_window"].is_object());
+            assert!(item["last_hit_evidence"].is_object());
         }
 
         // 6. Ready + stale/partial (skipping client past stale_tolerance_ms = 3 min)

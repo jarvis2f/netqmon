@@ -116,6 +116,9 @@ impl Minute {
 
 pub(crate) struct Window {
     buckets: std::collections::VecDeque<Minute>,
+    /// Buffers events up to one minute ahead of `open_ms` so sub-minute NTP
+    /// clock skew between an agent and the collector does not poison the ring.
+    future_skew: Option<(i64, Minute)>,
     gateways: Vec<Arc<str>>,
     open_ms: i64,
     observed_since_ms: i64,
@@ -133,6 +136,7 @@ impl Window {
         let len = 11 + config.late_recompute_minutes.min(2) as usize;
         Self {
             buckets: std::iter::repeat_with(Minute::default).take(len).collect(),
+            future_skew: None,
             gateways: Vec::new(),
             open_ms: floor(now),
             observed_since_ms: floor(now.saturating_add(MINUTE - 1)),
@@ -166,19 +170,35 @@ impl Window {
         if open == self.open_ms {
             return;
         }
+        let pending_skew = self.future_skew.take();
         if open < self.open_ms {
             self.observed_since_ms = floor(now.saturating_add(MINUTE - 1));
-        }
-        let steps = if open < self.open_ms {
-            self.buckets.len()
+            if let Some((_, skew)) = pending_skew {
+                self.bytes -= skew.charged;
+            }
+            for _ in 0..self.buckets.len() {
+                self.bytes -= self.buckets.pop_front().unwrap().charged;
+                self.buckets.push_back(Minute::default());
+            }
+            self.open_ms = open;
         } else {
-            usize::try_from((open - self.open_ms) / MINUTE).unwrap_or(usize::MAX)
-        };
-        for _ in 0..steps.min(self.buckets.len()) {
-            self.bytes -= self.buckets.pop_front().unwrap().charged;
-            self.buckets.push_back(Minute::default());
+            let steps = usize::try_from((open - self.open_ms) / MINUTE).unwrap_or(usize::MAX);
+            for _ in 0..steps.min(self.buckets.len()) {
+                self.bytes -= self.buckets.pop_front().unwrap().charged;
+                self.buckets.push_back(Minute::default());
+            }
+            self.open_ms = open;
+            if let Some((skew_minute, skew_bucket)) = pending_skew {
+                if skew_minute >= self.first_ms() && skew_minute <= self.open_ms {
+                    let index = usize::try_from((skew_minute - self.first_ms()) / MINUTE).unwrap();
+                    self.buckets[index] = skew_bucket;
+                } else if self.open_ms.checked_add(MINUTE) == Some(skew_minute) {
+                    self.future_skew = Some((skew_minute, skew_bucket));
+                } else {
+                    self.bytes -= skew_bucket.charged;
+                }
+            }
         }
-        self.open_ms = open;
         if let Some(through) = self.lost_through {
             self.mark_loss(through);
         }
@@ -199,10 +219,33 @@ impl Window {
                 bucket.dirty = true;
             }
         }
+        if let Some((skew_minute, bucket)) = &mut self.future_skew
+            && *skew_minute <= end
+        {
+            bucket.degraded_reasons.insert(Reason::DroppedContributions);
+            bucket.dirty = true;
+        }
     }
 
     pub(super) fn apply(&mut self, gateway: &Arc<str>, event: BehaviorChange) {
         if event.minute_ms < self.first_ms() {
+            return;
+        }
+        if self.open_ms.checked_add(MINUTE) == Some(event.minute_ms) {
+            let lost_through = self.lost_through;
+            let (_, bucket) = self.future_skew.get_or_insert_with(|| {
+                let mut minute = Minute::default();
+                if lost_through.is_some_and(|end| event.minute_ms <= end) {
+                    minute.degraded_reasons.insert(Reason::DroppedContributions);
+                }
+                (event.minute_ms, minute)
+            });
+            bucket.dirty = true;
+            let previous = bucket.charged;
+            if let Err(reason) = bucket.apply(gateway, event, self.limit - self.bytes) {
+                bucket.degraded_reasons.insert(reason);
+            }
+            self.bytes += bucket.charged - previous;
             return;
         }
         let Some(offset_ms) = event.minute_ms.checked_sub(self.first_ms()) else {

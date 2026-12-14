@@ -197,24 +197,32 @@ export function formatBehaviorMetricsSummary(
       `${transportLabel(item.group.protocol)} :${item.group.client_port}`,
     );
   }
-  if (item.evidence) {
-    const totalMin = windowMinutes(item.window);
+  const metricsEvidence = item.evidence ?? item.last_hit_evidence ?? null;
+  const metricsWindow = item.evidence
+    ? item.window
+    : (item.last_hit_window ?? item.window);
+  if (metricsEvidence) {
+    const totalMin = windowMinutes(metricsWindow);
     if (item.behavior_id === "multi_peer_upload") {
       parts.push(
-        labels.remoteIps(item.evidence.distinct_remote_ips.toLocaleString()),
+        labels.remoteIps(metricsEvidence.distinct_remote_ips.toLocaleString()),
       );
-      parts.push(labels.uploadMetric(formatBytes(item.evidence.upload_bytes)));
+      parts.push(
+        labels.uploadMetric(formatBytes(metricsEvidence.upload_bytes)),
+      );
     } else if (item.behavior_id === "sustained_download") {
       parts.push(
-        labels.downloadMetric(formatBytes(item.evidence.download_bytes)),
+        labels.downloadMetric(formatBytes(metricsEvidence.download_bytes)),
       );
       parts.push(
-        labels.activeMinutes(item.evidence.active_download_minutes, totalMin),
+        labels.activeMinutes(metricsEvidence.active_download_minutes, totalMin),
       );
     } else {
-      parts.push(labels.uploadMetric(formatBytes(item.evidence.upload_bytes)));
       parts.push(
-        labels.activeMinutes(item.evidence.active_upload_minutes, totalMin),
+        labels.uploadMetric(formatBytes(metricsEvidence.upload_bytes)),
+      );
+      parts.push(
+        labels.activeMinutes(metricsEvidence.active_upload_minutes, totalMin),
       );
     }
   }

@@ -44,6 +44,8 @@ pub(super) struct Fold {
     pub consecutive_misses: u64,
     pub active_since_window_end_ms: Option<i64>,
     pub last_evaluated_window_end_ms: i64,
+    pub last_hit_window: Option<BehaviorWindow>,
+    pub last_hit_features: Option<BehaviorFeatureSummary>,
 }
 
 impl Fold {
@@ -58,6 +60,10 @@ impl Fold {
             SlotOutcome::CompleteHit => {
                 self.consecutive_hits = self.consecutive_hits.saturating_add(1);
                 self.consecutive_misses = 0;
+                if slot.measured {
+                    self.last_hit_window = Some(slot.window);
+                    self.last_hit_features = Some(slot.features);
+                }
                 if self.consecutive_hits >= 2 {
                     self.state = Active;
                     self.active_since_window_end_ms.get_or_insert(end);
@@ -136,6 +142,8 @@ impl History {
         self.fold = Fold {
             state: BehaviorLifecycleState::Stale,
             last_evaluated_window_end_ms: self.fold.last_evaluated_window_end_ms,
+            last_hit_window: self.fold.last_hit_window,
+            last_hit_features: self.fold.last_hit_features,
             ..Fold::default()
         };
         true
