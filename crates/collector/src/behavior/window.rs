@@ -7,7 +7,7 @@ use netqmon_storage::behavior::{
 };
 use netqmon_storage::engine::{BehaviorChange, FlowSessionKey, InternetSlice, session_id_string};
 
-use super::{BehaviorConfig, CACHE_ENTRY_BYTES, MAX_GATEWAY_BYTES, MINUTE};
+use super::{BehaviorConfig, CACHE_ENTRY_BYTES, MINUTE};
 
 type Key = (FlowSessionKey, InternetSlice);
 
@@ -40,15 +40,18 @@ impl Counts {
     }
 }
 
-// Charge spare hash slots, control bytes, resizing and a whole gateway string
-// per insertion even when shared. Do not refund tombstones before expiration.
-const ROW_BYTES: u64 = (5 * (size_of::<(Key, Counts)>() + 8) + MAX_GATEWAY_BYTES + 32) as u64;
-const FIXED_BYTES: u64 = 16 * 1024; // ring, reason sets, channel headers and scratch
+// Charge entry storage, SwissTable load-factor slack, control bytes and
+// allocator overhead per peak live row. Gateway strings are interned once per
+// gateway in Window::gateways and covered by FIXED_BYTES rather than per row.
+pub(super) const ROW_BYTES: u64 = (2 * (size_of::<(Key, Counts)>() + 8) + 32) as u64;
+const FIXED_BYTES: u64 = 24 * 1024; // ring, interned gateways, reason sets, headers and scratch
+const MAX_INTERNED_GATEWAYS: usize = 64;
 
 #[derive(Default)]
 struct Minute {
     rows: HashMap<Key, Counts>,
     degraded_reasons: BTreeSet<Reason>,
+    peak_rows: usize,
     charged: u64,
     dirty: bool,
 }
@@ -87,10 +90,16 @@ impl Minute {
                 row.upload = upload;
                 row.download = download;
             } else {
-                if free < ROW_BYTES {
-                    return Err(Reason::BudgetMemoryExceeded);
+                // Only charge when live rows expand the bucket's high-water mark:
+                // attribution re-folds remove the old key before inserting the new
+                // one and reuse the already-budgeted HashMap capacity.
+                if self.rows.len() == self.peak_rows {
+                    if free < ROW_BYTES {
+                        return Err(Reason::BudgetMemoryExceeded);
+                    }
+                    self.peak_rows += 1;
+                    self.charged += ROW_BYTES;
                 }
-                self.charged += ROW_BYTES;
                 self.rows.insert(
                     key,
                     Counts {
@@ -107,6 +116,7 @@ impl Minute {
 
 pub(crate) struct Window {
     buckets: std::collections::VecDeque<Minute>,
+    gateways: Vec<Arc<str>>,
     open_ms: i64,
     observed_since_ms: i64,
     lost_through: Option<i64>,
@@ -123,6 +133,7 @@ impl Window {
         let len = 11 + config.late_recompute_minutes.min(2) as usize;
         Self {
             buckets: std::iter::repeat_with(Minute::default).take(len).collect(),
+            gateways: Vec::new(),
             open_ms: floor(now),
             observed_since_ms: floor(now.saturating_add(MINUTE - 1)),
             lost_through: None,
@@ -130,6 +141,20 @@ impl Window {
             limit: (config.max_memory_bytes * 3 / 4)
                 .saturating_sub(FIXED_BYTES + config.cache_limit() as u64 * CACHE_ENTRY_BYTES),
         }
+    }
+
+    pub(super) fn intern_gateway(&mut self, gateway: &Arc<str>) -> Arc<str> {
+        if let Some(existing) = self
+            .gateways
+            .iter()
+            .find(|item| item.as_ref() == gateway.as_ref())
+        {
+            return existing.clone();
+        }
+        if self.gateways.len() < MAX_INTERNED_GATEWAYS {
+            self.gateways.push(gateway.clone());
+        }
+        gateway.clone()
     }
 
     fn first_ms(&self) -> i64 {

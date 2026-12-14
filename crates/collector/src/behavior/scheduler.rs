@@ -136,6 +136,7 @@ impl Scheduler {
 
     pub(crate) async fn ingest(&mut self, batch: Batch, now: i64) {
         self.window.rotate(now);
+        let gateway = self.window.intern_gateway(&batch.gateway);
         for (index, change) in batch.events.into_iter().enumerate() {
             if index % 256 == 0 {
                 tokio::task::yield_now().await;
@@ -143,7 +144,7 @@ impl Scheduler {
                     return;
                 }
             }
-            self.window.apply(&batch.gateway, change);
+            self.window.apply(&gateway, change);
         }
     }
 

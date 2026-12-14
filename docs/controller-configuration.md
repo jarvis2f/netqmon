@@ -183,7 +183,7 @@ Optional in-memory 10-minute sliding-window analysis of Internet-scoped communic
 | `NETQMON_TRAFFIC_BEHAVIOR_TICK_INTERVAL_SECONDS` | `60` | Evaluation cadence in seconds (clamped to `1..=3600`). |
 | `NETQMON_TRAFFIC_BEHAVIOR_TICK_DEADLINE_MS` | `200` | Soft per-tick budget in milliseconds (clamped to `1..=60000`). Exceeding the deadline degrades the window to `partial` rather than blocking ingest. |
 | `NETQMON_TRAFFIC_BEHAVIOR_MAX_CANDIDATES_PER_TICK` | `32` | Maximum candidate groups evaluated per tick with fair round-robin rotation (`1..=32`). |
-| `NETQMON_TRAFFIC_BEHAVIOR_MAX_MEMORY_BYTES` | `16777216` | Upper bound in bytes for the hot sliding window and cache (`<= 16 MiB`). |
+| `NETQMON_TRAFFIC_BEHAVIOR_MAX_MEMORY_BYTES` | `16777216` | Upper bound in bytes for the hot sliding window and cache (default `16 MiB`, configurable up to `256 MiB`). |
 | `NETQMON_TRAFFIC_BEHAVIOR_LATE_RECOMPUTE_MINUTES` | `2` | Maximum late-arrival re-fold window in minutes (`<= 2`). |
 | `NETQMON_TRAFFIC_BEHAVIOR_STALE_TOLERANCE_MS` | `180000` | Threshold in milliseconds before cached observations are surfaced as `stale`. |
 | `NETQMON_TRAFFIC_BEHAVIOR_CACHE_TTL_MS` | `1800000` | Maximum cache entry lifetime in milliseconds (`30` minutes default). |

@@ -36,8 +36,9 @@ use scheduler::Scheduler;
 
 const MINUTE: i64 = 60_000;
 const MEMORY_LIMIT: u64 = 16 * 1024 * 1024;
+const MAX_MEMORY_LIMIT: u64 = 256 * 1024 * 1024;
 const CACHE_ENTRY_BYTES: u64 = 4096;
-const QUEUE_DEPTH: usize = 4;
+const QUEUE_DEPTH: usize = 16;
 const MAX_GATEWAY_BYTES: usize = 256;
 
 #[derive(Clone)]
@@ -79,7 +80,7 @@ impl BehaviorConfig {
             enabled: matches!(read("ENABLED").as_deref(), Some("true" | "1")),
             tick_interval: Duration::from_secs(number("TICK_INTERVAL_SECONDS", 60).clamp(1, 3600)),
             tick_deadline: Duration::from_millis(number("TICK_DEADLINE_MS", 200).clamp(1, 60_000)),
-            max_memory_bytes: number("MAX_MEMORY_BYTES", MEMORY_LIMIT).min(MEMORY_LIMIT),
+            max_memory_bytes: number("MAX_MEMORY_BYTES", MEMORY_LIMIT).min(MAX_MEMORY_LIMIT),
             max_candidates_per_tick: usize::try_from(
                 number("MAX_CANDIDATES_PER_TICK", 32).clamp(1, 32),
             )
@@ -223,7 +224,7 @@ pub(super) fn start(
     if !config.enabled {
         return (BehaviorCacheHandle::default(), None);
     }
-    config.max_memory_bytes = config.max_memory_bytes.min(MEMORY_LIMIT);
+    config.max_memory_bytes = config.max_memory_bytes.min(MAX_MEMORY_LIMIT);
     config.max_candidates_per_tick = config.max_candidates_per_tick.clamp(1, 32);
     config.late_recompute_minutes = config.late_recompute_minutes.min(2);
     config.tick_interval = config.tick_interval.max(Duration::from_millis(1));
