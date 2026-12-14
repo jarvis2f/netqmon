@@ -22,7 +22,7 @@ bytes. Only Internet scope is eligible. Retain all scopes for reconciliation.
 | Traffic time and dimensions | Event-minute contributions and full-dimensional facts. No dedicated gateway/device/scope/direction/minute table. | `traffic_scope_minute` carries those dimensions, remote IP and L4. Writes floor `batch.sent_at` for the batch. |
 | Client port and directed lifetime per minute | Hot key or parsed cold contribution ID plus dictionary. | Scope minutes omit client IP, ports and lifetime ID. `flow_sessions FINAL` has tuples and cumulative counters. |
 | Consistency and access | One traffic engine plus a separate SQLite control plane. A frozen verifier is proposed below. | Separate SQL backend. No equivalent contribution checkpoint or proven retention, correction and query-cost parity. |
-| Behavior availability | Offline contract only. Live analysis requires the gates below. | `unavailable` with `unsupported_backend`. No background scan or empty success. |
+| Behavior availability | Offline contract only. Live analysis requires the gates below. | `disabled` when the flag is off (zero runtime, zero backend queries). Enabled reuses the same bounded Collector window, fed only after each committed batch. Offline `cpart` replay stays Local-only. |
 
 Only Local attaches the traffic store. Branch on the backend before resolving a
 client or calling `inner.storage.connection()`. That accessor panics on ClickHouse.
@@ -232,18 +232,67 @@ is rejected for live 60-second ticks**, and **Option B (Collector-side bounded
      `reason_codes` (`BudgetMemoryExceeded`, `BudgetGroupsExceeded`,
      `BudgetPeersExceeded`, `BudgetTimeExceeded`, `ScanPartial`), suppress new
      rule hits, and never advance a `resolved` transition from incomplete data.
-   - **Natural Phase 5 ClickHouse parity (`TB-43`)**: feeding Option B from
-     committed Collector telemetry/correction deltas decouples live 10-minute
-     behavior analysis from backend-specific cold storage layouts, providing a
-     unified live path for Local and future ClickHouse parity without adding
-     ClickHouse scan load. Until `TB-43` is separately verified, ClickHouse
-     remains `unavailable` (`unsupported_backend`) with zero background scans.
+   - **Phase 5 ClickHouse parity (`TB-43`)**: feeding Option B from committed
+     Collector telemetry deltas decouples live 10-minute behavior analysis from
+     backend-specific cold storage layouts. The same worker now runs on both
+     backends: see the `TB-43` section below for the exact contract.
 
 Phase 2 remains subject to the isolated Linux 2 vCPU / 1 GiB A/B performance
 gates (analysis P95 `<= 200 ms`, peak RSS growth `<= 16 MiB`, CPU core-seconds
 and ACK P99 regressions `<= 5%` each, query P95 regression `<= 10%`, zero
 freshness stalls, and zero ledger drift). Live analysis stays behind a
 default-off feature flag until Phase 4 sign-off.
+
+### Phase 5 ClickHouse live parity (`TB-43`)
+
+The ClickHouse backend reuses the Phase 2 worker without a schema migration.
+No `migrations/clickhouse/*` file was added or changed, so upgrade and
+downgrade keep the existing schema. The audited tables (`traffic_scope_minute`,
+`flow_sessions`) are not used for live behavior reads; the bounded window is
+fed from the same wire `FlowDelta` rows that the ClickHouse ingest path already
+commits.
+
+1. **Flag off (default)**: `NETQMON_TRAFFIC_BEHAVIOR_ENABLED=false` yields
+   `availability_state: "disabled"` on both backends. On ClickHouse this starts
+   zero background tasks, issues zero backend queries for either behavior
+   endpoint, and never opens SQLite.
+2. **Flag on**: the identical bounded runtime starts (`<= 16 MiB`, `<= 32`
+   candidates per tick, 60 s tick, 200 ms deadline, `K = 6` ring-buffer state
+   machine, one `CancellationToken` wired to `SIGTERM`). It is fed only after
+   `ClickHouseStorage::persist_classified_batch` returns `Accepted`; duplicate
+   or failed writes never contribute.
+3. **Event identity**: `engine::clickhouse_behavior_changes` derives the same
+   fields the Local journal tap records: canonical client/remote address, both
+   ports, L2 protocol, wire direction (`Unspecified` keeps its own session and
+   bytes), event-time minute (`last_seen`, falling back to batch `sent_at`),
+   start time (`first_seen`, falling back to receive time), `scope == Internet`,
+   and an additive upload/download contribution. Application attribution maps
+   to a stable slice id plus the same `known_dimension` unknown flag.
+4. **Device identity**: the feed asks the backend, once per committed batch
+   while enabled, which 6-byte MACs are registered on the gateway. Registered
+   MACs use the same FNV-1a value stored in `devices.id`; every other flow stays
+   `DeviceId::UNIDENTIFIED` exactly like the Local projection. Gateway identity
+   is a stable non-zero hash of the gateway name so two gateways never merge.
+5. **Read endpoints**: `/internal/clients/{id}/behaviors` and
+   `/internal/insights/behaviors` resolve identity, display name and primary
+   address through bounded `devices` / `device_addresses` queries (2 s timeout,
+   row cap, `QueryLane::Interactive`). They never call
+   `Storage::connection()`, return `404` for an unknown client and `400` for an
+   unknown query parameter, and keep the same `schema_version: 1`, `#44`-aligned
+   coverage, sorting and caps as Local. Backend errors degrade to
+   `storage_error` without a panic.
+6. **Offline replay stays Local-only**: `FrozenBehaviorReader` and the
+   `cpart` audit path are not exposed on ClickHouse. ClickHouse only supports
+   the live 10-minute window; historical/offline replay remains a Local-store
+   capability and is documented as such.
+7. **Verification**: a mock-server parity test drives both backends from one
+   fixture (multi-peer, sustained upload/download, internal scope, unidentified
+   device, cross-gateway, late revision) and compares canonical `items`,
+   coverage, scheduler counters, `404`/`400`, and disabled zero-query behavior.
+   `crates/collector/src/tests/clickhouse_compat.rs::clickhouse_live_behavior_parity`
+   (`#[ignore]`) runs the same end-to-end path against a disposable ClickHouse
+   server for Night 3. Local↔ClickHouse numeric `gateway_id`/`device_id` remain
+   backend-local; group identity and every rule/coverage field are identical.
 
 ## Reasons for declining alternatives
 
@@ -354,11 +403,11 @@ hot, matching the pre-cooling 12,000/6,000. The first clean loss marker had
 `history_unconfirmed` even though the byte totals match. Seed the marker
 before the first event when testing complete coverage.
 
-Still needed are Phase 2 Option B Collector worker & sliding-window state
-machine (`TB-21`/`TB-22`), isolated 2 vCPU / 1 GiB Linux A/B load tests
-(`TB-41`), API and Client Behaviors UI (`TB-31`/`TB-32`), independent cross-model
-review, authorized sanitized real-sample validation where available, and the
-separate Phase 5 ClickHouse parity study (`TB-43`).
+Still needed are the isolated 2 vCPU / 1 GiB Linux A/B load tests (`TB-41`),
+authorized sanitized real-sample validation where available, independent
+cross-model review, and the Night 3 disposable-container run of the ignored
+live ClickHouse parity test before any claim that ClickHouse parity is
+verified on a real server.
 
 ## Source paths and revision
 

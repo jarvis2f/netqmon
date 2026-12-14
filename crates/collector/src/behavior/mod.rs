@@ -1,5 +1,9 @@
-//! Local-only shadow analysis. Only the producer knows about `StoreQueries`.
-//! `CollectorInner` serializes writers, so the single FIFO preserves commit order.
+//! Bounded shadow analysis fed from committed ingest writes.
+//!
+//! On Local the single writer serializes commits, so the FIFO preserves commit
+//! order. On `ClickHouse` the same runtime is fed from the batch only after the
+//! `ClickHouse` write succeeds. Only the producer knows about the storage
+//! backend; the worker never scans it.
 //!
 //! Set `NETQMON_TRAFFIC_BEHAVIOR_ENABLED=true` to opt in. Other settings
 //! under the same prefix are `TICK_INTERVAL_SECONDS`, `TICK_DEADLINE_MS`,
@@ -24,9 +28,9 @@ use netqmon_storage::engine::{BehaviorChange, TrafficEngine};
 use tokio::sync::mpsc;
 
 use crate::query_api::store::StoreQueries;
-use crate::{StorageBackendMode, unix_time_ms};
+use crate::unix_time_ms;
 pub(crate) use cache::BehaviorCacheHandle;
-use cancel::CancellationToken;
+pub(crate) use cancel::CancellationToken;
 use metrics::Loss;
 use scheduler::Scheduler;
 
@@ -111,19 +115,19 @@ fn now_ms() -> i64 {
     i64::try_from(unix_time_ms()).unwrap_or(i64::MAX)
 }
 
-struct Batch {
+pub(crate) struct Batch {
     gateway: Arc<str>,
     events: Vec<BehaviorChange>,
 }
 
-pub(super) struct Handoff {
+pub(crate) struct Handoff {
     sender: mpsc::Sender<Batch>,
     limit: usize,
     loss: Arc<Loss>,
 }
 
 impl Handoff {
-    fn channel(config: &BehaviorConfig) -> (Self, mpsc::Receiver<Batch>) {
+    pub(crate) fn channel(config: &BehaviorConfig) -> (Self, mpsc::Receiver<Batch>) {
         let (sender, receiver) = mpsc::channel(QUEUE_DEPTH);
         (
             Self {
@@ -133,6 +137,28 @@ impl Handoff {
             },
             receiver,
         )
+    }
+
+    pub(super) fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Records a committed batch whose contribution feed could not be
+    /// reconstructed. Consumers invalidate the covered minutes instead of
+    /// treating the gap as an observed miss.
+    pub(super) fn record_loss(&self, count: u64, through_ms: i64) {
+        self.loss.record(count, through_ms);
+    }
+
+    /// Hands off a contribution batch reconstructed from a committed telemetry
+    /// write on another backend (for example `ClickHouse`). The event identity
+    /// and scope rules are the same ones the Local journal tap applies.
+    pub(super) fn send_clickhouse(
+        &self,
+        gateway: &str,
+        changes: netqmon_storage::engine::BehaviorChanges,
+    ) {
+        self.send(gateway, changes, true);
     }
 
     fn send(
@@ -192,12 +218,8 @@ pub(super) struct Worker {
 }
 
 pub(super) fn start(
-    backend: StorageBackendMode,
     mut config: BehaviorConfig,
 ) -> (BehaviorCacheHandle, Option<(Handoff, Worker)>) {
-    if backend != StorageBackendMode::Local {
-        return (BehaviorCacheHandle::unsupported(), None);
-    }
     if !config.enabled {
         return (BehaviorCacheHandle::default(), None);
     }

@@ -78,42 +78,25 @@ fn change(id: u64, minute_ms: i64) -> BehaviorChange {
     }
 }
 
-#[test]
-fn default_off_and_clickhouse_do_not_even_need_a_runtime() {
+#[tokio::test]
+async fn default_off_spawns_no_runtime_and_enabled_clickhouse_reuses_the_local_worker() {
     let config = BehaviorConfig::default();
     assert!(!config.enabled);
     assert_eq!(config.rule_config.rule_version, "tb-v1");
-    for (backend, enabled, expected) in [
-        (
-            StorageBackendMode::Local,
-            false,
-            AvailabilityState::Disabled,
-        ),
-        (
-            StorageBackendMode::ClickHouse,
-            true,
-            AvailabilityState::UnsupportedBackend,
-        ),
-        (
-            StorageBackendMode::ClickHouse,
-            false,
-            AvailabilityState::UnsupportedBackend,
-        ),
-    ] {
-        let (cache, runtime) = start(
-            backend,
-            BehaviorConfig {
-                enabled,
-                ..config.clone()
-            },
-        );
-        assert!(runtime.is_none());
-        assert_eq!(
-            cache
-                .snapshot_for_client(None, DeviceId(1))
-                .availability_state,
-            expected
-        );
+    for enabled in [false, true] {
+        let (cache, runtime) = start(BehaviorConfig {
+            enabled,
+            ..config.clone()
+        });
+        let snapshot = cache.snapshot_for_client(None, DeviceId(1));
+        if enabled {
+            let (_handoff, worker) = runtime.expect("enabled behavior must start a worker");
+            assert_eq!(snapshot.availability_state, AvailabilityState::NotReady);
+            worker.cancel.cancel();
+        } else {
+            assert!(runtime.is_none());
+            assert_eq!(snapshot.availability_state, AvailabilityState::Disabled);
+        }
     }
 }
 
@@ -623,13 +606,10 @@ async fn cancellation_deadline_and_changed_generation_publish_nothing() {
     stale.tick(TO, 0, &sink).await;
     assert_eq!(stale.metrics.ticks_cancelled, 1);
     assert!(sink.0.lock().unwrap().is_empty());
-    let (_producer, idle) = start(
-        StorageBackendMode::Local,
-        BehaviorConfig {
-            enabled: true,
-            ..BehaviorConfig::default()
-        },
-    )
+    let (_producer, idle) = start(BehaviorConfig {
+        enabled: true,
+        ..BehaviorConfig::default()
+    })
     .1
     .unwrap();
     tokio::task::yield_now().await;
@@ -709,4 +689,5 @@ async fn failed_outer_commit_and_metadata_retry_cannot_leak_or_replay_a_delta() 
     assert_eq!(worker.metrics.handoff_dropped_events, 1);
 }
 
+mod clickhouse_parity;
 mod lifecycle;

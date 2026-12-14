@@ -67,7 +67,7 @@ mod session_query;
 mod summaries;
 mod types;
 
-pub use behavior::{BehaviorChange, BehaviorChanges, InternetSlice};
+pub use behavior::{BehaviorChange, BehaviorChanges, InternetSlice, clickhouse_behavior_changes};
 pub use client_scan::ClientAssociationRecord;
 use projection::*;
 use session::*;

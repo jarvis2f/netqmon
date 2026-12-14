@@ -63,6 +63,7 @@ use netqmon_protocol::v1::{
 use netqmon_protocol::{
     ContentEncoding, DecodeError, PROTOCOL_VERSION, decode_telemetry_batch, validate_batch_metadata,
 };
+use netqmon_storage::engine::GatewayId;
 use netqmon_storage::{
     ClickHouseConfig, ClickHouseStorage, DEFAULT_DATABASE_PATH, FlowAttribution,
     PersistDisposition, RecentDomainLookup, SqliteStorage, Storage, StorageError,
@@ -373,8 +374,7 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
 
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let (cache, runtime) =
-        behavior::start(config.storage_backend, behavior::BehaviorConfig::from_env());
+    let (cache, runtime) = behavior::start(behavior::BehaviorConfig::from_env());
     state.behavior_cache = cache;
     let behavior = runtime.map(|(handoff, worker)| {
         state.lock().behavior = Some(handoff);
@@ -902,7 +902,6 @@ impl CollectorState {
             gateway_id: record.id,
             agent_token_hash: record.agent_token_hash,
         });
-        let is_clickhouse = storage.clickhouse_storage().is_some();
         let query_storage = storage
             .query_reader()?
             .map(|reader| Arc::new(Mutex::new(reader)));
@@ -974,11 +973,7 @@ impl CollectorState {
             retention_lock: Arc::new(tokio::sync::Mutex::new(())),
             query_storage,
             traffic_queries: None,
-            behavior_cache: if is_clickhouse {
-                behavior::BehaviorCacheHandle::unsupported()
-            } else {
-                behavior::BehaviorCacheHandle::default()
-            },
+            behavior_cache: behavior::BehaviorCacheHandle::default(),
             query_classifier,
             query_geo,
             last_compaction_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1855,17 +1850,73 @@ impl CollectorInner {
                 },
             )?
         } else {
-            self.storage.persist_classified_batch(
+            let clickhouse_backend = self.storage.clickhouse_storage().is_some();
+            let disposition = self.storage.persist_classified_batch(
                 batch,
                 attributions,
                 device_identities,
                 received_at,
-            )?
+            )?;
+            // Live behavior on ClickHouse consumes only committed batches. The
+            // producer never scans ClickHouse; a failed reconstruction marks the
+            // covered minutes degraded instead of inventing a complete window.
+            if clickhouse_backend && disposition == PersistDisposition::Accepted {
+                self.forward_clickhouse_behavior(batch, attributions, received_at);
+            }
+            disposition
         };
         if disposition == PersistDisposition::Accepted {
             self.record_public_address(batch, received_at);
         }
         Ok(disposition)
+    }
+
+    /// Forwards a committed `ClickHouse` batch into the bounded behavior window.
+    ///
+    /// Runs after the write returns `Accepted`, so an uncommitted or duplicate
+    /// batch never contributes. The known-device lookup is bounded and only
+    /// issued while the feature is enabled; a failure records handoff loss
+    /// rather than publishing a partial feed as complete.
+    fn forward_clickhouse_behavior(
+        &self,
+        batch: &TelemetryBatch,
+        attributions: &[FlowAttribution],
+        received_at: u64,
+    ) {
+        let Some(handoff) = self.behavior.as_ref() else {
+            return;
+        };
+        let Some(clickhouse) = self.storage.clickhouse_storage() else {
+            return;
+        };
+        let macs = batch
+            .flows
+            .iter()
+            .map(|flow| flow.client_mac.clone())
+            .collect::<Vec<_>>();
+        let changes = match clickhouse.behavior_known_device_macs(&batch.gateway_id, &macs) {
+            Ok(known) => netqmon_storage::engine::clickhouse_behavior_changes(
+                GatewayId(netqmon_storage::clickhouse::behavior_gateway_id(
+                    &batch.gateway_id,
+                )),
+                &batch.flows,
+                attributions,
+                batch.sent_at,
+                received_at,
+                handoff.limit(),
+                |mac| known.contains(mac),
+            ),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    gateway_id = %batch.gateway_id,
+                    "could not resolve committed devices for behavior analysis"
+                );
+                handoff.record_loss(1, i64::try_from(batch.sent_at).unwrap_or(i64::MAX));
+                return;
+            }
+        };
+        handoff.send_clickhouse(&batch.gateway_id, changes);
     }
 
     /// Records a normalized address change without failing telemetry: the

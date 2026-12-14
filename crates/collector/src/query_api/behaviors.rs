@@ -269,6 +269,39 @@ pub(super) async fn client_behaviors(
         return success(ClientBehaviorsData::unsupported_backend(), None, None);
     }
 
+    let is_clickhouse = {
+        let inner = state.query();
+        inner.storage.clickhouse_storage().is_some()
+    };
+    if is_clickhouse {
+        // Never call `sqlite_connection()` on this backend. Disabled means no
+        // identity read and no behavior read at all.
+        if state.behavior_cache.is_disabled() {
+            return success(ClientBehaviorsData::disabled(), None, None);
+        }
+        let client = {
+            let query = state.query();
+            let Some(clickhouse) = query.storage.clickhouse_storage() else {
+                return success(ClientBehaviorsData::unsupported_backend(), None, None);
+            };
+            match clickhouse.behavior_clients(&[id]) {
+                Ok(clients) => clients.into_iter().next(),
+                Err(error) => return storage_error(error),
+            }
+        };
+        let Some(client) = client else {
+            return api_error(StatusCode::NOT_FOUND, "not_found", "client was not found");
+        };
+        let gateway_id = GatewayId(netqmon_storage::clickhouse::behavior_gateway_id(
+            &client.gateway_id,
+        ));
+        let device_id = DeviceId(netqmon_storage::clickhouse::behavior_device_id(&client.mac));
+        let snapshot = state
+            .behavior_cache
+            .snapshot_for_client(Some(gateway_id), device_id);
+        return success(ClientBehaviorsData::from_snapshot(snapshot), None, None);
+    }
+
     let (gateway_id, mac) = {
         let inner = state.query();
         if inner.storage.clickhouse_storage().is_some() {
@@ -472,6 +505,7 @@ fn resolve_sqlite_summary_clients(
     Ok(resolved)
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) async fn insights_behaviors(
     State(state): State<CollectorState>,
     query: Result<Query<InsightsBehaviorsQuery>, QueryRejection>,
@@ -489,21 +523,23 @@ pub(super) async fn insights_behaviors(
         );
     }
 
-    {
+    if state.behavior_cache.is_disabled() {
+        return success(InsightsBehaviorsSummaryData::disabled(), None, None);
+    }
+
+    let is_clickhouse = {
         let inner = state.query();
-        if inner.storage.clickhouse_storage().is_some()
-            || inner.storage.sqlite_connection().is_none()
-        {
+        inner.storage.clickhouse_storage().is_some()
+    };
+    if !is_clickhouse {
+        let inner = state.query();
+        if inner.storage.sqlite_connection().is_none() {
             return success(
                 InsightsBehaviorsSummaryData::unsupported_backend(),
                 None,
                 None,
             );
         }
-    }
-
-    if state.behavior_cache.is_disabled() {
-        return success(InsightsBehaviorsSummaryData::disabled(), None, None);
     }
 
     let mut snapshot = state.behavior_cache.snapshot_summary_candidates();
@@ -515,27 +551,64 @@ pub(super) async fn insights_behaviors(
         );
     }
 
-    let Some(traffic_queries) = &state.traffic_queries else {
-        return storage_error(TRAFFIC_BACKEND_UNAVAILABLE);
-    };
-
     let unique_devices: BTreeSet<(GatewayId, DeviceId)> =
         snapshot.items.iter().map(item_device).collect();
 
-    let engine_identities = match lock_for_query(traffic_queries) {
-        Ok(queries) => resolve_engine_summary_identities(&queries, &unique_devices),
-        Err(error) => return store::respond(Err(error.into())),
-    };
-
-    let sqlite_clients = {
+    let resolved_clients = if is_clickhouse {
+        // Resolve identity strictly through committed ClickHouse rows. A known
+        // device id that is not in `unique_devices` (another gateway, or an
+        // unidentified feed entry) is skipped instead of guessed.
+        let device_ids = unique_devices
+            .iter()
+            .map(|(_, device)| i64::try_from(device.0).unwrap_or(i64::MAX))
+            .collect::<Vec<_>>();
+        let clients = {
+            let query = state.query();
+            let Some(clickhouse) = query.storage.clickhouse_storage() else {
+                return success(
+                    InsightsBehaviorsSummaryData::unsupported_backend(),
+                    None,
+                    None,
+                );
+            };
+            match clickhouse.behavior_clients(&device_ids) {
+                Ok(clients) => clients,
+                Err(error) => return storage_error(error),
+            }
+        };
+        clients
+            .into_iter()
+            .filter_map(|client| {
+                let key = (
+                    GatewayId(netqmon_storage::clickhouse::behavior_gateway_id(
+                        &client.gateway_id,
+                    )),
+                    DeviceId(netqmon_storage::clickhouse::behavior_device_id(&client.mac)),
+                );
+                if !unique_devices.contains(&key) {
+                    return None;
+                }
+                let mac = (!client.mac.is_empty()).then(|| format_mac(&client.mac));
+                Some((
+                    key,
+                    BehaviorSummaryClient {
+                        id: client.id,
+                        name: client.name,
+                        mac,
+                        ip: client.ip,
+                    },
+                ))
+            })
+            .collect::<HashMap<_, _>>()
+    } else {
+        let Some(traffic_queries) = &state.traffic_queries else {
+            return storage_error(TRAFFIC_BACKEND_UNAVAILABLE);
+        };
+        let engine_identities = match lock_for_query(traffic_queries) {
+            Ok(queries) => resolve_engine_summary_identities(&queries, &unique_devices),
+            Err(error) => return store::respond(Err(error.into())),
+        };
         let inner = state.query();
-        if inner.storage.clickhouse_storage().is_some() {
-            return success(
-                InsightsBehaviorsSummaryData::unsupported_backend(),
-                None,
-                None,
-            );
-        }
         let Some(connection) = inner.storage.sqlite_connection() else {
             return success(
                 InsightsBehaviorsSummaryData::unsupported_backend(),
@@ -554,7 +627,7 @@ pub(super) async fn insights_behaviors(
     let mut truncated = false;
     for item in std::mem::take(&mut snapshot.items) {
         let device_key = item_device(&item);
-        let Some(mut client) = sqlite_clients.get(&device_key).cloned() else {
+        let Some(mut client) = resolved_clients.get(&device_key).cloned() else {
             continue;
         };
         if client.ip.is_none()
@@ -611,7 +684,7 @@ mod tests {
         CanonicalIp, DeviceGroupKey, PortGroupKey,
     };
     use netqmon_storage::engine::{DeviceId, DictionaryKind, GatewayId};
-    use netqmon_storage::{ClickHouseConfig, ClickHouseStorage, Storage};
+    use netqmon_storage::{ClickHouseConfig, ClickHouseStorage, Storage, to_hex};
     use serde_json::{Value, json};
     use tempfile::tempdir;
     use tower::ServiceExt;
@@ -633,6 +706,29 @@ mod tests {
     const MINUTE: i64 = 60_000;
     const BASE_FROM: i64 = 864_000_000;
     const BASE_TO: i64 = BASE_FROM + 10 * MINUTE;
+    const CH_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x21];
+
+    fn ch_device_id() -> i64 {
+        i64::try_from(netqmon_storage::clickhouse::behavior_device_id(&CH_MAC)).unwrap()
+    }
+
+    fn ch_gateway_id() -> GatewayId {
+        GatewayId(netqmon_storage::clickhouse::behavior_gateway_id("gw-alpha"))
+    }
+
+    fn requested_ids(sql: &str) -> Vec<i64> {
+        let Some(start) = sql.find("id IN (") else {
+            return Vec::new();
+        };
+        let rest = &sql[start + "id IN (".len()..];
+        let Some(end) = rest.find(')') else {
+            return Vec::new();
+        };
+        rest[..end]
+            .split(',')
+            .filter_map(|value| value.trim().parse().ok())
+            .collect()
+    }
 
     async fn send(
         app: &Router,
@@ -944,13 +1040,40 @@ mod tests {
         }
         let mut body = vec![0; content_length];
         reader.read_exact(&mut body)?;
-        let response = br#"{"data":[]}"#;
+        let sql = String::from_utf8_lossy(&body);
+        let normalized = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        let response = if normalized
+            .contains("SELECT id, gateway_id, mac, hostname, display_name FROM devices FINAL")
+        {
+            if requested_ids(&normalized).contains(&ch_device_id()) {
+                let id = ch_device_id();
+                format!(
+                    r#"{{"data":[{{"id":{id},"gateway_id":"gw-alpha","mac":"{}","hostname":"client-a","display_name":null}}]}}"#,
+                    to_hex(&CH_MAC)
+                )
+                .into_bytes()
+            } else {
+                br#"{"data":[]}"#.to_vec()
+            }
+        } else if normalized.contains("SELECT device_id, ip FROM device_addresses FINAL") {
+            if requested_ids(&normalized).contains(&ch_device_id()) {
+                format!(
+                    r#"{{"data":[{{"device_id":{},"ip":"c000020a"}}]}}"#,
+                    ch_device_id()
+                )
+                .into_bytes()
+            } else {
+                br#"{"data":[]}"#.to_vec()
+            }
+        } else {
+            br#"{"data":[]}"#.to_vec()
+        };
         write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             response.len()
         )?;
-        stream.write_all(response)
+        stream.write_all(&response)
     }
 
     #[tokio::test]
@@ -1043,10 +1166,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clickhouse_backend_returns_unsupported_backend_without_panic_or_queries() {
+    #[allow(clippy::too_many_lines)]
+    async fn clickhouse_backend_keeps_disabled_and_enabled_contracts_without_sqlite() {
         let (config, query_count, stop, handle) = mock_clickhouse();
         let clickhouse = ClickHouseStorage::open(config).expect("mock clickhouse should open");
-        let state = CollectorState::with_geo_provider(
+        let mut state = CollectorState::with_geo_provider(
             TEST_ENROLLMENT_TOKEN,
             Storage::clickhouse(clickhouse),
             ClassifierHandle::test_default(),
@@ -1059,10 +1183,10 @@ mod tests {
         )
         .unwrap();
 
+        // Disabled is the default: validation still runs, but no backend query
+        // and no SQLite access happens.
         let queries_before = query_count.load(Ordering::SeqCst);
         let app = internal_router(state.clone());
-
-        // Still validates query params & client id first (400)
         let (bad_query_status, bad_query_body, _) = send(
             &app,
             Method::GET,
@@ -1072,7 +1196,6 @@ mod tests {
         .await;
         assert_eq!(bad_query_status, StatusCode::BAD_REQUEST);
         assert_eq!(bad_query_body["error"]["code"], "invalid_query");
-
         let (bad_id_status, bad_id_body, _) = send(
             &app,
             Method::GET,
@@ -1083,37 +1206,27 @@ mod tests {
         assert_eq!(bad_id_status, StatusCode::BAD_REQUEST);
         assert_eq!(bad_id_body["error"]["code"], "invalid_client_id");
 
-        // Normal ClickHouse path: 200 OK with unsupported_backend, ZERO panic, ZERO queries
         let (status, body, _) =
             send(&app, Method::GET, "/internal/clients/1/behaviors", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["schema_version"], 1);
         assert_eq!(body["data"]["contract"], "client-behaviors-v1");
-        assert_eq!(body["data"]["availability_state"], "unsupported_backend");
+        assert_eq!(body["data"]["availability_state"], "disabled");
         assert_eq!(body["data"]["scope"], "internet");
         assert_eq!(body["data"]["window"], Value::Null);
-        assert_eq!(body["data"]["computed_at_ms"], Value::Null);
-        assert_eq!(body["data"]["truncated"], false);
         assert_eq!(body["data"]["items"], json!([]));
-        assert_eq!(body["data"]["coverage"]["basis"], "contribution_minute");
-        assert_eq!(body["data"]["coverage"]["requested"], Value::Null);
-        assert_eq!(body["data"]["coverage"]["effective"], Value::Null);
         assert_eq!(body["data"]["coverage"]["completeness"], "unavailable");
-        assert_eq!(body["data"]["coverage"]["complete"], false);
-        assert_eq!(
-            body["data"]["coverage"]["reason_codes"],
-            json!(["unsupported_backend"])
-        );
+        assert_eq!(body["data"]["coverage"]["reason_codes"], json!([]));
         assert_eq!(
             query_count.load(Ordering::SeqCst),
             queries_before,
-            "ClickHouse backend must perform zero SQL queries for behaviors"
+            "disabled ClickHouse behaviors must issue zero backend queries"
         );
 
-        // Defense-in-depth: even if behavior_cache were not pre-marked unsupported,
-        // branching on storage backend before SQLite still returns unsupported_backend without panic.
-        let mut overridden = state;
-        overridden.behavior_cache = crate::behavior::BehaviorCacheHandle::default();
+        // Defense-in-depth: if a handle is still marked unsupported the route
+        // must answer without panic and without touching SQLite.
+        let mut overridden = state.clone();
+        overridden.behavior_cache = crate::behavior::BehaviorCacheHandle::unsupported();
         let overridden_app = internal_router(overridden);
         let (guard_status, guard_body, _) = send(
             &overridden_app,
@@ -1131,6 +1244,73 @@ mod tests {
             guard_body["data"]["coverage"]["reason_codes"],
             json!(["unsupported_backend"])
         );
+        assert_eq!(query_count.load(Ordering::SeqCst), queries_before);
+
+        // Enabled: identity resolves through ClickHouse rows. Publish two
+        // complete windows so the device behavior is active.
+        let behavior_config = BehaviorConfig {
+            enabled: true,
+            ..BehaviorConfig::default()
+        };
+        let cache = BehaviorCache::new(&behavior_config);
+        let gateway = ch_gateway_id();
+        let device = DeviceId(u64::try_from(ch_device_id()).unwrap());
+        for step in [0_i64, 1] {
+            let window =
+                BehaviorWindow::new(BASE_FROM + step * MINUTE, BASE_TO + step * MINUTE).unwrap();
+            let mut records = vec![device_record(
+                window,
+                gateway,
+                device,
+                BehaviorRuleId::SustainedUpload,
+                95_000_000,
+            )];
+            records.sort_by_key(|record| record.group);
+            publish_tick(
+                &cache,
+                WindowEvaluation {
+                    output: BehaviorEvaluationOutput {
+                        window,
+                        coverage: complete_coverage(window),
+                        records,
+                        rows_examined: 10,
+                        groups_tracked: 1,
+                        peer_entries_tracked: 0,
+                        estimated_memory_bytes: 1_024,
+                    },
+                    evaluated: vec![(gateway, device)],
+                    skipped: Vec::new(),
+                },
+            );
+        }
+        state.behavior_cache = cache.handle();
+        let app = internal_router(state);
+        let uri = format!("/internal/clients/{}/behaviors", ch_device_id());
+        let (status, body, _) = send(&app, Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["availability_state"], "ready");
+        assert_eq!(body["data"]["coverage"]["completeness"], "complete");
+        let items = body["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["behavior_id"], "sustained_upload");
+        assert_eq!(items[0]["state"], "active");
+        assert_eq!(items[0]["group"]["gateway_id"], json!(ch_gateway_id().0));
+        assert_eq!(
+            items[0]["group"]["device_id"],
+            json!(u64::try_from(ch_device_id()).unwrap())
+        );
+        assert!(query_count.load(Ordering::SeqCst) > queries_before);
+
+        // Unknown client id still returns 404 through the same storage path.
+        let (missing_status, missing_body, _) = send(
+            &app,
+            Method::GET,
+            "/internal/clients/987654/behaviors",
+            None,
+        )
+        .await;
+        assert_eq!(missing_status, StatusCode::NOT_FOUND);
+        assert_eq!(missing_body["error"]["code"], "not_found");
 
         stop.store(true, Ordering::Relaxed);
         handle.join().unwrap();
@@ -1867,10 +2047,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn insights_behaviors_clickhouse_returns_unsupported_backend_without_panic_or_queries() {
+    #[allow(clippy::too_many_lines)]
+    async fn insights_behaviors_clickhouse_disabled_and_enabled_resolution_without_sqlite() {
         let (config, query_count, stop, handle) = mock_clickhouse();
         let clickhouse = ClickHouseStorage::open(config).expect("mock clickhouse should open");
-        let state = CollectorState::with_geo_provider(
+        let mut state = CollectorState::with_geo_provider(
             TEST_ENROLLMENT_TOKEN,
             Storage::clickhouse(clickhouse),
             ClassifierHandle::test_default(),
@@ -1900,27 +2081,19 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["schema_version"], 1);
         assert_eq!(body["data"]["contract"], "insights-behaviors-summary-v1");
-        assert_eq!(body["data"]["availability_state"], "unsupported_backend");
+        assert_eq!(body["data"]["availability_state"], "disabled");
         assert_eq!(body["data"]["scope"], "internet");
         assert_eq!(body["data"]["window"], Value::Null);
-        assert_eq!(body["data"]["computed_at_ms"], Value::Null);
         assert_eq!(body["data"]["active_count"], 0);
         assert_eq!(body["data"]["truncated"], false);
         assert_eq!(body["data"]["items"], json!([]));
         assert_eq!(body["data"]["coverage"]["completeness"], "unavailable");
-        assert_eq!(
-            body["data"]["coverage"]["reason_codes"],
-            json!(["unsupported_backend"])
-        );
-        assert_eq!(
-            query_count.load(Ordering::SeqCst),
-            queries_before,
-            "ClickHouse backend must perform zero SQL queries for insights behaviors"
-        );
+        assert_eq!(body["data"]["coverage"]["reason_codes"], json!([]));
+        assert_eq!(query_count.load(Ordering::SeqCst), queries_before);
 
-        // Defense-in-depth guard even if behavior_cache were not pre-marked unsupported.
-        let mut overridden = state;
-        overridden.behavior_cache = crate::behavior::BehaviorCacheHandle::default();
+        // Defense-in-depth guard for a handle still marked unsupported.
+        let mut overridden = state.clone();
+        overridden.behavior_cache = crate::behavior::BehaviorCacheHandle::unsupported();
         let overridden_app = internal_router(overridden);
         let (guard_status, guard_body, _) = send(
             &overridden_app,
@@ -1939,6 +2112,57 @@ mod tests {
             json!(["unsupported_backend"])
         );
         assert_eq!(query_count.load(Ordering::SeqCst), queries_before);
+
+        // Enabled: summary candidates resolve through ClickHouse rows.
+        let behavior_config = BehaviorConfig {
+            enabled: true,
+            ..BehaviorConfig::default()
+        };
+        let cache = BehaviorCache::new(&behavior_config);
+        let gateway = ch_gateway_id();
+        let device = DeviceId(u64::try_from(ch_device_id()).unwrap());
+        for step in [0_i64, 1] {
+            let window =
+                BehaviorWindow::new(BASE_FROM + step * MINUTE, BASE_TO + step * MINUTE).unwrap();
+            let mut records = vec![device_record(
+                window,
+                gateway,
+                device,
+                BehaviorRuleId::SustainedUpload,
+                95_000_000,
+            )];
+            records.sort_by_key(|record| record.group);
+            publish_tick(
+                &cache,
+                WindowEvaluation {
+                    output: BehaviorEvaluationOutput {
+                        window,
+                        coverage: complete_coverage(window),
+                        records,
+                        rows_examined: 10,
+                        groups_tracked: 1,
+                        peer_entries_tracked: 0,
+                        estimated_memory_bytes: 1_024,
+                    },
+                    evaluated: vec![(gateway, device)],
+                    skipped: Vec::new(),
+                },
+            );
+        }
+        state.behavior_cache = cache.handle();
+        let app = internal_router(state);
+        let (status, body, _) = send(&app, Method::GET, "/internal/insights/behaviors", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["availability_state"], "ready");
+        assert_eq!(body["data"]["active_count"], 1);
+        assert_eq!(body["data"]["truncated"], false);
+        let items = body["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["behavior_id"], "sustained_upload");
+        assert_eq!(items[0]["client"]["id"], json!(ch_device_id()));
+        assert_eq!(items[0]["client"]["name"], "client-a");
+        assert_eq!(items[0]["client"]["mac"], "02:00:00:00:00:21");
+        assert_eq!(items[0]["client"]["ip"], "192.0.2.10");
 
         stop.store(true, Ordering::Relaxed);
         handle.join().unwrap();

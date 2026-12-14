@@ -357,7 +357,10 @@ impl Default for RetentionPolicy {
 
 /// ClickHouse storage and HTTP client.
 pub mod clickhouse;
-pub use clickhouse::{ClickHouseClient, ClickHouseConfig, ClickHouseStorage, from_hex, to_hex};
+pub use clickhouse::{
+    ClickHouseBehaviorClient, ClickHouseClient, ClickHouseConfig, ClickHouseStorage, from_hex,
+    to_hex,
+};
 
 /// Unified storage error covering SQLite, local traffic storage, and `ClickHouse` operations.
 #[derive(Debug)]

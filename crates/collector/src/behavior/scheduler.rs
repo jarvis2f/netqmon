@@ -46,7 +46,7 @@ pub(crate) trait BehaviorTickSink: Send + Sync + 'static {
     ) -> Result<(), Abort>;
 }
 
-pub(super) struct Scheduler {
+pub(crate) struct Scheduler {
     config: BehaviorConfig,
     pub window: Window,
     pub metrics: BehaviorMetricsSnapshot,
@@ -87,7 +87,7 @@ impl Guard<'_> {
 }
 
 impl Scheduler {
-    pub(super) fn new(
+    pub(crate) fn new(
         config: BehaviorConfig,
         now: i64,
         loss: Arc<Loss>,
@@ -134,7 +134,7 @@ impl Scheduler {
         }
     }
 
-    pub(super) async fn ingest(&mut self, batch: Batch, now: i64) {
+    pub(crate) async fn ingest(&mut self, batch: Batch, now: i64) {
         self.window.rotate(now);
         for (index, change) in batch.events.into_iter().enumerate() {
             if index % 256 == 0 {
@@ -147,7 +147,7 @@ impl Scheduler {
         }
     }
 
-    pub(super) async fn tick(&mut self, now: i64, generation: u64, sink: &impl BehaviorTickSink) {
+    pub(crate) async fn tick(&mut self, now: i64, generation: u64, sink: &impl BehaviorTickSink) {
         let start = Instant::now();
         self.metrics.ticks_total += 1;
         self.window.rotate(now);

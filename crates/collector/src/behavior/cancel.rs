@@ -12,7 +12,7 @@ struct Signal {
 }
 
 impl CancellationToken {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Arc::new(Signal {
             stopped: AtomicBool::new(false),
             wake: watch::channel(()).0,

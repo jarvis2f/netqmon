@@ -27,7 +27,7 @@ pub(crate) struct BehaviorMetricsSnapshot {
 
 /// Loss must be observable even when the channel itself has no room.
 #[derive(Default)]
-pub(super) struct Loss {
+pub(crate) struct Loss {
     pub batches: AtomicU64,
     pub events: AtomicU64,
     pub through_ms: AtomicI64,

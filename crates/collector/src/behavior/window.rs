@@ -105,7 +105,7 @@ impl Minute {
     }
 }
 
-pub(super) struct Window {
+pub(crate) struct Window {
     buckets: std::collections::VecDeque<Minute>,
     open_ms: i64,
     observed_since_ms: i64,
