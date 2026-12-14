@@ -8,6 +8,7 @@ import {
   FlowDirection,
   type FlowDirectionType,
 } from "@/components/network/flow-direction";
+import { knownClassifierValue } from "@/lib/application-identity";
 import {
   formatBytes,
   formatDuration,
@@ -80,6 +81,9 @@ export function FlowPanel({
     flow.application === "unknown"
       ? tStatus("unknown")
       : flow.application_name || formatIdentifier(flow.application);
+  const organizationLabel =
+    knownClassifierValue(flow.organization_name) ??
+    knownClassifierValue(flow.organization);
 
   const getResultLabel = () => {
     if (flow.application && flow.application !== "unknown") {
@@ -88,8 +92,8 @@ export function FlowPanel({
     if (flow.protocol_id && flow.protocol_id !== "unknown") {
       return t("protocolNamed", { protocol: flow.protocol_id });
     }
-    if (flow.organization && flow.organization !== "unknown") {
-      return t("organizationNamed", { org: flow.organization });
+    if (organizationLabel) {
+      return t("organizationNamed", { org: organizationLabel });
     }
     return tStatus("unknown");
   };
@@ -141,16 +145,16 @@ export function FlowPanel({
         />
         <PropertyRow
           label={t("organization")}
-          value={flow.organization || tStatus("unknown")}
+          value={organizationLabel ?? tStatus("unknown")}
         />
         <PropertyRow label={t("application")} value={applicationName} />
         <PropertyRow
           label={t("trafficClass")}
-          value={flow.category || tStatus("unknown")}
+          value={knownClassifierValue(flow.category) ?? tStatus("unknown")}
         />
         <PropertyRow
           label={t("trafficRole")}
-          value={flow.traffic_role || tStatus("unknown")}
+          value={knownClassifierValue(flow.traffic_role) ?? tStatus("unknown")}
         />
       </section>
       <section>

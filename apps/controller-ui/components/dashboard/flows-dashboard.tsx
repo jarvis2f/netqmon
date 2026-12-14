@@ -32,7 +32,11 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { SimpleTooltip } from "@/components/ui/tooltip";
 import { useTopologyLabels } from "@/hooks/use-topology-labels";
-import { protocolDisplayName } from "@/lib/application-identity";
+import {
+  flowClassificationSecondary,
+  knownClassifierValue,
+  protocolDisplayName,
+} from "@/lib/application-identity";
 import {
   formatBytes,
   formatDuration,
@@ -498,6 +502,9 @@ export function FlowsDashboard(props: Props) {
           : applicationId === "unknown"
             ? tStatus("unknown")
             : row.application_name || formatIdentifier(applicationId);
+        const categoryLabel =
+          knownClassifierValue(row.category) ?? tStatus("unknown");
+        const secondaryLabel = flowClassificationSecondary(row);
         return (
           <div className="flex min-w-0 items-center gap-2">
             {applicationId !== "unknown" ? (
@@ -517,8 +524,9 @@ export function FlowsDashboard(props: Props) {
             <div className="min-w-0">
               <div className="truncate font-medium">{name}</div>
               <div className="truncate text-[10px] text-foreground-muted">
-                {row.category || tStatus("unknown")} ·{" "}
-                {row.traffic_role || row.organization || tStatus("unknown")}
+                {secondaryLabel
+                  ? `${categoryLabel} · ${secondaryLabel}`
+                  : categoryLabel}
               </div>
             </div>
           </div>
