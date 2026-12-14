@@ -263,3 +263,34 @@ body:has(.auth-canvas) {
   background: rgba(15, 23, 42, 0.8);
   box-shadow: 0 0 16px rgba(56, 189, 248, 0.15);
 }
+
+.destinations-map-root .leaflet-container {
+  background: transparent;
+  font-family: inherit;
+}
+
+.destinations-map-tiles-light .leaflet-tile-pane {
+  filter: contrast(1.03) saturate(0.85);
+}
+
+.destinations-map-tiles-dark .leaflet-tile-pane {
+  filter: brightness(0.92) contrast(1.08);
+}
+
+.destinations-map-root .leaflet-control-attribution {
+  background: rgba(255, 255, 255, 0.72) !important;
+  color: #64748b !important;
+  font-size: 9px !important;
+  line-height: 1.4 !important;
+  padding: 1px 6px !important;
+  border-top-left-radius: 6px;
+}
+
+.destinations-map-root .leaflet-control-attribution a {
+  color: inherit !important;
+}
+
+.dark .destinations-map-root .leaflet-control-attribution {
+  background: rgba(11, 18, 32, 0.72) !important;
+  color: #94a3b8 !important;
+}

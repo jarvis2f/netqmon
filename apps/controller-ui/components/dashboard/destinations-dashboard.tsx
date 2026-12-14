@@ -96,6 +96,10 @@ export function DestinationsDashboard({
   const [geoSummary, setGeoSummary] = useState<GeoSummary | null>(null);
   const [geoLoading, setGeoLoading] = useState(true);
   const [geoError, setGeoError] = useState<string | null>(null);
+  const [focusedCountry, setFocusedCountry] = useState<{
+    code: string;
+    name: string;
+  } | null>(null);
 
   const selected =
     (initialView === "map" ? mapItems : items).find(
@@ -381,6 +385,18 @@ export function DestinationsDashboard({
                 items={topCountries}
                 loading={geoLoading}
                 emptyMessage={t("noCountryMatches")}
+                onItemClick={
+                  initialView === "map"
+                    ? (item) => {
+                        if (!item.id) return;
+                        setFocusedCountry((prev) =>
+                          prev?.code === item.id
+                            ? null
+                            : { code: item.id, name: item.name },
+                        );
+                      }
+                    : undefined
+                }
               />
               <RankList
                 compact
@@ -407,8 +423,8 @@ export function DestinationsDashboard({
             <Suspense
               fallback={
                 <div
-                  className="flex w-full items-center justify-center rounded-xl border border-border bg-[#07131f]"
-                  style={{ height: "560px", minHeight: "480px" }}
+                  className="flex w-full items-center justify-center rounded-xl border border-border bg-surface-subtle dark:bg-[#0b1220]"
+                  style={{ height: "580px", minHeight: "480px" }}
                 >
                   <Loader2 className="size-6 animate-spin text-primary" />
                 </div>
@@ -420,6 +436,9 @@ export function DestinationsDashboard({
                 loading={loading}
                 sourceGatewayName={gatewayName ?? undefined}
                 sourceCoordinates={gatewayCoordinates}
+                focusedCountryCode={focusedCountry?.code ?? null}
+                focusedCountryName={focusedCountry?.name ?? null}
+                onClearCountryFocus={() => setFocusedCountry(null)}
               />
             </Suspense>
           ) : (
