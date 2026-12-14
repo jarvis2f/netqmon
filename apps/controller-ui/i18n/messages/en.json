@@ -672,7 +672,7 @@
           "disabledTitle": "Behavior analysis is disabled",
           "disabledDesc": "Background 10-minute behavior evaluation is turned off in collector configuration.",
           "unsupportedTitle": "Behavior analysis is not supported on this storage backend",
-          "unsupportedDesc": "Contribution-minute behavior analysis is currently supported only on the local storage backend.",
+          "unsupportedDesc": "Contribution-minute behavior analysis is not available for the active storage backend configuration.",
           "notReadyTitle": "Waiting for 10 complete minutes of Internet observations after startup",
           "notReadyDesc": "Behavior evaluation starts once the collector has recorded a full 10-minute completed Internet window after startup."
         },

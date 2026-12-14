@@ -672,7 +672,7 @@
           "disabledTitle": "行为分析未启用",
           "disabledDesc": "采集器配置中当前关闭了后台 10 分钟行为评估功能。",
           "unsupportedTitle": "当前存储后端不支持行为分析",
-          "unsupportedDesc": "基于分钟贡献账本的行为分析目前仅支持本地存储后端。",
+          "unsupportedDesc": "当前存储后端配置暂不支持基于分钟贡献账本的行为分析。",
           "notReadyTitle": "正在等待启动后攒满 10 分钟完整 Internet 观测",
           "notReadyDesc": "采集器启动后需先累计满一个完整的 10 分钟 Internet 窗口，之后才会输出行为评估结果。"
         },

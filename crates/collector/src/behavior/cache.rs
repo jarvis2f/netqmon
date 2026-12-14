@@ -153,6 +153,7 @@ pub(crate) struct BehaviorCacheHandle {
 }
 
 impl BehaviorCacheHandle {
+    #[cfg(test)]
     pub(crate) fn unsupported() -> Self {
         Self {
             inactive: AvailabilityState::UnsupportedBackend,

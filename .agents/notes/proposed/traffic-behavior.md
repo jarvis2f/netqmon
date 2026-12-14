@@ -403,11 +403,7 @@ hot, matching the pre-cooling 12,000/6,000. The first clean loss marker had
 `history_unconfirmed` even though the byte totals match. Seed the marker
 before the first event when testing complete coverage.
 
-Still needed are the isolated 2 vCPU / 1 GiB Linux A/B load tests (`TB-41`),
-authorized sanitized real-sample validation where available, independent
-cross-model review, and the Night 3 disposable-container run of the ignored
-live ClickHouse parity test before any claim that ClickHouse parity is
-verified on a real server.
+Isolated 2 vCPU / 1 GiB / 0 swap Linux A/B benchmarks (`TB-41`), Local rollback/downgrade drills (`TB-42`), disposable ClickHouse `24.3.18.7` container live parity (`TB-43`), and independent cross-vendor reviews have been executed against synthetic fixtures. Still needed before any default-on change or external real-world accuracy claim are authorized sanitized real-sample validation (`>= 30` independent positive and `>= 50` negative scenarios), privileged Linux eBPF/TC runs (unchanged `crates/agent`), and an optional ClickHouse-enabled ingest A/B measurement for the post-commit `behavior_known_device_macs` lookup.
 
 ## Source paths and revision
 
