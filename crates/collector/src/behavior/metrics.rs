@@ -15,6 +15,7 @@ pub(crate) struct BehaviorMetricsSnapshot {
     pub handoff_dropped_batches: u64,
     pub handoff_dropped_events: u64,
     pub window_memory_bytes: u64,
+    pub window_memory_limit_bytes: u64,
     pub last_tick_duration_us: u64,
     pub store_lock_hold_us: u64,
     pub cold_rows_decoded: u64,

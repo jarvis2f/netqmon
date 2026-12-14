@@ -12,8 +12,10 @@ use netqmon_storage::behavior::{
 };
 use netqmon_storage::engine::{DeviceId, GatewayId};
 use serde::Serialize;
+use tokio::sync::mpsc;
 
 use super::BehaviorConfig;
+use super::history::{EpisodeMutation, diff_episode_mutations};
 use super::metrics::BehaviorMetricsSnapshot;
 use super::scheduler::{Abort, BehaviorTickEvaluation, BehaviorTickSink, WindowEvaluation};
 use super::state_machine::{BehaviorLifecycleState, History, Slot, SlotOutcome};
@@ -76,15 +78,17 @@ pub(crate) struct BehaviorItem {
     pub group: BehaviorGroupKey,
     pub outcome: SlotOutcome,
     pub features: Option<BehaviorFeatureSummary>,
+    pub last_hit_window: Option<BehaviorWindow>,
+    pub last_hit_features: Option<BehaviorFeatureSummary>,
     pub coverage: BehaviorCoverage,
 }
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
-struct Key {
-    device: Device,
-    behavior_id: BehaviorRuleId,
-    stable_group_id: String,
-    rule_version: String,
+pub(super) struct Key {
+    pub(super) device: Device,
+    pub(super) behavior_id: BehaviorRuleId,
+    pub(super) stable_group_id: String,
+    pub(super) rule_version: String,
 }
 
 impl Key {
@@ -125,6 +129,8 @@ impl Key {
             group: slot.group,
             outcome: slot.outcome.clone(),
             features: slot.measured.then_some(slot.features),
+            last_hit_window: fold.last_hit_window,
+            last_hit_features: fold.last_hit_features,
             coverage: (*slot.coverage).clone(),
         }
     }
@@ -143,13 +149,25 @@ struct State {
     version: String,
     ready: bool,
     latest: Option<Arc<Latest>>,
+    metrics: Option<BehaviorMetricsSnapshot>,
     entries: BTreeMap<Key, History>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct BehaviorCacheHandle {
     inactive: AvailabilityState,
+    history_retention_days: u32,
     shared: Option<Arc<RwLock<State>>>,
+}
+
+impl Default for BehaviorCacheHandle {
+    fn default() -> Self {
+        Self {
+            inactive: AvailabilityState::default(),
+            history_retention_days: super::DEFAULT_HISTORY_RETENTION_DAYS,
+            shared: None,
+        }
+    }
 }
 
 impl BehaviorCacheHandle {
@@ -157,8 +175,13 @@ impl BehaviorCacheHandle {
     pub(crate) fn unsupported() -> Self {
         Self {
             inactive: AvailabilityState::UnsupportedBackend,
+            history_retention_days: super::DEFAULT_HISTORY_RETENTION_DAYS,
             shared: None,
         }
+    }
+
+    pub(crate) fn history_retention_days(&self) -> u32 {
+        self.history_retention_days
     }
 
     pub(crate) fn is_unsupported_backend(&self) -> bool {
@@ -167,6 +190,15 @@ impl BehaviorCacheHandle {
 
     pub(crate) fn is_disabled(&self) -> bool {
         self.shared.is_none() && self.inactive == AvailabilityState::Disabled
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn metrics_snapshot(&self) -> Option<BehaviorMetricsSnapshot> {
+        self.shared
+            .as_ref()?
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .metrics
     }
 
     /// Snapshot for a client that exists in SQLite control-plane metadata but
@@ -360,15 +392,33 @@ pub(crate) struct BehaviorCache {
     limit: usize,
     tolerance: i64,
     ttl: i64,
+    history_retention_days: u32,
+    history_tx: Option<mpsc::Sender<Vec<EpisodeMutation>>>,
 }
 
 impl BehaviorCache {
     pub fn new(config: &BehaviorConfig) -> Self {
+        Self::new_inner(config, None)
+    }
+
+    pub(crate) fn with_history_channel(
+        config: &BehaviorConfig,
+        history_tx: mpsc::Sender<Vec<EpisodeMutation>>,
+    ) -> Self {
+        Self::new_inner(config, Some(history_tx))
+    }
+
+    fn new_inner(
+        config: &BehaviorConfig,
+        history_tx: Option<mpsc::Sender<Vec<EpisodeMutation>>>,
+    ) -> Self {
         let cache = Self {
             shared: Arc::default(),
             limit: config.cache_limit(),
             tolerance: config.stale_tolerance_ms,
             ttl: config.cache_ttl_ms,
+            history_retention_days: config.history_retention_days.clamp(1, 365),
+            history_tx,
         };
         cache.switch_rule_version(config.rule_config.rule_version.clone());
         cache
@@ -377,6 +427,7 @@ impl BehaviorCache {
     pub fn handle(&self) -> BehaviorCacheHandle {
         BehaviorCacheHandle {
             inactive: AvailabilityState::NotReady,
+            history_retention_days: self.history_retention_days,
             shared: Some(self.shared.clone()),
         }
     }
@@ -393,6 +444,7 @@ impl BehaviorCache {
         };
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply_window(
         &self,
         state: &mut State,
@@ -448,6 +500,7 @@ impl BehaviorCache {
                     measured: record.is_some(),
                 },
                 self.tolerance,
+                key.behavior_id,
             );
             metrics.late_refolds += u64::from(late && changed);
         }
@@ -507,6 +560,7 @@ impl BehaviorCache {
                     coverage: coverage.clone(),
                 },
                 self.tolerance,
+                key.behavior_id,
             );
             entries.insert(key, history);
             metrics.late_refolds += u64::from(late);
@@ -587,6 +641,7 @@ impl BehaviorTickSink for BehaviorCache {
         }
         self.apply_window(&mut next, &mut tick.current, false, &mut staged);
         staged.cached_entries = next.entries.len();
+        next.metrics = Some(staged);
         let coverage = tick.current.output.coverage;
         next.ready |= is_coverage_complete_for_window(window, &coverage);
         next.latest = Some(Arc::new(Latest {
@@ -596,15 +651,29 @@ impl BehaviorTickSink for BehaviorCache {
             skipped: tick.current.skipped,
         }));
 
-        let mut state = self
-            .shared
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.generation != tick.generation {
-            return Err(Abort::Cancelled);
+        let mutations = {
+            let mut state = self
+                .shared
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.generation != tick.generation {
+                return Err(Abort::Cancelled);
+            }
+            check()?;
+            let mutations = self
+                .history_tx
+                .as_ref()
+                .map(|_| diff_episode_mutations(&state.entries, &next.entries, tick.computed_at_ms))
+                .unwrap_or_default();
+            std::mem::swap(&mut *state, &mut next);
+            mutations
+        };
+        if !mutations.is_empty()
+            && let Some(tx) = &self.history_tx
+            && tx.try_send(mutations).is_err()
+        {
+            tracing::warn!("behavior history persistence queue full; dropping episode update");
         }
-        check()?;
-        std::mem::swap(&mut *state, &mut next);
         *metrics = staged;
         Ok(())
     }

@@ -78,6 +78,10 @@ pub(crate) fn router() -> Router<CollectorState> {
             get(behaviors::client_behaviors),
         )
         .route(
+            "/internal/clients/{id}/behavior-history",
+            get(behaviors::client_behavior_history),
+        )
+        .route(
             "/internal/clients/{id}/associations/v2",
             get(client_associations_v2),
         )
@@ -102,6 +106,10 @@ pub(crate) fn router() -> Router<CollectorState> {
         .route(
             "/internal/insights/behaviors",
             get(behaviors::insights_behaviors),
+        )
+        .route(
+            "/internal/insights/behavior-history",
+            get(behaviors::insights_behavior_history),
         )
         .route("/internal/flows", get(flows))
         .route("/internal/flows/{id}", get(flow_detail))

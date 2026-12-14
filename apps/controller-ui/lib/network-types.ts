@@ -229,7 +229,11 @@ export type BehaviorScope =
   "internet" | "internal" | "tunnel" | "unknown" | "unspecified";
 
 export type BehaviorRuleId =
-  "multi_peer_upload" | "sustained_upload" | "sustained_download";
+  | "multi_peer_upload"
+  | "sustained_upload"
+  | "sustained_download"
+  | "sustained_bidirectional"
+  | "device_multi_peer_upload";
 
 export type BehaviorLifecycleState =
   "observing" | "active" | "resolved" | "stale";
@@ -324,6 +328,8 @@ export interface BehaviorItem {
   active_since_window_end_ms: number | null;
   last_evaluated_window_end_ms: number;
   evidence: BehaviorFeatureSummary | null;
+  last_hit_window?: BehaviorWindowBounds | null;
+  last_hit_evidence?: BehaviorFeatureSummary | null;
   coverage: BehaviorCoverage;
 }
 
@@ -359,6 +365,54 @@ export interface InsightsBehaviorsSummaryPayload {
   active_count: number;
   truncated: boolean;
   items: InsightsBehaviorSummaryItem[];
+}
+
+export type BehaviorHistoryWindowPreset = "24h" | "7d" | "30d";
+
+export interface BehaviorEpisodeGroup {
+  kind: "device" | "port";
+  client_ip?: string;
+  protocol?: number;
+  client_port?: number;
+}
+
+export interface BehaviorEpisode {
+  behavior_id: BehaviorRuleId | (string & {});
+  state: BehaviorLifecycleState | (string & {});
+  rule_version: string;
+  stable_group_id: string;
+  group: BehaviorEpisodeGroup;
+  started_at_ms: number;
+  ended_at_ms: number | null;
+  active_since_window_end_ms: number;
+  last_evaluated_window_end_ms: number;
+  peak_consecutive_hits: number;
+  peak_window: BehaviorWindowBounds;
+  peak_evidence: BehaviorFeatureSummary | null;
+}
+
+export interface ClientBehaviorHistoryPayload {
+  contract: "client-behaviors-history-v1";
+  availability_state: BehaviorAvailabilityState;
+  scope: BehaviorScope;
+  window: BehaviorWindowBounds | null;
+  retention_days: number;
+  truncated: boolean;
+  items: BehaviorEpisode[];
+}
+
+export interface InsightsBehaviorHistoryItem extends BehaviorEpisode {
+  client: BehaviorSummaryClient;
+}
+
+export interface InsightsBehaviorHistoryPayload {
+  contract: "insights-behaviors-history-v1";
+  availability_state: BehaviorAvailabilityState;
+  scope: BehaviorScope;
+  window: BehaviorWindowBounds | null;
+  retention_days: number;
+  truncated: boolean;
+  items: InsightsBehaviorHistoryItem[];
 }
 
 export interface GeoSummary {

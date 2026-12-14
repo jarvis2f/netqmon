@@ -8,11 +8,15 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use netqmon_storage::behavior::rules::{
     BehaviorLedgerKey, BehaviorLedgerTotals, BehaviorRuleConfig, DEFAULT_ACTIVE_MINUTE_BYTES,
-    DEFAULT_MULTI_PEER_MIN_UPLOAD_BYTES, DEFAULT_RULE_VERSION, DEFAULT_SUSTAINED_MIN_BYTES,
-    complete_coverage, default_sensitivity_configs, encode_jsonl, evaluate_behavior,
-    evaluate_multi_peer_upload, evaluate_rules_for_group, evaluate_sensitivity_matrix,
-    evaluate_sustained_download, evaluate_sustained_upload, is_device_any_rule_candidate,
-    is_device_candidate_for_rule, summarize_ledger,
+    DEFAULT_BIDIRECTIONAL_MIN_ACTIVE_MINUTES, DEFAULT_BIDIRECTIONAL_MIN_DIRECTION_BYTES,
+    DEFAULT_DEVICE_MULTI_PEER_MIN_ACTIVE_MINUTES, DEFAULT_DEVICE_MULTI_PEER_MIN_REMOTE_IPS,
+    DEFAULT_DEVICE_MULTI_PEER_MIN_UPLOAD_BYTES, DEFAULT_MULTI_PEER_MIN_UPLOAD_BYTES,
+    DEFAULT_RULE_VERSION, DEFAULT_SUSTAINED_MIN_BYTES, TB_V2_RULE_VERSION, complete_coverage,
+    default_sensitivity_configs, encode_jsonl, evaluate_behavior,
+    evaluate_device_multi_peer_upload, evaluate_multi_peer_upload, evaluate_rules_for_group,
+    evaluate_sensitivity_matrix, evaluate_sustained_bidirectional, evaluate_sustained_download,
+    evaluate_sustained_upload, is_device_any_rule_candidate, is_device_candidate_for_rule,
+    summarize_ledger,
 };
 use netqmon_storage::behavior::{
     BehaviorBudget, BehaviorCompleteness, BehaviorContribRecord, BehaviorDetailLoss,
@@ -2015,4 +2019,239 @@ fn finalization_memory_accounting_enforces_budget_with_large_rule_version() {
     );
     assert!(out.records.is_empty());
     assert!(out.estimated_memory_bytes <= tight_budget.max_memory_bytes);
+}
+
+#[test]
+fn sustained_bidirectional_boundaries_and_tb_v1_vs_tb_v2() {
+    let v1 = BehaviorRuleConfig::default();
+    let v2 = BehaviorRuleConfig::tb_v2();
+    assert_eq!(v1.rule_version, DEFAULT_RULE_VERSION);
+    assert!(!v1.enable_sustained_bidirectional);
+    assert_eq!(v2.rule_version, TB_V2_RULE_VERSION);
+    assert!(v2.enable_sustained_bidirectional);
+
+    let base = BehaviorFeatureSummary {
+        upload_bytes: DEFAULT_BIDIRECTIONAL_MIN_DIRECTION_BYTES,
+        download_bytes: DEFAULT_BIDIRECTIONAL_MIN_DIRECTION_BYTES,
+        active_upload_minutes: DEFAULT_BIDIRECTIONAL_MIN_ACTIVE_MINUTES,
+        active_download_minutes: DEFAULT_BIDIRECTIONAL_MIN_ACTIVE_MINUTES,
+        ..BehaviorFeatureSummary::default()
+    };
+    assert!(evaluate_sustained_bidirectional(&base, &v2));
+
+    // Exact boundary misses on upload bytes, download bytes, upload minutes, download minutes.
+    assert!(!evaluate_sustained_bidirectional(
+        &BehaviorFeatureSummary {
+            upload_bytes: DEFAULT_BIDIRECTIONAL_MIN_DIRECTION_BYTES - 1,
+            ..base
+        },
+        &v2
+    ));
+    assert!(!evaluate_sustained_bidirectional(
+        &BehaviorFeatureSummary {
+            download_bytes: DEFAULT_BIDIRECTIONAL_MIN_DIRECTION_BYTES - 1,
+            ..base
+        },
+        &v2
+    ));
+    assert!(!evaluate_sustained_bidirectional(
+        &BehaviorFeatureSummary {
+            active_upload_minutes: DEFAULT_BIDIRECTIONAL_MIN_ACTIVE_MINUTES - 1,
+            ..base
+        },
+        &v2
+    ));
+    assert!(!evaluate_sustained_bidirectional(
+        &BehaviorFeatureSummary {
+            active_download_minutes: DEFAULT_BIDIRECTIONAL_MIN_ACTIVE_MINUTES - 1,
+            ..base
+        },
+        &v2
+    ));
+
+    // In evaluate_rules_for_group, tb-v1 omits SustainedBidirectional while tb-v2 emits it.
+    let window = std_window();
+    let coverage = complete_coverage(window);
+    let device_group = BehaviorGroupKey::Device(DeviceGroupKey {
+        gateway_id: GatewayId(1),
+        device_id: DeviceId(9),
+        scope: BehaviorScope::Internet,
+    });
+    let v1_verdicts = evaluate_rules_for_group(window, &coverage, device_group, &base, &v1);
+    assert!(!v1_verdicts.contains_key(&BehaviorRuleId::SustainedBidirectional));
+    assert!(!v1_verdicts[&BehaviorRuleId::SustainedUpload].hit);
+    assert!(!v1_verdicts[&BehaviorRuleId::SustainedDownload].hit);
+
+    let v2_verdicts = evaluate_rules_for_group(window, &coverage, device_group, &base, &v2);
+    assert_eq!(v2_verdicts.len(), 4);
+    assert!(v2_verdicts[&BehaviorRuleId::SustainedBidirectional].hit);
+    assert_eq!(
+        v2_verdicts[&BehaviorRuleId::SustainedBidirectional].rule_version,
+        TB_V2_RULE_VERSION
+    );
+    assert!(!v2_verdicts[&BehaviorRuleId::SustainedUpload].hit);
+    assert!(!v2_verdicts[&BehaviorRuleId::SustainedDownload].hit);
+}
+
+#[test]
+fn device_multi_peer_upload_boundaries_and_cross_port_detection() {
+    let v2 = BehaviorRuleConfig::tb_v2();
+    let base = BehaviorFeatureSummary {
+        distinct_remote_ips: DEFAULT_DEVICE_MULTI_PEER_MIN_REMOTE_IPS,
+        upload_bytes: DEFAULT_DEVICE_MULTI_PEER_MIN_UPLOAD_BYTES,
+        download_bytes: (DEFAULT_DEVICE_MULTI_PEER_MIN_UPLOAD_BYTES * 40) / 60,
+        active_upload_minutes: DEFAULT_DEVICE_MULTI_PEER_MIN_ACTIVE_MINUTES,
+        top10_peer_upload_bytes: DEFAULT_DEVICE_MULTI_PEER_MIN_UPLOAD_BYTES / 2,
+        ..BehaviorFeatureSummary::default()
+    };
+    assert!(evaluate_device_multi_peer_upload(&base, &v2));
+
+    // Exact boundary misses.
+    assert!(!evaluate_device_multi_peer_upload(
+        &BehaviorFeatureSummary {
+            distinct_remote_ips: DEFAULT_DEVICE_MULTI_PEER_MIN_REMOTE_IPS - 1,
+            ..base
+        },
+        &v2
+    ));
+    assert!(!evaluate_device_multi_peer_upload(
+        &BehaviorFeatureSummary {
+            upload_bytes: DEFAULT_DEVICE_MULTI_PEER_MIN_UPLOAD_BYTES - 1,
+            ..base
+        },
+        &v2
+    ));
+    assert!(!evaluate_device_multi_peer_upload(
+        &BehaviorFeatureSummary {
+            active_upload_minutes: DEFAULT_DEVICE_MULTI_PEER_MIN_ACTIVE_MINUTES - 1,
+            ..base
+        },
+        &v2
+    ));
+    // Upload share drops just below 60% (upload * 100 < total * 60).
+    assert!(!evaluate_device_multi_peer_upload(
+        &BehaviorFeatureSummary {
+            download_bytes: base.download_bytes + 1_000,
+            ..base
+        },
+        &v2
+    ));
+    // Top-10 concentration rises just above 50%.
+    assert!(!evaluate_device_multi_peer_upload(
+        &BehaviorFeatureSummary {
+            top10_peer_upload_bytes: (DEFAULT_DEVICE_MULTI_PEER_MIN_UPLOAD_BYTES / 2) + 1,
+            ..base
+        },
+        &v2
+    ));
+
+    // End-to-end cross-port scenario: 220 remote peers spread across 220 distinct ephemeral
+    // local ports (~330 KiB per port, 72.6 MiB total upload across 6 minutes).
+    // No single port can match port-level MultiPeerUpload, yet device-level DeviceMultiPeerUpload hits.
+    let window = std_window();
+    let coverage = complete_coverage(window);
+    let gw = GatewayId(1);
+    let dev = DeviceId(33);
+    let client = doc_client_ip(33);
+    let mut slices = Vec::with_capacity(221);
+    for idx in 0..220_u32 {
+        slices.push(make_slice(
+            i64::from(idx % 6),
+            gw,
+            dev,
+            BehaviorScope::Internet,
+            client,
+            u16::try_from(30_000 + idx).unwrap(),
+            doc_remote_ip(idx),
+            443,
+            17,
+            Direction::Upload,
+            1_000 + u64::from(idx),
+            330_000,
+            0,
+            false,
+        ));
+    }
+    slices.push(make_slice(
+        0,
+        gw,
+        dev,
+        BehaviorScope::Internet,
+        client,
+        30_000,
+        doc_remote_ip(0),
+        443,
+        17,
+        Direction::Download,
+        1_000,
+        10_000_000,
+        10_000_000,
+        false,
+    ));
+
+    let out = evaluate_behavior(window, coverage, BehaviorBudget::default(), v2, &slices);
+    assert_eq!(out.coverage.completeness, BehaviorCompleteness::Complete);
+    let device_rec = out
+        .records
+        .iter()
+        .find(|r| matches!(r.group, BehaviorGroupKey::Device(d) if d.device_id == dev))
+        .expect("device record present");
+    assert!(device_rec.rules[&BehaviorRuleId::DeviceMultiPeerUpload].hit);
+    assert!(
+        !out.records
+            .iter()
+            .filter(|r| matches!(r.group, BehaviorGroupKey::Port(_)))
+            .any(|r| r.rules[&BehaviorRuleId::MultiPeerUpload].hit),
+        "no single ephemeral port should hit port-level MultiPeerUpload"
+    );
+}
+
+#[test]
+fn tb_v2_pre_filter_and_legacy_json_compatibility() {
+    let v1 = BehaviorRuleConfig::default();
+    let v2 = BehaviorRuleConfig::tb_v2();
+
+    // 50 MB up + 50 MB down: below tb-v1 floors (64 MiB / 100 MB), but a tb-v2 bidirectional candidate.
+    assert!(!is_device_any_rule_candidate(50_000_000, 50_000_000, &v1));
+    assert!(is_device_candidate_for_rule(
+        BehaviorRuleId::SustainedBidirectional,
+        50_000_000,
+        50_000_000,
+        &v2
+    ));
+    assert!(is_device_any_rule_candidate(50_000_000, 50_000_000, &v2));
+
+    // DeviceMultiPeerUpload pre-filter respects enable toggle.
+    assert!(!is_device_candidate_for_rule(
+        BehaviorRuleId::DeviceMultiPeerUpload,
+        DEFAULT_DEVICE_MULTI_PEER_MIN_UPLOAD_BYTES,
+        0,
+        &v1
+    ));
+    assert!(is_device_candidate_for_rule(
+        BehaviorRuleId::DeviceMultiPeerUpload,
+        DEFAULT_DEVICE_MULTI_PEER_MIN_UPLOAD_BYTES,
+        0,
+        &v2
+    ));
+
+    // Legacy tb-v1 config JSON without tb-v2 fields deserializes cleanly with tb-v2 rules disabled.
+    let legacy_json = serde_json::json!({
+        "rule_version": "tb-v1",
+        "required_window_ms": 600_000,
+        "multi_peer_min_remote_ips": 500,
+        "multi_peer_min_upload_bytes": 67_108_864,
+        "multi_peer_min_upload_pct": 70,
+        "multi_peer_max_top10_pct": 50,
+        "multi_peer_top10_denominator": "upload_bytes",
+        "multi_peer_min_active_minutes": 5,
+        "multi_peer_active_minute_threshold": { "at_least_bytes": 65_536 },
+        "sustained_min_bytes": 75_000_000,
+        "sustained_min_active_minutes": 8,
+        "sustained_active_minute_threshold": { "at_least_bytes": 65_536 },
+        "sustained_min_share_pct": 80
+    });
+    let decoded: BehaviorRuleConfig =
+        serde_json::from_value(legacy_json).expect("legacy tb-v1 config must deserialize");
+    assert_eq!(decoded, BehaviorRuleConfig::default());
 }

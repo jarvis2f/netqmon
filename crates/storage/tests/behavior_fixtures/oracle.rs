@@ -214,6 +214,8 @@ pub fn rule_verdicts(
                 features.upload_bytes,
                 features.active_download_minutes,
             ),
+            // tb-v2 rules are not part of the pinned tb-v1 oracle.
+            BehaviorRuleId::SustainedBidirectional | BehaviorRuleId::DeviceMultiPeerUpload => false,
         };
         verdicts.insert(
             rule,

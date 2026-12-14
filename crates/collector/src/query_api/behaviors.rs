@@ -12,15 +12,16 @@ use netqmon_storage::behavior::{
 };
 use netqmon_storage::engine::{DeviceId, DictionaryKind, GatewayId};
 use netqmon_storage::query::lock_for_query;
+use netqmon_storage::{BehaviorEpisodeQuery, BehaviorEpisodeRecord};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::CollectorState;
 use crate::behavior::cache::{
     AvailabilityState, BehaviorItem, BehaviorSummarySnapshot, ClientBehaviorSnapshot,
     MAX_SUMMARY_ITEMS,
 };
 use crate::behavior::state_machine::BehaviorLifecycleState;
+use crate::{CollectorState, unix_time_ms};
 
 use super::{
     TRAFFIC_BACKEND_UNAVAILABLE, api_error, format_ip, format_mac, storage_error, store, success,
@@ -28,6 +29,13 @@ use super::{
 
 const CONTRACT_NAME: &str = "client-behaviors-v1";
 const SUMMARY_CONTRACT_NAME: &str = "insights-behaviors-summary-v1";
+const CLIENT_HISTORY_CONTRACT_NAME: &str = "client-behaviors-history-v1";
+const INSIGHTS_HISTORY_CONTRACT_NAME: &str = "insights-behaviors-history-v1";
+const HISTORY_DEFAULT_LIMIT: usize = 50;
+const HISTORY_MAX_LIMIT: usize = 100;
+const HISTORY_DAY_MS: i64 = 24 * 60 * 60 * 1_000;
+const HISTORY_MAX_WINDOW_MS: i64 = 30 * HISTORY_DAY_MS;
+const HISTORY_ACTIVE_STALE_MS: i64 = 5 * 60 * 1_000;
 
 /// Rejects every query parameter so callers cannot attempt ad-hoc window or
 /// scope scans through the read-only in-memory behavior cache endpoint.
@@ -162,6 +170,10 @@ struct BehaviorItemPayload {
     active_since_window_end_ms: Option<i64>,
     last_evaluated_window_end_ms: i64,
     evidence: Option<BehaviorFeatureSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_hit_window: Option<BehaviorWindowBounds>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_hit_evidence: Option<BehaviorFeatureSummary>,
     coverage: BehaviorCoveragePayload,
 }
 
@@ -180,6 +192,8 @@ impl From<BehaviorItem> for BehaviorItemPayload {
             active_since_window_end_ms: item.active_since_window_end_ms,
             last_evaluated_window_end_ms: item.last_evaluated_window_end_ms,
             evidence: item.features,
+            last_hit_window: item.last_hit_window.map(Into::into),
+            last_hit_evidence: item.last_hit_features,
             coverage: BehaviorCoveragePayload::from_coverage(&item.coverage, stale),
         }
     }
@@ -652,6 +666,540 @@ pub(super) async fn insights_behaviors(
 
     success(
         InsightsBehaviorsSummaryData::from_resolved(&snapshot, items, active_count, truncated),
+        None,
+        None,
+    )
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BehaviorHistoryQuery {
+    window: Option<String>,
+    from: Option<i64>,
+    to: Option<i64>,
+    behavior_id: Option<String>,
+    limit: Option<usize>,
+}
+
+struct ParsedHistoryParams {
+    from_ms: i64,
+    to_ms: i64,
+    behavior_id: Option<String>,
+    limit: usize,
+}
+
+fn parse_history_params(
+    query: Result<Query<BehaviorHistoryQuery>, QueryRejection>,
+    now_ms: i64,
+) -> Result<ParsedHistoryParams, Box<Response>> {
+    let Query(params) = query.map_err(|error| {
+        Box::new(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_query",
+            &error.body_text(),
+        ))
+    })?;
+    let limit = params.limit.unwrap_or(HISTORY_DEFAULT_LIMIT);
+    if limit == 0 || limit > HISTORY_MAX_LIMIT {
+        return Err(Box::new(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_limit",
+            "limit must be between 1 and 100",
+        )));
+    }
+    if let Some(ref behavior_id) = params.behavior_id
+        && !matches!(
+            behavior_id.as_str(),
+            "multi_peer_upload"
+                | "sustained_upload"
+                | "sustained_download"
+                | "sustained_bidirectional"
+                | "device_multi_peer_upload"
+        )
+    {
+        return Err(Box::new(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_behavior_id",
+            "behavior_id must be multi_peer_upload, sustained_upload, sustained_download, sustained_bidirectional, or device_multi_peer_upload",
+        )));
+    }
+    let has_bounds = params.from.is_some() || params.to.is_some();
+    if params.window.is_some() && has_bounds {
+        return Err(Box::new(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_query",
+            "window cannot be combined with from/to",
+        )));
+    }
+    let (from_ms, to_ms) = if has_bounds {
+        let (Some(from_ms), Some(to_ms)) = (params.from, params.to) else {
+            return Err(Box::new(api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_window",
+                "from and to must both be provided",
+            )));
+        };
+        if from_ms < 0 || from_ms >= to_ms || to_ms.saturating_sub(from_ms) > HISTORY_MAX_WINDOW_MS
+        {
+            return Err(Box::new(api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_window",
+                "window must satisfy 0 <= from < to and span at most 30 days",
+            )));
+        }
+        (from_ms, to_ms)
+    } else {
+        let duration_ms = match params.window.as_deref().unwrap_or("24h") {
+            "24h" => HISTORY_DAY_MS,
+            "7d" => 7 * HISTORY_DAY_MS,
+            "30d" => 30 * HISTORY_DAY_MS,
+            _ => {
+                return Err(Box::new(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_window",
+                    "window must be one of 24h, 7d, or 30d",
+                )));
+            }
+        };
+        (now_ms.saturating_sub(duration_ms).max(0), now_ms.max(1))
+    };
+    Ok(ParsedHistoryParams {
+        from_ms,
+        to_ms,
+        behavior_id: params.behavior_id,
+        limit,
+    })
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize)]
+struct BehaviorEpisodeGroupPayload {
+    kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    protocol: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_port: Option<u16>,
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize)]
+struct BehaviorEpisodePayload {
+    behavior_id: String,
+    state: String,
+    rule_version: String,
+    stable_group_id: String,
+    group: BehaviorEpisodeGroupPayload,
+    started_at_ms: i64,
+    ended_at_ms: Option<i64>,
+    active_since_window_end_ms: i64,
+    last_evaluated_window_end_ms: i64,
+    peak_consecutive_hits: u64,
+    peak_window: BehaviorWindowBounds,
+    peak_evidence: Option<BehaviorFeatureSummary>,
+}
+
+impl BehaviorEpisodePayload {
+    fn from_record(record: BehaviorEpisodeRecord, now_ms: i64) -> Self {
+        let (state, ended_at_ms) = if record.state == "active"
+            && now_ms.saturating_sub(record.last_evaluated_window_end_ms) > HISTORY_ACTIVE_STALE_MS
+        {
+            (
+                "stale".to_owned(),
+                record
+                    .ended_at_ms
+                    .or(Some(record.last_evaluated_window_end_ms)),
+            )
+        } else {
+            (record.state, record.ended_at_ms)
+        };
+        let peak_evidence =
+            serde_json::from_str::<BehaviorFeatureSummary>(&record.peak_evidence_json).ok();
+        Self {
+            behavior_id: record.behavior_id,
+            state,
+            rule_version: record.rule_version,
+            stable_group_id: record.stable_group_id,
+            group: BehaviorEpisodeGroupPayload {
+                kind: record.group_kind,
+                client_ip: record.client_ip,
+                protocol: record.protocol,
+                client_port: record.client_port,
+            },
+            started_at_ms: record.started_at_ms,
+            ended_at_ms,
+            active_since_window_end_ms: record.active_since_window_end_ms,
+            last_evaluated_window_end_ms: record.last_evaluated_window_end_ms,
+            peak_consecutive_hits: record.peak_consecutive_hits,
+            peak_window: BehaviorWindowBounds {
+                from_ms: record.peak_window_from_ms,
+                to_ms: record.peak_window_to_ms,
+            },
+            peak_evidence,
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize)]
+struct ClientBehaviorHistoryData {
+    contract: &'static str,
+    availability_state: AvailabilityState,
+    scope: BehaviorScope,
+    window: Option<BehaviorWindowBounds>,
+    retention_days: u32,
+    truncated: bool,
+    items: Vec<BehaviorEpisodePayload>,
+}
+
+impl ClientBehaviorHistoryData {
+    fn inactive(availability_state: AvailabilityState, retention_days: u32) -> Self {
+        Self {
+            contract: CLIENT_HISTORY_CONTRACT_NAME,
+            availability_state,
+            scope: BehaviorScope::Internet,
+            window: None,
+            retention_days,
+            truncated: false,
+            items: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize)]
+struct InsightsBehaviorHistoryItemPayload {
+    client: BehaviorSummaryClient,
+    #[serde(flatten)]
+    episode: BehaviorEpisodePayload,
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize)]
+struct InsightsBehaviorHistoryData {
+    contract: &'static str,
+    availability_state: AvailabilityState,
+    scope: BehaviorScope,
+    window: Option<BehaviorWindowBounds>,
+    retention_days: u32,
+    truncated: bool,
+    items: Vec<InsightsBehaviorHistoryItemPayload>,
+}
+
+impl InsightsBehaviorHistoryData {
+    fn inactive(availability_state: AvailabilityState, retention_days: u32) -> Self {
+        Self {
+            contract: INSIGHTS_HISTORY_CONTRACT_NAME,
+            availability_state,
+            scope: BehaviorScope::Internet,
+            window: None,
+            retention_days,
+            truncated: false,
+            items: Vec::new(),
+        }
+    }
+}
+
+fn resolve_sqlite_history_clients(
+    connection: &rusqlite::Connection,
+    keys: &BTreeSet<(String, Vec<u8>)>,
+) -> Result<HashMap<(String, Vec<u8>), BehaviorSummaryClient>, rusqlite::Error> {
+    let mut stmt = connection.prepare(
+        "SELECT d.id,
+                COALESCE(NULLIF(TRIM(d.display_name), ''), NULLIF(TRIM(d.hostname), ''), ''),
+                d.mac,
+                (SELECT ip FROM device_addresses
+                 WHERE device_addresses.device_id = d.id
+                 ORDER BY last_seen DESC, ip_version ASC LIMIT 1)
+         FROM devices d
+         WHERE d.gateway_id = ?1 AND d.mac = ?2",
+    )?;
+    let mut resolved = HashMap::with_capacity(keys.len());
+    for (gateway_id, mac) in keys {
+        let client = stmt
+            .query_row(params![gateway_id, mac.as_slice()], |row| {
+                let client_id: i64 = row.get(0)?;
+                let raw_name: String = row.get(1)?;
+                let mac_bytes: Vec<u8> = row.get(2)?;
+                let ip_bytes: Option<Vec<u8>> = row.get(3)?;
+                let mac_text = (!mac_bytes.is_empty()).then(|| format_mac(&mac_bytes));
+                let name = if !raw_name.is_empty() {
+                    raw_name
+                } else if let Some(mac_label) = &mac_text {
+                    mac_label.clone()
+                } else {
+                    format!("Client #{client_id}")
+                };
+                Ok(BehaviorSummaryClient {
+                    id: client_id,
+                    name,
+                    mac: mac_text,
+                    ip: ip_bytes.as_deref().map(format_ip),
+                })
+            })
+            .optional()?;
+        if let Some(client) = client {
+            resolved.insert((gateway_id.clone(), mac.clone()), client);
+        }
+    }
+    Ok(resolved)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(super) async fn client_behavior_history(
+    State(state): State<CollectorState>,
+    Path(id): Path<String>,
+    query: Result<Query<BehaviorHistoryQuery>, QueryRejection>,
+) -> Response {
+    let now_ms = i64::try_from(unix_time_ms()).unwrap_or(i64::MAX);
+    let params = match parse_history_params(query, now_ms) {
+        Ok(params) => params,
+        Err(response) => return *response,
+    };
+    let Ok(id) = id.parse::<i64>() else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client_id",
+            "client id must be an integer",
+        );
+    };
+    if id <= 0 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client_id",
+            "client id must be positive",
+        );
+    }
+
+    let retention_days = state.behavior_cache.history_retention_days();
+    if state.behavior_cache.is_unsupported_backend() {
+        return success(
+            ClientBehaviorHistoryData::inactive(
+                AvailabilityState::UnsupportedBackend,
+                retention_days,
+            ),
+            None,
+            None,
+        );
+    }
+    if state.behavior_cache.is_disabled() {
+        return success(
+            ClientBehaviorHistoryData::inactive(AvailabilityState::Disabled, retention_days),
+            None,
+            None,
+        );
+    }
+
+    let (gateway_id, device_mac) = {
+        let inner = state.query();
+        if let Some(clickhouse) = inner.storage.clickhouse_storage() {
+            match clickhouse.behavior_clients(&[id]) {
+                Ok(clients) => match clients.into_iter().next() {
+                    Some(client) => (client.gateway_id, client.mac),
+                    None => {
+                        return api_error(
+                            StatusCode::NOT_FOUND,
+                            "not_found",
+                            "client was not found",
+                        );
+                    }
+                },
+                Err(error) => return storage_error(error),
+            }
+        } else {
+            let Some(connection) = inner.storage.sqlite_connection() else {
+                return success(
+                    ClientBehaviorHistoryData::inactive(
+                        AvailabilityState::UnsupportedBackend,
+                        retention_days,
+                    ),
+                    None,
+                    None,
+                );
+            };
+            match store::device_identity(connection, id) {
+                Ok(Some(identity)) => identity,
+                Ok(None) => {
+                    return api_error(StatusCode::NOT_FOUND, "not_found", "client was not found");
+                }
+                Err(error) => return store::respond(Err(error)),
+            }
+        }
+    };
+
+    let episode_query = BehaviorEpisodeQuery {
+        from_ms: params.from_ms,
+        to_ms: params.to_ms,
+        gateway_id: Some(gateway_id),
+        device_mac: Some(device_mac),
+        behavior_id: params.behavior_id,
+        limit: params.limit + 1,
+    };
+    let mut records = {
+        let inner = state.query();
+        match inner.storage.query_behavior_episodes(&episode_query) {
+            Ok(records) => records,
+            Err(error) => return storage_error(error),
+        }
+    };
+    let truncated = records.len() > params.limit;
+    records.truncate(params.limit);
+    let items = records
+        .into_iter()
+        .map(|record| BehaviorEpisodePayload::from_record(record, now_ms))
+        .collect();
+    success(
+        ClientBehaviorHistoryData {
+            contract: CLIENT_HISTORY_CONTRACT_NAME,
+            availability_state: AvailabilityState::Ready,
+            scope: BehaviorScope::Internet,
+            window: Some(BehaviorWindowBounds {
+                from_ms: params.from_ms,
+                to_ms: params.to_ms,
+            }),
+            retention_days,
+            truncated,
+            items,
+        },
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+pub(super) async fn insights_behavior_history(
+    State(state): State<CollectorState>,
+    query: Result<Query<BehaviorHistoryQuery>, QueryRejection>,
+) -> Response {
+    let now_ms = i64::try_from(unix_time_ms()).unwrap_or(i64::MAX);
+    let params = match parse_history_params(query, now_ms) {
+        Ok(params) => params,
+        Err(response) => return *response,
+    };
+    let retention_days = state.behavior_cache.history_retention_days();
+    if state.behavior_cache.is_unsupported_backend() {
+        return success(
+            InsightsBehaviorHistoryData::inactive(
+                AvailabilityState::UnsupportedBackend,
+                retention_days,
+            ),
+            None,
+            None,
+        );
+    }
+    if state.behavior_cache.is_disabled() {
+        return success(
+            InsightsBehaviorHistoryData::inactive(AvailabilityState::Disabled, retention_days),
+            None,
+            None,
+        );
+    }
+
+    let episode_query = BehaviorEpisodeQuery {
+        from_ms: params.from_ms,
+        to_ms: params.to_ms,
+        gateway_id: None,
+        device_mac: None,
+        behavior_id: params.behavior_id,
+        limit: params.limit + 1,
+    };
+    let (records, resolved_clients) = {
+        let inner = state.query();
+        let records = match inner.storage.query_behavior_episodes(&episode_query) {
+            Ok(records) => records,
+            Err(error) => return storage_error(error),
+        };
+        if records.is_empty() {
+            (records, HashMap::new())
+        } else if let Some(clickhouse) = inner.storage.clickhouse_storage() {
+            let device_ids: Vec<i64> = records
+                .iter()
+                .map(|r| {
+                    i64::try_from(netqmon_storage::clickhouse::behavior_device_id(
+                        &r.device_mac,
+                    ))
+                    .unwrap_or(i64::MAX)
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let clients = match clickhouse.behavior_clients(&device_ids) {
+                Ok(clients) => clients,
+                Err(error) => return storage_error(error),
+            };
+            let map = clients
+                .into_iter()
+                .map(|client| {
+                    let mac_text = (!client.mac.is_empty()).then(|| format_mac(&client.mac));
+                    (
+                        (client.gateway_id, client.mac),
+                        BehaviorSummaryClient {
+                            id: client.id,
+                            name: client.name,
+                            mac: mac_text,
+                            ip: client.ip,
+                        },
+                    )
+                })
+                .collect();
+            (records, map)
+        } else {
+            let Some(connection) = inner.storage.sqlite_connection() else {
+                return success(
+                    InsightsBehaviorHistoryData::inactive(
+                        AvailabilityState::UnsupportedBackend,
+                        retention_days,
+                    ),
+                    None,
+                    None,
+                );
+            };
+            let unique_keys: BTreeSet<(String, Vec<u8>)> = records
+                .iter()
+                .map(|r| (r.gateway_id.clone(), r.device_mac.clone()))
+                .collect();
+            let map = match resolve_sqlite_history_clients(connection, &unique_keys) {
+                Ok(map) => map,
+                Err(error) => return storage_error(error),
+            };
+            (records, map)
+        }
+    };
+
+    let mut items = Vec::with_capacity(params.limit);
+    let mut truncated = false;
+    for record in records {
+        let Some(mut client) = resolved_clients
+            .get(&(record.gateway_id.clone(), record.device_mac.clone()))
+            .cloned()
+        else {
+            continue;
+        };
+        if client.ip.is_none()
+            && let Some(ip) = &record.client_ip
+        {
+            client.ip = Some(ip.clone());
+        }
+        if items.len() < params.limit {
+            items.push(InsightsBehaviorHistoryItemPayload {
+                client,
+                episode: BehaviorEpisodePayload::from_record(record, now_ms),
+            });
+        } else {
+            truncated = true;
+            break;
+        }
+    }
+
+    success(
+        InsightsBehaviorHistoryData {
+            contract: INSIGHTS_HISTORY_CONTRACT_NAME,
+            availability_state: AvailabilityState::Ready,
+            scope: BehaviorScope::Internet,
+            window: Some(BehaviorWindowBounds {
+                from_ms: params.from_ms,
+                to_ms: params.to_ms,
+            }),
+            retention_days,
+            truncated,
+            items,
+        },
         None,
         None,
     )
@@ -1576,6 +2124,8 @@ mod tests {
             assert_eq!(item["consecutive_misses"], 3);
             assert_eq!(item["active_since_window_end_ms"], Value::Null);
             assert_eq!(item["evidence"], Value::Null);
+            assert!(item["last_hit_window"].is_object());
+            assert!(item["last_hit_evidence"].is_object());
         }
 
         // 6. Ready + stale/partial (skipping client past stale_tolerance_ms = 3 min)
@@ -2504,5 +3054,204 @@ mod tests {
             "multi_peer_upload"
         );
         assert_eq!(summary_body["data"]["items"][0]["client"]["id"], client_id);
+    }
+
+    #[tokio::test]
+    async fn behavior_episode_history_persists_lifecycle_and_serves_endpoints() {
+        let (mut state, client_id, gw_id, dev_id) = state_with_tracked_client();
+
+        // 1. Disabled returns availability_state=disabled without error.
+        let disabled_app = internal_router(state.clone());
+        let (st, body, _) = send(
+            &disabled_app,
+            Method::GET,
+            &format!("/internal/clients/{client_id}/behavior-history?window=24h"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["data"]["contract"], "client-behaviors-history-v1");
+        assert_eq!(body["data"]["availability_state"], "disabled");
+
+        // 2. Enable cache with history channel and drive Observing -> Active -> Peak -> Resolved.
+        let config = BehaviorConfig {
+            enabled: true,
+            history_retention_days: 14,
+            ..BehaviorConfig::default()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let cache = BehaviorCache::with_history_channel(&config, tx);
+        let mut identity_cache = std::collections::HashMap::new();
+        let now_floor = {
+            let now = i64::try_from(unix_time_ms()).unwrap_or(BASE_TO);
+            now - now.rem_euclid(MINUTE)
+        };
+        let base_from = now_floor - 20 * MINUTE;
+        let base_to = base_from + 10 * MINUTE;
+
+        // Step 0: Observing only -> must NOT persist.
+        let w0 = BehaviorWindow::new(base_from, base_to).unwrap();
+        publish_tick(
+            &cache,
+            WindowEvaluation {
+                output: BehaviorEvaluationOutput {
+                    window: w0,
+                    coverage: complete_coverage(w0),
+                    records: vec![device_record(
+                        w0,
+                        gw_id,
+                        dev_id,
+                        BehaviorRuleId::SustainedUpload,
+                        90_000_000,
+                    )],
+                    rows_examined: 100,
+                    groups_tracked: 1,
+                    peer_entries_tracked: 8,
+                    estimated_memory_bytes: 8_000,
+                },
+                evaluated: vec![(gw_id, dev_id)],
+                skipped: Vec::new(),
+            },
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "Observing must not persist an episode"
+        );
+
+        // Step 1: 2nd hit -> Active, persisted!
+        let w1 = BehaviorWindow::new(base_from + MINUTE, base_to + MINUTE).unwrap();
+        let peak_rec = device_record(
+            w1,
+            gw_id,
+            dev_id,
+            BehaviorRuleId::SustainedUpload,
+            250_000_000,
+        );
+        publish_tick(
+            &cache,
+            WindowEvaluation {
+                output: BehaviorEvaluationOutput {
+                    window: w1,
+                    coverage: complete_coverage(w1),
+                    records: vec![peak_rec],
+                    rows_examined: 100,
+                    groups_tracked: 1,
+                    peer_entries_tracked: 8,
+                    estimated_memory_bytes: 8_000,
+                },
+                evaluated: vec![(gw_id, dev_id)],
+                skipped: Vec::new(),
+            },
+        );
+        let batch1 = rx.try_recv().expect("Active activation must emit mutation");
+        crate::behavior::history::apply_mutations_blocking(&state, &batch1, &mut identity_cache);
+
+        // Steps 2..=4: 3 consecutive misses -> Resolved with peak preserved!
+        for step in 2_i64..=4 {
+            let w =
+                BehaviorWindow::new(base_from + step * MINUTE, base_to + step * MINUTE).unwrap();
+            publish_tick(
+                &cache,
+                WindowEvaluation {
+                    output: BehaviorEvaluationOutput {
+                        window: w,
+                        coverage: complete_coverage(w),
+                        records: Vec::new(),
+                        rows_examined: 0,
+                        groups_tracked: 0,
+                        peer_entries_tracked: 0,
+                        estimated_memory_bytes: 0,
+                    },
+                    evaluated: vec![(gw_id, dev_id)],
+                    skipped: Vec::new(),
+                },
+            );
+            if let Ok(mutations) = rx.try_recv() {
+                crate::behavior::history::apply_mutations_blocking(
+                    &state,
+                    &mutations,
+                    &mut identity_cache,
+                );
+            }
+        }
+
+        state.behavior_cache = cache.handle();
+        let app = internal_router(state);
+
+        // Client history endpoint returns the resolved episode with 250 MB peak.
+        let (cst, cbody, _) = send(
+            &app,
+            Method::GET,
+            &format!("/internal/clients/{client_id}/behavior-history?window=24h"),
+            None,
+        )
+        .await;
+        assert_eq!(cst, StatusCode::OK);
+        assert_eq!(cbody["data"]["availability_state"], "ready");
+        assert_eq!(cbody["data"]["retention_days"], 14);
+        let citems = cbody["data"]["items"].as_array().unwrap();
+        assert_eq!(citems.len(), 1);
+        assert_eq!(citems[0]["behavior_id"], "sustained_upload");
+        assert_eq!(citems[0]["state"], "resolved");
+        assert_eq!(citems[0]["peak_consecutive_hits"], 2);
+        assert_eq!(citems[0]["peak_evidence"]["upload_bytes"], 250_000_000);
+        assert_eq!(citems[0]["ended_at_ms"], base_to + 4 * MINUTE);
+
+        // Insights history endpoint resolves client metadata and respects behavior_id filter.
+        let (ist, ibody, _) = send(
+            &app,
+            Method::GET,
+            "/internal/insights/behavior-history?window=7d&behavior_id=sustained_upload",
+            None,
+        )
+        .await;
+        assert_eq!(ist, StatusCode::OK);
+        assert_eq!(ibody["data"]["contract"], "insights-behaviors-history-v1");
+        let iitems = ibody["data"]["items"].as_array().unwrap();
+        assert_eq!(iitems.len(), 1);
+        assert_eq!(iitems[0]["client"]["id"], client_id);
+        assert_eq!(iitems[0]["peak_evidence"]["upload_bytes"], 250_000_000);
+
+        // New tb-v2 behavior_id filters are accepted by history endpoints.
+        for valid_id in ["sustained_bidirectional", "device_multi_peer_upload"] {
+            let (st, body, _) = send(
+                &app,
+                Method::GET,
+                &format!("/internal/clients/{client_id}/behavior-history?window=7d&behavior_id={valid_id}"),
+                None,
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::OK,
+                "expected 200 for behavior_id={valid_id}"
+            );
+            assert_eq!(body["data"]["items"].as_array().unwrap().len(), 0);
+        }
+
+        // Validation rejects bad windows, limits, and unknown params.
+        for bad_uri in [
+            format!("/internal/clients/{client_id}/behavior-history?window=99d"),
+            format!("/internal/clients/{client_id}/behavior-history?window=24h&from=0&to=60000"),
+            format!("/internal/clients/{client_id}/behavior-history?limit=0"),
+            format!("/internal/clients/{client_id}/behavior-history?limit=101"),
+            format!("/internal/clients/{client_id}/behavior-history?behavior_id=invalid"),
+            format!("/internal/clients/{client_id}/behavior-history?foo=bar"),
+        ] {
+            let (bad_st, _, _) = send(&app, Method::GET, &bad_uri, None).await;
+            assert_eq!(
+                bad_st,
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {bad_uri}"
+            );
+        }
+        let (nf_st, _, _) = send(
+            &app,
+            Method::GET,
+            "/internal/clients/999999/behavior-history?window=24h",
+            None,
+        )
+        .await;
+        assert_eq!(nf_st, StatusCode::NOT_FOUND);
     }
 }

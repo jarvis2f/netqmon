@@ -1091,6 +1091,22 @@ function handleInternal(request, response, pathname, params, state) {
     json(response, 200, envelope(applicationRows(now)));
     return true;
   }
+  if (path === "insights/behavior-history" && request.method === "GET") {
+    json(
+      response,
+      200,
+      envelope({
+        contract: "insights-behaviors-history-v1",
+        availability_state: "disabled",
+        scope: "internet",
+        window: null,
+        retention_days: 30,
+        truncated: false,
+        items: [],
+      }),
+    );
+    return true;
+  }
   if (path === "insights/behaviors" && request.method === "GET") {
     if (Array.from(params.keys()).length > 0) {
       json(response, 400, {
@@ -1380,7 +1396,21 @@ function handleInternal(request, response, pathname, params, state) {
           truncated,
         ),
       );
-    else if (relation === "behaviors") {
+    else if (relation === "behavior-history") {
+      json(
+        response,
+        200,
+        envelope({
+          contract: "client-behaviors-history-v1",
+          availability_state: "ready",
+          scope: "internet",
+          window: { from_ms: now - 86_400_000, to_ms: now },
+          retention_days: 30,
+          truncated: false,
+          items: [],
+        }),
+      );
+    } else if (relation === "behaviors") {
       if (Array.from(params.keys()).length > 0) {
         json(response, 400, {
           schema_version: 1,

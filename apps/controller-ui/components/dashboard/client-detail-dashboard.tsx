@@ -59,8 +59,10 @@ import type {
   ApiEnvelope,
   ApplicationSummary,
   AssociationBucket,
+  BehaviorHistoryWindowPreset,
   ClientAssociationGroup,
   ClientAssociationsPayload,
+  ClientBehaviorHistoryPayload,
   ClientBehaviorsPayload,
   ClientCoverage,
   ClientSummary,
@@ -207,6 +209,20 @@ export function ClientDetailDashboard({
     null,
   );
   const [behaviorsCacheKey, setBehaviorsCacheKey] = useState("");
+  const [behaviorHistoryWindow, setBehaviorHistoryWindow] =
+    useState<BehaviorHistoryWindowPreset>("24h");
+  const [behaviorHistory, setBehaviorHistory] = useState<{
+    key: string;
+    data: ClientBehaviorHistoryPayload;
+  } | null>(null);
+  const [behaviorHistoryLoading, setBehaviorHistoryLoading] = useState(false);
+  const [behaviorHistoryError, setBehaviorHistoryError] = useState<
+    string | null
+  >(null);
+  const [behaviorHistoryFailedKey, setBehaviorHistoryFailedKey] = useState<
+    string | null
+  >(null);
+  const behaviorHistoryRequest = useRef<AbortController | null>(null);
   const [cacheQueryKey, setCacheQueryKey] = useState("");
   const associationsRequest = useRef<AbortController | null>(null);
   const flowsRequest = useRef<AbortController | null>(null);
@@ -277,6 +293,10 @@ export function ClientDetailDashboard({
     setBehaviorsLoading(false);
     setBehaviorsError(null);
     setBehaviorsFailedKey(null);
+    setBehaviorHistory(null);
+    setBehaviorHistoryLoading(false);
+    setBehaviorHistoryError(null);
+    setBehaviorHistoryFailedKey(null);
   }
 
   useEffect(() => {
@@ -513,6 +533,84 @@ export function ClientDetailDashboard({
     behaviors,
     behaviorsFailedKey,
     behaviorsQueryKey,
+    clientId,
+    initialTab,
+    t,
+  ]);
+
+  const behaviorHistoryQueryKey = `${behaviorsQueryKey}:${behaviorHistoryWindow}`;
+  const behaviorAvailability =
+    behaviors?.key === behaviorsQueryKey
+      ? behaviors.data.availability_state
+      : null;
+
+  useEffect(() => {
+    if (initialTab !== "behaviors") return;
+    if (
+      behaviorAvailability !== "ready" &&
+      behaviorAvailability !== "not_ready"
+    ) {
+      return;
+    }
+    if (behaviorHistory?.key === behaviorHistoryQueryKey) return;
+    if (behaviorHistoryFailedKey === behaviorHistoryQueryKey) return;
+    behaviorHistoryRequest.current?.abort();
+    const controller = new AbortController();
+    behaviorHistoryRequest.current = controller;
+    async function loadHistory() {
+      setBehaviorHistoryLoading(true);
+      setBehaviorHistoryError(null);
+      try {
+        const response = await fetch(
+          `/api/clients/${clientId}/behavior-history?window=${behaviorHistoryWindow}&limit=50`,
+          {
+            cache: "no-store",
+            signal: controller.signal,
+          },
+        );
+        let envelope: ApiEnvelope<ClientBehaviorHistoryPayload> | null = null;
+        try {
+          envelope =
+            (await response.json()) as ApiEnvelope<ClientBehaviorHistoryPayload>;
+        } catch {
+          envelope = null;
+        }
+        if (!response.ok || !envelope?.data) {
+          throw new Error(
+            envelope?.error?.message ??
+              `Behavior history request failed (${response.status})`,
+          );
+        }
+        setBehaviorHistory({
+          key: behaviorHistoryQueryKey,
+          data: envelope.data,
+        });
+        setBehaviorHistoryFailedKey(null);
+      } catch (loadError) {
+        if (controller.signal.aborted) return;
+        setBehaviorHistoryFailedKey(behaviorHistoryQueryKey);
+        setBehaviorHistoryError(
+          loadError instanceof Error ? loadError.message : t("unavailable"),
+        );
+      } finally {
+        if (!controller.signal.aborted) {
+          setBehaviorHistoryLoading(false);
+        }
+      }
+    }
+    void loadHistory();
+    return () => {
+      controller.abort();
+      if (behaviorHistoryRequest.current === controller) {
+        behaviorHistoryRequest.current = null;
+      }
+    };
+  }, [
+    behaviorAvailability,
+    behaviorHistory,
+    behaviorHistoryFailedKey,
+    behaviorHistoryQueryKey,
+    behaviorHistoryWindow,
     clientId,
     initialTab,
     t,
@@ -1050,6 +1148,10 @@ export function ClientDetailDashboard({
     setBehaviorsError(null);
     setBehaviorsFailedKey(null);
   };
+  const retryBehaviorHistory = () => {
+    setBehaviorHistoryError(null);
+    setBehaviorHistoryFailedKey(null);
+  };
 
   const tabContent = () => {
     if (initialTab === "behaviors") {
@@ -1063,6 +1165,16 @@ export function ClientDetailDashboard({
           loading={behaviorsLoading || !behaviorsReady}
           error={behaviorsError}
           onRetry={retryBehaviors}
+          historyPayload={
+            behaviorHistory?.key === behaviorHistoryQueryKey
+              ? behaviorHistory.data
+              : null
+          }
+          historyWindow={behaviorHistoryWindow}
+          historyLoading={behaviorHistoryLoading}
+          historyError={behaviorHistoryError}
+          onHistoryWindowChange={setBehaviorHistoryWindow}
+          onHistoryRetry={retryBehaviorHistory}
         />
       );
     }

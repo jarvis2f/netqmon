@@ -374,7 +374,8 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
 
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let (cache, runtime) = behavior::start(behavior::BehaviorConfig::from_env());
+    let (cache, runtime) =
+        behavior::start_with_history(behavior::BehaviorConfig::from_env(), state.clone());
     state.behavior_cache = cache;
     let behavior = runtime.map(|(handoff, worker)| {
         state.lock().behavior = Some(handoff);
@@ -422,6 +423,9 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
     if let Some(worker) = behavior {
         worker.cancel.cancel();
         worker.task.await?;
+        if let Some(persister) = worker.persister {
+            persister.await?;
+        }
     }
     result?;
     Ok(())

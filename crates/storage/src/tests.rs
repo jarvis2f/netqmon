@@ -221,12 +221,13 @@ fn empty_control_plane_migrates_and_configures_pragmas() {
                 'control_plane_schema_migrations', 'sites', 'gateways', 'users',
                 'auth_sessions', 'devices', 'device_addresses', 'device_evidence',
                 'dns_observations', 'ingest_batches', 'settings',
-                'self_host_endpoint_evidence', 'gateway_public_addresses')",
+                'self_host_endpoint_evidence', 'gateway_public_addresses',
+                'behavior_episodes')",
             [],
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(count, 13);
+    assert_eq!(count, 14);
     let legacy_tables: i64 = storage
         .connection()
         .query_row(
@@ -277,7 +278,102 @@ fn control_plane_migration_and_gateway_survive_reopen() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(migrations, 2);
+    assert_eq!(migrations, 3);
+}
+
+#[test]
+fn behavior_episodes_upsert_query_retract_and_prune_round_trip() {
+    let mut storage = SqliteStorage::open_control_plane_in_memory().unwrap();
+    storage
+        .save_gateway("gw-1", "gw", "1.2.1", &[1; 32], 1_700_000_000_000)
+        .unwrap();
+
+    let mut episode = BehaviorEpisodeRecord {
+        gateway_id: "gw-1".into(),
+        device_mac: vec![0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+        behavior_id: "sustained_download".into(),
+        stable_group_id: "device".into(),
+        rule_version: "tb-v1".into(),
+        active_since_window_end_ms: 1_700_000_600_000,
+        group_kind: "device".into(),
+        client_ip: None,
+        protocol: None,
+        client_port: None,
+        state: "active".into(),
+        started_at_ms: 1_700_000_000_000,
+        ended_at_ms: None,
+        last_evaluated_window_end_ms: 1_700_000_660_000,
+        peak_consecutive_hits: 3,
+        peak_window_from_ms: 1_700_000_060_000,
+        peak_window_to_ms: 1_700_000_660_000,
+        peak_evidence_json: r#"{"download_bytes":100000000}"#.into(),
+        updated_at_ms: 1_700_000_660_010,
+    };
+    storage.upsert_behavior_episode(&episode).unwrap();
+
+    // Update to resolved with newer updated_at_ms.
+    episode.state = "resolved".into();
+    episode.ended_at_ms = Some(1_700_000_840_000);
+    episode.last_evaluated_window_end_ms = 1_700_000_840_000;
+    episode.peak_consecutive_hits = 5;
+    episode.updated_at_ms = 1_700_000_840_010;
+    storage.upsert_behavior_episode(&episode).unwrap();
+
+    // Older updated_at_ms write must not overwrite newer state.
+    let mut stale_write = episode.clone();
+    stale_write.state = "active".into();
+    stale_write.updated_at_ms = 1_700_000_700_000;
+    storage.upsert_behavior_episode(&stale_write).unwrap();
+
+    let rows = storage
+        .query_behavior_episodes(&BehaviorEpisodeQuery {
+            from_ms: 1_700_000_000_000,
+            to_ms: 1_700_001_000_000,
+            gateway_id: Some("gw-1".into()),
+            device_mac: Some(vec![0x02, 0x00, 0x00, 0x00, 0x00, 0x01]),
+            behavior_id: Some("sustained_download".into()),
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0], episode);
+
+    // Retraction removes the episode cleanly.
+    storage
+        .retract_behavior_episode(
+            "gw-1",
+            &[0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+            "sustained_download",
+            "device",
+            "tb-v1",
+            1_700_000_600_000,
+            1_700_000_900_000,
+        )
+        .unwrap();
+    assert!(
+        storage
+            .query_behavior_episodes(&BehaviorEpisodeQuery {
+                from_ms: 1_700_000_000_000,
+                to_ms: 1_700_001_000_000,
+                gateway_id: None,
+                device_mac: None,
+                behavior_id: None,
+                limit: 10,
+            })
+            .unwrap()
+            .is_empty()
+    );
+
+    // Re-insert and verify retention pruning.
+    storage.upsert_behavior_episode(&episode).unwrap();
+    assert_eq!(
+        storage.prune_behavior_episodes(1_700_000_800_000).unwrap(),
+        0
+    );
+    assert_eq!(
+        storage.prune_behavior_episodes(1_700_000_900_000).unwrap(),
+        1
+    );
 }
 
 #[test]

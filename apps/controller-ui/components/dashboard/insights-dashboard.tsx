@@ -33,8 +33,10 @@ import { formatBytes, formatPercent, formatTimestamp } from "@/lib/formatters";
 import { Link } from "@/lib/navigation";
 import type {
   ApiEnvelope,
+  BehaviorHistoryWindowPreset,
   Insight,
   InsightCategory,
+  InsightsBehaviorHistoryPayload,
   InsightsBehaviorSummaryItem,
   InsightsBehaviorsSummaryPayload,
 } from "@/lib/network-types";
@@ -279,6 +281,10 @@ export function InsightsDashboard({ username }: { username: string }) {
   const [items, setItems] = useState<Insight[]>([]);
   const [behaviorSummary, setBehaviorSummary] =
     useState<InsightsBehaviorsSummaryPayload | null>(null);
+  const [behaviorHistoryWindow, setBehaviorHistoryWindow] =
+    useState<BehaviorHistoryWindowPreset>("24h");
+  const [behaviorHistory, setBehaviorHistory] =
+    useState<InsightsBehaviorHistoryPayload | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
   const [selected, setSelected] = useState<Insight | null>(null);
   const [loading, setLoading] = useState(true);
@@ -362,6 +368,34 @@ export function InsightsDashboard({ username }: { username: string }) {
     void loadBehaviors();
     return () => controller.abort();
   }, [reloadKey]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    async function loadBehaviorHistory() {
+      try {
+        const response = await fetch(
+          `/api/insights/behavior-history?window=${behaviorHistoryWindow}&limit=50`,
+          {
+            cache: "no-store",
+            signal: controller.signal,
+          },
+        );
+        if (!response.ok) {
+          if (!controller.signal.aborted) setBehaviorHistory(null);
+          return;
+        }
+        const envelope =
+          (await response.json()) as ApiEnvelope<InsightsBehaviorHistoryPayload>;
+        if (!controller.signal.aborted) {
+          setBehaviorHistory(envelope.data ?? null);
+        }
+      } catch {
+        if (!controller.signal.aborted) setBehaviorHistory(null);
+      }
+    }
+    void loadBehaviorHistory();
+    return () => controller.abort();
+  }, [behaviorHistoryWindow, reloadKey]);
 
   const visible = useMemo(
     () =>
@@ -476,6 +510,9 @@ export function InsightsDashboard({ username }: { username: string }) {
 
       <InsightsBehaviorsSection
         summary={behaviorSummary}
+        history={behaviorHistory}
+        historyWindow={behaviorHistoryWindow}
+        onHistoryWindowChange={setBehaviorHistoryWindow}
         insights={items}
         onInspectInsight={setSelected}
       />

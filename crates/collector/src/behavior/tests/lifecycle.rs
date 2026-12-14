@@ -558,3 +558,70 @@ fn window_wide_partial_breaks_hit_and_miss_streaks_when_evaluated_is_empty() {
     assert_eq!(item(&cache).state, Active);
     assert_eq!(item(&cache).consecutive_misses, 1);
 }
+
+#[test]
+fn last_hit_evidence_persists_across_cooldown_resolution_and_recomputes_on_late_refold() {
+    let mut f = Fixture::default();
+    let cache = BehaviorCache::new(&f.config);
+
+    // Hit at minute 0 and minute 1 -> Active, last_hit_window = minute 1 window.
+    push(&cache, &mut f.metrics, window(0, &[1]));
+    push(&cache, &mut f.metrics, window(1, &[1]));
+    let active = item(&cache);
+    assert_eq!(active.state, Active);
+    assert_eq!(
+        active.last_hit_window,
+        Some(BehaviorWindow::new(FROM + MINUTE, TO + MINUTE).unwrap())
+    );
+    assert_eq!(
+        active.last_hit_features.map(|feat| feat.upload_bytes),
+        Some(80_000_000)
+    );
+
+    // Minute 2 miss (unmeasured) -> still Active, current features = None, last_hit preserved.
+    push(&cache, &mut f.metrics, window(2, &[]));
+    let cooling = item(&cache);
+    assert_eq!(cooling.state, Active);
+    assert_eq!(cooling.features, None);
+    assert_eq!(
+        cooling.last_hit_window,
+        Some(BehaviorWindow::new(FROM + MINUTE, TO + MINUTE).unwrap())
+    );
+    assert_eq!(
+        cooling.last_hit_features.map(|feat| feat.upload_bytes),
+        Some(80_000_000)
+    );
+
+    // Minutes 3 and 4 misses -> Resolved, current features = None, last_hit still preserved.
+    push(&cache, &mut f.metrics, window(3, &[]));
+    push(&cache, &mut f.metrics, window(4, &[]));
+    let resolved = item(&cache);
+    assert_eq!(resolved.state, Resolved);
+    assert_eq!(resolved.features, None);
+    assert_eq!(
+        resolved.last_hit_window,
+        Some(BehaviorWindow::new(FROM + MINUTE, TO + MINUTE).unwrap())
+    );
+    assert_eq!(
+        resolved.last_hit_features.map(|feat| feat.upload_bytes),
+        Some(80_000_000)
+    );
+
+    // Late refold turning minute 1 into a miss rewinds last_hit_window back to minute 0.
+    cache
+        .publish(
+            tick(window(5, &[]), vec![window(1, &[])]),
+            &mut f.metrics,
+            || Ok(()),
+        )
+        .unwrap();
+    let refolded = item(&cache);
+    assert_eq!(
+        refolded.last_hit_window,
+        Some(BehaviorWindow::new(FROM, TO).unwrap())
+    );
+    assert_eq!(
+        refolded.last_hit_features.map(|feat| feat.upload_bytes),
+        Some(80_000_000)
+    );
+}

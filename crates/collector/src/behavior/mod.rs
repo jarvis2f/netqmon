@@ -6,12 +6,14 @@
 //! backend; the worker never scans it.
 //!
 //! Set `NETQMON_TRAFFIC_BEHAVIOR_ENABLED=true` to opt in. Other settings
-//! under the same prefix are `TICK_INTERVAL_SECONDS`, `TICK_DEADLINE_MS`,
-//! `MAX_CANDIDATES_PER_TICK`, `MAX_MEMORY_BYTES`, `LATE_RECOMPUTE_MINUTES`,
-//! `STALE_TOLERANCE_MS`, `CACHE_TTL_MS` and `MAX_CACHED_ENTRIES`.
+//! under the same prefix are `RULE_VERSION`, `TICK_INTERVAL_SECONDS`,
+//! `TICK_DEADLINE_MS`, `MAX_CANDIDATES_PER_TICK`, `MAX_MEMORY_BYTES`,
+//! `LATE_RECOMPUTE_MINUTES`, `STALE_TOLERANCE_MS`, `CACHE_TTL_MS`,
+//! `MAX_CACHED_ENTRIES`, and `HISTORY_DAYS`.
 //! A rule change starts a fresh worker generation with a new configuration.
 pub(crate) mod cache;
 mod cancel;
+pub(crate) mod history;
 pub(crate) mod metrics;
 pub(crate) mod scheduler;
 pub(crate) mod state_machine;
@@ -28,7 +30,7 @@ use netqmon_storage::engine::{BehaviorChange, TrafficEngine};
 use tokio::sync::mpsc;
 
 use crate::query_api::store::StoreQueries;
-use crate::unix_time_ms;
+use crate::{CollectorState, unix_time_ms};
 pub(crate) use cache::BehaviorCacheHandle;
 pub(crate) use cancel::CancellationToken;
 use metrics::Loss;
@@ -39,6 +41,9 @@ const MEMORY_LIMIT: u64 = 16 * 1024 * 1024;
 const MAX_MEMORY_LIMIT: u64 = 256 * 1024 * 1024;
 const CACHE_ENTRY_BYTES: u64 = 4096;
 const QUEUE_DEPTH: usize = 16;
+const HISTORY_QUEUE_DEPTH: usize = 32;
+pub(crate) const DEFAULT_HISTORY_RETENTION_DAYS: u32 = 30;
+const MAX_HISTORY_RETENTION_DAYS: u32 = 365;
 const MAX_GATEWAY_BYTES: usize = 256;
 
 #[derive(Clone)]
@@ -52,6 +57,7 @@ pub(crate) struct BehaviorConfig {
     pub max_cached_entries: usize,
     pub stale_tolerance_ms: i64,
     pub cache_ttl_ms: i64,
+    pub history_retention_days: u32,
     pub rule_config: BehaviorRuleConfig,
 }
 
@@ -67,6 +73,7 @@ impl Default for BehaviorConfig {
             max_cached_entries: 1024,
             stale_tolerance_ms: 3 * MINUTE,
             cache_ttl_ms: 30 * MINUTE,
+            history_retention_days: DEFAULT_HISTORY_RETENTION_DAYS,
             rule_config: BehaviorRuleConfig::default(),
         }
     }
@@ -91,7 +98,12 @@ impl BehaviorConfig {
             stale_tolerance_ms: i64::try_from(number("STALE_TOLERANCE_MS", 180_000))
                 .unwrap_or(i64::MAX),
             cache_ttl_ms: i64::try_from(number("CACHE_TTL_MS", 1_800_000)).unwrap_or(i64::MAX),
-            ..Self::default()
+            history_retention_days: u32::try_from(
+                number("HISTORY_DAYS", u64::from(DEFAULT_HISTORY_RETENTION_DAYS))
+                    .clamp(1, u64::from(MAX_HISTORY_RETENTION_DAYS)),
+            )
+            .unwrap(),
+            rule_config: rule_config_from_version(read("RULE_VERSION").as_deref()),
         }
     }
 
@@ -114,6 +126,20 @@ impl BehaviorConfig {
 
 fn now_ms() -> i64 {
     i64::try_from(unix_time_ms()).unwrap_or(i64::MAX)
+}
+
+pub(crate) fn rule_config_from_version(value: Option<&str>) -> BehaviorRuleConfig {
+    match value.map(str::trim) {
+        Some("tb-v1") => BehaviorRuleConfig::default(),
+        None | Some("" | "tb-v2") => BehaviorRuleConfig::tb_v2(),
+        Some(other) => {
+            tracing::warn!(
+                rule_version = other,
+                "unknown NETQMON_TRAFFIC_BEHAVIOR_RULE_VERSION; defaulting to tb-v2"
+            );
+            BehaviorRuleConfig::tb_v2()
+        }
+    }
 }
 
 pub(crate) struct Batch {
@@ -216,10 +242,24 @@ pub(super) fn write<T, E>(
 pub(super) struct Worker {
     pub(super) cancel: CancellationToken,
     pub(super) task: tokio::task::JoinHandle<()>,
+    pub(super) persister: Option<tokio::task::JoinHandle<()>>,
 }
 
-pub(super) fn start(
+#[cfg(test)]
+pub(super) fn start(config: BehaviorConfig) -> (BehaviorCacheHandle, Option<(Handoff, Worker)>) {
+    start_inner(config, None)
+}
+
+pub(super) fn start_with_history(
+    config: BehaviorConfig,
+    state: CollectorState,
+) -> (BehaviorCacheHandle, Option<(Handoff, Worker)>) {
+    start_inner(config, Some(state))
+}
+
+fn start_inner(
     mut config: BehaviorConfig,
+    persist_state: Option<CollectorState>,
 ) -> (BehaviorCacheHandle, Option<(Handoff, Worker)>) {
     if !config.enabled {
         return (BehaviorCacheHandle::default(), None);
@@ -228,11 +268,34 @@ pub(super) fn start(
     config.max_candidates_per_tick = config.max_candidates_per_tick.clamp(1, 32);
     config.late_recompute_minutes = config.late_recompute_minutes.min(2);
     config.tick_interval = config.tick_interval.max(Duration::from_millis(1));
+    config.history_retention_days = config
+        .history_retention_days
+        .clamp(1, MAX_HISTORY_RETENTION_DAYS);
     let (handoff, receiver) = Handoff::channel(&config);
     let cancel = CancellationToken::new();
-    let sink = cache::BehaviorCache::new(&config);
+    let (sink, persister) = if let Some(state) = persist_state {
+        let (tx, rx) = mpsc::channel(HISTORY_QUEUE_DEPTH);
+        let persister =
+            history::spawn_persister(state, rx, config.history_retention_days, cancel.clone());
+        (
+            cache::BehaviorCache::with_history_channel(&config, tx),
+            Some(persister),
+        )
+    } else {
+        (cache::BehaviorCache::new(&config), None)
+    };
     let handle = sink.handle();
     let scheduler = Scheduler::new(config, now_ms(), handoff.loss.clone(), cancel.clone());
     let task = tokio::spawn(scheduler.run(receiver, sink));
-    (handle, Some((handoff, Worker { cancel, task })))
+    (
+        handle,
+        Some((
+            handoff,
+            Worker {
+                cancel,
+                task,
+                persister,
+            },
+        )),
+    )
 }
