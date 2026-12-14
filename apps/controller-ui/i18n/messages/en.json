@@ -735,6 +735,14 @@
           "sustained_download": {
             "name": "Sustained Download",
             "summary": "Observed sustained Internet download volume across most minutes of the 10-minute window."
+          },
+          "sustained_bidirectional": {
+            "name": "Sustained Bidirectional Traffic",
+            "summary": "Observed sustained Internet upload and download volume simultaneously across most minutes of the 10-minute window."
+          },
+          "device_multi_peer_upload": {
+            "name": "Cross-Port Multi-Peer Upload",
+            "summary": "Observed upload-heavy traffic from one device distributed across many distinct remote IPs across local ports."
           }
         },
         "states": {

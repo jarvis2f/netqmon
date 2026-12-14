@@ -879,6 +879,159 @@ test.describe("Client Detail Behaviors Tab", () => {
     expect(historyWindowsRequested).toEqual(["24h", "7d"]);
   });
 
+  test("renders tb-v2 sustained_bidirectional and device_multi_peer_upload cards and history in en and zh-CN", async ({
+    page,
+    request,
+  }) => {
+    await setCollectorScenario(request, "live");
+    await login(page);
+
+    const win = {
+      from_ms: 1_760_000_000_000,
+      to_ms: 1_760_000_600_000,
+    };
+
+    await page.route(`**${BEHAVIORS_PATH}*`, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(
+          makeBehaviorsEnvelope({
+            window: win,
+            items: [
+              {
+                behavior_id: "sustained_bidirectional",
+                state: "active",
+                rule_version: "tb-v2",
+                stable_group_id: "device",
+                group: {
+                  kind: "device",
+                  gateway_id: 1,
+                  device_id: 101,
+                  scope: "internet",
+                },
+                window: win,
+                consecutive_hits: 4,
+                consecutive_misses: 0,
+                active_since_window_end_ms: win.to_ms - 180_000,
+                last_evaluated_window_end_ms: win.to_ms,
+                evidence: {
+                  upload_bytes: 80_000_000,
+                  download_bytes: 95_000_000,
+                  active_upload_minutes: 9,
+                  active_download_minutes: 8,
+                  distinct_remote_ips: 35,
+                  distinct_remote_ports: 12,
+                  unique_sessions: 140,
+                  bidirectional_peers: 30,
+                  top10_peer_upload_bytes: 70_000_000,
+                  unknown_bytes: 0,
+                },
+                coverage: makeCoverage({ requested: win, effective: win }),
+              },
+              {
+                behavior_id: "device_multi_peer_upload",
+                state: "observing",
+                rule_version: "tb-v2",
+                stable_group_id: "device",
+                group: {
+                  kind: "device",
+                  gateway_id: 1,
+                  device_id: 101,
+                  scope: "internet",
+                },
+                window: win,
+                consecutive_hits: 1,
+                consecutive_misses: 0,
+                active_since_window_end_ms: null,
+                last_evaluated_window_end_ms: win.to_ms,
+                evidence: {
+                  upload_bytes: 75_000_000,
+                  download_bytes: 12_000_000,
+                  active_upload_minutes: 6,
+                  active_download_minutes: 3,
+                  distinct_remote_ips: 260,
+                  distinct_remote_ports: 88,
+                  unique_sessions: 410,
+                  bidirectional_peers: 220,
+                  top10_peer_upload_bytes: 15_000_000,
+                  unknown_bytes: 0,
+                },
+                coverage: makeCoverage({ requested: win, effective: win }),
+              },
+            ],
+          }),
+        ),
+      });
+    });
+
+    await page.route("**/api/clients/101/behavior-history*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          data: {
+            contract: "client-behaviors-history-v1",
+            availability_state: "ready",
+            retention_days: 30,
+            window: { from_ms: win.from_ms - 86_400_000, to_ms: win.to_ms },
+            truncated: false,
+            items: [
+              {
+                behavior_id: "sustained_bidirectional",
+                state: "active",
+                rule_version: "tb-v2",
+                stable_group_id: "device",
+                group: { kind: "device" },
+                started_at_ms: win.from_ms,
+                ended_at_ms: null,
+                active_since_window_end_ms: win.to_ms - 180_000,
+                last_evaluated_window_end_ms: win.to_ms,
+                peak_consecutive_hits: 4,
+                peak_window: win,
+                peak_evidence: {
+                  upload_bytes: 80_000_000,
+                  download_bytes: 95_000_000,
+                  active_upload_minutes: 9,
+                  active_download_minutes: 8,
+                  distinct_remote_ips: 35,
+                  distinct_remote_ports: 12,
+                  unique_sessions: 140,
+                  bidirectional_peers: 30,
+                  top10_peer_upload_bytes: 70_000_000,
+                  unknown_bytes: 0,
+                },
+              },
+            ],
+          },
+          pagination: null,
+        }),
+      });
+    });
+
+    await page.goto(CLIENT_PAGE);
+    await page.getByRole("tab", { name: "Behaviors" }).click();
+
+    await expect(
+      page.getByTestId("behavior-card-sustained_bidirectional"),
+    ).toContainText("Sustained Bidirectional Traffic");
+    await expect(
+      page.getByTestId("behavior-card-device_multi_peer_upload"),
+    ).toContainText("Cross-Port Multi-Peer Upload");
+    await expect(page.getByTestId("behavior-history-item")).toContainText(
+      "Sustained Bidirectional Traffic",
+    );
+
+    await page.getByRole("button", { name: "Switch language" }).click();
+    await page.getByRole("option", { name: "简体中文" }).click();
+    await expect(
+      page.getByTestId("behavior-card-sustained_bidirectional"),
+    ).toContainText("持续双向大流量");
+    await expect(
+      page.getByTestId("behavior-card-device_multi_peer_upload"),
+    ).toContainText("跨端口多节点上传");
+  });
+
   test("records interactive walkthrough video when TB32_EVIDENCE_DIR is configured", async ({
     browser,
     request,
