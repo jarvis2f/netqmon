@@ -140,6 +140,10 @@ pub(crate) struct SessionColdBuckets {
 pub(crate) struct ContribArchive {
     store: ColdManifestStore<ContribArchiveState>,
     cow_threshold: usize,
+    /// Counts session bucket loads so tests can assert that the per-flow merge
+    /// path avoids scanning the archive when it cannot hold the session.
+    #[cfg(test)]
+    lookups: std::sync::atomic::AtomicU64,
 }
 
 impl ContribArchive {
@@ -151,9 +155,16 @@ impl ContribArchive {
             Self {
                 store,
                 cow_threshold: DEFAULT_CONTRIB_COW_THRESHOLD,
+                #[cfg(test)]
+                lookups: std::sync::atomic::AtomicU64::new(0),
             },
             manifest,
         ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_lookups(&self) -> u64 {
+        self.lookups.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -660,6 +671,9 @@ impl ContribArchive {
         session_id: &str,
         min_minute_ms: i64,
     ) -> io::Result<Option<SessionColdBuckets>> {
+        #[cfg(test)]
+        self.lookups
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(snapshot) = self.store.pin_for_query()? else {
             return Ok(None);
         };

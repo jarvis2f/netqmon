@@ -1167,6 +1167,69 @@ fn cold_recall_with_unchanged_dimension_keeps_attribution_metadata() {
 }
 
 #[test]
+fn new_session_merge_does_not_probe_cold_contributions() {
+    let (_dir, mut engine) = setup();
+    let before = engine.contrib_archive.test_lookups();
+    engine
+        .append_batch(
+            &batch(1, BASE, 10),
+            &[attributed_app("youtube", 0.9, "video")],
+            BASE,
+        )
+        .unwrap();
+    assert_eq!(
+        engine.contrib_archive.test_lookups(),
+        before,
+        "a session that started inside the cooling window cannot hold cold rows"
+    );
+
+    let mut late = batch(2, BASE + 30_000, 10);
+    late.flows[0].first_seen_unix_ms = BASE;
+    late.flows[0].last_seen_unix_ms = BASE + 30_000;
+    engine
+        .append_batch(
+            &late,
+            &[attributed_app("youtube-premium", 0.99, "video")],
+            BASE + 30_000,
+        )
+        .unwrap();
+    assert_eq!(
+        engine.contrib_archive.test_lookups(),
+        before,
+        "recently started sessions still cannot hold cold rows"
+    );
+}
+
+#[test]
+fn aged_session_key_change_still_loads_cold_contributions() {
+    let (_dir, mut engine) = setup();
+    engine
+        .append_batch(
+            &batch(1, BASE, 10),
+            &[attributed_app("youtube", 0.8, "video")],
+            BASE,
+        )
+        .unwrap();
+    let before = engine.contrib_archive.test_lookups();
+
+    let mut late = batch(2, BASE + 5 * 60_000, 10);
+    late.flows[0].first_seen_unix_ms = BASE;
+    late.flows[0].last_seen_unix_ms = BASE + 5 * 60_000;
+    engine
+        .append_batch(
+            &late,
+            &[attributed_app("youtube-premium", 0.99, "video")],
+            BASE + 5 * 60_000,
+        )
+        .unwrap();
+    assert_eq!(
+        engine.contrib_archive.test_lookups(),
+        before + 1,
+        "a session older than the cooling window must still consult cold rows"
+    );
+}
+
+#[test]
 fn cold_session_manifest_failure_keeps_hot_queries_available_and_allows_retry() {
     let (dir, mut backend) = setup();
     backend.set_test_hot_session_evict_enabled(true);

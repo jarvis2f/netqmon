@@ -453,6 +453,21 @@ impl Session {
         let mut loaded_cold = None;
         let mut updated_insights = None;
 
+        // Cold rows only carry a session's older minutes, so they can only
+        // need rewriting when a contribution key component changes. Loading
+        // them for an unchanged merge opens every contribution part that could
+        // hold the session hash, which re-reads the whole cold archive on the
+        // per-flow merge path.
+        let cold_keys_may_change = attribution_changed || device_changed || scope_changed;
+        // Cooling only moves minutes older than the cooling window, so a
+        // session that started inside it cannot have cold rows yet. New flows
+        // create such sessions constantly, and probing the archive for them
+        // scans every part that covers the session hash.
+        let first_minute_ms =
+            Tier::Minute.floor(i64::try_from(self.fact.key.started_at_ms).unwrap_or(0));
+        let cooling_cutoff_ms = observed_at_ms.saturating_sub(CONTRIBUTION_COOLING_WINDOW_MS);
+        let cold_rows_possible = first_minute_ms < cooling_cutoff_ms;
+
         // A device change is only safe when every contribution that carries the
         // session's traffic can move with it. Missing hot/cold rows would leave
         // rollup bytes on the old device, so keep the existing device instead.
@@ -462,7 +477,9 @@ impl Session {
             covered[1] = covered[1].saturating_add(value.total.download_bytes);
             covered[2] = covered[2].saturating_add(value.total.packets);
         }
-        if self.has_traffic()
+        if cold_rows_possible
+            && cold_keys_may_change
+            && self.has_traffic()
             && let Some(contrib_archive) = contrib_archive.as_deref()
         {
             let session_id = self.session_id(ingest)?;
