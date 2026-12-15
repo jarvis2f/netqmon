@@ -1,4 +1,4 @@
-.PHONY: build test lint fmt install-hooks build-agent build-controller build-ui
+.PHONY: build test lint fmt install-hooks build-agent build-controller build-ui dev-ui
 
 build:
 	cargo build --workspace
@@ -29,6 +29,9 @@ build-controller:
 
 build-ui:
 	pnpm build
+
+dev-ui:
+	pnpm dev:ui
 
 .PHONY: check-quick check-changed check-full check-docs check-hardware
 check-quick check-changed check-full check-docs check-hardware:
