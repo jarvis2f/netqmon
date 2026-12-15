@@ -247,11 +247,14 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         })
         .map_err(|err| classify_map_error("sample_budgets", err))?;
     if !config.sample_enabled {
-        open_skeleton
-            .maps
-            .sample_events
-            .set_max_entries(4096)
-            .map_err(|err| classify_map_error("sample_events", err))?;
+        let default_entries = open_skeleton.maps.sample_events.max_entries();
+        if let Some(size) = disabled_sample_ringbuf_size(system_page_size(), default_entries) {
+            open_skeleton
+                .maps
+                .sample_events
+                .set_max_entries(size)
+                .map_err(|err| classify_map_error("sample_events", err))?;
+        }
     }
     open_skeleton.progs.netqmon_attach_probe.set_autoload(false);
     if let Some(rodata) = open_skeleton.maps.rodata_data.as_deref_mut() {
@@ -2932,6 +2935,55 @@ config defaults
             Some(SAMPLE_EVENT_HEADER_SIZE + 100)
         );
     }
+
+    #[test]
+    fn disabled_sample_ringbuf_aligns_to_kernel_page_size() {
+        const DEFAULT_RINGBUF: u32 = 1 << 20;
+        assert_eq!(
+            super::disabled_sample_ringbuf_size(Some(4096), DEFAULT_RINGBUF),
+            Some(4096)
+        );
+        assert_eq!(
+            super::disabled_sample_ringbuf_size(Some(16_384), DEFAULT_RINGBUF),
+            Some(16_384)
+        );
+        assert_eq!(
+            super::disabled_sample_ringbuf_size(Some(65_536), DEFAULT_RINGBUF),
+            Some(65_536)
+        );
+        assert_eq!(
+            super::disabled_sample_ringbuf_size(Some(DEFAULT_RINGBUF as usize), DEFAULT_RINGBUF),
+            None
+        );
+        assert_eq!(
+            super::disabled_sample_ringbuf_size(Some(12_288), DEFAULT_RINGBUF),
+            None
+        );
+        assert_eq!(
+            super::disabled_sample_ringbuf_size(None, DEFAULT_RINGBUF),
+            None
+        );
+    }
+}
+
+#[allow(unsafe_code)]
+fn system_page_size() -> Option<usize> {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and returns either the
+    // kernel page size or `-1` on error.
+    let size = unsafe { nix::libc::sysconf(nix::libc::_SC_PAGESIZE) };
+    usize::try_from(size).ok().filter(|&value| value > 0)
+}
+
+/// Computes the smallest valid `BPF_MAP_TYPE_RINGBUF` size (a power-of-two
+/// multiple of the kernel page size) when sampling is disabled, never growing
+/// beyond the compiled skeleton's default `max_entries`.
+fn disabled_sample_ringbuf_size(page_size: Option<usize>, default_entries: u32) -> Option<u32> {
+    let page = page_size?.max(4096);
+    if !page.is_power_of_two() {
+        return None;
+    }
+    let candidate = u32::try_from(page).ok()?;
+    (candidate < default_entries).then_some(candidate)
 }
 
 fn read_indexed_counter<M: MapCore>(map: &M, index: u32) -> u64 {
