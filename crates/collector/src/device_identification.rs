@@ -231,18 +231,18 @@ impl DeviceIdentifier {
                     evidence: vec![device_text_input("destination", domain)],
                 })
                 .collect();
-            let mut matches = match classifier.classify_devices(inputs) {
-                Ok(matches) => matches,
+            let (mut matches, classify_ok) = match classifier.classify_devices(inputs) {
+                Ok(matches) => (matches, true),
                 Err(error) => {
                     tracing::debug!(%error, "classifier destination evidence skipped");
-                    HashMap::new()
+                    (HashMap::new(), false)
                 }
             };
             let post_context = classifier.rule_context();
             let mut cache_updates: Vec<(String, Vec<DeviceEvidenceResult>)> = Vec::new();
             for (id, domain) in misses {
                 let matched = matches.remove(&id.to_string()).unwrap_or_default();
-                if cache.is_some() && post_context.is_some() {
+                if classify_ok && cache.is_some() && post_context.is_some() {
                     cache_updates.push((domain.to_owned(), matched.clone()));
                 }
                 domain_results[id] = Some(matched);

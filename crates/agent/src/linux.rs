@@ -1582,11 +1582,17 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         let next_wakeup = next_poll.min(next_batch).min(next_interface_reconcile);
         let wait_timeout =
             SHUTDOWN_POLL_INTERVAL.min(next_wakeup.saturating_duration_since(Instant::now()));
-        if !wait_timeout.is_zero()
-            && let Err(error) = ring_buffer.poll(wait_timeout)
-        {
-            log_warn(log_level, format_args!("ring buffer poll failed: {error}"));
-            thread::sleep(wait_timeout);
+        if !wait_timeout.is_zero() {
+            if wait_timeout < Duration::from_millis(1) {
+                // `libbpf-rs` truncates `Duration` to whole milliseconds; avoid
+                // calling non-blocking `ring_buffer__poll(..., 0)` in a tight spin.
+                thread::sleep(wait_timeout);
+            } else if let Err(error) = ring_buffer.poll(wait_timeout)
+                && error.kind() != ErrorKind::Interrupted
+            {
+                log_warn(log_level, format_args!("ring buffer poll failed: {error}"));
+                thread::sleep(wait_timeout);
+            }
         }
     }
 

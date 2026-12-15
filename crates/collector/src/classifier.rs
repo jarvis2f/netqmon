@@ -132,6 +132,7 @@ const METADATA_CACHE_TTL: Duration = Duration::from_secs(300);
 #[derive(Default)]
 struct MetadataCache {
     entries: HashMap<(u8, String), (Option<EntityMetadata>, Instant)>,
+    epoch: u64,
 }
 
 impl MetadataCache {
@@ -142,13 +143,24 @@ impl MetadataCache {
         }
     }
 
-    fn get(&self, kind: EntityKind, id: &str) -> Option<Option<EntityMetadata>> {
+    fn get(&self, kind: EntityKind, id: &str) -> (Option<Option<EntityMetadata>>, u64) {
         let key = (Self::kind_tag(kind), id.to_owned());
-        let (value, inserted_at) = self.entries.get(&key)?;
-        (inserted_at.elapsed() < METADATA_CACHE_TTL).then(|| value.clone())
+        let hit = self.entries.get(&key).and_then(|(value, inserted_at)| {
+            (inserted_at.elapsed() < METADATA_CACHE_TTL).then(|| value.clone())
+        });
+        (hit, self.epoch)
     }
 
-    fn insert(&mut self, kind: EntityKind, id: &str, value: Option<EntityMetadata>) {
+    fn insert_if_epoch(
+        &mut self,
+        expected_epoch: u64,
+        kind: EntityKind,
+        id: &str,
+        value: Option<EntityMetadata>,
+    ) {
+        if self.epoch != expected_epoch {
+            return;
+        }
         if self.entries.len() >= METADATA_CACHE_CAPACITY {
             let now = Instant::now();
             self.entries.retain(|_, (_, inserted_at)| {
@@ -166,6 +178,7 @@ impl MetadataCache {
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.epoch = self.epoch.wrapping_add(1);
     }
 }
 
@@ -432,6 +445,13 @@ impl ClassifierHandle {
             .clone()
     }
 
+    fn clear_metadata_cache(&self) {
+        self.metadata_cache
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
     fn observe_rule_context(&self, ctx: Option<RuleContext>) {
         if let Some(ctx) = ctx {
             let mut slot = self
@@ -441,10 +461,7 @@ impl ClassifierHandle {
             if slot.as_ref() != Some(&ctx) {
                 *slot = Some(ctx);
                 drop(slot);
-                self.metadata_cache
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clear();
+                self.clear_metadata_cache();
             }
         }
     }
@@ -502,9 +519,12 @@ impl ClassifierHandle {
     pub fn reload_rules(&self) -> Result<netqmon_classifier_client::RuleStats, String> {
         #[cfg(test)]
         if self.test_mode {
+            self.clear_metadata_cache();
             return Ok(fixture_rule_stats());
         }
-        self.request(ClassifierClient::reload_rules)
+        let stats = self.request(ClassifierClient::reload_rules)?;
+        self.clear_metadata_cache();
+        Ok(stats)
     }
 
     pub fn identity(&self) -> Result<netqmon_classifier_client::ClassifierIdentity, String> {
@@ -534,9 +554,12 @@ impl ClassifierHandle {
                 .test_entitlement
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(res.clone());
+            self.clear_metadata_cache();
             return Ok(res);
         }
-        self.request(|client| client.apply_entitlement(entitlement))
+        let result = self.request(|client| client.apply_entitlement(entitlement))?;
+        self.clear_metadata_cache();
+        Ok(result)
     }
 
     pub fn entitlement_status(&self) -> Result<ClassifierEntitlement, String> {
@@ -701,13 +724,13 @@ impl ClassifierHandle {
         if self.test_mode {
             return fixture_metadata(kind, id);
         }
-        if let Some(cached) = self
+        let (cached, pre_epoch) = self
             .metadata_cache
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(kind, id)
-        {
-            return cached;
+            .get(kind, id);
+        if let Some(hit) = cached {
+            return hit;
         }
         let Ok(raw) = self.request(|client| client.metadata(kind, id)) else {
             return None;
@@ -716,7 +739,7 @@ impl ClassifierHandle {
         self.metadata_cache
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(kind, id, mapped.clone());
+            .insert_if_epoch(pre_epoch, kind, id, mapped.clone());
         mapped
     }
     pub fn match_flow_samples(
@@ -1583,5 +1606,24 @@ mod tests {
 
         drop(handle);
         assert_eq!(server.join().unwrap(), vec![32, 128, 2]);
+    }
+
+    #[test]
+    fn metadata_cache_rejects_stale_epoch_insert_after_clear() {
+        let mut cache = MetadataCache::default();
+        let (hit, pre_epoch) = cache.get(EntityKind::Application, "youtube");
+        assert!(hit.is_none());
+
+        // Rule reload clears cache and advances epoch while an older RPC is in flight.
+        cache.clear();
+        cache.insert_if_epoch(pre_epoch, EntityKind::Application, "youtube", None);
+
+        let (after_stale, current_epoch) = cache.get(EntityKind::Application, "youtube");
+        assert!(after_stale.is_none());
+        assert_ne!(current_epoch, pre_epoch);
+
+        cache.insert_if_epoch(current_epoch, EntityKind::Application, "youtube", None);
+        let (cached_miss, _) = cache.get(EntityKind::Application, "youtube");
+        assert_eq!(cached_miss, Some(None));
     }
 }
