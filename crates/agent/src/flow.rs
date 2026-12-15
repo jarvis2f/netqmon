@@ -135,7 +135,7 @@ pub struct FlowDelta {
     pub counters: FlowCounters,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct FlowRuntimeState {
     counters: FlowCounters,
     last_activity: Duration,
@@ -148,6 +148,20 @@ struct FlowRuntimeState {
     /// post-close traffic. Accounting continues; a fresh `first_seen_ns`
     /// starts a new lifetime and clears this marker.
     ended: bool,
+    cached_policy_flow_id: Option<(u64, String)>,
+}
+
+impl FlowRuntimeState {
+    fn policy_id(&mut self, boot_id: &str, key: &FlowKey, first_seen_ns: u64) -> String {
+        if let Some((cached_ns, ref id)) = self.cached_policy_flow_id
+            && cached_ns == first_seen_ns
+        {
+            return id.clone();
+        }
+        let id = policy_flow_id(boot_id, key, first_seen_ns);
+        self.cached_policy_flow_id = Some((first_seen_ns, id.clone()));
+        id
+    }
 }
 
 #[derive(Debug)]
@@ -207,50 +221,51 @@ impl FlowRuntime {
     ) -> FlowRuntimeUpdate {
         let mut update = FlowRuntimeUpdate::default();
         for (key, counters) in current {
-            if let Some(previous) = self.flows.get_mut(&key)
-                && counters.first_seen_ns != 0
-                && previous.counters.first_seen_ns != 0
-                && counters.first_seen_ns != previous.counters.first_seen_ns
-            {
-                if !previous.ended {
-                    update.lifecycle_events.push(FlowLifecycleEvent {
-                        key: key.clone(),
-                        policy_flow_id: policy_ids_enabled.then(|| {
-                            policy_flow_id(&self.boot_id, &key, previous.counters.first_seen_ns)
-                        }),
-                        first_seen_ns: previous.counters.first_seen_ns,
-                        state: FlowState::End,
-                    });
-                }
-                previous.counters = FlowCounters::default();
-                previous.lifecycle_state = FlowState::Idle;
-                previous.ended = false;
-            }
             let state = self.flows.entry(key.clone()).or_insert(FlowRuntimeState {
                 counters: FlowCounters::default(),
                 last_activity: now,
                 lifecycle_state: FlowState::Idle,
                 ended: false,
+                cached_policy_flow_id: None,
             });
+            if counters.first_seen_ns != 0
+                && state.counters.first_seen_ns != 0
+                && counters.first_seen_ns != state.counters.first_seen_ns
+            {
+                if !state.ended {
+                    let prev_first_seen = state.counters.first_seen_ns;
+                    update.lifecycle_events.push(FlowLifecycleEvent {
+                        key: key.clone(),
+                        policy_flow_id: policy_ids_enabled
+                            .then(|| state.policy_id(&self.boot_id, &key, prev_first_seen)),
+                        first_seen_ns: prev_first_seen,
+                        state: FlowState::End,
+                    });
+                }
+                state.counters = FlowCounters::default();
+                state.lifecycle_state = FlowState::Idle;
+                state.ended = false;
+                state.cached_policy_flow_id = None;
+            }
             let packets = monotonic_delta(counters.packets, state.counters.packets);
             let bytes = monotonic_delta(counters.bytes, state.counters.bytes);
             state.counters = counters;
             if packets != 0 || bytes != 0 {
                 state.last_activity = now;
+                let cached_id = policy_ids_enabled
+                    .then(|| state.policy_id(&self.boot_id, &key, counters.first_seen_ns));
                 if !state.ended && state.lifecycle_state != FlowState::Active {
                     state.lifecycle_state = FlowState::Active;
                     update.lifecycle_events.push(FlowLifecycleEvent {
                         key: key.clone(),
-                        policy_flow_id: policy_ids_enabled
-                            .then(|| policy_flow_id(&self.boot_id, &key, counters.first_seen_ns)),
+                        policy_flow_id: cached_id.clone(),
                         first_seen_ns: counters.first_seen_ns,
                         state: FlowState::Active,
                     });
                 }
                 update.deltas.push(FlowDelta {
                     key: key.clone(),
-                    policy_flow_id: policy_ids_enabled
-                        .then(|| policy_flow_id(&self.boot_id, &key, counters.first_seen_ns)),
+                    policy_flow_id: cached_id,
                     packets,
                     bytes,
                     counters,
@@ -265,13 +280,14 @@ impl FlowRuntime {
                 update.lifecycle_events.push(FlowLifecycleEvent {
                     key: key.clone(),
                     policy_flow_id: policy_ids_enabled
-                        .then(|| policy_flow_id(&self.boot_id, &key, counters.first_seen_ns)),
+                        .then(|| state.policy_id(&self.boot_id, &key, counters.first_seen_ns)),
                     first_seen_ns: counters.first_seen_ns,
                     state: FlowState::End,
                 });
             }
         }
 
+        let boot_id = &self.boot_id;
         let tcp_idle_timeout = self.tcp_idle_timeout;
         let udp_idle_timeout = self.udp_idle_timeout;
         self.flows.retain(|key, state| {
@@ -283,12 +299,12 @@ impl FlowRuntime {
             let inactive_for = now.saturating_sub(state.last_activity);
             if inactive_for >= timeout {
                 if !state.ended {
+                    let first_seen = state.counters.first_seen_ns;
                     update.lifecycle_events.push(FlowLifecycleEvent {
                         key: key.clone(),
-                        policy_flow_id: policy_ids_enabled.then(|| {
-                            policy_flow_id(&self.boot_id, key, state.counters.first_seen_ns)
-                        }),
-                        first_seen_ns: state.counters.first_seen_ns,
+                        policy_flow_id: policy_ids_enabled
+                            .then(|| state.policy_id(boot_id, key, first_seen)),
+                        first_seen_ns: first_seen,
                         state: FlowState::End,
                     });
                 }
@@ -296,12 +312,12 @@ impl FlowRuntime {
             } else {
                 if inactive_for > Duration::ZERO && state.lifecycle_state == FlowState::Active {
                     state.lifecycle_state = FlowState::Idle;
+                    let first_seen = state.counters.first_seen_ns;
                     update.lifecycle_events.push(FlowLifecycleEvent {
                         key: key.clone(),
-                        policy_flow_id: policy_ids_enabled.then(|| {
-                            policy_flow_id(&self.boot_id, key, state.counters.first_seen_ns)
-                        }),
-                        first_seen_ns: state.counters.first_seen_ns,
+                        policy_flow_id: policy_ids_enabled
+                            .then(|| state.policy_id(boot_id, key, first_seen)),
+                        first_seen_ns: first_seen,
                         state: FlowState::Idle,
                     });
                 }
@@ -327,10 +343,13 @@ pub fn policy_flow_id(boot_id: &str, key: &FlowKey, first_seen_ns: u64) -> Strin
     hasher.update(key.destination_port.to_be_bytes());
     hasher.update(first_seen_ns.to_ne_bytes());
     let digest = hasher.finalize();
-    digest[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 32];
+    for (idx, &byte) in digest[..16].iter().enumerate() {
+        out[idx * 2] = HEX[(byte >> 4) as usize];
+        out[idx * 2 + 1] = HEX[(byte & 0x0f) as usize];
+    }
+    String::from_utf8(out.to_vec()).expect("hex ASCII is valid UTF-8")
 }
 
 fn monotonic_delta(current: u64, previous: u64) -> u64 {

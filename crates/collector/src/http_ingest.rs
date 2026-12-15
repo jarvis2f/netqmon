@@ -259,69 +259,82 @@ pub(crate) async fn telemetry(
             "unsupported content encoding",
         );
     };
-    let batch = match decode_telemetry_batch(&body, encoding) {
-        Ok(batch) => batch,
-        Err(DecodeError::TooLarge) => {
-            return error(StatusCode::PAYLOAD_TOO_LARGE, "decoded batch is too large");
-        }
-        Err(_) => return error(StatusCode::BAD_REQUEST, "invalid telemetry batch"),
-    };
-    if let Err(metadata) = validate_batch_metadata(&batch) {
-        return error(StatusCode::UNPROCESSABLE_ENTITY, &metadata.to_string());
-    }
-    if batch.gateway_id != identity.gateway_id {
-        return error(
-            StatusCode::FORBIDDEN,
-            "gateway_id does not match agent token",
-        );
-    }
-    if batch.flows.len() > MAX_FLOWS_PER_BATCH {
-        return error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "too many flows in telemetry batch",
-        );
-    }
-    if batch.device_discovery_observations.len() > MAX_DISCOVERY_OBSERVATIONS_PER_BATCH {
-        return error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "too many device discovery observations in telemetry batch",
-        );
-    }
-    if batch.probe_results.len() > MAX_PROBE_RESULTS_PER_BATCH
-        || batch.probe_results.iter().any(|result| {
-            matches!(
-                result.outcome.as_ref(),
-                Some(ProbeOutcome::Favicon(favicon))
-                    if favicon.sha256.len() > MAX_HASHES_PER_FAVICON_RESULT
-                        || favicon.sha256.iter().any(|digest| digest.len() != 32)
-            )
-        })
-    {
-        return error(StatusCode::PAYLOAD_TOO_LARGE, "invalid probe results");
-    }
     let ingest_started = std::time::Instant::now();
-    let flow_count = batch.flows.len();
-    // Ingest takes the collector state lock, classifies and commits. Run it on
-    // the blocking pool so one slow batch cannot stall the async runtime that
-    // also serves other gateways, health checks and the realtime stream.
+    let encoded_bytes = body.len();
     let ingest_state = state.clone();
-    let disposition =
-        match tokio::task::spawn_blocking(move || ingest_state.accept_batch(&batch)).await {
-            Ok(result) => result,
-            Err(join_error) => {
-                tracing::error!(%join_error, "telemetry ingest task failed");
-                return error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "telemetry ingestion failed",
-                );
+    let gateway_id = identity.gateway_id;
+    let outcome = match tokio::task::spawn_blocking(move || {
+        let batch = match decode_telemetry_batch(&body, encoding) {
+            Ok(batch) => batch,
+            Err(DecodeError::TooLarge) => {
+                return Err(error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "decoded batch is too large",
+                ));
             }
+            Err(_) => return Err(error(StatusCode::BAD_REQUEST, "invalid telemetry batch")),
         };
+        if let Err(metadata) = validate_batch_metadata(&batch) {
+            return Err(error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &metadata.to_string(),
+            ));
+        }
+        if batch.gateway_id != gateway_id {
+            return Err(error(
+                StatusCode::FORBIDDEN,
+                "gateway_id does not match agent token",
+            ));
+        }
+        if batch.flows.len() > MAX_FLOWS_PER_BATCH {
+            return Err(error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too many flows in telemetry batch",
+            ));
+        }
+        if batch.device_discovery_observations.len() > MAX_DISCOVERY_OBSERVATIONS_PER_BATCH {
+            return Err(error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too many device discovery observations in telemetry batch",
+            ));
+        }
+        if batch.probe_results.len() > MAX_PROBE_RESULTS_PER_BATCH
+            || batch.probe_results.iter().any(|result| {
+                matches!(
+                    result.outcome.as_ref(),
+                    Some(ProbeOutcome::Favicon(favicon))
+                        if favicon.sha256.len() > MAX_HASHES_PER_FAVICON_RESULT
+                            || favicon.sha256.iter().any(|digest| digest.len() != 32)
+                )
+            })
+        {
+            return Err(error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid probe results",
+            ));
+        }
+        let flow_count = batch.flows.len();
+        Ok((flow_count, ingest_state.accept_owned_batch(batch)))
+    })
+    .await
+    {
+        Ok(Ok(result)) => result,
+        Ok(Err(response)) => return response,
+        Err(join_error) => {
+            tracing::error!(%join_error, "telemetry ingest task failed");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "telemetry ingestion failed",
+            );
+        }
+    };
+    let (flow_count, disposition) = outcome;
     let ingest_elapsed = ingest_started.elapsed();
     if ingest_elapsed >= std::time::Duration::from_secs(2) {
         tracing::warn!(
             elapsed_ms = u64::try_from(ingest_elapsed.as_millis()).unwrap_or(u64::MAX),
             flows = flow_count,
-            encoded_bytes = body.len(),
+            encoded_bytes,
             "slow telemetry batch processing"
         );
     }

@@ -13,7 +13,6 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusqlite::OptionalExtension;
 use rusqlite::params;
-use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1090,16 +1089,13 @@ async fn client_related(
         Ok(value) => value,
         Err(message) => return api_error(StatusCode::BAD_REQUEST, "invalid_scope", message),
     };
-    // Resolve the client identity from the control-plane database, then release
-    // the read snapshot before any traffic scan starts.
-    let (identity, classifier) = {
-        let inner = state.query();
-        let identity = match store::device_identity(inner.storage.connection(), id) {
-            Ok(identity) => identity,
-            Err(error) => return store::respond(Err(error)),
-        };
-        (identity, inner.classifier.clone())
+    // Resolve the client identity via the bounded in-memory cache (falling back
+    // to SQLite only on miss) before any traffic scan starts.
+    let identity = match state.resolve_device_identity(id) {
+        Ok(identity) => identity,
+        Err(error) => return store::respond(Err(error)),
     };
+    let classifier = state.query_classifier.clone();
     if let Some(traffic_queries) = &state.traffic_queries {
         return store::serve(traffic_queries, |queries| {
             queries.client_related(
@@ -1199,18 +1195,12 @@ async fn client_associations_v2(
         Ok(value) => value,
         Err(message) => return api_error(StatusCode::BAD_REQUEST, "invalid_scope", message),
     };
-    let (identity, classifier, geo_provider) = {
-        let inner = state.query();
-        let identity = match store::device_identity(inner.storage.connection(), id) {
-            Ok(identity) => identity,
-            Err(error) => return store::respond(Err(error)),
-        };
-        (
-            identity,
-            inner.classifier.clone(),
-            std::sync::Arc::clone(&inner.geo_provider),
-        )
+    let identity = match state.resolve_device_identity(id) {
+        Ok(identity) => identity,
+        Err(error) => return store::respond(Err(error)),
     };
+    let classifier = state.query_classifier.clone();
+    let geo_provider = state.query_geo_provider();
     if let Some(traffic_queries) = &state.traffic_queries {
         return store::serve(traffic_queries, |queries| {
             store::respond(
@@ -1295,14 +1285,11 @@ async fn client_flows_v2(
         Ok(value) => value,
         Err(message) => return api_error(StatusCode::BAD_REQUEST, "invalid_scope", message),
     };
-    let (identity, classifier) = {
-        let inner = state.query();
-        let identity = match store::device_identity(inner.storage.connection(), id) {
-            Ok(identity) => identity,
-            Err(error) => return store::respond(Err(error)),
-        };
-        (identity, inner.classifier.clone())
+    let identity = match state.resolve_device_identity(id) {
+        Ok(identity) => identity,
+        Err(error) => return store::respond(Err(error)),
     };
+    let classifier = state.query_classifier.clone();
     if let Some(traffic_queries) = &state.traffic_queries {
         return store::serve(traffic_queries, |queries| {
             store::respond(
@@ -2168,22 +2155,11 @@ async fn insights(
     storage_error(TRAFFIC_BACKEND_UNAVAILABLE)
 }
 
-fn accumulate_geo_value(
-    inner: &crate::QueryContext<'_>,
+fn accumulate_geo_record(
     accumulator: &mut geo_accumulator::GeoAccumulator,
-    address: Vec<u8>,
+    record: Option<netqmon_geo::GeoRecord>,
     bytes: u64,
-    lang: Option<&str>,
 ) -> rusqlite::Result<()> {
-    let record = format_ip(&address).parse::<IpAddr>().ok().and_then(|ip| {
-        match inner.geo_provider.lookup_with_lang(ip, lang) {
-            Ok(record) => record,
-            Err(error) => {
-                tracing::warn!(%ip, %error, "Geo lookup failed");
-                None
-            }
-        }
-    });
     let Some(record) = record else {
         accumulator.add_unknown(bytes);
         return Ok(());
@@ -2201,6 +2177,25 @@ fn accumulate_geo_value(
         accumulator.add_asn(asn, organization, bytes)?;
     }
     Ok(())
+}
+
+fn accumulate_geo_value(
+    inner: &crate::QueryContext<'_>,
+    accumulator: &mut geo_accumulator::GeoAccumulator,
+    address: Vec<u8>,
+    bytes: u64,
+    lang: Option<&str>,
+) -> rusqlite::Result<()> {
+    let record = crate::decode_ip(&address).and_then(|ip| {
+        match inner.geo_provider.lookup_with_lang(ip, lang) {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(%ip, %error, "Geo lookup failed");
+                None
+            }
+        }
+    });
+    accumulate_geo_record(accumulator, record, bytes)
 }
 
 fn geo_summary_value(
@@ -2278,91 +2273,102 @@ fn geo_summary_value(
     })
 }
 
-fn query_clients(
+fn query_clients_page(
     connection: &Connection,
-    page: Page,
-    projected_traffic: &str,
+    page_rows: &[(i64, i64, i64, i64)],
     traffic_last_seen: &HashMap<i64, i64>,
-) -> rusqlite::Result<(Vec<Value>, u64)> {
-    let total: i64 = scalar(connection, "SELECT COUNT(*) FROM devices", [])?;
-    let traffic_json = projected_traffic;
-    let last_traffic_seen_map = traffic_last_seen;
-    let sql = "WITH client_page AS (
-             SELECT d.id AS device_id,
-                    COALESCE(SUM(t.upload_bytes), 0) AS upload_bytes,
-                    COALESCE(SUM(t.download_bytes), 0) AS download_bytes,
-                    COALESCE(SUM(t.flow_count), 0) AS flow_count,
-                    SUM(COALESCE(t.upload_bytes, 0) + COALESCE(t.download_bytes, 0)) AS sort_bytes
-             FROM devices d LEFT JOIN (
-                 SELECT value->>0 AS device_id, value->>1 AS upload_bytes,
-                        value->>2 AS download_bytes, value->>3 AS flow_count
-                 FROM json_each(?3)
-             ) t ON t.device_id = d.id
-             GROUP BY d.id ORDER BY sort_bytes DESC, d.id LIMIT ?1 OFFSET ?2
-         )
-         SELECT d.id, d.mac, COALESCE(d.display_name, d.hostname, ''), d.vendor,
-                COALESCE(d.device_type_override, d.device_type), d.os_family, d.model, d.identity_confidence,
-                COALESCE((SELECT json_group_array(json_object(
-                    'source', e.source, 'field', e.field, 'value', e.value,
-                    'confidence', e.confidence, 'first_seen', e.first_seen,
-                    'last_seen', e.last_seen, 'hit_count', e.hit_count,
-                    'metadata_json', e.metadata_json))
-                  FROM device_evidence e WHERE e.gateway_id = d.gateway_id AND e.mac = d.mac), '[]'),
-                d.vendor_confidence, d.device_type_confidence, d.os_confidence,
-                d.model_confidence, d.private_mac, d.last_seen,
-                CAST(NULL AS INTEGER),
-                p.upload_bytes, p.download_bytes, p.flow_count,
-                (SELECT ip FROM device_addresses a WHERE a.device_id = d.id
-                 ORDER BY a.last_seen DESC, a.ip_version LIMIT 1),
-                CASE WHEN (SELECT COUNT(*) FROM device_addresses a WHERE a.device_id=d.id)=1
-                     THEN (SELECT application_id FROM device_addresses a WHERE a.device_id=d.id LIMIT 1)
-                END,
-                CASE WHEN (SELECT COUNT(*) FROM device_addresses a WHERE a.device_id=d.id)=1
-                     THEN (SELECT application_confidence FROM device_addresses a WHERE a.device_id=d.id LIMIT 1)
-                     ELSE 0 END,
-                CASE WHEN (SELECT COUNT(*) FROM device_addresses a WHERE a.device_id=d.id)=1
-                     THEN (SELECT application_source FROM device_addresses a WHERE a.device_id=d.id LIMIT 1)
-                END, d.device_type_override, d.hostname
-         FROM client_page p JOIN devices d ON d.id = p.device_id
-         ORDER BY p.sort_bytes DESC, d.id";
-    let mut statement = connection.prepare(sql)?;
-    let map_row = |row: &Row<'_>| {
-        let device_id: i64 = row.get(0)?;
-        let mac: Vec<u8> = row.get(1)?;
-        let ip = row
-            .get::<_, Option<Vec<u8>>>(19)?
-            .map(|value| format_ip(&value));
-        let last_traffic_seen = last_traffic_seen_map.get(&device_id).copied();
-        Ok(json!({
-            "id": device_id,
-            "mac": format_mac(&mac),
-            "name": row.get::<_, String>(2)?,
-            "vendor": row.get::<_, Option<String>>(3)?,
-            "identity": device_identity_json(row, 3)?,
-            "last_seen": row.get::<_, i64>(14)?,
-            "last_traffic_seen": last_traffic_seen,
-            "upload_bytes": row.get::<_, i64>(16)?,
-            "download_bytes": row.get::<_, i64>(17)?,
-            "flow_count": row.get::<_, i64>(18)?,
-            "ip": ip,
-            "self_host_application": row.get::<_, Option<String>>(20)?.map(|application_id| json!({
-                "application_id": application_id,
-                "confidence": row.get::<_, f64>(21).unwrap_or(0.0),
-                "source": row.get::<_, Option<String>>(22).ok().flatten(),
-                "role": "server",
-            })),
-            "hostname": row.get::<_, Option<String>>(24)?,
-        }))
-    };
-    let values = [
-        SqlValue::Integer(i64::from(page.limit)),
-        SqlValue::Integer(to_i64(page.offset)),
-        SqlValue::Text(traffic_json.to_owned()),
-    ];
-    let items = statement
-        .query_map(rusqlite::params_from_iter(values), map_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok((items, to_u64(total)))
+) -> rusqlite::Result<Vec<Value>> {
+    if page_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut by_id: HashMap<i64, Value> = HashMap::with_capacity(page_rows.len());
+    let traffic_by_id: HashMap<i64, (i64, i64, i64)> = page_rows
+        .iter()
+        .map(|&(id, up, down, flows)| (id, (up, down, flows)))
+        .collect();
+    for chunk in page_rows.chunks(500) {
+        let mut placeholders = String::with_capacity(chunk.len() * 2);
+        for idx in 0..chunk.len() {
+            if idx > 0 {
+                placeholders.push(',');
+            }
+            placeholders.push('?');
+        }
+        let sql = format!(
+            "SELECT d.id, d.mac, COALESCE(d.display_name, d.hostname, ''), d.vendor,
+                    COALESCE(d.device_type_override, d.device_type), d.os_family, d.model, d.identity_confidence,
+                    COALESCE((SELECT json_group_array(json_object(
+                        'source', e.source, 'field', e.field, 'value', e.value,
+                        'confidence', e.confidence, 'first_seen', e.first_seen,
+                        'last_seen', e.last_seen, 'hit_count', e.hit_count,
+                        'metadata_json', e.metadata_json))
+                      FROM device_evidence e WHERE e.gateway_id = d.gateway_id AND e.mac = d.mac), '[]'),
+                    d.vendor_confidence, d.device_type_confidence, d.os_confidence,
+                    d.model_confidence, d.private_mac, d.last_seen,
+                    (SELECT ip FROM device_addresses a WHERE a.device_id = d.id
+                     ORDER BY a.last_seen DESC, a.ip_version LIMIT 1),
+                    CASE WHEN EXISTS(SELECT 1 FROM device_addresses a WHERE a.device_id = d.id)
+                          AND NOT EXISTS(SELECT 1 FROM device_addresses a WHERE a.device_id = d.id LIMIT 1 OFFSET 1)
+                         THEN 1 ELSE 0 END,
+                    (SELECT application_id FROM device_addresses a WHERE a.device_id = d.id LIMIT 1),
+                    (SELECT application_confidence FROM device_addresses a WHERE a.device_id = d.id LIMIT 1),
+                    (SELECT application_source FROM device_addresses a WHERE a.device_id = d.id LIMIT 1),
+                    d.device_type_override, d.hostname
+             FROM devices d
+             WHERE d.id IN ({placeholders})"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let mut rows =
+            statement.query(rusqlite::params_from_iter(chunk.iter().map(|&(id, ..)| id)))?;
+        while let Some(row) = rows.next()? {
+            let device_id: i64 = row.get(0)?;
+            let mac: Vec<u8> = row.get(1)?;
+            let ip = row
+                .get::<_, Option<Vec<u8>>>(15)?
+                .map(|value| format_ip(&value));
+            let single_addr: i64 = row.get(16)?;
+            let self_host_application = if single_addr == 1 {
+                row.get::<_, Option<String>>(17)?.map(|application_id| {
+                    json!({
+                        "application_id": application_id,
+                        "confidence": row.get::<_, f64>(18).unwrap_or(0.0),
+                        "source": row.get::<_, Option<String>>(19).ok().flatten(),
+                        "role": "server",
+                    })
+                })
+            } else {
+                None
+            };
+            let (upload_bytes, download_bytes, flow_count) =
+                traffic_by_id.get(&device_id).copied().unwrap_or((0, 0, 0));
+            let last_traffic_seen = traffic_last_seen.get(&device_id).copied();
+            by_id.insert(
+                device_id,
+                json!({
+                    "id": device_id,
+                    "mac": format_mac(&mac),
+                    "name": row.get::<_, String>(2)?,
+                    "vendor": row.get::<_, Option<String>>(3)?,
+                    "identity": device_identity_json(row, 3)?,
+                    "last_seen": row.get::<_, i64>(14)?,
+                    "last_traffic_seen": last_traffic_seen,
+                    "upload_bytes": upload_bytes,
+                    "download_bytes": download_bytes,
+                    "flow_count": flow_count,
+                    "ip": ip,
+                    "self_host_application": self_host_application,
+                    "hostname": row.get::<_, Option<String>>(21)?,
+                }),
+            );
+        }
+    }
+    let mut items = Vec::with_capacity(page_rows.len());
+    for &(device_id, ..) in page_rows {
+        if let Some(item) = by_id.remove(&device_id) {
+            items.push(item);
+        }
+    }
+    Ok(items)
 }
 
 fn api_ok(data: Value) -> Response {

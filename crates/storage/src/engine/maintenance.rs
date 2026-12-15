@@ -635,6 +635,8 @@ impl TrafficEngine {
         };
         let mut rows = Vec::new();
         let mut archived_candidates = Vec::new();
+        let mut newly_archived: Vec<(FlowSessionKey, u64)> = Vec::new();
+        let mut discovered_status: Vec<(FlowSessionKey, Option<u64>)> = Vec::new();
         for (&key, session) in &self.projection()?.sessions {
             let Some(session_id) = session.cursor_id.as_deref() else {
                 continue;
@@ -647,20 +649,27 @@ impl TrafficEngine {
             if last_seen < state.sessions_retained_from_ms {
                 continue;
             }
-            let existing = snapshot
-                .as_ref()
-                .map(|pin| {
-                    SessionArchive::lookup_in_snapshot(
-                        archive.directory(),
-                        archive.store(),
-                        pin,
-                        session_id,
-                    )
-                })
-                .transpose()?
-                .flatten();
-            let needs_archive = match &existing {
-                Some(row) => row.revision < session.fact.revision,
+            let existing_rev = if session.archive_status_known {
+                session.archived_revision
+            } else {
+                let rev = snapshot
+                    .as_ref()
+                    .map(|pin| {
+                        SessionArchive::lookup_in_snapshot(
+                            archive.directory(),
+                            archive.store(),
+                            pin,
+                            session_id,
+                        )
+                    })
+                    .transpose()?
+                    .flatten()
+                    .map(|row| row.revision);
+                discovered_status.push((key, rev));
+                rev
+            };
+            let needs_archive = match existing_rev {
+                Some(rev) => rev < session.fact.revision,
                 None => {
                     Projection::session_cold_ready(
                         session,
@@ -675,8 +684,18 @@ impl TrafficEngine {
             if needs_archive {
                 rows.push(cold_session_row(session)?);
                 archived_candidates.push(key);
-            } else if existing.is_some() {
+                newly_archived.push((key, session.fact.revision));
+            } else if existing_rev.is_some() {
                 archived_candidates.push(key);
+            }
+        }
+        if !discovered_status.is_empty() {
+            let projection = self.projection.as_mut().expect("validated projection");
+            for (key, rev) in discovered_status {
+                if let Some(session) = projection.sessions.get_mut(&key) {
+                    session.archived_revision = rev;
+                    session.archive_status_known = true;
+                }
             }
         }
         let writes_sessions = !rows.is_empty() || state.sessions_retained_from_ms > previous_cutoff;
@@ -721,6 +740,15 @@ impl TrafficEngine {
                 checkpoint_recalls,
             )?;
             self.sessions_retained_from_ms = Some(state.sessions_retained_from_ms);
+            if !newly_archived.is_empty() {
+                let projection = self.projection.as_mut().expect("validated projection");
+                for (key, rev) in newly_archived {
+                    if let Some(session) = projection.sessions.get_mut(&key) {
+                        session.archived_revision = Some(rev);
+                        session.archive_status_known = true;
+                    }
+                }
+            }
         } else {
             checkpoint_recalls()?;
         }

@@ -1531,5 +1531,6 @@ impl RetentionProjectionBackup {
             .extend(self.policy_flow_index);
         projection.summaries = self.summaries;
         projection.insights = self.insights;
+        projection.recompute_hot_totals();
     }
 }

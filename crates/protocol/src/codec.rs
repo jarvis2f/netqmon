@@ -1,6 +1,7 @@
+use std::cell::RefCell;
 use std::error::Error;
 use std::fmt;
-use std::io::{Cursor, Read};
+use std::io::{self, Cursor, Read};
 
 use prost::Message;
 
@@ -8,6 +9,11 @@ use crate::v1::{FlowSampleBatch, TelemetryBatch};
 
 const ZSTD_LEVEL: i32 = 3;
 const MAX_DECODED_BATCH_BYTES: u64 = 16 * 1024 * 1024;
+
+thread_local! {
+    static ZSTD_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> =
+        const { RefCell::new(None) };
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ContentEncoding {
@@ -81,7 +87,15 @@ fn encode_message(
         });
     }
 
-    let body = zstd::stream::encode_all(Cursor::new(protobuf), ZSTD_LEVEL)
+    let body = ZSTD_COMPRESSOR
+        .with(|cell| -> io::Result<Vec<u8>> {
+            let mut slot = cell.borrow_mut();
+            let compressor = match slot.as_mut() {
+                Some(c) => c,
+                None => slot.insert(zstd::bulk::Compressor::new(ZSTD_LEVEL)?),
+            };
+            compressor.compress(&protobuf)
+        })
         .map_err(EncodeError::Compression)?;
     Ok(EncodedTelemetryBatch {
         body,

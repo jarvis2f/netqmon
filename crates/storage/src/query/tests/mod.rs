@@ -121,12 +121,15 @@ fn query_hot(
     hot: &HotAggregator,
     plan: QueryPlan,
 ) -> Result<Vec<FactRow>, QueryError> {
-    rust_exec::execute_query(
-        cache,
+    let wrapped = std::sync::Mutex::new(std::mem::take(cache));
+    let res = rust_exec::execute_query(
+        &wrapped,
         plan,
         hot_query_input(hot, plan.window),
         Instant::now() + DEFAULT_QUERY_TIMEOUT,
-    )
+    );
+    *cache = wrapped.into_inner().unwrap();
+    res
 }
 
 fn rich_batch(

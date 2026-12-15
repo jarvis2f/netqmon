@@ -725,6 +725,7 @@ pub struct ClassifierClient {
     request_sequence: AtomicU64,
     negotiated_protocol_version: AtomicU64,
     v1_fallback: AtomicBool,
+    supports_payload_b64: AtomicBool,
 }
 
 struct Connection {
@@ -765,7 +766,14 @@ impl ClassifierClient {
             request_sequence: AtomicU64::new(1),
             negotiated_protocol_version: AtomicU64::new(1),
             v1_fallback: AtomicBool::new(false),
+            supports_payload_b64: AtomicBool::new(false),
         })
+    }
+
+    /// Returns whether the connected classifier negotiated `payload_b64_v1`.
+    #[must_use]
+    pub fn supports_payload_b64(&self) -> bool {
+        self.supports_payload_b64.load(Ordering::Relaxed)
     }
 
     /// Returns the configuration with which this client was created.
@@ -1062,6 +1070,13 @@ impl ClassifierClient {
                 } if request_id == handshake_id => {
                     self.negotiated_protocol_version
                         .store(u64::from(handshake.max_protocol_version), Ordering::Relaxed);
+                    self.supports_payload_b64.store(
+                        handshake
+                            .capabilities
+                            .iter()
+                            .any(|cap| cap == "payload_b64_v1"),
+                        Ordering::Relaxed,
+                    );
                     connected.max_frame_bytes = if handshake.max_frame_bytes == 0 {
                         LEGACY_FRAME_BYTES
                     } else {

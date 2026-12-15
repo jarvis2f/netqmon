@@ -403,6 +403,15 @@ pub struct TrafficEngine {
     detail_loss_checkpointed: bool,
     detail_loss_retry_attempts: u32,
     detail_loss_retry_at_ms: Option<u64>,
+    disk_usage_cache: std::sync::Mutex<
+        Option<(
+            std::time::Instant,
+            [Option<std::time::SystemTime>; 3],
+            u64,
+            u64,
+            u64,
+        )>,
+    >,
     #[cfg(test)]
     app_client_rebuilds: std::sync::atomic::AtomicU64,
     _writer: File,
@@ -720,6 +729,12 @@ impl TrafficEngine {
                 None
             }
         };
+        if session_archive.is_some() {
+            for session in projection.sessions.values_mut() {
+                session.archive_status_known = false;
+                session.archived_revision = None;
+            }
+        }
         Ok(Self {
             ingest,
             archive,
@@ -747,6 +762,7 @@ impl TrafficEngine {
             detail_loss_checkpointed: false,
             detail_loss_retry_attempts: 0,
             detail_loss_retry_at_ms: None,
+            disk_usage_cache: std::sync::Mutex::new(None),
             #[cfg(test)]
             app_client_rebuilds: std::sync::atomic::AtomicU64::new(0),
             _writer: writer,
@@ -2108,20 +2124,60 @@ impl TrafficEngine {
         cold_limit: u64,
         temp_limit: u64,
     ) -> io::Result<DiskWriteReservation> {
-        let (cold, temp) = self.total_cold_and_temp_disk_usage()?;
-        let available = [
-            self.ingest.directory(),
-            self.archive.directory(),
-            self.contrib_archive.directory(),
+        #[cfg(any(test, feature = "test-support"))]
+        let bypass_cache = self.test_budgets.is_some() || self.test_hot_session_max_bytes.is_some();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let bypass_cache = false;
+
+        let dir_mtimes = [
+            fs::metadata(self.contrib_archive.directory())
+                .ok()
+                .and_then(|m| m.modified().ok()),
             self.session_archive
                 .as_ref()
-                .map_or(self.ingest.directory(), SessionArchive::directory),
-        ]
-        .into_iter()
-        .map(fs2::available_space)
-        .try_fold(u64::MAX, |available, free| {
-            Ok::<_, io::Error>(available.min(free?))
-        })?;
+                .and_then(|a| fs::metadata(a.directory()).ok())
+                .and_then(|m| m.modified().ok()),
+            fs::metadata(self.archive.directory())
+                .ok()
+                .and_then(|m| m.modified().ok()),
+        ];
+
+        let (cold, temp, available) = if !bypass_cache
+            && let Some((at, cached_mtimes, cold, temp, available)) = *self
+                .disk_usage_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            && at.elapsed() < std::time::Duration::from_secs(2)
+            && cached_mtimes == dir_mtimes
+            && available >= 64 * 1024 * 1024
+            && cold <= cold_limit / 2
+            && temp <= temp_limit / 2
+        {
+            (cold, temp, available)
+        } else {
+            let (cold, temp) = self.total_cold_and_temp_disk_usage()?;
+            let available = [
+                self.ingest.directory(),
+                self.archive.directory(),
+                self.contrib_archive.directory(),
+                self.session_archive
+                    .as_ref()
+                    .map_or(self.ingest.directory(), SessionArchive::directory),
+            ]
+            .into_iter()
+            .map(fs2::available_space)
+            .try_fold(u64::MAX, |available, free| {
+                Ok::<_, io::Error>(available.min(free?))
+            })?;
+            if !bypass_cache {
+                *self
+                    .disk_usage_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((std::time::Instant::now(), dir_mtimes, cold, temp, available));
+            }
+            (cold, temp, available)
+        };
         let mut reservation = DiskWriteReservation {
             cold,
             temp,

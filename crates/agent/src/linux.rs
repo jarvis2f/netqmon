@@ -246,6 +246,13 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
             1
         })
         .map_err(|err| classify_map_error("sample_budgets", err))?;
+    if !config.sample_enabled {
+        open_skeleton
+            .maps
+            .sample_events
+            .set_max_entries(4096)
+            .map_err(|err| classify_map_error("sample_events", err))?;
+    }
     open_skeleton.progs.netqmon_attach_probe.set_autoload(false);
     if let Some(rodata) = open_skeleton.maps.rodata_data.as_deref_mut() {
         rodata.sample_enabled = u8::from(config.sample_enabled);
@@ -1208,6 +1215,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                             diagnostics_hub.record_emitted(1, delta.bytes, delta.packets);
                             asymmetry.observe(delta.key.protocol, flow.direction, delta.packets);
                             let resolved_mac = device_snapshot.get(&flow.client_addr).copied();
+                            #[cfg(feature = "qos-client-priority")]
                             let client_mac = resolved_mac
                                 .map_or_else(|| "unknown".to_owned(), |mac| mac.to_string());
                             #[cfg(feature = "qos-client-priority")]
@@ -1219,28 +1227,32 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                                 .map(|ifindex| ifindex as i32);
                             #[cfg(not(feature = "qos-client-priority"))]
                             let priority_delivery_ifindex: Option<i32> = None;
-                            log_debug(
-                                log_level,
-                                format_args!(
-                                    "flow delta ip={} protocol={} client={}:{} remote={}:{} direction={} packets={} bytes={} client_mac={} policy_flow_id={} raw_hook={} raw_ifindex={} first_seen_ns={} path_type={:?} conntrack_resolved={}",
-                                    delta.key.ip_version,
-                                    delta.key.protocol,
-                                    flow.client_addr,
-                                    flow.client_port,
-                                    flow.remote_addr,
-                                    flow.remote_port,
-                                    flow.direction,
-                                    delta.packets,
-                                    delta.bytes,
-                                    client_mac,
-                                    delta.policy_flow_id.as_deref().unwrap_or("unavailable"),
-                                    delta.key.hook,
-                                    delta.key.ifindex,
-                                    delta.counters.first_seen_ns,
-                                    flow.path_type,
-                                    conntrack_snapshot.resolve(&delta.key).is_some()
-                                ),
-                            );
+                            if log_enabled(log_level, LogLevel::Debug) {
+                                let debug_mac = resolved_mac
+                                    .map_or_else(|| "unknown".to_owned(), |mac| mac.to_string());
+                                log_debug(
+                                    log_level,
+                                    format_args!(
+                                        "flow delta ip={} protocol={} client={}:{} remote={}:{} direction={} packets={} bytes={} client_mac={} policy_flow_id={} raw_hook={} raw_ifindex={} first_seen_ns={} path_type={:?} conntrack_resolved={}",
+                                        delta.key.ip_version,
+                                        delta.key.protocol,
+                                        flow.client_addr,
+                                        flow.client_port,
+                                        flow.remote_addr,
+                                        flow.remote_port,
+                                        flow.direction,
+                                        delta.packets,
+                                        delta.bytes,
+                                        debug_mac,
+                                        delta.policy_flow_id.as_deref().unwrap_or("unavailable"),
+                                        delta.key.hook,
+                                        delta.key.ifindex,
+                                        delta.counters.first_seen_ns,
+                                        flow.path_type,
+                                        conntrack_snapshot.resolve(&delta.key).is_some()
+                                    ),
+                                );
+                            }
                             if !is_controller_transport(&flow, &controller_endpoints) {
                                 if delta.policy_flow_id.is_some()
                                     && let Ok(mut aliases) = flow_alias_cache.lock()
@@ -1565,7 +1577,14 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
             next_batch = now + batch_interval;
         }
         let next_wakeup = next_poll.min(next_batch).min(next_interface_reconcile);
-        thread::sleep(SHUTDOWN_POLL_INTERVAL.min(next_wakeup.saturating_duration_since(now)));
+        let wait_timeout =
+            SHUTDOWN_POLL_INTERVAL.min(next_wakeup.saturating_duration_since(Instant::now()));
+        if !wait_timeout.is_zero()
+            && let Err(error) = ring_buffer.poll(wait_timeout)
+        {
+            log_warn(log_level, format_args!("ring buffer poll failed: {error}"));
+            thread::sleep(wait_timeout);
+        }
     }
 
     policy_receiver.stop();
@@ -2428,11 +2447,12 @@ where
             break;
         }
     }
-    if !batch_supported || snapshot.is_empty() {
+    if !batch_supported {
         // Materialize keys before deleting stale entries. Deleting the current
         // key during BPF_MAP_GET_NEXT_KEY can restart traversal.
+        let keys: Vec<Vec<u8>> = map.keys().collect();
         let mut value = vec![0_u8; map.value_size() as usize];
-        for key in map.keys() {
+        for key in keys {
             keys_scanned = keys_scanned.saturating_add(1);
             if map
                 .lookup_into(&key, &mut value, MapFlags::ANY)

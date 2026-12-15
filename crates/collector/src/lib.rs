@@ -768,6 +768,7 @@ async fn bind_listeners(
 #[derive(Clone)]
 struct CollectorState {
     enrollment_token_hash: [u8; 32],
+    gateway_auth: Arc<RwLock<Option<GatewayCredential>>>,
     inner: Arc<Mutex<CollectorInner>>,
     processing: Arc<Mutex<ClassificationWriter>>,
     retention_lock: Arc<tokio::sync::Mutex<()>>,
@@ -776,6 +777,7 @@ struct CollectorState {
     behavior_cache: behavior::BehaviorCacheHandle,
     query_classifier: ClassifierHandle,
     query_geo: Arc<RwLock<Arc<dyn GeoProvider>>>,
+    device_identity_cache: Arc<RwLock<HashMap<i64, (String, Vec<u8>)>>>,
     last_compaction_ms: Arc<std::sync::atomic::AtomicU64>,
     icon_service: Arc<IconService>,
     sampling: Arc<dpi::SamplingService>,
@@ -906,6 +908,7 @@ impl CollectorState {
             gateway_id: record.id,
             agent_token_hash: record.agent_token_hash,
         });
+        let gateway_auth = Arc::new(RwLock::new(gateway.clone()));
         let query_storage = storage
             .query_reader()?
             .map(|reader| Arc::new(Mutex::new(reader)));
@@ -972,6 +975,7 @@ impl CollectorState {
         ));
         Ok(Self {
             enrollment_token_hash: hash_token(enrollment_token),
+            gateway_auth,
             inner,
             processing,
             retention_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -980,6 +984,7 @@ impl CollectorState {
             behavior_cache: behavior::BehaviorCacheHandle::default(),
             query_classifier,
             query_geo,
+            device_identity_cache: Arc::new(RwLock::new(HashMap::new())),
             last_compaction_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             icon_service: Arc::new(IconService::new(icon_cache_config)),
             sampling,
@@ -1056,6 +1061,47 @@ impl CollectorState {
         }
     }
 
+    fn query_geo_provider(&self) -> Arc<dyn GeoProvider> {
+        Arc::clone(
+            &self
+                .query_geo
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Resolves a controller device id to its immutable `(gateway_id, mac)`
+    /// pair using a bounded in-memory cache so client detail queries do not
+    /// open and close a SQLite connection on every request.
+    fn resolve_device_identity(
+        &self,
+        id: i64,
+    ) -> Result<Option<(String, Vec<u8>)>, query_api::store::ApiError> {
+        const DEVICE_IDENTITY_CACHE_CAPACITY: usize = 4_096;
+        if let Some(hit) = self
+            .device_identity_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+            .cloned()
+        {
+            return Ok(Some(hit));
+        }
+        let inner = self.query();
+        let identity = query_api::store::device_identity(inner.storage.connection(), id)?;
+        if let Some(pair) = identity.as_ref() {
+            let mut cache = self
+                .device_identity_cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.len() >= DEVICE_IDENTITY_CACHE_CAPACITY {
+                cache.clear();
+            }
+            cache.insert(id, pair.clone());
+        }
+        Ok(identity)
+    }
+
     fn enrollment_token_matches(&self, token: &str) -> bool {
         bool::from(self.enrollment_token_hash.ct_eq(&hash_token(token)))
     }
@@ -1083,10 +1129,15 @@ impl CollectorState {
                     tracing::debug!(gateway_id = %record.id, "stale gateway enrollment lost a concurrent replacement");
                     return Err(EnrollError::GatewayAlreadyEnrolled);
                 }
-                inner.gateway = Some(GatewayCredential {
+                let cred = GatewayCredential {
                     gateway_id: record.id.clone(),
                     agent_token_hash,
-                });
+                };
+                inner.gateway = Some(cred.clone());
+                *self
+                    .gateway_auth
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cred);
                 inner
                     .realtime
                     .gateway_status(&record.id, "enrolled", now_ms);
@@ -1129,10 +1180,15 @@ impl CollectorState {
         if !saved {
             return Err(EnrollError::GatewayAlreadyEnrolled);
         }
-        inner.gateway = Some(GatewayCredential {
+        let cred = GatewayCredential {
             gateway_id: gateway_id.clone(),
             agent_token_hash,
-        });
+        };
+        inner.gateway = Some(cred.clone());
+        *self
+            .gateway_auth
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cred);
         inner
             .realtime
             .gateway_status(&gateway_id, "enrolled", now_ms);
@@ -1143,16 +1199,35 @@ impl CollectorState {
     }
 
     fn authenticate(&self, token: &str) -> Option<String> {
+        let token_hash = hash_token(token);
+        {
+            let guard = self
+                .gateway_auth
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(gateway) = guard.as_ref() {
+                return bool::from(gateway.agent_token_hash.ct_eq(&token_hash))
+                    .then(|| gateway.gateway_id.clone());
+            }
+        }
         let inner = self.lock();
         inner.gateway.as_ref().and_then(|gateway| {
-            bool::from(gateway.agent_token_hash.ct_eq(&hash_token(token)))
+            bool::from(gateway.agent_token_hash.ct_eq(&token_hash))
                 .then(|| gateway.gateway_id.clone())
         })
     }
 
+    #[cfg(test)]
     fn accept_batch(
         &self,
         batch: &TelemetryBatch,
+    ) -> Result<BatchDisposition, TelemetryIngestError> {
+        self.accept_owned_batch(batch.clone())
+    }
+
+    fn accept_owned_batch(
+        &self,
+        mut batch: TelemetryBatch,
     ) -> Result<BatchDisposition, TelemetryIngestError> {
         let processing_guard = self
             .processing
@@ -1160,11 +1235,15 @@ impl CollectorState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (mut work, domains) = {
             let mut inner = self.lock();
-            inner.dns_domains.observe(batch);
-            let domains = resolve_batch_domains(&inner.storage, batch)?;
-            (processing_guard.take_work(&mut inner), domains)
+            inner.dns_domains.observe(&batch);
+            // Query via the writer connection rather than `self.query_storage`:
+            // `query_storage` is an idle `BEGIN DEFERRED` connection factory and
+            // querying it directly would pin a WAL read snapshot forever.
+            let domains = resolve_batch_domains(&inner.storage, &batch)?;
+            let work = processing_guard.take_work(&mut inner);
+            (work, domains)
         };
-        let analyses = self.sampling.lookup_batch(batch);
+        let analyses = self.sampling.lookup_batch(&batch);
         let prepared = (|| -> Result<_, TelemetryIngestError> {
             let recent_dns_domains = if work.dns_domains.has_live_evicted_history() {
                 let query_reader = if let Some(source) = &self.query_storage {
@@ -1179,7 +1258,7 @@ impl CollectorState {
                     resolve_evicted_dns_domains(
                         &storage,
                         &work.dns_domains,
-                        batch,
+                        &batch,
                         &analyses,
                         &domains,
                     )?
@@ -1188,7 +1267,7 @@ impl CollectorState {
                     resolve_evicted_dns_domains(
                         &inner.storage,
                         &work.dns_domains,
-                        batch,
+                        &batch,
                         &analyses,
                         &domains,
                     )?
@@ -1197,78 +1276,92 @@ impl CollectorState {
                 vec![None; batch.flows.len()]
             };
             work.favicon_endpoints
-                .observe_results(&work.classifier, batch);
+                .observe_results(&work.classifier, &batch);
             let attributions = classify_resolved_batch(
                 &work.classifier,
                 work.geo_provider.as_ref(),
                 &mut work.service_bindings,
                 &work.dns_domains,
                 &mut work.favicon_endpoints,
-                batch,
+                &batch,
                 &analyses,
                 false,
                 &domains,
                 &recent_dns_domains,
                 Some(&mut work.classification_cache),
             )?;
-            let mut supplemental_evidence =
-                DeviceIdentifier::destination_evidence(&work.classifier, batch, &attributions);
+            let mut supplemental_evidence = work.device_identifier.destination_evidence_cached(
+                &work.classifier,
+                &batch,
+                &attributions,
+            );
             for (mac, evidence) in DeviceIdentifier::discovery_evidence(
                 &work.classifier,
                 &batch.device_discovery_observations,
             ) {
-                supplemental_evidence
-                    .entry(mac)
-                    .or_default()
-                    .extend(evidence);
+                if !evidence.is_empty() {
+                    supplemental_evidence
+                        .entry(mac)
+                        .or_default()
+                        .extend(evidence);
+                }
             }
-            let mut effective_batch = batch.clone();
-            for flow in &mut effective_batch.flows {
+            for flow in &mut batch.flows {
                 flow_scope::normalize_special_endpoint_scope(flow);
             }
-            for flow in &batch.flows {
-                if supplemental_evidence.contains_key(&flow.client_mac)
-                    && matches!(flow.client_ip.len(), 4 | 16)
-                    && !effective_batch
-                        .device_observations
-                        .iter()
-                        .any(|item| item.mac == flow.client_mac)
-                {
-                    effective_batch.device_observations.push(
-                        netqmon_protocol::v1::DeviceObservation {
+            let mut seen_macs: std::collections::HashSet<Vec<u8>> = batch
+                .device_observations
+                .iter()
+                .map(|item| item.mac.clone())
+                .collect();
+            if !supplemental_evidence.is_empty() {
+                let mut extra_obs = Vec::new();
+                for flow in &batch.flows {
+                    if supplemental_evidence.contains_key(&flow.client_mac)
+                        && matches!(flow.client_ip.len(), 4 | 16)
+                        && seen_macs.insert(flow.client_mac.clone())
+                    {
+                        extra_obs.push(netqmon_protocol::v1::DeviceObservation {
                             mac: flow.client_mac.clone(),
                             ip: flow.client_ip.clone(),
                             last_seen_unix_ms: flow.last_seen_unix_ms,
                             ..Default::default()
-                        },
-                    );
+                        });
+                    }
                 }
+                batch.device_observations.extend(extra_obs);
             }
-            for discovery in &batch.device_discovery_observations {
-                if discovery.mac.len() != 6 || !matches!(discovery.ip.len(), 4 | 16) {
-                    continue;
-                }
-                if effective_batch
+            if !batch.device_discovery_observations.is_empty() {
+                let mut seen_mac_ips: std::collections::HashSet<(Vec<u8>, Vec<u8>)> = batch
                     .device_observations
                     .iter()
-                    .any(|item| item.mac == discovery.mac && item.ip == discovery.ip)
-                {
-                    continue;
-                }
-                effective_batch
-                    .device_observations
-                    .push(netqmon_protocol::v1::DeviceObservation {
+                    .map(|item| (item.mac.clone(), item.ip.clone()))
+                    .collect();
+                let mut extra_obs = Vec::new();
+                for discovery in &batch.device_discovery_observations {
+                    if discovery.mac.len() != 6 || !matches!(discovery.ip.len(), 4 | 16) {
+                        continue;
+                    }
+                    if !seen_mac_ips.insert((discovery.mac.clone(), discovery.ip.clone())) {
+                        continue;
+                    }
+                    extra_obs.push(netqmon_protocol::v1::DeviceObservation {
                         mac: discovery.mac.clone(),
                         ip: discovery.ip.clone(),
                         hostname: discovery.hostname.clone(),
                         last_seen_unix_ms: discovery.observed_at_unix_ms,
                         dhcp: None,
                     });
+                }
+                batch.device_observations.extend(extra_obs);
             }
-            let historical_evidence = {
+            let historical_evidence = if batch.device_observations.is_empty() {
+                std::collections::HashMap::new()
+            } else {
                 let inner = self.lock();
-                let mut historical_evidence = std::collections::HashMap::new();
-                for observation in &effective_batch.device_observations {
+                let mut historical_evidence =
+                    std::collections::HashMap::with_capacity(batch.device_observations.len());
+                for observation in &batch.device_observations {
                     if !historical_evidence.contains_key(&observation.mac) {
                         historical_evidence.insert(
                             observation.mac.clone(),
@@ -1280,13 +1373,17 @@ impl CollectorState {
                 }
                 historical_evidence
             };
-            let device_identities = work.device_identifier.identify_batch(
-                &work.classifier,
-                &effective_batch.device_observations,
-                &historical_evidence,
-                &supplemental_evidence,
-            );
-            Ok((effective_batch, attributions, device_identities))
+            let device_identities = if batch.device_observations.is_empty() {
+                Vec::new()
+            } else {
+                work.device_identifier.identify_batch(
+                    &work.classifier,
+                    &batch.device_observations,
+                    &historical_evidence,
+                    &supplemental_evidence,
+                )
+            };
+            Ok((batch, attributions, device_identities))
         })();
         let mut inner = self.lock();
         work.restore(&mut inner);
@@ -1314,7 +1411,7 @@ impl CollectorState {
             PersistDisposition::Accepted => {
                 inner
                     .policy_flow_contexts
-                    .observe(batch, std::time::Instant::now());
+                    .observe(&effective_batch, std::time::Instant::now());
                 ready_samples = {
                     let CollectorInner {
                         policy_flow_contexts,
@@ -1323,26 +1420,30 @@ impl CollectorState {
                     } = &mut *inner;
                     pending_flow_samples.take_ready(policy_flow_contexts, std::time::Instant::now())
                 };
-                self.sampling.observe_telemetry(batch);
-                let observed_at = if batch.sent_at == 0 {
+                self.sampling.observe_telemetry(&effective_batch);
+                let observed_at = if effective_batch.sent_at == 0 {
                     unix_time_ms()
                 } else {
-                    batch.sent_at
+                    effective_batch.sent_at
                 };
                 let received_at = unix_time_ms();
                 inner
                     .realtime
-                    .update(batch, &attributions, observed_at, received_at);
+                    .update(&effective_batch, &attributions, observed_at, received_at);
                 inner.accepted_batches = inner.accepted_batches.saturating_add(1);
                 inner.traffic_bytes =
-                    batch.flows.iter().fold(inner.traffic_bytes, |total, flow| {
-                        total
-                            .saturating_add(flow.upload_bytes)
-                            .saturating_add(flow.download_bytes)
-                    });
-                let requests = inner
-                    .favicon_endpoints
-                    .schedule(batch, &attributions, observed_at);
+                    effective_batch
+                        .flows
+                        .iter()
+                        .fold(inner.traffic_bytes, |total, flow| {
+                            total
+                                .saturating_add(flow.upload_bytes)
+                                .saturating_add(flow.download_bytes)
+                        });
+                let requests =
+                    inner
+                        .favicon_endpoints
+                        .schedule(&effective_batch, &attributions, observed_at);
                 inner.pending_probe_requests.extend(requests);
                 Ok(BatchDisposition::Accepted)
             }
@@ -1360,7 +1461,7 @@ impl CollectorState {
                     }
                 }
             }
-            queue_policy_flow_decisions(&self.policy_hub, batch, &attributions);
+            queue_policy_flow_decisions(&self.policy_hub, &effective_batch, &attributions);
             for (late_batch, attribution) in late_sample_decisions {
                 queue_policy_flow_decisions(
                     &self.policy_hub,
@@ -1978,6 +2079,7 @@ impl CollectorInner {
     }
 }
 
+#[derive(Clone)]
 struct GatewayCredential {
     gateway_id: String,
     agent_token_hash: [u8; 32],

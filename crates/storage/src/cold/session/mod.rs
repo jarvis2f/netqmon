@@ -528,6 +528,8 @@ struct SupersededPartitionCache {
     by_part_seq: HashMap<u64, Vec<(usize, usize)>>,
 }
 
+const SESSION_METADATA_CACHE_CAPACITY: usize = 128;
+
 pub(crate) struct SessionArchive {
     store: ColdManifestStore<SessionArchiveState>,
     cow_threshold: usize,
@@ -536,6 +538,8 @@ pub(crate) struct SessionArchive {
     /// batching and `started_at_ms` range pruning.
     #[cfg(test)]
     sidx_opens: std::sync::atomic::AtomicU64,
+    /// Bounded cache of immutable cold part Parquet footers (`filename -> (footer_len, metadata)`).
+    metadata_cache: Mutex<HashMap<String, (u64, ArrowReaderMetadata)>>,
 }
 
 impl SessionArchive {
@@ -558,6 +562,7 @@ impl SessionArchive {
                 superseded_cache: Mutex::new(SupersededPartitionCache::default()),
                 #[cfg(test)]
                 sidx_opens: std::sync::atomic::AtomicU64::new(0),
+                metadata_cache: Mutex::new(HashMap::new()),
             },
             manifest,
         ))
@@ -1150,8 +1155,40 @@ impl SessionArchive {
         Ok(positions)
     }
 
+    fn read_cached_metadata(
+        &self,
+        filename: &str,
+        path: &Path,
+        budget: &SessionScanBudget,
+    ) -> Result<ArrowReaderMetadata, QueryError> {
+        {
+            let cache = self
+                .metadata_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((footer_bytes, metadata)) = cache.get(filename) {
+                budget.charge_bytes(*footer_bytes)?;
+                return Ok(metadata.clone());
+            }
+        }
+        let (footer_bytes, metadata) = read_page_metadata_with_size(path, budget)?;
+        let mut cache = self
+            .metadata_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= SESSION_METADATA_CACHE_CAPACITY {
+            cache.clear();
+        }
+        cache.insert(filename.to_owned(), (footer_bytes, metadata.clone()));
+        Ok(metadata)
+    }
+
     fn recheck_part_error(&self, entry: &ColdPartEntry, error: QueryError) -> QueryError {
         if matches!(error, QueryError::Io(_)) {
+            self.metadata_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&entry.filename);
             let _ = self.store.invalidate_and_verify(entry);
         }
         error
@@ -1655,25 +1692,20 @@ impl SessionArchive {
         Ok((generation, retained_from))
     }
 
-    /// Visit this client's traffic-bearing sessions for association aggregates.
-    ///
-    /// Skips parts that cannot contain `device_id` (manifest dictionary refs or
-    /// time bounds), decodes only the association projection, and suppresses
-    /// rows superseded by hot or newer cold revisions.
+    /// Visit this client's traffic-bearing sessions for association aggregates
+    /// against an already-pinned cold manifest snapshot.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn visit_client_associations(
+    pub(crate) fn visit_client_associations_in_snapshot(
         &self,
+        snapshot: &ColdQuerySnapshot<SessionArchiveState>,
         from_ms: i64,
         to_ms: i64,
         device_id: u64,
         scope: Option<u8>,
-        hot_ids: &HashSet<&str>,
+        hot_ids: &HashSet<Arc<str>>,
         budget: &SessionScanBudget,
         visit: &mut impl FnMut(&ColdClientAssociationRow<'_>) -> Result<(), QueryError>,
     ) -> Result<SessionClientScanStats, QueryError> {
-        let Some(snapshot) = self.store.pin_for_query()? else {
-            return Ok(SessionClientScanStats::default());
-        };
         let manifest = &snapshot.manifest;
         let from = from_ms.max(manifest.state.sessions_retained_from_ms);
         let mut stats = SessionClientScanStats {
@@ -1698,9 +1730,13 @@ impl SessionArchive {
             stats.parts_examined += 1;
             self.store.verify_entry_cached(entry)?;
             let path = self.directory().join(&entry.filename);
+            let metadata = self
+                .read_cached_metadata(&entry.filename, &path, budget)
+                .map_err(|error| self.recheck_part_error(entry, error))?;
             let mut matched = 0usize;
             let decoded = read_pruned_client_association_rows(
                 &path,
+                &metadata,
                 from,
                 to_ms,
                 device_id,
@@ -1728,23 +1764,20 @@ impl SessionArchive {
     }
 
     /// Visit lightweight keys of this client's traffic-bearing sessions from
-    /// newest part and row group to oldest, stopping when `stop` reports that
-    /// the remaining rows cannot improve the caller's bounded top-k.
+    /// newest part and row group to oldest against an already-pinned snapshot.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn scan_client_flow_keys(
+    pub(crate) fn scan_client_flow_keys_in_snapshot(
         &self,
+        snapshot: &ColdQuerySnapshot<SessionArchiveState>,
         from_ms: i64,
         to_ms: i64,
         device_id: u64,
         scope: Option<u8>,
-        hot_ids: &HashSet<&str>,
+        hot_ids: &HashSet<Arc<str>>,
         budget: &SessionScanBudget,
         visit: &mut impl FnMut(&str, usize, usize, &ColdClientFlowKey<'_>) -> Result<(), QueryError>,
         stop: &mut impl FnMut(i64) -> bool,
     ) -> Result<SessionClientScanStats, QueryError> {
-        let Some(snapshot) = self.store.pin_for_query()? else {
-            return Ok(SessionClientScanStats::default());
-        };
         let manifest = &snapshot.manifest;
         let from = from_ms.max(manifest.state.sessions_retained_from_ms);
         let mut stats = SessionClientScanStats {
@@ -1769,9 +1802,13 @@ impl SessionArchive {
             stats.parts_examined += 1;
             self.store.verify_entry_cached(entry)?;
             let path = self.directory().join(&entry.filename);
+            let metadata = self
+                .read_cached_metadata(&entry.filename, &path, budget)
+                .map_err(|error| self.recheck_part_error(entry, error))?;
             let mut matched = 0usize;
             let decoded = read_pruned_client_flow_keys(
                 &path,
+                &metadata,
                 from,
                 to_ms,
                 device_id,
@@ -1821,7 +1858,10 @@ impl SessionArchive {
             .ok_or_else(|| invalid_data("session part rotated during client flows query"))?;
         self.store.verify_entry_cached(entry)?;
         let path = self.directory().join(&entry.filename);
-        materialize_pruned_flow_rows(&path, row_group, offsets, budget)
+        let metadata = self
+            .read_cached_metadata(&entry.filename, &path, budget)
+            .map_err(|error| self.recheck_part_error(entry, error))?;
+        materialize_pruned_flow_rows(&path, &metadata, row_group, offsets, budget)
             .map_err(|error| self.recheck_part_error(entry, error))
     }
 

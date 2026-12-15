@@ -447,7 +447,7 @@ fn collector_forwards_batch_local_geo_asns_to_classifier_and_late_dpi() {
             .filter(|request| request.remote_ip.as_deref() == Some("198.51.100.10"))
             .filter(|request| request.remote_asn.is_none())
             .count(),
-        2
+        1
     );
     assert_eq!(
         requests
@@ -455,7 +455,7 @@ fn collector_forwards_batch_local_geo_asns_to_classifier_and_late_dpi() {
             .filter(|request| request.remote_ip.as_deref() == Some("2001:db8::bad"))
             .filter(|request| request.remote_asn.is_none())
             .count(),
-        2
+        1
     );
     assert!(requests.iter().any(|request| {
         request.remote_ip.as_deref() == Some("203.0.113.10") && request.remote_asn == Some(64_514)

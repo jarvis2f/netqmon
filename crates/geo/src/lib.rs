@@ -198,6 +198,20 @@ pub trait GeoProvider: Send + Sync {
         self.lookup(ip)
     }
 
+    /// Looks up only the autonomous system number (ASN) for an IP address.
+    ///
+    /// Implementations with separate City/Country and ASN databases should
+    /// override this to avoid decoding city/country metadata and faulting
+    /// larger MMDB files on high-frequency classification hot paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an enabled provider cannot read or decode its
+    /// local ASN data source for this address.
+    fn lookup_asn(&self, ip: IpAddr) -> Result<Option<u32>, GeoError> {
+        Ok(self.lookup(ip)?.and_then(|record| record.asn))
+    }
+
     /// Reports whether at least one backing data source is available.
     fn is_enabled(&self) -> bool;
 }
@@ -216,6 +230,10 @@ impl GeoProvider for DisabledGeoProvider {
         _ip: IpAddr,
         _lang: Option<&str>,
     ) -> Result<Option<GeoRecord>, GeoError> {
+        Ok(None)
+    }
+
+    fn lookup_asn(&self, _ip: IpAddr) -> Result<Option<u32>, GeoError> {
         Ok(None)
     }
 
@@ -348,48 +366,67 @@ impl GeoProvider for LocalDbProvider {
         Ok((!record.is_empty()).then_some(record))
     }
 
+    fn lookup_asn(&self, ip: IpAddr) -> Result<Option<u32>, GeoError> {
+        for database in &self.databases {
+            if let DatabaseReader::Asn(reader) = database {
+                let lookup = reader.lookup(ip).map_err(geo_error)?;
+                if let Some(asn) = lookup.decode::<geoip2::Asn<'_>>().map_err(geo_error)?
+                    && let Some(number) = asn.autonomous_system_number
+                {
+                    return Ok(Some(number));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn is_enabled(&self) -> bool {
         !self.databases.is_empty()
     }
+}
+
+fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
+    value
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 /// Resolves localized string from `MaxMind` `Names` based on language preference.
 #[must_use]
 pub fn resolve_names<'a>(names: &'a geoip2::Names<'a>, lang: Option<&str>) -> Option<&'a str> {
     if let Some(l) = lang {
-        let l_lower = l.to_ascii_lowercase();
-        if l_lower.starts_with("zh") {
+        if starts_with_ignore_ascii_case(l, "zh") {
             if let Some(name) = names.simplified_chinese {
                 return Some(name);
             }
-        } else if l_lower.starts_with("de") {
+        } else if starts_with_ignore_ascii_case(l, "de") {
             if let Some(name) = names.german {
                 return Some(name);
             }
-        } else if l_lower.starts_with("es") {
+        } else if starts_with_ignore_ascii_case(l, "es") {
             if let Some(name) = names.spanish {
                 return Some(name);
             }
-        } else if l_lower.starts_with("fr") {
+        } else if starts_with_ignore_ascii_case(l, "fr") {
             if let Some(name) = names.french {
                 return Some(name);
             }
-        } else if l_lower.starts_with("ja") {
+        } else if starts_with_ignore_ascii_case(l, "ja") {
             if let Some(name) = names.japanese {
                 return Some(name);
             }
-        } else if l_lower.starts_with("pt") {
+        } else if starts_with_ignore_ascii_case(l, "pt") {
             if let Some(name) = names.brazilian_portuguese {
                 return Some(name);
             }
-        } else if l_lower.starts_with("ru") {
+        } else if starts_with_ignore_ascii_case(l, "ru") {
             if let Some(name) = names.russian {
                 return Some(name);
             }
-        } else if l_lower.starts_with("en") {
-            if let Some(name) = names.english {
-                return Some(name);
-            }
+        } else if starts_with_ignore_ascii_case(l, "en")
+            && let Some(name) = names.english
+        {
+            return Some(name);
         }
     }
     names

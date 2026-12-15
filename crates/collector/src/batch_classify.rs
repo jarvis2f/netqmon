@@ -80,7 +80,23 @@ pub(crate) fn resolve_batch_domains(
     storage: &Storage,
     batch: &TelemetryBatch,
 ) -> Result<Vec<Option<String>>, StorageError> {
+    if batch.flows.is_empty() {
+        return Ok(Vec::new());
+    }
     let index = BatchDnsIndex::new(batch);
+    let min_at = batch
+        .flows
+        .iter()
+        .map(|flow| {
+            if flow.last_seen_unix_ms == 0 {
+                batch.sent_at
+            } else {
+                flow.last_seen_unix_ms
+            }
+        })
+        .min()
+        .unwrap_or(batch.sent_at);
+    let has_storage_dns = storage.has_live_dns_observations(min_at)?;
     // Batch observation reuse is keyed by the flow timestamp, so it only helps
     // repeated flow identities inside one batch. Keep it for the storage
     // fallback only; the in-batch index answers the common case first.
@@ -96,6 +112,9 @@ pub(crate) fn resolve_batch_domains(
             };
             if let Some(domain) = index.resolve(&flow.client_ip, &flow.remote_ip, at) {
                 return Ok(Some(canonical_or_raw(domain.to_owned())));
+            }
+            if !has_storage_dns {
+                return Ok(None);
             }
             let key = (&flow.client_ip, &flow.remote_ip, at);
             if let Some(domain) = cached.get(&key) {
@@ -371,15 +390,16 @@ pub(crate) fn classify_resolved_batch(
     }
 
     let mut inputs: Vec<Option<ClassificationInput<'_>>> = Vec::with_capacity(flow_count);
-    let mut cache_keys = vec![None; flow_count];
+    let mut cache_keys: Vec<Option<ClassificationKey>> = vec![None; flow_count];
     let mut live: Vec<usize> = Vec::with_capacity(flow_count);
+    let mut live_by_key: HashMap<ClassificationKey, usize> = HashMap::new();
+    let mut live_duplicates: Vec<(usize, usize)> = Vec::new();
     let mut classifications = vec![ClassificationResult::default(); flow_count];
     let mut classifier_available = vec![false; flow_count];
     let mut use_hostname = vec![false; flow_count];
     let mut cache_hits = 0;
     let mut hit_generation = None;
     let lookup_at = classification_cache.as_ref().map(|cache| cache.now());
-    let gateway_id = lookup_at.map(|_| Arc::<str>::from(batch.gateway_id.as_str()));
     if let Some(cache) = classification_cache.as_deref_mut() {
         cache.observe_generation(classifier.rule_context().as_ref());
     }
@@ -411,28 +431,30 @@ pub(crate) fn classify_resolved_batch(
             }),
             signatures: signature_matches_per_flow[index].clone(),
         };
-        if let (Some(cache), Some(gateway_id)) = (classification_cache.as_deref_mut(), &gateway_id)
+        let key = ClassificationKey::new(
+            &input,
+            domains.get(index).and_then(Option::as_deref),
+            hostnames[index].as_deref(),
+        );
+        if let Some(cache) = classification_cache.as_deref_mut()
+            && let Some((result, selected_hostname)) = cache.get(&key, classifier)
         {
-            cache_keys[index] = ClassificationKey::new(
-                gateway_id,
-                flow,
-                &input,
-                domains.get(index).and_then(|domain| domain.as_deref()),
-                hostnames[index].as_deref(),
-            );
-            if let Some(key) = &cache_keys[index]
-                && let Some((result, selected_hostname)) = cache.get(key, classifier)
-            {
-                classifications[index] = result;
-                use_hostname[index] = selected_hostname;
-                cache_hits += 1;
-                if hit_generation.is_none() {
-                    hit_generation = cache.generation();
-                }
-                inputs.push(None);
-                continue;
+            classifications[index] = result;
+            use_hostname[index] = selected_hostname;
+            cache_hits += 1;
+            if hit_generation.is_none() {
+                hit_generation = cache.generation();
             }
+            inputs.push(None);
+            continue;
         }
+        if let Some(&representative) = live_by_key.get(&key) {
+            live_duplicates.push((index, representative));
+            inputs.push(None);
+            continue;
+        }
+        live_by_key.insert(key.clone(), index);
+        cache_keys[index] = Some(key);
         inputs.push(Some(input));
         live.push(index);
     }
@@ -571,6 +593,12 @@ pub(crate) fn classify_resolved_batch(
         }
     }
 
+    for (dup_index, rep_index) in live_duplicates {
+        classifications[dup_index] = classifications[rep_index].clone();
+        classifier_available[dup_index] = classifier_available[rep_index];
+        use_hostname[dup_index] = use_hostname[rep_index];
+    }
+
     let hits_still_valid = cache_hits == 0
         || classification_cache
             .as_deref_mut()
@@ -618,6 +646,19 @@ pub(crate) fn classify_resolved_batch(
             }
         }
         tracing::trace!(stats = ?cache.stats(), "flow classification cache");
+    }
+
+    if let Some(&max_observed_at) = observed_at.iter().max() {
+        service_bindings.expire(max_observed_at);
+    }
+
+    #[derive(serde::Serialize)]
+    struct SerializedEvidence<'a> {
+        #[serde(rename = "type")]
+        evidence_type: &'a str,
+        value: &'a str,
+        source: &'a str,
+        weight: f64,
     }
 
     let mut attributions = Vec::with_capacity(flow_count);
@@ -689,21 +730,21 @@ pub(crate) fn classify_resolved_batch(
         } else {
             organization_confidence
         };
-        let evidence_json = serde_json::to_string(
-            &classification
+        let evidence_json = if classification.evidence.is_empty() {
+            "[]".to_owned()
+        } else {
+            let serialized: Vec<SerializedEvidence<'_>> = classification
                 .evidence
                 .iter()
-                .map(|value| {
-                    json!({
-                        "type": value.evidence_type,
-                        "value": value.value,
-                        "source": value.source,
-                        "weight": value.weight
-                    })
+                .map(|value| SerializedEvidence {
+                    evidence_type: &value.evidence_type,
+                    value: &value.value,
+                    source: &value.source,
+                    weight: value.weight,
                 })
-                .collect::<Vec<_>>(),
-        )
-        .unwrap_or_else(|_| "[]".to_owned());
+                .collect();
+            serde_json::to_string(&serialized).unwrap_or_else(|_| "[]".to_owned())
+        };
         let mut attribution = FlowAttribution {
             domain,
             organization_id,
@@ -838,10 +879,8 @@ pub(crate) fn lookup_batch_remote_asns(
         if lookups.contains_key(&remote_ip) {
             continue;
         }
-        let result = match geo_provider.lookup(remote_ip) {
-            Ok(Some(record)) => record
-                .asn
-                .map_or(BatchAsnLookup::Missing, BatchAsnLookup::Found),
+        let result = match geo_provider.lookup_asn(remote_ip) {
+            Ok(Some(asn)) => BatchAsnLookup::Found(asn),
             Ok(None) => BatchAsnLookup::Missing,
             Err(error) => {
                 tracing::debug!(%error, %remote_ip, "Geo ASN lookup skipped for classification");

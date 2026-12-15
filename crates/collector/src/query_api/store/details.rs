@@ -706,9 +706,7 @@ impl StoreQueries {
             if let Some(traffic_device_id) = self.backend.device_id(&gateway_id, &mac) {
                 let last_seen = self
                     .backend
-                    .device_last_traffic_seen(None)?
-                    .get(&traffic_device_id)
-                    .copied();
+                    .device_last_traffic_seen_one(traffic_device_id)?;
                 let rollup = self.rollup(
                     None,
                     Dimension::Device,
@@ -734,7 +732,7 @@ impl StoreQueries {
         client["download_bytes"] = json!(download_bytes);
         client["flow_count"] = json!(flow_count);
 
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare_cached(
             "SELECT ip, ip_version, first_seen, last_seen, application_id,
                     application_confidence, application_source, application_last_seen
              FROM device_addresses
