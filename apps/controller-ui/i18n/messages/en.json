@@ -986,7 +986,8 @@
       "traffic": "Traffic & Spikes",
       "security": "Security & Tunnel",
       "quality": "Quality & Classification",
-      "system": "System & Capture"
+      "system": "System & Capture",
+      "behaviors": "Traffic Behaviors"
     },
     "matchesCount": "{count} MATCHES",
     "noMatching": "No matching insights",
@@ -1018,7 +1019,7 @@
       "downloadMetric": "Download {bytes}",
       "alsoInMultiPeerBadge": "Also observed in 10m Multi-Peer Upload behavior",
       "coexistenceHeading": "Grouped with Destination Fanout Anomaly",
-      "coexistenceDescription": "The following multi-peer upload observations match a client that also has a Destination Fanout Anomaly in the Insights feed below, grouped here to avoid duplicate fan-out notices.",
+      "coexistenceDescription": "The following multi-peer upload observations match a client that also has a Destination Fanout Anomaly in the Insights feed, grouped here to avoid duplicate fan-out notices.",
       "inspectFanoutInsight": "Inspect fan-out insight",
       "scopeDistinctionTitle": "Scope distinction",
       "scopeDistinctionNote": "Destination Fanout Anomaly (destination.fanout_spike) observes clients contacting >= 50/100 distinct remote IPs across the Insights window, whereas Multi-Peer Upload (multi_peer_upload) observes 10-minute Internet client-port upload distribution (>= 500 remote IPs, >= 64 MiB upload, >= 70% upload share, Top-10 peers <= 50%). Both are neutral traffic observations rather than alerts or application labels.",

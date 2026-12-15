@@ -986,7 +986,8 @@
       "traffic": "流量与突发",
       "security": "安全与隧道",
       "quality": "质量与分类",
-      "system": "系统与抓包"
+      "system": "系统与抓包",
+      "behaviors": "流量行为观测"
     },
     "matchesCount": "{count} 条匹配",
     "noMatching": "无匹配洞察",
@@ -1018,7 +1019,7 @@
       "downloadMetric": "下载 {bytes}",
       "alsoInMultiPeerBadge": "同时在 10 分钟多节点上传行为中观测到",
       "coexistenceHeading": "已与目标扇出异常关联分组",
-      "coexistenceDescription": "以下多节点上传行为所属客户端同时出现在下方洞察列表的“目标扇出异常”中，此处合并关联展示以避免重复的扇出提示。",
+      "coexistenceDescription": "以下多节点上传行为所属客户端同时出现在洞察列表的“目标扇出异常”中，此处合并关联展示以避免重复的扇出提示。",
       "inspectFanoutInsight": "查看扇出洞察详情",
       "scopeDistinctionTitle": "口径区分",
       "scopeDistinctionNote": "目标扇出异常（destination.fanout_spike）观测洞察窗口内客户端联系的不同远端 IP 数量（>= 50/100 个）；多节点上传（multi_peer_upload）观测最近 10 分钟 Internet 单客户端端口的上传分布特征（>= 500 个远端 IP、>= 64 MiB 上传、上传占比 >= 70%、Top-10 对端占比 <= 50%）。两者均为中性流量观测，不构成告警或应用识别标签。",

@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router";
 import {
   Activity,
   ChevronRight,
@@ -43,7 +44,31 @@ import type {
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 
-type Filter = "all" | "devices" | "traffic" | "security" | "quality" | "system";
+type Filter =
+  | "all"
+  | "devices"
+  | "traffic"
+  | "security"
+  | "quality"
+  | "system"
+  | "behaviors";
+
+const VALID_FILTERS = new Set<Filter>([
+  "all",
+  "devices",
+  "traffic",
+  "security",
+  "quality",
+  "system",
+  "behaviors",
+]);
+
+function resolveInsightsFilter(value: string | null): Filter {
+  if (value && VALID_FILTERS.has(value as Filter)) {
+    return value as Filter;
+  }
+  return "all";
+}
 type TranslationFn = (
   key: string,
   values?: Record<string, string | number | boolean | Date>,
@@ -278,18 +303,32 @@ export function InsightsDashboard({ username }: { username: string }) {
   const translate = t as unknown as TranslationFn;
   const tObj = t as unknown as TranslationObject;
 
+  const [searchParams, setSearchParams] = useSearchParams();
+  const filter = resolveInsightsFilter(searchParams.get("tab"));
+
   const [items, setItems] = useState<Insight[]>([]);
   const [behaviorSummary, setBehaviorSummary] =
     useState<InsightsBehaviorsSummaryPayload | null>(null);
+  const [behaviorSummaryLoading, setBehaviorSummaryLoading] = useState(true);
   const [behaviorHistoryWindow, setBehaviorHistoryWindow] =
     useState<BehaviorHistoryWindowPreset>("24h");
   const [behaviorHistory, setBehaviorHistory] =
     useState<InsightsBehaviorHistoryPayload | null>(null);
-  const [filter, setFilter] = useState<Filter>("all");
+  const [behaviorHistoryLoading, setBehaviorHistoryLoading] = useState(false);
   const [selected, setSelected] = useState<Insight | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+
+  const handleFilterChange = (next: Filter) => {
+    const updated = new URLSearchParams(searchParams);
+    if (next === "all") {
+      updated.delete("tab");
+    } else {
+      updated.set("tab", next);
+    }
+    setSearchParams(updated, { replace: true });
+  };
 
   const metaFor = (category: InsightCategory) => {
     const Icon = categoryIcons[category] ?? Activity;
@@ -311,6 +350,7 @@ export function InsightsDashboard({ username }: { username: string }) {
     { id: "security", label: t("filters.security") },
     { id: "quality", label: t("filters.quality") },
     { id: "system", label: t("filters.system") },
+    { id: "behaviors", label: t("filters.behaviors") },
   ];
 
   useEffect(() => {
@@ -347,6 +387,7 @@ export function InsightsDashboard({ username }: { username: string }) {
   useEffect(() => {
     const controller = new AbortController();
     async function loadBehaviors() {
+      setBehaviorSummaryLoading(true);
       try {
         const response = await fetch("/api/insights/behaviors", {
           cache: "no-store",
@@ -363,6 +404,8 @@ export function InsightsDashboard({ username }: { username: string }) {
         }
       } catch {
         if (!controller.signal.aborted) setBehaviorSummary(null);
+      } finally {
+        if (!controller.signal.aborted) setBehaviorSummaryLoading(false);
       }
     }
     void loadBehaviors();
@@ -370,8 +413,12 @@ export function InsightsDashboard({ username }: { username: string }) {
   }, [reloadKey]);
 
   useEffect(() => {
+    if (filter !== "behaviors") {
+      return;
+    }
     const controller = new AbortController();
     async function loadBehaviorHistory() {
+      setBehaviorHistoryLoading(true);
       try {
         const response = await fetch(
           `/api/insights/behavior-history?window=${behaviorHistoryWindow}&limit=50`,
@@ -391,11 +438,13 @@ export function InsightsDashboard({ username }: { username: string }) {
         }
       } catch {
         if (!controller.signal.aborted) setBehaviorHistory(null);
+      } finally {
+        if (!controller.signal.aborted) setBehaviorHistoryLoading(false);
       }
     }
     void loadBehaviorHistory();
     return () => controller.abort();
-  }, [behaviorHistoryWindow, reloadKey]);
+  }, [behaviorHistoryWindow, filter, reloadKey]);
 
   const visible = useMemo(
     () =>
@@ -508,40 +557,70 @@ export function InsightsDashboard({ username }: { username: string }) {
         </div>
       </section>
 
-      <InsightsBehaviorsSection
-        summary={behaviorSummary}
-        history={behaviorHistory}
-        historyWindow={behaviorHistoryWindow}
-        onHistoryWindowChange={setBehaviorHistoryWindow}
-        insights={items}
-        onInspectInsight={setSelected}
-      />
-
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Tabs
           value={filter}
-          onValueChange={(val) => setFilter(val as Filter)}
+          onValueChange={(val) => handleFilterChange(val as Filter)}
           variant="pill"
           className="w-auto"
         >
-          <TabsList className="h-8 p-0.5 bg-surface-subtle/80 border border-border">
-            {filters.map((item) => (
-              <TabsTrigger
-                key={item.id}
-                value={item.id}
-                className="h-7 px-3 text-xs font-medium"
-              >
-                {item.label}
-              </TabsTrigger>
-            ))}
+          <TabsList className="min-h-8 h-auto flex-wrap p-0.5 bg-surface-subtle/80 border border-border">
+            {filters.map((item) => {
+              const activeBehaviorCount =
+                item.id === "behaviors" &&
+                behaviorSummary?.availability_state === "ready"
+                  ? behaviorSummary.active_count
+                  : 0;
+              return (
+                <TabsTrigger
+                  key={item.id}
+                  value={item.id}
+                  data-testid={
+                    item.id === "behaviors"
+                      ? "insights-tab-behaviors"
+                      : undefined
+                  }
+                  className="h-7 px-3 text-xs font-medium"
+                >
+                  <span>{item.label}</span>
+                  {activeBehaviorCount > 0 && (
+                    <span
+                      data-testid="insights-tab-behaviors-count"
+                      className="ml-1.5 rounded-full bg-accent-soft px-1.5 py-0.2 font-mono text-[10px] font-semibold text-accent"
+                    >
+                      {activeBehaviorCount}
+                    </span>
+                  )}
+                </TabsTrigger>
+              );
+            })}
           </TabsList>
         </Tabs>
-        <span className="px-2 font-mono text-[11px] text-foreground-muted">
-          {t("matchesCount", { count: visible.length })}
-        </span>
+        {filter === "behaviors" ? (
+          behaviorSummary?.availability_state === "ready" && (
+            <span className="px-2 font-mono text-[11px] text-foreground-muted">
+              {t("matchesCount", { count: behaviorSummary.items.length })}
+            </span>
+          )
+        ) : (
+          <span className="px-2 font-mono text-[11px] text-foreground-muted">
+            {t("matchesCount", { count: visible.length })}
+          </span>
+        )}
       </div>
 
-      {error ? (
+      {filter === "behaviors" ? (
+        <InsightsBehaviorsSection
+          summary={behaviorSummary}
+          loading={behaviorSummaryLoading}
+          history={behaviorHistory}
+          historyLoading={behaviorHistoryLoading}
+          historyWindow={behaviorHistoryWindow}
+          onHistoryWindowChange={setBehaviorHistoryWindow}
+          insights={items}
+          onInspectInsight={setSelected}
+        />
+      ) : error ? (
         <ErrorState
           title={t("unavailable")}
           message={error}
