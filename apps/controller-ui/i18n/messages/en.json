@@ -986,7 +986,8 @@
       "traffic": "Traffic & Spikes",
       "security": "Security & Tunnel",
       "quality": "Quality & Classification",
-      "system": "System & Capture"
+      "system": "System & Capture",
+      "behaviors": "Traffic Behaviors"
     },
     "matchesCount": "{count} MATCHES",
     "noMatching": "No matching insights",

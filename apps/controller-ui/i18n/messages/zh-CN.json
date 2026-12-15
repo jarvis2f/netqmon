@@ -986,7 +986,8 @@
       "traffic": "流量与突发",
       "security": "安全与隧道",
       "quality": "质量与分类",
-      "system": "系统与抓包"
+      "system": "系统与抓包",
+      "behaviors": "流量行为观测"
     },
     "matchesCount": "{count} 条匹配",
     "noMatching": "无匹配洞察",

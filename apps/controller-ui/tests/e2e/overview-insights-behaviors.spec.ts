@@ -265,11 +265,27 @@ test.describe("Overview & Insights neutral traffic behavior linkage (TB-33)", ()
       ).toBeVisible();
       await expect(
         page.getByTestId("insights-behaviors-section"),
-        `Insights must not render behavior section for ${testCase.label}`,
+        `Insights default tab must not render behavior section for ${testCase.label}`,
+      ).toHaveCount(0);
+      await expect(
+        page.getByTestId("insights-tab-behaviors-count"),
+        `Insights behaviors tab must not show active badge for ${testCase.label}`,
       ).toHaveCount(0);
       await expect(
         page.getByTestId("insight-fanout-behavior-badge"),
       ).toHaveCount(0);
+
+      // Explicitly opening the Traffic Behaviors sub-tab shows the appropriate empty/status state.
+      await page.getByTestId("insights-tab-behaviors").click();
+      const expectedTestId =
+        testCase.label === "disabled"
+          ? "insights-behaviors-disabled"
+          : testCase.label === "unsupported_backend"
+            ? "insights-behaviors-unsupported"
+            : testCase.label === "not_ready"
+              ? "insights-behaviors-not-ready"
+              : "insights-behaviors-empty";
+      await expect(page.getByTestId(expectedTestId)).toBeVisible();
     }
   });
 
@@ -444,10 +460,45 @@ test.describe("Overview & Insights neutral traffic behavior linkage (TB-33)", ()
       }),
     );
 
-    // 1. English + Light mode
+    // 1. English + Light mode — default "all" tab keeps behaviors tucked into its own sub-tab.
     await setLocale(page, "en");
     await page.goto(INSIGHTS_PAGE);
     await setTheme(page, "light");
+
+    await expect(page.getByTestId("insights-behaviors-section")).toHaveCount(0);
+    await expect(page.getByTestId("insights-tab-behaviors")).toBeVisible();
+    await expect(page.getByTestId("insights-tab-behaviors-count")).toHaveText(
+      "2",
+    );
+
+    // Existing destination.fanout_spike insight card remains intact on the default tab and carries the neutral coexistence badge.
+    const insightLedger = page.getByLabel("Insight evidence ledger");
+    await expect(insightLedger).toContainText(
+      "Client destination fanout anomaly",
+    );
+    await expect(
+      page.getByTestId("insight-fanout-behavior-badge"),
+    ).toContainText("Also observed in 10m Multi-Peer Upload behavior");
+
+    // Existing Insight summary count stays unchanged (2 Insights, not 4).
+    const insightSummary = page.getByLabel("Insight summary");
+    await expect(insightSummary).toContainText("2");
+
+    // Inspecting the fanout insight opens the side panel with the coexistence link.
+    await page
+      .getByRole("button", { name: /Inspect evidence for .*fanout anomaly/i })
+      .click();
+    await expect(
+      page.getByTestId("sidepanel-fanout-coexistence"),
+    ).toBeVisible();
+    await expect(
+      page.getByTestId("sidepanel-fanout-coexistence"),
+    ).toContainText(">= 500");
+    await page.keyboard.press("Escape");
+
+    // Switching to the Traffic Behaviors sub-tab displays the full behavior section and updates ?tab=behaviors.
+    await page.getByTestId("insights-tab-behaviors").click();
+    await expect(page).toHaveURL(/\/insights\?tab=behaviors$/);
 
     const section = page.getByTestId("insights-behaviors-section");
     await expect(section).toBeVisible();
@@ -474,35 +525,14 @@ test.describe("Overview & Insights neutral traffic behavior linkage (TB-33)", ()
     await expect(distinction).toContainText("70%");
     await expect(distinction).toContainText("50%");
 
-    // Existing destination.fanout_spike insight card remains intact and carries the neutral coexistence badge.
-    const insightLedger = page.getByLabel("Insight evidence ledger");
-    await expect(insightLedger).toContainText(
-      "Client destination fanout anomaly",
-    );
-    await expect(
-      page.getByTestId("insight-fanout-behavior-badge"),
-    ).toContainText("Also observed in 10m Multi-Peer Upload behavior");
-
-    // Existing Insight summary count stays unchanged (2 Insights, not 4).
-    const insightSummary = page.getByLabel("Insight summary");
-    await expect(insightSummary).toContainText("2");
-
-    // Inspecting the fanout insight opens the side panel with the coexistence link.
-    await page
-      .getByRole("button", { name: /Inspect evidence for .*fanout anomaly/i })
-      .click();
-    await expect(
-      page.getByTestId("sidepanel-fanout-coexistence"),
-    ).toBeVisible();
-    await expect(
-      page.getByTestId("sidepanel-fanout-coexistence"),
-    ).toContainText(">= 500");
-
-    // 2. zh-CN + Dark mode
+    // 2. zh-CN + Dark mode — reloading preserves ?tab=behaviors sub-tab selection.
     await setLocale(page, "zh-CN");
     await page.reload();
     await setTheme(page, "dark");
 
+    await expect(page.getByTestId("insights-tab-behaviors")).toContainText(
+      "流量行为观测",
+    );
     await expect(page.getByTestId("insights-behaviors-section")).toContainText(
       "流量行为观测（10 分钟 Internet）",
     );
@@ -521,6 +551,10 @@ test.describe("Overview & Insights neutral traffic behavior linkage (TB-33)", ()
     await expect(
       page.getByTestId("fanout-scope-distinction-note"),
     ).toContainText(">= 500");
+
+    // Switching back to "All evidence" in zh-CN shows the coexistence badge on the insight row.
+    await page.getByRole("tab", { name: "全部证据" }).click();
+    await expect(page.getByTestId("insights-behaviors-section")).toHaveCount(0);
     await expect(
       page.getByTestId("insight-fanout-behavior-badge"),
     ).toContainText("同时在 10 分钟多节点上传行为中观测到");
