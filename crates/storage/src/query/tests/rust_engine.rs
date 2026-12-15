@@ -821,3 +821,70 @@ fn rollup_chart_returns_every_group_when_the_page_limit_is_smaller() {
         "a chart rollup must aggregate every group, not stop at the page limit"
     );
 }
+
+#[test]
+fn whole_part_rollup_summary_cache_serves_repeated_total_and_app_protocol_without_redecoding() {
+    let (_dir, mut backend) = setup();
+    for (seq, app) in [(1, "youtube"), (2, "github")] {
+        let mut b = batch(seq, DAY, 100 * seq);
+        b.flows[0].remote_port = 4000 + seq as u32;
+        backend
+            .append_agent_batch(
+                &b,
+                &[FlowAttribution {
+                    application_id: app.into(),
+                    ..Default::default()
+                }],
+                b.sent_at,
+            )
+            .unwrap();
+    }
+    backend
+        .maintain_traffic(u64::try_from(3 * DAY).unwrap(), POLICY)
+        .unwrap();
+
+    let engine = QueryEngine::new(QueryLimits::default()).unwrap();
+    for dimension in [Dimension::ApplicationProtocol, Dimension::Total] {
+        let request = QueryPlan {
+            window: TimeWindow {
+                from_ms: 0,
+                to_ms: i64::MAX,
+            },
+            tier: None,
+            dimension,
+            limit: MAX_PAGE_END,
+            offset: 0,
+        };
+        rust_exec::RUST_DECODED_ROW_GROUPS.set(0);
+        let first = engine
+            .execute_rollup(&backend, request, RollupProjection::default())
+            .unwrap();
+        assert!(
+            rust_exec::RUST_DECODED_ROW_GROUPS.get() > 0,
+            "first query populates the part summary cache"
+        );
+
+        rust_exec::RUST_DECODED_ROW_GROUPS.set(0);
+        let second = engine
+            .execute_rollup(&backend, request, RollupProjection::default())
+            .unwrap();
+        assert_eq!(
+            rust_exec::RUST_DECODED_ROW_GROUPS.get(),
+            0,
+            "repeated unfiltered {dimension:?} rollup must hit the whole-part summary cache"
+        );
+        assert_eq!(first.rows.len(), second.rows.len());
+        assert_eq!(
+            first
+                .rows
+                .iter()
+                .map(|r| r.traffic.upload_bytes)
+                .sum::<u64>(),
+            second
+                .rows
+                .iter()
+                .map(|r| r.traffic.upload_bytes)
+                .sum::<u64>(),
+        );
+    }
+}

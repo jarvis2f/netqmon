@@ -26,7 +26,7 @@ mod details;
 mod flows;
 mod insights;
 
-pub(crate) use details::{device_identity, serve_result};
+pub(crate) use details::{DiagnosticsPlan, device_identity, serve_result};
 
 pub(crate) struct StoreQueries {
     pub(crate) backend: TrafficEngine,
@@ -984,6 +984,20 @@ pub(crate) fn with_retry_after(mut response: Response) -> Response {
 
 #[cfg(test)]
 mod tests;
+
+pub(super) fn respond_query_error(error: QueryError) -> Response {
+    respond(Err(error.into()))
+}
+
+pub(super) fn serve_or_error<T>(
+    queries: &Mutex<StoreQueries>,
+    endpoint: impl FnOnce(&StoreQueries) -> Result<T, Response>,
+) -> Result<T, Response> {
+    match lock_for_query(queries) {
+        Ok(queries) => endpoint(&queries),
+        Err(error) => Err(respond(Err(error.into()))),
+    }
+}
 
 pub(super) fn serve(
     queries: &Mutex<StoreQueries>,

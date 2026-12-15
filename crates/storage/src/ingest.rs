@@ -653,37 +653,8 @@ impl DurabilityPipeline {
         File::open(&self.dir)?.sync_all()
     }
 
-    pub(crate) fn reclaim_segments(&self, checkpoint: Option<u64>) -> io::Result<()> {
-        let Some(start) = self.acknowledged.segment_start else {
-            return Ok(());
-        };
-        if checkpoint < start.checked_sub(1) {
-            return Err(invalid_data(
-                "manifest checkpoint does not cover the retired journal",
-            ));
-        }
-        for entry in fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let retired = name == BATCH_LOG
-                || [
-                    ("journal-", ".log"),
-                    ("ingest-batches-", ".log"),
-                    ("ingest-base-", ".json"),
-                ]
-                .iter()
-                .any(|(prefix, suffix)| {
-                    name.strip_prefix(prefix)
-                        .and_then(|name| name.strip_suffix(suffix))
-                        .and_then(|name| name.split('-').next()?.parse::<u64>().ok())
-                        .is_some_and(|sequence| sequence < start)
-                });
-            if retired {
-                fs::remove_file(entry.path())?;
-            }
-        }
-        File::open(&self.dir)?.sync_all()
+    pub(crate) fn segment_start(&self) -> Option<u64> {
+        self.acknowledged.segment_start
     }
 
     pub(crate) fn base_through(&self) -> Option<u64> {
@@ -885,6 +856,48 @@ impl Syncer for PausedSyncer {
         batches.sync_linked_segment()?;
         publish(dir, SEAL, seal)
     }
+}
+
+pub(crate) fn reclaim_segments_in_dir(
+    dir: &Path,
+    segment_start: Option<u64>,
+    checkpoint: Option<u64>,
+) -> io::Result<()> {
+    let Some(start) = segment_start else {
+        return Ok(());
+    };
+    if checkpoint < start.checked_sub(1) {
+        return Err(invalid_data(
+            "manifest checkpoint does not cover the retired journal",
+        ));
+    }
+    let mut removed = false;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let retired = name == BATCH_LOG
+            || [
+                ("journal-", ".log"),
+                ("ingest-batches-", ".log"),
+                ("ingest-base-", ".json"),
+            ]
+            .iter()
+            .any(|(prefix, suffix)| {
+                name.strip_prefix(prefix)
+                    .and_then(|name| name.strip_suffix(suffix))
+                    .and_then(|name| name.split('-').next()?.parse::<u64>().ok())
+                    .is_some_and(|sequence| sequence < start)
+            });
+        if retired {
+            fs::remove_file(entry.path())?;
+            removed = true;
+        }
+    }
+    if removed {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 pub(crate) fn publish(dir: &Path, name: &str, contents: &impl Serialize) -> io::Result<()> {

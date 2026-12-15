@@ -418,7 +418,7 @@ impl Session {
         traffic: &mut TrafficProjection,
         insights: &mut InsightMinutes,
         archive: Option<&ArchiveRead<'_>>,
-        mut contrib_archive: Option<&mut ContribArchive>,
+        contrib_archive: Option<&ContribArchive>,
     ) -> io::Result<()> {
         let mut merged_attribution = self.attribution.clone();
         let attribution_changed = if prefer_incoming_on_tie {
@@ -500,7 +500,7 @@ impl Session {
         }
         if cold_rows_possible
             && cold_keys_may_change
-            && let Some(contrib_archive) = contrib_archive.as_deref()
+            && let Some(contrib_archive) = contrib_archive
         {
             let session_id = self.session_id(ingest)?;
             let cold_from_ms = self.cold_contrib_from_ms(day_from);
@@ -611,8 +611,7 @@ impl Session {
             }
         }
 
-        if let (Some(contrib_archive), Some((session_id, loaded))) =
-            (contrib_archive.as_deref_mut(), loaded_cold)
+        if let (Some(contrib_archive), Some((session_id, loaded))) = (contrib_archive, loaded_cold)
         {
             let session_key_hash = xxh3_64(session_id.as_bytes());
             let mut replacement_rows = Vec::with_capacity(updated_cold_rows.len());

@@ -1523,3 +1523,17 @@ async fn flow_history_uses_traffic_store_with_paging() {
     assert_eq!(pure_unknown["data"][0]["remote_ip"], "198.51.100.3");
     assert_eq!(pure_unknown["data"][0]["protocol_id"], "unknown");
 }
+
+#[tokio::test]
+async fn overview_status_does_not_block_on_traffic_queries_mutex() {
+    let (_dir, state, _) = overview_fixture();
+    let _held_guard = state.traffic_queries.as_ref().unwrap().lock().unwrap();
+    let status = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        ok(&state, "/internal/overview/status"),
+    )
+    .await
+    .expect("/internal/overview/status must not wait on traffic_queries mutex");
+    assert!(status["data"]["gateway_status"].is_string());
+    assert!(status["data"]["storage"].is_object());
+}

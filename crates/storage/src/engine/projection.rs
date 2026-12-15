@@ -1376,7 +1376,7 @@ impl Projection {
         event: Event,
         ts_ms: i64,
         archive: Option<&ArchiveRead<'_>>,
-        mut contrib_archive: Option<&mut ContribArchive>,
+        contrib_archive: Option<&ContribArchive>,
         baselines: &mut SessionBaselines<'_>,
     ) -> io::Result<()> {
         let received_at = u64::try_from(ts_ms).map_err(invalid)?;
@@ -1477,7 +1477,7 @@ impl Projection {
                         &mut self.traffic,
                         &mut self.insights,
                         archive,
-                        contrib_archive.as_mut().map(|archive| &mut **archive),
+                        contrib_archive,
                     )?;
                     session.fact.policy_flow = policy_flow.or(session.fact.policy_flow);
                     session.path_type = flow.path_type;
@@ -1620,7 +1620,7 @@ impl Projection {
                     &mut self.traffic,
                     &mut self.insights,
                     archive,
-                    contrib_archive.as_mut().map(|archive| &mut **archive),
+                    contrib_archive,
                 )?;
                 session.recent_evidence_at_ms = session.recent_evidence_at_ms.max(Some(ts_ms));
                 session.fact.revision += 1;

@@ -1,5 +1,140 @@
 use super::*;
-use crate::cold::session::SessionScanQuery;
+
+type RecognitionGroupKey = (ApplicationId, ProtocolId, DomainId, bool, bool, Vec<String>);
+
+/// Self-contained hot snapshot + pinned cold session archive scan that executes
+/// all diagnostics cold Parquet I/O without holding the engine mutex.
+pub struct DiagnosticsColdScan {
+    unique_window: TimeWindow,
+    hot_unique_count: u64,
+    hot_unique_candidates: Vec<(u64, i64, Arc<str>)>,
+    recog_window: TimeWindow,
+    recog_effective_from: i64,
+    recog_summary: RecognitionSessionSummary,
+    recog_grouped: BTreeMap<RecognitionGroupKey, u64>,
+    recog_hot_ids: HashSet<Arc<str>>,
+    recog_truncated_by_budget: bool,
+    cold: Option<(Arc<SessionArchive>, ColdQuerySnapshot<SessionArchiveState>)>,
+}
+
+impl DiagnosticsColdScan {
+    /// Run cold session counting and recognition grouping on the pinned
+    /// immutable snapshot. Safe to call after dropping the `TrafficEngine` lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading or verifying cold Parquet parts fails or the
+    /// scan budget is exceeded.
+    pub fn execute(
+        mut self,
+        budget: &SessionScanBudget,
+    ) -> Result<(u64, RecognitionSessionSummary, u64, u64), QueryError> {
+        let unique_started = Instant::now();
+        let unique_count = if let Some((archive, snapshot)) = &self.cold
+            && self.unique_window.from_ms < self.unique_window.to_ms
+        {
+            let hot_candidates: Vec<HotSessionCandidate<'_>> = self
+                .hot_unique_candidates
+                .iter()
+                .map(|(gateway_id, started_at_ms, id)| HotSessionCandidate {
+                    gateway_id: *gateway_id,
+                    started_at_ms: *started_at_ms,
+                    session_id: id.as_ref(),
+                })
+                .collect();
+            let (cold_count, _) = archive.count_unique_sessions_in_snapshot(
+                snapshot,
+                self.unique_window.from_ms,
+                self.unique_window.to_ms,
+                &hot_candidates,
+                Some(budget),
+            )?;
+            self.hot_unique_count.saturating_add(cold_count)
+        } else {
+            self.hot_unique_count
+        };
+        let unique_ms = u64::try_from(unique_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        let recognition_started = Instant::now();
+        if !self.recog_truncated_by_budget
+            && self.recog_effective_from < self.recog_window.to_ms
+            && let Some((archive, snapshot)) = &self.cold
+        {
+            let mut visited = 0usize;
+            let mut truncated_by_budget = false;
+            match archive.visit_recognition_rows_in_snapshot(
+                snapshot,
+                self.recog_effective_from,
+                self.recog_window.to_ms,
+                &mut |row| {
+                    if self.recog_hot_ids.contains(row.session_id) {
+                        return Ok(());
+                    }
+                    if visited % 4096 == 0 && budget.check_deadline().is_err() {
+                        truncated_by_budget = true;
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "query deadline"));
+                    }
+                    visited += 1;
+                    if has_traffic(row.upload_bytes, row.download_bytes, row.packets) {
+                        let (has_domain_app, has_ndpi_app, unmatched_ndpi) =
+                            extract_recognition_evidence(row.evidence_json);
+                        *self
+                            .recog_grouped
+                            .entry((
+                                ApplicationId(row.application_id),
+                                ProtocolId(row.protocol_id),
+                                DomainId(row.domain_id),
+                                has_domain_app,
+                                has_ndpi_app,
+                                unmatched_ndpi,
+                            ))
+                            .or_default() += 1;
+                    }
+                    Ok(())
+                },
+            ) {
+                Ok(()) => {}
+                Err(error) if truncated_by_budget && error.kind() == io::ErrorKind::Interrupted => {
+                    self.recog_truncated_by_budget = true;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let recognition_ms =
+            u64::try_from(recognition_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        if self.recog_truncated_by_budget {
+            self.recog_summary.recognition_truncated = true;
+            self.recog_summary.deadline_hit = true;
+        }
+        self.recog_summary.groups = self
+            .recog_grouped
+            .into_iter()
+            .map(
+                |(
+                    (
+                        application_id,
+                        protocol_id,
+                        domain_id,
+                        has_domain_application_evidence,
+                        has_ndpi_application_evidence,
+                        unmatched_ndpi,
+                    ),
+                    count,
+                )| RecognitionSessionGroup {
+                    application_id,
+                    protocol_id,
+                    domain_id,
+                    has_domain_application_evidence,
+                    has_ndpi_application_evidence,
+                    unmatched_ndpi,
+                    count,
+                },
+            )
+            .collect();
+        Ok((unique_count, self.recog_summary, unique_ms, recognition_ms))
+    }
+}
 
 impl TrafficEngine {
     /// Read cumulative snapshots of traffic-bearing sessions (**hot-only**).
@@ -51,7 +186,7 @@ impl TrafficEngine {
         if let Some(cutoff) = self.sessions_retained_from_ms {
             return Ok(cutoff);
         }
-        Ok(SessionArchiveRead::new(self.session_archive.as_ref())
+        Ok(SessionArchiveRead::new(self.session_archive.as_deref())
             .snapshot()?
             .map_or(0, |snapshot| {
                 snapshot.manifest.state.sessions_retained_from_ms
@@ -122,7 +257,7 @@ impl TrafficEngine {
     ) -> Result<SessionCountsSummary, QueryError> {
         let projection = self.projection()?;
         budget.check_deadline()?;
-        let archive = SessionArchiveRead::new(self.session_archive.as_ref());
+        let archive = SessionArchiveRead::new(self.session_archive.as_deref());
         let snapshot = archive.snapshot()?;
         let cutoff = snapshot.map_or(0, |snapshot| {
             snapshot.manifest.state.sessions_retained_from_ms
@@ -463,7 +598,7 @@ impl TrafficEngine {
 
         let cold_snapshot = self
             .session_archive
-            .as_ref()
+            .as_deref()
             .map(SessionArchive::pin_for_query)
             .transpose()?
             .flatten();
@@ -1248,47 +1383,46 @@ impl TrafficEngine {
                 ))
                 .or_default() += 1;
         }
-        if let Some(archive) = &self.session_archive {
+        if let Some(archive) = &self.session_archive
+            && let Some(snapshot) = archive.pin_for_query()?
+        {
             let mut visited = 0usize;
             let hot_ids: HashSet<&str> = projection
                 .sessions
                 .values()
                 .filter_map(|session| session.cursor_id.as_deref())
                 .collect();
-            let query = SessionScanQuery {
-                from_ms: effective_from,
-                to_ms: window.to_ms,
-                gateway_id: None,
-                ascending: true,
-                offset: 0,
-                limit: usize::MAX,
-            };
-            match archive.visit_window_unordered(query, &mut |row| {
-                if hot_ids.contains(row.session_id.as_str()) {
-                    return Ok(());
-                }
-                if visited % 4096 == 0 && budget.is_some_and(|b| b.check_deadline().is_err()) {
-                    truncated_by_budget = true;
-                    return Err(io::Error::new(io::ErrorKind::Interrupted, "query deadline"));
-                }
-                visited += 1;
-                if has_traffic(row.upload_bytes, row.download_bytes, row.packets) {
-                    let (has_domain_app, has_ndpi_app, unmatched_ndpi) =
-                        extract_recognition_evidence(&row.evidence_json);
-                    *grouped
-                        .entry((
-                            ApplicationId(row.application_id),
-                            ProtocolId(row.protocol_id),
-                            DomainId(row.domain_id),
-                            has_domain_app,
-                            has_ndpi_app,
-                            unmatched_ndpi,
-                        ))
-                        .or_default() += 1;
-                }
-                Ok(())
-            }) {
-                Ok(_) => {}
+            match archive.visit_recognition_rows_in_snapshot(
+                &snapshot,
+                effective_from,
+                window.to_ms,
+                &mut |row| {
+                    if hot_ids.contains(row.session_id) {
+                        return Ok(());
+                    }
+                    if visited % 4096 == 0 && budget.is_some_and(|b| b.check_deadline().is_err()) {
+                        truncated_by_budget = true;
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "query deadline"));
+                    }
+                    visited += 1;
+                    if has_traffic(row.upload_bytes, row.download_bytes, row.packets) {
+                        let (has_domain_app, has_ndpi_app, unmatched_ndpi) =
+                            extract_recognition_evidence(row.evidence_json);
+                        *grouped
+                            .entry((
+                                ApplicationId(row.application_id),
+                                ProtocolId(row.protocol_id),
+                                DomainId(row.domain_id),
+                                has_domain_app,
+                                has_ndpi_app,
+                                unmatched_ndpi,
+                            ))
+                            .or_default() += 1;
+                    }
+                    Ok(())
+                },
+            ) {
+                Ok(()) => {}
                 Err(error) if truncated_by_budget && error.kind() == io::ErrorKind::Interrupted => {
                 }
                 Err(error) => return Err(error),
@@ -1323,6 +1457,120 @@ impl TrafficEngine {
             )
             .collect();
         Ok(summary)
+    }
+
+    /// Snapshot hot diagnostics state and pin the immutable cold session archive
+    /// so [`DiagnosticsColdScan::execute`] can run all cold Parquet I/O without
+    /// holding the outer `TrafficEngine` / `StoreQueries` mutex.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if recovery is required or pinning the cold archive fails.
+    pub fn prepare_diagnostics_scan(
+        &self,
+        unique_window: TimeWindow,
+        recog_window: TimeWindow,
+        budget: &SessionScanBudget,
+    ) -> Result<DiagnosticsColdScan, QueryError> {
+        let projection = self.projection()?;
+        let retained_from = self.sessions_retained_from_ms()?;
+
+        let eff_unique = TimeWindow {
+            from_ms: unique_window.from_ms.max(retained_from),
+            ..unique_window
+        };
+        let hot_unique_count = if eff_unique.from_ms < eff_unique.to_ms {
+            count_sessions(eff_unique, projection.sessions.values().map(|s| &s.fact))?
+        } else {
+            0
+        };
+
+        let recog_effective_from = recog_window.from_ms.max(retained_from);
+        let mut recog_summary = RecognitionSessionSummary {
+            groups: Vec::new(),
+            coverage_from: recog_effective_from.min(recog_window.to_ms).max(0) as u64,
+            recognition_truncated: recog_window.from_ms < retained_from,
+            deadline_hit: false,
+        };
+        let mut recog_grouped: BTreeMap<RecognitionGroupKey, u64> = BTreeMap::new();
+        let mut recog_truncated_by_budget = false;
+
+        if recog_effective_from < recog_window.to_ms {
+            if budget.check_deadline().is_err() {
+                recog_summary.recognition_truncated = true;
+                recog_summary.deadline_hit = true;
+                recog_truncated_by_budget = true;
+            } else {
+                for (index, session) in projection.sessions.values().enumerate() {
+                    if index % 4096 == 0 && budget.check_deadline().is_err() {
+                        recog_truncated_by_budget = true;
+                        break;
+                    }
+                    if !session.has_traffic() {
+                        continue;
+                    }
+                    let ls = last_seen_sort_value(session.fact.last_seen_at_ms);
+                    if ls < recog_effective_from || ls >= recog_window.to_ms {
+                        continue;
+                    }
+                    let (has_domain_app, has_ndpi_app, unmatched_ndpi) =
+                        extract_recognition_evidence(&session.attribution.evidence_json);
+                    *recog_grouped
+                        .entry((
+                            session.fact.application_id,
+                            session.fact.protocol_id,
+                            session.fact.domain_id,
+                            has_domain_app,
+                            has_ndpi_app,
+                            unmatched_ndpi,
+                        ))
+                        .or_default() += 1;
+                }
+            }
+        }
+
+        let cold = if let Some(archive) = &self.session_archive
+            && let Some(snapshot) = archive.pin_for_query()?
+            && !snapshot.manifest.entries.is_empty()
+        {
+            Some((Arc::clone(archive), snapshot))
+        } else {
+            None
+        };
+
+        let mut hot_unique_candidates: Vec<(u64, i64, Arc<str>)> = Vec::new();
+        let mut recog_hot_ids: HashSet<Arc<str>> = HashSet::new();
+        if cold.is_some() {
+            for session in projection.sessions.values() {
+                if let Some(id) = session.cursor_id.as_ref() {
+                    recog_hot_ids.insert(Arc::clone(id));
+                }
+                if eff_unique.from_ms < eff_unique.to_ms
+                    && session.has_traffic()
+                    && let Ok(st) = i64::try_from(session.fact.key.started_at_ms)
+                    && Self::hot_session_shadows_cold_window(st, eff_unique)
+                {
+                    let id = match session.cursor_id.as_ref() {
+                        Some(id) => Arc::clone(id),
+                        None => Arc::from(session.session_id(&self.ingest)?),
+                    };
+                    hot_unique_candidates.push((session.fact.key.gateway_id.0, st, id));
+                }
+            }
+        }
+
+        Ok(DiagnosticsColdScan {
+            unique_window: eff_unique,
+            hot_unique_count,
+            hot_unique_candidates,
+            recog_window,
+            recog_effective_from,
+            recog_summary,
+            recog_grouped,
+            recog_hot_ids,
+            recog_truncated_by_budget,
+            cold,
+        })
     }
 
     /// Return the organization of the latest traffic-bearing session with known
