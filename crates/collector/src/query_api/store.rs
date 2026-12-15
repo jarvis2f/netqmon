@@ -285,9 +285,18 @@ impl StoreQueries {
                 }
             }
         }
-        let groups = applications
+        let mut groups: Vec<(u128, String, RollupRow)> = applications
             .into_iter()
-            .map(|(id, row)| {
+            .map(|(id, row)| (bytes(&row.traffic), id.into_owned(), row))
+            .collect();
+        groups.sort_unstable_by(|left, right| {
+            right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1))
+        });
+        let items = groups
+            .into_iter()
+            .skip(page.offset as usize)
+            .take(page.limit as usize)
+            .map(|(_, id, row)| {
                 let metadata = inner.classifier.application_metadata(&id);
                 let mut item = metrics(&row.traffic);
                 item["id"] = json!(id);
@@ -295,10 +304,10 @@ impl StoreQueries {
                 item["icon"] = icon_json(metadata);
                 item["mac"] = Value::Null;
                 item["last_seen"] = json!(last_minute(row.last_bucket_ms, &rollup.pruning));
-                (bytes(&row.traffic), id.into_owned(), item)
+                item
             })
             .collect();
-        Ok(page_items(groups, page).0)
+        Ok(items)
     }
 
     fn breakdown_row(
@@ -353,15 +362,18 @@ impl StoreQueries {
             let time_window = window.map(|(from_ms, to_ms)| TimeWindow { from_ms, to_ms });
             let device_timestamps = self.backend.device_last_traffic_seen(time_window)?;
             let mut sqlite_devices = HashMap::new();
-            if !result.rows.is_empty() || !device_timestamps.is_empty() {
+            let mut all_device_ids = Vec::new();
+            {
                 let mut statement =
                     connection.prepare_cached("SELECT gateway_id, mac, id FROM devices")?;
                 let mut devices = statement.query([])?;
                 while let Some(device) = devices.next()? {
                     let gateway: String = device.get(0)?;
                     let mac: Vec<u8> = device.get(1)?;
+                    let sqlite_id: i64 = device.get(2)?;
+                    all_device_ids.push(sqlite_id);
                     if let Some(id) = self.backend.device_id(&gateway, &mac) {
-                        sqlite_devices.insert(id, device.get::<_, i64>(2)?);
+                        sqlite_devices.insert(id, sqlite_id);
                     }
                 }
             }
@@ -377,18 +389,25 @@ impl StoreQueries {
                     )
                 })
             };
-            let mut rows = Vec::new();
+            let mut traffic_by_device: HashMap<i64, (i64, i64, i64)> =
+                HashMap::with_capacity(result.rows.len());
             for row in result.rows {
                 let FactKey::Device(id) = row.traffic.key else {
                     unreachable!("client rollup returns device keys");
                 };
                 if id != DeviceId::UNIDENTIFIED {
-                    rows.push((
-                        lookup(id)?,
-                        signed(row.traffic.upload_bytes)?,
-                        signed(row.traffic.download_bytes)?,
-                        signed(row.traffic.flow_count)?,
-                    ));
+                    let sqlite_id = lookup(id)?;
+                    let up = signed(row.traffic.upload_bytes)?;
+                    let down = signed(row.traffic.download_bytes)?;
+                    let flows = signed(row.traffic.flow_count)?;
+                    traffic_by_device
+                        .entry(sqlite_id)
+                        .and_modify(|totals| {
+                            totals.0 = totals.0.saturating_add(up);
+                            totals.1 = totals.1.saturating_add(down);
+                            totals.2 = totals.2.saturating_add(flows);
+                        })
+                        .or_insert((up, down, flows));
                 }
             }
             let mut last_traffic_seen = HashMap::new();
@@ -398,8 +417,29 @@ impl StoreQueries {
                     .and_modify(|current: &mut i64| *current = (*current).max(ts))
                     .or_insert(ts);
             }
-            let rows = json!(rows).to_string();
-            let (items, total) = query_clients(connection, page, &rows, &last_traffic_seen)?;
+            let total = all_device_ids.len() as u64;
+            all_device_ids.sort_unstable_by(|left, right| {
+                let left_bytes = traffic_by_device
+                    .get(left)
+                    .map_or(0_i128, |&(up, down, _)| i128::from(up) + i128::from(down));
+                let right_bytes = traffic_by_device
+                    .get(right)
+                    .map_or(0_i128, |&(up, down, _)| i128::from(up) + i128::from(down));
+                right_bytes.cmp(&left_bytes).then_with(|| left.cmp(right))
+            });
+            let page_rows: Vec<(i64, i64, i64, i64)> = all_device_ids
+                .into_iter()
+                .skip(page.offset as usize)
+                .take(page.limit as usize)
+                .map(|sqlite_id| {
+                    let (up, down, flows) = traffic_by_device
+                        .get(&sqlite_id)
+                        .copied()
+                        .unwrap_or((0, 0, 0));
+                    (sqlite_id, up, down, flows)
+                })
+                .collect();
+            let items = query_clients_page(connection, &page_rows, &last_traffic_seen)?;
             Ok(paged(items, page, total, &result.pruning, window))
         })())
     }
@@ -714,16 +754,16 @@ impl StoreQueries {
         respond((|| {
             let result = self.internet_destinations(window)?;
             let mut accumulator = geo_accumulator::GeoAccumulator::new();
+            let mut geo_cache = self.geo_cache.borrow_mut();
             for row in result.rows {
                 let address = self.remote_address(row.traffic.key)?;
-                let traffic = row.traffic;
-                accumulate_geo_value(
-                    inner,
-                    &mut accumulator,
-                    address,
-                    traffic.upload_bytes.saturating_add(traffic.download_bytes),
-                    lang,
-                )?;
+                let total_bytes = row
+                    .traffic
+                    .upload_bytes
+                    .saturating_add(row.traffic.download_bytes);
+                let record = crate::decode_ip(&address)
+                    .and_then(|ip| geo_cache.lookup(inner.geo_provider.as_ref(), ip, lang));
+                accumulate_geo_record(&mut accumulator, record, total_bytes)?;
             }
             Ok(success(
                 accumulator.finish()?,

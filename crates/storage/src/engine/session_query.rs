@@ -885,13 +885,15 @@ impl TrafficEngine {
             let mut collected = Vec::new();
             while let Some(row) = reader.next_row(archive, &group.plan.entry, budget)? {
                 stats.rows_decoded += 1;
-                let row_id = row.session_id.clone();
-                let owned = Self::cold_session_to_owned(&self.ingest, row)?;
-
-                let ls = last_seen_sort_value(owned.fact.last_seen_at_ms);
+                let ls = row.last_seen_at_ms;
                 if ls > max_ls_allowed {
                     break;
                 }
+                if ls < cold_from {
+                    continue;
+                }
+                let row_id = row.session_id.clone();
+                let owned = Self::cold_session_to_owned(&self.ingest, row)?;
                 if !cold_row_matches(
                     ls,
                     &row_id,
@@ -1067,6 +1069,20 @@ impl TrafficEngine {
     ///
     /// # Errors
     ///
+    /// O(1) lookup of one device's all-time `last_traffic_seen` timestamp.
+    pub fn device_last_traffic_seen_one(&self, device_id: DeviceId) -> io::Result<Option<i64>> {
+        if device_id == DeviceId::UNIDENTIFIED {
+            return Ok(None);
+        }
+        let projection = self.projection()?;
+        projection
+            .device_last_traffic_seen
+            .get(&device_id)
+            .copied()
+            .map(|ts| i64::try_from(ts).map_err(invalid))
+            .transpose()
+    }
+
     /// Returns an error if recovery is required or a timestamp overflows `i64`.
     pub fn device_last_traffic_seen(
         &self,

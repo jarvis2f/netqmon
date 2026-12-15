@@ -176,10 +176,17 @@ impl JournalWriter {
         header[body_offset..body_offset + 8].copy_from_slice(&seq_bytes);
         header[body_offset + 8..body_offset + 16].copy_from_slice(&ts_ms_bytes);
 
-        let result = self
-            .file
-            .write_all(&header[..body_offset + 16])
-            .and_then(|()| self.file.write_all(payload));
+        let header_len = body_offset + 16;
+        let result = if payload.len() <= 4096 - header_len {
+            let mut combined = [0u8; 4096];
+            combined[..header_len].copy_from_slice(&header[..header_len]);
+            combined[header_len..header_len + payload.len()].copy_from_slice(payload);
+            self.file.write_all(&combined[..header_len + payload.len()])
+        } else {
+            self.file
+                .write_all(&header[..header_len])
+                .and_then(|()| self.file.write_all(payload))
+        };
         if let Err(err) = result {
             self.io_failed = true;
             return Err(err);
@@ -246,12 +253,14 @@ impl JournalWriter {
 
     fn sync_inner(&mut self, sync_directory: bool) -> io::Result<()> {
         self.check_write_status()?;
-        if let Err(err) = self.file.sync_all().and_then(|()| {
-            if sync_directory {
-                self.directory.sync_all()?;
-            }
-            Ok(())
-        }) {
+        let data_result = if sync_directory {
+            self.file
+                .sync_all()
+                .and_then(|()| self.directory.sync_all())
+        } else {
+            self.file.sync_data()
+        };
+        if let Err(err) = data_result {
             // A writeback error can be reported only once by the OS.
             self.io_failed = true;
             return Err(err);

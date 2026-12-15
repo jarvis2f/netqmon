@@ -16,6 +16,8 @@ pub(super) struct Projection {
     pub(super) ambiguous_legacy_lifecycle_dropped: u64,
     pub(super) max_sessions: usize,
     pub(super) stale_open_grace_ms: u64,
+    pub(super) hot_sessions_bytes_total: u64,
+    pub(super) hot_contributions_total: u64,
 }
 
 impl Default for Projection {
@@ -36,6 +38,8 @@ impl Default for Projection {
             ambiguous_legacy_lifecycle_dropped: 0,
             max_sessions: MAX_SESSIONS,
             stale_open_grace_ms: STALE_OPEN_GRACE_MS,
+            hot_sessions_bytes_total: 0,
+            hot_contributions_total: 0,
         }
     }
 }
@@ -532,10 +536,19 @@ impl Projection {
         })
     }
 
+    pub(super) fn recompute_hot_totals(&mut self) {
+        let mut bytes = 0u64;
+        let mut contribs = 0u64;
+        for session in self.sessions.values() {
+            bytes = bytes.saturating_add(session_estimated_bytes(session));
+            contribs = contribs.saturating_add(session.contributions.0.len() as u64);
+        }
+        self.hot_sessions_bytes_total = bytes;
+        self.hot_contributions_total = contribs;
+    }
+
     pub(super) fn hot_sessions_bytes(&self) -> u64 {
-        self.sessions.values().fold(0u64, |acc, session| {
-            acc.saturating_add(session_estimated_bytes(session))
-        })
+        self.hot_sessions_bytes_total
     }
 
     pub(super) fn projected_hot_session_bytes(
@@ -683,11 +696,7 @@ impl Projection {
         ingest: &DurabilityPipeline,
         batch_entries: &HashSet<(FlowSessionKey, i64)>,
     ) -> u64 {
-        let resident = self
-            .sessions
-            .values()
-            .map(|session| session.contributions.0.len() as u64)
-            .sum::<u64>();
+        let resident = self.hot_contributions_total;
         let added = batch_entries
             .iter()
             .filter(|(key, minute)| {
@@ -783,6 +792,7 @@ impl Projection {
                     && cool_before_ms.is_none_or(|cutoff| value.total.max_event_at_ms >= cutoff)
             });
         }
+        self.recompute_hot_totals();
     }
 
     pub(super) fn restore(
@@ -999,6 +1009,12 @@ impl Projection {
     /// Remove a session together with every derived index entry.
     pub(super) fn remove_session(&mut self, key: FlowSessionKey) -> Option<Session> {
         let session = self.sessions.remove(&key)?;
+        self.hot_sessions_bytes_total = self
+            .hot_sessions_bytes_total
+            .saturating_sub(session_estimated_bytes(&session));
+        self.hot_contributions_total = self
+            .hot_contributions_total
+            .saturating_sub(session.contributions.0.len() as u64);
         if session.cursor_id.is_some() {
             self.sessions_by_last_seen.remove(&session.last_seen_key());
         }
@@ -1417,6 +1433,12 @@ impl Projection {
                                     s.attribution.reason.clone(),
                                 )
                             });
+                    let prev_session_bytes =
+                        self.sessions.get(&key).map_or(0, session_estimated_bytes);
+                    let prev_session_contribs = self
+                        .sessions
+                        .get(&key)
+                        .map_or(0, |s| s.contributions.0.len() as u64);
                     let session = match self.sessions.entry(key) {
                         std::collections::hash_map::Entry::Vacant(entry) => {
                             debug_assert!(
@@ -1527,6 +1549,18 @@ impl Projection {
                         }
                         None => {}
                     }
+                    if let Some(updated_session) = self.sessions.get(&key) {
+                        let new_session_bytes = session_estimated_bytes(updated_session);
+                        let new_session_contribs = updated_session.contributions.0.len() as u64;
+                        self.hot_sessions_bytes_total = self
+                            .hot_sessions_bytes_total
+                            .saturating_sub(prev_session_bytes)
+                            .saturating_add(new_session_bytes);
+                        self.hot_contributions_total = self
+                            .hot_contributions_total
+                            .saturating_sub(prev_session_contribs)
+                            .saturating_add(new_session_contribs);
+                    }
                     if let Some(updated_session) = self.sessions.get(&key)
                         && updated_session.has_traffic()
                     {
@@ -1574,6 +1608,8 @@ impl Projection {
                         )
                     });
                 let session = self.sessions.get_mut(&key).expect("matched session");
+                let prev_session_bytes = session_estimated_bytes(session);
+                let prev_session_contribs = session.contributions.0.len() as u64;
                 session.merge(
                     ingest,
                     &flow.attribution,
@@ -1588,6 +1624,16 @@ impl Projection {
                 )?;
                 session.recent_evidence_at_ms = session.recent_evidence_at_ms.max(Some(ts_ms));
                 session.fact.revision += 1;
+                let new_session_bytes = session_estimated_bytes(session);
+                let new_session_contribs = session.contributions.0.len() as u64;
+                self.hot_sessions_bytes_total = self
+                    .hot_sessions_bytes_total
+                    .saturating_sub(prev_session_bytes)
+                    .saturating_add(new_session_bytes);
+                self.hot_contributions_total = self
+                    .hot_contributions_total
+                    .saturating_sub(prev_session_contribs)
+                    .saturating_add(new_session_contribs);
                 self.evidence_count += 1;
                 if let Some((old, old_cat, old_conf_bits, old_reason)) = prev_summary
                     && let Some(updated_session) = self.sessions.get(&key)
@@ -1718,6 +1764,12 @@ impl Projection {
         self.summaries
             .app_clients
             .add_hot(SessionSummaryState::from_fact(&session.fact).into());
+        self.hot_sessions_bytes_total = self
+            .hot_sessions_bytes_total
+            .saturating_add(session_estimated_bytes(&session));
+        self.hot_contributions_total = self
+            .hot_contributions_total
+            .saturating_add(session.contributions.0.len() as u64);
         self.sessions.insert(key, session);
         self.has_archived_sessions = true;
         self.uncheckpointed_session_recalls = true;
@@ -1782,11 +1834,21 @@ impl<'de> serde::de::Visitor<'de> for SessionsVisitor<'_, '_> {
                 .entry(key.remote_ip)
                 .or_default()
                 .push(key);
+            let est_bytes = session_estimated_bytes(&session);
+            let est_contribs = session.contributions.0.len() as u64;
             if self.projection.sessions.insert(key, session).is_some() {
                 return Err(A::Error::custom(
                     "duplicate session in projection checkpoint",
                 ));
             }
+            self.projection.hot_sessions_bytes_total = self
+                .projection
+                .hot_sessions_bytes_total
+                .saturating_add(est_bytes);
+            self.projection.hot_contributions_total = self
+                .projection
+                .hot_contributions_total
+                .saturating_add(est_contribs);
         }
         Ok(())
     }

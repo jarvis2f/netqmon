@@ -624,6 +624,14 @@ pub trait StorageBackend {
         gateway_id: &str,
         mac: &[u8],
     ) -> StorageResult<Vec<DeviceEvidenceRecord>>;
+    /// Reports whether any DNS observation exists with `expires_at > min_at_ms`.
+    ///
+    /// Callers can use this to skip per-flow storage DNS lookups when no
+    /// unexpired observations exist in storage.
+    fn has_live_dns_observations(&self, _min_at_ms: u64) -> StorageResult<bool> {
+        Ok(true)
+    }
+
     /// Resolves the most recent client-scoped DNS answer valid at a timestamp.
     ///
     /// # Errors
@@ -982,6 +990,10 @@ impl Storage {
         mac: &[u8],
     ) -> StorageResult<Vec<DeviceEvidenceRecord>> {
         StorageBackend::device_evidence(self, gateway_id, mac)
+    }
+
+    pub fn has_live_dns_observations(&self, min_at_ms: u64) -> StorageResult<bool> {
+        StorageBackend::has_live_dns_observations(self, min_at_ms)
     }
 
     pub fn resolve_domain(
@@ -1347,6 +1359,13 @@ impl StorageBackend for Storage {
         match self {
             Self::Sqlite(s) => StorageBackend::device_evidence(s, gateway_id, mac),
             Self::ClickHouse(c) => StorageBackend::device_evidence(c, gateway_id, mac),
+        }
+    }
+
+    fn has_live_dns_observations(&self, min_at_ms: u64) -> StorageResult<bool> {
+        match self {
+            Self::Sqlite(s) => StorageBackend::has_live_dns_observations(s, min_at_ms),
+            Self::ClickHouse(c) => StorageBackend::has_live_dns_observations(c, min_at_ms),
         }
     }
 

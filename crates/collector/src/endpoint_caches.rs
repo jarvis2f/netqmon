@@ -421,6 +421,13 @@ impl ServiceBindingCache {
         }
     }
 
+    pub(crate) fn expire(&mut self, observed_at: u64) {
+        if !self.entries.is_empty() {
+            self.entries
+                .retain(|_, binding| binding.expires_at > observed_at);
+        }
+    }
+
     pub(crate) fn apply(
         &mut self,
         key: ServiceBindingKey,
@@ -428,8 +435,6 @@ impl ServiceBindingCache {
         observed_at: u64,
         attribution: &mut FlowAttribution,
     ) {
-        self.entries
-            .retain(|_, binding| binding.expires_at > observed_at);
         let strong_self_host = attribution.application_id != "unknown"
             && attribution.application_confidence >= 0.9
             && attribution_has_evidence(attribution, "self_host_application");
@@ -438,7 +443,8 @@ impl ServiceBindingCache {
         let multiplexed_port = matches!(key.port, 80 | 443);
         if strong_self_host && !multiplexed_port {
             if self.entries.get(&key).is_some_and(|binding| {
-                binding.attribution.application_id != attribution.application_id
+                binding.expires_at > observed_at
+                    && binding.attribution.application_id != attribution.application_id
             }) {
                 self.entries.remove(&key);
                 return;
@@ -461,6 +467,14 @@ impl ServiceBindingCache {
             return;
         }
         if attribution.application_confidence >= 0.9 || multiplexed_port {
+            return;
+        }
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|binding| binding.expires_at <= observed_at)
+        {
+            self.entries.remove(&key);
             return;
         }
         let Some(binding) = self.entries.get_mut(&key) else {
@@ -507,6 +521,9 @@ impl ServiceBindingCache {
 }
 
 pub(crate) fn attribution_has_evidence(attribution: &FlowAttribution, evidence_type: &str) -> bool {
+    if !attribution.evidence_json.contains(evidence_type) {
+        return false;
+    }
     serde_json::from_str::<serde_json::Value>(&attribution.evidence_json)
         .ok()
         .and_then(|value| value.as_array().cloned())

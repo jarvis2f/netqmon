@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use netqmon_classifier_client::{DeviceEvidenceInput, DeviceEvidenceResult};
+use netqmon_classifier_client::{DeviceEvidenceInput, DeviceEvidenceResult, RuleContext};
 use netqmon_protocol::v1::DeviceObservation;
 use netqmon_storage::{
     DeviceEvidenceRecord, DeviceEvidenceUpdate, DeviceIdentityUpdate, FlowAttribution,
@@ -17,15 +17,40 @@ use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
+use crate::CacheGeneration;
 use crate::classifier::{ClassifierHandle, DeviceFingerprintInput};
 
 const DEFAULT_SOURCE: &str = "IEEE";
 const DEFAULT_LICENSE: &str = "IEEE Registration Authority public registry";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const DESTINATION_CACHE_CAPACITY: usize = 8_192;
+
+#[derive(Debug, Default)]
+struct DestinationEvidenceCache {
+    generation: Option<CacheGeneration>,
+    entries: HashMap<String, Vec<DeviceEvidenceResult>>,
+}
+
+impl DestinationEvidenceCache {
+    fn sync_generation(&mut self, context: Option<&RuleContext>) -> bool {
+        let Some(context) = context else {
+            self.entries.clear();
+            self.generation = None;
+            return false;
+        };
+        let next = CacheGeneration::from_context(context);
+        if self.generation.as_ref() != Some(&next) {
+            self.entries.clear();
+            self.generation = Some(next);
+        }
+        true
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DeviceIdentifier {
     mac_dataset: Arc<MacPrefixDataset>,
+    destination_cache: Arc<Mutex<DestinationEvidenceCache>>,
 }
 
 impl DeviceIdentifier {
@@ -64,6 +89,7 @@ impl DeviceIdentifier {
         };
         Self {
             mac_dataset: Arc::new(mac_dataset),
+            destination_cache: Arc::new(Mutex::new(DestinationEvidenceCache::default())),
         }
     }
 
@@ -131,12 +157,29 @@ impl DeviceIdentifier {
             .collect()
     }
 
-    pub(crate) fn destination_evidence(
+    pub(crate) fn destination_evidence_cached(
+        &self,
         classifier: &ClassifierHandle,
         batch: &netqmon_protocol::v1::TelemetryBatch,
         attributions: &[FlowAttribution],
     ) -> HashMap<Vec<u8>, Vec<DeviceEvidenceUpdate>> {
-        let mut pending = Vec::new();
+        Self::destination_evidence_with_cache(
+            Some(&self.destination_cache),
+            classifier,
+            batch,
+            attributions,
+        )
+    }
+
+    fn destination_evidence_with_cache(
+        cache: Option<&Mutex<DestinationEvidenceCache>>,
+        classifier: &ClassifierHandle,
+        batch: &netqmon_protocol::v1::TelemetryBatch,
+        attributions: &[FlowAttribution],
+    ) -> HashMap<Vec<u8>, Vec<DeviceEvidenceUpdate>> {
+        let mut pending: Vec<(&[u8], u64, &str)> = Vec::new();
+        let mut unique_domains: HashMap<&str, usize> = HashMap::new();
+        let mut domain_list: Vec<&str> = Vec::new();
         for (index, flow) in batch.flows.iter().enumerate() {
             if flow.client_mac.len() != 6 {
                 continue;
@@ -147,34 +190,99 @@ impl DeviceIdentifier {
             else {
                 continue;
             };
-            pending.push((
-                index.to_string(),
-                flow.client_mac.clone(),
-                flow.last_seen_unix_ms,
-                domain.to_owned(),
-            ));
+            if !unique_domains.contains_key(domain) {
+                let id = domain_list.len();
+                unique_domains.insert(domain, id);
+                domain_list.push(domain);
+            }
+            pending.push((flow.client_mac.as_slice(), flow.last_seen_unix_ms, domain));
         }
-        let inputs = pending
-            .iter()
-            .map(|(entry_id, _, _, domain)| DeviceFingerprintInput {
-                entry_id: entry_id.clone(),
-                evidence: vec![device_text_input("destination", domain)],
-            })
-            .collect();
-        let mut matches = classifier.classify_devices(inputs).unwrap_or_else(|error| {
-            tracing::debug!(%error, "classifier destination evidence skipped");
-            HashMap::new()
-        });
-        let mut evidence = HashMap::new();
-        for (entry_id, mac, observed_at, domain) in pending {
-            evidence
-                .entry(mac)
-                .or_insert_with(Vec::new)
-                .extend(device_results_to_updates(
-                    matches.remove(&entry_id).unwrap_or_default(),
-                    observed_at,
-                    &serde_json::json!({"domain": domain}),
-                ));
+        if domain_list.is_empty() {
+            return HashMap::new();
+        }
+
+        let mut domain_results: Vec<Option<Vec<DeviceEvidenceResult>>> =
+            vec![None; domain_list.len()];
+        let mut misses: Vec<(usize, &str)> = Vec::new();
+        let mut cache_enabled = false;
+        if let Some(cache) = cache {
+            let context = classifier.rule_context();
+            let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            cache_enabled = guard.sync_generation(context.as_ref());
+            if cache_enabled {
+                for (id, &domain) in domain_list.iter().enumerate() {
+                    if let Some(cached) = guard.entries.get(domain) {
+                        domain_results[id] = Some(cached.clone());
+                    } else {
+                        misses.push((id, domain));
+                    }
+                }
+            }
+        }
+        if !cache_enabled {
+            misses.extend(domain_list.iter().copied().enumerate());
+        }
+
+        if !misses.is_empty() {
+            let inputs = misses
+                .iter()
+                .map(|(id, domain)| DeviceFingerprintInput {
+                    entry_id: id.to_string(),
+                    evidence: vec![device_text_input("destination", domain)],
+                })
+                .collect();
+            let mut matches = match classifier.classify_devices(inputs) {
+                Ok(matches) => matches,
+                Err(error) => {
+                    tracing::debug!(%error, "classifier destination evidence skipped");
+                    HashMap::new()
+                }
+            };
+            let post_context = classifier.rule_context();
+            let mut cache_updates: Vec<(String, Vec<DeviceEvidenceResult>)> = Vec::new();
+            for (id, domain) in misses {
+                let matched = matches.remove(&id.to_string()).unwrap_or_default();
+                if cache.is_some() && post_context.is_some() {
+                    cache_updates.push((domain.to_owned(), matched.clone()));
+                }
+                domain_results[id] = Some(matched);
+            }
+            if let (Some(cache), Some(context)) = (cache, post_context)
+                && !cache_updates.is_empty()
+            {
+                let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.sync_generation(Some(&context)) {
+                    if guard.entries.len().saturating_add(cache_updates.len())
+                        > DESTINATION_CACHE_CAPACITY
+                    {
+                        guard.entries.clear();
+                    }
+                    for (domain, matched) in cache_updates {
+                        guard.entries.insert(domain, matched);
+                    }
+                }
+            }
+        }
+
+        let mut evidence: HashMap<Vec<u8>, Vec<DeviceEvidenceUpdate>> = HashMap::new();
+        for (mac, observed_at, domain) in pending {
+            let Some(&id) = unique_domains.get(domain) else {
+                continue;
+            };
+            let Some(matched) = domain_results[id].as_ref() else {
+                continue;
+            };
+            if matched.is_empty() {
+                continue;
+            }
+            let updates = device_results_to_updates(
+                matched.clone(),
+                observed_at,
+                &serde_json::json!({"domain": domain}),
+            );
+            if !updates.is_empty() {
+                evidence.entry(mac.to_vec()).or_default().extend(updates);
+            }
         }
         evidence
     }
@@ -1303,6 +1411,7 @@ mod tests {
         .unwrap();
         let identifier = DeviceIdentifier {
             mac_dataset: Arc::new(dataset),
+            ..Default::default()
         };
         let observation = DeviceObservation {
             mac: vec![0x02, 0, 0, 0, 0, 1],
@@ -1332,6 +1441,7 @@ mod tests {
         .unwrap();
         let identifier = DeviceIdentifier {
             mac_dataset: Arc::new(dataset),
+            ..Default::default()
         };
         let observation = DeviceObservation {
             mac: vec![0x24, 0x0a, 0xc4, 0x01, 0x02, 0x03],

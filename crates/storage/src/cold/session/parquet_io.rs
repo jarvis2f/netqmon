@@ -1,9 +1,9 @@
 use super::*;
 
-pub(super) fn read_page_metadata(
+pub(super) fn read_page_metadata_with_size(
     path: &Path,
     budget: &SessionScanBudget,
-) -> Result<ArrowReaderMetadata, QueryError> {
+) -> Result<(u64, ArrowReaderMetadata), QueryError> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     if len < 8 {
@@ -23,10 +23,16 @@ pub(super) fn read_page_metadata(
     file.seek(SeekFrom::Start(metadata_offset))?;
     file.read_exact(&mut metadata)?;
     let metadata = ParquetMetaDataReader::decode_metadata(&metadata).map_err(io::Error::other)?;
-    Ok(
-        ArrowReaderMetadata::try_new(Arc::new(metadata), Default::default())
-            .map_err(io::Error::other)?,
-    )
+    let arrow_meta = ArrowReaderMetadata::try_new(Arc::new(metadata), Default::default())
+        .map_err(io::Error::other)?;
+    Ok((8 + u64::from(metadata_len), arrow_meta))
+}
+
+pub(super) fn read_page_metadata(
+    path: &Path,
+    budget: &SessionScanBudget,
+) -> Result<ArrowReaderMetadata, QueryError> {
+    read_page_metadata_with_size(path, budget).map(|(_, metadata)| metadata)
 }
 
 pub(super) fn page_row_group_builder(
@@ -690,10 +696,36 @@ fn charge_batch(batch: &RecordBatch, budget: &SessionScanBudget) -> Result<(), Q
     budget.charge_rows(batch.num_rows())
 }
 
+fn row_group_may_contain_device(
+    metadata: &parquet::file::metadata::ParquetMetaData,
+    row_group: usize,
+    device_col: usize,
+    device_id: u64,
+) -> bool {
+    match metadata.row_groups()[row_group]
+        .column(device_col)
+        .statistics()
+    {
+        Some(Statistics::Int64(stats)) => {
+            if let (Some(&min), Some(&max)) = (stats.min_opt(), stats.max_opt())
+                && min >= 0
+                && max >= 0
+            {
+                let min_u = min as u64;
+                let max_u = max as u64;
+                return min_u <= device_id && device_id <= max_u;
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
 /// Stream the association projection of one cold part for a single device.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn read_pruned_client_association_rows(
     path: &Path,
+    metadata: &ArrowReaderMetadata,
     from_ms: i64,
     to_ms: i64,
     device_id: u64,
@@ -701,9 +733,9 @@ pub(super) fn read_pruned_client_association_rows(
     budget: &SessionScanBudget,
     visit: &mut impl FnMut(&ColdClientAssociationRow<'_>) -> Result<(), QueryError>,
 ) -> Result<ClientScanDecoded, QueryError> {
-    let metadata = read_page_metadata(path, budget)?;
     let schema = metadata.parquet_schema().clone();
     let last_seen_col = column_index(&schema, "last_seen_at_ms")?;
+    let device_col = column_index(&schema, "device_id")?;
     let mut selected = Vec::new();
     for row_group in 0..metadata.metadata().row_groups().len() {
         if !row_group_in_window(
@@ -712,7 +744,8 @@ pub(super) fn read_pruned_client_association_rows(
             last_seen_col,
             from_ms,
             to_ms,
-        ) {
+        ) || !row_group_may_contain_device(metadata.metadata(), row_group, device_col, device_id)
+        {
             continue;
         }
         reserve_projection(
@@ -813,11 +846,11 @@ pub(super) fn read_pruned_client_association_rows(
             .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
             .ok_or_else(|| invalid_data("invalid conf column in session Parquet"))?;
         for row in 0..batch.num_rows() {
-            let last_seen_at_ms = last_seen.value(row);
-            if last_seen_at_ms < from_ms || last_seen_at_ms >= to_ms {
+            if devices.value(row) != device_id {
                 continue;
             }
-            if devices.value(row) != device_id {
+            let last_seen_at_ms = last_seen.value(row);
+            if last_seen_at_ms < from_ms || last_seen_at_ms >= to_ms {
                 continue;
             }
             if scope.is_some_and(|scope| scopes.value(row) != scope) {
@@ -860,6 +893,7 @@ pub(super) fn read_pruned_client_association_rows(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn read_pruned_client_flow_keys(
     path: &Path,
+    metadata: &ArrowReaderMetadata,
     from_ms: i64,
     to_ms: i64,
     device_id: u64,
@@ -868,9 +902,9 @@ pub(super) fn read_pruned_client_flow_keys(
     visit: &mut impl FnMut(usize, usize, &ColdClientFlowKey<'_>) -> Result<(), QueryError>,
     stop: &mut impl FnMut(i64) -> bool,
 ) -> Result<ClientScanDecoded, QueryError> {
-    let metadata = read_page_metadata(path, budget)?;
     let schema = metadata.parquet_schema().clone();
     let last_seen_col = column_index(&schema, "last_seen_at_ms")?;
+    let device_col = column_index(&schema, "device_id")?;
     let mut row_groups = 0usize;
     let mut decoded_rows = 0usize;
     for row_group in (0..metadata.metadata().row_groups().len()).rev() {
@@ -880,7 +914,8 @@ pub(super) fn read_pruned_client_flow_keys(
             last_seen_col,
             from_ms,
             to_ms,
-        ) {
+        ) || !row_group_may_contain_device(metadata.metadata(), row_group, device_col, device_id)
+        {
             continue;
         }
         if stop(row_group_max_last_seen(
@@ -979,6 +1014,7 @@ pub(super) fn read_pruned_client_flow_keys(
 /// Decode the selected row offsets of one cold row group exactly once.
 pub(super) fn materialize_pruned_flow_rows(
     path: &Path,
+    metadata: &ArrowReaderMetadata,
     row_group: usize,
     offsets: &[usize],
     budget: &SessionScanBudget,
@@ -986,7 +1022,6 @@ pub(super) fn materialize_pruned_flow_rows(
     if offsets.is_empty() {
         return Ok(Vec::new());
     }
-    let metadata = read_page_metadata(path, budget)?;
     let rg = metadata
         .metadata()
         .row_groups()

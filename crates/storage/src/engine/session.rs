@@ -15,6 +15,10 @@ pub(super) struct Session {
     pub(super) contributions: HotContributionMap,
     #[serde(skip_deserializing)]
     pub(super) dropped_contributions: u64,
+    #[serde(skip)]
+    pub(super) archived_revision: Option<u64>,
+    #[serde(skip)]
+    pub(super) archive_status_known: bool,
 }
 
 pub(super) fn cold_session_row(session: &Session) -> io::Result<ColdSessionRow> {
@@ -285,6 +289,8 @@ impl Session {
         }
         Ok(Self {
             cursor_id: Some(session_id.into()),
+            archived_revision: Some(record.fact.revision),
+            archive_status_known: true,
             fact: record.fact,
             attribution: record.attribution,
             path_type: record.path_type,
@@ -385,6 +391,8 @@ impl Session {
             recent_evidence_at_ms: None,
             contributions: HotContributionMap::default(),
             dropped_contributions: 0,
+            archived_revision: None,
+            archive_status_known: true,
         }
     }
 
@@ -517,6 +525,9 @@ impl Session {
             new_device_id = self.fact.device_id;
         }
 
+        let mut deferred_insight_moves: Vec<(InsightKey, InsightKey, ContributionTally)> =
+            Vec::new();
+        let mut seen_insight_buckets: HashSet<(i64, InsightKey)> = HashSet::new();
         if let Some((session_id, loaded)) = loaded_cold.take() {
             let mut cold_changed = false;
             for row in &loaded.rows {
@@ -540,13 +551,41 @@ impl Session {
                 let new_insight_key =
                     insight_key(&self.fact.key, &updated, updated_key.insight_meta())?;
                 let next_tracked = if tracked && old_insight_key != new_insight_key {
-                    reassign_insight(
-                        updated_insights.get_or_insert_with(|| insights.clone()),
-                        old_insight_key,
-                        new_insight_key,
-                        tally,
-                        observed_at_ms,
-                    )?
+                    let minute = tally.min_event_at_ms / 60_000;
+                    if updated_insights.is_none()
+                        && seen_insight_buckets.insert((minute, old_insight_key))
+                    {
+                        let delta = InsightDelta {
+                            upload: i64::try_from(tally.upload_bytes).map_err(invalid)?,
+                            download: i64::try_from(tally.download_bytes).map_err(invalid)?,
+                            packets: i64::try_from(tally.packets).map_err(invalid)?,
+                            flows: i64::try_from(tally.flow_count).map_err(invalid)?,
+                        };
+                        let movable = insights.can_reassign(
+                            old_insight_key,
+                            new_insight_key,
+                            delta,
+                            tally.min_event_at_ms,
+                            observed_at_ms,
+                        );
+                        deferred_insight_moves.push((old_insight_key, new_insight_key, tally));
+                        movable
+                    } else {
+                        let clone = updated_insights.get_or_insert_with(|| {
+                            let mut cloned = insights.clone();
+                            for (o, n, t) in deferred_insight_moves.drain(..) {
+                                let _ = reassign_insight(&mut cloned, o, n, t, observed_at_ms);
+                            }
+                            cloned
+                        });
+                        reassign_insight(
+                            clone,
+                            old_insight_key,
+                            new_insight_key,
+                            tally,
+                            observed_at_ms,
+                        )?
+                    }
                 } else {
                     tracked
                 };
@@ -631,6 +670,16 @@ impl Session {
         }
         if let Some(updated_insights) = updated_insights {
             *insights = updated_insights;
+        } else {
+            for (old_insight_key, new_insight_key, tally) in deferred_insight_moves {
+                let _ = reassign_insight(
+                    insights,
+                    old_insight_key,
+                    new_insight_key,
+                    tally,
+                    observed_at_ms,
+                )?;
+            }
         }
 
         for (key, mut value) in std::mem::take(&mut self.contributions).0 {

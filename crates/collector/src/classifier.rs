@@ -2,9 +2,11 @@ use std::{
     collections::HashMap,
     net::IpAddr,
     path::PathBuf,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, RwLock},
     time::{Duration, Instant},
 };
+
+use base64::Engine as _;
 
 use netqmon_classifier_client::{
     ApplicationSignatureEvidence, ClassificationBatchRequest, ClassificationError,
@@ -124,11 +126,55 @@ pub(crate) struct DeviceFingerprintInput {
     pub evidence: Vec<DeviceEvidenceInput>,
 }
 
+const METADATA_CACHE_CAPACITY: usize = 8192;
+const METADATA_CACHE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct MetadataCache {
+    entries: HashMap<(u8, String), (Option<EntityMetadata>, Instant)>,
+}
+
+impl MetadataCache {
+    fn kind_tag(kind: EntityKind) -> u8 {
+        match kind {
+            EntityKind::Application => 0,
+            EntityKind::Organization => 1,
+        }
+    }
+
+    fn get(&self, kind: EntityKind, id: &str) -> Option<Option<EntityMetadata>> {
+        let key = (Self::kind_tag(kind), id.to_owned());
+        let (value, inserted_at) = self.entries.get(&key)?;
+        (inserted_at.elapsed() < METADATA_CACHE_TTL).then(|| value.clone())
+    }
+
+    fn insert(&mut self, kind: EntityKind, id: &str, value: Option<EntityMetadata>) {
+        if self.entries.len() >= METADATA_CACHE_CAPACITY {
+            let now = Instant::now();
+            self.entries.retain(|_, (_, inserted_at)| {
+                now.saturating_duration_since(*inserted_at) < METADATA_CACHE_TTL
+            });
+            if self.entries.len() >= METADATA_CACHE_CAPACITY {
+                self.entries.clear();
+            }
+        }
+        self.entries.insert(
+            (Self::kind_tag(kind), id.to_owned()),
+            (value, Instant::now()),
+        );
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 #[derive(Clone)]
 pub struct ClassifierHandle {
     client: Arc<ClassifierClient>,
     availability: Arc<Mutex<AvailabilityState>>,
     rule_context: Arc<Mutex<Option<RuleContext>>>,
+    metadata_cache: Arc<RwLock<MetadataCache>>,
     #[cfg(test)]
     test_mode: bool,
     #[cfg(test)]
@@ -236,6 +282,7 @@ impl ClassifierHandle {
             client: Arc::new(client),
             availability: Arc::new(Mutex::new(AvailabilityState::default())),
             rule_context: Arc::new(Mutex::new(None)),
+            metadata_cache: Arc::new(RwLock::new(MetadataCache::default())),
             #[cfg(test)]
             test_mode: false,
             #[cfg(test)]
@@ -263,6 +310,7 @@ impl ClassifierHandle {
                 ..AvailabilityState::default()
             })),
             rule_context: Arc::new(Mutex::new(None)),
+            metadata_cache: Arc::new(RwLock::new(MetadataCache::default())),
             test_mode: true,
             test_entitlement: Arc::new(Mutex::new(None)),
             test_classify_batch_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -386,10 +434,18 @@ impl ClassifierHandle {
 
     fn observe_rule_context(&self, ctx: Option<RuleContext>) {
         if let Some(ctx) = ctx {
-            *self
+            let mut slot = self
                 .rule_context
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(ctx);
+                .unwrap_or_else(PoisonError::into_inner);
+            if slot.as_ref() != Some(&ctx) {
+                *slot = Some(ctx);
+                drop(slot);
+                self.metadata_cache
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clear();
+            }
         }
     }
 
@@ -638,14 +694,30 @@ impl ClassifierHandle {
         self.metadata(EntityKind::Organization, id)
     }
     fn metadata(&self, kind: EntityKind, id: &str) -> Option<EntityMetadata> {
+        if id.is_empty() || id == "unknown" {
+            return None;
+        }
         #[cfg(test)]
         if self.test_mode {
             return fixture_metadata(kind, id);
         }
-        self.request(|client| client.metadata(kind, id))
-            .ok()
-            .flatten()
-            .map(map_metadata)
+        if let Some(cached) = self
+            .metadata_cache
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(kind, id)
+        {
+            return cached;
+        }
+        let Ok(raw) = self.request(|client| client.metadata(kind, id)) else {
+            return None;
+        };
+        let mapped = raw.map(map_metadata);
+        self.metadata_cache
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(kind, id, mapped.clone());
+        mapped
     }
     pub fn match_flow_samples(
         &self,
@@ -1115,6 +1187,7 @@ fn chunk_sample_match_requests(
 fn build_sample_match_request(
     key: &FlowSampleKey,
     packets: &[SamplePacket],
+    use_payload_b64: bool,
 ) -> FlowSampleMatchRequest {
     FlowSampleMatchRequest {
         flow: netqmon_classifier_client::FlowSampleKey {
@@ -1127,15 +1200,25 @@ fn build_sample_match_request(
         },
         packets: packets
             .iter()
-            .map(|packet| WireSamplePacketInput {
-                direction: if packet.direction == 2 {
-                    SamplePacketDirection::Download
+            .map(|packet| {
+                let (payload, payload_b64) = if use_payload_b64 && !packet.payload.is_empty() {
+                    (
+                        Vec::new(),
+                        Some(base64::engine::general_purpose::STANDARD.encode(&packet.payload)),
+                    )
                 } else {
-                    SamplePacketDirection::Upload
-                },
-                captured_length: packet.captured_length,
-                payload: packet.payload.clone(),
-                payload_b64: None,
+                    (packet.payload.clone(), None)
+                };
+                WireSamplePacketInput {
+                    direction: if packet.direction == 2 {
+                        SamplePacketDirection::Download
+                    } else {
+                        SamplePacketDirection::Upload
+                    },
+                    captured_length: packet.captured_length,
+                    payload,
+                    payload_b64,
+                }
             })
             .collect(),
     }
@@ -1147,7 +1230,8 @@ impl SignatureMatcher for ClassifierdSignatureMatcher {
         key: &FlowSampleKey,
         packets: &[SamplePacket],
     ) -> Vec<SignatureApplicationMatch> {
-        let request = build_sample_match_request(key, packets);
+        let request =
+            build_sample_match_request(key, packets, self.handle.client.supports_payload_b64());
         self.handle
             .match_flow_samples(request)
             .unwrap_or_else(|error| {
@@ -1163,9 +1247,10 @@ impl SignatureMatcher for ClassifierdSignatureMatcher {
         if samples.is_empty() {
             return Vec::new();
         }
+        let use_payload_b64 = self.handle.client.supports_payload_b64();
         let requests = samples
             .iter()
-            .map(|(key, packets)| build_sample_match_request(key, packets))
+            .map(|(key, packets)| build_sample_match_request(key, packets, use_payload_b64))
             .collect();
         self.handle
             .match_samples_batch(requests)

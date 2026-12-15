@@ -637,6 +637,15 @@ impl SqliteStorage {
     }
 
     /// Resolves the latest DNS answer scoped by Gateway and client, provided
+    /// Returns true if any DNS observation has `expires_at > min_at_ms`.
+    pub fn has_live_dns_observations(&self, min_at_ms: u64) -> rusqlite::Result<bool> {
+        self.connection
+            .prepare_cached("SELECT 1 FROM dns_observations WHERE expires_at>?1 LIMIT 1")?
+            .query_row(params![to_i64(min_at_ms)], |_| Ok(()))
+            .optional()
+            .map(|row| row.is_some())
+    }
+
     /// the observation was already present and has not exceeded its TTL.
     ///
     /// # Errors
@@ -738,7 +747,7 @@ impl SqliteStorage {
                  )",
                 rows.join(",")
             );
-            let mut statement = self.connection.prepare_cached(&sql)?;
+            let mut statement = self.connection.prepare(&sql)?;
             let resolved = statement.query_map(params_from_iter(values), |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
@@ -1237,6 +1246,10 @@ impl StorageBackend for SqliteStorage {
         Self::device_evidence(self, gateway_id, mac).map_err(Into::into)
     }
 
+    fn has_live_dns_observations(&self, min_at_ms: u64) -> StorageResult<bool> {
+        Self::has_live_dns_observations(self, min_at_ms).map_err(Into::into)
+    }
+
     fn resolve_domain(
         &self,
         gateway_id: &str,
@@ -1562,6 +1575,9 @@ pub(crate) fn attribution_evidence_type(
     attribution: &FlowAttribution,
     evidence_type: &str,
 ) -> bool {
+    if !attribution.evidence_json.contains(evidence_type) {
+        return false;
+    }
     serde_json::from_str::<serde_json::Value>(&attribution.evidence_json)
         .ok()
         .and_then(|value| value.as_array().cloned())

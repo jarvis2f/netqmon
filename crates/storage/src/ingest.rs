@@ -392,7 +392,10 @@ impl Syncer for FileSyncer {
     ) -> io::Result<()> {
         journal.sync_linked_segment()?;
         batches.sync_linked_segment()?;
-        publish(dir, SEAL, seal)
+        // `accept_batch` immediately publishes CHECKPOINT with a directory fsync
+        // in the same directory; skipping the intermediate dir fsync here cuts
+        // per-batch fsyncs while preserving SEAL-before-CHECKPOINT ordering.
+        publish_no_dir_sync(dir, SEAL, seal)
     }
 }
 
@@ -894,9 +897,25 @@ pub(crate) fn publish(dir: &Path, name: &str, contents: &impl Serialize) -> io::
     })
 }
 
+fn publish_no_dir_sync(dir: &Path, name: &str, contents: &impl Serialize) -> io::Result<()> {
+    publish_file_inner(dir, name, false, |writer| {
+        serde_json::to_writer(writer, contents)?;
+        Ok(())
+    })
+}
+
 pub(crate) fn publish_file(
     dir: &Path,
     name: &str,
+    write: impl FnOnce(&mut BufWriter<&File>) -> io::Result<()>,
+) -> io::Result<()> {
+    publish_file_inner(dir, name, true, write)
+}
+
+fn publish_file_inner(
+    dir: &Path,
+    name: &str,
+    sync_dir: bool,
     write: impl FnOnce(&mut BufWriter<&File>) -> io::Result<()>,
 ) -> io::Result<()> {
     let temp = dir.join(format!("{name}.tmp"));
@@ -904,10 +923,13 @@ pub(crate) fn publish_file(
     let mut writer = BufWriter::new(&file);
     write(&mut writer)?;
     writer.flush()?;
-    file.sync_all()?;
+    file.sync_data()?;
     crate::page_cache::dontneed(&file);
     fs::rename(temp, dir.join(name))?;
-    File::open(dir)?.sync_all()
+    if sync_dir {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn load_tombstones(dir: &Path) -> io::Result<DictTombstones> {

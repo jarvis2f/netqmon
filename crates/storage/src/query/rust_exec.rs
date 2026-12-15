@@ -198,7 +198,7 @@ pub(super) fn finalize_u64_counters(totals: [u128; 4]) -> Result<[u64; 4], Query
 }
 
 pub(super) fn scan_parquet_part(
-    part_cache: &mut PartCache,
+    part_cache: &std::sync::Mutex<PartCache>,
     dir: &Path,
     target: &VerifiedPartTarget,
     columns: &[&str],
@@ -234,7 +234,9 @@ pub(super) fn scan_parquet_part(
 
     if let Err(error) = result {
         if matches!(error, QueryError::Io(_)) {
-            part_cache.invalidate(&target.path);
+            if let Ok(mut cache) = part_cache.lock() {
+                cache.invalidate(&target.path);
+            }
             target
                 .part
                 .verify_for_query(dir, || check_deadline_io(deadline))?;
@@ -245,7 +247,7 @@ pub(super) fn scan_parquet_part(
 }
 
 pub(super) fn execute_query(
-    part_cache: &mut PartCache,
+    part_cache: &std::sync::Mutex<PartCache>,
     plan: QueryPlan,
     input: RustQueryInput<'_>,
     deadline: Instant,
@@ -511,7 +513,7 @@ type RollupGroupMap = HashMap<RollupGroupKey, (i64, [u128; 4])>;
 
 #[allow(clippy::too_many_arguments)]
 fn collect_rollup_groups(
-    part_cache: &mut PartCache,
+    part_cache: &std::sync::Mutex<PartCache>,
     plan: QueryPlan,
     projection: RollupProjection,
     tiers: &[TierSlice],
@@ -688,7 +690,7 @@ fn collect_rollup_groups(
 }
 
 pub(super) fn execute_rollup(
-    part_cache: &mut PartCache,
+    part_cache: &std::sync::Mutex<PartCache>,
     plan: QueryPlan,
     group_budget: super::GroupBudget,
     projection: RollupProjection,
@@ -747,7 +749,7 @@ impl PageSortKey<'_> {
 }
 
 pub(super) fn execute_rollup_page(
-    part_cache: &mut PartCache,
+    part_cache: &std::sync::Mutex<PartCache>,
     backend: &TrafficEngine,
     plan: QueryPlan,
     projection: RollupProjection,
@@ -867,7 +869,7 @@ pub(super) fn execute_rollup_page(
 }
 
 pub(super) fn execute_distinct_application_clients(
-    part_cache: &mut PartCache,
+    part_cache: &std::sync::Mutex<PartCache>,
     input: RustQueryInput<'_>,
     deadline: Instant,
 ) -> Result<Vec<(ApplicationId, ProtocolId, DeviceId)>, QueryError> {

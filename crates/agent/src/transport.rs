@@ -949,6 +949,8 @@ impl SampleQueue {
             .name("netqmon-samples".into())
             .spawn(move || {
                 let mut sequence = 0u64;
+                let mut cached_creds: Option<(Option<std::time::SystemTime>, Credentials)> = None;
+                let cred_path = Path::new(DEFAULT_CREDENTIAL_PATH);
                 while !worker_shutdown.load(Ordering::Relaxed) {
                     let first = match receiver.recv_timeout(SHUTDOWN_POLL_INTERVAL) {
                         Ok(sample) => sample,
@@ -973,28 +975,38 @@ impl SampleQueue {
                         .map(|s| u64::from(s.total_captured_bytes))
                         .sum::<u64>();
                     sequence = sequence.saturating_add(1);
-                    let sent = load_credentials(Path::new(DEFAULT_CREDENTIAL_PATH))
-                        .ok()
-                        .flatten()
-                        .is_some_and(|credentials| {
-                            let batch = netqmon_protocol::v1::FlowSampleBatch {
-                                gateway_id: credentials.gateway_id.clone(),
-                                boot_id: boot_id.clone(),
-                                sequence,
-                                sent_at: crate::telemetry::unix_ms(std::time::SystemTime::now()),
-                                agent_version: env!("CARGO_PKG_VERSION").into(),
-                                protocol_version: PROTOCOL_VERSION,
-                                samples,
-                            };
-                            send_samples(
-                                &url,
-                                &credentials,
-                                &batch,
-                                &worker_shutdown,
-                                sample_timeout,
-                            )
+                    let current_mtime =
+                        fs::metadata(cred_path).ok().and_then(|m| m.modified().ok());
+                    let credentials = match &cached_creds {
+                        Some((cached_mtime, creds))
+                            if current_mtime.is_some() && *cached_mtime == current_mtime =>
+                        {
+                            Some(creds.clone())
+                        }
+                        _ => match load_credentials(cred_path).ok().flatten() {
+                            Some(creds) => {
+                                cached_creds = Some((current_mtime, creds.clone()));
+                                Some(creds)
+                            }
+                            None => {
+                                cached_creds = None;
+                                None
+                            }
+                        },
+                    };
+                    let sent = credentials.is_some_and(|credentials| {
+                        let batch = netqmon_protocol::v1::FlowSampleBatch {
+                            gateway_id: credentials.gateway_id.clone(),
+                            boot_id: boot_id.clone(),
+                            sequence,
+                            sent_at: crate::telemetry::unix_ms(std::time::SystemTime::now()),
+                            agent_version: env!("CARGO_PKG_VERSION").into(),
+                            protocol_version: PROTOCOL_VERSION,
+                            samples,
+                        };
+                        send_samples(&url, &credentials, &batch, &worker_shutdown, sample_timeout)
                             .is_ok()
-                        });
+                    });
                     if !sent && !worker_shutdown.load(Ordering::Relaxed) {
                         worker_dropped.fetch_add(packet_count, Ordering::Relaxed);
                         worker_bytes.fetch_add(byte_count, Ordering::Relaxed);

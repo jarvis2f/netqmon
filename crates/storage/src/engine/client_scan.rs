@@ -103,11 +103,12 @@ impl TrafficEngine {
         if from >= to {
             return Ok(stats);
         }
-        let hot_ids: HashSet<&str> = projection
+        // Only this device's hot sessions can supersede cold rows for `device`.
+        let hot_ids: HashSet<std::sync::Arc<str>> = projection
             .sessions
             .values()
-            .filter(|session| session.has_traffic())
-            .filter_map(|session| session.cursor_id.as_deref())
+            .filter(|session| session.fact.device_id == device && session.has_traffic())
+            .filter_map(|session| session.cursor_id.clone())
             .collect();
         for ((_, id), key) in hot_last_seen_iter(
             &projection.sessions_by_last_seen,
@@ -152,8 +153,13 @@ impl TrafficEngine {
         let Some(archive) = self.session_archive.as_ref() else {
             return Ok(stats);
         };
+        // Pin the cold manifest before scanning cold Parquet files.
+        let Some(snapshot) = archive.pin_for_query()? else {
+            return Ok(stats);
+        };
         let scope_code = scope.map(|scope| u8::try_from(scope as i32).unwrap_or(u8::MAX));
-        let cold = archive.visit_client_associations(
+        let cold = archive.visit_client_associations_in_snapshot(
+            &snapshot,
             from,
             to,
             device.0,
@@ -236,11 +242,12 @@ impl TrafficEngine {
         if from >= to {
             return Ok((Vec::new(), stats));
         }
-        let hot_ids: HashSet<&str> = projection
+        // Only this device's hot sessions can supersede cold rows for `device`.
+        let hot_ids: HashSet<std::sync::Arc<str>> = projection
             .sessions
             .values()
-            .filter(|session| session.has_traffic())
-            .filter_map(|session| session.cursor_id.as_deref())
+            .filter(|session| session.fact.device_id == device && session.has_traffic())
+            .filter_map(|session| session.cursor_id.clone())
             .collect();
         let mut entries: BTreeSet<FlowEntry> = BTreeSet::new();
         for ((_, id), key) in hot_last_seen_iter(
@@ -283,51 +290,58 @@ impl TrafficEngine {
             );
         }
         if let Some(archive) = self.session_archive.as_ref() {
-            let scope_code = scope.map(|scope| u8::try_from(scope as i32).unwrap_or(u8::MAX));
-            let entries = std::cell::RefCell::new(entries);
-            let cold = archive.scan_client_flow_keys(
-                from,
-                to,
-                device.0,
-                scope_code,
-                &hot_ids,
-                budget,
-                &mut |part, row_group, row_offset, row| {
-                    insert_bounded(
-                        &mut entries.borrow_mut(),
-                        capacity,
-                        FlowEntry {
-                            last_seen_at_ms: u64::try_from(row.last_seen_at_ms).unwrap_or_default(),
-                            session_id: row.session_id.to_owned(),
-                            source: FlowSource::Cold {
-                                part: part.to_owned(),
-                                row_group,
-                                row_offset,
+            let snapshot = archive.pin_for_query()?;
+            if let Some(snapshot) = snapshot {
+                let scope_code = scope.map(|scope| u8::try_from(scope as i32).unwrap_or(u8::MAX));
+                let entries = std::cell::RefCell::new(entries);
+                let cold = archive.scan_client_flow_keys_in_snapshot(
+                    &snapshot,
+                    from,
+                    to,
+                    device.0,
+                    scope_code,
+                    &hot_ids,
+                    budget,
+                    &mut |part, row_group, row_offset, row| {
+                        insert_bounded(
+                            &mut entries.borrow_mut(),
+                            capacity,
+                            FlowEntry {
+                                last_seen_at_ms: u64::try_from(row.last_seen_at_ms)
+                                    .unwrap_or_default(),
+                                session_id: row.session_id.to_owned(),
+                                source: FlowSource::Cold {
+                                    part: part.to_owned(),
+                                    row_group,
+                                    row_offset,
+                                },
                             },
-                        },
-                    );
-                    Ok(())
-                },
-                &mut |max_last_seen| {
-                    let entries = entries.borrow();
-                    entries.len() >= capacity
-                        && entries.last().is_some_and(|worst| {
-                            u64::try_from(max_last_seen).unwrap_or_default() < worst.last_seen_at_ms
-                        })
-                },
-            )?;
-            stats.parts_total = cold.parts_total;
-            stats.parts_examined = cold.parts_examined;
-            stats.parts_skipped = cold.parts_skipped;
-            stats.row_groups_decoded = cold.row_groups_decoded;
-            stats.rows_decoded += cold.rows_decoded;
-            stats.rows_matched += cold.rows_matched;
-            let entries = entries.into_inner();
-            let ordered: Vec<FlowEntry> = entries.into_iter().skip(offset).take(limit).collect();
-            return Ok((
-                self.materialize_client_flow_entries(ordered, budget)?,
-                stats,
-            ));
+                        );
+                        Ok(())
+                    },
+                    &mut |max_last_seen| {
+                        let entries = entries.borrow();
+                        entries.len() >= capacity
+                            && entries.last().is_some_and(|worst| {
+                                u64::try_from(max_last_seen).unwrap_or_default()
+                                    < worst.last_seen_at_ms
+                            })
+                    },
+                )?;
+                stats.parts_total = cold.parts_total;
+                stats.parts_examined = cold.parts_examined;
+                stats.parts_skipped = cold.parts_skipped;
+                stats.row_groups_decoded = cold.row_groups_decoded;
+                stats.rows_decoded += cold.rows_decoded;
+                stats.rows_matched += cold.rows_matched;
+                let entries = entries.into_inner();
+                let ordered: Vec<FlowEntry> =
+                    entries.into_iter().skip(offset).take(limit).collect();
+                return Ok((
+                    self.materialize_client_flow_entries(ordered, budget)?,
+                    stats,
+                ));
+            }
         }
         let ordered: Vec<FlowEntry> = entries.into_iter().skip(offset).take(limit).collect();
         Ok((

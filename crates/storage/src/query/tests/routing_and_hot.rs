@@ -47,10 +47,10 @@ fn plan_prunes_row_groups_by_window() {
         let wider = engine.execute(&backend, plan(DAY, DAY + 2 * HOUR)).unwrap();
         assert_eq!(wider.pruning.pruned_row_groups, 0);
         assert_eq!(manifest::FINGERPRINT_READS.get(), 1);
-        assert_eq!(PRUNING_READS.get(), 2);
+        assert_eq!(PRUNING_READS.get(), 1);
         let repeated = engine.execute(&backend, request).unwrap();
         assert_eq!(repeated.pruning.pruned_row_groups, 1);
-        assert_eq!(PRUNING_READS.get(), 2);
+        assert_eq!(PRUNING_READS.get(), 1);
     }
 
     fs::remove_file(archive.join(&selected.filename)).unwrap();
@@ -947,7 +947,7 @@ fn rust_rollup_groups_100000_hot_rows_and_groups() {
     }
     assert_eq!(hot.fact_count(), 100_000);
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut cache = PartCache::default();
+    let cache = std::sync::Mutex::new(PartCache::default());
     for (dimension, width, expected) in [
         (Dimension::Application, None, 50),
         (Dimension::Total, Some(60_000), 100),
@@ -963,7 +963,7 @@ fn rust_rollup_groups_100000_hot_rows_and_groups() {
             ..RollupProjection::default()
         };
         let result = rust_exec::execute_rollup(
-            &mut cache,
+            &cache,
             plan,
             GroupBudget::COMPLETE_ROLLUP,
             projection,
@@ -980,7 +980,7 @@ fn rust_rollup_groups_100000_hot_rows_and_groups() {
     }
 
     let overflow = rust_exec::execute_rollup(
-        &mut cache,
+        &cache,
         QueryPlan {
             dimension: Dimension::Application,
             limit: 4096,
