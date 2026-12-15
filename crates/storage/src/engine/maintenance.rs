@@ -50,12 +50,40 @@ impl TrafficEngine {
     /// Returns [`MaintainRetentionError`] indicating whether the failure happened
     /// before publication or after the commit boundary. The engine retains a
     /// projection so it can keep serving queries and retry trailing maintenance.
+    /// Apply retention and checkpoint maintenance while returning retired-file
+    /// reclamation work as a [`DeferredReclaim`] so the caller can drop the
+    /// engine lock before unlinking old files and running directory `fsync`s.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if retention maintenance or checkpointing fails.
+    pub fn maintain_retention_with_deferred_reclaim(
+        &mut self,
+        now_ms: u64,
+        policy: TrafficRetention,
+        flow_sessions_days: u32,
+    ) -> io::Result<Option<DeferredReclaim>> {
+        self.maintain_retention_core(now_ms, policy, flow_sessions_days, true)
+            .map_err(|err| err.error)
+    }
+
     pub fn maintain_retention_detailed(
         &mut self,
         now_ms: u64,
         policy: TrafficRetention,
         flow_sessions_days: u32,
     ) -> Result<(), MaintainRetentionError> {
+        self.maintain_retention_core(now_ms, policy, flow_sessions_days, false)
+            .map(|_| ())
+    }
+
+    fn maintain_retention_core(
+        &mut self,
+        now_ms: u64,
+        policy: TrafficRetention,
+        flow_sessions_days: u32,
+        defer_reclaim: bool,
+    ) -> Result<Option<DeferredReclaim>, MaintainRetentionError> {
         let policy_days = [
             policy.minute_days,
             policy.hour_days,
@@ -67,17 +95,24 @@ impl TrafficEngine {
         // record a marker write failure deeper in the pipeline.
         self.session_health.last_error = None;
         let started = Instant::now();
-        let result = self.maintain_retention_inner(now_ms, policy, flow_sessions_days, continuing);
+        let result = self.maintain_retention_inner(
+            now_ms,
+            policy,
+            flow_sessions_days,
+            continuing,
+            defer_reclaim,
+        );
         self.session_health.last_tick_duration_ms =
             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match &result {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(error) => {
                 self.session_health.maintenance_failures =
                     self.session_health.maintenance_failures.saturating_add(1);
                 self.session_health.last_error = Some(error.error.to_string());
             }
         }
+        self.publish_session_health();
         self.last_retention_post_commit_failure = result
             .as_ref()
             .is_err_and(|error| error.stage == RetentionCommitStage::PostCommit);
@@ -101,7 +136,8 @@ impl TrafficEngine {
         policy: TrafficRetention,
         flow_sessions_days: u32,
         continuing: bool,
-    ) -> Result<(), MaintainRetentionError> {
+        defer_reclaim: bool,
+    ) -> Result<Option<DeferredReclaim>, MaintainRetentionError> {
         let tick_id = MAINTENANCE_TICK_ID.fetch_add(1, Ordering::Relaxed);
         let post_commit = |error| MaintainRetentionError {
             stage: RetentionCommitStage::PostCommit,
@@ -250,7 +286,7 @@ impl TrafficEngine {
             .is_none()
             .then(|| RetentionProjectionBackup::new(&projection, &doomed));
 
-        let step_result: Result<(), MaintainRetentionError> = (|| {
+        let step_result: Result<Option<DeferredReclaim>, MaintainRetentionError> = (|| {
             let wrap_err = |committed: bool, error| {
                 if committed {
                     post_commit(error)
@@ -355,7 +391,7 @@ impl TrafficEngine {
             }
             let stage_started = Instant::now();
             projection
-                .refresh_app_classification(&self.ingest, self.session_archive.as_ref())
+                .refresh_app_classification(&self.ingest, self.session_archive.as_deref())
                 .map_err(|error| wrap_err(committed, error))?;
             tracing::info!(target: "netqmon::maintenance", tick_id, stage = "app_classification_refresh", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = 0u64, output_rows = 0u64, estimated_bytes = 0u64, executed = true, "maintenance stage complete");
             self.prune_unpinned_policy_flows(&projection)
@@ -446,7 +482,7 @@ impl TrafficEngine {
                         if committed && rotate_needed {
                             self.pending_retention_rotate = true;
                         }
-                        return publication.map_err(|error| wrap_err(committed, error));
+                        return Err(wrap_err(committed, publication.unwrap_err()));
                     }
                     self.pending_retention_manifest_sync = true;
                     let effective_cool_before = cold_contrib_enabled().then_some(cool_before);
@@ -475,24 +511,32 @@ impl TrafficEngine {
                 Self::rotate(
                     &self.archive,
                     &self.contrib_archive,
-                    self.session_archive.as_ref(),
+                    self.session_archive.as_deref(),
                     &mut self.ingest,
                     &projection,
                 )
                 .map_err(|e| wrap_err(committed, e))?;
                 tracing::info!(target: "netqmon::maintenance", tick_id, stage = "rotate_dictionary_build", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = 0u64, output_rows = 0u64, estimated_bytes = 0u64, executed = true, "maintenance stage complete");
             }
-            let stage_started = Instant::now();
-            Self::reclaim(
-                &self.archive,
-                &self.contrib_archive,
-                self.session_archive.as_ref(),
-                &self.ingest,
-            )
-            .map_err(|error| wrap_err(committed, error))?;
-            tracing::info!(target: "netqmon::maintenance", tick_id, stage = "reclaim", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = 0u64, output_rows = 0u64, estimated_bytes = 0u64, executed = true, "maintenance stage complete");
+            let deferred_reclaim = if defer_reclaim {
+                Some(
+                    self.prepare_deferred_reclaim(tick_id)
+                        .map_err(|error| wrap_err(committed, error))?,
+                )
+            } else {
+                let stage_started = Instant::now();
+                Self::reclaim(
+                    &self.archive,
+                    &self.contrib_archive,
+                    self.session_archive.as_deref(),
+                    &self.ingest,
+                )
+                .map_err(|error| wrap_err(committed, error))?;
+                tracing::info!(target: "netqmon::maintenance", tick_id, stage = "reclaim", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = 0u64, output_rows = 0u64, estimated_bytes = 0u64, executed = true, "maintenance stage complete");
+                None
+            };
             self.pending_retention_rotate = false;
-            Ok(())
+            Ok(deferred_reclaim)
         })();
 
         if step_result.is_err()
@@ -506,8 +550,8 @@ impl TrafficEngine {
         // stages have run, so backpressure and ceiling accounting are not lost.
         match (step_result, archive_failure) {
             (Err(error), _) => Err(error),
-            (Ok(()), Some(error)) => Err(error),
-            (Ok(()), None) => Ok(()),
+            (Ok(_), Some(error)) => Err(error),
+            (Ok(deferred_reclaim), None) => Ok(deferred_reclaim),
         }
     }
 
@@ -553,7 +597,7 @@ impl TrafficEngine {
         Self::with_unpinned_archives(
             &self.archive,
             &self.contrib_archive,
-            self.session_archive.as_ref(),
+            self.session_archive.as_deref(),
             || {
                 self.ingest
                     .prune_policy_flows(|id| referenced_policy_flows.contains(&id))?;
@@ -582,7 +626,7 @@ impl TrafficEngine {
                         self.sessions_retained_from_ms = Some(
                             manifest.map_or(0, |manifest| manifest.state.sessions_retained_from_ms),
                         );
-                        self.session_archive = Some(archive);
+                        self.session_archive = Some(Arc::new(archive));
                         self.reset_session_archive_status();
                     }
                     Err(recovery_error) => {

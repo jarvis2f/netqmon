@@ -22,9 +22,9 @@ use crate::fact::{ApplicationId, CategoryId, DeviceId, ProtocolId, TrafficFact};
 use crate::manifest::PartEntry;
 
 use super::{
-    Dimension, FactKey, FactRow, PartCache, QueryError, QueryLimits, QueryPlan, RollupProjection,
-    RollupRow, TierSlice, TimeWindow, chart_bucket_ms, check_deadline, check_deadline_io,
-    decode_key,
+    Dimension, FactKey, FactRow, PartCache, PartRollupSummaryRow, PartSummaryKind, QueryError,
+    QueryLimits, QueryPlan, RollupProjection, RollupRow, TierSlice, TimeWindow, VerifiedPart,
+    chart_bucket_ms, check_deadline, check_deadline_io, decode_key,
 };
 
 const PARQUET_BATCH_ROWS: usize = 8_192;
@@ -39,6 +39,7 @@ pub(super) struct VerifiedPartTarget {
     pub part: PartEntry,
     pub path: PathBuf,
     pub selected_row_groups: Arc<[usize]>,
+    pub verified_key: Option<VerifiedPart>,
 }
 
 pub(super) struct RustQueryInput<'a> {
@@ -182,6 +183,16 @@ pub(super) fn add_u128_counters(
     for (total, count) in totals.iter_mut().zip(counts) {
         *total = total
             .checked_add(u128::from(count))
+            .ok_or_else(|| QueryError::Io(io::Error::other("query aggregate: CounterOverflow")))?;
+    }
+    Ok(())
+}
+
+#[inline]
+fn add_u128_totals(totals: &mut [u128; 4], counts: [u128; 4]) -> Result<(), QueryError> {
+    for (total, count) in totals.iter_mut().zip(counts) {
+        *total = total
+            .checked_add(count)
             .ok_or_else(|| QueryError::Io(io::Error::other("query aggregate: CounterOverflow")))?;
     }
     Ok(())
@@ -377,6 +388,16 @@ struct RollupFilters {
 }
 
 impl RollupFilters {
+    fn is_empty(self) -> bool {
+        self.scope.is_none()
+            && self.direction.is_none()
+            && self.gateway_id.is_none()
+            && self.device_id.is_none()
+            && self.application_id.is_none()
+            && self.protocol_id.is_none()
+            && self.category_id.is_none()
+    }
+
     fn from_projection(projection: RollupProjection) -> Self {
         Self {
             scope: projection
@@ -625,8 +646,115 @@ fn collect_rollup_groups(
         }
         columns.extend_from_slice(dimension_column_names(plan.dimension));
         let has_dirty = !input.dirty_buckets.is_empty();
+        let summary_kind =
+            if filters.is_empty() && chart_width.is_none() && !projection.application_category {
+                match plan.dimension {
+                    Dimension::Total => Some(PartSummaryKind::Total),
+                    Dimension::ApplicationProtocol => Some(PartSummaryKind::ApplicationProtocol),
+                    _ => None,
+                }
+            } else {
+                None
+            };
 
         for target in input.parts {
+            if let (Some(kind), Some(verified_key)) = (summary_kind, target.verified_key.as_ref())
+                && target.part.min_bucket_ms >= input.archive_window.from_ms
+                && target.part.max_bucket_ms < input.archive_window.to_ms
+                && (!has_dirty
+                    || input
+                        .dirty_buckets
+                        .range(target.part.min_bucket_ms..=target.part.max_bucket_ms)
+                        .next()
+                        .is_none())
+            {
+                let cached = part_cache
+                    .lock()
+                    .ok()
+                    .and_then(|mut cache| cache.get_rollup_summary(verified_key, kind));
+                let summary_rows = match cached {
+                    Some(rows) => rows,
+                    None => {
+                        let mut part_groups: HashMap<(u64, u64), (i64, [u128; 4])> = HashMap::new();
+                        scan_parquet_part(
+                            part_cache,
+                            input.dir,
+                            target,
+                            &columns,
+                            deadline,
+                            |batch| {
+                                let bucket_start_col =
+                                    typed_col::<Int64Array>(batch, "bucket_start_ms")?;
+                                let upload_col = typed_col::<UInt64Array>(batch, "upload_bytes")?;
+                                let download_col =
+                                    typed_col::<UInt64Array>(batch, "download_bytes")?;
+                                let packets_col = typed_col::<UInt64Array>(batch, "packets")?;
+                                let flow_count_col = typed_col::<UInt64Array>(batch, "flow_count")?;
+                                let key_cols = KeyColumns::from_batch(batch, plan.dimension)?;
+
+                                for row in 0..batch.num_rows() {
+                                    if (row & 1023) == 0 {
+                                        check_deadline(deadline)?;
+                                    }
+                                    let bucket_start_ms = bucket_start_col.value(row);
+                                    let key = key_cols.get(row);
+                                    let counts = [
+                                        upload_col.value(row),
+                                        download_col.value(row),
+                                        packets_col.value(row),
+                                        flow_count_col.value(row),
+                                    ];
+                                    if let Some((last, totals)) = part_groups.get_mut(&key) {
+                                        *last = (*last).max(bucket_start_ms);
+                                        add_u128_counters(totals, counts)?;
+                                    } else {
+                                        part_groups
+                                            .insert(key, (bucket_start_ms, counts.map(u128::from)));
+                                    }
+                                }
+                                Ok(())
+                            },
+                        )?;
+                        let rows: Arc<[PartRollupSummaryRow]> = part_groups
+                            .into_iter()
+                            .map(|((key_id, sub_id), (last_bucket_ms, totals))| {
+                                PartRollupSummaryRow {
+                                    key_id,
+                                    sub_id,
+                                    last_bucket_ms,
+                                    totals,
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .into();
+                        if let Ok(mut cache) = part_cache.lock() {
+                            cache.insert_rollup_summary(
+                                verified_key.clone(),
+                                kind,
+                                Arc::clone(&rows),
+                            );
+                        }
+                        rows
+                    }
+                };
+                for row in summary_rows.iter() {
+                    let key = (row.key_id, row.sub_id, 0, 0);
+                    if let Some((last, totals)) = groups.get_mut(&key) {
+                        *last = (*last).max(row.last_bucket_ms);
+                        add_u128_totals(totals, row.totals)?;
+                    } else {
+                        if group_budget.is_some_and(|limit| groups.len() >= limit) {
+                            return Err(QueryError::ScanBudget("API rollup groups"));
+                        }
+                        check_group_memory::<RollupGroupKey, (i64, [u128; 4])>(
+                            groups.len() + 1,
+                            input.limits.memory_limit_bytes,
+                        )?;
+                        groups.insert(key, (row.last_bucket_ms, row.totals));
+                    }
+                }
+                continue;
+            }
             scan_parquet_part(part_cache, input.dir, target, &columns, deadline, |batch| {
                 let bucket_start_col = typed_col::<Int64Array>(batch, "bucket_start_ms")?;
                 let upload_col = typed_col::<UInt64Array>(batch, "upload_bytes")?;

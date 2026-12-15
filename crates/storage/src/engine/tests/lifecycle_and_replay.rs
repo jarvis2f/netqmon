@@ -353,7 +353,7 @@ fn checkpoint_rotation_reclaims_bounded_segments_and_recovers_reference_state() 
         TrafficEngine::rotate(
             &backend.archive,
             &backend.contrib_archive,
-            backend.session_archive.as_ref(),
+            backend.session_archive.as_deref(),
             &mut backend.ingest,
             &projection,
         )
@@ -448,7 +448,7 @@ fn rotation_defers_journal_reclamation_until_query_pin_drops() {
     TrafficEngine::rotate(
         &backend.archive,
         &backend.contrib_archive,
-        backend.session_archive.as_ref(),
+        backend.session_archive.as_deref(),
         &mut backend.ingest,
         &projection,
     )
@@ -1429,7 +1429,7 @@ fn cold_contrib_cow_failure_leaves_memory_and_archive_intact_and_recovers_on_reo
             Some(&archive_read),
             Some(&mut backend.contrib_archive),
             &mut SessionBaselines::Archive(SessionArchiveRead::new(
-                backend.session_archive.as_ref(),
+                backend.session_archive.as_deref(),
             )),
         );
         assert!(err.is_err());

@@ -570,7 +570,7 @@ fn rotation_uses_traffic_summaries_and_preserves_cold_session_dictionary_ids() {
     TrafficEngine::rotate(
         &engine.archive,
         &engine.contrib_archive,
-        engine.session_archive.as_ref(),
+        engine.session_archive.as_deref(),
         &mut engine.ingest,
         engine.projection.as_ref().unwrap(),
     )
@@ -646,7 +646,7 @@ fn rotation_defers_dictionary_pruning_while_an_old_session_generation_is_pinned(
         TrafficEngine::rotate(
             &engine.archive,
             &engine.contrib_archive,
-            engine.session_archive.as_ref(),
+            engine.session_archive.as_deref(),
             &mut engine.ingest,
             projection,
         )

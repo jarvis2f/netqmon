@@ -1172,25 +1172,35 @@ impl LatestAppClassification {
 }
 
 pub(super) fn extract_recognition_evidence(evidence_json: &str) -> (bool, bool, Vec<String>) {
-    if evidence_json.is_empty() || evidence_json == "[]" {
+    if evidence_json.is_empty()
+        || evidence_json == "[]"
+        || (!evidence_json.contains("domain_") && !evidence_json.contains("ndpi_application"))
+    {
         return (false, false, Vec::new());
     }
-    let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(evidence_json) else {
+    #[derive(Deserialize)]
+    struct EvidenceEntry<'a> {
+        #[serde(rename = "type", default)]
+        kind: std::borrow::Cow<'a, str>,
+        #[serde(default)]
+        value: Option<serde_json::Value>,
+    }
+    let Ok(entries) = serde_json::from_str::<Vec<EvidenceEntry<'_>>>(evidence_json) else {
         return (false, false, Vec::new());
     };
     let mut has_domain_app = false;
     let mut has_ndpi_app = false;
     let mut unmatched_ndpi = Vec::new();
     for entry in entries {
-        match entry["type"].as_str() {
-            Some("domain_application" | "domain_exact" | "domain_suffix") => {
+        match entry.kind.as_ref() {
+            "domain_application" | "domain_exact" | "domain_suffix" => {
                 has_domain_app = true;
             }
-            Some("ndpi_application") => {
+            "ndpi_application" => {
                 has_ndpi_app = true;
             }
-            Some("unmatched_ndpi_application") => {
-                if let Some(val) = entry["value"].as_str() {
+            "unmatched_ndpi_application" => {
+                if let Some(val) = entry.value.as_ref().and_then(serde_json::Value::as_str) {
                     unmatched_ndpi.push(val.to_owned());
                 }
             }

@@ -2292,16 +2292,15 @@ impl StoreQueries {
         respond(result)
     }
 
-    pub(crate) fn diagnostics(
+    pub(crate) fn prepare_diagnostics(
         &self,
         inner: &QueryContext<'_>,
         topology: Option<crate::realtime::TopologySummarySnapshot>,
         sampling: Value,
-    ) -> Response {
-        let result = (|| -> Result<Value, ApiError> {
+    ) -> Result<DiagnosticsPlan, Response> {
+        let result = (|| -> Result<DiagnosticsPlan, ApiError> {
             let budget = self.engine.session_scan_budget();
             let counts = self.backend.session_counts_summary_with_budget(&budget)?;
-            let cache_started = Instant::now();
             let cached = self
                 .diagnostics_cache
                 .borrow()
@@ -2310,50 +2309,95 @@ impl StoreQueries {
                 .map(|(_, count, groups, truncated, coverage)| {
                     (*count, groups.clone(), *truncated, *coverage)
                 });
-            let cache_hit = cached.is_some();
-            let (
-                session_records,
-                recognition_groups,
-                recognition_truncated,
-                coverage_from,
-                unique_ms,
-                recognition_ms,
-            ) = if let Some((count, groups, truncated, coverage)) = cached {
-                (count, groups, truncated, coverage, 0, 0)
-            } else {
-                let unique_started = Instant::now();
-                let count = self.backend.unique_session_count_with_budget(
-                    TimeWindow {
-                        from_ms: 0,
-                        to_ms: i64::MAX,
-                    },
+            if let Some((session_records, groups, truncated, coverage_from)) = cached {
+                let response = self.finish_diagnostics_inner(
+                    inner,
+                    topology,
+                    sampling,
+                    counts,
                     &budget,
-                )?;
-                let unique_ms = unique_started.elapsed().as_millis() as u64;
-                let recognition_started = Instant::now();
-                let summary = self.backend.recognition_session_summary_with_budget(
-                    TimeWindow {
-                        from_ms: to_i64(now_ms().saturating_sub(DAY_MS)),
-                        to_ms: to_i64(now_ms().saturating_add(1)),
-                    },
-                    &budget,
-                )?;
-                let recognition_ms = recognition_started.elapsed().as_millis() as u64;
-                (
-                    count,
-                    summary.groups,
-                    summary.recognition_truncated,
-                    summary.coverage_from,
-                    unique_ms,
-                    recognition_ms,
-                )
-            };
+                    session_records,
+                    groups,
+                    truncated,
+                    coverage_from,
+                    true,
+                    0,
+                    0,
+                );
+                return Ok(DiagnosticsPlan::Ready(response));
+            }
+            let now = now_ms();
+            let scan = self.backend.prepare_diagnostics_scan(
+                TimeWindow {
+                    from_ms: 0,
+                    to_ms: i64::MAX,
+                },
+                TimeWindow {
+                    from_ms: to_i64(now.saturating_sub(DAY_MS)),
+                    to_ms: to_i64(now.saturating_add(1)),
+                },
+                &budget,
+            )?;
+            Ok(DiagnosticsPlan::Scan {
+                counts,
+                budget,
+                scan,
+            })
+        })();
+        result.map_err(|error| respond(Err(error)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_diagnostics(
+        &self,
+        inner: &QueryContext<'_>,
+        topology: Option<crate::realtime::TopologySummarySnapshot>,
+        sampling: Value,
+        counts: netqmon_storage::engine::SessionCountsSummary,
+        budget: &netqmon_storage::query::SessionScanBudget,
+        session_records: u64,
+        summary: netqmon_storage::engine::RecognitionSessionSummary,
+        unique_ms: u64,
+        recognition_ms: u64,
+    ) -> Response {
+        self.finish_diagnostics_inner(
+            inner,
+            topology,
+            sampling,
+            counts,
+            budget,
+            session_records,
+            summary.groups,
+            summary.recognition_truncated,
+            summary.coverage_from,
+            false,
+            unique_ms,
+            recognition_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn finish_diagnostics_inner(
+        &self,
+        inner: &QueryContext<'_>,
+        topology: Option<crate::realtime::TopologySummarySnapshot>,
+        sampling: Value,
+        counts: netqmon_storage::engine::SessionCountsSummary,
+        budget: &netqmon_storage::query::SessionScanBudget,
+        session_records: u64,
+        recognition_groups: Vec<netqmon_storage::engine::RecognitionSessionGroup>,
+        recognition_truncated: bool,
+        coverage_from: u64,
+        cache_hit: bool,
+        unique_ms: u64,
+        recognition_ms: u64,
+    ) -> Response {
+        let result = (|| -> Result<Value, ApiError> {
             tracing::debug!(
                 phase = "diagnostics_scan",
                 cache_hit,
                 unique_ms,
                 recognition_ms,
-                lock_wait_ms = cache_started.elapsed().as_millis() as u64
             );
             let active_flows = counts.hot_active;
             let now = now_ms();
@@ -2649,6 +2693,15 @@ impl StoreQueries {
         }
         Ok((known_apps, known_cats))
     }
+}
+
+pub(crate) enum DiagnosticsPlan {
+    Ready(Response),
+    Scan {
+        counts: netqmon_storage::engine::SessionCountsSummary,
+        budget: netqmon_storage::query::SessionScanBudget,
+        scan: netqmon_storage::engine::DiagnosticsColdScan,
+    },
 }
 
 pub(crate) fn serve_result<T, E: From<QueryError>>(

@@ -35,6 +35,8 @@ pub use crate::store::{FactDimension as Dimension, FactKey, FactRow, TimeWindow}
 
 const MIB: u64 = 1024 * 1024;
 const PART_CACHE_CAPACITY: usize = 4096;
+const PART_SUMMARY_CACHE_CAPACITY: usize = 2048;
+const MAX_PART_SUMMARY_GROUPS: usize = 4096;
 pub const DEFAULT_MEMORY_LIMIT_BYTES: u64 = 128 * MIB;
 pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_SCAN_BYTES: u64 = 1024 * MIB;
@@ -766,6 +768,7 @@ impl<'a> Sources<'a> {
                     part: part.clone(),
                     path,
                     selected_row_groups: pruned.selected_row_groups,
+                    verified_key: pruned.verified_key,
                 })
             })
             .collect()
@@ -801,16 +804,31 @@ impl PartIdentity {
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
-struct VerifiedPart {
+pub(super) struct VerifiedPart {
     path: PathBuf,
     identity: PartIdentity,
     expected_sha256: String,
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(super) enum PartSummaryKind {
+    Total,
+    ApplicationProtocol,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PartRollupSummaryRow {
+    pub key_id: u64,
+    pub sub_id: u64,
+    pub last_bucket_ms: i64,
+    pub totals: [u128; 4],
 }
 
 #[derive(Clone)]
 struct PrunedPart {
     pruned_row_groups: usize,
     selected_row_groups: Arc<[usize]>,
+    verified_key: Option<VerifiedPart>,
 }
 
 #[derive(Clone, Copy)]
@@ -823,12 +841,37 @@ struct RowGroupBucketBounds {
 struct PartCache {
     verified: LinkedHashMap<VerifiedPart, ()>,
     row_group_bounds: LinkedHashMap<VerifiedPart, Arc<[RowGroupBucketBounds]>>,
+    rollup_summaries: LinkedHashMap<(VerifiedPart, PartSummaryKind), Arc<[PartRollupSummaryRow]>>,
 }
 
 impl PartCache {
     fn invalidate(&mut self, path: &Path) {
         self.verified.retain(|key, _| key.path != path);
         self.row_group_bounds.retain(|key, _| key.path != path);
+        self.rollup_summaries.retain(|(key, _), _| key.path != path);
+    }
+
+    pub(super) fn get_rollup_summary(
+        &mut self,
+        key: &VerifiedPart,
+        kind: PartSummaryKind,
+    ) -> Option<Arc<[PartRollupSummaryRow]>> {
+        self.rollup_summaries.to_back(&(key.clone(), kind)).cloned()
+    }
+
+    pub(super) fn insert_rollup_summary(
+        &mut self,
+        key: VerifiedPart,
+        kind: PartSummaryKind,
+        rows: Arc<[PartRollupSummaryRow]>,
+    ) {
+        if rows.len() > MAX_PART_SUMMARY_GROUPS {
+            return;
+        }
+        self.rollup_summaries.insert((key, kind), rows);
+        if self.rollup_summaries.len() > PART_SUMMARY_CACHE_CAPACITY {
+            self.rollup_summaries.pop_front();
+        }
     }
 
     fn verify_and_prune(
@@ -843,7 +886,7 @@ impl PartCache {
         let Some(identity) = PartIdentity::read(path)? else {
             part.verify_for_query(dir, || check_deadline_io(deadline))?;
             let bounds = read_row_group_bounds(path)?;
-            return Ok(prune_bounds(&bounds, window));
+            return Ok(prune_bounds(&bounds, window, None));
         };
         if identity.size != part.size_bytes {
             return Err(io::Error::new(
@@ -885,12 +928,13 @@ impl PartCache {
             }
         }
         if cached_bounds.is_none() {
-            self.row_group_bounds.insert(key, Arc::clone(&bounds));
+            self.row_group_bounds
+                .insert(key.clone(), Arc::clone(&bounds));
             if self.row_group_bounds.len() > PART_CACHE_CAPACITY {
                 self.row_group_bounds.pop_front();
             }
         }
-        Ok(prune_bounds(&bounds, window))
+        Ok(prune_bounds(&bounds, window, Some(key)))
     }
 }
 
@@ -925,7 +969,11 @@ fn read_row_group_bounds(path: &Path) -> Result<Arc<[RowGroupBucketBounds]>, Que
     Ok(Arc::from(bounds))
 }
 
-fn prune_bounds(bounds: &[RowGroupBucketBounds], window: TimeWindow) -> PrunedPart {
+fn prune_bounds(
+    bounds: &[RowGroupBucketBounds],
+    window: TimeWindow,
+    verified_key: Option<VerifiedPart>,
+) -> PrunedPart {
     let mut pruned_row_groups = 0;
     let mut selected_row_groups = Vec::with_capacity(bounds.len());
     for (index, group) in bounds.iter().enumerate() {
@@ -940,6 +988,7 @@ fn prune_bounds(bounds: &[RowGroupBucketBounds], window: TimeWindow) -> PrunedPa
     PrunedPart {
         pruned_row_groups,
         selected_row_groups: Arc::from(selected_row_groups),
+        verified_key,
     }
 }
 

@@ -501,12 +501,11 @@ async fn overview_status(State(state): State<CollectorState>) -> Response {
         }
         gateway
     });
-    let session_storage = state.traffic_queries.as_ref().map(|queries| {
-        queries
-            .lock()
+    let session_storage = state.session_storage_health.as_ref().map(|health| {
+        health
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .backend
-            .session_storage_health()
+            .clone()
     });
     let storage_warning = session_storage.as_ref().and_then(|health| {
         if !health.detail_loss.known {

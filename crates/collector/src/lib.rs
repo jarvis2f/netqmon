@@ -774,6 +774,7 @@ struct CollectorState {
     retention_lock: Arc<tokio::sync::Mutex<()>>,
     query_storage: Option<Arc<Mutex<Storage>>>,
     traffic_queries: Option<Arc<Mutex<query_api::store::StoreQueries>>>,
+    session_storage_health: Option<Arc<RwLock<netqmon_storage::engine::SessionStorageHealth>>>,
     behavior_cache: behavior::BehaviorCacheHandle,
     query_classifier: ClassifierHandle,
     query_geo: Arc<RwLock<Arc<dyn GeoProvider>>>,
@@ -981,6 +982,7 @@ impl CollectorState {
             retention_lock: Arc::new(tokio::sync::Mutex::new(())),
             query_storage,
             traffic_queries: None,
+            session_storage_health: None,
             behavior_cache: behavior::BehaviorCacheHandle::default(),
             query_classifier,
             query_geo,
@@ -1012,9 +1014,12 @@ impl CollectorState {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         std::fs::File::open(parent)?.sync_all()?;
-        let traffic = Arc::new(Mutex::new(query_api::store::StoreQueries::open(dir)?));
+        let store_queries = query_api::store::StoreQueries::open(dir)?;
+        let health_handle = store_queries.backend.session_storage_health_handle();
+        let traffic = Arc::new(Mutex::new(store_queries));
         self.lock().traffic_store = Some(Arc::clone(&traffic));
         self.traffic_queries = Some(traffic);
+        self.session_storage_health = Some(health_handle);
         Ok(self)
     }
 
@@ -1562,11 +1567,11 @@ impl CollectorState {
         };
         if let Some(traffic) = traffic_store {
             let policy = policy.expect("loaded retention policy");
-            let apply_res = traffic
+            let deferred_reclaim = traffic
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .backend
-                .maintain_retention(
+                .maintain_retention_with_deferred_reclaim(
                     now,
                     netqmon_storage::engine::TrafficRetention {
                         minute_days: policy.minute_days,
@@ -1574,8 +1579,13 @@ impl CollectorState {
                         day_days: policy.day_days,
                     },
                     policy.flow_sessions_days,
-                );
-            apply_res.map_err(StorageError::Traffic)?;
+                )
+                .map_err(StorageError::Traffic)?;
+            // Run directory scans, file unlinks, and dir fsyncs outside `traffic.lock()`
+            // so telemetry ingestion and interactive queries are not stalled by reclaim I/O.
+            if let Some(reclaim) = deferred_reclaim {
+                reclaim.run().map_err(StorageError::Traffic)?;
+            }
             let due = self
                 .last_compaction_ms
                 .load(std::sync::atomic::Ordering::Relaxed);

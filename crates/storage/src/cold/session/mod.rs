@@ -49,7 +49,7 @@ mod sidx;
 
 use parquet_io::*;
 pub(crate) use parquet_io::{
-    compute_session_dict_refs, seal_session_part_with_hasher, sort_session_rows,
+    ColdRecognitionRow, compute_session_dict_refs, seal_session_part_with_hasher, sort_session_rows,
 };
 use sidx::*;
 pub(crate) use sidx::{lookup_in_sidx, validate_sidx_file};
@@ -232,6 +232,7 @@ impl ColdState for SessionArchiveState {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct SessionScanStats {
     pub parts_total: usize,
@@ -243,6 +244,7 @@ pub(crate) struct SessionScanStats {
     pub rows_decoded: usize,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SessionScanQuery {
     pub from_ms: i64,
@@ -532,7 +534,7 @@ const SESSION_METADATA_CACHE_CAPACITY: usize = 128;
 
 pub(crate) struct SessionArchive {
     store: ColdManifestStore<SessionArchiveState>,
-    cow_threshold: usize,
+    cow_threshold: std::sync::atomic::AtomicUsize,
     superseded_cache: Mutex<SupersededPartitionCache>,
     /// Counts `.sidx` file opens in COW and compaction paths so tests can verify
     /// batching and `started_at_ms` range pruning.
@@ -558,7 +560,7 @@ impl SessionArchive {
         Ok((
             Self {
                 store,
-                cow_threshold: DEFAULT_SESSION_COW_THRESHOLD,
+                cow_threshold: std::sync::atomic::AtomicUsize::new(DEFAULT_SESSION_COW_THRESHOLD),
                 superseded_cache: Mutex::new(SupersededPartitionCache::default()),
                 #[cfg(test)]
                 sidx_opens: std::sync::atomic::AtomicU64::new(0),
@@ -574,14 +576,16 @@ impl SessionArchive {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_cow_threshold(mut self, threshold: usize) -> Self {
-        self.cow_threshold = threshold;
+    pub(crate) fn with_cow_threshold(self, threshold: usize) -> Self {
+        self.cow_threshold
+            .store(threshold, std::sync::atomic::Ordering::Relaxed);
         self
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_cow_threshold(&mut self, threshold: usize) {
-        self.cow_threshold = threshold;
+    pub(crate) fn set_cow_threshold(&self, threshold: usize) {
+        self.cow_threshold
+            .store(threshold, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[must_use]
@@ -814,7 +818,11 @@ impl SessionArchive {
                 continue;
             }
 
-            if total_hit_rows <= self.cow_threshold {
+            if total_hit_rows
+                <= self
+                    .cow_threshold
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            {
                 hit_parts.sort_by_key(|(p, _)| p.seq);
                 let mut merged: BTreeMap<String, (u64, ColdSessionRow)> = BTreeMap::new();
                 for (part, _) in &hit_parts {
@@ -1183,6 +1191,38 @@ impl SessionArchive {
         Ok(metadata)
     }
 
+    fn read_cached_metadata_io(
+        &self,
+        filename: &str,
+        path: &Path,
+    ) -> io::Result<ArrowReaderMetadata> {
+        {
+            let cache = self
+                .metadata_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((_, metadata)) = cache.get(filename) {
+                return Ok(metadata.clone());
+            }
+        }
+        let mut file = File::open(path)?;
+        let footer_bytes = file
+            .metadata()?
+            .len()
+            .min(parquet::file::FOOTER_SIZE as u64);
+        let metadata =
+            ArrowReaderMetadata::load(&mut file, Default::default()).map_err(io::Error::other)?;
+        let mut cache = self
+            .metadata_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= SESSION_METADATA_CACHE_CAPACITY {
+            cache.clear();
+        }
+        cache.insert(filename.to_owned(), (footer_bytes, metadata.clone()));
+        Ok(metadata)
+    }
+
     fn recheck_part_error(&self, entry: &ColdPartEntry, error: QueryError) -> QueryError {
         if matches!(error, QueryError::Io(_)) {
             self.metadata_cache
@@ -1248,6 +1288,20 @@ impl SessionArchive {
             return Ok((0, ColdUniqueCountStats::default()));
         };
         self.count_rows(&snapshot, from_ms, Some(to_ms), hot_candidates, budget)
+    }
+
+    pub(crate) fn count_unique_sessions_in_snapshot(
+        &self,
+        snapshot: &ColdQuerySnapshot<SessionArchiveState>,
+        from_ms: i64,
+        to_ms: i64,
+        hot_candidates: &[HotSessionCandidate<'_>],
+        budget: Option<&SessionScanBudget>,
+    ) -> Result<(u64, ColdUniqueCountStats), QueryError> {
+        if from_ms >= to_ms {
+            return Ok((0, ColdUniqueCountStats::default()));
+        }
+        self.count_rows(snapshot, from_ms, Some(to_ms), hot_candidates, budget)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1639,6 +1693,7 @@ impl SessionArchive {
         Self::scan_in_snapshot(self.directory(), &self.store, &snapshot, query)
     }
 
+    #[cfg(test)]
     pub(crate) fn visit_window_unordered(
         &self,
         query: SessionScanQuery,
@@ -1648,6 +1703,59 @@ impl SessionArchive {
             return Ok(SessionScanStats::default());
         };
         Self::visit_window_in_snapshot(self.directory(), &self.store, &snapshot, query, visit)
+    }
+
+    /// Stream only the 9 columns required for recognition diagnostics against an
+    /// already-pinned cold snapshot, reusing cached Parquet footers.
+    pub(crate) fn visit_recognition_rows_in_snapshot(
+        &self,
+        snapshot: &ColdQuerySnapshot<SessionArchiveState>,
+        from_ms: i64,
+        to_ms: i64,
+        visit: &mut impl FnMut(&ColdRecognitionRow<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let manifest = &snapshot.manifest;
+        let from = from_ms.max(manifest.state.sessions_retained_from_ms);
+        if from >= to_ms {
+            return Ok(());
+        }
+        for entry in &manifest.entries {
+            let (min_ls, max_ls) = entry.time_bounds();
+            if max_ls < from || min_ls >= to_ms {
+                continue;
+            }
+            self.store.verify_entry_cached(entry)?;
+            let path = self.directory().join(&entry.filename);
+            let metadata = self
+                .read_cached_metadata_io(&entry.filename, &path)
+                .inspect_err(|_| {
+                    self.metadata_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&entry.filename);
+                    let _ = self.store.invalidate_and_verify(entry);
+                })?;
+            read_pruned_recognition_rows(&path, &metadata, from, to_ms, &mut |row| {
+                if manifest
+                    .superseded_sessions
+                    .get(row.session_id)
+                    .is_some_and(|&min_seq| entry.seq < min_seq)
+                {
+                    return Ok(());
+                }
+                visit(row)
+            })
+            .inspect_err(|error| {
+                if error.kind() != io::ErrorKind::Interrupted {
+                    self.metadata_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&entry.filename);
+                    let _ = self.store.invalidate_and_verify(entry);
+                }
+            })?;
+        }
+        Ok(())
     }
 
     pub(crate) fn visit_app_clients(
@@ -1865,6 +1973,7 @@ impl SessionArchive {
             .map_err(|error| self.recheck_part_error(entry, error))
     }
 
+    #[cfg(test)]
     fn visit_window_in_snapshot(
         dir: &Path,
         store: &ColdManifestStore<SessionArchiveState>,
