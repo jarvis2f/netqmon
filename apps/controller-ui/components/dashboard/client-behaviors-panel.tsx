@@ -588,9 +588,6 @@ export function ClientBehaviorsPanel({
                 >
                   {t(`detail.behaviors.states.${item.state}`)}
                 </span>
-                <span className="inline-flex items-center rounded border border-border bg-surface-subtle px-1.5 py-0.5 font-mono text-[10px] text-foreground-muted">
-                  {item.rule_version}
-                </span>
               </div>
               {summary && (
                 <p className="text-xs text-foreground-muted leading-relaxed">
