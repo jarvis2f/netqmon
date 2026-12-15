@@ -1,4 +1,5 @@
 import http from "node:http";
+import { createDemoState, handleDemoInternal } from "./mock-demo.mjs";
 
 const gatewayId = "openwrt-dev";
 const token = "netqmon-e2e-session-token";
@@ -782,10 +783,47 @@ function writeSse(response, event, data) {
   response.write(`data: ${JSON.stringify(data)}\n\n`);
 }
 
+function applyClientOverrides(rows, overrides) {
+  if (!overrides || overrides.size === 0) return rows;
+  return rows.map((row) => {
+    const patch = overrides.get(row.id);
+    if (!patch) return row;
+    return {
+      ...row,
+      name: patch.name || row.name,
+      identity: row.identity
+        ? {
+            ...row.identity,
+            device_type: patch.device_type ?? row.identity.device_type,
+          }
+        : row.identity,
+    };
+  });
+}
+
 function handleInternal(request, response, pathname, params, state) {
   const now = Date.now();
   const scenario = state.scenario;
   const path = pathname.replace(/^\/internal\/?/, "");
+
+  if (state.demo) {
+    const handled = handleDemoInternal({
+      request,
+      response,
+      path,
+      params,
+      state,
+      now,
+      gatewayId,
+      clients: applyClientOverrides(
+        clientRows(now, scenario),
+        state.clientOverrides,
+      ),
+      baseDestinations: destinationRows(now),
+      topology: realtimeSnapshot(now, scenario).gateway_health.topology,
+    });
+    if (handled) return true;
+  }
 
   if (path.startsWith("policies")) {
     if (request.headers.authorization !== `Bearer ${token}`) {
@@ -1242,14 +1280,22 @@ function handleInternal(request, response, pathname, params, state) {
     return true;
   }
   if (path === "clients" && request.method === "GET") {
-    json(response, 200, envelope(clientRows(now, scenario)));
+    json(
+      response,
+      200,
+      envelope(
+        applyClientOverrides(clientRows(now, scenario), state.clientOverrides),
+      ),
+    );
     return true;
   }
   if (path.startsWith("clients/") && request.method === "GET") {
     const [, id, relation, version] = path.split("/");
-    const client =
-      clientRows(now, scenario).find((row) => String(row.id) === id) ??
-      clientRows(now, scenario)[0];
+    const clients = applyClientOverrides(
+      clientRows(now, scenario),
+      state.clientOverrides,
+    );
+    const client = clients.find((row) => String(row.id) === id) ?? clients[0];
     const truncated = shouldTruncate(request, params);
     if (!relation)
       json(
@@ -1989,13 +2035,23 @@ function handlePolicies(request, response, path, params, state) {
   return true;
 }
 
-export function createMockCollectorServer() {
+export function createMockCollectorServer(options = {}) {
+  const initialScenario = ["live", "offline", "hfo"].includes(options.scenario)
+    ? options.scenario
+    : "live";
+  const demo = Boolean(options.demo);
+  const demoState = demo ? createDemoState(gatewayId) : null;
   const state = {
-    scenario: "live",
+    scenario: initialScenario,
+    demo,
     authDelayMs: 0,
-    policies: [],
+    policies: demoState ? demoState.policies : [],
     policyEvents: [],
-    policyRevision: 0,
+    policyRevision: demoState ? 1 : 0,
+    clientOverrides: new Map(),
+    retention: demoState ? demoState.retention : null,
+    iconCache: demoState ? demoState.iconCache : null,
+    reporting: demoState ? demoState.reporting : null,
   };
   return http.createServer((request, response) => {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
