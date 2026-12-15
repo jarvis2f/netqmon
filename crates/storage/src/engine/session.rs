@@ -527,7 +527,7 @@ impl Session {
 
         let mut deferred_insight_moves: Vec<(InsightKey, InsightKey, ContributionTally)> =
             Vec::new();
-        let mut seen_insight_buckets: HashSet<(i64, InsightKey)> = HashSet::new();
+        let mut seen_insight_minutes: HashSet<i64> = HashSet::new();
         if let Some((session_id, loaded)) = loaded_cold.take() {
             let mut cold_changed = false;
             for row in &loaded.rows {
@@ -552,9 +552,7 @@ impl Session {
                     insight_key(&self.fact.key, &updated, updated_key.insight_meta())?;
                 let next_tracked = if tracked && old_insight_key != new_insight_key {
                     let minute = tally.min_event_at_ms / 60_000;
-                    if updated_insights.is_none()
-                        && seen_insight_buckets.insert((minute, old_insight_key))
-                    {
+                    if updated_insights.is_none() && seen_insight_minutes.insert(minute) {
                         let delta = InsightDelta {
                             upload: i64::try_from(tally.upload_bytes).map_err(invalid)?,
                             download: i64::try_from(tally.download_bytes).map_err(invalid)?,

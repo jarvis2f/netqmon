@@ -583,6 +583,7 @@ impl TrafficEngine {
                             manifest.map_or(0, |manifest| manifest.state.sessions_retained_from_ms),
                         );
                         self.session_archive = Some(archive);
+                        self.reset_session_archive_status();
                     }
                     Err(recovery_error) => {
                         tracing::warn!(%recovery_error, "cold session archive recovery failed")

@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::net::{SocketAddr, ToSocketAddrs as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
@@ -949,7 +949,7 @@ impl SampleQueue {
             .name("netqmon-samples".into())
             .spawn(move || {
                 let mut sequence = 0u64;
-                let mut cached_creds: Option<(Option<std::time::SystemTime>, Credentials)> = None;
+                let mut cached_creds: Option<(CredentialFileIdentity, Credentials)> = None;
                 let cred_path = Path::new(DEFAULT_CREDENTIAL_PATH);
                 while !worker_shutdown.load(Ordering::Relaxed) {
                     let first = match receiver.recv_timeout(SHUTDOWN_POLL_INTERVAL) {
@@ -975,17 +975,16 @@ impl SampleQueue {
                         .map(|s| u64::from(s.total_captured_bytes))
                         .sum::<u64>();
                     sequence = sequence.saturating_add(1);
-                    let current_mtime =
-                        fs::metadata(cred_path).ok().and_then(|m| m.modified().ok());
-                    let credentials = match &cached_creds {
-                        Some((cached_mtime, creds))
-                            if current_mtime.is_some() && *cached_mtime == current_mtime =>
+                    let current_identity = credential_file_identity(cred_path);
+                    let credentials = match (&cached_creds, current_identity) {
+                        (Some((cached_identity, creds)), Some(current))
+                            if *cached_identity == current =>
                         {
                             Some(creds.clone())
                         }
-                        _ => match load_credentials(cred_path).ok().flatten() {
+                        (_, Some(current)) => match load_credentials(cred_path).ok().flatten() {
                             Some(creds) => {
-                                cached_creds = Some((current_mtime, creds.clone()));
+                                cached_creds = Some((current, creds.clone()));
                                 Some(creds)
                             }
                             None => {
@@ -993,6 +992,10 @@ impl SampleQueue {
                                 None
                             }
                         },
+                        (_, None) => {
+                            cached_creds = None;
+                            None
+                        }
                     };
                     let sent = credentials.is_some_and(|credentials| {
                         let batch = netqmon_protocol::v1::FlowSampleBatch {
@@ -1007,6 +1010,9 @@ impl SampleQueue {
                         send_samples(&url, &credentials, &batch, &worker_shutdown, sample_timeout)
                             .is_ok()
                     });
+                    if !sent {
+                        cached_creds = None;
+                    }
                     if !sent && !worker_shutdown.load(Ordering::Relaxed) {
                         worker_dropped.fetch_add(packet_count, Ordering::Relaxed);
                         worker_bytes.fetch_add(byte_count, Ordering::Relaxed);
@@ -1063,6 +1069,24 @@ impl SampleQueue {
             let _ = worker.join();
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CredentialFileIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+fn credential_file_identity(path: &Path) -> Option<CredentialFileIdentity> {
+    let meta = fs::metadata(path).ok()?;
+    Some(CredentialFileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
 }
 
 fn merge_samples(
@@ -1273,5 +1297,30 @@ mod sample_queue_tests {
             elapsed < Duration::from_secs(2),
             "send_samples took {elapsed:?} to exit after shutdown during hung controller request"
         );
+    }
+
+    #[test]
+    fn credential_file_identity_changes_after_atomic_save_in_same_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.toml");
+        save_credentials(
+            &path,
+            &Credentials {
+                gateway_id: "gw-1".into(),
+                agent_token: "tok-old".into(),
+            },
+        )
+        .unwrap();
+        let first = credential_file_identity(&path).unwrap();
+        save_credentials(
+            &path,
+            &Credentials {
+                gateway_id: "gw-1".into(),
+                agent_token: "tok-new".into(),
+            },
+        )
+        .unwrap();
+        let second = credential_file_identity(&path).unwrap();
+        assert_ne!(first, second);
     }
 }

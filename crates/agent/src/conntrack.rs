@@ -193,18 +193,25 @@ impl ConntrackContext {
                 let mut reader = BufReader::with_capacity(64 * 1024, file);
                 let mut context = Self::default();
                 let mut line = String::with_capacity(256);
+                let mut read_ok = true;
                 loop {
                     line.clear();
                     match reader.read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
                         Ok(_) => {
                             if let Some(entry) = parse_entry(&line) {
                                 context.insert(entry);
                             }
                         }
+                        Err(_) => {
+                            read_ok = false;
+                            break;
+                        }
                     }
                 }
-                return context;
+                if read_ok {
+                    return context;
+                }
             }
         }
         Self::default()

@@ -648,8 +648,8 @@ pub(crate) fn classify_resolved_batch(
         tracing::trace!(stats = ?cache.stats(), "flow classification cache");
     }
 
-    if let Some(&max_observed_at) = observed_at.iter().max() {
-        service_bindings.expire(max_observed_at);
+    if let Some(&min_observed_at) = observed_at.iter().min() {
+        service_bindings.expire(min_observed_at);
     }
 
     #[derive(serde::Serialize)]
@@ -824,6 +824,10 @@ pub(crate) fn classify_resolved_batch(
             );
         }
         attributions.push(attribution);
+    }
+
+    if let Some(&max_observed_at) = observed_at.iter().max() {
+        service_bindings.expire(max_observed_at);
     }
 
     Ok(attributions)

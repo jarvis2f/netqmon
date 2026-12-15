@@ -155,10 +155,18 @@ pub(crate) fn fact_batch(facts: &[TrafficFact]) -> io::Result<RecordBatch> {
 pub(crate) fn read_part(dir: &Path, part: &PartEntry) -> io::Result<Vec<TrafficFact>> {
     let path = dir.join(&part.filename);
     let file_bytes = File::open(&path)?.metadata()?.len();
-    let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&path)?)
-        .and_then(ParquetRecordBatchReaderBuilder::build)
-        .map_err(io::Error::other)?;
-    let mut facts = Vec::with_capacity(usize::try_from(part.row_count).unwrap_or(0));
+    let builder =
+        ParquetRecordBatchReaderBuilder::try_new(File::open(&path)?).map_err(io::Error::other)?;
+    let footer_rows = u64::try_from(builder.metadata().file_metadata().num_rows()).ok();
+    if footer_rows != Some(part.row_count) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Parquet rows disagree with the manifest",
+        ));
+    }
+    let reader = builder.build().map_err(io::Error::other)?;
+    let initial_cap = usize::try_from(part.row_count).unwrap_or(0).min(65_536);
+    let mut facts = Vec::with_capacity(initial_cap);
     for batch in reader {
         let batch = batch.map_err(io::Error::other)?;
         decode_batch_facts(&batch, &mut facts)?;

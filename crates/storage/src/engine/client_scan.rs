@@ -103,11 +103,18 @@ impl TrafficEngine {
         if from >= to {
             return Ok(stats);
         }
-        // Only this device's hot sessions can supersede cold rows for `device`.
+        // Any hot traffic-bearing session belonging to `device` or potentially
+        // present in the cold archive (including one reattributed away from
+        // `device`) can supersede a cold row for `device`.
         let hot_ids: HashSet<std::sync::Arc<str>> = projection
             .sessions
             .values()
-            .filter(|session| session.fact.device_id == device && session.has_traffic())
+            .filter(|session| {
+                session.has_traffic()
+                    && (session.fact.device_id == device
+                        || session.archived_revision.is_some()
+                        || !session.archive_status_known)
+            })
             .filter_map(|session| session.cursor_id.clone())
             .collect();
         for ((_, id), key) in hot_last_seen_iter(
@@ -242,11 +249,18 @@ impl TrafficEngine {
         if from >= to {
             return Ok((Vec::new(), stats));
         }
-        // Only this device's hot sessions can supersede cold rows for `device`.
+        // Any hot traffic-bearing session belonging to `device` or potentially
+        // present in the cold archive (including one reattributed away from
+        // `device`) can supersede a cold row for `device`.
         let hot_ids: HashSet<std::sync::Arc<str>> = projection
             .sessions
             .values()
-            .filter(|session| session.fact.device_id == device && session.has_traffic())
+            .filter(|session| {
+                session.has_traffic()
+                    && (session.fact.device_id == device
+                        || session.archived_revision.is_some()
+                        || !session.archive_status_known)
+            })
             .filter_map(|session| session.cursor_id.clone())
             .collect();
         let mut entries: BTreeSet<FlowEntry> = BTreeSet::new();

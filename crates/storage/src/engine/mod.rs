@@ -2012,6 +2012,15 @@ impl TrafficEngine {
         Ok(recalled_sessions)
     }
 
+    fn reset_session_archive_status(&mut self) {
+        if let Some(projection) = self.projection.as_mut() {
+            for session in projection.sessions.values_mut() {
+                session.archive_status_known = false;
+                session.archived_revision = None;
+            }
+        }
+    }
+
     fn recover_admission_checkpoint(&mut self) -> io::Result<()> {
         if self.pending_retention_manifest_sync {
             File::open(self.archive.directory())?.sync_all()?;
@@ -2022,6 +2031,7 @@ impl TrafficEngine {
             self.sessions_retained_from_ms =
                 Some(manifest.map_or(0, |manifest| manifest.state.sessions_retained_from_ms));
             self.session_archive = Some(archive);
+            self.reset_session_archive_status();
             self.pending_retention_session_recovery = false;
         }
         let Some(pending) = self.pending_admission_checkpoint.as_ref() else {
