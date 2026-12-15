@@ -1537,3 +1537,40 @@ async fn overview_status_does_not_block_on_traffic_queries_mutex() {
     assert!(status["data"]["gateway_status"].is_string());
     assert!(status["data"]["storage"].is_object());
 }
+
+#[tokio::test]
+async fn traffic_include_points_false_preserves_breakdown_and_precision() {
+    let fixtures = [
+        (batch(1, HOUR, vec![flow(1, HOUR, 100)]), vec![]),
+        (batch(2, DAY, vec![flow(1, DAY, 200)]), vec![]),
+        (batch(3, 2 * DAY, vec![flow(1, 2 * DAY, 400)]), vec![]),
+    ];
+    let (_dir, traffic) = fixture(&fixtures, true);
+    let window = format!("from=0&to={}", 2 * DAY + MINUTE);
+    for group_by in ["category", "application", "client", "none"] {
+        let full = ok(
+            &traffic,
+            &format!("/internal/traffic?group_by={group_by}&{window}"),
+        )
+        .await;
+        let breakdown_only = ok(
+            &traffic,
+            &format!("/internal/traffic?group_by={group_by}&include_points=false&{window}"),
+        )
+        .await;
+        assert!(
+            !full["data"]["points"].as_array().unwrap().is_empty(),
+            "expected points when include_points defaults to true for {group_by}"
+        );
+        assert_eq!(breakdown_only["data"]["points"], json!([]), "{group_by}");
+        assert_eq!(
+            breakdown_only["data"]["breakdown"], full["data"]["breakdown"],
+            "{group_by}"
+        );
+        assert_eq!(
+            breakdown_only["data"]["bucket_ms"], full["data"]["bucket_ms"],
+            "{group_by}"
+        );
+        assert_eq!(breakdown_only["precision"], full["precision"], "{group_by}");
+    }
+}

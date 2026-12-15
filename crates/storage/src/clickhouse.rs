@@ -1166,6 +1166,7 @@ impl ClickHouseStorage {
     /// # Errors
     ///
     /// Returns `StorageError` when either ClickHouse query fails.
+    #[allow(clippy::too_many_arguments)]
     pub fn query_traffic_breakdown(
         &self,
         from_ms: u64,
@@ -1176,6 +1177,7 @@ impl ClickHouseStorage {
         scope: Option<i64>,
         direction: Option<i64>,
         bucket_ms: u64,
+        include_points: bool,
     ) -> StorageResult<Value> {
         let from = to_i64(from_ms);
         let to = to_i64(to_ms);
@@ -1183,29 +1185,33 @@ impl ClickHouseStorage {
         let scope_clause = scope.map_or_else(String::new, |value| format!(" AND scope = {value}"));
         let direction_clause =
             direction.map_or_else(String::new, |value| format!(" AND direction = {value}"));
-        let points_sql = format!(
-            "SELECT intDiv(timestamp, {bucket}) * {bucket} AS bucket_timestamp,
-                    sum(upload_bytes) AS upload_bytes, sum(download_bytes) AS download_bytes,
-                    sum(packets) AS packets, sum(flow_count) AS flow_count
-             FROM traffic_scope_minute
-             WHERE timestamp >= {from} AND timestamp < {to}{scope_clause}{direction_clause}
-             GROUP BY bucket_timestamp ORDER BY bucket_timestamp FORMAT JSON"
-        );
-        let points_result = self.client.query_json(&points_sql)?;
-        let points = points_result["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|row| {
-                json!({
-                    "timestamp": json_i64(&row["bucket_timestamp"]),
-                    "upload_bytes": json_i64(&row["upload_bytes"]),
-                    "download_bytes": json_i64(&row["download_bytes"]),
-                    "packets": json_i64(&row["packets"]),
-                    "flow_count": json_i64(&row["flow_count"]),
+        let points = if include_points {
+            let points_sql = format!(
+                "SELECT intDiv(timestamp, {bucket}) * {bucket} AS bucket_timestamp,
+                        sum(upload_bytes) AS upload_bytes, sum(download_bytes) AS download_bytes,
+                        sum(packets) AS packets, sum(flow_count) AS flow_count
+                 FROM traffic_scope_minute
+                 WHERE timestamp >= {from} AND timestamp < {to}{scope_clause}{direction_clause}
+                 GROUP BY bucket_timestamp ORDER BY bucket_timestamp FORMAT JSON"
+            );
+            let points_result = self.client.query_json(&points_sql)?;
+            points_result["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|row| {
+                    json!({
+                        "timestamp": json_i64(&row["bucket_timestamp"]),
+                        "upload_bytes": json_i64(&row["upload_bytes"]),
+                        "download_bytes": json_i64(&row["download_bytes"]),
+                        "packets": json_i64(&row["packets"]),
+                        "flow_count": json_i64(&row["flow_count"]),
+                    })
                 })
-            })
-            .collect::<Vec<_>>();
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
 
         let (select, from_sql, group_sql, order_sql, paginated) = match group_by {
             "client" => (

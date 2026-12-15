@@ -762,6 +762,7 @@ async fn internal_query_api_validates_pagination_ranges_and_unknown_fields() {
             "/internal/traffic?group_by=unsupported_group",
             "invalid_group_by",
         ),
+        ("/internal/traffic?include_points=notabool", "invalid_query"),
         ("/internal/insights?unexpected=true", "invalid_query"),
         (
             "/internal/insights?from=0&to=2678400000",
