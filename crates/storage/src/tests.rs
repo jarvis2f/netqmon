@@ -1168,11 +1168,11 @@ fn duplicate_device_identity_updates_keep_first_match() {
 fn retention_policy_roundtrip() {
     let mut storage = SqliteStorage::open_control_plane_in_memory().unwrap();
     let default = storage.load_retention_policy().unwrap();
-    assert_eq!(default.flow_sessions_days, 1);
-    assert_eq!(default.dns_days, 7);
-    assert_eq!(default.minute_days, 30);
-    assert_eq!(default.hour_days, 365);
-    assert_eq!(default.day_days, 0);
+    assert_eq!(default.flow_sessions_days, 7);
+    assert_eq!(default.dns_days, 0);
+    assert_eq!(default.minute_days, 1);
+    assert_eq!(default.hour_days, 7);
+    assert_eq!(default.day_days, 30);
 
     let custom = RetentionPolicy {
         flow_sessions_days: 14,
@@ -1196,7 +1196,7 @@ fn retention_policy_roundtrip() {
     storage.save_retention_policy(&updated, NOW + 1000).unwrap();
     let reloaded = storage.load_retention_policy().unwrap();
     assert_eq!(reloaded.flow_sessions_days, 1);
-    assert_eq!(reloaded.dns_days, 7);
+    assert_eq!(reloaded.dns_days, 0);
 }
 
 #[test]

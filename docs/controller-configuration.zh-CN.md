@@ -52,9 +52,9 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 | `NETQMON_CLICKHOUSE_DATABASE` | `default` | ClickHouse 数据库名称。 |
 | `NETQMON_CLICKHOUSE_USER` | `default` | ClickHouse 认证用户名（可选）。 |
 | `NETQMON_CLICKHOUSE_PASSWORD` | *(空)* | ClickHouse 认证密码（可选）。 |
-| `NETQMON_QUERY_TIMEOUT_MS` | `5000` | 流量查询的单请求截止时间。只有能接受更长交互延迟的主机才需要调大。 |
+| `NETQMON_QUERY_TIMEOUT_MS` | `10000` | 流量查询的单请求截止时间。只有能接受更长交互延迟的主机才需要调大。 |
 | `NETQMON_QUERY_HOT_SCAN_ROWS` | `2000000` | 单个请求最多遍历的内存会话条数。繁忙网关每连接一个会话，该值必须高于保留期内的会话总数，否则全量索引端点（`/internal/settings/diagnostics`、`/internal/insights`）会返回 `query_budget_exceeded`。 |
-| `NETQMON_QUERY_SCAN_ROWS` | `4000000` | 单个请求最多扫描的归档行数。 |
+| `NETQMON_QUERY_SCAN_ROWS` | `20000000` | 单个请求最多扫描的归档行数。 |
 | `NETQMON_QUERY_SCAN_BYTES` | `1073741824` | 单次扫描计入的最大字节数。 |
 
 热会话预算：本地后端会把活跃及刚结束的流量会话保留在内存中，上限由 `NETQMON_HOT_SESSION_MAX_BYTES` 控制（默认 64 MiB）。预算耗尽后，遥测写入会返回 `503 CapacityExhausted: hot session budget exceeded`，网关会显示离线，策略也无法对新流量分类。繁忙网关应调高该值（例如 `268435456`，即 256 MiB）并重启 Collector。该预算只约束常驻内存，不改变保留期和 Parquet 归档；可结合 `traffic resident composition` 日志中的 `hot_session_bytes` 调整。
@@ -175,7 +175,7 @@ netqmon-migrate --from /data/netqmon.db --to /data/netqmon-1.2.db
 - 上报会被裁剪到会话保留区间内；`coverage.from` 与 `coverage.truncated` 描述实际扫描到的范围。目标日整体早于保留起点时，扫描以 `empty` 结束，而不是报错。
 - 扫描完成但没有任何可上报项时记为 `empty`：不上传、不重试该窗口。只有达到 `NETQMON_RECOGNITION_SCAN_TIMEOUT_MS` 的扫描预算截断才会重试（最多 3 次，带退避），因为稍后重试仍可能读到同一窗口的数据。
 - 手动上报使用独立的上报 ID 与最近 24 小时窗口，不会推进自动上报的检查点、占用其待上报记录或改变其重试退避，因此手动上报不会抑制当天的自动上报。
-- 默认 `flow_sessions_days=1` 时，自动上报运行前上一个 UTC 日的开头已被保留策略淘汰，因此日常上报必然带部分覆盖截断。需要全天覆盖时，把会话保留策略设为 `flow_sessions_days=2`；这会增加会话归档的磁盘占用。
+- 将 `flow_sessions_days` 设为 `1` 时，自动上报运行前上一个 UTC 日的开头已被保留策略淘汰，因此日常上报必然带部分覆盖截断。需要全天覆盖时，保持 `flow_sessions_days >= 2`（默认值为 `7`）；更长的会话保留期会增加会话归档的磁盘占用。
 
 ### 2.8 流量行为分析（实验性）
 

@@ -727,10 +727,21 @@ export interface RetentionPolicy {
   day_days: number;
 }
 
+export interface StorageUsageBreakdown {
+  sqlite_bytes: number;
+  parquet_bytes: number;
+  traffic_archive_bytes: number;
+  session_archive_bytes: number;
+  contrib_archive_bytes: number;
+  journal_bytes: number;
+  total_bytes: number;
+}
+
 export interface DiagnosticsInfo {
   collector_version: string;
   db_backend: string;
   db_size_bytes: number;
+  storage_usage?: StorageUsageBreakdown | null;
   gateway: {
     id: string;
     name: string;

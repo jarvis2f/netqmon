@@ -346,11 +346,11 @@ pub struct RetentionPolicy {
 impl Default for RetentionPolicy {
     fn default() -> Self {
         Self {
-            flow_sessions_days: 1,
-            dns_days: 7,
-            minute_days: 30,
-            hour_days: 365,
-            day_days: 0,
+            flow_sessions_days: 7,
+            dns_days: 0,
+            minute_days: 1,
+            hour_days: 7,
+            day_days: 30,
         }
     }
 }

@@ -181,7 +181,7 @@ fn first_start_creates_separate_traffic_data_dir() {
     );
     assert!(
         state
-            .run_maintenance_at(true, START_MS + 35 * DAY_MS)
+            .run_maintenance_at(true, START_MS + 2 * DAY_MS)
             .unwrap()
     );
 

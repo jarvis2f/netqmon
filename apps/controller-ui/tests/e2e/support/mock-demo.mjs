@@ -30,10 +30,10 @@ export function createDemoState(gatewayId) {
   return {
     retention: {
       flow_sessions_days: 7,
-      dns_days: 7,
-      minute_days: 7,
-      hour_days: 30,
-      day_days: 365,
+      dns_days: 0,
+      minute_days: 1,
+      hour_days: 7,
+      day_days: 30,
     },
     iconCache: {
       entry_count: 42,
@@ -611,6 +611,15 @@ export function handleDemoInternal({
         collector_version: "1.2.1-demo",
         db_backend: "local",
         db_size_bytes: 18_874_368,
+        storage_usage: {
+          sqlite_bytes: 18_874_368,
+          parquet_bytes: 46_137_344,
+          traffic_archive_bytes: 29_360_128,
+          session_archive_bytes: 12_582_912,
+          contrib_archive_bytes: 4_194_304,
+          journal_bytes: 6_291_456,
+          total_bytes: 71_303_168,
+        },
         gateway: {
           id: gatewayId,
           name: "OpenWrt Demo Gateway",

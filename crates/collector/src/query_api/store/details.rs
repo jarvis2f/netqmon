@@ -2490,7 +2490,7 @@ impl StoreQueries {
                 ));
             }
 
-            let sqlite = if inner.storage.backend_name() == "sqlite" {
+            let (sqlite, sqlite_bytes) = if inner.storage.backend_name() == "sqlite" {
                 let (page_size, free_pages): (i64, i64) = connection
                     .query_row(
                         "SELECT (SELECT page_size FROM pragma_page_size), (SELECT freelist_count FROM pragma_freelist_count)",
@@ -2504,20 +2504,43 @@ impl StoreQueries {
                     .map(|path| {
                         let mut wal_path = std::ffi::OsString::from(path);
                         wal_path.push("-wal");
+                        let mut shm_path = std::ffi::OsString::from(path);
+                        shm_path.push("-shm");
                         (
                             std::fs::metadata(path).ok().map(|m| m.len()),
                             std::fs::metadata(wal_path).ok().map(|m| m.len()),
+                            std::fs::metadata(shm_path).ok().map(|m| m.len()),
                         )
                     });
-                Some(json!({
-                    "page_size_bytes": page_size,
-                    "freelist_pages": free_pages,
-                    "database_file_bytes": file_sizes.and_then(|sizes| sizes.0),
-                    "wal_file_bytes": file_sizes.and_then(|sizes| sizes.1),
-                }))
+                let fallback_sqlite = u64::try_from(db_size).unwrap_or(0);
+                let total_sqlite = file_sizes.map_or(fallback_sqlite, |(db, wal, shm)| {
+                    db.unwrap_or(fallback_sqlite)
+                        .saturating_add(wal.unwrap_or(0))
+                        .saturating_add(shm.unwrap_or(0))
+                });
+                (
+                    Some(json!({
+                        "page_size_bytes": page_size,
+                        "freelist_pages": free_pages,
+                        "database_file_bytes": file_sizes.and_then(|sizes| sizes.0),
+                        "wal_file_bytes": file_sizes.and_then(|sizes| sizes.1),
+                    })),
+                    total_sqlite,
+                )
             } else {
-                None
+                (None, u64::try_from(db_size).unwrap_or(0))
             };
+            let traffic_disk = self.backend.disk_usage()?;
+            let parquet_bytes = traffic_disk.parquet_bytes();
+            let storage_usage = json!({
+                "sqlite_bytes": sqlite_bytes,
+                "parquet_bytes": parquet_bytes,
+                "traffic_archive_bytes": traffic_disk.traffic_archive_bytes,
+                "session_archive_bytes": traffic_disk.session_archive_bytes,
+                "contrib_archive_bytes": traffic_disk.contrib_archive_bytes,
+                "journal_bytes": traffic_disk.journal_bytes,
+                "total_bytes": sqlite_bytes.saturating_add(traffic_disk.total_bytes()),
+            });
 
             let gateway = connection
                 .query_row(
@@ -2542,6 +2565,7 @@ impl StoreQueries {
                 "collector_version": env!("CARGO_PKG_VERSION"),
                 "db_backend": "local",
                 "db_size_bytes": db_size,
+                "storage_usage": storage_usage,
                 "sqlite": sqlite,
                 "gateway": gateway,
                 "active_flows": active_flows,

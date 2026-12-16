@@ -547,7 +547,7 @@ async fn put_retention_http_e2e_1_7_30_expand_30_1_shrink_and_7_no_backfill() {
         let (status, initial) =
             get_internal_json(&int_router, "/internal/settings/retention").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(initial["data"]["flow_sessions_days"], 1);
+        assert_eq!(initial["data"]["flow_sessions_days"], 7);
 
         let put_7 = put_retention_http(&int_router, 7).await;
         assert_eq!(put_7["data"]["flow_sessions_days"], 7);

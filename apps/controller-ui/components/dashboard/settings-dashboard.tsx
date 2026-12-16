@@ -43,6 +43,7 @@ import {
   type SettingsTabId,
 } from "./settings/settings-shared";
 import {
+  RETENTION_PRESETS,
   SettingsStoragePanel,
   type RetentionPreset,
 } from "./settings/settings-storage-panel";
@@ -406,34 +407,10 @@ export function SettingsDashboard({ username }: { username: string }) {
 
   const applyRetentionPreset = (preset: RetentionPreset) => {
     if (!retention) return;
-    if (preset === "standard") {
-      setRetention({
-        ...retention,
-        flow_sessions_days: 30,
-        dns_days: 7,
-        minute_days: 30,
-        hour_days: 90,
-        day_days: 365,
-      });
-    } else if (preset === "compact") {
-      setRetention({
-        ...retention,
-        flow_sessions_days: 7,
-        dns_days: 3,
-        minute_days: 7,
-        hour_days: 30,
-        day_days: 90,
-      });
-    } else if (preset === "extended") {
-      setRetention({
-        ...retention,
-        flow_sessions_days: 90,
-        dns_days: 30,
-        minute_days: 90,
-        hour_days: 365,
-        day_days: 0,
-      });
-    }
+    setRetention({
+      ...retention,
+      ...RETENTION_PRESETS[preset],
+    });
   };
 
   const topologyWarningsCount =
@@ -575,10 +552,16 @@ export function SettingsDashboard({ username }: { username: string }) {
       target: "storage",
       activeMatch: ["storage"],
       label: t("summary.storage"),
-      value: diagnostics ? formatBytes(diagnostics.db_size_bytes) : "—",
-      subtext: diagnostics?.db_backend
-        ? diagnostics.db_backend.toUpperCase()
-        : t("summary.database"),
+      value: diagnostics
+        ? formatBytes(
+            diagnostics.storage_usage?.total_bytes ?? diagnostics.db_size_bytes,
+          )
+        : "—",
+      subtext: diagnostics?.storage_usage
+        ? `SQLite ${formatBytes(diagnostics.storage_usage.sqlite_bytes)} · Parquet ${formatBytes(diagnostics.storage_usage.parquet_bytes)}`
+        : diagnostics?.db_backend
+          ? diagnostics.db_backend.toUpperCase()
+          : t("summary.database"),
       dotColor: diagnostics ? "bg-accent" : "bg-foreground-muted",
       icon: HardDrive,
     },
@@ -822,6 +805,8 @@ export function SettingsDashboard({ username }: { username: string }) {
 
               {activeTab === "storage" && (
                 <SettingsStoragePanel
+                  diagnostics={diagnostics}
+                  diagnosticsLoading={diagnosticsLoading}
                   retention={retention}
                   retentionLoading={retentionLoading}
                   retentionSaving={retentionSaving}
