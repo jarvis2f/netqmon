@@ -880,6 +880,16 @@ fn compaction_preserves_totals_and_advances_generation() {
             .exists()
     }));
     assert!(!backend.compact_archive().unwrap());
+    let usage = backend.disk_usage().unwrap();
+    assert!(usage.traffic_archive_bytes > 0);
+    assert_eq!(
+        usage.parquet_bytes(),
+        usage.traffic_archive_bytes + usage.session_archive_bytes + usage.contrib_archive_bytes
+    );
+    assert_eq!(
+        usage.total_bytes(),
+        usage.parquet_bytes() + usage.journal_bytes
+    );
 }
 
 #[test]

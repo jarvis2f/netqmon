@@ -484,6 +484,28 @@ fn reclaim_dirs(
     })
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrafficDiskUsage {
+    pub traffic_archive_bytes: u64,
+    pub session_archive_bytes: u64,
+    pub contrib_archive_bytes: u64,
+    pub journal_bytes: u64,
+}
+
+impl TrafficDiskUsage {
+    #[must_use]
+    pub const fn parquet_bytes(self) -> u64 {
+        self.traffic_archive_bytes
+            .saturating_add(self.session_archive_bytes)
+            .saturating_add(self.contrib_archive_bytes)
+    }
+
+    #[must_use]
+    pub const fn total_bytes(self) -> u64 {
+        self.parquet_bytes().saturating_add(self.journal_bytes)
+    }
+}
+
 pub struct TrafficEngine {
     ingest: DurabilityPipeline,
     archive: Archive,
@@ -2246,6 +2268,28 @@ impl TrafficEngine {
         Ok(self.projection()?.hot_sessions_bytes())
     }
 
+    /// Measures on-disk bytes across the traffic, session, and contribution
+    /// Parquet archives plus top-level journal and checkpoint files.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if a storage directory cannot be read.
+    pub fn disk_usage(&self) -> io::Result<TrafficDiskUsage> {
+        let traffic_archive_bytes = directory_file_bytes(self.archive.directory())?;
+        let session_archive_bytes = match self.session_archive.as_deref() {
+            Some(archive) => directory_file_bytes(archive.directory())?,
+            None => 0,
+        };
+        let contrib_archive_bytes = directory_file_bytes(self.contrib_archive.directory())?;
+        let journal_bytes = directory_file_bytes(self.ingest.directory())?;
+        Ok(TrafficDiskUsage {
+            traffic_archive_bytes,
+            session_archive_bytes,
+            contrib_archive_bytes,
+            journal_bytes,
+        })
+    }
+
     fn total_cold_and_temp_disk_usage(&self) -> io::Result<(u64, u64)> {
         let mut cold_bytes = 0u64;
         let mut temp_bytes = 0u64;
@@ -2803,6 +2847,37 @@ fn rollup_part_tier(layout: TierLayout, entry: &crate::manifest::PartEntry) -> O
 fn cold_output_estimate(rows: u64, parts: usize) -> u64 {
     rows.saturating_mul(COLD_FIXED_ROW_BYTES)
         .saturating_add((parts as u64).saturating_mul(COLD_PART_OVERHEAD_BYTES))
+}
+
+fn directory_file_bytes(path: &Path) -> io::Result<u64> {
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut total = 0u64;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        total = total.saturating_add(metadata.len());
+    }
+    Ok(total)
 }
 
 fn contribution_disk_usage(path: &Path) -> io::Result<(u64, u64)> {

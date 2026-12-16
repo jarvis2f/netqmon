@@ -170,6 +170,22 @@ export function SettingsDiagnosticsPanel({
                   value={formatBytes(diagnostics.db_size_bytes)}
                   mono
                 />
+                {diagnostics.storage_usage && (
+                  <>
+                    <MetricRow
+                      label={t("diagnostics.parquetSize")}
+                      value={formatBytes(
+                        diagnostics.storage_usage.parquet_bytes,
+                      )}
+                      mono
+                    />
+                    <MetricRow
+                      label={t("diagnostics.totalStorageSize")}
+                      value={formatBytes(diagnostics.storage_usage.total_bytes)}
+                      mono
+                    />
+                  </>
+                )}
                 <MetricRow
                   label={t("diagnostics.activeFlows")}
                   value={diagnostics.active_flows.toLocaleString()}

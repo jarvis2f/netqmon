@@ -20,6 +20,15 @@ test.describe("Settings navigation & focused layout", () => {
     await page.getByRole("tab", { name: "Storage & Cache" }).click();
     await expect(page).toHaveURL(/\/settings\?tab=storage$/);
     await expect(
+      page.getByRole("heading", { name: "Storage Usage" }),
+    ).toBeVisible();
+    await expect(page.locator("#section-storage-usage")).toContainText(
+      "Parquet Archives",
+    );
+    await expect(page.locator("#section-storage-usage")).toContainText(
+      "32.0 MB",
+    );
+    await expect(
       page.getByRole("heading", { name: "Data Retention" }),
     ).toBeVisible();
     await expect(

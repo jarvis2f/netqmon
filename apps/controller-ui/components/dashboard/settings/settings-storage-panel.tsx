@@ -35,13 +35,19 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { SPRING_LAYOUT, SPRING_PRESS } from "@/lib/ease";
 import { formatBytes } from "@/lib/formatters";
-import type { IconCacheStats, RetentionPolicy } from "@/lib/network-types";
+import type {
+  DiagnosticsInfo,
+  IconCacheStats,
+  RetentionPolicy,
+} from "@/lib/network-types";
 import { cn } from "@/lib/utils";
 import { SettingsSectionHeader, StatTile } from "./settings-shared";
 
 export type RetentionPreset = "compact" | "standard" | "extended";
 
 interface SettingsStoragePanelProps {
+  diagnostics: DiagnosticsInfo | null;
+  diagnosticsLoading: boolean;
   retention: RetentionPolicy | null;
   retentionLoading: boolean;
   retentionSaving: boolean;
@@ -58,7 +64,7 @@ interface SettingsStoragePanelProps {
   onClearIconCache: () => Promise<void>;
 }
 
-const RETENTION_PRESETS: Record<
+export const RETENTION_PRESETS: Record<
   RetentionPreset,
   Pick<
     RetentionPolicy,
@@ -66,25 +72,25 @@ const RETENTION_PRESETS: Record<
   >
 > = {
   compact: {
-    flow_sessions_days: 7,
-    dns_days: 3,
-    minute_days: 7,
-    hour_days: 30,
-    day_days: 90,
+    flow_sessions_days: 3,
+    dns_days: 0,
+    minute_days: 1,
+    hour_days: 7,
+    day_days: 30,
   },
   standard: {
-    flow_sessions_days: 30,
-    dns_days: 7,
-    minute_days: 30,
-    hour_days: 90,
-    day_days: 365,
+    flow_sessions_days: 7,
+    dns_days: 0,
+    minute_days: 1,
+    hour_days: 7,
+    day_days: 30,
   },
   extended: {
-    flow_sessions_days: 90,
-    dns_days: 30,
-    minute_days: 90,
-    hour_days: 365,
-    day_days: 0,
+    flow_sessions_days: 14,
+    dns_days: 0,
+    minute_days: 3,
+    hour_days: 30,
+    day_days: 180,
   },
 };
 
@@ -110,6 +116,8 @@ function detectActivePreset(
 }
 
 export function SettingsStoragePanel({
+  diagnostics,
+  diagnosticsLoading,
   retention,
   retentionLoading,
   retentionSaving,
@@ -237,12 +245,105 @@ export function SettingsStoragePanel({
     );
   };
 
+  const storageUsage = diagnostics?.storage_usage ?? null;
+  const totalStorageBytes =
+    storageUsage?.total_bytes ?? diagnostics?.db_size_bytes ?? 0;
+
   return (
     <div className="space-y-6">
       <SettingsSectionHeader
         title={t("tabs.storage")}
         description={t("sections.storageDescription")}
       />
+
+      <Card id="section-storage-usage">
+        <CardHeader className="border-b border-border/50">
+          <div className="flex items-start gap-2.5">
+            <div className="mt-0.5 shrink-0 rounded-md bg-accent-soft p-1.5 text-accent">
+              <HardDrive className="size-4" />
+            </div>
+            <div className="min-w-0">
+              <CardTitle className="text-sm">
+                <h3>{t("storageUsage.title")}</h3>
+              </CardTitle>
+              <CardDescription className="mt-0.5 text-xs leading-relaxed">
+                {t("storageUsage.description")}
+              </CardDescription>
+            </div>
+          </div>
+        </CardHeader>
+
+        <CardContent className="space-y-3">
+          {diagnosticsLoading && !diagnostics ? (
+            <div className="flex h-20 items-center justify-center">
+              <Loader2 className="size-5 animate-spin text-foreground-muted" />
+            </div>
+          ) : storageUsage ? (
+            <>
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                <StatTile
+                  label={t("storageUsage.total")}
+                  value={formatBytes(storageUsage.total_bytes)}
+                />
+                <StatTile
+                  label={t("storageUsage.sqlite")}
+                  value={formatBytes(storageUsage.sqlite_bytes)}
+                  subtext={t("storageUsage.sqliteSubtext")}
+                />
+                <StatTile
+                  label={t("storageUsage.parquet")}
+                  value={formatBytes(storageUsage.parquet_bytes)}
+                  subtext={t("storageUsage.parquetSubtext")}
+                />
+                <StatTile
+                  label={t("storageUsage.journal")}
+                  value={formatBytes(storageUsage.journal_bytes)}
+                  subtext={t("storageUsage.journalSubtext")}
+                />
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 rounded-lg border border-border/60 bg-surface-subtle/30 px-3.5 py-2.5 text-xs sm:grid-cols-3">
+                <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-start sm:gap-0.5">
+                  <span className="text-[11px] text-foreground-muted">
+                    {t("storageUsage.trafficArchive")}
+                  </span>
+                  <span className="font-mono font-medium text-foreground tabular-nums">
+                    {formatBytes(storageUsage.traffic_archive_bytes)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-start sm:gap-0.5">
+                  <span className="text-[11px] text-foreground-muted">
+                    {t("storageUsage.sessionArchive")}
+                  </span>
+                  <span className="font-mono font-medium text-foreground tabular-nums">
+                    {formatBytes(storageUsage.session_archive_bytes)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-start sm:gap-0.5">
+                  <span className="text-[11px] text-foreground-muted">
+                    {t("storageUsage.contribArchive")}
+                  </span>
+                  <span className="font-mono font-medium text-foreground tabular-nums">
+                    {formatBytes(storageUsage.contrib_archive_bytes)}
+                  </span>
+                </div>
+              </div>
+            </>
+          ) : diagnostics ? (
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              <StatTile
+                label={t("diagnostics.dbSize")}
+                value={formatBytes(totalStorageBytes)}
+                subtext={diagnostics.db_backend.toUpperCase()}
+              />
+            </div>
+          ) : (
+            <div className="py-4 text-xs text-foreground-muted">
+              {t("storageUsage.unavailable")}
+            </div>
+          )}
+        </CardContent>
+      </Card>
 
       <Card id="section-retention">
         <CardHeader className="space-y-3 border-b border-border/50">

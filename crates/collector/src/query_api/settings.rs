@@ -314,6 +314,7 @@ pub(crate) async fn diagnostics(State(state): State<CollectorState>) -> Response
             "collector_version": env!("CARGO_PKG_VERSION"),
             "db_backend": inner.storage.backend_name(),
             "db_size_bytes": db_size,
+            "storage_usage": Value::Null,
             "sqlite": Value::Null,
             "gateway": gateway,
             "active_flows": active_flows,

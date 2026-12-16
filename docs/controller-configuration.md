@@ -52,9 +52,9 @@ In a standard deployment (such as via `docker-compose.yml`), the Controller cont
 | `NETQMON_CLICKHOUSE_DATABASE` | `default` | ClickHouse database name. |
 | `NETQMON_CLICKHOUSE_USER` | `default` | ClickHouse authentication username (optional). |
 | `NETQMON_CLICKHOUSE_PASSWORD` | *(empty)* | ClickHouse authentication password (optional). |
-| `NETQMON_QUERY_TIMEOUT_MS` | `5000` | Per-request deadline for traffic queries. Raise it only on hosts that can tolerate longer interactive latency. |
+| `NETQMON_QUERY_TIMEOUT_MS` | `10000` | Per-request deadline for traffic queries. Raise it only on hosts that can tolerate longer interactive latency. |
 | `NETQMON_QUERY_HOT_SCAN_ROWS` | `2000000` | Maximum in-memory session records one request may walk. A busy gateway creates one session per connection, so this must stay above the retained session count or full-index endpoints (`/internal/settings/diagnostics`, `/internal/insights`) answer `query_budget_exceeded`. |
-| `NETQMON_QUERY_SCAN_ROWS` | `4000000` | Maximum archived rows one request may scan. |
+| `NETQMON_QUERY_SCAN_ROWS` | `20000000` | Maximum archived rows one request may scan. |
 | `NETQMON_QUERY_SCAN_BYTES` | `1073741824` | Maximum charged bytes for one scan. |
 
 Hot-session budget: the local backend keeps active and recently ended flow sessions in memory up to `NETQMON_HOT_SESSION_MAX_BYTES` (64 MiB by default). When the budget is exhausted, ingest rejects telemetry with `503 CapacityExhausted: hot session budget exceeded`; the gateway then appears offline and policies cannot classify new flows. Raise the limit for busy gateways (for example `268435456`, 256 MiB) and restart the Collector. The budget bounds resident memory only; retention and the Parquet archive are unchanged. Use the `traffic resident composition` log line (`hot_session_bytes`) to size it.
@@ -178,7 +178,7 @@ Coverage and empty reports:
 - Reports are clipped to the retained session interval. `coverage.from` and `coverage.truncated` describe the portion actually scanned. When the target day predates session retention entirely, the scan finishes as `empty` rather than as an error.
 - A completed scan with no reportable items is recorded as `empty`: nothing is uploaded and the window is not retried. Only a scan that reaches `NETQMON_RECOGNITION_SCAN_TIMEOUT_MS` is retried (up to three times with backoff), because a later attempt can still examine the same window.
 - Manual runs use their own report ID and rolling 24-hour window. They do not advance the automatic checkpoint, consume its pending report or change its retry backoff, so a manual report cannot suppress that day's automatic report.
-- With the default `flow_sessions_days=1`, the start of the previous UTC day is already outside the retention window when the report runs, so routine reports are partially truncated. Set the session retention policy to `flow_sessions_days=2` when full-day coverage is required; this increases archived session disk usage.
+- With `flow_sessions_days=1`, the start of the previous UTC day is already outside the retention window when the report runs, so routine reports are partially truncated. Keep `flow_sessions_days >= 2` (the default is `7`) when full-day coverage is required; longer session retention increases archived session disk usage.
 
 ### 2.8 Traffic Behavior Analysis (Experimental)
 

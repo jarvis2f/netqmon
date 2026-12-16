@@ -719,22 +719,25 @@ fn plan_compaction(layout: TierLayout, entries: &[PartEntry]) -> Vec<CompactChun
         let cap = compaction_span_cap(tier);
         let mut end = index + 1;
         let mut rows = entries[index].row_count;
-        let mut hit_row_cap = false;
+        let mut closed_in_tier = false;
         while end < entries.len() {
-            if layout.archive_tier(&entries[end]) != Some(tier)
-                || entries[end].min_bucket_ms <= entries[end - 1].max_bucket_ms
-            {
+            if layout.archive_tier(&entries[end]) != Some(tier) {
+                break;
+            }
+            if entries[end].min_bucket_ms <= entries[end - 1].max_bucket_ms {
+                closed_in_tier = true;
                 break;
             }
             let next_span = entries[end]
                 .max_bucket_ms
                 .saturating_sub(entries[index].min_bucket_ms);
             if next_span > cap {
+                closed_in_tier = true;
                 break;
             }
             let next_rows = rows.saturating_add(entries[end].row_count);
             if next_rows > MAX_COMPACTED_ROWS_PER_PASS {
-                hit_row_cap = true;
+                closed_in_tier = true;
                 break;
             }
             rows = next_rows;
@@ -743,17 +746,16 @@ fn plan_compaction(layout: TierLayout, entries: &[PartEntry]) -> Vec<CompactChun
         let span = entries[end - 1]
             .max_bucket_ms
             .saturating_sub(entries[index].min_bucket_ms);
-        let mergeable = end - index >= 2 && (span >= cap || rows <= SMALL_RUN_ROWS || hit_row_cap);
+        let mergeable =
+            end - index >= 2 && (span >= cap || rows <= SMALL_RUN_ROWS || closed_in_tier);
         if mergeable {
             chunks.push(CompactChunk {
                 start: index,
                 end,
                 tier,
             });
-            index = end;
-        } else {
-            index = end;
         }
+        index = end;
     }
     chunks
 }
@@ -766,4 +768,114 @@ fn next_generation(snapshot: Option<&Snapshot>) -> io::Result<u64> {
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINUTE_MS: i64 = 60_000;
+    const HOUR_MS: i64 = 3_600_000;
+    const DAY_MS: i64 = 86_400_000;
+
+    fn part(min_bucket_ms: i64, max_bucket_ms: i64, row_count: u64, seq: u64) -> PartEntry {
+        PartEntry {
+            filename: PartEntry::filename(min_bucket_ms, max_bucket_ms, seq),
+            min_bucket_ms,
+            max_bucket_ms,
+            row_count,
+            size_bytes: row_count.saturating_mul(16),
+            sha256: "0".repeat(64),
+            dict_refs: None,
+        }
+    }
+
+    #[test]
+    fn plan_compaction_merges_fragments_trapped_before_span_capped_part() {
+        let now = 31 * DAY_MS;
+        let layout = TierLayout::default()
+            .advance(
+                u64::try_from(now).unwrap(),
+                TrafficRetention {
+                    minute_days: 30,
+                    hour_days: 365,
+                    day_days: 0,
+                },
+            )
+            .unwrap();
+        let base = now - 20 * HOUR_MS;
+        let mut entries = Vec::new();
+        // Big compacted part spanning 4h (already at row cap).
+        entries.push(part(base, base + 4 * HOUR_MS - MINUTE_MS, 131_000, 1));
+        // 120 single-minute fragments spanning 2h (~48k rows > SMALL_RUN_ROWS).
+        let mid_start = base + 4 * HOUR_MS;
+        for offset in 0..120_i64 {
+            let bucket = mid_start + offset * MINUTE_MS;
+            entries.push(part(bucket, bucket, 400, (offset + 2) as u64));
+        }
+        // Another big compacted part spanning 4h10m so next_span > 6h before row cap.
+        let tail_start = mid_start + 120 * MINUTE_MS;
+        entries.push(part(
+            tail_start,
+            tail_start + 4 * HOUR_MS + 10 * MINUTE_MS,
+            130_000,
+            200,
+        ));
+
+        let chunks = plan_compaction(layout, &entries);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].start, 1);
+        assert_eq!(chunks[0].end, 121);
+        assert_eq!(chunks[0].tier, Tier::Minute);
+
+        // Once the middle run is merged into one part, a subsequent pass is a no-op.
+        let merged = vec![
+            entries[0].clone(),
+            part(mid_start, mid_start + 119 * MINUTE_MS, 48_000, 201),
+            entries[121].clone(),
+        ];
+        assert!(plan_compaction(layout, &merged).is_empty());
+    }
+
+    #[test]
+    fn plan_compaction_leaves_open_tail_runs_unmerged_below_cap() {
+        let now = 31 * DAY_MS;
+        let layout = TierLayout::default()
+            .advance(
+                u64::try_from(now).unwrap(),
+                TrafficRetention {
+                    minute_days: 30,
+                    hour_days: 365,
+                    day_days: 0,
+                },
+            )
+            .unwrap();
+        // Open trailing run at the newest edge of the Minute tier (2h span, 20k rows).
+        let minute_base = now - 6 * HOUR_MS;
+        let trailing_minutes = vec![
+            part(minute_base, minute_base + HOUR_MS, 10_000, 1),
+            part(
+                minute_base + HOUR_MS + MINUTE_MS,
+                minute_base + 2 * HOUR_MS,
+                10_000,
+                2,
+            ),
+        ];
+        assert!(plan_compaction(layout, &trailing_minutes).is_empty());
+
+        // Open trailing run at the newest edge of the Hour tier followed by Minute parts
+        // must not rewrite every hour before reaching the 24h span cap or row cap.
+        let hour_base = layout.minute_from() - 4 * HOUR_MS;
+        let tier_boundary = vec![
+            part(hour_base, hour_base + HOUR_MS, 15_000, 1),
+            part(hour_base + 2 * HOUR_MS, hour_base + 3 * HOUR_MS, 15_000, 2),
+            part(
+                layout.minute_from(),
+                layout.minute_from() + MINUTE_MS,
+                500,
+                3,
+            ),
+        ];
+        assert!(plan_compaction(layout, &tier_boundary).is_empty());
+    }
 }
