@@ -1552,6 +1552,102 @@ function handleInternal(request, response, pathname, params, state) {
   }
   if (path === "traffic" && request.method === "GET") {
     const groupBy = params.get("group_by") ?? "none";
+    const includePoints = params.get("include_points") !== "false";
+    const points = includePoints
+      ? realtimeSnapshot(now, scenario).history.map((point) => ({
+          timestamp: point.timestamp,
+          upload_bytes: 500_000,
+          download_bytes: 3_000_000,
+          packets: 1_200,
+          flow_count: 8,
+        }))
+      : [];
+    const breakdown =
+      groupBy === "category"
+        ? [
+            {
+              id: "web",
+              name: "web",
+              mac: null,
+              upload_bytes: 60_000_000,
+              download_bytes: 340_000_000,
+              packets: 210_000,
+              flow_count: 95,
+              last_seen: now - 15_000,
+            },
+            {
+              id: "streaming",
+              name: "streaming",
+              mac: null,
+              upload_bytes: 20_000_000,
+              download_bytes: 230_000_000,
+              packets: 130_000,
+              flow_count: 24,
+              last_seen: now - 20_000,
+            },
+            {
+              id: "ai",
+              name: "ai",
+              mac: null,
+              upload_bytes: 15_000_000,
+              download_bytes: 65_000_000,
+              packets: 42_000,
+              flow_count: 14,
+              last_seen: now - 25_000,
+            },
+            {
+              id: "file_transfer",
+              name: "file_transfer",
+              mac: null,
+              upload_bytes: 10_000_000,
+              download_bytes: 50_000_000,
+              packets: 36_000,
+              flow_count: 11,
+              last_seen: now - 30_000,
+            },
+            {
+              id: "cloud",
+              name: "cloud",
+              mac: null,
+              upload_bytes: 12_000_000,
+              download_bytes: 28_000_000,
+              packets: 22_000,
+              flow_count: 16,
+              last_seen: now - 35_000,
+            },
+            {
+              id: "social",
+              name: "social",
+              mac: null,
+              upload_bytes: 4_000_000,
+              download_bytes: 16_000_000,
+              packets: 11_000,
+              flow_count: 9,
+              last_seen: now - 40_000,
+            },
+            {
+              id: "unknown",
+              name: "unknown",
+              mac: null,
+              upload_bytes: 2_000_000,
+              download_bytes: 8_000_000,
+              packets: 5_000,
+              flow_count: 6,
+              last_seen: now - 45_000,
+            },
+          ]
+        : [
+            {
+              id: "1",
+              name: "Office Laptop",
+              mac: "00:11:22:33:44:55",
+              upload_bytes: 20_000_000,
+              download_bytes: 120_000_000,
+              packets: 45_000,
+              flow_count: 24,
+              last_seen: now - 30_000,
+            },
+          ];
     json(
       response,
       200,
@@ -1560,25 +1656,8 @@ function handleInternal(request, response, pathname, params, state) {
         to: Number(params.get("to") ?? now),
         bucket_ms: 60_000,
         group_by: groupBy,
-        points: realtimeSnapshot(now, scenario).history.map((point) => ({
-          timestamp: point.timestamp,
-          upload_bytes: 500_000,
-          download_bytes: 3_000_000,
-          packets: 1_200,
-          flow_count: 8,
-        })),
-        breakdown: [
-          {
-            id: "1",
-            name: "Office Laptop",
-            mac: "00:11:22:33:44:55",
-            upload_bytes: 20_000_000,
-            download_bytes: 120_000_000,
-            packets: 45_000,
-            flow_count: 24,
-            last_seen: now - 30_000,
-          },
-        ],
+        points,
+        breakdown,
       }),
     );
     return true;

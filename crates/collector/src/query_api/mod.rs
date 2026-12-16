@@ -332,6 +332,10 @@ fn query_window(from: Option<u64>, to: Option<u64>) -> Result<Option<(i64, i64)>
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TrafficQuery {
@@ -342,6 +346,8 @@ struct TrafficQuery {
     offset: Option<u64>,
     scope: Option<String>,
     direction: Option<String>,
+    #[serde(default = "default_true")]
+    include_points: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -810,9 +816,11 @@ async fn traffic(
         page,
         scope,
         direction,
+        query.include_points,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn traffic_breakdown(
     state: &CollectorState,
     from: u64,
@@ -821,11 +829,20 @@ fn traffic_breakdown(
     page: Page,
     scope: Option<i64>,
     direction: Option<i64>,
+    include_points: bool,
 ) -> Response {
     let inner = state.query();
     if let Some(traffic_queries) = &state.traffic_queries {
         return store::serve(traffic_queries, |queries| {
-            queries.traffic(&inner, (from, to), group_by, page, scope, direction)
+            queries.traffic(
+                &inner,
+                (from, to),
+                group_by,
+                page,
+                scope,
+                direction,
+                include_points,
+            )
         });
     }
     if let Some(clickhouse) = inner.storage.clickhouse_storage() {
@@ -841,6 +858,7 @@ fn traffic_breakdown(
                 scope,
                 direction,
                 bucket_ms,
+                include_points,
             )
             .map(|mut data| {
                 if group_by == "application" {

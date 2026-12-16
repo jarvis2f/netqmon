@@ -190,6 +190,7 @@ impl StoreQueries {
         Ok(effective_application_id(application, protocol))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn traffic(
         &self,
         inner: &QueryContext<'_>,
@@ -198,6 +199,7 @@ impl StoreQueries {
         page: Page,
         scope: Option<i64>,
         direction: Option<i64>,
+        include_points: bool,
     ) -> Response {
         let (from, to) = window;
         let result = (|| {
@@ -209,22 +211,32 @@ impl StoreQueries {
                 ..RollupProjection::default()
             };
             let requested = to_i64((to - from).div_ceil(180).max(60_000).div_ceil(60_000) * 60_000);
-            let chart = self.rollup(
-                window,
-                Dimension::Total,
-                RollupProjection {
-                    chart_bucket_ms: Some(requested),
-                    ..filter
-                },
-            )?;
-            let mut points = chart.rows;
-            points.sort_unstable_by_key(|row| row.chart_start_ms);
-            let precision = precision(&chart.pruning, window);
-            let bucket_ms = chart_bucket_ms(requested, &chart.pruning.tiers);
-            let breakdown = if group_by == "none" {
-                vec![total_breakdown(&points, &chart.pruning)?]
+            let (points, chart_pruning) = if include_points {
+                let chart = self.rollup(
+                    window,
+                    Dimension::Total,
+                    RollupProjection {
+                        chart_bucket_ms: Some(requested),
+                        ..filter
+                    },
+                )?;
+                let mut rows = chart.rows;
+                rows.sort_unstable_by_key(|row| row.chart_start_ms);
+                (rows, Some(chart.pruning))
+            } else {
+                (Vec::new(), None)
+            };
+            let (breakdown, breakdown_pruning) = if group_by == "none" {
+                if let Some(pruning) = chart_pruning.as_ref() {
+                    (vec![total_breakdown(&points, pruning)?], None)
+                } else {
+                    let rollup = self.rollup(window, Dimension::Total, filter)?;
+                    let breakdown = vec![total_breakdown(&rollup.rows, &rollup.pruning)?];
+                    (breakdown, Some(rollup.pruning))
+                }
             } else if group_by == "application" {
-                self.application_breakdown(inner, window, filter, page)?
+                let (items, pruning) = self.application_breakdown(inner, window, filter, page)?;
+                (items, Some(pruning))
             } else {
                 let dimension = match group_by {
                     "client" => Dimension::Device,
@@ -240,8 +252,13 @@ impl StoreQueries {
                         groups.push((bytes(&row.traffic), id, item));
                     }
                 }
-                page_items(groups, page).0
+                (page_items(groups, page).0, Some(rollup.pruning))
             };
+            let pruning = chart_pruning
+                .or(breakdown_pruning)
+                .expect("traffic query always executes at least one rollup");
+            let precision = precision(&pruning, window);
+            let bucket_ms = chart_bucket_ms(requested, &pruning.tiers);
             let points: Vec<_> = points
                 .into_iter()
                 .map(|row| {
@@ -269,7 +286,7 @@ impl StoreQueries {
         window: Option<(i64, i64)>,
         filter: RollupProjection,
         page: Page,
-    ) -> Result<Vec<Value>, ApiError> {
+    ) -> Result<(Vec<Value>, QueryPruning), ApiError> {
         let rollup = self.rollup(window, Dimension::ApplicationProtocol, filter)?;
         let mut applications: HashMap<_, RollupRow> = HashMap::new();
         for row in rollup.rows {
@@ -307,7 +324,7 @@ impl StoreQueries {
                 item
             })
             .collect();
-        Ok(items)
+        Ok((items, rollup.pruning))
     }
 
     fn breakdown_row(
