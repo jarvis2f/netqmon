@@ -59,6 +59,8 @@ In a standard deployment (such as via `docker-compose.yml`), the Controller cont
 
 Hot-session budget: the local backend keeps active and recently ended flow sessions in memory up to `NETQMON_HOT_SESSION_MAX_BYTES` (64 MiB by default). When the budget is exhausted, ingest rejects telemetry with `503 CapacityExhausted: hot session budget exceeded`; the gateway then appears offline and policies cannot classify new flows. Raise the limit for busy gateways (for example `268435456`, 256 MiB) and restart the Collector. The budget bounds resident memory only; retention and the Parquet archive are unchanged. Use the `traffic resident composition` log line (`hot_session_bytes`) to size it.
 
+See [Traffic Storage Budgets](storage-budgets.md) for the hot contribution, temporary, and cold disk budgets (`NETQMON_HOT_CONTRIB_MAX_BYTES`, `NETQMON_CONTRIB_TEMP_MAX_BYTES`, `NETQMON_COLD_DISK_MAX_BYTES`), their aliases, what happens when each budget is exhausted, and sizing guidance.
+
 Local traffic queries read the in-memory traffic projection and Parquet columns directly. Archived scans select the parts and row groups that overlap the requested window and read the columns required by the query.
 
 Traffic journal records use per-frame Zstd compression (level 1) by default. The reader also supports uncompressed records, including segments with both formats.
