@@ -59,6 +59,8 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 
 热会话预算：本地后端会把活跃及刚结束的流量会话保留在内存中，上限由 `NETQMON_HOT_SESSION_MAX_BYTES` 控制（默认 64 MiB）。预算耗尽后，遥测写入会返回 `503 CapacityExhausted: hot session budget exceeded`，网关会显示离线，策略也无法对新流量分类。繁忙网关应调高该值（例如 `268435456`，即 256 MiB）并重启 Collector。该预算只约束常驻内存，不改变保留期和 Parquet 归档；可结合 `traffic resident composition` 日志中的 `hot_session_bytes` 调整。
 
+热贡献、临时空间与冷盘预算（`NETQMON_HOT_CONTRIB_MAX_BYTES`、`NETQMON_CONTRIB_TEMP_MAX_BYTES`、`NETQMON_COLD_DISK_MAX_BYTES`）及其别名、耗尽时的行为与取值方法见 [流量存储预算](storage-budgets.zh-CN.md)。
+
 本地流量存储通过 Rust 直接查询内存流量投影和 Parquet 列。归档扫描按请求时间窗口筛选分片和行组，只读取查询所需的列。
 
 流量 journal 记录默认使用 Zstd（level 1）逐帧压缩。读取端兼容未压缩记录，也支持在同一日志段中回放两种格式。
