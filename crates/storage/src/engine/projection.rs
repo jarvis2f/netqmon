@@ -1,5 +1,21 @@
 use super::*;
 
+fn hot_contrib_trim_order(
+    key: &FlowSessionKey,
+) -> (u64, u8, u8, IpAddr, u16, IpAddr, u16, i32, u64) {
+    (
+        key.gateway_id.0,
+        key.ip_version as u8,
+        key.protocol,
+        key.client_ip,
+        key.client_port,
+        key.remote_ip,
+        key.remote_port,
+        key.direction as i32,
+        key.started_at_ms,
+    )
+}
+
 pub(super) struct Projection {
     pub(super) traffic: TrafficProjection,
     pub(super) insights: InsightMinutes,
@@ -714,6 +730,117 @@ impl Projection {
         resident
             .saturating_add(added)
             .saturating_mul(HOT_CONTRIB_BYTES_PER_ENTRY)
+    }
+
+    /// Bound resident contribution detail when the hot contribution budget is
+    /// exceeded before the cooling window allows archiving. Oldest entries are
+    /// removed first, the affected sessions record `dropped_contributions`, and
+    /// the already applied traffic facts and insights remain unchanged. Drops
+    /// to a low watermark so repeated batches do not rescan the whole map.
+    pub(super) fn trim_hot_contributions(&mut self, hot_limit: u64) -> u64 {
+        let max_entries = hot_limit / HOT_CONTRIB_BYTES_PER_ENTRY;
+        if self.hot_contributions_total <= max_entries {
+            return 0;
+        }
+        let before = self.hot_contributions_total;
+        let target = max_entries.saturating_sub(max_entries / 4);
+        let to_drop = before.saturating_sub(target);
+        if to_drop == 0 {
+            return 0;
+        }
+        let mut minute_counts = BTreeMap::<i64, u64>::new();
+        for session in self.sessions.values() {
+            for key in session.contributions.0.keys() {
+                *minute_counts.entry(key.minute_start_ms).or_default() += 1;
+            }
+        }
+        let mut remaining = to_drop;
+        let mut cutoff_minute = None;
+        for (minute, count) in minute_counts {
+            if remaining > count {
+                remaining -= count;
+            } else {
+                cutoff_minute = Some(minute);
+                break;
+            }
+        }
+        let Some(cutoff_minute) = cutoff_minute else {
+            return 0;
+        };
+        let mut dropped = 0u64;
+        for session in self.sessions.values_mut() {
+            let before_len = session.contributions.0.len();
+            if before_len == 0 {
+                continue;
+            }
+            session
+                .contributions
+                .0
+                .retain(|key, _| key.minute_start_ms >= cutoff_minute);
+            let removed = (before_len - session.contributions.0.len()) as u64;
+            if removed > 0 {
+                session.dropped_contributions =
+                    session.dropped_contributions.saturating_add(removed);
+                dropped = dropped.saturating_add(removed);
+            }
+        }
+        if remaining > 0 {
+            let mut candidates: Vec<_> = self
+                .sessions
+                .iter()
+                .filter(|(_, session)| {
+                    session
+                        .contributions
+                        .0
+                        .keys()
+                        .next()
+                        .is_some_and(|key| key.minute_start_ms == cutoff_minute)
+                })
+                .map(|(key, _)| (hot_contrib_trim_order(key), *key))
+                .collect();
+            candidates.sort_unstable_by_key(|(order, _)| *order);
+            for (_, session_key) in candidates {
+                if remaining == 0 {
+                    break;
+                }
+                let Some(session) = self.sessions.get_mut(&session_key) else {
+                    continue;
+                };
+                let before_len = session.contributions.0.len();
+                let mut removed = 0u64;
+                session.contributions.0.retain(|key, _| {
+                    if remaining > 0 && key.minute_start_ms == cutoff_minute {
+                        remaining -= 1;
+                        removed += 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                debug_assert_eq!(removed as usize, before_len - session.contributions.0.len());
+                if removed > 0 {
+                    session.dropped_contributions =
+                        session.dropped_contributions.saturating_add(removed);
+                    dropped = dropped.saturating_add(removed);
+                }
+            }
+        }
+        self.hot_contributions_total = self.hot_contributions_total.saturating_sub(dropped);
+        self.hot_sessions_bytes_total = self
+            .hot_sessions_bytes_total
+            .saturating_sub(dropped.saturating_mul(HOT_CONTRIB_BYTES_PER_ENTRY));
+        if dropped > 0 {
+            tracing::warn!(
+                hot_limit,
+                limit_entries = max_entries,
+                before_entries = before,
+                target_entries = target,
+                dropped_entries = dropped,
+                remaining_entries = self.hot_contributions_total,
+                "hot contribution budget exceeded; dropped oldest contribution detail"
+            );
+        }
+        dropped
     }
 
     pub(super) fn has_coolable_contributions(&self, day_from: i64, cool_before_ms: i64) -> bool {

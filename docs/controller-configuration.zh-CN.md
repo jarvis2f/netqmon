@@ -41,6 +41,10 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 | `NETQMON_COLLECTOR_DATABASE_PATH` | `/data/netqmon.db` | 本地控制面 SQLite 数据库路径。 |
 | `NETQMON_TRAFFIC_DATA_DIR` | `<NETQMON_COLLECTOR_DATABASE_PATH>.traffic` | 独立流量数据目录（存放 `journal-*.log`、`ingest-seal.json`、`ingest-checkpoint.json`、`ingest-batches.log`、`.traffic-writer.lock` 与 `traffic-archive/` 下的 `manifest-*.json`、`part-*.parquet`）。`NETQMON_STORAGE_BACKEND=local` 时由读写与维护路径共用。 |
 | `NETQMON_HOT_SESSION_MAX_BYTES` | `67108864`（64 MiB） | 本地后端热会话的最大常驻字节数。预算耗尽时遥测写入会返回 `503 CapacityExhausted: hot session budget exceeded`，网关及其客户端会显示离线，直到会话归档或调高上限。繁忙网关可提高到 `268435456`（256 MiB）。该值只约束内存占用，不改变保留期。 |
+| `NETQMON_HOT_CONTRIB_MAX_BYTES` | `67108864`（64 MiB） | 热流量贡献（按每条 256 字节估算）的最大常驻字节数。超限时会把最旧的贡献明细淘汰到 75% 低水位，并在受影响会话上记录已丢弃贡献数；流量总量、汇总和采集写入继续正常进行。调大可保留更多近期归因明细，调小可限制小内存主机的占用。 |
+| `NETQMON_COLD_DISK_MAX_BYTES` | `4294967296`（4 GiB） | 冷归档字节上限，超过时遥测写入返回 `503 CapacityExhausted: cold disk contribution budget exceeded`。旧别名为 `NETQMON_COLD_CONTRIB_MAX_BYTES`；两个变量同时设置时取较小值。 |
+| `NETQMON_CONTRIB_TEMP_MAX_BYTES` | `268435456`（256 MiB） | 合并或重写冷归档时的临时空间上限，超过时返回 `503 CapacityExhausted: merge temporary space contribution budget exceeded`。旧别名为 `NETQMON_COMPACT_TEMP_MAX_BYTES`；两个变量同时设置时取较小值。 |
+| `NETQMON_COLD_CONTRIB` | `true` | 是否把超过归因冷却窗的贡献冷却写入冷贡献归档。设为 `false` 后禁用冷贡献，热贡献超限时仅依赖有界明细降级。 |
 | `NETQMON_LICENSE_STATE_PATH` | `/data/license.json` | 持久化许可证身份与安装凭据。必须位于持久化的 `/data` 中，确保替换容器后安装实例 ID 不变。 |
 | `NETQMON_ICON_CACHE_PATH` | `<NETQMON_COLLECTOR_DATABASE_PATH 所在目录>/icon-cache.db`（默认 `/data/icon-cache.db`） | 远程 favicon 磁盘持久化缓存的 SQLite 文件路径（重启不失效；设为 `memory` 或 `:memory:` 可切回纯内存模式）。 |
 | `NETQMON_ICON_CACHE_MAX_BYTES` | `33554432`（32 MiB） | 图标缓存触发 LRU 淘汰前的最大总字节数上限。 |
@@ -58,6 +62,8 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 | `NETQMON_QUERY_SCAN_BYTES` | `1073741824` | 单次扫描计入的最大字节数。 |
 
 热会话预算：本地后端会把活跃及刚结束的流量会话保留在内存中，上限由 `NETQMON_HOT_SESSION_MAX_BYTES` 控制（默认 64 MiB）。预算耗尽后，遥测写入会返回 `503 CapacityExhausted: hot session budget exceeded`，网关会显示离线，策略也无法对新流量分类。繁忙网关应调高该值（例如 `268435456`，即 256 MiB）并重启 Collector。该预算只约束常驻内存，不改变保留期和 Parquet 归档；可结合 `traffic resident composition` 日志中的 `hot_session_bytes` 调整。
+
+热贡献预算：按分钟聚合的归因贡献会在内存中保留到超过一分钟冷却窗并写入归档。`NETQMON_HOT_CONTRIB_MAX_BYTES`（默认 64 MiB，约 26 万条）约束这部分常驻占用。突发流量在贡献可冷却前超过上限时，后端会接受该批数据并把最旧的贡献明细淘汰到 75% 低水位，而不是返回 `503 CapacityExhausted: hot contribution budget exceeded`。流量总量和汇总保持不变；受影响会话会被标记存在已丢弃贡献，行为查询对这些会话报告不完整覆盖。`traffic resident composition` 日志现在同时输出 `hot_contribution_bytes` 与 `hot_contribution_limit`。
 
 本地流量存储通过 Rust 直接查询内存流量投影和 Parquet 列。归档扫描按请求时间窗口筛选分片和行组，只读取查询所需的列。
 

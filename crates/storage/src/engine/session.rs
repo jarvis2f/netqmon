@@ -13,7 +13,7 @@ pub(super) struct Session {
     #[serde(default)]
     pub(super) recent_evidence_at_ms: Option<i64>,
     pub(super) contributions: HotContributionMap,
-    #[serde(skip_deserializing)]
+    #[serde(default)]
     pub(super) dropped_contributions: u64,
     #[serde(skip)]
     pub(super) archived_revision: Option<u64>,

@@ -123,6 +123,7 @@ fn assert_matches_replay(backend: &TrafficEngine) {
         traffic.layout,
         None,
         traffic.contribution_limit,
+        u64::MAX,
     )
     .unwrap();
     let mut expected = replayed

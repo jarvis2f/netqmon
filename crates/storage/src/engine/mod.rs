@@ -109,7 +109,7 @@ const COLD_CONTRIB_BUDGET_ENV: &str = "NETQMON_COLD_CONTRIB_MAX_BYTES";
 const COLD_DISK_BUDGET_ENV: &str = "NETQMON_COLD_DISK_MAX_BYTES";
 const CONTRIB_TEMP_BUDGET_ENV: &str = "NETQMON_CONTRIB_TEMP_MAX_BYTES";
 const COMPACT_TEMP_BUDGET_ENV: &str = "NETQMON_COMPACT_TEMP_MAX_BYTES";
-const DEFAULT_HOT_CONTRIB_BUDGET: u64 = 4 * 1024 * 1024;
+const DEFAULT_HOT_CONTRIB_BUDGET: u64 = 64 * 1024 * 1024;
 const HOT_CONTRIB_BYTES_PER_ENTRY: u64 = 256;
 const DEFAULT_COLD_CONTRIB_BUDGET: u64 = 4 * 1024 * 1024 * 1024;
 const DEFAULT_CONTRIB_TEMP_BUDGET: u64 = 256 * 1024 * 1024;
@@ -662,6 +662,15 @@ impl TrafficEngine {
         ))
     }
 
+    /// Configured resident byte budget for hot traffic contributions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configured budget value is invalid.
+    pub fn hot_contribution_limit(&self) -> io::Result<u64> {
+        Ok(self.budget_limits()?.0)
+    }
+
     /// Hot session composition: count, evidence JSON bytes, attribution string
     /// bytes, and contribution bucket count.
     ///
@@ -790,6 +799,8 @@ impl TrafficEngine {
             return Err(invalid("archive checkpoint is ahead of the journal"));
         }
         let limit = contribution_limit(dir, configured, state.contribution_limit)?;
+        let hot_contrib_limit =
+            configured_budget(HOT_CONTRIB_BUDGET_ENV, DEFAULT_HOT_CONTRIB_BUDGET)?;
         let mut projection = Self::recover_projection(
             &ingest,
             &archive,
@@ -798,7 +809,9 @@ impl TrafficEngine {
             checkpoint,
             state,
             limit,
+            hot_contrib_limit,
         )?;
+        projection.trim_hot_contributions(hot_contrib_limit);
         let pruned = projection.prune_zero_traffic_ghosts();
         if pruned > 0 {
             tracing::info!(pruned, "pruned zero-traffic ghost sessions");
@@ -929,6 +942,7 @@ impl TrafficEngine {
         checkpoint: Option<u64>,
         state: ArchiveState,
         limit: DurableContributionLimit,
+        hot_contrib_limit: u64,
     ) -> io::Result<Projection> {
         let projection = if let Some(generation) = checkpoint {
             if state.through < ingest.base_through() {
@@ -964,6 +978,7 @@ impl TrafficEngine {
                             &mut no_cold_sessions
                         },
                     )?;
+                    projection.trim_hot_contributions(hot_contrib_limit);
                 }
             }
             projection
@@ -971,7 +986,13 @@ impl TrafficEngine {
             if ingest.base_through().is_some() {
                 return Err(invalid("missing projection checkpoint for journal base"));
             }
-            let mut projection = Self::replay(ingest, state.layout, state.through, limit.0)?;
+            let mut projection = Self::replay(
+                ingest,
+                state.layout,
+                state.through,
+                limit.0,
+                hot_contrib_limit,
+            )?;
             if !projection.traffic.dirty_archive.is_empty() {
                 Self::publish_replay(archive, ingest, &mut projection)?;
             }
@@ -1004,6 +1025,7 @@ impl TrafficEngine {
         layout: TierLayout,
         archive_through: Option<u64>,
         contribution_limit: NonZeroUsize,
+        hot_contrib_limit: u64,
     ) -> io::Result<Projection> {
         let mut projection = Projection {
             traffic: TrafficProjection {
@@ -1018,6 +1040,7 @@ impl TrafficEngine {
         while let Some(record) = reader.read_next()? {
             let event = serde_json::from_slice(&record.payload)?;
             projection.apply(ingest, event, record.ts_ms, None, None, &mut baselines)?;
+            projection.trim_hot_contributions(hot_contrib_limit);
             if archive_through == Some(record.seq) {
                 projection.traffic.dirty_archive.clear();
             }
@@ -1443,81 +1466,85 @@ impl TrafficEngine {
                     .has_coolable_contributions(layout.day_from(), cutoff);
             let session_evict = self.hot_session_evict_enabled() && self.session_archive.is_some();
 
-            if contrib_exceeded && !has_coolable {
-                return Err(capacity_exhausted("hot contribution"));
-            }
+            // A contribution-only overage that cannot be cooled is bounded by
+            // the post-commit hot-contribution trim; never reject the batch for
+            // a budget that has a lossy-but-bounded fallback.
+            if session_exceeded || has_coolable {
+                let checkpoint_output =
+                    self.checkpoint_disk_output(layout, has_coolable.then_some(cutoff))?;
+                disk_reservation.reserve(checkpoint_output)?;
+                let hot_evict_keys: HashSet<FlowSessionKey> = if session_exceeded && session_evict {
+                    let archived_candidates =
+                        self.maintain_session_archive(observed_at_ms, cutoff, 0, disk_reservation)?;
+                    let projection = self.projection()?;
+                    let stale_cutoff = i64::try_from(
+                        observed_at_ms.saturating_sub(projection.stale_open_grace_ms),
+                    )
+                    .map_err(invalid)?;
+                    archived_candidates
+                        .into_iter()
+                        .filter(|candidate| {
+                            *candidate != key
+                                && projection.is_hot_evict_eligible(
+                                    *candidate,
+                                    cutoff,
+                                    stale_cutoff,
+                                )
+                        })
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
 
-            let checkpoint_output =
-                self.checkpoint_disk_output(layout, has_coolable.then_some(cutoff))?;
-            disk_reservation.reserve(checkpoint_output)?;
-            let hot_evict_keys: HashSet<FlowSessionKey> = if session_exceeded && session_evict {
-                let archived_candidates =
-                    self.maintain_session_archive(observed_at_ms, cutoff, 0, disk_reservation)?;
-                let projection = self.projection()?;
-                let stale_cutoff =
-                    i64::try_from(observed_at_ms.saturating_sub(projection.stale_open_grace_ms))
-                        .map_err(invalid)?;
-                archived_candidates
-                    .into_iter()
-                    .filter(|candidate| {
-                        *candidate != key
-                            && projection.is_hot_evict_eligible(*candidate, cutoff, stale_cutoff)
-                    })
-                    .collect()
-            } else {
-                HashSet::new()
-            };
-
-            if has_coolable || !hot_evict_keys.is_empty() {
-                self.pending_admission_checkpoint = Some(AdmissionCheckpoint {
-                    previous: self
-                        .archive
-                        .snapshot()?
-                        .and_then(|snapshot| snapshot.checkpoint()),
-                    cutoff,
-                    evicted_sessions: hot_evict_keys.iter().copied().collect(),
-                });
-                let projection = self.projection.as_mut().expect("validated projection");
-                if !hot_evict_keys.is_empty() {
-                    projection.has_archived_sessions = true;
+                if session_exceeded && hot_evict_keys.is_empty() && !has_coolable {
+                    return Err(capacity_exhausted("hot session"));
                 }
-                if let Err(error) = Self::publish_checkpoint_with_excluded_sessions(
-                    &self.archive,
-                    &self.contrib_archive,
-                    &self.ingest,
-                    projection,
-                    layout,
-                    has_coolable.then_some(cutoff),
-                    &hot_evict_keys,
-                ) {
-                    if let Err(recovery_error) = self.recover_admission_checkpoint() {
-                        tracing::warn!(
-                            %recovery_error,
-                            "admission checkpoint recovery will be retried"
-                        );
-                    }
-                    return Err(if error.kind() == ErrorKind::StorageFull {
-                        capacity_exhausted("cold disk")
-                    } else {
-                        error
+
+                if has_coolable || !hot_evict_keys.is_empty() {
+                    self.pending_admission_checkpoint = Some(AdmissionCheckpoint {
+                        previous: self
+                            .archive
+                            .snapshot()?
+                            .and_then(|snapshot| snapshot.checkpoint()),
+                        cutoff,
+                        evicted_sessions: hot_evict_keys.iter().copied().collect(),
                     });
+                    let projection = self.projection.as_mut().expect("validated projection");
+                    if !hot_evict_keys.is_empty() {
+                        projection.has_archived_sessions = true;
+                    }
+                    if let Err(error) = Self::publish_checkpoint_with_excluded_sessions(
+                        &self.archive,
+                        &self.contrib_archive,
+                        &self.ingest,
+                        projection,
+                        layout,
+                        has_coolable.then_some(cutoff),
+                        &hot_evict_keys,
+                    ) {
+                        if let Err(recovery_error) = self.recover_admission_checkpoint() {
+                            tracing::warn!(
+                                %recovery_error,
+                                "admission checkpoint recovery will be retried"
+                            );
+                        }
+                        return Err(if error.kind() == ErrorKind::StorageFull {
+                            capacity_exhausted("cold disk")
+                        } else {
+                            error
+                        });
+                    }
+                    projection.traffic.unload_archive();
+                    for evict_key in &hot_evict_keys {
+                        projection.evict_hot_session_to_cold(*evict_key);
+                    }
+                    self.pending_admission_checkpoint = None;
                 }
-                projection.traffic.unload_archive();
-                for evict_key in &hot_evict_keys {
-                    projection.evict_hot_session_to_cold(*evict_key);
-                }
-                self.pending_admission_checkpoint = None;
-            }
 
-            let projection = self.projection()?;
-            if contrib_exceeded
-                && projection.projected_hot_contribution_bytes(&self.ingest, &HashSet::new())
-                    > hot_limit
-            {
-                return Err(capacity_exhausted("hot contribution"));
-            }
-            if session_exceeded && projected_session_bytes(projection) > hot_session_limit {
-                return Err(capacity_exhausted("hot session"));
+                let projection = self.projection()?;
+                if session_exceeded && projected_session_bytes(projection) > hot_session_limit {
+                    return Err(capacity_exhausted("hot session"));
+                }
             }
         }
 
@@ -2081,87 +2108,83 @@ impl TrafficEngine {
         let layout = projection.traffic.layout;
         let has_coolable =
             cold_enabled && projection.has_coolable_contributions(layout.day_from(), cutoff);
-        if contrib_exceeded && !has_coolable {
-            return Err(capacity_exhausted("hot contribution"));
-        }
-
-        let checkpoint_output =
-            self.checkpoint_disk_output(layout, has_coolable.then_some(cutoff))?;
-        disk_reservation.reserve(checkpoint_output)?;
-        let hot_evict_keys: HashSet<FlowSessionKey> = if session_exceeded && session_evict {
-            let archived_candidates =
-                self.maintain_session_archive(received_at_ms, cutoff, 0, disk_reservation)?;
-            let projection = self.projection()?;
-            let stale_cutoff =
-                i64::try_from(received_at_ms.saturating_sub(projection.stale_open_grace_ms))
-                    .unwrap_or(i64::MAX);
-            archived_candidates
-                .into_iter()
-                .filter(|key| {
-                    !totals.contains_key(key)
-                        && projection.is_hot_evict_eligible(*key, cutoff, stale_cutoff)
-                })
-                .collect()
-        } else {
-            HashSet::new()
-        };
-
-        if !contrib_exceeded && hot_evict_keys.is_empty() && !has_coolable {
-            return Err(capacity_exhausted("hot session"));
-        }
-
-        self.pending_admission_checkpoint = Some(AdmissionCheckpoint {
-            previous: self
-                .archive
-                .snapshot()?
-                .and_then(|snapshot| snapshot.checkpoint()),
-            cutoff,
-            evicted_sessions: hot_evict_keys.iter().copied().collect(),
-        });
-        let projection = self.projection.as_mut().expect("validated projection");
-        if !hot_evict_keys.is_empty() {
-            projection.has_archived_sessions = true;
-        }
-        if let Err(error) = Self::publish_checkpoint_with_excluded_sessions(
-            &self.archive,
-            &self.contrib_archive,
-            &self.ingest,
-            projection,
-            layout,
-            has_coolable.then_some(cutoff),
-            &hot_evict_keys,
-        ) {
-            if let Err(recovery_error) = self.recover_admission_checkpoint() {
-                tracing::warn!(%recovery_error, "admission checkpoint recovery will be retried");
-            }
-            return Err(if error.kind() == ErrorKind::StorageFull {
-                capacity_exhausted("cold disk")
+        // A contribution-only overage that cannot be cooled is bounded by the
+        // post-commit hot-contribution trim; never reject the batch for a budget
+        // that has a lossy-but-bounded fallback.
+        if session_exceeded || has_coolable {
+            let checkpoint_output =
+                self.checkpoint_disk_output(layout, has_coolable.then_some(cutoff))?;
+            disk_reservation.reserve(checkpoint_output)?;
+            let hot_evict_keys: HashSet<FlowSessionKey> = if session_exceeded && session_evict {
+                let archived_candidates =
+                    self.maintain_session_archive(received_at_ms, cutoff, 0, disk_reservation)?;
+                let projection = self.projection()?;
+                let stale_cutoff =
+                    i64::try_from(received_at_ms.saturating_sub(projection.stale_open_grace_ms))
+                        .unwrap_or(i64::MAX);
+                archived_candidates
+                    .into_iter()
+                    .filter(|key| {
+                        !totals.contains_key(key)
+                            && projection.is_hot_evict_eligible(*key, cutoff, stale_cutoff)
+                    })
+                    .collect()
             } else {
-                error
+                HashSet::new()
+            };
+
+            if session_exceeded && hot_evict_keys.is_empty() && !has_coolable {
+                return Err(capacity_exhausted("hot session"));
+            }
+
+            self.pending_admission_checkpoint = Some(AdmissionCheckpoint {
+                previous: self
+                    .archive
+                    .snapshot()?
+                    .and_then(|snapshot| snapshot.checkpoint()),
+                cutoff,
+                evicted_sessions: hot_evict_keys.iter().copied().collect(),
             });
-        }
-        projection.traffic.unload_archive();
-        for key in &hot_evict_keys {
-            projection.evict_hot_session_to_cold(*key);
-        }
-        self.pending_admission_checkpoint = None;
-        let projection = self.projection()?;
-        if contrib_exceeded
-            && projection.projected_hot_contribution_bytes(&self.ingest, &batch_entries) > hot_limit
-        {
-            return Err(capacity_exhausted("hot contribution"));
-        }
-        if session_exceeded
-            && projection.projected_hot_session_bytes(
+            let projection = self.projection.as_mut().expect("validated projection");
+            if !hot_evict_keys.is_empty() {
+                projection.has_archived_sessions = true;
+            }
+            if let Err(error) = Self::publish_checkpoint_with_excluded_sessions(
+                &self.archive,
+                &self.contrib_archive,
                 &self.ingest,
-                gateway_id,
-                flows,
-                sent_at_ms,
-                received_at_ms,
-                &recalled_sessions,
-            )? > hot_session_limit
-        {
-            return Err(capacity_exhausted("hot session"));
+                projection,
+                layout,
+                has_coolable.then_some(cutoff),
+                &hot_evict_keys,
+            ) {
+                if let Err(recovery_error) = self.recover_admission_checkpoint() {
+                    tracing::warn!(%recovery_error, "admission checkpoint recovery will be retried");
+                }
+                return Err(if error.kind() == ErrorKind::StorageFull {
+                    capacity_exhausted("cold disk")
+                } else {
+                    error
+                });
+            }
+            projection.traffic.unload_archive();
+            for key in &hot_evict_keys {
+                projection.evict_hot_session_to_cold(*key);
+            }
+            self.pending_admission_checkpoint = None;
+            let projection = self.projection()?;
+            if session_exceeded
+                && projection.projected_hot_session_bytes(
+                    &self.ingest,
+                    gateway_id,
+                    flows,
+                    sent_at_ms,
+                    received_at_ms,
+                    &recalled_sessions,
+                )? > hot_session_limit
+            {
+                return Err(capacity_exhausted("hot session"));
+            }
         }
         Ok(recalled_sessions)
     }
@@ -2690,7 +2713,7 @@ impl TrafficEngine {
             ts_ms,
             payload,
         };
-        let (_, cold_limit, temp_limit) = self.budget_limits()?;
+        let (hot_limit, cold_limit, temp_limit) = self.budget_limits()?;
         check_filesystem_available(
             fs2::available_space(self.ingest.directory())?,
             journal_write_bytes(record.payload.len()),
@@ -2721,6 +2744,7 @@ impl TrafficEngine {
             commit_contrib,
             &mut SessionBaselines::Prepared(recalled),
         )?;
+        projection.trim_hot_contributions(hot_limit);
         projection.refresh_app_classification(&self.ingest, self.session_archive.as_deref())?;
         drop(archive_read);
         self.projection = Some(projection);

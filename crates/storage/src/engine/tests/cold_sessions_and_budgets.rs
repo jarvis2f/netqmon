@@ -728,7 +728,7 @@ fn bounded_summaries_match_full_scan_across_eviction_reclassify_and_reopen() {
 #[test]
 fn budgets_are_consistent_and_reject_pre_write_across_all_write_entrypoints() {
     assert_eq!(DEFAULT_HOT_SESSION_BUDGET, 64 * 1024 * 1024);
-    assert_eq!(DEFAULT_HOT_CONTRIB_BUDGET, 4 * 1024 * 1024);
+    assert_eq!(DEFAULT_HOT_CONTRIB_BUDGET, 64 * 1024 * 1024);
     assert_eq!(DEFAULT_COLD_CONTRIB_BUDGET, 4 * 1024 * 1024 * 1024);
     assert_eq!(DEFAULT_CONTRIB_TEMP_BUDGET, 256 * 1024 * 1024);
 

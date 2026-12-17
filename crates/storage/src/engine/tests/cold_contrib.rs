@@ -1279,30 +1279,48 @@ fn cold_session_manifest_failure_keeps_hot_queries_available_and_allows_retry() 
 }
 
 #[test]
-fn budget_rejects_batch_before_journal_when_hot_limit_exceeded() {
+fn budget_degrades_hot_contributions_instead_of_rejecting_batch() {
     let (_dir, mut backend) = setup();
     append(&mut backend, 1, BASE, 10);
     let before = backend.ingest.acknowledged_through();
     backend.set_test_budgets(HOT_CONTRIB_BYTES_PER_ENTRY, u64::MAX, u64::MAX);
-    let rejected = batch(2, BASE + 1, 20);
-    let error = backend.append_batch(&rejected, &[], BASE + 1).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
-    assert!(error.to_string().contains("CapacityExhausted"));
-    assert_eq!(backend.ingest.acknowledged_through(), before);
-    backend.set_test_budgets(u64::MAX, u64::MAX, u64::MAX);
+    let next = batch(2, BASE + 1, 20);
     assert_eq!(
-        backend.append_batch(&rejected, &[], BASE + 1).unwrap(),
+        backend.append_batch(&next, &[], BASE + 1).unwrap(),
         PersistDisposition::Accepted
+    );
+    assert!(backend.ingest.acknowledged_through() > before);
+    let projection = backend.projection().unwrap();
+    let hot_entries: usize = projection
+        .sessions
+        .values()
+        .map(|session| session.contributions.0.len())
+        .sum();
+    let dropped: u64 = projection
+        .sessions
+        .values()
+        .map(|session| session.dropped_contributions)
+        .sum();
+    assert_eq!(hot_entries, 1);
+    assert_eq!(dropped, 1);
+    assert_eq!(totals(&backend.query_window(ALL).unwrap())[0], 30);
+    assert_eq!(
+        backend.projection.as_ref().unwrap().hot_contributions_total,
+        1
     );
 }
 
 #[test]
-fn budget_rejects_first_batch_larger_than_default_hot_limit() {
+fn budget_degrades_first_batch_larger_than_hot_limit() {
     let (_dir, mut backend) = setup();
+    let capacity = 4u32;
+    backend.set_test_budgets(
+        u64::from(capacity) * HOT_CONTRIB_BYTES_PER_ENTRY,
+        u64::MAX,
+        u64::MAX,
+    );
     let mut input = batch(1, BASE, 10);
     let flow = input.flows.pop().unwrap();
-    let capacity = (DEFAULT_HOT_CONTRIB_BUDGET / HOT_CONTRIB_BYTES_PER_ENTRY) as u32;
-    assert_eq!(capacity, 16_384);
     input.flows = (0..=capacity)
         .map(|client_port| FlowDelta {
             client_port,
@@ -1310,11 +1328,88 @@ fn budget_rejects_first_batch_larger_than_default_hot_limit() {
         })
         .collect();
 
-    let error = backend.append_batch(&input, &[], BASE).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::StorageFull);
-    assert!(error.to_string().contains("CapacityExhausted"));
-    assert_eq!(backend.ingest.acknowledged_through(), None);
-    assert_eq!(backend.sessions().unwrap().count(), 0);
+    assert_eq!(
+        backend.append_batch(&input, &[], BASE).unwrap(),
+        PersistDisposition::Accepted
+    );
+    let sessions = backend.sessions().unwrap().collect::<Vec<_>>();
+    assert_eq!(sessions.len(), capacity as usize + 1);
+    let hot_entries: usize = backend
+        .projection()
+        .unwrap()
+        .sessions
+        .values()
+        .map(|session| session.contributions.0.len())
+        .sum();
+    assert_eq!(hot_entries, 3, "trims to the 75% low watermark");
+    let dropped: u64 = backend
+        .projection()
+        .unwrap()
+        .sessions
+        .values()
+        .map(|session| session.dropped_contributions)
+        .sum();
+    assert_eq!(dropped, 2);
+    let totals = totals(&backend.query_window(ALL).unwrap());
+    assert_eq!(
+        totals,
+        [
+            10 * u64::from(capacity + 1),
+            5 * u64::from(capacity + 1),
+            2 * u64::from(capacity + 1),
+            u64::from(capacity + 1),
+        ]
+    );
+}
+
+#[test]
+fn degraded_contribution_drop_count_survives_checkpoint_restart() {
+    let (dir, mut backend) = setup();
+    backend.set_test_budgets(2 * HOT_CONTRIB_BYTES_PER_ENTRY, u64::MAX, u64::MAX);
+    append(&mut backend, 1, BASE, 10);
+    append(&mut backend, 2, BASE + 1_000, 20);
+    append(&mut backend, 3, BASE + 2_000, 30);
+    let expected_totals = totals(&backend.query_window(ALL).unwrap());
+    assert_eq!(expected_totals[0], 60);
+    let expected_dropped: u64 = backend
+        .projection()
+        .unwrap()
+        .sessions
+        .values()
+        .map(|session| session.dropped_contributions)
+        .sum();
+    assert_eq!(expected_dropped, 1);
+    let projection = backend.projection.as_mut().unwrap();
+    let layout = projection.traffic.layout;
+    TrafficEngine::publish_checkpoint(
+        &backend.archive,
+        &backend.contrib_archive,
+        &backend.ingest,
+        projection,
+        layout,
+        None,
+    )
+    .unwrap();
+    drop(backend);
+
+    let reopened = TrafficEngine::open(dir.path()).unwrap();
+    assert_eq!(
+        totals(&reopened.query_window(ALL).unwrap()),
+        expected_totals
+    );
+    let projection = reopened.projection().unwrap();
+    let hot_entries: usize = projection
+        .sessions
+        .values()
+        .map(|session| session.contributions.0.len())
+        .sum();
+    let dropped: u64 = projection
+        .sessions
+        .values()
+        .map(|session| session.dropped_contributions)
+        .sum();
+    assert_eq!(hot_entries, 2);
+    assert_eq!(dropped, expected_dropped);
 }
 
 #[test]
@@ -1376,12 +1471,13 @@ fn budget_recounts_batch_entries_that_previously_matched_cooled_keys() {
 
     let mut input = batch(3, BASE, 30);
     input.flows.extend(batch(3, now + 1, 40).flows);
-    let error = backend.append_batch(&input, &[], now + 1).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::StorageFull);
-    assert!(error.to_string().contains("CapacityExhausted"));
-    assert_eq!(backend.ingest.acknowledged_through(), before);
+    assert_eq!(
+        backend.append_batch(&input, &[], now + 1).unwrap(),
+        PersistDisposition::Accepted
+    );
+    assert!(backend.ingest.acknowledged_through() > before);
     assert!(backend.contrib_archive.pin_for_query().unwrap().is_some());
-    assert_eq!(totals(&backend.query_window(ALL).unwrap())[0], 30);
+    assert_eq!(totals(&backend.query_window(ALL).unwrap())[0], 100);
 }
 
 #[test]
@@ -1732,25 +1828,34 @@ fn budget_cooling_checkpoint_failure_allows_append_retry_without_reopening() {
 }
 
 #[test]
-fn cold_contrib_disabled_over_budget_rejects_without_data_loss() {
+fn cold_contrib_disabled_over_budget_degrades_without_total_loss() {
     let (_dir, mut backend) = setup();
     append(&mut backend, 1, BASE, 10);
     backend.set_test_budgets(1, u64::MAX, u64::MAX);
     backend.set_test_cold_contrib_enabled(false);
     let before = backend.ingest.acknowledged_through();
-    let err = backend
-        .append_batch(&batch(2, BASE + 120_000, 20), &[], BASE + 120_000)
-        .unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
-    assert_eq!(backend.ingest.acknowledged_through(), before);
-    let hot_entries: usize = backend
-        .projection()
-        .unwrap()
+    assert_eq!(
+        backend
+            .append_batch(&batch(2, BASE + 120_000, 20), &[], BASE + 120_000)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+    assert!(backend.ingest.acknowledged_through() > before);
+    let projection = backend.projection().unwrap();
+    let hot_entries: usize = projection
         .sessions
         .values()
-        .map(|s| s.contributions.0.len())
+        .map(|session| session.contributions.0.len())
         .sum();
-    assert_eq!(hot_entries, 1);
+    let dropped: u64 = projection
+        .sessions
+        .values()
+        .map(|session| session.dropped_contributions)
+        .sum();
+    assert_eq!(hot_entries, 0);
+    assert_eq!(dropped, 2);
+    assert!(backend.contrib_archive.pin_for_query().unwrap().is_none());
+    assert_eq!(totals(&backend.query_window(ALL).unwrap())[0], 30);
 }
 
 #[test]
