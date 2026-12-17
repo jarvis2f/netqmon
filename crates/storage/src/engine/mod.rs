@@ -575,6 +575,7 @@ pub struct TrafficEngine {
     projection: Option<Projection>,
     pending_admission_checkpoint: Option<AdmissionCheckpoint>,
     contribution_target: u64,
+    explicit_contribution_target: bool,
     next_cooling_probe_ms: u64,
     pending_retention_checkpoint: bool,
     pending_retention_rotate: bool,
@@ -958,6 +959,7 @@ impl TrafficEngine {
             projection: Some(projection),
             pending_admission_checkpoint: None,
             contribution_target,
+            explicit_contribution_target: std::env::var_os(HOT_CONTRIB_BUDGET_ENV).is_some(),
             next_cooling_probe_ms: 0,
             pending_retention_checkpoint: false,
             pending_retention_rotate: false,
@@ -1505,7 +1507,7 @@ impl TrafficEngine {
             projection.projected_hot_contribution_bytes(&self.ingest, &HashSet::new()) > hot_limit;
         let session_exceeded = self.hot_session_budget_active()
             && projected_session_bytes(projection) > hot_session_limit;
-        if session_exceeded || (contrib_exceeded && observed_at_ms >= self.next_cooling_probe_ms) {
+        if session_exceeded || (contrib_exceeded && self.inline_cooling_due(observed_at_ms)) {
             #[cfg(test)]
             let cold_enabled = self
                 .test_cold_contrib_enabled
@@ -2117,30 +2119,32 @@ impl TrafficEngine {
         )?;
         disk_reservation.reserve(batch_output)?;
 
-        let projected_contributions =
-            projection.projected_hot_contribution_bytes(&self.ingest, &batch_entries);
-        let contrib_exceeded = projected_contributions > hot_limit;
-        let projected = if session_budget_active {
-            projection.projected_hot_session_bytes(
+        let projected_sessions = if session_budget_active {
+            let bytes = projection.projected_hot_session_bytes(
                 &self.ingest,
                 gateway_id,
                 flows,
                 sent_at_ms,
                 received_at_ms,
                 &recalled_sessions,
-            )?
+            )?;
+            if bytes <= hot_session_limit && !self.inline_cooling_due(received_at_ms) {
+                return Ok(recalled_sessions);
+            }
+            Some(bytes)
         } else {
-            // With session budgeting disabled, there is no shared headroom.
-            // Retain a finite standalone contribution bound.
-            projected_contributions
+            None
         };
-        let hot_session_limit = if session_budget_active {
-            hot_session_limit
-        } else {
-            hot_limit
-        };
+        let projected_contributions =
+            projection.projected_hot_contribution_bytes(&self.ingest, &batch_entries);
+        let contrib_exceeded = projected_contributions > hot_limit;
+        // Without a session budget, enforce the standalone contribution limit.
+        let (projected, hot_session_limit) = projected_sessions
+            .map_or((projected_contributions, hot_limit), |bytes| {
+                (bytes, hot_session_limit)
+            });
         let session_exceeded = projected > hot_session_limit;
-        if !session_exceeded && (!contrib_exceeded || received_at_ms < self.next_cooling_probe_ms) {
+        if !session_exceeded && !contrib_exceeded {
             return Ok(recalled_sessions);
         }
 
@@ -2359,6 +2363,17 @@ impl TrafficEngine {
             return enabled;
         }
         hot_session_evict_enabled()
+    }
+
+    // Automatic cooling runs on the existing maintenance tick. Only an
+    // operator-specified target requests extra inline cooling during ingest.
+    // A hard session limit always bypasses this gate.
+    fn inline_cooling_due(&self, now_ms: u64) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        let explicit = self.test_budgets.is_some() || self.explicit_contribution_target;
+        #[cfg(not(any(test, feature = "test-support")))]
+        let explicit = self.explicit_contribution_target;
+        explicit && now_ms >= self.next_cooling_probe_ms
     }
 
     fn hot_session_budget_active(&self) -> bool {

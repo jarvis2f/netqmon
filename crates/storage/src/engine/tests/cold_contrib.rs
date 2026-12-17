@@ -2395,3 +2395,33 @@ fn pressure_without_session_budget_or_archive_rejects_before_ack() {
     assert_eq!(engine.ingest.acknowledged_through(), before);
     assert_eq!(totals(&engine.query_window(ALL).unwrap()), [10, 5, 2, 1]);
 }
+
+#[test]
+fn pressure_automatic_target_leaves_routine_cooling_to_maintenance() {
+    let (_dir, mut engine) = setup();
+    engine.contribution_target = HOT_CONTRIB_BYTES_PER_ENTRY;
+    engine.explicit_contribution_target = false;
+    engine.set_test_hot_session_max_bytes(DEFAULT_HOT_SESSION_BUDGET);
+    append(&mut engine, 1, BASE, 10);
+    append(&mut engine, 2, BASE + 120_000, 20);
+    assert!(engine.contrib_archive.pin_for_query().unwrap().is_none());
+    assert_eq!(engine.projection().unwrap().hot_contributions_total, 2);
+    engine.maintain_traffic(BASE + 120_001, POLICY).unwrap();
+    assert!(engine.contrib_archive.pin_for_query().unwrap().is_some());
+    assert_eq!(engine.projection().unwrap().hot_contributions_total, 1);
+    assert_eq!(totals(&engine.query_window(ALL).unwrap()), [30, 15, 4, 2]);
+}
+
+#[test]
+fn pressure_automatic_target_still_spills_at_session_limit() {
+    let (_dir, mut engine) = setup();
+    engine.contribution_target = HOT_CONTRIB_BYTES_PER_ENTRY;
+    engine.explicit_contribution_target = false;
+    append(&mut engine, 1, BASE, 10);
+    let limit = 2 * engine.hot_sessions_bytes().unwrap() - 128;
+    engine.set_test_hot_session_max_bytes(limit);
+    append(&mut engine, 2, BASE + 1, 20);
+    assert!(engine.contrib_archive.pin_for_query().unwrap().is_some());
+    assert!(engine.hot_sessions_bytes().unwrap() <= limit);
+    assert_eq!(totals(&engine.query_window(ALL).unwrap()), [30, 15, 4, 2]);
+}
