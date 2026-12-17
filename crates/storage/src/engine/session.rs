@@ -311,14 +311,38 @@ impl Session {
         )
     }
 
+    pub(super) fn coolable(
+        &self,
+        day_from: i64,
+        cutoff: i64,
+    ) -> impl Iterator<Item = (&ContributionKey, &ContributionValue)> {
+        self.contributions.0.iter().filter(move |(key, value)| {
+            key.minute_start_ms >= day_from && value.total.max_event_at_ms < cutoff
+        })
+    }
+
     pub(super) fn cold_contrib_possible(&self, observed_at_ms: i64) -> bool {
         if !self.has_traffic() {
             return false;
         }
+        self.old_enough_for_cooling(observed_at_ms) || self.hot_coverage() != self.traffic()
+    }
+
+    fn old_enough_for_cooling(&self, observed_at_ms: i64) -> bool {
         let first_minute_ms =
             Tier::Minute.floor(i64::try_from(self.fact.key.started_at_ms).unwrap_or(0));
         let cooling_cutoff_ms = observed_at_ms.saturating_sub(CONTRIBUTION_COOLING_WINDOW_MS);
         first_minute_ms < cooling_cutoff_ms
+    }
+
+    fn hot_coverage(&self) -> [u64; 3] {
+        let mut covered = [0u64; 3];
+        for value in self.contributions.0.values() {
+            covered[0] = covered[0].saturating_add(value.total.upload_bytes);
+            covered[1] = covered[1].saturating_add(value.total.download_bytes);
+            covered[2] = covered[2].saturating_add(value.total.packets);
+        }
+        covered
     }
 
     pub(super) fn cold_contrib_from_ms(&self, day_from: i64) -> i64 {
@@ -420,6 +444,11 @@ impl Session {
         archive: Option<&ArchiveRead<'_>>,
         contrib_archive: Option<&ContribArchive>,
     ) -> io::Result<()> {
+        // Legacy checkpoints may already have lost contribution detail.
+        // Do not move a whole session if its rollups cannot follow.
+        if self.dropped_contributions != 0 {
+            return Ok(());
+        }
         let mut merged_attribution = self.attribution.clone();
         let attribution_changed = if prefer_incoming_on_tie {
             merged_attribution.merge_prefer_incoming(incoming)
@@ -483,21 +512,11 @@ impl Session {
         // hold the session hash, which re-reads the whole cold archive on the
         // per-flow merge path.
         let cold_keys_may_change = attribution_changed || device_changed || scope_changed;
-        // Cooling only moves minutes older than the cooling window, so a
-        // session that started inside it cannot have cold rows yet. New flows
-        // create such sessions constantly, and probing the archive for them
-        // scans every part that covers the session hash.
-        let cold_rows_possible = self.cold_contrib_possible(observed_at_ms);
-
-        // A device change is only safe when every contribution that carries the
-        // session's traffic can move with it. Missing hot/cold rows would leave
-        // rollup bytes on the old device, so keep the existing device instead.
-        let mut covered = [0u64; 3];
-        for value in self.contributions.0.values() {
-            covered[0] = covered[0].saturating_add(value.total.upload_bytes);
-            covered[1] = covered[1].saturating_add(value.total.download_bytes);
-            covered[2] = covered[2].saturating_add(value.total.packets);
-        }
+        // Pressure checkpoints may have archived even the current minute.
+        // Keep the fast path for new sessions fully covered by hot rows.
+        let mut covered = self.hot_coverage();
+        let cold_rows_possible =
+            covered != self.traffic() || self.old_enough_for_cooling(observed_at_ms);
         if cold_rows_possible
             && cold_keys_may_change
             && let Some(contrib_archive) = contrib_archive

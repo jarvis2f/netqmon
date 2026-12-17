@@ -1624,13 +1624,13 @@ impl CollectorState {
                         .store(now, std::sync::atomic::Ordering::Relaxed);
                 }
             }
-            let (memory_stats, hot_contribution_limit) = {
+            let (memory_stats, hot_contribution_target) = {
                 let guard = traffic
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 (
                     guard.backend.memory_stats(),
-                    guard.backend.hot_contribution_limit(),
+                    guard.backend.hot_contribution_target(),
                 )
             };
             match memory_stats {
@@ -1648,7 +1648,7 @@ impl CollectorState {
                     insight_bytes,
                     hot_session_bytes,
                     hot_contribution_bytes,
-                    hot_contribution_limit = hot_contribution_limit.unwrap_or_default(),
+                    hot_contribution_target,
                     cold_session_rows,
                     session_parts,
                     contrib_parts,
