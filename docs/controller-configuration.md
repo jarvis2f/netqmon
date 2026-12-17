@@ -63,9 +63,7 @@ In a standard deployment (such as via `docker-compose.yml`), the Controller cont
 
 Hot-session budget: the local backend keeps active and recently ended flow sessions in memory up to `NETQMON_HOT_SESSION_MAX_BYTES` (64 MiB by default). When the budget is exhausted, ingest rejects telemetry with `503 CapacityExhausted: hot session budget exceeded`; the gateway then appears offline and policies cannot classify new flows. Raise the limit for busy gateways (for example `268435456`, 256 MiB) and restart the Collector. The budget bounds resident memory only; retention and the Parquet archive are unchanged. Use the `traffic resident composition` log line (`hot_session_bytes`) to size it.
 
-At startup the [storage engine](../crates/storage/src/engine/mod.rs) takes the minimum of one eighth of the session budget, one sixty-fourth of the detected host or cgroup memory ceiling, and 64 MiB. If memory detection fails, the memory term defaults to 8 MiB. Compare `hot_contribution_bytes` with `hot_contribution_target` in the `traffic resident composition` log.
-
-Above the target, recent contributions can use spare session capacity during the one-minute cooling window. Probes triggered solely by the target run at most once every 15 seconds. When both limits bind and early archival can make room, the engine saves existing detail before checking the batch again. Late classifications can still update attribution. If session eviction is disabled without an explicit session budget, the contribution target becomes a hard limit. Ingest can still return 503 when it cannot safely persist the data. Detail already discarded in older checkpoints cannot be recovered.
+See [Traffic Storage Budgets](storage-budgets.md) for the hot contribution, temporary, and cold disk budgets (`NETQMON_HOT_CONTRIB_MAX_BYTES`, `NETQMON_CONTRIB_TEMP_MAX_BYTES`, `NETQMON_COLD_DISK_MAX_BYTES`), their aliases, what happens when each budget is exhausted, and sizing guidance.
 
 Local traffic queries read the in-memory traffic projection and Parquet columns directly. Archived scans select the parts and row groups that overlap the requested window and read the columns required by the query.
 

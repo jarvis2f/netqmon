@@ -63,9 +63,7 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 
 热会话预算：本地后端会把活跃及刚结束的流量会话保留在内存中，上限由 `NETQMON_HOT_SESSION_MAX_BYTES` 控制（默认 64 MiB）。预算耗尽后，遥测写入会返回 `503 CapacityExhausted: hot session budget exceeded`，网关会显示离线，策略也无法对新流量分类。繁忙网关应调高该值（例如 `268435456`，即 256 MiB）并重启 Collector。该预算只约束常驻内存，不改变保留期和 Parquet 归档；可结合 `traffic resident composition` 日志中的 `hot_session_bytes` 调整。
 
-[存储引擎](../crates/storage/src/engine/mod.rs)启动时取热会话预算的 1/8、检测到的主机或 cgroup 内存上限的 1/64 和 64 MiB 中的最小值作为归档阈值。无法检测内存时用 8 MiB 代替内存项。可在 `traffic resident composition` 日志中对比 `hot_contribution_bytes` 和 `hot_contribution_target`。
-
-热贡献超过阈值后，只要热会话预算还有空间，最近一分钟的明细就可以暂留内存。仅由贡献阈值触发的归档检查间隔为 15 秒。两个预算同时超限且提前归档能腾出足够空间时，引擎先保存已有明细，再重新检查本批写入。迟到分类仍可更正归属。若关闭热会话驱逐且未显式设置热会话预算，贡献阈值本身成为硬上限。无法安全保存时仍可能返回 503。升级前已被裁剪的明细无法恢复。
+热贡献、临时空间与冷盘预算（`NETQMON_HOT_CONTRIB_MAX_BYTES`、`NETQMON_CONTRIB_TEMP_MAX_BYTES`、`NETQMON_COLD_DISK_MAX_BYTES`）及其别名、耗尽时的行为与取值方法见 [流量存储预算](storage-budgets.zh-CN.md)。
 
 本地流量存储通过 Rust 直接查询内存流量投影和 Parquet 列。归档扫描按请求时间窗口筛选分片和行组，只读取查询所需的列。
 
