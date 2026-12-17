@@ -1180,7 +1180,7 @@ fn new_session_merge_does_not_probe_cold_contributions() {
     assert_eq!(
         engine.contrib_archive.test_lookups(),
         before,
-        "a session that started inside the cooling window cannot hold cold rows"
+        "a new session with no prior traffic needs no archive lookup"
     );
 
     let mut late = batch(2, BASE + 30_000, 10);
@@ -1196,7 +1196,7 @@ fn new_session_merge_does_not_probe_cold_contributions() {
     assert_eq!(
         engine.contrib_archive.test_lookups(),
         before,
-        "recently started sessions still cannot hold cold rows"
+        "hot contributions still cover this recent session"
     );
 }
 
@@ -1279,30 +1279,48 @@ fn cold_session_manifest_failure_keeps_hot_queries_available_and_allows_retry() 
 }
 
 #[test]
-fn budget_rejects_batch_before_journal_when_hot_limit_exceeded() {
+fn budget_keeps_recent_contributions_within_session_headroom() {
     let (_dir, mut backend) = setup();
     append(&mut backend, 1, BASE, 10);
     let before = backend.ingest.acknowledged_through();
     backend.set_test_budgets(HOT_CONTRIB_BYTES_PER_ENTRY, u64::MAX, u64::MAX);
-    let rejected = batch(2, BASE + 1, 20);
-    let error = backend.append_batch(&rejected, &[], BASE + 1).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
-    assert!(error.to_string().contains("CapacityExhausted"));
-    assert_eq!(backend.ingest.acknowledged_through(), before);
-    backend.set_test_budgets(u64::MAX, u64::MAX, u64::MAX);
+    let next = batch(2, BASE + 1, 20);
     assert_eq!(
-        backend.append_batch(&rejected, &[], BASE + 1).unwrap(),
+        backend.append_batch(&next, &[], BASE + 1).unwrap(),
         PersistDisposition::Accepted
+    );
+    assert!(backend.ingest.acknowledged_through() > before);
+    let projection = backend.projection().unwrap();
+    let hot_entries: usize = projection
+        .sessions
+        .values()
+        .map(|session| session.contributions.0.len())
+        .sum();
+    let dropped: u64 = projection
+        .sessions
+        .values()
+        .map(|session| session.dropped_contributions)
+        .sum();
+    assert_eq!(hot_entries, 2);
+    assert_eq!(dropped, 0);
+    assert_eq!(totals(&backend.query_window(ALL).unwrap())[0], 30);
+    assert_eq!(
+        backend.projection.as_ref().unwrap().hot_contributions_total,
+        2
     );
 }
 
 #[test]
-fn budget_rejects_first_batch_larger_than_default_hot_limit() {
+fn budget_accepts_first_batch_above_cooling_target() {
     let (_dir, mut backend) = setup();
+    let capacity = 4u32;
+    backend.set_test_budgets(
+        u64::from(capacity) * HOT_CONTRIB_BYTES_PER_ENTRY,
+        u64::MAX,
+        u64::MAX,
+    );
     let mut input = batch(1, BASE, 10);
     let flow = input.flows.pop().unwrap();
-    let capacity = (DEFAULT_HOT_CONTRIB_BUDGET / HOT_CONTRIB_BYTES_PER_ENTRY) as u32;
-    assert_eq!(capacity, 16_384);
     input.flows = (0..=capacity)
         .map(|client_port| FlowDelta {
             client_port,
@@ -1310,11 +1328,88 @@ fn budget_rejects_first_batch_larger_than_default_hot_limit() {
         })
         .collect();
 
-    let error = backend.append_batch(&input, &[], BASE).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::StorageFull);
-    assert!(error.to_string().contains("CapacityExhausted"));
-    assert_eq!(backend.ingest.acknowledged_through(), None);
-    assert_eq!(backend.sessions().unwrap().count(), 0);
+    assert_eq!(
+        backend.append_batch(&input, &[], BASE).unwrap(),
+        PersistDisposition::Accepted
+    );
+    let sessions = backend.sessions().unwrap().collect::<Vec<_>>();
+    assert_eq!(sessions.len(), capacity as usize + 1);
+    let hot_entries: usize = backend
+        .projection()
+        .unwrap()
+        .sessions
+        .values()
+        .map(|session| session.contributions.0.len())
+        .sum();
+    assert_eq!(hot_entries, 5);
+    let dropped: u64 = backend
+        .projection()
+        .unwrap()
+        .sessions
+        .values()
+        .map(|session| session.dropped_contributions)
+        .sum();
+    assert_eq!(dropped, 0);
+    let totals = totals(&backend.query_window(ALL).unwrap());
+    assert_eq!(
+        totals,
+        [
+            10 * u64::from(capacity + 1),
+            5 * u64::from(capacity + 1),
+            2 * u64::from(capacity + 1),
+            u64::from(capacity + 1),
+        ]
+    );
+}
+
+#[test]
+fn over_target_contributions_survive_checkpoint_restart() {
+    let (dir, mut backend) = setup();
+    backend.set_test_budgets(2 * HOT_CONTRIB_BYTES_PER_ENTRY, u64::MAX, u64::MAX);
+    append(&mut backend, 1, BASE, 10);
+    append(&mut backend, 2, BASE + 1_000, 20);
+    append(&mut backend, 3, BASE + 2_000, 30);
+    let expected_totals = totals(&backend.query_window(ALL).unwrap());
+    assert_eq!(expected_totals[0], 60);
+    let expected_dropped: u64 = backend
+        .projection()
+        .unwrap()
+        .sessions
+        .values()
+        .map(|session| session.dropped_contributions)
+        .sum();
+    assert_eq!(expected_dropped, 0);
+    let projection = backend.projection.as_mut().unwrap();
+    let layout = projection.traffic.layout;
+    TrafficEngine::publish_checkpoint(
+        &backend.archive,
+        &backend.contrib_archive,
+        &backend.ingest,
+        projection,
+        layout,
+        None,
+    )
+    .unwrap();
+    drop(backend);
+
+    let reopened = TrafficEngine::open(dir.path()).unwrap();
+    assert_eq!(
+        totals(&reopened.query_window(ALL).unwrap()),
+        expected_totals
+    );
+    let projection = reopened.projection().unwrap();
+    let hot_entries: usize = projection
+        .sessions
+        .values()
+        .map(|session| session.contributions.0.len())
+        .sum();
+    let dropped: u64 = projection
+        .sessions
+        .values()
+        .map(|session| session.dropped_contributions)
+        .sum();
+    assert_eq!(hot_entries, 3);
+    assert_eq!(dropped, expected_dropped);
 }
 
 #[test]
@@ -1376,12 +1471,13 @@ fn budget_recounts_batch_entries_that_previously_matched_cooled_keys() {
 
     let mut input = batch(3, BASE, 30);
     input.flows.extend(batch(3, now + 1, 40).flows);
-    let error = backend.append_batch(&input, &[], now + 1).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::StorageFull);
-    assert!(error.to_string().contains("CapacityExhausted"));
-    assert_eq!(backend.ingest.acknowledged_through(), before);
+    assert_eq!(
+        backend.append_batch(&input, &[], now + 1).unwrap(),
+        PersistDisposition::Accepted
+    );
+    assert!(backend.ingest.acknowledged_through() > before);
     assert!(backend.contrib_archive.pin_for_query().unwrap().is_some());
-    assert_eq!(totals(&backend.query_window(ALL).unwrap())[0], 30);
+    assert_eq!(totals(&backend.query_window(ALL).unwrap())[0], 100);
 }
 
 #[test]
@@ -1732,25 +1828,34 @@ fn budget_cooling_checkpoint_failure_allows_append_retry_without_reopening() {
 }
 
 #[test]
-fn cold_contrib_disabled_over_budget_rejects_without_data_loss() {
+fn cold_contrib_disabled_preserves_detail_with_session_headroom() {
     let (_dir, mut backend) = setup();
     append(&mut backend, 1, BASE, 10);
     backend.set_test_budgets(1, u64::MAX, u64::MAX);
     backend.set_test_cold_contrib_enabled(false);
     let before = backend.ingest.acknowledged_through();
-    let err = backend
-        .append_batch(&batch(2, BASE + 120_000, 20), &[], BASE + 120_000)
-        .unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
-    assert_eq!(backend.ingest.acknowledged_through(), before);
-    let hot_entries: usize = backend
-        .projection()
-        .unwrap()
+    assert_eq!(
+        backend
+            .append_batch(&batch(2, BASE + 120_000, 20), &[], BASE + 120_000)
+            .unwrap(),
+        PersistDisposition::Accepted
+    );
+    assert!(backend.ingest.acknowledged_through() > before);
+    let projection = backend.projection().unwrap();
+    let hot_entries: usize = projection
         .sessions
         .values()
-        .map(|s| s.contributions.0.len())
+        .map(|session| session.contributions.0.len())
         .sum();
-    assert_eq!(hot_entries, 1);
+    let dropped: u64 = projection
+        .sessions
+        .values()
+        .map(|session| session.dropped_contributions)
+        .sum();
+    assert_eq!(hot_entries, 2);
+    assert_eq!(dropped, 0);
+    assert!(backend.contrib_archive.pin_for_query().unwrap().is_none());
+    assert_eq!(totals(&backend.query_window(ALL).unwrap())[0], 30);
 }
 
 #[test]
@@ -2034,4 +2139,289 @@ fn new_session_reclassify_skips_cold_contrib_archive_in_admission_and_commit() {
             new_hour + HOUR,
         )
         .unwrap();
+}
+
+#[test]
+fn pressure_preserves_late_attribution_and_replay() {
+    for joint in [false, true] {
+        let (dir, mut engine) = setup();
+        engine.set_test_budgets(256, u64::MAX, u64::MAX);
+        append(&mut engine, 1, BASE, 10);
+        if joint {
+            engine.set_test_hot_session_max_bytes(2 * engine.hot_sessions_bytes().unwrap() - 128);
+        }
+        append(&mut engine, 2, BASE + 1, 20);
+        if joint {
+            assert!(
+                engine.hot_sessions_bytes().unwrap() <= engine.hot_session_max_bytes().unwrap()
+            );
+            assert!(engine.contrib_archive.pin_for_query().unwrap().is_some());
+        }
+        let first = batch(1, BASE, 10);
+        engine
+            .reclassify_flow(
+                "gateway",
+                &first.flows[0],
+                &attributed_app("youtube", 0.99, ""),
+                BASE + 2,
+            )
+            .unwrap();
+        let check = |engine: &TrafficEngine| {
+            let facts = engine.query_window(ALL).unwrap();
+            assert_eq!(totals(&facts)[0], 30);
+            let app = engine.ingest.dictionary_id(Application, "youtube").unwrap();
+            assert_eq!(
+                facts
+                    .iter()
+                    .filter(|f| f.application_id.0 == app)
+                    .map(|f| f.upload_bytes)
+                    .sum::<u64>(),
+                10
+            );
+            assert!(
+                engine
+                    .projection()
+                    .unwrap()
+                    .sessions
+                    .values()
+                    .all(|s| s.dropped_contributions == 0)
+            );
+            assert_eq!(engine.sessions().unwrap().count(), 2);
+        };
+        check(&engine);
+        drop(engine);
+        let mut reopened = TrafficEngine::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.append_batch(&first, &[], BASE + 3).unwrap(),
+            PersistDisposition::Duplicate
+        );
+        check(&reopened);
+    }
+}
+
+#[test]
+fn cooling_target_respects_memory_and_session_limits() {
+    const MIB: u64 = 1024 * 1024;
+    assert_eq!(contribution_target(64 * MIB, None), 8 * MIB);
+    assert_eq!(contribution_target(64 * MIB, Some(256 * MIB)), 4 * MIB);
+    assert_eq!(contribution_target(8 * MIB, Some(1024 * MIB)), MIB);
+    assert_eq!(contribution_target(512 * MIB, Some(8192 * MIB)), 64 * MIB);
+}
+
+#[test]
+fn pressure_checkpoint_failure_retries_without_loss() {
+    let (dir, mut engine) = setup();
+    append(&mut engine, 1, BASE, 10);
+    engine.set_test_hot_session_max_bytes(2 * engine.hot_sessions_bytes().unwrap() - 128);
+    engine.set_test_budgets(256, u64::MAX, u64::MAX);
+    let before = engine.ingest.acknowledged_through();
+    let blocker = engine.archive.directory().join("manifest-1.json.tmp");
+    fs::create_dir(&blocker).unwrap();
+    let next = batch(2, BASE + 1, 20);
+    assert_eq!(
+        engine
+            .append_batch(&next, &[], BASE + 1)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::IsADirectory
+    );
+    assert_eq!(engine.ingest.acknowledged_through(), before);
+    assert_eq!(engine.projection().unwrap().hot_contributions_total, 1);
+    assert!(engine.contrib_archive.pin_for_query().unwrap().is_none());
+    fs::remove_dir(blocker).unwrap();
+    append(&mut engine, 2, BASE + 1, 20);
+    drop(engine);
+    let mut reopened = TrafficEngine::open(dir.path()).unwrap();
+    assert_eq!(
+        reopened.append_batch(&next, &[], BASE + 2).unwrap(),
+        PersistDisposition::Duplicate
+    );
+    assert_eq!(totals(&reopened.query_window(ALL).unwrap())[0], 30);
+}
+
+#[test]
+fn pressure_probes_are_throttled_but_hard_limits_are_not() {
+    let (_dir, mut engine) = setup();
+    engine.set_test_budgets(256, u64::MAX, u64::MAX);
+    append(&mut engine, 1, BASE, 10);
+    append(&mut engine, 2, BASE + 1, 20);
+    let probe = engine.next_cooling_probe_ms;
+    assert!(probe > BASE + 2);
+    append(&mut engine, 3, BASE + 2, 30);
+    assert_eq!(engine.next_cooling_probe_ms, probe);
+    engine.set_test_hot_session_max_bytes(1);
+    let before = engine.ingest.acknowledged_through();
+    assert_eq!(
+        engine
+            .append_batch(&batch(4, BASE + 3, 40), &[], BASE + 3)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StorageFull
+    );
+    assert_eq!(engine.ingest.acknowledged_through(), before);
+    assert!(engine.contrib_archive.pin_for_query().unwrap().is_none());
+}
+
+#[test]
+fn pressure_legacy_partial_checkpoint_keeps_original_attribution() {
+    let (dir, mut engine) = setup();
+    let first = batch(1, BASE, 10);
+    engine.append_batch(&first, &[], BASE).unwrap();
+    let original = engine.query_window(ALL).unwrap();
+    // Reproduce the partial session serialized by cfe7776c, with no
+    // matching cold contribution for the missing minute.
+    let projection = engine.projection.as_mut().unwrap();
+    let session = projection.sessions.values_mut().next().unwrap();
+    session.contributions.0.clear();
+    session.dropped_contributions = 1;
+    let layout = projection.traffic.layout;
+    TrafficEngine::publish_checkpoint(
+        &engine.archive,
+        &engine.contrib_archive,
+        &engine.ingest,
+        projection,
+        layout,
+        None,
+    )
+    .unwrap();
+    drop(engine);
+    let mut engine = TrafficEngine::open(dir.path()).unwrap();
+    let ack = engine.ingest.acknowledged_through();
+    engine
+        .reclassify_flow(
+            "gateway",
+            &first.flows[0],
+            &attributed_app("youtube", 0.99, ""),
+            BASE + 2,
+        )
+        .unwrap();
+    assert_eq!(ack, engine.ingest.acknowledged_through());
+    let session = engine
+        .projection()
+        .unwrap()
+        .sessions
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(session.dropped_contributions, 1);
+    assert_eq!(session.fact.application_id, original[0].application_id);
+    assert_eq!(engine.query_window(ALL).unwrap(), original);
+}
+
+#[test]
+fn pressure_same_minute_delta_after_spill_corrects_hot_and_cold_rows() {
+    let (dir, mut engine) = setup();
+    engine.set_test_budgets(256, u64::MAX, u64::MAX);
+    append(&mut engine, 1, BASE, 10);
+    engine.set_test_hot_session_max_bytes(2 * engine.hot_sessions_bytes().unwrap() - 128);
+    append(&mut engine, 2, BASE + 1, 20);
+    assert!(engine.contrib_archive.pin_for_query().unwrap().is_some());
+    engine.set_test_hot_session_max_bytes(DEFAULT_HOT_SESSION_BUDGET);
+    let mut delta = batch(3, BASE + 10, 40);
+    delta.flows[0].first_seen_unix_ms = BASE;
+    engine.append_batch(&delta, &[], BASE + 10).unwrap();
+    engine
+        .reclassify_flow(
+            "gateway",
+            &delta.flows[0],
+            &attributed_app("youtube", 0.99, ""),
+            BASE + 15,
+        )
+        .unwrap();
+    let check = |engine: &TrafficEngine| {
+        let facts = engine.query_window(ALL).unwrap();
+        assert_eq!(totals(&facts), [70, 35, 6, 3]);
+        let app = engine.ingest.dictionary_id(Application, "youtube").unwrap();
+        assert_eq!(
+            facts
+                .iter()
+                .filter(|f| f.application_id.0 == app)
+                .map(|f| f.upload_bytes)
+                .sum::<u64>(),
+            50
+        );
+        assert_insight_total(engine, [70, 35, 6, 3]);
+    };
+    check(&engine);
+    drop(engine);
+    check(&TrafficEngine::open(dir.path()).unwrap());
+}
+
+#[test]
+fn pressure_evidence_growth_spills_before_reclassifying() {
+    let (dir, mut engine) = setup();
+    let first = batch(1, BASE, 10);
+    engine.set_test_budgets(1, u64::MAX, u64::MAX);
+    append(&mut engine, 1, BASE, 10);
+    let limit = engine.hot_sessions_bytes().unwrap();
+    engine.set_test_hot_session_max_bytes(limit);
+    engine
+        .reclassify_flow(
+            "gateway",
+            &first.flows[0],
+            &attributed_app("youtube-premium", 0.99, ""),
+            BASE + 1,
+        )
+        .unwrap();
+    assert!(engine.hot_sessions_bytes().unwrap() <= limit);
+    assert!(engine.contrib_archive.pin_for_query().unwrap().is_some());
+    drop(engine);
+    let engine = TrafficEngine::open(dir.path()).unwrap();
+    let facts = engine.query_window(ALL).unwrap();
+    assert_eq!(totals(&facts), [10, 5, 2, 1]);
+    assert_eq!(
+        engine
+            .ingest
+            .resolve(Application, facts[0].application_id.0),
+        Some("youtube-premium")
+    );
+}
+
+#[test]
+fn pressure_without_session_budget_or_archive_rejects_before_ack() {
+    let (_dir, mut engine) = setup();
+    engine.set_test_hot_session_max_bytes(u64::MAX);
+    engine.set_test_cold_contrib_enabled(false);
+    engine.set_test_budgets(HOT_CONTRIB_BYTES_PER_ENTRY, u64::MAX, u64::MAX);
+    append(&mut engine, 1, BASE, 10);
+    let before = engine.ingest.acknowledged_through();
+    let error = engine
+        .append_batch(&batch(2, BASE + 1, 20), &[], BASE + 1)
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        capacity_exhausted("hot contribution").to_string()
+    );
+    assert_eq!(engine.ingest.acknowledged_through(), before);
+    assert_eq!(totals(&engine.query_window(ALL).unwrap()), [10, 5, 2, 1]);
+}
+
+#[test]
+fn pressure_automatic_target_leaves_routine_cooling_to_maintenance() {
+    let (_dir, mut engine) = setup();
+    engine.contribution_target = HOT_CONTRIB_BYTES_PER_ENTRY;
+    engine.explicit_contribution_target = false;
+    engine.set_test_hot_session_max_bytes(DEFAULT_HOT_SESSION_BUDGET);
+    append(&mut engine, 1, BASE, 10);
+    append(&mut engine, 2, BASE + 120_000, 20);
+    assert!(engine.contrib_archive.pin_for_query().unwrap().is_none());
+    assert_eq!(engine.projection().unwrap().hot_contributions_total, 2);
+    engine.maintain_traffic(BASE + 120_001, POLICY).unwrap();
+    assert!(engine.contrib_archive.pin_for_query().unwrap().is_some());
+    assert_eq!(engine.projection().unwrap().hot_contributions_total, 1);
+    assert_eq!(totals(&engine.query_window(ALL).unwrap()), [30, 15, 4, 2]);
+}
+
+#[test]
+fn pressure_automatic_target_still_spills_at_session_limit() {
+    let (_dir, mut engine) = setup();
+    engine.contribution_target = HOT_CONTRIB_BYTES_PER_ENTRY;
+    engine.explicit_contribution_target = false;
+    append(&mut engine, 1, BASE, 10);
+    let limit = 2 * engine.hot_sessions_bytes().unwrap() - 128;
+    engine.set_test_hot_session_max_bytes(limit);
+    append(&mut engine, 2, BASE + 1, 20);
+    assert!(engine.contrib_archive.pin_for_query().unwrap().is_some());
+    assert!(engine.hot_sessions_bytes().unwrap() <= limit);
+    assert_eq!(totals(&engine.query_window(ALL).unwrap()), [30, 15, 4, 2]);
 }

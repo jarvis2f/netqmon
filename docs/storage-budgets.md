@@ -2,30 +2,36 @@
 
 The local traffic storage backend (`NETQMON_STORAGE_BACKEND=local`) enforces byte budgets on hot in-memory state and cold on-disk archives. This page lists the budget environment variables, what each one limits, what happens when a budget is exhausted, and how to size them for a busy gateway.
 
-When a write would exceed a budget, the Collector rejects the telemetry batch with `503 Service Unavailable` (`capacity_exhausted: telemetry storage capacity exhausted; retry batch`, `Retry-After: 1`) and logs `telemetry rejected due to traffic storage capacity exhaustion` with a `storage_error` field naming the exhausted resource. Until space is freed or the limit is raised, the agent keeps retrying, the gateway can appear offline, and new flows cannot be classified.
+When a write would exceed a hard limit, the Collector rejects the telemetry batch with `503 Service Unavailable` (`capacity_exhausted: telemetry storage capacity exhausted; retry batch`, `Retry-After: 1`) and logs `telemetry rejected due to traffic storage capacity exhaustion` with a `storage_error` field naming the exhausted resource. Until space is freed or the limit is raised, the agent keeps retrying, the gateway can appear offline, and new flows cannot be classified.
 
 ## Budget variables
 
 | Variable | Default | Default (bytes) | Limit |
 | :--- | :--- | :--- | :--- |
 | `NETQMON_HOT_SESSION_MAX_BYTES` | 64 MiB | `67108864` | Resident bytes for hot flow sessions in memory. |
-| `NETQMON_HOT_CONTRIB_MAX_BYTES` | 4 MiB | `4194304` | Hot attribution contributions in memory, estimated at 256 bytes per entry (about 16,384 entries by default). |
+| `NETQMON_HOT_CONTRIB_MAX_BYTES` | Automatic | See below | Cooling target for attribution detail (256 estimated bytes per entry), included in the hot session budget. |
 | `NETQMON_CONTRIB_TEMP_MAX_BYTES` (alias `NETQMON_COMPACT_TEMP_MAX_BYTES`) | 256 MiB | `268435456` | Temporary files (`*.tmp`) plus the projected output of a checkpoint or merge in the archive directories. |
 | `NETQMON_COLD_DISK_MAX_BYTES` (alias `NETQMON_COLD_CONTRIB_MAX_BYTES`) | 4 GiB | `4294967296` | Cold archive files (Parquet parts and manifests) in the archive directories, combined with temporary usage against the same limit. |
+
+At startup the [storage engine](../crates/storage/src/engine/mod.rs) takes the minimum of one eighth of the session budget, one sixty-fourth of the detected host or cgroup memory ceiling, and 64 MiB. If memory detection fails, the memory term defaults to 8 MiB. Compare `hot_contribution_bytes` with `hot_contribution_target` in the `traffic resident composition` log.
+
+Above the target, recent contributions can use spare session capacity during the one-minute cooling window. With automatic sizing, routine cooling runs during maintenance. Setting an explicit target also enables inline cooling probes at most once every 15 seconds while session capacity is available. When both limits bind and early archival can make room, the engine saves existing detail before checking the batch again. Late classifications can still update attribution. If session eviction is disabled without an explicit session budget, the contribution target becomes a hard limit. Ingest can still return 503 when it cannot safely persist the data. Detail already discarded in older checkpoints cannot be recovered.
+
+Early archival uses the existing checkpoint and Parquet formats. Older readers may skip cold contributions for recently started sessions and apply late classification to only part of their traffic. Before downgrading, back up the data, stop incoming writes on the newer version and let the last traffic event age past the cooling window.
 
 Notes:
 
 - Values are plain decimal byte counts. Suffixes such as `64M` or `64MiB` are invalid and fail local traffic engine initialization, preventing the Collector from starting.
 - When both a variable and its alias are set, the lower value wins.
-- Budgets are caps, not reservations. Raising a budget does not allocate memory or disk immediately; it allows usage to grow up to the new cap.
+- Setting a budget does not preallocate resources. The contribution threshold controls when to try archiving.
 - The container environment is fixed when the container is created. After editing the Compose file or environment configuration, recreate the container (`docker compose up -d`) instead of running `docker restart`.
 
 ## Related settings
 
 These switches are not budgets, but they change what happens when a budget is approached:
 
-- `NETQMON_COLD_CONTRIB` (default enabled; only `false` disables it): controls cooling contributions older than the 60-second attribution window into `contrib-archive`. When disabled, hot contributions cannot leave memory, so any overshoot is rejected as `hot contribution`. Setting it to `false` on a data directory that already contains cold contributions prevents the Collector from opening the directory.
-- `NETQMON_HOT_SESSION_EVICT` (default enabled; `false` or `0` disables it): controls archiving idle hot sessions to free hot-session budget. Disabling it makes `hot session` overshoots reject immediately.
+- `NETQMON_COLD_CONTRIB` enables contribution archival by default. Only `false` disables it. With archival disabled, detail remains in memory and writes can fail at the hard limit. A directory with archived contributions requires archival to stay enabled.
+- `NETQMON_HOT_SESSION_EVICT` enables idle session eviction by default. Setting `false` or `0` disables eviction and disables the session budget unless explicitly configured.
 - `NETQMON_COLD_SESSIONS` (default enabled; `false` disables it): controls the cold session archive. Setting it to `false` on a data directory that already contains cold sessions prevents the Collector from opening the directory.
 - `NETQMON_MAX_SESSION_CONTRIBUTIONS` (default `4096`): persisted in `session-contribution-limit.json` under the traffic data directory. If the environment value differs from the stored or archived limit, the engine refuses to open (`configured session contribution limit differs from the durable store limit`). Do not change this as part of budget tuning.
 
@@ -33,7 +39,7 @@ These switches are not budgets, but they change what happens when a budget is ap
 
 | `storage_error` resource | Log signal | Behavior | Variable to raise |
 | :--- | :--- | :--- | :--- |
-| `hot contribution` | Telemetry rejected warning with `capacity exhaustion` | The Collector first tries to cool contributions older than the 60-second attribution window into `contrib-archive`. If nothing is coolable (everything is inside the window, or cooling is disabled), the batch is rejected immediately. When cooling runs, it writes a checkpoint; repeated overshoot can cause repeated checkpoint work. | `NETQMON_HOT_CONTRIB_MAX_BYTES` |
+| `hot contribution` | Capacity exhaustion | With the session budget disabled, the contribution limit applies independently when archival cannot make room. | `NETQMON_HOT_CONTRIB_MAX_BYTES` |
 | `hot session` | Telemetry rejected warning with `capacity exhaustion` | The Collector attempts to archive idle hot sessions when the session archive and eviction are enabled, then re-checks. Otherwise the batch is rejected. | `NETQMON_HOT_SESSION_MAX_BYTES` |
 | `merge temporary space` | `temporary space reservation rejected` with `temp_limit`, `cold`, `temp`, `output`, and `bytes` | Temporary usage plus projected output would exceed the temporary budget. | `NETQMON_CONTRIB_TEMP_MAX_BYTES` |
 | `cold disk` | `cold disk reservation rejected` with `cold_limit`, `cold`, `temp`, `output`, and `bytes` | Cold usage plus temporary usage would exceed the cold archive budget. | `NETQMON_COLD_DISK_MAX_BYTES` |
@@ -43,18 +49,18 @@ These switches are not budgets, but they change what happens when a budget is ap
 
 The Collector periodically writes composition logs that can be used to size budgets:
 
-- `traffic resident composition`: `hot_session_bytes`, `hot_contribution_bytes`, `cold_session_rows`, `session_parts`, `contrib_parts`, `traffic_parts`.
+- `traffic resident composition`: `hot_session_bytes`, `hot_contribution_bytes`, `hot_contribution_target`, `cold_session_rows`, `session_parts`, `contrib_parts`, `traffic_parts`.
 - `traffic hot session composition`: `sessions`, `evidence_bytes`, `attribution_bytes`, `contribution_buckets`.
 - `traffic dictionary composition`: `dictionary_entries`, `dictionary_bytes`, `policy_flows`, `tombstones`.
 - `process resident memory`: `rss`.
 
-`hot_session_bytes` and `hot_contribution_bytes` use the same accounting as the admission checks, so they can be compared directly with the configured budgets. Keep the observed peak below half of the budget to leave room for bursts.
+Compare `hot_session_bytes` with the session limit. Temporary excursions above the contribution target are expected.
 
 Starting points for busy gateways (hundreds of clients):
 
 | Variable | Starting value | Bytes |
 | :--- | :--- | :--- |
-| `NETQMON_HOT_CONTRIB_MAX_BYTES` | 64 MiB (raise to 128 MiB if the peak approaches half) | `67108864` (`134217728`) |
+| `NETQMON_HOT_CONTRIB_MAX_BYTES` | Automatic | Leave unset |
 | `NETQMON_HOT_SESSION_MAX_BYTES` | 256–512 MiB | `268435456`–`536870912` |
 | `NETQMON_CONTRIB_TEMP_MAX_BYTES` | 1 GiB | `1073741824` |
 | `NETQMON_COLD_DISK_MAX_BYTES` | See below | See below |
@@ -68,7 +74,7 @@ Cold disk sizing:
 
 Memory sizing:
 
-- The hot session, hot contribution, and temporary budgets bound resident state, but RSS also includes dictionaries, policy flow indexes, and caches.
+- RSS includes session data, dictionaries, policy flow indexes and caches. The temporary space budget covers disk usage.
 - Check the container memory limit (`docker inspect netqmon-controller --format '{{.HostConfig.Memory}}'` and `docker stats`) and host memory before raising budgets. If the container is memory-limited, raise the limit or shorten retention; otherwise higher budgets can end in an OOM kill.
 - Budgets do not change retention. Cold rows and parts are governed by the retention settings in Settings → Storage (`flow_sessions_days`, `dns_days`, `minute_days`, and related options).
 
@@ -78,7 +84,6 @@ Add the variables to the `environment:` list of the `controller` service. The st
 
 ```yaml
     environment:
-      - NETQMON_HOT_CONTRIB_MAX_BYTES=67108864
       - NETQMON_HOT_SESSION_MAX_BYTES=536870912
       - NETQMON_CONTRIB_TEMP_MAX_BYTES=1073741824
       - NETQMON_COLD_DISK_MAX_BYTES=85899345920
@@ -104,7 +109,7 @@ docker stats --no-stream netqmon-controller
 Expected results:
 
 - No capacity warnings or reservation rejections in the logs.
-- `hot_contribution_bytes` and `hot_session_bytes` peaks stay below half of their budgets.
+- Hot sessions stay within the session budget and cooling releases contribution memory.
 - The gateway is online and telemetry timestamps keep advancing in the UI.
 - CPU and RSS are stable, with RSS below the container memory limit.
 

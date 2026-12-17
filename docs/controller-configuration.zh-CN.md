@@ -41,6 +41,10 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 | `NETQMON_COLLECTOR_DATABASE_PATH` | `/data/netqmon.db` | 本地控制面 SQLite 数据库路径。 |
 | `NETQMON_TRAFFIC_DATA_DIR` | `<NETQMON_COLLECTOR_DATABASE_PATH>.traffic` | 独立流量数据目录（存放 `journal-*.log`、`ingest-seal.json`、`ingest-checkpoint.json`、`ingest-batches.log`、`.traffic-writer.lock` 与 `traffic-archive/` 下的 `manifest-*.json`、`part-*.parquet`）。`NETQMON_STORAGE_BACKEND=local` 时由读写与维护路径共用。 |
 | `NETQMON_HOT_SESSION_MAX_BYTES` | `67108864`（64 MiB） | 本地后端热会话的最大常驻字节数。预算耗尽时遥测写入会返回 `503 CapacityExhausted: hot session budget exceeded`，网关及其客户端会显示离线，直到会话归档或调高上限。繁忙网关可提高到 `268435456`（256 MiB）。该值只约束内存占用，不改变保留期。 |
+| `NETQMON_HOT_CONTRIB_MAX_BYTES` | 自动 | 热贡献归档阈值，按每条 256 字节估算。显式设置会覆盖启动时计算的阈值。热贡献已计入热会话总预算。 |
+| `NETQMON_COLD_DISK_MAX_BYTES` | `4294967296`（4 GiB） | 冷归档字节上限，超过时遥测写入返回 `503 CapacityExhausted: cold disk contribution budget exceeded`。旧别名为 `NETQMON_COLD_CONTRIB_MAX_BYTES`；两个变量同时设置时取较小值。 |
+| `NETQMON_CONTRIB_TEMP_MAX_BYTES` | `268435456`（256 MiB） | 合并或重写冷归档时的临时空间上限，超过时返回 `503 CapacityExhausted: merge temporary space contribution budget exceeded`。旧别名为 `NETQMON_COMPACT_TEMP_MAX_BYTES`；两个变量同时设置时取较小值。 |
+| `NETQMON_COLD_CONTRIB` | `true` | 允许将贡献明细写入冷归档。关闭时保留内存明细，无法释放足够空间时拒绝写入。 |
 | `NETQMON_LICENSE_STATE_PATH` | `/data/license.json` | 持久化许可证身份与安装凭据。必须位于持久化的 `/data` 中，确保替换容器后安装实例 ID 不变。 |
 | `NETQMON_ICON_CACHE_PATH` | `<NETQMON_COLLECTOR_DATABASE_PATH 所在目录>/icon-cache.db`（默认 `/data/icon-cache.db`） | 远程 favicon 磁盘持久化缓存的 SQLite 文件路径（重启不失效；设为 `memory` 或 `:memory:` 可切回纯内存模式）。 |
 | `NETQMON_ICON_CACHE_MAX_BYTES` | `33554432`（32 MiB） | 图标缓存触发 LRU 淘汰前的最大总字节数上限。 |

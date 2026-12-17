@@ -717,11 +717,9 @@ impl Projection {
     }
 
     pub(super) fn has_coolable_contributions(&self, day_from: i64, cool_before_ms: i64) -> bool {
-        self.sessions.values().any(|session| {
-            session.contributions.0.iter().any(|(key, value)| {
-                key.minute_start_ms >= day_from && value.total.max_event_at_ms < cool_before_ms
-            })
-        })
+        self.sessions
+            .values()
+            .any(|session| session.coolable(day_from, cool_before_ms).next().is_some())
     }
 
     pub(super) fn collect_coolable_contributions(
@@ -732,12 +730,13 @@ impl Projection {
     ) -> io::Result<Vec<ColdContribRow>> {
         let mut rows = Vec::new();
         for session in self.sessions.values() {
+            let mut entries = session.coolable(day_from, cool_before_ms).peekable();
+            if entries.peek().is_none() {
+                continue;
+            }
             let session_id = session.session_id(ingest)?;
             let session_key_hash = xxh3_64(session_id.as_bytes());
-            for (key, value) in &session.contributions.0 {
-                if key.minute_start_ms < day_from || value.total.max_event_at_ms >= cool_before_ms {
-                    continue;
-                }
+            for (key, value) in entries {
                 let (tally, tracked) = match value.insight {
                     TrackedInsight::All => (value.total, true),
                     TrackedInsight::None => (value.total, false),
