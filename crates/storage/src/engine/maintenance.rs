@@ -581,14 +581,14 @@ impl TrafficEngine {
     }
 
     fn prune_unpinned_policy_flows(&mut self, projection: &Projection) -> io::Result<()> {
-        let mut referenced_policy_flows = HashSet::new();
+        let mut referenced_policy_flows = ReferencedFlows::default();
         for session in projection.sessions.values() {
             if let Some(policy) = session.fact.policy_flow {
                 referenced_policy_flows.insert(policy.flow_id.0);
             }
         }
         let mut mark = |refs: &ColdDictRefs| {
-            referenced_policy_flows.extend(refs.policy_flow_ids.iter().copied());
+            referenced_policy_flows.mark(&refs.policy_flow_ids);
         };
         self.contrib_archive.visit_dict_refs(&mut mark)?;
         if let Some(archive) = self.session_archive.as_ref() {
@@ -600,7 +600,7 @@ impl TrafficEngine {
             self.session_archive.as_deref(),
             || {
                 self.ingest
-                    .prune_policy_flows(|id| referenced_policy_flows.contains(&id))?;
+                    .prune_policy_flows(|id| referenced_policy_flows.contains(id))?;
                 Ok(())
             },
         )

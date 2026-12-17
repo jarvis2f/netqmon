@@ -1669,17 +1669,23 @@ impl CollectorState {
                 }
                 Err(error) => tracing::warn!(%error, "session memory stats failed"),
             }
+            let (composition, dictionary_estimated_bytes) = {
+                let state = traffic
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (
+                    state.backend.memory_composition(),
+                    state.backend.dictionary_estimated_bytes(),
+                )
+            };
             let (
                 (dictionary_entries, dictionary_bytes, policy_flows, tombstones),
                 (cache_entries, cache_bytes),
-            ) = traffic
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .backend
-                .memory_composition();
+            ) = composition;
             tracing::info!(
                 dictionary_entries,
                 dictionary_bytes,
+                dictionary_estimated_bytes,
                 policy_flows,
                 tombstones,
                 cache_entries,

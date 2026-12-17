@@ -1725,6 +1725,7 @@ version = "1.2.1"
 dependencies = [
  "arrow-array",
  "fs2",
+ "hashbrown 0.17.1",
  "hashlink",
  "libc",
  "netqmon-protocol",

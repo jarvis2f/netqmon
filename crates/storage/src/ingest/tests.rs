@@ -686,3 +686,191 @@ fn failed_tombstone_publication_can_retry_before_reopen() {
     let pipeline = DurabilityPipeline::open(dir.path(), FIRST_SEQ).unwrap();
     assert_eq!(pipeline.resolve(DictionaryKind::PolicyFlow, id), None);
 }
+
+#[test]
+fn packed_flows_survive_sparse_replay_pruning_and_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pipeline = DurabilityPipeline::open(dir.path(), FIRST_SEQ).unwrap();
+    let kind = DictionaryKind::PolicyFlow;
+    let high = MAX_DENSE_DICTIONARY_ID + 1;
+    let refs: Vec<_> = [high, 63, 64, 1, 62, u64::MAX, 2]
+        .into_iter()
+        .map(|id| DictRef {
+            kind,
+            id,
+            value: format!("{id:032x}").into(),
+        })
+        .collect();
+    pipeline
+        .accept_batch(&batch(0), &records(FIRST_SEQ, 1), &refs)
+        .unwrap();
+    assert_eq!(pipeline.dictionary_stats(), (7, 224, 7, 0));
+    assert!(pipeline.dictionary_estimated_bytes() < 4096);
+    assert!(pipeline.dictionary.by_id.is_empty());
+    for mapping in &refs {
+        assert_eq!(
+            pipeline.resolve(kind, mapping.id),
+            Some(mapping.value.as_ref())
+        );
+        assert_eq!(
+            pipeline.dictionary_id(kind, &mapping.value),
+            Some(mapping.id)
+        );
+    }
+    assert!(
+        pipeline
+            .dictionary
+            .stage(&[DictRef {
+                kind,
+                id: 1,
+                value: "other".into()
+            }])
+            .is_err()
+    );
+    assert!(
+        pipeline
+            .dictionary
+            .stage(&[DictRef {
+                kind,
+                id: 7,
+                value: refs[0].value.clone()
+            }])
+            .is_err()
+    );
+    pipeline
+        .prune_policy_flows(|id| id != 62 && id != high)
+        .unwrap();
+    assert_eq!(pipeline.dictionary_stats(), (5, 160, 5, 2));
+    drop(pipeline);
+    let mut pipeline = DurabilityPipeline::open(dir.path(), FIRST_SEQ).unwrap();
+    assert_eq!(pipeline.dictionary_stats(), (5, 160, 5, 2));
+    pipeline
+        .rotate(pipeline.acknowledged_through(), |_, id| id != 2)
+        .unwrap();
+    drop(pipeline);
+    let pipeline = DurabilityPipeline::open(dir.path(), FIRST_SEQ).unwrap();
+    assert_eq!(pipeline.dictionary_stats(), (4, 128, 4, 0));
+    for entry in refs {
+        let kept = ![2, 62, high].contains(&entry.id);
+        assert_eq!(
+            pipeline.dictionary_id(kind, &entry.value),
+            kept.then_some(entry.id)
+        );
+        assert_eq!(
+            pipeline.resolve(kind, entry.id),
+            kept.then_some(entry.value.as_ref())
+        );
+    }
+    assert!(pipeline.prepare_refs([(kind, "new".to_owned())]).is_err());
+}
+
+#[test]
+fn packed_flow_pages_release_memory_and_keep_reverse_lookups() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pipeline = DurabilityPipeline::open(dir.path(), FIRST_SEQ).unwrap();
+    let kind = DictionaryKind::PolicyFlow;
+    let refs: Vec<_> = (1..=16384)
+        .rev()
+        .map(|id| DictRef {
+            kind,
+            id,
+            value: format!("{id:032x}").into(),
+        })
+        .collect();
+    pipeline.dictionary.insert_refs(&refs).unwrap();
+    pipeline.dictionary.insert_refs(&refs).unwrap();
+    assert_eq!(pipeline.dictionary_stats(), (16384, 16384 * 32, 16384, 0));
+    let bytes = pipeline.dictionary_estimated_bytes();
+    assert!(bytes < 64 * 16384);
+    for entry in &refs {
+        if entry.id % 64 != 0 {
+            pipeline.dictionary.remove(kind, entry.id);
+        }
+    }
+    pipeline.dictionary.flows.compact();
+    assert!(pipeline.dictionary_estimated_bytes() < bytes / 4);
+    for entry in &refs {
+        assert_eq!(
+            pipeline.dictionary_id(kind, &entry.value),
+            (entry.id % 64 == 0).then_some(entry.id)
+        );
+    }
+}
+
+#[test]
+#[ignore = "manual Linux PolicyFlow memory and rotation benchmark"]
+fn policy_flow_memory_probe() {
+    let count: u64 = std::env::var("NQM_PROBE_ROWS").unwrap().parse().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut pipeline = DurabilityPipeline::open(dir.path(), FIRST_SEQ).unwrap();
+    pipeline
+        .accept_batch(&batch(0), &records(FIRST_SEQ, 1), &[])
+        .unwrap();
+    let kind = DictionaryKind::PolicyFlow;
+    let start = std::time::Instant::now();
+    for first in (1..=count).step_by(512) {
+        let refs: Vec<_> = (first..=count.min(first + 511))
+            .map(|id| DictRef {
+                kind,
+                id,
+                value: format!("{id:032x}").into(),
+            })
+            .collect();
+        pipeline.dictionary.insert_refs(&refs).unwrap();
+    }
+    let insert = start.elapsed();
+    let start = std::time::Instant::now();
+    for id in (1..=count).step_by(7) {
+        let value = pipeline.resolve(kind, id).unwrap();
+        assert_eq!(pipeline.dictionary_id(kind, value), Some(id));
+    }
+    let lookup = start.elapsed();
+    let start = std::time::Instant::now();
+    assert_eq!(pipeline.dictionary_stats().2 as u64, count);
+    let stats = start.elapsed();
+    let start = std::time::Instant::now();
+    pipeline
+        .rotate(pipeline.acknowledged_through(), |_, _| true)
+        .unwrap();
+    eprintln!(
+        "rows={count} insert={insert:?} lookup={lookup:?} stats={stats:?} rotate={:?}",
+        start.elapsed()
+    );
+    for line in std::fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .filter(|s| s.starts_with("VmRSS") || s.starts_with("VmHWM"))
+    {
+        eprintln!("{line}");
+    }
+}
+
+#[test]
+fn failed_streamed_rotation_keeps_both_dictionary_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pipeline = DurabilityPipeline::open(dir.path(), FIRST_SEQ).unwrap();
+    let kind = DictionaryKind::PolicyFlow;
+    let value = "0123456789abcdef0123456789abcdef";
+    let refs = pipeline
+        .prepare_refs([(kind, value.to_owned()), (kind, "legacy".to_owned())])
+        .unwrap();
+    pipeline
+        .accept_batch(&batch(0), &records(FIRST_SEQ, 1), &refs)
+        .unwrap();
+    let through = pipeline.acknowledged_through();
+    let path = dir
+        .path()
+        .join(format!("ingest-base-{}.json", through.unwrap() + 1));
+    fs::create_dir(&path).unwrap();
+    assert!(pipeline.rotate(through, |_, _| false).is_err());
+    assert_eq!(pipeline.dictionary_stats(), (2, 38, 2, 0));
+    assert_eq!(pipeline.resolve(kind, 1), Some(value));
+    assert_eq!(pipeline.dictionary_id(kind, "legacy"), Some(2));
+    fs::remove_dir(path).unwrap();
+    pipeline.rotate(through, |_, _| false).unwrap();
+    assert_eq!(pipeline.dictionary_stats(), (0, 0, 0, 0));
+    assert_eq!(
+        pipeline.prepare_refs([(kind, value.to_owned())]).unwrap()[0].id,
+        3
+    );
+}
