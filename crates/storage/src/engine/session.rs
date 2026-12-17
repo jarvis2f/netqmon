@@ -506,8 +506,7 @@ impl Session {
         let mut loaded_cold = None;
         let mut updated_insights = None;
 
-        // Cold rows only carry a session's older minutes, so they can only
-        // need rewriting when a contribution key component changes. Loading
+        // Cold rows only need rewriting when a key component changes. Loading
         // them for an unchanged merge opens every contribution part that could
         // hold the session hash, which re-reads the whole cold archive on the
         // per-flow merge path.

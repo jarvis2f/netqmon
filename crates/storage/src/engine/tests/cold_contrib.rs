@@ -1180,7 +1180,7 @@ fn new_session_merge_does_not_probe_cold_contributions() {
     assert_eq!(
         engine.contrib_archive.test_lookups(),
         before,
-        "a session that started inside the cooling window cannot hold cold rows"
+        "a new session with no prior traffic needs no archive lookup"
     );
 
     let mut late = batch(2, BASE + 30_000, 10);
@@ -1196,7 +1196,7 @@ fn new_session_merge_does_not_probe_cold_contributions() {
     assert_eq!(
         engine.contrib_archive.test_lookups(),
         before,
-        "recently started sessions still cannot hold cold rows"
+        "hot contributions still cover this recent session"
     );
 }
 
@@ -2345,4 +2345,53 @@ fn pressure_same_minute_delta_after_spill_corrects_hot_and_cold_rows() {
     check(&engine);
     drop(engine);
     check(&TrafficEngine::open(dir.path()).unwrap());
+}
+
+#[test]
+fn pressure_evidence_growth_spills_before_reclassifying() {
+    let (dir, mut engine) = setup();
+    let first = batch(1, BASE, 10);
+    engine.set_test_budgets(1, u64::MAX, u64::MAX);
+    append(&mut engine, 1, BASE, 10);
+    let limit = engine.hot_sessions_bytes().unwrap();
+    engine.set_test_hot_session_max_bytes(limit);
+    engine
+        .reclassify_flow(
+            "gateway",
+            &first.flows[0],
+            &attributed_app("youtube-premium", 0.99, ""),
+            BASE + 1,
+        )
+        .unwrap();
+    assert!(engine.hot_sessions_bytes().unwrap() <= limit);
+    assert!(engine.contrib_archive.pin_for_query().unwrap().is_some());
+    drop(engine);
+    let engine = TrafficEngine::open(dir.path()).unwrap();
+    let facts = engine.query_window(ALL).unwrap();
+    assert_eq!(totals(&facts), [10, 5, 2, 1]);
+    assert_eq!(
+        engine
+            .ingest
+            .resolve(Application, facts[0].application_id.0),
+        Some("youtube-premium")
+    );
+}
+
+#[test]
+fn pressure_without_session_budget_or_archive_rejects_before_ack() {
+    let (_dir, mut engine) = setup();
+    engine.set_test_hot_session_max_bytes(u64::MAX);
+    engine.set_test_cold_contrib_enabled(false);
+    engine.set_test_budgets(HOT_CONTRIB_BYTES_PER_ENTRY, u64::MAX, u64::MAX);
+    append(&mut engine, 1, BASE, 10);
+    let before = engine.ingest.acknowledged_through();
+    let error = engine
+        .append_batch(&batch(2, BASE + 1, 20), &[], BASE + 1)
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        capacity_exhausted("hot contribution").to_string()
+    );
+    assert_eq!(engine.ingest.acknowledged_through(), before);
+    assert_eq!(totals(&engine.query_window(ALL).unwrap()), [10, 5, 2, 1]);
 }
