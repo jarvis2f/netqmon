@@ -625,7 +625,36 @@ pub struct TrafficEngine {
     test_hot_session_max_bytes: Option<u64>,
 }
 
+/// Retention and rotation mark the same high-cardinality IDs. Only allocate
+/// words for referenced ranges, even if the durable ID space has large gaps.
+#[derive(Default)]
+struct ReferencedFlows(HashMap<u64, u64>);
+
+impl ReferencedFlows {
+    fn insert(&mut self, id: u64) {
+        *self.0.entry(id / 64).or_default() |= 1 << (id % 64);
+    }
+
+    fn mark(&mut self, ids: &[u64]) {
+        for &id in ids {
+            self.insert(id);
+        }
+    }
+
+    fn contains(&self, id: u64) -> bool {
+        self.0
+            .get(&(id / 64))
+            .is_some_and(|word| word & (1 << (id % 64)) != 0)
+    }
+}
+
 impl TrafficEngine {
+    /// Approximate allocated bytes for live dictionary values and their indexes.
+    /// Excludes allocator rounding, tombstones and archive references.
+    pub fn dictionary_estimated_bytes(&self) -> u64 {
+        self.ingest.dictionary_estimated_bytes()
+    }
+
     /// Ingest dictionary and cold app-client cache composition for the
     /// periodic memory log: `((entries, value_bytes, policy_flows, tombstones),
     /// (cache_entries, cache_bytes))`.
@@ -1240,7 +1269,7 @@ impl TrafficEngine {
         let checkpoint_through = Self::checkpoint_through(archive)?;
         let mut domains = HashSet::new();
         let mut remote_ips = HashSet::new();
-        let mut policy_flows = HashSet::new();
+        let mut policy_flows = ReferencedFlows::default();
         for fact in projection.traffic.aggregate.facts(TimeWindow {
             from_ms: projection.traffic.layout.minute_from(),
             to_ms: i64::MAX,
@@ -1260,7 +1289,7 @@ impl TrafficEngine {
         let mut mark_cold_refs = |refs: &ColdDictRefs| {
             domains.extend(refs.domain_ids.iter().copied());
             remote_ips.extend(refs.remote_ip_ids.iter().copied());
-            policy_flows.extend(refs.policy_flow_ids.iter().copied());
+            policy_flows.mark(&refs.policy_flow_ids);
         };
         contrib_archive.visit_dict_refs(&mut mark_cold_refs)?;
         if let Some(archive) = session_archive {
@@ -1284,7 +1313,7 @@ impl TrafficEngine {
         let mut rotated = false;
         Self::with_unpinned_archives(archive, contrib_archive, session_archive, || {
             ingest.rotate(checkpoint_through, |kind, id| match kind {
-                PolicyFlow => policy_flows.contains(&id),
+                PolicyFlow => policy_flows.contains(id),
                 Domain => domains.contains(&id),
                 RemoteIp => remote_ips.contains(&id),
                 _ => true,

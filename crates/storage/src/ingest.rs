@@ -106,11 +106,29 @@ struct Seal {
 }
 
 #[derive(Deserialize, Serialize)]
-struct SegmentBase {
+struct SegmentBase<R = Vec<DictRef>> {
     through: u64,
     dedup: DedupCheckpoint,
-    refs: Vec<DictRef>,
+    refs: R,
     last_id: HashMap<DictionaryKind, u64>,
+}
+
+#[derive(Serialize)]
+struct BorrowedRef<'a> {
+    kind: DictionaryKind,
+    id: u64,
+    value: &'a str,
+}
+
+struct StreamingRefs<I>(std::cell::RefCell<I>);
+
+impl<I: Iterator> Serialize for StreamingRefs<I>
+where
+    I::Item: Serialize,
+{
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(&mut *self.0.borrow_mut())
+    }
 }
 
 impl Seal {
@@ -137,10 +155,14 @@ struct BatchMetadata<Identity, Refs> {
     journal_end: u64,
 }
 
+mod flow_index;
+
 const MAX_DENSE_DICTIONARY_ID: u64 = 2_097_152;
 
 #[derive(Default)]
 struct DictionaryRefs {
+    flows: flow_index::FlowIndex,
+    string_bytes: u64,
     by_id: HashMap<DictionaryKind, Vec<Option<Arc<str>>>>,
     by_id_sparse: HashMap<DictionaryKind, HashMap<u64, Arc<str>>>,
     by_value: HashMap<DictionaryKind, HashMap<Arc<str>, u64>>,
@@ -179,12 +201,12 @@ fn validate_id(id: u64) -> io::Result<()> {
 }
 
 fn validate_mapping(
-    existing_by_id: Option<&Arc<str>>,
+    existing_by_id: Option<&str>,
     existing_id_for_value: Option<u64>,
     mapping: &DictRef,
 ) -> io::Result<Option<Arc<str>>> {
     if let Some(value) = existing_by_id {
-        if value.as_ref() != mapping.value.as_ref() {
+        if value != mapping.value.as_ref() {
             return Err(invalid_data(
                 "dictionary ID already maps to a different value",
             ));
@@ -200,7 +222,16 @@ fn validate_mapping(
 }
 
 impl DictionaryRefs {
-    fn get(&self, kind: DictionaryKind, id: u64) -> Option<&Arc<str>> {
+    fn packed(kind: DictionaryKind, value: &str) -> bool {
+        kind == DictionaryKind::PolicyFlow && value.len() == 32
+    }
+
+    fn get(&self, kind: DictionaryKind, id: u64) -> Option<&str> {
+        if kind == DictionaryKind::PolicyFlow
+            && let Some(value) = self.flows.get(id)
+        {
+            return Some(value);
+        }
         if let Some(index) = dense_index(id)
             && let Some(value) = self
                 .by_id
@@ -210,10 +241,10 @@ impl DictionaryRefs {
         {
             return Some(value);
         }
-        self.by_id_sparse.get(&kind)?.get(&id)
+        self.by_id_sparse.get(&kind)?.get(&id).map(AsRef::as_ref)
     }
 
-    fn iter(&self) -> impl Iterator<Item = (DictionaryKind, u64, &Arc<str>)> + '_ {
+    fn iter(&self) -> impl Iterator<Item = (DictionaryKind, u64, &str)> + '_ {
         self.by_id
             .iter()
             .flat_map(|(&kind, values)| {
@@ -226,9 +257,24 @@ impl DictionaryRefs {
             .chain(self.by_id_sparse.iter().flat_map(|(&kind, values)| {
                 values.iter().map(move |(&id, value)| (kind, id, value))
             }))
+            .map(|(kind, id, value)| (kind, id, value.as_ref()))
+            .chain(
+                self.flows
+                    .iter()
+                    .map(|(id, value)| (DictionaryKind::PolicyFlow, id, value)),
+            )
     }
 
     fn put(&mut self, kind: DictionaryKind, id: u64, value: Arc<str>) {
+        self.string_bytes += value.len() as u64;
+        if Self::packed(kind, &value) {
+            self.flows.insert(id, &value);
+            return;
+        }
+        self.by_value
+            .entry(kind)
+            .or_default()
+            .insert(Arc::clone(&value), id);
         if let Some(index) = dense_index(id) {
             if let Some(sparse) = self.by_id_sparse.get_mut(&kind) {
                 sparse.remove(&id);
@@ -252,7 +298,7 @@ impl DictionaryRefs {
             validate_id(mapping.id)?;
             let existing_by_id = self
                 .get(mapping.kind, mapping.id)
-                .or_else(|| staged.get(mapping.kind, mapping.id));
+                .or_else(|| staged.get(mapping.kind, mapping.id).map(AsRef::as_ref));
             let existing_id = self
                 .id(mapping.kind, &mapping.value)
                 .or_else(|| staged.id(mapping.kind, &mapping.value));
@@ -281,6 +327,9 @@ impl DictionaryRefs {
             let mut count_by_kind: HashMap<DictionaryKind, usize> = HashMap::new();
             for mapping in refs {
                 validate_id(mapping.id)?;
+                if Self::packed(mapping.kind, &mapping.value) {
+                    continue;
+                }
                 if let Some(index) = dense_index(mapping.id) {
                     max_index_by_kind
                         .entry(mapping.kind)
@@ -306,11 +355,7 @@ impl DictionaryRefs {
             let Some(value) = validate_mapping(existing_by_id, existing_id, mapping)? else {
                 continue;
             };
-            self.put(mapping.kind, mapping.id, Arc::clone(&value));
-            self.by_value
-                .entry(mapping.kind)
-                .or_default()
-                .insert(value, mapping.id);
+            self.put(mapping.kind, mapping.id, value);
             let last_id = self.last_id.entry(mapping.kind).or_default();
             *last_id = (*last_id).max(mapping.id);
         }
@@ -323,9 +368,6 @@ impl DictionaryRefs {
                 self.put(kind, id, value);
             }
         }
-        for (kind, values) in staged.by_value {
-            self.by_value.entry(kind).or_default().extend(values);
-        }
         for (kind, id) in staged.last_id {
             let last_id = self.last_id.entry(kind).or_default();
             *last_id = (*last_id).max(id);
@@ -333,10 +375,38 @@ impl DictionaryRefs {
     }
 
     fn id(&self, kind: DictionaryKind, value: &str) -> Option<u64> {
+        if Self::packed(kind, value) {
+            return self.flows.id(value);
+        }
         self.by_value.get(&kind)?.get(value).copied()
     }
 
+    fn compact(&mut self) {
+        self.flows.compact();
+        // Rotation used to rebuild these containers. Release excess capacity
+        // after large deletions without copying the retained index every time.
+        for values in self.by_id.values_mut() {
+            if values.len() <= values.capacity() / 4 {
+                values.shrink_to_fit();
+            }
+        }
+        for values in self.by_value.values_mut() {
+            if values.len() <= values.capacity() / 4 {
+                values.shrink_to_fit();
+            }
+        }
+        for values in self.by_id_sparse.values_mut() {
+            if values.len() <= values.capacity() / 4 {
+                values.shrink_to_fit();
+            }
+        }
+    }
+
     fn remove(&mut self, kind: DictionaryKind, id: u64) {
+        if kind == DictionaryKind::PolicyFlow && self.flows.remove(id) {
+            self.string_bytes -= 32;
+            return;
+        }
         let value = if let Some(index) = dense_index(id) {
             let Some(entries) = self.by_id.get_mut(&kind) else {
                 return;
@@ -365,6 +435,7 @@ impl DictionaryRefs {
         if let Some(value) = value
             && let Some(values) = self.by_value.get_mut(&kind)
         {
+            self.string_bytes -= value.len() as u64;
             values.remove(&value);
         }
     }
@@ -604,27 +675,25 @@ impl DurabilityPipeline {
             batch_log_len: 0,
             ..self.acknowledged
         };
-        let refs = self
-            .dictionary
-            .iter()
-            .filter_map(|(kind, id, value)| {
-                keep(kind, id).then(|| DictRef {
-                    kind,
-                    id,
-                    value: Arc::clone(value),
-                })
-            })
-            .collect();
+        // Stream the existing wire shape. Defer all removals until the new
+        // seal is durable so a failed publication leaves the old index intact.
+        let mut removed = Vec::new();
+        let refs = self.dictionary.iter().filter_map(|(kind, id, value)| {
+            if keep(kind, id) {
+                Some(BorrowedRef { kind, id, value })
+            } else {
+                removed.push((kind, id));
+                None
+            }
+        });
         let base = SegmentBase {
             through,
-            refs,
+            refs: StreamingRefs(std::cell::RefCell::new(refs)),
             dedup: self.dedup.checkpoint().clone(),
             last_id: self.dictionary.last_id.clone(),
         };
-        let mut dictionary = DictionaryRefs::default();
-        dictionary.insert_refs(&base.refs)?;
-        dictionary.last_id.clone_from(&base.last_id);
         publish(&self.dir, &format!("ingest-base-{start}.json"), &base)?;
+        drop(base);
         let journal = JournalWriter::resume_segment(
             &seal.journal_path(&self.dir),
             &self.dir,
@@ -639,7 +708,10 @@ impl DurabilityPipeline {
         self.acknowledged = seal;
         self.journal = journal;
         self.batches = batches;
-        self.dictionary = dictionary;
+        for (kind, id) in removed {
+            self.dictionary.remove(kind, id);
+        }
+        self.dictionary.compact();
         self.recovery_required = false;
         if !self.tombstones.entries.is_empty() {
             self.tombstones = DictTombstones::default();
@@ -664,7 +736,7 @@ impl DurabilityPipeline {
     }
 
     pub fn resolve(&self, kind: DictionaryKind, id: u64) -> Option<&str> {
-        self.dictionary.get(kind, id).map(AsRef::as_ref)
+        self.dictionary.get(kind, id)
     }
 
     pub(crate) fn dictionary_id(&self, kind: DictionaryKind, value: &str) -> Option<u64> {
@@ -672,17 +744,36 @@ impl DurabilityPipeline {
     }
 
     pub(crate) fn dictionary_stats(&self) -> (usize, u64, usize, usize) {
-        let mut entries = 0usize;
-        let mut bytes = 0u64;
-        let mut policy_flows = 0usize;
-        for (kind, _, value) in self.dictionary.iter() {
-            entries += 1;
-            bytes = bytes.saturating_add(value.len() as u64);
-            if kind == DictionaryKind::PolicyFlow {
-                policy_flows += 1;
-            }
+        let dict = &self.dictionary;
+        let entries = dict.by_value.values().map(HashMap::len).sum::<usize>() + dict.flows.len();
+        let policy_flows = dict
+            .by_value
+            .get(&DictionaryKind::PolicyFlow)
+            .map_or(0, HashMap::len)
+            + dict.flows.len();
+        (
+            entries,
+            dict.string_bytes,
+            policy_flows,
+            self.tombstones.entries.len(),
+        )
+    }
+
+    pub(crate) fn dictionary_estimated_bytes(&self) -> u64 {
+        let dict = &self.dictionary;
+        let mut bytes =
+            dict.flows.estimated_bytes() + (dict.string_bytes - dict.flows.len() as u64 * 32);
+        for values in dict.by_value.values() {
+            bytes += values.len() as u64 * size_of::<[usize; 2]>() as u64;
+            bytes += values.capacity() as u64 * (size_of::<(Arc<str>, u64)>() + 1) as u64;
         }
-        (entries, bytes, policy_flows, self.tombstones.entries.len())
+        for values in dict.by_id.values() {
+            bytes += values.capacity() as u64 * size_of::<Option<Arc<str>>>() as u64;
+        }
+        for values in dict.by_id_sparse.values() {
+            bytes += values.capacity() as u64 * (size_of::<(u64, Arc<str>)>() + 1) as u64;
+        }
+        bytes
     }
 
     pub(crate) fn prune_policy_flows(
@@ -695,7 +786,7 @@ impl DurabilityPipeline {
                 removed.push(DictTombstone {
                     kind,
                     id,
-                    value: Arc::clone(value),
+                    value: Arc::from(value),
                 });
             }
         }
@@ -703,13 +794,16 @@ impl DurabilityPipeline {
             return Ok(PolicyFlowPrune::Unchanged);
         }
         let mut next_tombstones = self.tombstones.clone();
-        next_tombstones.entries.extend(removed.iter().cloned());
+        let first = next_tombstones.entries.len();
+        let count = removed.len();
+        next_tombstones.entries.extend(removed);
         publish(&self.dir, TOMBSTONES, &next_tombstones)?;
         self.tombstones = next_tombstones;
-        for entry in &removed {
+        for entry in &self.tombstones.entries[first..] {
             self.dictionary.remove(entry.kind, entry.id);
         }
-        Ok(PolicyFlowPrune::TombstonesPublished(removed.len()))
+        self.dictionary.compact();
+        Ok(PolicyFlowPrune::TombstonesPublished(count))
     }
 
     pub(crate) fn prepare_refs(
@@ -953,7 +1047,7 @@ fn apply_tombstones(dictionary: &mut DictionaryRefs, tombstones: &DictTombstones
     for entry in &tombstones.entries {
         if dictionary
             .get(entry.kind, entry.id)
-            .is_some_and(|value| value.as_ref() == entry.value.as_ref())
+            .is_some_and(|value| value == entry.value.as_ref())
         {
             dictionary.remove(entry.kind, entry.id);
         }
@@ -969,7 +1063,7 @@ pub(crate) struct FrozenDictionary(DictionaryRefs);
 
 impl FrozenDictionary {
     pub(crate) fn resolve(&self, kind: DictionaryKind, id: u64) -> Option<&str> {
-        self.0.get(kind, id).map(AsRef::as_ref)
+        self.0.get(kind, id)
     }
 
     pub(crate) fn id(&self, kind: DictionaryKind, value: &str) -> Option<u64> {
