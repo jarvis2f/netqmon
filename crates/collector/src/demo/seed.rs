@@ -34,7 +34,6 @@ const HOUR_MS: u64 = 60 * MINUTE_MS;
 const DAY_MS: u64 = 24 * HOUR_MS;
 const DEMO_SEED_BASE: u64 = 0x2026_0921_CAFE_BABEu64;
 const DEMO_INGEST_INTERVAL: Duration = Duration::from_secs(60);
-const DEMO_RETENTION_EVERY_TICKS: u64 = 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CommunityFallback {
@@ -1568,12 +1567,24 @@ pub(crate) fn compute_comparison_summary(
     }
 }
 
+/// Demo retention keeps every tier on the seeded 7-day history window.
+/// Production maintenance tasks read the stored policy, which is absent in Demo
+/// Mode because the settings table is always emptied.
+pub(crate) fn demo_retention_policy() -> RetentionPolicy {
+    RetentionPolicy {
+        flow_sessions_days: DEMO_HISTORY_DAYS as u32,
+        dns_days: DEMO_HISTORY_DAYS as u32,
+        minute_days: DEMO_HISTORY_DAYS as u32,
+        hour_days: DEMO_HISTORY_DAYS as u32,
+        day_days: DEMO_HISTORY_DAYS as u32,
+    }
+}
+
 /// Appends one fresh minute of synthetic traffic & DNS into SQLite + `TrafficEngine`.
 pub(crate) fn ingest_demo_minute(
     state: &CollectorState,
     sequence: u64,
     now_ms: u64,
-    run_retention: bool,
     edition: DemoEdition,
 ) -> Result<(), String> {
     let aligned_now = (now_ms / MINUTE_MS) * MINUTE_MS;
@@ -1634,29 +1645,13 @@ pub(crate) fn ingest_demo_minute(
         "UPDATE gateways SET status = 'online', last_seen = ?1 WHERE id = ?2",
         rusqlite::params![aligned_now as i64, DEMO_GATEWAY_ID],
     );
-
-    if run_retention {
-        let policy = RetentionPolicy {
-            flow_sessions_days: DEMO_HISTORY_DAYS as u32,
-            dns_days: DEMO_HISTORY_DAYS as u32,
-            minute_days: DEMO_HISTORY_DAYS as u32,
-            hour_days: DEMO_HISTORY_DAYS as u32,
-            day_days: DEMO_HISTORY_DAYS as u32,
-        };
-        if let Err(error) = traffic.apply_flow_sessions_retention(aligned_now, &policy) {
-            tracing::warn!(%error, edition = edition.as_str(), "demo retention sweep failed");
-        }
-        let _ = sqlite.prune_dns_observations(aligned_now, DEMO_HISTORY_DAYS as u32, 2_000);
-        let _ = sqlite
-            .connection()
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-    }
     Ok(())
 }
 
 /// Spawns the background freshness task that appends 1 minute of synthetic
 /// traffic every minute into both Pro and Community demo engines so they remain
-/// byte-for-byte synchronized with bounded 7-day rolling retention.
+/// byte-for-byte synchronized. Retention, Parquet archive compaction and DNS
+/// expiry run through the production maintenance tasks spawned at startup.
 pub(crate) fn spawn_demo_dual_ingestion_task(
     pro_state: CollectorState,
     community_state: CollectorState,
@@ -1665,27 +1660,18 @@ pub(crate) fn spawn_demo_dual_ingestion_task(
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(DEMO_INGEST_INTERVAL);
         ticker.tick().await;
-        let mut ticks: u64 = 0;
 
         loop {
             ticker.tick().await;
-            ticks += 1;
             let now_ms = unix_time_ms();
             let seq = next_sequence;
             next_sequence += 1;
-            let run_retention = ticks % DEMO_RETENTION_EVERY_TICKS == 0;
             let pro_clone = pro_state.clone();
             let comm_clone = community_state.clone();
             match tokio::task::spawn_blocking(move || {
-                let pro_res =
-                    ingest_demo_minute(&pro_clone, seq, now_ms, run_retention, DemoEdition::Pro);
-                let comm_res = ingest_demo_minute(
-                    &comm_clone,
-                    seq,
-                    now_ms,
-                    run_retention,
-                    DemoEdition::Community,
-                );
+                let pro_res = ingest_demo_minute(&pro_clone, seq, now_ms, DemoEdition::Pro);
+                let comm_res =
+                    ingest_demo_minute(&comm_clone, seq, now_ms, DemoEdition::Community);
                 for (edition, state) in [
                     (DemoEdition::Pro, &pro_clone),
                     (DemoEdition::Community, &comm_clone),

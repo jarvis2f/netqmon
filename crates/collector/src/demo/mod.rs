@@ -1291,8 +1291,11 @@ mod tests {
         use axum::http::{Method, Request, header};
         use tower::ServiceExt;
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+        let probe_root = std::path::PathBuf::from("target/probe-data");
+        let _ = std::fs::remove_dir_all(&probe_root);
+        std::fs::create_dir_all(&probe_root).unwrap();
+        let root = std::fs::canonicalize(&probe_root).unwrap();
+        let dir = tempfile::TempDir::new_in(&root).unwrap();
         let db_path = root.join("demo.db");
         let traffic_dir = root.join("traffic");
         let dist_dir = root.join("ui");
@@ -1368,17 +1371,29 @@ mod tests {
             assert_eq!(device_count, DEMO_DEVICES.len() as i64);
         }
 
-        // Verify live 1-minute incremental ingestion + retention sweep works for both editions.
-        seed::ingest_demo_minute(&pro_state, next_seq, now + 60_000, true, DemoEdition::Pro)
+        // Verify live 1-minute incremental ingestion + the production maintenance
+        // path (retention + archive compaction) works for both editions.
+        seed::ingest_demo_minute(&pro_state, next_seq, now + 60_000, DemoEdition::Pro)
             .expect("ingest pro minute");
-        seed::ingest_demo_minute(
-            &comm_state,
-            next_seq,
-            now + 60_000,
-            true,
-            DemoEdition::Community,
-        )
-        .expect("ingest community minute");
+        seed::ingest_demo_minute(&comm_state, next_seq, now + 60_000, DemoEdition::Community)
+            .expect("ingest community minute");
+        pro_state
+            .run_maintenance_at(false, now + 60_000)
+            .expect("pro demo maintenance");
+        comm_state
+            .run_maintenance_at(false, now + 60_000)
+            .expect("community demo maintenance");
+        // Maintenance must keep the cold Parquet archives compact; an unmaintained
+        // minute-per-part archive exceeds the query part budget within a day.
+        {
+            let traffic = pro_state.traffic_queries.clone().expect("traffic store");
+            let queries = traffic.lock().expect("traffic lock");
+            let stats = queries.backend.memory_stats().expect("memory stats");
+            assert!(
+                stats.5 < 1024 && stats.6 < 1024 && stats.7 < 1024,
+                "demo Parquet parts must stay below the query budget: {stats:?}"
+            );
+        }
 
         pro_state.demo_provider = Some(DemoRealtimeProvider::start_for_edition(
             &pro_state,

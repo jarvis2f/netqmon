@@ -570,6 +570,17 @@ async fn run_demo_from_env() -> Result<(), Box<dyn Error>> {
     demo::policies::initialize(&community_state).map_err(ConfigError)?;
     demo::behaviors::install(&mut pro_state).map_err(ConfigError)?;
     demo::behaviors::install(&mut community_state).map_err(ConfigError)?;
+    // Run the same storage maintenance cadence as production: retention and
+    // archive compaction every minute (compaction due every 5 minutes) plus
+    // DNS expiry, so Parquet parts stay bounded and old history is reclaimed.
+    for state in [&pro_state, &community_state] {
+        http_ingest::spawn_maintenance(
+            state.clone(),
+            Duration::from_secs(60),
+            MaintenanceKind::Rollup,
+        );
+        http_ingest::spawn_dns_expiry_maintenance(state.clone());
+    }
     demo::seed::spawn_demo_dual_ingestion_task(
         pro_state.clone(),
         community_state.clone(),
@@ -1776,6 +1787,17 @@ impl CollectorState {
         })
     }
 
+    fn retention_policy(
+        &self,
+        inner: &CollectorInner,
+    ) -> Result<netqmon_storage::RetentionPolicy, StorageError> {
+        if self.is_demo() {
+            Ok(demo::seed::demo_retention_policy())
+        } else {
+            Ok(inner.storage.load_retention_policy()?)
+        }
+    }
+
     fn run_maintenance_locked(
         &self,
         kind: MaintenanceKind,
@@ -1785,7 +1807,7 @@ impl CollectorState {
             let inner = self.lock();
             let traffic_store = inner.traffic_store.clone();
             let policy = if traffic_store.is_some() || kind == MaintenanceKind::Retention {
-                Some(inner.storage.load_retention_policy()?)
+                Some(self.retention_policy(&inner)?)
             } else {
                 None
             };
@@ -1941,7 +1963,7 @@ impl CollectorState {
         }
         let mut inner = self.lock();
         if kind == MaintenanceKind::Retention {
-            let policy = inner.storage.load_retention_policy()?;
+            let policy = self.retention_policy(&inner)?;
             inner.storage.run_retention(now, policy)?;
         } else {
             inner.storage.roll_up_hour_and_day(now)?;
@@ -1961,7 +1983,7 @@ impl CollectorState {
                 progress: DnsPruneProgress::Complete,
             });
         }
-        let policy = inner.storage.load_retention_policy()?;
+        let policy = self.retention_policy(&inner)?;
         match &mut inner.storage {
             Storage::Sqlite(sqlite) => sqlite
                 .prune_dns_observations(now, policy.dns_days, batch_size)
