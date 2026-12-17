@@ -874,3 +874,34 @@ fn failed_streamed_rotation_keeps_both_dictionary_indexes() {
         3
     );
 }
+
+#[test]
+fn packed_page_run_can_grow_in_both_directions_and_move_past_gaps() {
+    let mut flows = flow_index::FlowIndex::default();
+    let base = u64::MAX - 1023;
+    let ids = [
+        base + 128,
+        1,
+        base + 256,
+        base + 64,
+        base + 192,
+        base + 257,
+        base,
+    ];
+    for id in ids {
+        flows.insert(id, &format!("{id:032x}"));
+    }
+    for id in [base + 128, base, base + 64, base + 192, base + 256] {
+        assert!(flows.remove(id));
+    }
+    flows.compact();
+    for id in [1, base + 257] {
+        let value = format!("{id:032x}");
+        assert_eq!(flows.get(id), Some(value.as_str()));
+        assert_eq!(flows.id(&value), Some(id));
+        assert!(flows.remove(id));
+    }
+    assert_eq!(flows.iter().count(), 0);
+    flows.insert(42, &"é".repeat(16));
+    assert_eq!(flows.id(&"é".repeat(16)), Some(42));
+}

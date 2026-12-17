@@ -1,7 +1,7 @@
 //! Store the agent's 32-byte PolicyFlow strings inline. A page covers 64
 //! consecutive IDs, but only occupied slots have storage. Rank in the bitmap
 //! maps an ID to its packed slot, so deletions never renumber durable IDs.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 
 use hashbrown::HashTable;
@@ -17,8 +17,8 @@ impl Page {
         (self.occupied & (bit - 1)).count_ones() as usize
     }
 
-    fn get(&self, bit: u64) -> Option<&str> {
-        (self.occupied & bit != 0).then(|| as_str(&self.values[self.slot(bit)]))
+    fn get(&self, bit: u64) -> Option<&[u8; 32]> {
+        (self.occupied & bit != 0).then(|| &self.values[self.slot(bit)])
     }
 }
 
@@ -30,9 +30,79 @@ fn bit(id: u64) -> u64 {
     1 << (id % 64)
 }
 
+// Sequential IDs dominate both live ingest and replay. Index that run by
+// offset, regardless of its starting ID. An isolated ID must never allocate
+// storage for the gap. Empty leading pages retire as retention advances.
+#[derive(Default)]
+struct Pages {
+    first: u64,
+    run: VecDeque<Page>,
+    sparse: HashMap<u64, Page>,
+}
+
+impl Pages {
+    fn offset(&self, key: u64) -> Option<usize> {
+        let offset = key.wrapping_sub(self.first);
+        (offset < self.run.len() as u64).then_some(offset as usize)
+    }
+
+    fn get(&self, id: u64) -> Option<&[u8; 32]> {
+        let key = id / 64;
+        let page = match self.offset(key) {
+            Some(index) => &self.run[index],
+            None => self.sparse.get(&key)?,
+        };
+        page.get(bit(id))
+    }
+
+    fn entry(&mut self, key: u64) -> &mut Page {
+        if let Some(index) = self.offset(key) {
+            return &mut self.run[index];
+        }
+        if self.run.is_empty() {
+            self.first = key;
+        }
+        if key == self.first + self.run.len() as u64 {
+            self.run
+                .push_back(self.sparse.remove(&key).unwrap_or_default());
+            return self.run.back_mut().unwrap();
+        }
+        if key + 1 == self.first {
+            self.first = key;
+            self.run
+                .push_front(self.sparse.remove(&key).unwrap_or_default());
+            return self.run.front_mut().unwrap();
+        }
+        self.sparse.entry(key).or_default()
+    }
+
+    fn retire(&mut self, key: u64) {
+        if let Some(index) = self.offset(key) {
+            self.run[index] = Page::default();
+            while self.run.front().is_some_and(|page| page.occupied == 0) {
+                self.run.pop_front();
+                self.first += 1;
+            }
+            while self.run.back().is_some_and(|page| page.occupied == 0) {
+                self.run.pop_back();
+            }
+        } else {
+            self.sparse.remove(&key);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u64, &Page)> {
+        self.run
+            .iter()
+            .enumerate()
+            .map(|(index, page)| (self.first + index as u64, page))
+            .chain(self.sparse.iter().map(|(&key, page)| (key, page)))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FlowIndex {
-    pages: HashMap<u64, Page>,
+    pages: Pages,
     slots: usize,
     hash: RandomState,
     // Only IDs are stored in the reverse index. Hash matches must always
@@ -41,24 +111,24 @@ pub(super) struct FlowIndex {
     len: usize,
 }
 
-fn lookup(pages: &HashMap<u64, Page>, id: u64) -> Option<&str> {
-    pages.get(&(id / 64))?.get(bit(id))
-}
-
 impl FlowIndex {
     pub(super) fn get(&self, id: u64) -> Option<&str> {
-        lookup(&self.pages, id)
+        self.pages.get(id).map(as_str)
     }
 
     pub(super) fn id(&self, value: &str) -> Option<u64> {
-        let hash = self.hash.hash_one(value);
+        let hash = self.hash.hash_one(value.as_bytes());
         self.reverse[(hash >> 32) as usize % 32]
-            .find(hash, |&id| self.get(id) == Some(value))
+            .find(hash, |&id| {
+                self.pages
+                    .get(id)
+                    .is_some_and(|bytes| bytes == value.as_bytes())
+            })
             .copied()
     }
 
     pub(super) fn insert(&mut self, id: u64, value: &str) {
-        let page = self.pages.entry(id / 64).or_default();
+        let page = self.pages.entry(id / 64);
         let bit = bit(id);
         debug_assert_eq!(page.occupied & bit, 0);
         let old = page.values.capacity();
@@ -66,9 +136,10 @@ impl FlowIndex {
             .insert(page.slot(bit), value.as_bytes().try_into().unwrap());
         page.occupied |= bit;
         self.slots += page.values.capacity() - old;
-        let hash = self.hash.hash_one(value);
+        let hash = self.hash.hash_one(value.as_bytes());
         self.reverse[(hash >> 32) as usize % 32].insert_unique(hash, id, |&other| {
-            self.hash.hash_one(lookup(&self.pages, other).unwrap())
+            self.hash
+                .hash_one(self.pages.get(other).unwrap().as_slice())
         });
         self.len += 1;
     }
@@ -77,12 +148,12 @@ impl FlowIndex {
         let Some(value) = self.get(id) else {
             return false;
         };
-        let hash = self.hash.hash_one(value);
+        let hash = self.hash.hash_one(value.as_bytes());
         self.reverse[(hash >> 32) as usize % 32]
             .find_entry(hash, |&other| other == id)
             .expect("validated reverse entry")
             .remove();
-        let page = self.pages.get_mut(&(id / 64)).unwrap();
+        let page = self.pages.entry(id / 64);
         let bit = bit(id);
         page.values.remove(page.slot(bit));
         page.occupied &= !bit;
@@ -90,7 +161,7 @@ impl FlowIndex {
         let old = page.values.capacity();
         if page.occupied == 0 {
             self.slots -= old;
-            self.pages.remove(&(id / 64));
+            self.pages.retire(id / 64);
         } else if page.values.len() <= old / 4 {
             page.values.shrink_to_fit();
             self.slots -= old - page.values.capacity();
@@ -99,18 +170,23 @@ impl FlowIndex {
     }
 
     pub(super) fn compact(&mut self) {
-        if self.pages.len() <= self.pages.capacity() / 4 {
-            self.pages.shrink_to_fit();
+        if self.pages.run.len() <= self.pages.run.capacity() / 4 {
+            self.pages.run.shrink_to_fit();
+        }
+        if self.pages.sparse.len() <= self.pages.sparse.capacity() / 4 {
+            self.pages.sparse.shrink_to_fit();
         }
         for table in &mut self.reverse {
             if table.len() <= table.capacity() / 4 {
-                table.shrink_to_fit(|&id| self.hash.hash_one(lookup(&self.pages, id).unwrap()));
+                table.shrink_to_fit(|&id| {
+                    self.hash.hash_one(self.pages.get(id).unwrap().as_slice())
+                });
             }
         }
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (u64, &str)> {
-        self.pages.iter().flat_map(|(&key, page)| {
+        self.pages.iter().flat_map(|(key, page)| {
             let mut bits = page.occupied;
             page.values.iter().map(move |value| {
                 let id = key * 64 + u64::from(bits.trailing_zeros());
@@ -126,7 +202,8 @@ impl FlowIndex {
 
     pub(super) fn estimated_bytes(&self) -> u64 {
         self.slots as u64 * 32
-            + self.pages.capacity() as u64 * (size_of::<(u64, Page)>() + 1) as u64
+            + self.pages.run.capacity() as u64 * size_of::<Page>() as u64
+            + self.pages.sparse.capacity() as u64 * (size_of::<(u64, Page)>() + 1) as u64
             + self
                 .reverse
                 .iter()
