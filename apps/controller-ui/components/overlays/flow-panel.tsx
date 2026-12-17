@@ -1,22 +1,21 @@
 "use client";
 
 import { useTranslations } from "use-intl";
+import { LookupValue } from "@/components/network/lookup-value";
 import { PropertyRow, SidePanel } from "@/components/overlays/side-panel";
 import { StatusBadge } from "@/components/network/status-badge";
 import {
   FlowDirection,
   type FlowDirectionType,
 } from "@/components/network/flow-direction";
+import { knownClassifierValue } from "@/lib/application-identity";
 import {
-  cloudflareDomainUrl,
   formatBytes,
   formatDuration,
   formatIdentifier,
   formatPackets,
   formatPercent,
   formatTimestamp,
-  ipInfoUrl,
-  isLocalIp,
 } from "@/lib/formatters";
 import type { FlowSummary } from "@/lib/network-types";
 import { useTopologyLabels } from "@/hooks/use-topology-labels";
@@ -82,6 +81,9 @@ export function FlowPanel({
     flow.application === "unknown"
       ? tStatus("unknown")
       : flow.application_name || formatIdentifier(flow.application);
+  const organizationLabel =
+    knownClassifierValue(flow.organization_name) ??
+    knownClassifierValue(flow.organization);
 
   const getResultLabel = () => {
     if (flow.application && flow.application !== "unknown") {
@@ -90,8 +92,8 @@ export function FlowPanel({
     if (flow.protocol_id && flow.protocol_id !== "unknown") {
       return t("protocolNamed", { protocol: flow.protocol_id });
     }
-    if (flow.organization && flow.organization !== "unknown") {
-      return t("organizationNamed", { org: flow.organization });
+    if (organizationLabel) {
+      return t("organizationNamed", { org: organizationLabel });
     }
     return tStatus("unknown");
   };
@@ -129,35 +131,30 @@ export function FlowPanel({
         )}
         <PropertyRow
           label={t("remote")}
-          value={flow.remote_ip}
-          href={
-            !flow.domain && !isLocalIp(flow.remote_ip)
-              ? ipInfoUrl(flow.remote_ip)
-              : undefined
-          }
-          external={!flow.domain && !isLocalIp(flow.remote_ip)}
-          copyable
-          mono
+          value={<LookupValue value={flow.remote_ip} kind="ip" />}
         />
         <PropertyRow
           label={t("domain")}
-          value={flow.domain || tStatus("unknown")}
-          href={flow.domain ? cloudflareDomainUrl(flow.domain) : undefined}
-          external
-          copyable={Boolean(flow.domain)}
+          value={
+            flow.domain ? (
+              <LookupValue value={flow.domain} kind="domain" />
+            ) : (
+              tStatus("unknown")
+            )
+          }
         />
         <PropertyRow
           label={t("organization")}
-          value={flow.organization || tStatus("unknown")}
+          value={organizationLabel ?? tStatus("unknown")}
         />
         <PropertyRow label={t("application")} value={applicationName} />
         <PropertyRow
           label={t("trafficClass")}
-          value={flow.category || tStatus("unknown")}
+          value={knownClassifierValue(flow.category) ?? tStatus("unknown")}
         />
         <PropertyRow
           label={t("trafficRole")}
-          value={flow.traffic_role || tStatus("unknown")}
+          value={knownClassifierValue(flow.traffic_role) ?? tStatus("unknown")}
         />
       </section>
       <section>

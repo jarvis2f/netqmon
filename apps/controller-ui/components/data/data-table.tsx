@@ -9,7 +9,7 @@ import {
   ChevronRight,
 } from "lucide-react";
 import { useTranslations } from "use-intl";
-import { cn } from "@/lib/utils";
+import { cn, hasSelectedText } from "@/lib/utils";
 
 export interface ColumnDef<T> {
   id: string;
@@ -123,7 +123,10 @@ export function DataTable<T>({
       )}
     >
       <div className="w-full overflow-x-auto">
-        <table className="w-full text-left border-collapse text-xs">
+        <table
+          className="w-full text-left border-collapse text-xs"
+          aria-busy={loading || undefined}
+        >
           <thead className="border-b border-border bg-surface-subtle/50 text-[11px] font-semibold text-foreground-muted uppercase tracking-wider">
             <tr className="h-9">
               {columns.map((col) => {
@@ -221,10 +224,16 @@ export function DataTable<T>({
                 return (
                   <tr
                     key={rowKey}
-                    onClick={() => onRowClick?.(row)}
+                    onClick={(event) => {
+                      if (!hasSelectedText(event.target)) onRowClick?.(row);
+                    }}
                     tabIndex={onRowClick ? 0 : undefined}
                     onKeyDown={(e) => {
-                      if (onRowClick && (e.key === "Enter" || e.key === " ")) {
+                      if (
+                        onRowClick &&
+                        e.target === e.currentTarget &&
+                        (e.key === "Enter" || e.key === " ")
+                      ) {
                         e.preventDefault();
                         onRowClick(row);
                       }

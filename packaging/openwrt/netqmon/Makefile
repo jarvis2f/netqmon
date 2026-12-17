@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=netqmon-agent
-PKG_VERSION:=1.2.0
+PKG_VERSION:=1.2.1
 PKG_RELEASE:=1
 
 PKG_MAINTAINER:=netqmon Authors
@@ -37,6 +37,7 @@ endef
 
 define Package/netqmon-agent/conffiles
 /etc/config/netqmon
+/etc/netqmon/topology.toml
 endef
 
 define Build/Prepare
@@ -115,6 +116,8 @@ define Package/netqmon-agent/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/netqmon-agent $(1)/usr/bin/netqmon-agent
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) ./files/etc/config/netqmon $(1)/etc/config/netqmon
+	$(INSTALL_DIR) $(1)/etc/netqmon
+	$(INSTALL_CONF) ./files/etc/netqmon/topology.toml $(1)/etc/netqmon/topology.toml
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/etc/init.d/netqmon $(1)/etc/init.d/netqmon
 endef

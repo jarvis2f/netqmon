@@ -1,4 +1,5 @@
 import http from "node:http";
+import { createDemoState, handleDemoInternal } from "./mock-demo.mjs";
 
 const gatewayId = "openwrt-dev";
 const token = "netqmon-e2e-session-token";
@@ -10,6 +11,132 @@ function json(response, status, body) {
 
 function envelope(data, pagination = null) {
   return { schema_version: 1, data, pagination };
+}
+
+// Echo the query budget flag so E2E runs can exercise the "results may be
+// incomplete" banner without changing the default fixtures.
+function shouldTruncate(request, params) {
+  return (
+    params.get("truncated") === "1" ||
+    request.headers["x-netqmon-truncated"] === "1"
+  );
+}
+
+function maybeTruncated(body, truncated) {
+  return truncated ? { ...body, truncated: true } : body;
+}
+
+function associationBucket(items) {
+  return items.reduce(
+    (bucket, item) => {
+      bucket.upload_bytes += item.upload_bytes ?? 0;
+      bucket.download_bytes += item.download_bytes ?? 0;
+      bucket.packets += item.packets ?? 0;
+      bucket.flow_count += item.flow_count ?? 0;
+      const first = item.first_seen ?? item.last_seen ?? null;
+      const last = item.last_seen ?? null;
+      if (first !== null)
+        bucket.first_seen =
+          bucket.first_seen === null
+            ? first
+            : Math.min(bucket.first_seen, first);
+      if (last !== null)
+        bucket.last_seen =
+          bucket.last_seen === null ? last : Math.max(bucket.last_seen, last);
+      return bucket;
+    },
+    {
+      upload_bytes: 0,
+      download_bytes: 0,
+      packets: 0,
+      flow_count: 0,
+      first_seen: null,
+      last_seen: null,
+    },
+  );
+}
+
+function associationGroup(
+  items,
+  unknown = [],
+  basis = "rollup_window",
+  coverageRef = "coverage.rollup",
+) {
+  return {
+    items,
+    unattributed: {
+      unknown: associationBucket(unknown),
+      other: associationBucket([]),
+    },
+    partial: false,
+    truncated: false,
+    total: associationBucket([...items, ...unknown]),
+    total_items: items.length,
+    basis,
+    coverage_ref: coverageRef,
+  };
+}
+
+function rollupCoverage(now) {
+  return {
+    basis: "rollup_window",
+    requested: { from: now - 86_400_000, to: now },
+    effective: { from: now - 86_400_000, to: now },
+    complete: true,
+    precision: null,
+  };
+}
+
+function associationCoverage(now) {
+  return {
+    basis: "session_lifetime",
+    requested: { from: now - 86_400_000, to: now },
+    effective: { from: now - 86_400_000, to: now },
+    retained_from: now - 86_400_000,
+    retention_clipped: false,
+    confirmed_from: now - 86_400_000,
+    history_unconfirmed: false,
+    complete: true,
+    scan_partial: false,
+    page_truncated: false,
+    rows_decoded: 12,
+    rows_matched: 12,
+    parts_skipped: 0,
+    detail_loss: {
+      known: true,
+      rows: 0,
+      bytes: 0,
+      first_ms: null,
+      last_ms: null,
+      since_ms: now - 86_400_000,
+      overlaps_window: false,
+    },
+  };
+}
+
+function portRows(now) {
+  return [
+    {
+      protocol: 6,
+      port: 443,
+      upload_bytes: 75_000_000,
+      download_bytes: 904_000_000,
+      packets: 21_620,
+      flow_count: 17,
+      first_seen: now - 80_000,
+      last_seen: now - 4_000,
+    },
+    {
+      protocol: 6,
+      port: 80,
+      upload_bytes: 6_000_000,
+      download_bytes: 9_000_000,
+      packets: 820,
+      flow_count: 4,
+      first_seen: now - 40_000,
+      last_seen: now - 20_000,
+    },
+  ];
 }
 
 function textBody(request) {
@@ -560,6 +687,8 @@ function gateway(now, scenario) {
     status: offline ? "offline" : "online",
     last_seen: offline ? now - 120_000 : now,
     agent_version: "0.1.0-e2e",
+    public_address: "203.0.113.24",
+    public_address_updated_at: now,
     kernel_version: "6.6.54",
     openwrt_version: "23.05.5",
     offloading_status: hfo ? "enabled" : "disabled",
@@ -654,10 +783,47 @@ function writeSse(response, event, data) {
   response.write(`data: ${JSON.stringify(data)}\n\n`);
 }
 
+function applyClientOverrides(rows, overrides) {
+  if (!overrides || overrides.size === 0) return rows;
+  return rows.map((row) => {
+    const patch = overrides.get(row.id);
+    if (!patch) return row;
+    return {
+      ...row,
+      name: patch.name || row.name,
+      identity: row.identity
+        ? {
+            ...row.identity,
+            device_type: patch.device_type ?? row.identity.device_type,
+          }
+        : row.identity,
+    };
+  });
+}
+
 function handleInternal(request, response, pathname, params, state) {
   const now = Date.now();
   const scenario = state.scenario;
   const path = pathname.replace(/^\/internal\/?/, "");
+
+  if (state.demo) {
+    const handled = handleDemoInternal({
+      request,
+      response,
+      path,
+      params,
+      state,
+      now,
+      gatewayId,
+      clients: applyClientOverrides(
+        clientRows(now, scenario),
+        state.clientOverrides,
+      ),
+      baseDestinations: destinationRows(now),
+      topology: realtimeSnapshot(now, scenario).gateway_health.topology,
+    });
+    if (handled) return true;
+  }
 
   if (path.startsWith("policies")) {
     if (request.headers.authorization !== `Bearer ${token}`) {
@@ -732,6 +898,15 @@ function handleInternal(request, response, pathname, params, state) {
         collector_version: "1.2.0-beta.3",
         db_backend: "local",
         db_size_bytes: 1048576,
+        storage_usage: {
+          sqlite_bytes: 1572864,
+          parquet_bytes: 33554432,
+          traffic_archive_bytes: 20971520,
+          session_archive_bytes: 10485760,
+          contrib_archive_bytes: 2097152,
+          journal_bytes: 4194304,
+          total_bytes: 39321600,
+        },
         gateway: null,
         active_flows: 4,
         unknown_ratio: 0.1,
@@ -740,10 +915,10 @@ function handleInternal(request, response, pathname, params, state) {
           .topology,
         retention: {
           flow_sessions_days: 7,
-          dns_days: 7,
-          minute_days: 7,
-          hour_days: 30,
-          day_days: 365,
+          dns_days: 0,
+          minute_days: 1,
+          hour_days: 7,
+          day_days: 30,
         },
         sampling: {
           engine: "ndpi",
@@ -927,7 +1102,17 @@ function handleInternal(request, response, pathname, params, state) {
       envelope({
         gateway_status: status,
         controller_version: "1.1.0-beta.5",
-        gateway: { id, name, last_seen, offline_after_ms, agent_version },
+        gateway: {
+          id,
+          name,
+          last_seen,
+          offline_after_ms,
+          agent_version,
+          public_address: "203.0.113.24",
+          public_address_updated_at: now,
+          latitude: 31.2304,
+          longitude: 121.4737,
+        },
         topology: realtimeSnapshot(now, scenario).gateway_health.topology,
       }),
     );
@@ -951,6 +1136,71 @@ function handleInternal(request, response, pathname, params, state) {
   }
   if (path === "applications" && request.method === "GET") {
     json(response, 200, envelope(applicationRows(now)));
+    return true;
+  }
+  if (path === "insights/behavior-history" && request.method === "GET") {
+    json(
+      response,
+      200,
+      envelope({
+        contract: "insights-behaviors-history-v1",
+        availability_state: "disabled",
+        scope: "internet",
+        window: null,
+        retention_days: 30,
+        truncated: false,
+        items: [],
+      }),
+    );
+    return true;
+  }
+  if (path === "insights/behaviors" && request.method === "GET") {
+    if (Array.from(params.keys()).length > 0) {
+      json(response, 400, {
+        schema_version: 1,
+        error: {
+          code: "invalid_query",
+          message: "unknown query parameters are not allowed",
+        },
+      });
+      return true;
+    }
+    json(
+      response,
+      200,
+      envelope({
+        contract: "insights-behaviors-summary-v1",
+        availability_state: "disabled",
+        scope: "internet",
+        window: null,
+        computed_at_ms: null,
+        coverage: {
+          basis: "contribution_minute",
+          requested: null,
+          effective: null,
+          retained_from: null,
+          retention_clipped: false,
+          confirmed_from: null,
+          history_unconfirmed: true,
+          complete: false,
+          scan_partial: false,
+          detail_loss: {
+            known: false,
+            rows: 0,
+            bytes: 0,
+            first_ms: null,
+            last_ms: null,
+            since_ms: null,
+            overlaps_window: false,
+          },
+          completeness: "unavailable",
+          reason_codes: [],
+        },
+        active_count: 0,
+        truncated: false,
+        items: [],
+      }),
+    );
     return true;
   }
   if (path === "insights" && request.method === "GET") {
@@ -1039,14 +1289,23 @@ function handleInternal(request, response, pathname, params, state) {
     return true;
   }
   if (path === "clients" && request.method === "GET") {
-    json(response, 200, envelope(clientRows(now, scenario)));
+    json(
+      response,
+      200,
+      envelope(
+        applyClientOverrides(clientRows(now, scenario), state.clientOverrides),
+      ),
+    );
     return true;
   }
   if (path.startsWith("clients/") && request.method === "GET") {
-    const [, id, relation] = path.split("/");
-    const client =
-      clientRows(now, scenario).find((row) => String(row.id) === id) ??
-      clientRows(now, scenario)[0];
+    const [, id, relation, version] = path.split("/");
+    const clients = applyClientOverrides(
+      clientRows(now, scenario),
+      state.clientOverrides,
+    );
+    const client = clients.find((row) => String(row.id) === id) ?? clients[0];
+    const truncated = shouldTruncate(request, params);
     if (!relation)
       json(
         response,
@@ -1076,23 +1335,224 @@ function handleInternal(request, response, pathname, params, state) {
           })),
         }),
       );
-    else if (relation === "applications")
+    else if (relation === "associations" && version === "v2") {
+      const applications = applicationRows(now).slice(
+        0,
+        client.id === 101 ? 2 : 1,
+      );
+      const appItems = applications.filter(
+        (row) => row.application_id !== "unknown",
+      );
+      const unknownApplications = applications.filter(
+        (row) => row.application_id === "unknown",
+      );
+      const domains = domainRows(now);
+      const destinations = destinationRows(now);
+      const ports = portRows(now);
       json(
         response,
         200,
-        envelope(applicationRows(now).slice(0, client.id === 101 ? 2 : 1)),
+        maybeTruncated(
+          envelope({
+            contract: "client-associations-v2",
+            coverage: {
+              rollup: rollupCoverage(now),
+              session: associationCoverage(now),
+            },
+            applications: associationGroup(appItems, unknownApplications),
+            domains: associationGroup(domains),
+            destinations: associationGroup(destinations),
+            ports: associationGroup(
+              ports,
+              [],
+              "session_lifetime",
+              "coverage.session",
+            ),
+            session: {
+              applications: associationGroup(
+                appItems,
+                unknownApplications,
+                "session_lifetime",
+                "coverage.session",
+              ),
+              domains: associationGroup(
+                domains,
+                [],
+                "session_lifetime",
+                "coverage.session",
+              ),
+              destinations: associationGroup(
+                destinations,
+                [],
+                "session_lifetime",
+                "coverage.session",
+              ),
+            },
+            totals: {
+              rollup: associationBucket([...appItems, ...unknownApplications]),
+              session: associationBucket([...appItems, ...unknownApplications]),
+            },
+          }),
+          truncated,
+        ),
+      );
+    } else if (relation === "associations") {
+      const applications = applicationRows(now).slice(
+        0,
+        client.id === 101 ? 2 : 1,
+      );
+      json(
+        response,
+        200,
+        maybeTruncated(
+          envelope({
+            applications,
+            domains: domainRows(now),
+            destinations: destinationRows(now),
+          }),
+          truncated,
+        ),
+      );
+    } else if (relation === "applications")
+      json(
+        response,
+        200,
+        maybeTruncated(
+          envelope(applicationRows(now).slice(0, client.id === 101 ? 2 : 1)),
+          truncated,
+        ),
       );
     else if (relation === "domains")
-      json(response, 200, envelope(domainRows(now)));
+      json(response, 200, maybeTruncated(envelope(domainRows(now)), truncated));
     else if (relation === "destinations")
-      json(response, 200, envelope(destinationRows(now)));
+      json(
+        response,
+        200,
+        maybeTruncated(envelope(destinationRows(now)), truncated),
+      );
+    else if (relation === "flows" && version === "v2")
+      json(
+        response,
+        200,
+        maybeTruncated(
+          envelope({
+            items: flowRows(now).filter((row) => row.client_id === client.id),
+            coverage: associationCoverage(now),
+          }),
+          truncated,
+        ),
+      );
     else if (relation === "flows")
       json(
         response,
         200,
-        envelope(flowRows(now).filter((row) => row.client_id === client.id)),
+        maybeTruncated(
+          envelope(flowRows(now).filter((row) => row.client_id === client.id)),
+          truncated,
+        ),
       );
-    else
+    else if (relation === "behavior-history") {
+      json(
+        response,
+        200,
+        envelope({
+          contract: "client-behaviors-history-v1",
+          availability_state: "ready",
+          scope: "internet",
+          window: { from_ms: now - 86_400_000, to_ms: now },
+          retention_days: 30,
+          truncated: false,
+          items: [],
+        }),
+      );
+    } else if (relation === "behaviors") {
+      if (Array.from(params.keys()).length > 0) {
+        json(response, 400, {
+          schema_version: 1,
+          error: {
+            code: "invalid_query",
+            message: "unknown query parameters are not allowed",
+          },
+        });
+      } else {
+        const windowTo = Math.floor(now / 60_000) * 60_000;
+        const windowFrom = windowTo - 600_000;
+        const windowBounds = { from_ms: windowFrom, to_ms: windowTo };
+        const completeCoverage = {
+          basis: "contribution_minute",
+          requested: windowBounds,
+          effective: windowBounds,
+          retained_from: windowFrom - 86_400_000,
+          retention_clipped: false,
+          confirmed_from: windowFrom - 86_400_000,
+          history_unconfirmed: false,
+          complete: true,
+          scan_partial: false,
+          detail_loss: {
+            known: true,
+            rows: 0,
+            bytes: 0,
+            first_ms: null,
+            last_ms: null,
+            since_ms: windowFrom - 86_400_000,
+            overlaps_window: false,
+          },
+          completeness: "complete",
+          reason_codes: [],
+        };
+        json(
+          response,
+          200,
+          envelope({
+            contract: "client-behaviors-v1",
+            availability_state: "ready",
+            scope: "internet",
+            window: windowBounds,
+            computed_at_ms: windowTo + 5_000,
+            coverage: completeCoverage,
+            truncated: false,
+            items:
+              client.id === 101
+                ? [
+                    {
+                      behavior_id: "multi_peer_upload",
+                      state: "active",
+                      rule_version: "tb-v1",
+                      stable_group_id: "port:192.0.2.10:6:51413",
+                      group: {
+                        kind: "port",
+                        gateway_id: 1,
+                        device_id: client.id,
+                        client_ip: "192.0.2.10",
+                        protocol: 6,
+                        client_port: 51413,
+                        scope: "internet",
+                      },
+                      window: windowBounds,
+                      consecutive_hits: 2,
+                      consecutive_misses: 0,
+                      active_since_window_end_ms: windowTo - 60_000,
+                      last_evaluated_window_end_ms: windowTo,
+                      evidence: {
+                        upload_bytes: 94_371_840,
+                        download_bytes: 12_582_912,
+                        active_upload_minutes: 8,
+                        active_download_minutes: 4,
+                        distinct_remote_ips: 612,
+                        distinct_remote_ports: 540,
+                        unique_sessions: 780,
+                        bidirectional_peers: 84,
+                        top10_peer_upload_bytes: 18_874_368,
+                        unknown_bytes: 73_400_320,
+                      },
+                      coverage: completeCoverage,
+                    },
+                  ]
+                : [],
+          }),
+        );
+      }
+    } else
       json(response, 404, {
         schema_version: 1,
         error: { message: "not found" },
@@ -1101,6 +1561,102 @@ function handleInternal(request, response, pathname, params, state) {
   }
   if (path === "traffic" && request.method === "GET") {
     const groupBy = params.get("group_by") ?? "none";
+    const includePoints = params.get("include_points") !== "false";
+    const points = includePoints
+      ? realtimeSnapshot(now, scenario).history.map((point) => ({
+          timestamp: point.timestamp,
+          upload_bytes: 500_000,
+          download_bytes: 3_000_000,
+          packets: 1_200,
+          flow_count: 8,
+        }))
+      : [];
+    const breakdown =
+      groupBy === "category"
+        ? [
+            {
+              id: "web",
+              name: "web",
+              mac: null,
+              upload_bytes: 60_000_000,
+              download_bytes: 340_000_000,
+              packets: 210_000,
+              flow_count: 95,
+              last_seen: now - 15_000,
+            },
+            {
+              id: "streaming",
+              name: "streaming",
+              mac: null,
+              upload_bytes: 20_000_000,
+              download_bytes: 230_000_000,
+              packets: 130_000,
+              flow_count: 24,
+              last_seen: now - 20_000,
+            },
+            {
+              id: "ai",
+              name: "ai",
+              mac: null,
+              upload_bytes: 15_000_000,
+              download_bytes: 65_000_000,
+              packets: 42_000,
+              flow_count: 14,
+              last_seen: now - 25_000,
+            },
+            {
+              id: "file_transfer",
+              name: "file_transfer",
+              mac: null,
+              upload_bytes: 10_000_000,
+              download_bytes: 50_000_000,
+              packets: 36_000,
+              flow_count: 11,
+              last_seen: now - 30_000,
+            },
+            {
+              id: "cloud",
+              name: "cloud",
+              mac: null,
+              upload_bytes: 12_000_000,
+              download_bytes: 28_000_000,
+              packets: 22_000,
+              flow_count: 16,
+              last_seen: now - 35_000,
+            },
+            {
+              id: "social",
+              name: "social",
+              mac: null,
+              upload_bytes: 4_000_000,
+              download_bytes: 16_000_000,
+              packets: 11_000,
+              flow_count: 9,
+              last_seen: now - 40_000,
+            },
+            {
+              id: "unknown",
+              name: "unknown",
+              mac: null,
+              upload_bytes: 2_000_000,
+              download_bytes: 8_000_000,
+              packets: 5_000,
+              flow_count: 6,
+              last_seen: now - 45_000,
+            },
+          ]
+        : [
+            {
+              id: "1",
+              name: "Office Laptop",
+              mac: "00:11:22:33:44:55",
+              upload_bytes: 20_000_000,
+              download_bytes: 120_000_000,
+              packets: 45_000,
+              flow_count: 24,
+              last_seen: now - 30_000,
+            },
+          ];
     json(
       response,
       200,
@@ -1109,25 +1665,8 @@ function handleInternal(request, response, pathname, params, state) {
         to: Number(params.get("to") ?? now),
         bucket_ms: 60_000,
         group_by: groupBy,
-        points: realtimeSnapshot(now, scenario).history.map((point) => ({
-          timestamp: point.timestamp,
-          upload_bytes: 500_000,
-          download_bytes: 3_000_000,
-          packets: 1_200,
-          flow_count: 8,
-        })),
-        breakdown: [
-          {
-            id: "1",
-            name: "Office Laptop",
-            mac: "00:11:22:33:44:55",
-            upload_bytes: 20_000_000,
-            download_bytes: 120_000_000,
-            packets: 45_000,
-            flow_count: 24,
-            last_seen: now - 30_000,
-          },
-        ],
+        points,
+        breakdown,
       }),
     );
     return true;
@@ -1584,13 +2123,23 @@ function handlePolicies(request, response, path, params, state) {
   return true;
 }
 
-export function createMockCollectorServer() {
+export function createMockCollectorServer(options = {}) {
+  const initialScenario = ["live", "offline", "hfo"].includes(options.scenario)
+    ? options.scenario
+    : "live";
+  const demo = Boolean(options.demo);
+  const demoState = demo ? createDemoState(gatewayId) : null;
   const state = {
-    scenario: "live",
+    scenario: initialScenario,
+    demo,
     authDelayMs: 0,
-    policies: [],
+    policies: demoState ? demoState.policies : [],
     policyEvents: [],
-    policyRevision: 0,
+    policyRevision: demoState ? 1 : 0,
+    clientOverrides: new Map(),
+    retention: demoState ? demoState.retention : null,
+    iconCache: demoState ? demoState.iconCache : null,
+    reporting: demoState ? demoState.reporting : null,
   };
   return http.createServer((request, response) => {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");

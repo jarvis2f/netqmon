@@ -1,9 +1,9 @@
 use super::*;
 
-pub(super) fn read_page_metadata(
+pub(super) fn read_page_metadata_with_size(
     path: &Path,
     budget: &SessionScanBudget,
-) -> Result<ArrowReaderMetadata, QueryError> {
+) -> Result<(u64, ArrowReaderMetadata), QueryError> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     if len < 8 {
@@ -23,10 +23,16 @@ pub(super) fn read_page_metadata(
     file.seek(SeekFrom::Start(metadata_offset))?;
     file.read_exact(&mut metadata)?;
     let metadata = ParquetMetaDataReader::decode_metadata(&metadata).map_err(io::Error::other)?;
-    Ok(
-        ArrowReaderMetadata::try_new(Arc::new(metadata), Default::default())
-            .map_err(io::Error::other)?,
-    )
+    let arrow_meta = ArrowReaderMetadata::try_new(Arc::new(metadata), Default::default())
+        .map_err(io::Error::other)?;
+    Ok((8 + u64::from(metadata_len), arrow_meta))
+}
+
+pub(super) fn read_page_metadata(
+    path: &Path,
+    budget: &SessionScanBudget,
+) -> Result<ArrowReaderMetadata, QueryError> {
+    read_page_metadata_with_size(path, budget).map(|(_, metadata)| metadata)
 }
 
 pub(super) fn page_row_group_builder(
@@ -431,6 +437,7 @@ pub(super) fn read_single_session_row(
     Err(invalid_data("sidx pointed to missing row in Parquet"))
 }
 
+#[cfg(test)]
 pub(super) fn read_pruned_session_rows(
     path: &Path,
     from_ms: i64,
@@ -581,6 +588,588 @@ pub(super) fn read_pruned_app_client_rows(
     }
     crate::page_cache::completed_read(path, file_bytes);
     Ok(())
+}
+
+pub(super) struct ClientScanDecoded {
+    pub row_groups: usize,
+    pub rows: usize,
+}
+
+const CLIENT_ASSOCIATION_COLUMNS: [&str; 17] = [
+    "session_id",
+    "started_at_ms",
+    "last_seen_at_ms",
+    "protocol",
+    "remote_port",
+    "device_id",
+    "scope",
+    "ip_version",
+    "remote_ip",
+    "application_id",
+    "protocol_id",
+    "category_id",
+    "domain_id",
+    "upload_bytes",
+    "download_bytes",
+    "packets",
+    "conf",
+];
+
+const CLIENT_FLOW_KEY_COLUMNS: [&str; 7] = [
+    "session_id",
+    "last_seen_at_ms",
+    "device_id",
+    "scope",
+    "upload_bytes",
+    "download_bytes",
+    "packets",
+];
+
+fn column_index(
+    schema: &parquet::schema::types::SchemaDescriptor,
+    name: &str,
+) -> io::Result<usize> {
+    schema
+        .columns()
+        .iter()
+        .position(|column| column.name() == name)
+        .ok_or_else(|| invalid_data(format!("missing {name} column in session Parquet")))
+}
+
+fn row_group_in_window(
+    metadata: &parquet::file::metadata::ParquetMetaData,
+    row_group: usize,
+    last_seen_col: usize,
+    from_ms: i64,
+    to_ms: i64,
+) -> bool {
+    match metadata.row_groups()[row_group]
+        .column(last_seen_col)
+        .statistics()
+    {
+        Some(Statistics::Int64(stats)) => {
+            let min_ok = stats.max_opt().is_none_or(|&max| max >= from_ms);
+            let max_ok = stats.min_opt().is_none_or(|&min| min < to_ms);
+            min_ok && max_ok
+        }
+        _ => true,
+    }
+}
+
+fn row_group_max_last_seen(
+    metadata: &parquet::file::metadata::ParquetMetaData,
+    row_group: usize,
+    last_seen_col: usize,
+) -> i64 {
+    match metadata.row_groups()[row_group]
+        .column(last_seen_col)
+        .statistics()
+    {
+        Some(Statistics::Int64(stats)) => stats.max_opt().copied().unwrap_or(i64::MAX),
+        _ => i64::MAX,
+    }
+}
+
+fn reserve_projection(
+    metadata: &parquet::file::metadata::ParquetMetaData,
+    row_group: usize,
+    columns: &[&str],
+    budget: &SessionScanBudget,
+) -> Result<(), QueryError> {
+    let schema = metadata.file_metadata().schema_descr();
+    let rg = &metadata.row_groups()[row_group];
+    let mut bytes = 0u64;
+    for name in columns {
+        let index = column_index(schema, name)?;
+        bytes = bytes
+            .saturating_add(u64::try_from(rg.column(index).compressed_size()).unwrap_or(u64::MAX));
+    }
+    budget.charge_bytes(bytes)
+}
+
+fn charge_batch(batch: &RecordBatch, budget: &SessionScanBudget) -> Result<(), QueryError> {
+    let bytes = batch
+        .columns()
+        .iter()
+        .map(|column| column.get_buffer_memory_size() as u64)
+        .fold(0, u64::saturating_add);
+    budget.charge_bytes(bytes)?;
+    budget.charge_rows(batch.num_rows())
+}
+
+fn row_group_may_contain_device(
+    metadata: &parquet::file::metadata::ParquetMetaData,
+    row_group: usize,
+    device_col: usize,
+    device_id: u64,
+) -> bool {
+    match metadata.row_groups()[row_group]
+        .column(device_col)
+        .statistics()
+    {
+        Some(Statistics::Int64(stats)) => {
+            if let (Some(&min), Some(&max)) = (stats.min_opt(), stats.max_opt())
+                && min >= 0
+                && max >= 0
+            {
+                let min_u = min as u64;
+                let max_u = max as u64;
+                return min_u <= device_id && device_id <= max_u;
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Stream the association projection of one cold part for a single device.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(super) fn read_pruned_client_association_rows(
+    path: &Path,
+    metadata: &ArrowReaderMetadata,
+    from_ms: i64,
+    to_ms: i64,
+    device_id: u64,
+    scope: Option<u8>,
+    budget: &SessionScanBudget,
+    visit: &mut impl FnMut(&ColdClientAssociationRow<'_>) -> Result<(), QueryError>,
+) -> Result<ClientScanDecoded, QueryError> {
+    let schema = metadata.parquet_schema().clone();
+    let last_seen_col = column_index(&schema, "last_seen_at_ms")?;
+    let device_col = column_index(&schema, "device_id")?;
+    let mut selected = Vec::new();
+    for row_group in 0..metadata.metadata().row_groups().len() {
+        if !row_group_in_window(
+            metadata.metadata(),
+            row_group,
+            last_seen_col,
+            from_ms,
+            to_ms,
+        ) || !row_group_may_contain_device(metadata.metadata(), row_group, device_col, device_id)
+        {
+            continue;
+        }
+        reserve_projection(
+            metadata.metadata(),
+            row_group,
+            &CLIENT_ASSOCIATION_COLUMNS,
+            budget,
+        )?;
+        selected.push(row_group);
+    }
+    if selected.is_empty() {
+        return Ok(ClientScanDecoded {
+            row_groups: 0,
+            rows: 0,
+        });
+    }
+    let row_groups = selected.len();
+    let mask = ProjectionMask::columns(&schema, CLIENT_ASSOCIATION_COLUMNS);
+    let reader =
+        ParquetRecordBatchReaderBuilder::new_with_metadata(File::open(path)?, metadata.clone())
+            .with_projection(mask)
+            .with_row_groups(selected)
+            .with_batch_size(SESSION_BATCH_ROWS)
+            .build()
+            .map_err(io::Error::other)?;
+    let mut decoded_rows = 0usize;
+    for batch in reader {
+        budget.check_deadline()?;
+        let batch = batch.map_err(io::Error::other)?;
+        charge_batch(&batch, budget)?;
+        decoded_rows += batch.num_rows();
+        let ids = batch
+            .column_by_name("session_id")
+            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+            .ok_or_else(|| invalid_data("invalid session_id column in session Parquet"))?;
+        let started = batch
+            .column_by_name("started_at_ms")
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+            .ok_or_else(|| invalid_data("invalid started_at_ms column in session Parquet"))?;
+        let last_seen = batch
+            .column_by_name("last_seen_at_ms")
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+            .ok_or_else(|| invalid_data("invalid last_seen_at_ms column in session Parquet"))?;
+        let transport_protocols = batch
+            .column_by_name("protocol")
+            .and_then(|c| c.as_any().downcast_ref::<UInt8Array>())
+            .ok_or_else(|| invalid_data("invalid protocol column in session Parquet"))?;
+        let remote_ports = batch
+            .column_by_name("remote_port")
+            .and_then(|c| c.as_any().downcast_ref::<UInt16Array>())
+            .ok_or_else(|| invalid_data("invalid remote_port column in session Parquet"))?;
+        let devices = batch
+            .column_by_name("device_id")
+            .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid_data("invalid device_id column in session Parquet"))?;
+        let scopes = batch
+            .column_by_name("scope")
+            .and_then(|c| c.as_any().downcast_ref::<UInt8Array>())
+            .ok_or_else(|| invalid_data("invalid scope column in session Parquet"))?;
+        let ip_versions = batch
+            .column_by_name("ip_version")
+            .and_then(|c| c.as_any().downcast_ref::<UInt8Array>())
+            .ok_or_else(|| invalid_data("invalid ip_version column in session Parquet"))?;
+        let remote_ips = batch
+            .column_by_name("remote_ip")
+            .and_then(|c| c.as_any().downcast_ref::<BinaryArray>())
+            .ok_or_else(|| invalid_data("invalid remote_ip column in session Parquet"))?;
+        let applications = batch
+            .column_by_name("application_id")
+            .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid_data("invalid application_id column in session Parquet"))?;
+        let protocols = batch
+            .column_by_name("protocol_id")
+            .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid_data("invalid protocol_id column in session Parquet"))?;
+        let categories = batch
+            .column_by_name("category_id")
+            .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid_data("invalid category_id column in session Parquet"))?;
+        let domains = batch
+            .column_by_name("domain_id")
+            .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid_data("invalid domain_id column in session Parquet"))?;
+        let uploads = batch
+            .column_by_name("upload_bytes")
+            .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid_data("invalid upload_bytes column in session Parquet"))?;
+        let downloads = batch
+            .column_by_name("download_bytes")
+            .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid_data("invalid download_bytes column in session Parquet"))?;
+        let packets = batch
+            .column_by_name("packets")
+            .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid_data("invalid packets column in session Parquet"))?;
+        let confidences = batch
+            .column_by_name("conf")
+            .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+            .ok_or_else(|| invalid_data("invalid conf column in session Parquet"))?;
+        for row in 0..batch.num_rows() {
+            if devices.value(row) != device_id {
+                continue;
+            }
+            let last_seen_at_ms = last_seen.value(row);
+            if last_seen_at_ms < from_ms || last_seen_at_ms >= to_ms {
+                continue;
+            }
+            if scope.is_some_and(|scope| scopes.value(row) != scope) {
+                continue;
+            }
+            if !crate::store::has_traffic(
+                uploads.value(row),
+                downloads.value(row),
+                packets.value(row),
+            ) {
+                continue;
+            }
+            visit(&ColdClientAssociationRow {
+                session_id: ids.value(row),
+                started_at_ms: started.value(row),
+                last_seen_at_ms,
+                protocol: transport_protocols.value(row),
+                remote_port: remote_ports.value(row),
+                ip_version: ip_versions.value(row),
+                remote_ip: remote_ips.value(row),
+                application_id: applications.value(row),
+                protocol_id: protocols.value(row),
+                category_id: categories.value(row),
+                domain_id: domains.value(row),
+                upload_bytes: uploads.value(row),
+                download_bytes: downloads.value(row),
+                packets: packets.value(row),
+                confidence: confidences.value(row),
+            })?;
+        }
+    }
+    Ok(ClientScanDecoded {
+        row_groups,
+        rows: decoded_rows,
+    })
+}
+
+/// Stream lightweight keys of one cold part from its newest row group down,
+/// invoking `stop` with each row group's maximum last-seen before decoding it.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(super) fn read_pruned_client_flow_keys(
+    path: &Path,
+    metadata: &ArrowReaderMetadata,
+    from_ms: i64,
+    to_ms: i64,
+    device_id: u64,
+    scope: Option<u8>,
+    budget: &SessionScanBudget,
+    visit: &mut impl FnMut(usize, usize, &ColdClientFlowKey<'_>) -> Result<(), QueryError>,
+    stop: &mut impl FnMut(i64) -> bool,
+) -> Result<ClientScanDecoded, QueryError> {
+    let schema = metadata.parquet_schema().clone();
+    let last_seen_col = column_index(&schema, "last_seen_at_ms")?;
+    let device_col = column_index(&schema, "device_id")?;
+    let mut row_groups = 0usize;
+    let mut decoded_rows = 0usize;
+    for row_group in (0..metadata.metadata().row_groups().len()).rev() {
+        if !row_group_in_window(
+            metadata.metadata(),
+            row_group,
+            last_seen_col,
+            from_ms,
+            to_ms,
+        ) || !row_group_may_contain_device(metadata.metadata(), row_group, device_col, device_id)
+        {
+            continue;
+        }
+        if stop(row_group_max_last_seen(
+            metadata.metadata(),
+            row_group,
+            last_seen_col,
+        )) {
+            break;
+        }
+        reserve_projection(
+            metadata.metadata(),
+            row_group,
+            &CLIENT_FLOW_KEY_COLUMNS,
+            budget,
+        )?;
+        row_groups += 1;
+        let mask = ProjectionMask::columns(&schema, CLIENT_FLOW_KEY_COLUMNS);
+        let reader =
+            ParquetRecordBatchReaderBuilder::new_with_metadata(File::open(path)?, metadata.clone())
+                .with_projection(mask)
+                .with_row_groups(vec![row_group])
+                .with_batch_size(SESSION_BATCH_ROWS)
+                .build()
+                .map_err(io::Error::other)?;
+        let mut base = 0usize;
+        for batch in reader {
+            budget.check_deadline()?;
+            let batch = batch.map_err(io::Error::other)?;
+            charge_batch(&batch, budget)?;
+            decoded_rows += batch.num_rows();
+            let ids = batch
+                .column_by_name("session_id")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+                .ok_or_else(|| invalid_data("invalid session_id column in session Parquet"))?;
+            let last_seen = batch
+                .column_by_name("last_seen_at_ms")
+                .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+                .ok_or_else(|| invalid_data("invalid last_seen_at_ms column in session Parquet"))?;
+            let devices = batch
+                .column_by_name("device_id")
+                .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+                .ok_or_else(|| invalid_data("invalid device_id column in session Parquet"))?;
+            let scopes = batch
+                .column_by_name("scope")
+                .and_then(|c| c.as_any().downcast_ref::<UInt8Array>())
+                .ok_or_else(|| invalid_data("invalid scope column in session Parquet"))?;
+            let uploads = batch
+                .column_by_name("upload_bytes")
+                .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+                .ok_or_else(|| invalid_data("invalid upload_bytes column in session Parquet"))?;
+            let downloads = batch
+                .column_by_name("download_bytes")
+                .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+                .ok_or_else(|| invalid_data("invalid download_bytes column in session Parquet"))?;
+            let packets = batch
+                .column_by_name("packets")
+                .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+                .ok_or_else(|| invalid_data("invalid packets column in session Parquet"))?;
+            for row in 0..batch.num_rows() {
+                let last_seen_at_ms = last_seen.value(row);
+                if last_seen_at_ms < from_ms || last_seen_at_ms >= to_ms {
+                    continue;
+                }
+                if devices.value(row) != device_id {
+                    continue;
+                }
+                if scope.is_some_and(|scope| scopes.value(row) != scope) {
+                    continue;
+                }
+                if !crate::store::has_traffic(
+                    uploads.value(row),
+                    downloads.value(row),
+                    packets.value(row),
+                ) {
+                    continue;
+                }
+                let row_offset = base + row;
+                visit(
+                    row_group,
+                    row_offset,
+                    &ColdClientFlowKey {
+                        session_id: ids.value(row),
+                        last_seen_at_ms,
+                    },
+                )?;
+            }
+            base += batch.num_rows();
+        }
+    }
+    Ok(ClientScanDecoded {
+        row_groups,
+        rows: decoded_rows,
+    })
+}
+
+/// Borrowed columns required by recognition diagnostics summaries.
+#[derive(Debug)]
+pub(crate) struct ColdRecognitionRow<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) upload_bytes: u64,
+    pub(crate) download_bytes: u64,
+    pub(crate) packets: u64,
+    pub(crate) application_id: u64,
+    pub(crate) protocol_id: u64,
+    pub(crate) domain_id: u64,
+    pub(crate) evidence_json: &'a str,
+}
+
+const RECOGNITION_COLUMNS: [&str; 9] = [
+    "session_id",
+    "last_seen_at_ms",
+    "upload_bytes",
+    "download_bytes",
+    "packets",
+    "application_id",
+    "protocol_id",
+    "domain_id",
+    "evidence_json",
+];
+
+/// Stream only the 9 columns needed for recognition diagnostics from one cold
+/// session Parquet file, pruning row groups by `last_seen_at_ms` and reusing
+/// cached Parquet footer metadata.
+pub(super) fn read_pruned_recognition_rows(
+    path: &Path,
+    metadata: &ArrowReaderMetadata,
+    from_ms: i64,
+    to_ms: i64,
+    visit: &mut impl FnMut(&ColdRecognitionRow<'_>) -> io::Result<()>,
+) -> io::Result<()> {
+    let schema = metadata.parquet_schema().clone();
+    let last_seen_col = column_index(&schema, "last_seen_at_ms")?;
+    let mut selected = Vec::new();
+    for row_group in 0..metadata.metadata().row_groups().len() {
+        if row_group_in_window(
+            metadata.metadata(),
+            row_group,
+            last_seen_col,
+            from_ms,
+            to_ms,
+        ) {
+            selected.push(row_group);
+        }
+    }
+    if selected.is_empty() {
+        return Ok(());
+    }
+    let mask = ProjectionMask::columns(&schema, RECOGNITION_COLUMNS);
+    let reader =
+        ParquetRecordBatchReaderBuilder::new_with_metadata(File::open(path)?, metadata.clone())
+            .with_projection(mask)
+            .with_row_groups(selected)
+            .with_batch_size(SESSION_BATCH_ROWS)
+            .build()
+            .map_err(io::Error::other)?;
+    for batch in reader {
+        let batch = batch.map_err(io::Error::other)?;
+        let ids = batch
+            .column_by_name("session_id")
+            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+            .ok_or_else(|| invalid_data("invalid session_id column in session Parquet"))?;
+        let last_seen = batch
+            .column_by_name("last_seen_at_ms")
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+            .ok_or_else(|| invalid_data("invalid last_seen_at_ms column in session Parquet"))?;
+        let uploads = batch
+            .column_by_name("upload_bytes")
+            .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid_data("invalid upload_bytes column in session Parquet"))?;
+        let downloads = batch
+            .column_by_name("download_bytes")
+            .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid_data("invalid download_bytes column in session Parquet"))?;
+        let packets = batch
+            .column_by_name("packets")
+            .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid_data("invalid packets column in session Parquet"))?;
+        let applications = batch
+            .column_by_name("application_id")
+            .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid_data("invalid application_id column in session Parquet"))?;
+        let protocols = batch
+            .column_by_name("protocol_id")
+            .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid_data("invalid protocol_id column in session Parquet"))?;
+        let domains = batch
+            .column_by_name("domain_id")
+            .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid_data("invalid domain_id column in session Parquet"))?;
+        let evidences = batch
+            .column_by_name("evidence_json")
+            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+            .ok_or_else(|| invalid_data("invalid evidence_json column in session Parquet"))?;
+        for row in 0..batch.num_rows() {
+            let last_seen_at_ms = last_seen.value(row);
+            if last_seen_at_ms < from_ms || last_seen_at_ms >= to_ms {
+                continue;
+            }
+            visit(&ColdRecognitionRow {
+                session_id: ids.value(row),
+                upload_bytes: uploads.value(row),
+                download_bytes: downloads.value(row),
+                packets: packets.value(row),
+                application_id: applications.value(row),
+                protocol_id: protocols.value(row),
+                domain_id: domains.value(row),
+                evidence_json: evidences.value(row),
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Decode the selected row offsets of one cold row group exactly once.
+pub(super) fn materialize_pruned_flow_rows(
+    path: &Path,
+    metadata: &ArrowReaderMetadata,
+    row_group: usize,
+    offsets: &[usize],
+    budget: &SessionScanBudget,
+) -> Result<Vec<ColdSessionRow>, QueryError> {
+    if offsets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rg = metadata
+        .metadata()
+        .row_groups()
+        .get(row_group)
+        .ok_or_else(|| invalid_data("materialize row_group out of range"))?;
+    let rg_rows = usize::try_from(rg.num_rows()).map_err(invalid_data)?;
+    budget.charge_bytes(u64::try_from(rg.compressed_size()).map_err(invalid_data)?)?;
+    let selection = build_row_selection(offsets, rg_rows);
+    let reader =
+        ParquetRecordBatchReaderBuilder::new_with_metadata(File::open(path)?, metadata.clone())
+            .with_row_groups(vec![row_group])
+            .with_row_selection(selection)
+            .build()
+            .map_err(io::Error::other)?;
+    let mut rows = Vec::with_capacity(offsets.len());
+    for batch in reader {
+        budget.check_deadline()?;
+        let batch = batch.map_err(io::Error::other)?;
+        let bytes = batch
+            .columns()
+            .iter()
+            .map(|column| column.get_buffer_memory_size() as u64)
+            .fold(0, u64::saturating_add);
+        budget.charge_bytes(bytes)?;
+        for row in 0..batch.num_rows() {
+            rows.push(decode_session_row(&batch, row)?);
+        }
+    }
+    Ok(rows)
 }
 
 pub(super) fn read_all_session_rows(path: &Path) -> io::Result<Vec<ColdSessionRow>> {

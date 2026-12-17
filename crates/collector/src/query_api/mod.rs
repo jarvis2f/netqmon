@@ -13,7 +13,6 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusqlite::OptionalExtension;
 use rusqlite::params;
-use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -30,6 +29,10 @@ const MAX_PAGE_SIZE: u32 = 200;
 const MAX_OFFSET: u64 = 1_000_000;
 const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
 const DEFAULT_GATEWAY_OFFLINE_AFTER_MS: u64 = 30_000;
+/// Coordinates are only served from a recent address observation; a WAN that
+/// changed while echo discovery was blocked must not keep drawing arcs from an
+/// old location.
+const GATEWAY_PUBLIC_ADDRESS_TTL_MS: u64 = DAY_MS;
 const DEFAULT_INSIGHT_WINDOW_MS: u64 = DAY_MS;
 const MAX_INSIGHT_WINDOW_MS: u64 = 30 * DAY_MS;
 const TRAFFIC_BACKEND_UNAVAILABLE: &str = "traffic storage backend unavailable";
@@ -51,8 +54,10 @@ pub(crate) fn effective_application_id<'a>(
     }
 }
 
+mod behaviors;
 mod execution;
 mod geo_accumulator;
+mod geo_cache;
 pub(crate) mod store;
 
 mod flows;
@@ -67,6 +72,19 @@ pub(crate) fn router() -> Router<CollectorState> {
         .route("/internal/overview/status", get(overview_status))
         .route("/internal/traffic", get(traffic))
         .route("/internal/clients", get(clients))
+        .route(
+            "/internal/clients/{id}/behaviors",
+            get(behaviors::client_behaviors),
+        )
+        .route(
+            "/internal/clients/{id}/behavior-history",
+            get(behaviors::client_behavior_history),
+        )
+        .route(
+            "/internal/clients/{id}/associations/v2",
+            get(client_associations_v2),
+        )
+        .route("/internal/clients/{id}/flows/v2", get(client_flows_v2))
         .route(
             "/internal/clients/{id}",
             get(client_detail).put(update_client_info),
@@ -84,6 +102,14 @@ pub(crate) fn router() -> Router<CollectorState> {
         .route("/internal/destinations", get(destinations))
         .route("/internal/geo", get(geo_summary))
         .route("/internal/insights", get(insights))
+        .route(
+            "/internal/insights/behaviors",
+            get(behaviors::insights_behaviors),
+        )
+        .route(
+            "/internal/insights/behavior-history",
+            get(behaviors::insights_behavior_history),
+        )
         .route("/internal/flows", get(flows))
         .route("/internal/flows/{id}", get(flow_detail))
         .route(
@@ -122,6 +148,7 @@ async fn get_license(State(state): State<CollectorState>) -> Response {
             data: status,
             pagination: None,
             precision: None,
+            truncated: false,
         })
         .into_response(),
         Err(error) => api_error(
@@ -149,6 +176,7 @@ async fn activate_license(
             data: status,
             pagination: None,
             precision: None,
+            truncated: false,
         })
         .into_response(),
         Err(error) => api_error(StatusCode::BAD_GATEWAY, "license_activation_failed", &error),
@@ -162,6 +190,7 @@ async fn check_license(State(state): State<CollectorState>) -> Response {
             data: status,
             pagination: None,
             precision: None,
+            truncated: false,
         })
         .into_response(),
         Err(error) => api_error(StatusCode::BAD_GATEWAY, "license_check_failed", &error),
@@ -245,6 +274,12 @@ struct SuccessEnvelope<T> {
     pagination: Option<Pagination>,
     #[serde(skip_serializing_if = "Option::is_none")]
     precision: Option<Value>,
+    #[serde(skip_serializing_if = "is_false")]
+    truncated: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Serialize)]
@@ -297,6 +332,10 @@ fn query_window(from: Option<u64>, to: Option<u64>) -> Result<Option<(i64, i64)>
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TrafficQuery {
@@ -307,6 +346,8 @@ struct TrafficQuery {
     offset: Option<u64>,
     scope: Option<String>,
     direction: Option<String>,
+    #[serde(default = "default_true")]
+    include_points: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -452,12 +493,125 @@ async fn overview_status(State(state): State<CollectorState>) -> Response {
         gateway["offline_after_ms"] = json!(offline_after_ms);
         gateway
     });
+    let gateway_id = gateway
+        .as_ref()
+        .and_then(|gateway| gateway["id"].as_str())
+        .map(str::to_owned);
+    let record = gateway_id
+        .as_deref()
+        .and_then(|id| stored_gateway_public_address(&inner.storage, id));
+    let (public_address, public_address_updated_at) = fresh_gateway_public_address(record);
+    let (latitude, longitude) = public_address.as_deref().map_or((None, None), |address| {
+        gateway_coordinates(inner.geo_provider.as_ref(), address)
+    });
+    let gateway = gateway.map(|mut gateway| {
+        if let Some(object) = gateway.as_object_mut() {
+            object.insert("public_address".to_owned(), json!(public_address));
+            object.insert(
+                "public_address_updated_at".to_owned(),
+                json!(public_address_updated_at),
+            );
+            object.insert("latitude".to_owned(), json!(latitude));
+            object.insert("longitude".to_owned(), json!(longitude));
+        }
+        gateway
+    });
+    let session_storage = state.session_storage_health.as_ref().map(|health| {
+        health
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    });
+    let storage_warning = session_storage.as_ref().and_then(|health| {
+        if !health.detail_loss.known {
+            return Some(
+                "session detail completeness is unconfirmed; the durable marker is missing or unreadable"
+                    .to_owned(),
+            );
+        }
+        if health.detail_loss.rows > 0 {
+            return Some(format!(
+                "session detail loss: {} rows / {} bytes between {} and {}; completeness confirmed from {}",
+                health.detail_loss.rows,
+                health.detail_loss.bytes,
+                health.detail_loss.first_ms.unwrap_or_default(),
+                health.detail_loss.last_ms.unwrap_or_default(),
+                health.detail_loss.since_ms.unwrap_or_default(),
+            ));
+        }
+        if health.retained_unarchived > 0 {
+            return Some(format!(
+                "{} session rows are waiting for the cold archive",
+                health.retained_unarchived
+            ));
+        }
+        health.last_error.as_ref().map(|error| {
+            format!("session archive maintenance failed {error}")
+        })
+    });
     api_ok(json!({
         "gateway_status": gateway_status,
         "gateway": gateway,
         "controller_version": env!("CARGO_PKG_VERSION"),
         "topology": topology,
+        "storage": {
+            "session_archive": session_storage,
+            "warning": storage_warning,
+        },
     }))
+}
+
+/// Reads the latest stored public address, keeping query failures non-fatal.
+fn stored_gateway_public_address(
+    storage: &netqmon_storage::Storage,
+    gateway_id: &str,
+) -> Option<netqmon_storage::GatewayPublicAddressRecord> {
+    match storage.gateway_public_address(gateway_id) {
+        Ok(record) => record,
+        Err(error) => {
+            tracing::warn!(%error, "Gateway public address history could not be read");
+            None
+        }
+    }
+}
+
+/// Returns the address when the observation is recent enough to describe the
+/// current WAN, plus the observation time for operators and clients.
+fn fresh_gateway_public_address(
+    record: Option<netqmon_storage::GatewayPublicAddressRecord>,
+) -> (Option<String>, Option<u64>) {
+    let updated_at = record.as_ref().map(|record| record.updated_at);
+    let now = now_ms();
+    let address = record.and_then(|record| {
+        (now.saturating_sub(record.updated_at) <= GATEWAY_PUBLIC_ADDRESS_TTL_MS)
+            .then_some(record.address)
+    });
+    (address, updated_at)
+}
+
+/// Geolocates the gateway WAN address reported by the agent.
+fn gateway_coordinates(
+    geo_provider: &dyn GeoProvider,
+    public_address: &str,
+) -> (Option<f64>, Option<f64>) {
+    let Some(ip) = public_address.parse::<IpAddr>().ok() else {
+        return (None, None);
+    };
+    match geo_provider.lookup(ip) {
+        Ok(Some(record)) => (
+            record
+                .latitude
+                .filter(|value| value.is_finite() && (-90.0..=90.0).contains(value)),
+            record
+                .longitude
+                .filter(|value| value.is_finite() && (-180.0..=180.0).contains(value)),
+        ),
+        Ok(None) => (None, None),
+        Err(error) => {
+            tracing::warn!(%ip, %error, "Gateway geo lookup failed");
+            (None, None)
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -503,6 +657,23 @@ async fn overview(
                 let warning = capture_warning(&gateway_status, &snapshot);
                 if let Some(gateway) = value["gateway"].as_object_mut() {
                     let health = snapshot.gateway_health.as_ref();
+                    let record = gateway
+                        .get("id")
+                        .and_then(|id| id.as_str())
+                        .and_then(|id| stored_gateway_public_address(&inner.storage, id));
+                    let (public_address, public_address_updated_at) =
+                        fresh_gateway_public_address(record);
+                    let (latitude, longitude) =
+                        public_address.as_deref().map_or((None, None), |address| {
+                            gateway_coordinates(inner.geo_provider.as_ref(), address)
+                        });
+                    gateway.insert("public_address".to_owned(), json!(public_address));
+                    gateway.insert(
+                        "public_address_updated_at".to_owned(),
+                        json!(public_address_updated_at),
+                    );
+                    gateway.insert("latitude".to_owned(), json!(latitude));
+                    gateway.insert("longitude".to_owned(), json!(longitude));
                     if let Some(health) = health {
                         gateway.insert("agent_version".to_owned(), json!(health.agent_version));
                         gateway.insert("kernel_version".to_owned(), json!(health.kernel_version));
@@ -655,9 +826,11 @@ async fn traffic(
         page,
         scope,
         direction,
+        query.include_points,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn traffic_breakdown(
     state: &CollectorState,
     from: u64,
@@ -666,11 +839,20 @@ fn traffic_breakdown(
     page: Page,
     scope: Option<i64>,
     direction: Option<i64>,
+    include_points: bool,
 ) -> Response {
     let inner = state.query();
     if let Some(traffic_queries) = &state.traffic_queries {
         return store::serve(traffic_queries, |queries| {
-            queries.traffic(&inner, (from, to), group_by, page, scope, direction)
+            queries.traffic(
+                &inner,
+                (from, to),
+                group_by,
+                page,
+                scope,
+                direction,
+                include_points,
+            )
         });
     }
     if let Some(clickhouse) = inner.storage.clickhouse_storage() {
@@ -686,6 +868,7 @@ fn traffic_breakdown(
                 scope,
                 direction,
                 bucket_ms,
+                include_points,
             )
             .map(|mut data| {
                 if group_by == "application" {
@@ -933,16 +1116,30 @@ async fn client_related(
         Ok(value) => value,
         Err(message) => return api_error(StatusCode::BAD_REQUEST, "invalid_scope", message),
     };
-    let inner = state.query();
+    // Resolve the client identity via the bounded in-memory cache (falling back
+    // to SQLite only on miss) before any traffic scan starts.
+    let identity = match state.resolve_device_identity(id) {
+        Ok(identity) => identity,
+        Err(error) => return store::respond(Err(error)),
+    };
+    let classifier = state.query_classifier.clone();
     if let Some(traffic_queries) = &state.traffic_queries {
         return store::serve(traffic_queries, |queries| {
-            queries.client_related(&inner, id, &relation, page, (from, to), scope)
+            queries.client_related(
+                &classifier,
+                identity.as_ref(),
+                &relation,
+                page,
+                (from, to),
+                scope,
+            )
         });
     }
+    let inner = state.query();
     if let Some(clickhouse) = inner.storage.clickhouse_storage() {
         if !matches!(
             relation.as_str(),
-            "traffic" | "applications" | "domains" | "destinations" | "flows"
+            "traffic" | "applications" | "domains" | "destinations" | "flows" | "associations"
         ) {
             return api_error(
                 StatusCode::NOT_FOUND,
@@ -950,40 +1147,404 @@ async fn client_related(
                 "client relation was not found",
             );
         }
+        if relation == "associations" {
+            let mut combined = serde_json::Map::new();
+            for relation in ["applications", "domains", "destinations"] {
+                let value = match clickhouse.query_client_related(
+                    id,
+                    relation,
+                    from,
+                    to,
+                    scope,
+                    page.limit,
+                    page.offset,
+                ) {
+                    Ok(value) => {
+                        enrich_clickhouse_client_relation(relation, value, &inner.classifier)
+                    }
+                    Err(error) => return storage_error(error),
+                };
+                combined.insert(relation.to_owned(), value);
+            }
+            return api_ok(Value::Object(combined));
+        }
         return clickhouse
             .query_client_related(id, &relation, from, to, scope, page.limit, page.offset)
-            .map(|mut value| {
-                if let Some(items) = value.as_array_mut() {
-                    if matches!(relation.as_str(), "applications" | "flows") {
-                        for item in items {
-                            let app = item["application_id"]
-                                .as_str()
-                                .or_else(|| item["application"].as_str())
-                                .unwrap_or("unknown");
-                            let metadata = inner.classifier.application_metadata(app);
-                            if relation == "applications" {
-                                if let Some(object) = item.as_object_mut() {
-                                    object.insert(
-                                        "name".to_owned(),
-                                        json!(metadata.as_ref().map(|value| value.name.clone())),
-                                    );
-                                    object.insert("icon".to_owned(), icon_json(metadata));
-                                }
-                            } else if let Some(object) = item.as_object_mut() {
-                                object.insert(
-                                    "application_name".to_owned(),
-                                    json!(metadata.as_ref().map(|value| value.name.clone())),
-                                );
-                                object.insert("icon".to_owned(), icon_json(metadata));
-                            }
-                        }
-                    }
-                }
-                value
-            })
+            .map(|value| enrich_clickhouse_client_relation(&relation, value, &inner.classifier))
             .map_or_else(storage_error, api_ok);
     }
     storage_error(TRAFFIC_BACKEND_UNAVAILABLE)
+}
+
+#[allow(clippy::too_many_lines)]
+async fn client_associations_v2(
+    State(state): State<CollectorState>,
+    Path(id): Path<String>,
+    query: Result<Query<RelatedQuery>, QueryRejection>,
+) -> Response {
+    let Ok(id) = id.parse::<i64>() else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client_id",
+            "client id must be an integer",
+        );
+    };
+    if id <= 0 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client_id",
+            "client id must be positive",
+        );
+    }
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(error) => {
+            return api_error(StatusCode::BAD_REQUEST, "invalid_query", &error.body_text());
+        }
+    };
+    let page = match Page::parse(Ok(Query(PageQuery {
+        limit: query.limit,
+        offset: query.offset,
+    }))) {
+        Ok(page) => page,
+        Err(response) => return *response,
+    };
+    let to = query.to.unwrap_or_else(now_ms);
+    let from = query.from.unwrap_or_else(|| to.saturating_sub(DAY_MS));
+    if from >= to {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_time_range",
+            "from must be less than to",
+        );
+    }
+    let scope = match traffic_scope(query.scope.as_deref().unwrap_or("internet")) {
+        Ok(value) => value,
+        Err(message) => return api_error(StatusCode::BAD_REQUEST, "invalid_scope", message),
+    };
+    let identity = match state.resolve_device_identity(id) {
+        Ok(identity) => identity,
+        Err(error) => return store::respond(Err(error)),
+    };
+    let classifier = state.query_classifier.clone();
+    let geo_provider = state.query_geo_provider();
+    if let Some(traffic_queries) = &state.traffic_queries {
+        return store::serve(traffic_queries, |queries| {
+            store::respond(
+                queries
+                    .client_associations_v2(
+                        &classifier,
+                        geo_provider.as_ref(),
+                        identity.as_ref(),
+                        page,
+                        (from, to),
+                        scope,
+                    )
+                    .map(api_ok),
+            )
+        });
+    }
+    let inner = state.query();
+    if let Some(clickhouse) = inner.storage.clickhouse_storage() {
+        let mut combined = serde_json::Map::new();
+        for relation in ["applications", "domains", "destinations"] {
+            let value = match clickhouse.query_client_related(
+                id,
+                relation,
+                from,
+                to,
+                scope,
+                page.limit,
+                page.offset,
+            ) {
+                Ok(value) => enrich_clickhouse_client_relation(relation, value, &inner.classifier),
+                Err(error) => return storage_error(error),
+            };
+            combined.insert(relation.to_owned(), value);
+        }
+        return api_ok(clickhouse_associations_v2_payload(&combined, from, to));
+    }
+    storage_error(TRAFFIC_BACKEND_UNAVAILABLE)
+}
+
+async fn client_flows_v2(
+    State(state): State<CollectorState>,
+    Path(id): Path<String>,
+    query: Result<Query<RelatedQuery>, QueryRejection>,
+) -> Response {
+    let Ok(id) = id.parse::<i64>() else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client_id",
+            "client id must be an integer",
+        );
+    };
+    if id <= 0 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client_id",
+            "client id must be positive",
+        );
+    }
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(error) => {
+            return api_error(StatusCode::BAD_REQUEST, "invalid_query", &error.body_text());
+        }
+    };
+    let page = match Page::parse(Ok(Query(PageQuery {
+        limit: query.limit,
+        offset: query.offset,
+    }))) {
+        Ok(page) => page,
+        Err(response) => return *response,
+    };
+    let to = query.to.unwrap_or_else(now_ms);
+    let from = query.from.unwrap_or_else(|| to.saturating_sub(DAY_MS));
+    if from >= to {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_time_range",
+            "from must be less than to",
+        );
+    }
+    let scope = match traffic_scope(query.scope.as_deref().unwrap_or("internet")) {
+        Ok(value) => value,
+        Err(message) => return api_error(StatusCode::BAD_REQUEST, "invalid_scope", message),
+    };
+    let identity = match state.resolve_device_identity(id) {
+        Ok(identity) => identity,
+        Err(error) => return store::respond(Err(error)),
+    };
+    let classifier = state.query_classifier.clone();
+    if let Some(traffic_queries) = &state.traffic_queries {
+        return store::serve(traffic_queries, |queries| {
+            store::respond(
+                queries
+                    .client_flows_v2(&classifier, identity.as_ref(), page, (from, to), scope)
+                    .map(api_ok),
+            )
+        });
+    }
+    let inner = state.query();
+    if let Some(clickhouse) = inner.storage.clickhouse_storage() {
+        return match clickhouse.query_client_related(
+            id,
+            "flows",
+            from,
+            to,
+            scope,
+            page.limit,
+            page.offset,
+        ) {
+            Ok(value) => api_ok(clickhouse_flows_v2_payload(value, from, to)),
+            Err(error) => storage_error(error),
+        };
+    }
+    storage_error(TRAFFIC_BACKEND_UNAVAILABLE)
+}
+
+fn clickhouse_flows_v2_payload(value: Value, from: u64, to: u64) -> Value {
+    json!({
+        "items": value.as_array().cloned().unwrap_or_default(),
+        "coverage": {
+            "basis": "session_lifetime",
+            "requested": {"from": from, "to": to},
+            "effective": {"from": from, "to": to},
+            "retained_from": 0,
+            "retention_clipped": false,
+            "confirmed_from": null,
+            "history_unconfirmed": true,
+            "complete": false,
+            "scan_partial": false,
+            "page_truncated": false,
+            "rows_decoded": 0,
+            "rows_matched": 0,
+            "parts_skipped": 0,
+            "detail_loss": {
+                "known": false,
+                "rows": 0,
+                "bytes": 0,
+                "first_ms": null,
+                "last_ms": null,
+                "since_ms": null,
+                "overlaps_window": false,
+            },
+        },
+    })
+}
+
+fn enrich_clickhouse_client_relation(
+    relation: &str,
+    mut value: Value,
+    classifier: &crate::classifier::ClassifierHandle,
+) -> Value {
+    if let Some(items) = value.as_array_mut() {
+        if matches!(relation, "applications" | "flows") {
+            for item in items {
+                let app = item["application_id"]
+                    .as_str()
+                    .or_else(|| item["application"].as_str())
+                    .unwrap_or("unknown");
+                let metadata = classifier.application_metadata(app);
+                if relation == "applications" {
+                    if let Some(object) = item.as_object_mut() {
+                        object.insert(
+                            "name".to_owned(),
+                            json!(metadata.as_ref().map(|value| value.name.clone())),
+                        );
+                        object.insert("icon".to_owned(), icon_json(metadata));
+                    }
+                } else if let Some(object) = item.as_object_mut() {
+                    object.insert(
+                        "application_name".to_owned(),
+                        json!(metadata.as_ref().map(|value| value.name.clone())),
+                    );
+                    object.insert("icon".to_owned(), icon_json(metadata));
+                }
+            }
+        }
+    }
+    value
+}
+
+fn clickhouse_association_bucket(items: &[Value]) -> Value {
+    let mut upload = 0_u64;
+    let mut download = 0_u64;
+    let mut packets = 0_u64;
+    let mut flows = 0_u64;
+    let mut first_seen: Option<u64> = None;
+    let mut last_seen: Option<u64> = None;
+    for item in items {
+        let number = |key: &str| item[key].as_u64().unwrap_or(0);
+        upload = upload.saturating_add(number("upload_bytes"));
+        download = download.saturating_add(number("download_bytes"));
+        packets = packets.saturating_add(number("packets"));
+        flows = flows.saturating_add(number("flow_count"));
+        if let Some(value) = item["first_seen"].as_u64() {
+            first_seen = Some(first_seen.map_or(value, |current| current.min(value)));
+        }
+        if let Some(value) = item["last_seen"].as_u64() {
+            last_seen = Some(last_seen.map_or(value, |current| current.max(value)));
+        }
+    }
+    json!({
+        "upload_bytes": upload,
+        "download_bytes": download,
+        "packets": packets,
+        "flow_count": flows,
+        "first_seen": first_seen,
+        "last_seen": last_seen,
+    })
+}
+
+fn clickhouse_association_group(
+    value: &Value,
+    partial: bool,
+    basis: &str,
+    coverage_ref: &str,
+) -> Value {
+    let items = value.as_array().cloned().unwrap_or_default();
+    let total = clickhouse_association_bucket(&items);
+    let empty = clickhouse_association_bucket(&[]);
+    json!({
+        "items": items,
+        "unattributed": {"unknown": empty, "other": empty},
+        "partial": partial,
+        "truncated": false,
+        "total": total,
+        "total_items": items.len(),
+        "basis": basis,
+        "coverage_ref": coverage_ref,
+    })
+}
+
+/// Wrap the ClickHouse relation arrays in the versioned aggregate shape.
+/// ClickHouse has no durable session detail marker, so the session side stays
+/// explicitly unconfirmed instead of being reported as complete.
+fn clickhouse_associations_v2_payload(
+    combined: &serde_json::Map<String, Value>,
+    from: u64,
+    to: u64,
+) -> Value {
+    let group = |key: &str| {
+        combined.get(key).map_or_else(
+            || {
+                clickhouse_association_group(
+                    &Value::Array(Vec::new()),
+                    false,
+                    "rollup_window",
+                    "coverage.rollup",
+                )
+            },
+            |value| clickhouse_association_group(value, false, "rollup_window", "coverage.rollup"),
+        )
+    };
+    let applications = group("applications");
+    let domains = group("domains");
+    let destinations = group("destinations");
+    let totals = combined
+        .get("applications")
+        .and_then(Value::as_array)
+        .map_or_else(
+            || clickhouse_association_bucket(&[]),
+            |items| clickhouse_association_bucket(items),
+        );
+    let session_coverage = json!({
+        "basis": "session_lifetime",
+        "requested": {"from": from, "to": to},
+        "effective": {"from": from, "to": to},
+        "retained_from": 0,
+        "retention_clipped": false,
+        "confirmed_from": null,
+        "history_unconfirmed": true,
+        "complete": false,
+        "scan_partial": false,
+        "page_truncated": false,
+        "rows_decoded": 0,
+        "rows_matched": 0,
+        "parts_skipped": 0,
+        "detail_loss": {
+            "known": false,
+            "rows": 0,
+            "bytes": 0,
+            "first_ms": null,
+            "last_ms": null,
+            "since_ms": null,
+            "overlaps_window": false,
+        },
+    });
+    json!({
+        "contract": "client-associations-v2",
+        "coverage": {
+            "rollup": {
+                "basis": "rollup_window",
+                "requested": {"from": from, "to": to},
+                "effective": {"from": from, "to": to},
+                "complete": false,
+                "precision": null,
+            },
+            "session": session_coverage,
+        },
+        "applications": applications,
+        "domains": domains,
+        "destinations": destinations,
+        "ports": clickhouse_association_group(
+            &Value::Array(Vec::new()),
+            true,
+            "session_lifetime",
+            "coverage.session",
+        ),
+        "session": {
+            "applications": group("applications"),
+            "domains": group("domains"),
+            "destinations": group("destinations"),
+        },
+        "totals": {
+            "rollup": totals,
+            "session": clickhouse_association_bucket(&[]),
+        },
+    })
 }
 
 async fn applications(
@@ -1488,21 +2049,10 @@ fn build_destination_row(
     domain: Option<String>,
     client_count: i64,
     application_id: Option<String>,
+    geo: netqmon_geo::GeoRecord,
     inner: &crate::QueryContext<'_>,
-    lang: Option<&str>,
 ) -> Value {
     let remote_ip = format_ip(address);
-    let geo = remote_ip
-        .parse::<IpAddr>()
-        .ok()
-        .and_then(|ip| match inner.geo_provider.lookup_with_lang(ip, lang) {
-            Ok(record) => record,
-            Err(error) => {
-                tracing::warn!(%ip, %error, "Geo lookup failed");
-                None
-            }
-        })
-        .unwrap_or_default();
     let application_metadata = application_id
         .as_deref()
         .filter(|id| !id.is_empty() && *id != "unknown")
@@ -1632,22 +2182,11 @@ async fn insights(
     storage_error(TRAFFIC_BACKEND_UNAVAILABLE)
 }
 
-fn accumulate_geo_value(
-    inner: &crate::QueryContext<'_>,
+fn accumulate_geo_record(
     accumulator: &mut geo_accumulator::GeoAccumulator,
-    address: Vec<u8>,
+    record: Option<netqmon_geo::GeoRecord>,
     bytes: u64,
-    lang: Option<&str>,
 ) -> rusqlite::Result<()> {
-    let record = format_ip(&address).parse::<IpAddr>().ok().and_then(|ip| {
-        match inner.geo_provider.lookup_with_lang(ip, lang) {
-            Ok(record) => record,
-            Err(error) => {
-                tracing::warn!(%ip, %error, "Geo lookup failed");
-                None
-            }
-        }
-    });
     let Some(record) = record else {
         accumulator.add_unknown(bytes);
         return Ok(());
@@ -1665,6 +2204,25 @@ fn accumulate_geo_value(
         accumulator.add_asn(asn, organization, bytes)?;
     }
     Ok(())
+}
+
+fn accumulate_geo_value(
+    inner: &crate::QueryContext<'_>,
+    accumulator: &mut geo_accumulator::GeoAccumulator,
+    address: Vec<u8>,
+    bytes: u64,
+    lang: Option<&str>,
+) -> rusqlite::Result<()> {
+    let record = crate::decode_ip(&address).and_then(|ip| {
+        match inner.geo_provider.lookup_with_lang(ip, lang) {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(%ip, %error, "Geo lookup failed");
+                None
+            }
+        }
+    });
+    accumulate_geo_record(accumulator, record, bytes)
 }
 
 fn geo_summary_value(
@@ -1742,101 +2300,134 @@ fn geo_summary_value(
     })
 }
 
-fn query_clients(
+fn query_clients_page(
     connection: &Connection,
-    page: Page,
-    projected_traffic: &str,
+    page_rows: &[(i64, i64, i64, i64)],
     traffic_last_seen: &HashMap<i64, i64>,
-) -> rusqlite::Result<(Vec<Value>, u64)> {
-    let total: i64 = scalar(connection, "SELECT COUNT(*) FROM devices", [])?;
-    let traffic_json = projected_traffic;
-    let last_traffic_seen_map = traffic_last_seen;
-    let sql = "WITH client_page AS (
-             SELECT d.id AS device_id,
-                    COALESCE(SUM(t.upload_bytes), 0) AS upload_bytes,
-                    COALESCE(SUM(t.download_bytes), 0) AS download_bytes,
-                    COALESCE(SUM(t.flow_count), 0) AS flow_count,
-                    SUM(COALESCE(t.upload_bytes, 0) + COALESCE(t.download_bytes, 0)) AS sort_bytes
-             FROM devices d LEFT JOIN (
-                 SELECT value->>0 AS device_id, value->>1 AS upload_bytes,
-                        value->>2 AS download_bytes, value->>3 AS flow_count
-                 FROM json_each(?3)
-             ) t ON t.device_id = d.id
-             GROUP BY d.id ORDER BY sort_bytes DESC, d.id LIMIT ?1 OFFSET ?2
-         )
-         SELECT d.id, d.mac, COALESCE(d.display_name, d.hostname, ''), d.vendor,
-                COALESCE(d.device_type_override, d.device_type), d.os_family, d.model, d.identity_confidence,
-                COALESCE((SELECT json_group_array(json_object(
-                    'source', e.source, 'field', e.field, 'value', e.value,
-                    'confidence', e.confidence, 'first_seen', e.first_seen,
-                    'last_seen', e.last_seen, 'hit_count', e.hit_count,
-                    'metadata_json', e.metadata_json))
-                  FROM device_evidence e WHERE e.gateway_id = d.gateway_id AND e.mac = d.mac), '[]'),
-                d.vendor_confidence, d.device_type_confidence, d.os_confidence,
-                d.model_confidence, d.private_mac, d.last_seen,
-                CAST(NULL AS INTEGER),
-                p.upload_bytes, p.download_bytes, p.flow_count,
-                (SELECT ip FROM device_addresses a WHERE a.device_id = d.id
-                 ORDER BY a.last_seen DESC, a.ip_version LIMIT 1),
-                CASE WHEN (SELECT COUNT(*) FROM device_addresses a WHERE a.device_id=d.id)=1
-                     THEN (SELECT application_id FROM device_addresses a WHERE a.device_id=d.id LIMIT 1)
-                END,
-                CASE WHEN (SELECT COUNT(*) FROM device_addresses a WHERE a.device_id=d.id)=1
-                     THEN (SELECT application_confidence FROM device_addresses a WHERE a.device_id=d.id LIMIT 1)
-                     ELSE 0 END,
-                CASE WHEN (SELECT COUNT(*) FROM device_addresses a WHERE a.device_id=d.id)=1
-                     THEN (SELECT application_source FROM device_addresses a WHERE a.device_id=d.id LIMIT 1)
-                END, d.device_type_override, d.hostname
-         FROM client_page p JOIN devices d ON d.id = p.device_id
-         ORDER BY p.sort_bytes DESC, d.id";
-    let mut statement = connection.prepare(sql)?;
-    let map_row = |row: &Row<'_>| {
-        let device_id: i64 = row.get(0)?;
-        let mac: Vec<u8> = row.get(1)?;
-        let ip = row
-            .get::<_, Option<Vec<u8>>>(19)?
-            .map(|value| format_ip(&value));
-        let last_traffic_seen = last_traffic_seen_map.get(&device_id).copied();
-        Ok(json!({
-            "id": device_id,
-            "mac": format_mac(&mac),
-            "name": row.get::<_, String>(2)?,
-            "vendor": row.get::<_, Option<String>>(3)?,
-            "identity": device_identity_json(row, 3)?,
-            "last_seen": row.get::<_, i64>(14)?,
-            "last_traffic_seen": last_traffic_seen,
-            "upload_bytes": row.get::<_, i64>(16)?,
-            "download_bytes": row.get::<_, i64>(17)?,
-            "flow_count": row.get::<_, i64>(18)?,
-            "ip": ip,
-            "self_host_application": row.get::<_, Option<String>>(20)?.map(|application_id| json!({
-                "application_id": application_id,
-                "confidence": row.get::<_, f64>(21).unwrap_or(0.0),
-                "source": row.get::<_, Option<String>>(22).ok().flatten(),
-                "role": "server",
-            })),
-            "hostname": row.get::<_, Option<String>>(24)?,
-        }))
-    };
-    let values = [
-        SqlValue::Integer(i64::from(page.limit)),
-        SqlValue::Integer(to_i64(page.offset)),
-        SqlValue::Text(traffic_json.to_owned()),
-    ];
-    let items = statement
-        .query_map(rusqlite::params_from_iter(values), map_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok((items, to_u64(total)))
+) -> rusqlite::Result<Vec<Value>> {
+    if page_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut by_id: HashMap<i64, Value> = HashMap::with_capacity(page_rows.len());
+    let traffic_by_id: HashMap<i64, (i64, i64, i64)> = page_rows
+        .iter()
+        .map(|&(id, up, down, flows)| (id, (up, down, flows)))
+        .collect();
+    for chunk in page_rows.chunks(500) {
+        let mut placeholders = String::with_capacity(chunk.len() * 2);
+        for idx in 0..chunk.len() {
+            if idx > 0 {
+                placeholders.push(',');
+            }
+            placeholders.push('?');
+        }
+        let sql = format!(
+            "SELECT d.id, d.mac, COALESCE(d.display_name, d.hostname, ''), d.vendor,
+                    COALESCE(d.device_type_override, d.device_type), d.os_family, d.model, d.identity_confidence,
+                    COALESCE((SELECT json_group_array(json_object(
+                        'source', e.source, 'field', e.field, 'value', e.value,
+                        'confidence', e.confidence, 'first_seen', e.first_seen,
+                        'last_seen', e.last_seen, 'hit_count', e.hit_count,
+                        'metadata_json', e.metadata_json))
+                      FROM device_evidence e WHERE e.gateway_id = d.gateway_id AND e.mac = d.mac), '[]'),
+                    d.vendor_confidence, d.device_type_confidence, d.os_confidence,
+                    d.model_confidence, d.private_mac, d.last_seen,
+                    (SELECT ip FROM device_addresses a WHERE a.device_id = d.id
+                     ORDER BY a.last_seen DESC, a.ip_version LIMIT 1),
+                    CASE WHEN EXISTS(SELECT 1 FROM device_addresses a WHERE a.device_id = d.id)
+                          AND NOT EXISTS(SELECT 1 FROM device_addresses a WHERE a.device_id = d.id LIMIT 1 OFFSET 1)
+                         THEN 1 ELSE 0 END,
+                    (SELECT application_id FROM device_addresses a WHERE a.device_id = d.id LIMIT 1),
+                    (SELECT application_confidence FROM device_addresses a WHERE a.device_id = d.id LIMIT 1),
+                    (SELECT application_source FROM device_addresses a WHERE a.device_id = d.id LIMIT 1),
+                    d.device_type_override, d.hostname
+             FROM devices d
+             WHERE d.id IN ({placeholders})"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let mut rows =
+            statement.query(rusqlite::params_from_iter(chunk.iter().map(|&(id, ..)| id)))?;
+        while let Some(row) = rows.next()? {
+            let device_id: i64 = row.get(0)?;
+            let mac: Vec<u8> = row.get(1)?;
+            let ip = row
+                .get::<_, Option<Vec<u8>>>(15)?
+                .map(|value| format_ip(&value));
+            let single_addr: i64 = row.get(16)?;
+            let self_host_application = if single_addr == 1 {
+                row.get::<_, Option<String>>(17)?.map(|application_id| {
+                    json!({
+                        "application_id": application_id,
+                        "confidence": row.get::<_, f64>(18).unwrap_or(0.0),
+                        "source": row.get::<_, Option<String>>(19).ok().flatten(),
+                        "role": "server",
+                    })
+                })
+            } else {
+                None
+            };
+            let (upload_bytes, download_bytes, flow_count) =
+                traffic_by_id.get(&device_id).copied().unwrap_or((0, 0, 0));
+            let last_traffic_seen = traffic_last_seen.get(&device_id).copied();
+            by_id.insert(
+                device_id,
+                json!({
+                    "id": device_id,
+                    "mac": format_mac(&mac),
+                    "name": row.get::<_, String>(2)?,
+                    "vendor": row.get::<_, Option<String>>(3)?,
+                    "identity": device_identity_json(row, 3)?,
+                    "last_seen": row.get::<_, i64>(14)?,
+                    "last_traffic_seen": last_traffic_seen,
+                    "upload_bytes": upload_bytes,
+                    "download_bytes": download_bytes,
+                    "flow_count": flow_count,
+                    "ip": ip,
+                    "self_host_application": self_host_application,
+                    "hostname": row.get::<_, Option<String>>(21)?,
+                }),
+            );
+        }
+    }
+    let mut items = Vec::with_capacity(page_rows.len());
+    for &(device_id, ..) in page_rows {
+        if let Some(item) = by_id.remove(&device_id) {
+            items.push(item);
+        }
+    }
+    Ok(items)
 }
 
 fn api_ok(data: Value) -> Response {
     success(data, None, None)
 }
 
+/// Successful response whose payload was cut short by the scan budget.
+fn partial_ok(data: Value) -> Response {
+    partial(data, None, None)
+}
+
 fn success(
     data: impl Serialize,
     pagination: Option<Pagination>,
     precision: Option<Value>,
+) -> Response {
+    success_truncated(data, pagination, precision, false)
+}
+
+fn partial(
+    data: impl Serialize,
+    pagination: Option<Pagination>,
+    precision: Option<Value>,
+) -> Response {
+    success_truncated(data, pagination, precision, true)
+}
+
+fn success_truncated(
+    data: impl Serialize,
+    pagination: Option<Pagination>,
+    precision: Option<Value>,
+    truncated: bool,
 ) -> Response {
     (
         StatusCode::OK,
@@ -1845,6 +2436,7 @@ fn success(
             data,
             pagination,
             precision,
+            truncated,
         }),
     )
         .into_response()

@@ -13,6 +13,7 @@ use rusqlite::Transaction;
 use rusqlite::types::{Type, Value};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
+pub mod behavior;
 pub mod control_plane_import;
 pub mod insight_minutes;
 
@@ -21,6 +22,7 @@ mod archive;
 mod cold;
 mod dedup;
 mod dictionary;
+mod domain;
 pub mod engine;
 mod fact;
 mod ingest;
@@ -32,6 +34,7 @@ mod seal;
 mod store;
 
 mod sqlite;
+pub use domain::{MAX_DOMAIN_LENGTH, MAX_LABEL_LENGTH, is_ip_literal_domain, normalize_domain};
 #[cfg(test)]
 use sqlite::SAME_DEVICE_DNS_QUERY;
 pub use sqlite::{SqliteStorage, WalCheckpointStats};
@@ -343,18 +346,21 @@ pub struct RetentionPolicy {
 impl Default for RetentionPolicy {
     fn default() -> Self {
         Self {
-            flow_sessions_days: 1,
-            dns_days: 7,
-            minute_days: 30,
-            hour_days: 365,
-            day_days: 0,
+            flow_sessions_days: 7,
+            dns_days: 0,
+            minute_days: 1,
+            hour_days: 7,
+            day_days: 30,
         }
     }
 }
 
 /// ClickHouse storage and HTTP client.
 pub mod clickhouse;
-pub use clickhouse::{ClickHouseClient, ClickHouseConfig, ClickHouseStorage, from_hex, to_hex};
+pub use clickhouse::{
+    ClickHouseBehaviorClient, ClickHouseClient, ClickHouseConfig, ClickHouseStorage, from_hex,
+    to_hex,
+};
 
 /// Unified storage error covering SQLite, local traffic storage, and `ClickHouse` operations.
 #[derive(Debug)]
@@ -398,6 +404,48 @@ impl From<rusqlite::Error> for StorageError {
 
 pub type StorageResult<T> = Result<T, StorageError>;
 
+/// Latest recorded gateway WAN address and when it changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GatewayPublicAddressRecord {
+    pub address: String,
+    pub updated_at: u64,
+}
+
+/// One persisted traffic behavior episode spanning activation through resolution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BehaviorEpisodeRecord {
+    pub gateway_id: String,
+    pub device_mac: Vec<u8>,
+    pub behavior_id: String,
+    pub stable_group_id: String,
+    pub rule_version: String,
+    pub active_since_window_end_ms: i64,
+    pub group_kind: String,
+    pub client_ip: Option<String>,
+    pub protocol: Option<u8>,
+    pub client_port: Option<u16>,
+    pub state: String,
+    pub started_at_ms: i64,
+    pub ended_at_ms: Option<i64>,
+    pub last_evaluated_window_end_ms: i64,
+    pub peak_consecutive_hits: u64,
+    pub peak_window_from_ms: i64,
+    pub peak_window_to_ms: i64,
+    pub peak_evidence_json: String,
+    pub updated_at_ms: i64,
+}
+
+/// Bounded filter for persisted behavior episode history queries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BehaviorEpisodeQuery {
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub gateway_id: Option<String>,
+    pub device_mac: Option<Vec<u8>>,
+    pub behavior_id: Option<String>,
+    pub limit: usize,
+}
+
 pub trait StorageBackend {
     fn load_setting(&self, key: &str) -> StorageResult<Option<String>>;
     fn save_setting(&mut self, key: &str, value: &str, now_ms: u64) -> StorageResult<()>;
@@ -407,6 +455,64 @@ pub trait StorageBackend {
     ///
     /// Returns an error when backend cannot execute or decode the query.
     fn gateway(&self) -> StorageResult<Option<GatewayRecord>>;
+    /// Records the Gateway public address when it differs from the latest
+    /// stored value, keeping one history row per address change.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the history cannot be read or written.
+    fn record_gateway_public_address(
+        &mut self,
+        gateway_id: &str,
+        address: &str,
+        now_ms: u64,
+    ) -> StorageResult<bool>;
+    /// Returns the latest recorded Gateway public address.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when backend cannot execute or decode the query.
+    fn gateway_public_address(
+        &self,
+        gateway_id: &str,
+    ) -> StorageResult<Option<GatewayPublicAddressRecord>>;
+    /// Inserts or updates one persisted traffic behavior episode.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when backend cannot persist the episode row.
+    fn upsert_behavior_episode(&mut self, record: &BehaviorEpisodeRecord) -> StorageResult<()>;
+    /// Retracts a previously persisted episode invalidated by a late window refold.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when backend cannot remove or tombstone the episode.
+    #[allow(clippy::too_many_arguments)]
+    fn retract_behavior_episode(
+        &mut self,
+        gateway_id: &str,
+        device_mac: &[u8],
+        behavior_id: &str,
+        stable_group_id: &str,
+        rule_version: &str,
+        active_since_window_end_ms: i64,
+        updated_at_ms: i64,
+    ) -> StorageResult<()>;
+    /// Queries bounded persisted behavior episodes overlapping `[from_ms, to_ms)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when backend cannot execute or decode the query.
+    fn query_behavior_episodes(
+        &self,
+        query: &BehaviorEpisodeQuery,
+    ) -> StorageResult<Vec<BehaviorEpisodeRecord>>;
+    /// Deletes persisted behavior episodes older than `cutoff_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when backend cannot execute the retention cleanup.
+    fn prune_behavior_episodes(&mut self, cutoff_ms: i64) -> StorageResult<u64>;
     /// Creates the Gateway if none is enrolled.
     ///
     /// # Errors
@@ -518,6 +624,14 @@ pub trait StorageBackend {
         gateway_id: &str,
         mac: &[u8],
     ) -> StorageResult<Vec<DeviceEvidenceRecord>>;
+    /// Reports whether any DNS observation exists with `expires_at > min_at_ms`.
+    ///
+    /// Callers can use this to skip per-flow storage DNS lookups when no
+    /// unexpired observations exist in storage.
+    fn has_live_dns_observations(&self, _min_at_ms: u64) -> StorageResult<bool> {
+        Ok(true)
+    }
+
     /// Resolves the most recent client-scoped DNS answer valid at a timestamp.
     ///
     /// # Errors
@@ -718,6 +832,60 @@ impl Storage {
         StorageBackend::gateway(self)
     }
 
+    pub fn record_gateway_public_address(
+        &mut self,
+        gateway_id: &str,
+        address: &str,
+        now_ms: u64,
+    ) -> StorageResult<bool> {
+        StorageBackend::record_gateway_public_address(self, gateway_id, address, now_ms)
+    }
+
+    pub fn gateway_public_address(
+        &self,
+        gateway_id: &str,
+    ) -> StorageResult<Option<GatewayPublicAddressRecord>> {
+        StorageBackend::gateway_public_address(self, gateway_id)
+    }
+
+    pub fn upsert_behavior_episode(&mut self, record: &BehaviorEpisodeRecord) -> StorageResult<()> {
+        StorageBackend::upsert_behavior_episode(self, record)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn retract_behavior_episode(
+        &mut self,
+        gateway_id: &str,
+        device_mac: &[u8],
+        behavior_id: &str,
+        stable_group_id: &str,
+        rule_version: &str,
+        active_since_window_end_ms: i64,
+        updated_at_ms: i64,
+    ) -> StorageResult<()> {
+        StorageBackend::retract_behavior_episode(
+            self,
+            gateway_id,
+            device_mac,
+            behavior_id,
+            stable_group_id,
+            rule_version,
+            active_since_window_end_ms,
+            updated_at_ms,
+        )
+    }
+
+    pub fn query_behavior_episodes(
+        &self,
+        query: &BehaviorEpisodeQuery,
+    ) -> StorageResult<Vec<BehaviorEpisodeRecord>> {
+        StorageBackend::query_behavior_episodes(self, query)
+    }
+
+    pub fn prune_behavior_episodes(&mut self, cutoff_ms: i64) -> StorageResult<u64> {
+        StorageBackend::prune_behavior_episodes(self, cutoff_ms)
+    }
+
     pub fn save_gateway(
         &mut self,
         gateway_id: &str,
@@ -822,6 +990,10 @@ impl Storage {
         mac: &[u8],
     ) -> StorageResult<Vec<DeviceEvidenceRecord>> {
         StorageBackend::device_evidence(self, gateway_id, mac)
+    }
+
+    pub fn has_live_dns_observations(&self, min_at_ms: u64) -> StorageResult<bool> {
+        StorageBackend::has_live_dns_observations(self, min_at_ms)
     }
 
     pub fn resolve_domain(
@@ -937,6 +1109,90 @@ impl StorageBackend for Storage {
         match self {
             Self::Sqlite(s) => StorageBackend::gateway(s),
             Self::ClickHouse(c) => StorageBackend::gateway(c),
+        }
+    }
+
+    fn record_gateway_public_address(
+        &mut self,
+        gateway_id: &str,
+        address: &str,
+        now_ms: u64,
+    ) -> StorageResult<bool> {
+        match self {
+            Self::Sqlite(s) => {
+                StorageBackend::record_gateway_public_address(s, gateway_id, address, now_ms)
+            }
+            Self::ClickHouse(c) => {
+                StorageBackend::record_gateway_public_address(c, gateway_id, address, now_ms)
+            }
+        }
+    }
+
+    fn gateway_public_address(
+        &self,
+        gateway_id: &str,
+    ) -> StorageResult<Option<GatewayPublicAddressRecord>> {
+        match self {
+            Self::Sqlite(s) => StorageBackend::gateway_public_address(s, gateway_id),
+            Self::ClickHouse(c) => StorageBackend::gateway_public_address(c, gateway_id),
+        }
+    }
+
+    fn upsert_behavior_episode(&mut self, record: &BehaviorEpisodeRecord) -> StorageResult<()> {
+        match self {
+            Self::Sqlite(s) => StorageBackend::upsert_behavior_episode(s, record),
+            Self::ClickHouse(c) => StorageBackend::upsert_behavior_episode(c, record),
+        }
+    }
+
+    fn retract_behavior_episode(
+        &mut self,
+        gateway_id: &str,
+        device_mac: &[u8],
+        behavior_id: &str,
+        stable_group_id: &str,
+        rule_version: &str,
+        active_since_window_end_ms: i64,
+        updated_at_ms: i64,
+    ) -> StorageResult<()> {
+        match self {
+            Self::Sqlite(s) => StorageBackend::retract_behavior_episode(
+                s,
+                gateway_id,
+                device_mac,
+                behavior_id,
+                stable_group_id,
+                rule_version,
+                active_since_window_end_ms,
+                updated_at_ms,
+            ),
+            Self::ClickHouse(c) => StorageBackend::retract_behavior_episode(
+                c,
+                gateway_id,
+                device_mac,
+                behavior_id,
+                stable_group_id,
+                rule_version,
+                active_since_window_end_ms,
+                updated_at_ms,
+            ),
+        }
+    }
+
+    fn query_behavior_episodes(
+        &self,
+        query: &BehaviorEpisodeQuery,
+    ) -> StorageResult<Vec<BehaviorEpisodeRecord>> {
+        match self {
+            Self::Sqlite(s) => StorageBackend::query_behavior_episodes(s, query),
+            Self::ClickHouse(c) => StorageBackend::query_behavior_episodes(c, query),
+        }
+    }
+
+    fn prune_behavior_episodes(&mut self, cutoff_ms: i64) -> StorageResult<u64> {
+        match self {
+            Self::Sqlite(s) => StorageBackend::prune_behavior_episodes(s, cutoff_ms),
+            Self::ClickHouse(c) => StorageBackend::prune_behavior_episodes(c, cutoff_ms),
         }
     }
 
@@ -1103,6 +1359,13 @@ impl StorageBackend for Storage {
         match self {
             Self::Sqlite(s) => StorageBackend::device_evidence(s, gateway_id, mac),
             Self::ClickHouse(c) => StorageBackend::device_evidence(c, gateway_id, mac),
+        }
+    }
+
+    fn has_live_dns_observations(&self, min_at_ms: u64) -> StorageResult<bool> {
+        match self {
+            Self::Sqlite(s) => StorageBackend::has_live_dns_observations(s, min_at_ms),
+            Self::ClickHouse(c) => StorageBackend::has_live_dns_observations(c, min_at_ms),
         }
     }
 

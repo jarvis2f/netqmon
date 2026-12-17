@@ -2,6 +2,17 @@ use super::*;
 
 static MAINTENANCE_TICK_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Test-only crash injection for the archive/eviction publication order.
+#[cfg(test)]
+fn test_crash_point(point: &str) {
+    if std::env::var("NQM_TEST_CRASH_AT").as_deref() == Ok(point) {
+        std::process::abort();
+    }
+}
+
+#[cfg(not(test))]
+fn test_crash_point(_point: &str) {}
+
 impl TrafficEngine {
     /// Advance traffic retention cutoffs and publish a single new snapshot.
     /// Late writes and evidence use the published cutoffs. Retention cutoffs
@@ -39,12 +50,40 @@ impl TrafficEngine {
     /// Returns [`MaintainRetentionError`] indicating whether the failure happened
     /// before publication or after the commit boundary. The engine retains a
     /// projection so it can keep serving queries and retry trailing maintenance.
+    /// Apply retention and checkpoint maintenance while returning retired-file
+    /// reclamation work as a [`DeferredReclaim`] so the caller can drop the
+    /// engine lock before unlinking old files and running directory `fsync`s.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if retention maintenance or checkpointing fails.
+    pub fn maintain_retention_with_deferred_reclaim(
+        &mut self,
+        now_ms: u64,
+        policy: TrafficRetention,
+        flow_sessions_days: u32,
+    ) -> io::Result<Option<DeferredReclaim>> {
+        self.maintain_retention_core(now_ms, policy, flow_sessions_days, true)
+            .map_err(|err| err.error)
+    }
+
     pub fn maintain_retention_detailed(
         &mut self,
         now_ms: u64,
         policy: TrafficRetention,
         flow_sessions_days: u32,
     ) -> Result<(), MaintainRetentionError> {
+        self.maintain_retention_core(now_ms, policy, flow_sessions_days, false)
+            .map(|_| ())
+    }
+
+    fn maintain_retention_core(
+        &mut self,
+        now_ms: u64,
+        policy: TrafficRetention,
+        flow_sessions_days: u32,
+        defer_reclaim: bool,
+    ) -> Result<Option<DeferredReclaim>, MaintainRetentionError> {
         let policy_days = [
             policy.minute_days,
             policy.hour_days,
@@ -52,7 +91,28 @@ impl TrafficEngine {
             flow_sessions_days,
         ];
         let continuing = self.retention_continuation_policy == Some(policy_days);
-        let result = self.maintain_retention_inner(now_ms, policy, flow_sessions_days, continuing);
+        // Clear the previous tick's error first: a successful tick may still
+        // record a marker write failure deeper in the pipeline.
+        self.session_health.last_error = None;
+        let started = Instant::now();
+        let result = self.maintain_retention_inner(
+            now_ms,
+            policy,
+            flow_sessions_days,
+            continuing,
+            defer_reclaim,
+        );
+        self.session_health.last_tick_duration_ms =
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match &result {
+            Ok(_) => {}
+            Err(error) => {
+                self.session_health.maintenance_failures =
+                    self.session_health.maintenance_failures.saturating_add(1);
+                self.session_health.last_error = Some(error.error.to_string());
+            }
+        }
+        self.publish_session_health();
         self.last_retention_post_commit_failure = result
             .as_ref()
             .is_err_and(|error| error.stage == RetentionCommitStage::PostCommit);
@@ -76,7 +136,8 @@ impl TrafficEngine {
         policy: TrafficRetention,
         flow_sessions_days: u32,
         continuing: bool,
-    ) -> Result<(), MaintainRetentionError> {
+        defer_reclaim: bool,
+    ) -> Result<Option<DeferredReclaim>, MaintainRetentionError> {
         let tick_id = MAINTENANCE_TICK_ID.fetch_add(1, Ordering::Relaxed);
         let post_commit = |error| MaintainRetentionError {
             stage: RetentionCommitStage::PostCommit,
@@ -120,30 +181,45 @@ impl TrafficEngine {
             .map_err(before_publication)?;
         tracing::info!(target: "netqmon::maintenance", tick_id, stage = "disk_estimate", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = 0u64, output_rows = 0u64, estimated_bytes = disk_estimate, executed = true, "maintenance stage complete");
 
-        let pre_session_retained_from_ms = self
-            .sessions_retained_from_ms()
-            .map_err(before_publication)?;
-        let pre_session_generation = self
-            .session_archive
-            .as_ref()
-            .map(|archive| archive.store().current_generation())
-            .transpose()
-            .map_err(before_publication)?
-            .flatten();
-        let stage_started = Instant::now();
-        let archived_candidates = match self.maintain_session_archive(
-            now_ms,
-            cool_before,
-            flow_sessions_days,
-            reservation,
-        ) {
-            Ok(candidates) => candidates,
+        let mut pre_session_retention_error = None;
+        let pre_session_retained_from_ms = match self.sessions_retained_from_ms() {
+            Ok(cutoff) => cutoff,
             Err(error) => {
-                if crate::manifest::was_renamed(self.archive.directory(), &error) {
-                    self.pending_retention_manifest_sync = true;
-                    return Err(post_commit(error));
+                // A sustained failure can leave the cutoff unreadable. Treat
+                // nothing as archived so eviction and the degraded ceiling can
+                // still run; the archive failure is reported below.
+                tracing::warn!(%error, "could not confirm the pre-tick session retention cutoff");
+                self.pending_retention_session_recovery = true;
+                self.pending_retention_checkpoint = true;
+                pre_session_retention_error = Some(error);
+                0
+            }
+        };
+        let pre_session_generation = match self.session_archive.as_ref() {
+            Some(archive) => match archive.store().current_generation() {
+                Ok(generation) => generation,
+                Err(error) => {
+                    // A failing archive must not abort the tick before eviction
+                    // and the degraded ceiling can run.
+                    tracing::warn!(%error, "could not read the pre-tick session generation");
+                    self.pending_retention_session_recovery = true;
+                    None
                 }
-                if let Some(archive) = &self.session_archive {
+            },
+            None => None,
+        };
+        let stage_started = Instant::now();
+        let archive_result =
+            self.maintain_session_archive(now_ms, cool_before, flow_sessions_days, reservation);
+        // An archive failure must not short-circuit the rest of the tick: the
+        // hard ceiling, backlog accounting and degraded path still have to run.
+        let (archived_candidates, mut archive_failure) = match archive_result {
+            Ok(candidates) => (candidates, None),
+            Err(error) => {
+                let failure = if crate::manifest::was_renamed(self.archive.directory(), &error) {
+                    self.pending_retention_manifest_sync = true;
+                    post_commit(error)
+                } else if let Some(archive) = &self.session_archive {
                     match archive.pin_for_query() {
                         Ok(snapshot) => {
                             let generation = snapshot.as_ref().map(|snap| snap.generation());
@@ -154,7 +230,9 @@ impl TrafficEngine {
                             if generation != pre_session_generation {
                                 self.pending_retention_session_recovery = true;
                                 self.pending_retention_checkpoint = true;
-                                return Err(post_commit(error));
+                                post_commit(error)
+                            } else {
+                                before_publication(error)
                             }
                         }
                         Err(read_error) => {
@@ -162,31 +240,53 @@ impl TrafficEngine {
                             self.sessions_retained_from_ms = None;
                             self.pending_retention_session_recovery = true;
                             self.pending_retention_checkpoint = true;
-                            return Err(post_commit(read_error));
+                            post_commit(read_error)
                         }
                     }
-                }
-                return Err(before_publication(error));
+                } else {
+                    before_publication(error)
+                };
+                (Vec::new(), Some(failure))
             }
         };
+        if let Some(error) = pre_session_retention_error
+            && archive_failure.is_none()
+        {
+            archive_failure = Some(before_publication(error));
+        }
         tracing::info!(target: "netqmon::maintenance", tick_id, stage = "session_archive_cow", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = archived_candidates.len(), output_rows = archived_candidates.len(), estimated_bytes = 0u64, executed = true, "maintenance stage complete");
 
-        let post_session_retained_from_ms = self.sessions_retained_from_ms().map_err(|error| {
-            self.pending_retention_session_recovery = true;
-            post_commit(error)
-        })?;
+        test_crash_point("after_archive");
+        // A failed archive publication may also leave the recovered cutoff
+        // unreadable. Fall back to the pre-tick value so eviction still runs;
+        // sessions are then treated as unarchived (never dropped silently).
+        let post_session_retained_from_ms = match self.sessions_retained_from_ms() {
+            Ok(cutoff) => cutoff,
+            Err(error) => {
+                self.pending_retention_session_recovery = true;
+                self.pending_retention_checkpoint = true;
+                tracing::warn!(%error, "could not confirm the post-tick session retention cutoff");
+                if archive_failure.is_none() {
+                    archive_failure = Some(before_publication(error));
+                }
+                pre_session_retained_from_ms
+            }
+        };
         debug_assert!(post_session_retained_from_ms >= pre_session_retained_from_ms);
         let mut committed = post_session_retained_from_ms > pre_session_retained_from_ms;
         let archived_set: HashSet<FlowSessionKey> = archived_candidates.iter().copied().collect();
         let hot_evict_enabled = self.hot_session_evict_enabled();
         let mut projection = self.projection.take().expect("validated projection");
-        let doomed = projection.sessions_to_evict(now_ms, flow_sessions_days);
+        let stale_cutoff = i64::try_from(now_ms.saturating_sub(projection.stale_open_grace_ms))
+            .unwrap_or(i64::MAX);
+        let doomed =
+            projection.sessions_to_evict(now_ms, flow_sessions_days, post_session_retained_from_ms);
         let mut backup = self
             .session_archive
             .is_none()
             .then(|| RetentionProjectionBackup::new(&projection, &doomed));
 
-        let step_result: Result<(), MaintainRetentionError> = (|| {
+        let step_result: Result<Option<DeferredReclaim>, MaintainRetentionError> = (|| {
             let wrap_err = |committed: bool, error| {
                 if committed {
                     post_commit(error)
@@ -199,17 +299,99 @@ impl TrafficEngine {
                 projection.has_archived_sessions = true;
             }
             let evicted = !doomed.is_empty();
-            let cold_app_clients =
-                projection.evict_sessions(&self.ingest, doomed, &archived_set, backup.as_mut());
+            let retention_cutoff = (flow_sessions_days != 0).then(|| {
+                i64::try_from(now_ms.saturating_sub(u64::from(flow_sessions_days) * 86_400_000))
+                    .unwrap_or(i64::MAX)
+            });
+            let hard_ceiling = projection
+                .max_sessions
+                .saturating_mul(SESSION_HARD_CEILING_FACTOR)
+                .max(SESSION_HARD_CEILING_FLOOR);
+            let mut outcome = projection.evict_sessions(
+                &self.ingest,
+                doomed,
+                &archived_set,
+                retention_cutoff,
+                backup.as_mut(),
+            );
+            let clear_before = retention_cutoff.map_or(post_session_retained_from_ms, |cutoff| {
+                cutoff.max(post_session_retained_from_ms)
+            });
+            // Degraded ceiling: write the loss intent durably *before* removing
+            // detail. If the dirty marker cannot be written, keep the sessions
+            // hot (backpressure) and retry on a later tick.
+            if outcome.retained_unarchived > 0
+                && projection.sessions.len() > hard_ceiling
+                && let Some(plan) = projection.plan_degraded_drops(
+                    retention_cutoff,
+                    (cool_before, stale_cutoff, post_session_retained_from_ms),
+                    hard_ceiling,
+                )
+            {
+                if self.detail_loss_retry_ready(now_ms) {
+                    match self.stage_detail_loss(plan.delta, clear_before, now_ms) {
+                        Ok(()) => {
+                            projection.apply_degraded_drops(&self.ingest, &plan);
+                            outcome.detail_dropped = plan.delta.rows;
+                            outcome.dropped_bytes = plan.delta.bytes;
+                            outcome.dropped_first_ms = plan.delta.first_ms;
+                            outcome.dropped_last_ms = plan.delta.last_ms;
+                        }
+                        Err(error) => {
+                            // Do not drop without a durable intent.
+                            self.record_detail_loss_failure(now_ms, &error);
+                            tracing::warn!(
+                                target: "netqmon::maintenance",
+                                tick_id,
+                                retained_for_marker = plan.delta.rows,
+                                "session detail loss marker is not durable; keeping detail hot instead of dropping it"
+                            );
+                        }
+                    }
+                } else {
+                    // A recent marker failure: keep detail resident until the
+                    // bounded retry is due.
+                    tracing::debug!(
+                        target: "netqmon::maintenance",
+                        tick_id,
+                        retained_for_marker = plan.delta.rows,
+                        "detail loss marker retry is backing off"
+                    );
+                }
+            }
+            self.record_session_storage_health(&outcome);
+            if outcome.retained_unarchived > 0 {
+                tracing::warn!(
+                    target: "netqmon::maintenance",
+                    tick_id,
+                    retained_unarchived = outcome.retained_unarchived,
+                    "cold session archive is incomplete; keeping hot session detail for retry"
+                );
+            }
+            if outcome.detail_dropped > 0 {
+                tracing::error!(
+                    target: "netqmon::maintenance",
+                    tick_id,
+                    detail_dropped = outcome.detail_dropped,
+                    "hot session ceiling exceeded while the cold archive is unavailable;                      session detail dropped, rollup bytes preserved"
+                );
+            }
             self.pending_app_client_observations
-                .extend(cold_app_clients);
+                .extend(outcome.app_clients);
+            if outcome.detail_dropped == 0 {
+                // Nothing was staged this tick: clear an expired loss range or
+                // establish the confirmation window.
+                self.clear_expired_detail_loss(clear_before, now_ms);
+                self.ensure_detail_loss_marker(now_ms);
+            }
+            test_crash_point("after_evict");
             if flow_sessions_days != 0 {
                 let cutoff = now_ms.saturating_sub(u64::from(flow_sessions_days) * 86_400_000);
                 projection.prune_summaries_before(&self.ingest, cutoff);
             }
             let stage_started = Instant::now();
             projection
-                .refresh_app_classification(&self.ingest, self.session_archive.as_ref())
+                .refresh_app_classification(&self.ingest, self.session_archive.as_deref())
                 .map_err(|error| wrap_err(committed, error))?;
             tracing::info!(target: "netqmon::maintenance", tick_id, stage = "app_classification_refresh", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = 0u64, output_rows = 0u64, estimated_bytes = 0u64, executed = true, "maintenance stage complete");
             self.prune_unpinned_policy_flows(&projection)
@@ -217,7 +399,7 @@ impl TrafficEngine {
             let hot_evict_keys: HashSet<FlowSessionKey> = if hot_evict_enabled {
                 archived_candidates
                     .into_iter()
-                    .filter(|key| projection.is_hot_evict_eligible(*key, cool_before))
+                    .filter(|key| projection.is_hot_evict_eligible(*key, cool_before, stale_cutoff))
                     .collect()
             } else {
                 HashSet::new()
@@ -244,6 +426,7 @@ impl TrafficEngine {
             let checkpoint_needed = self.pending_retention_checkpoint
                 || self.ingest.needs_rotation()
                 || evicted
+                || outcome.detail_dropped > 0
                 || layout != current
                 || insight_evicted
                 || has_coolable
@@ -261,6 +444,7 @@ impl TrafficEngine {
                 committed
                     || layout != current
                     || rotate_needed
+                    || outcome.detail_dropped > 0
                     || self.pending_retention_checkpoint
                     || self.pending_retention_rotate,
             );
@@ -298,7 +482,7 @@ impl TrafficEngine {
                         if committed && rotate_needed {
                             self.pending_retention_rotate = true;
                         }
-                        return publication.map_err(|error| wrap_err(committed, error));
+                        return Err(wrap_err(committed, publication.unwrap_err()));
                     }
                     self.pending_retention_manifest_sync = true;
                     let effective_cool_before = cold_contrib_enabled().then_some(cool_before);
@@ -314,6 +498,10 @@ impl TrafficEngine {
                 );
                 committed = true;
                 publication.map_err(post_commit)?;
+                // The checkpoint now covers the degradation drops, so the
+                // write-ahead marker can become a clean summary.
+                self.detail_loss_checkpointed = true;
+                self.seal_detail_loss(now_ms);
                 tracing::info!(target: "netqmon::maintenance", tick_id, stage = "projection_checkpoint_write", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = 0u64, output_rows = 0u64, estimated_bytes = disk_estimate, executed = true, "maintenance stage complete");
             }
 
@@ -323,24 +511,32 @@ impl TrafficEngine {
                 Self::rotate(
                     &self.archive,
                     &self.contrib_archive,
-                    self.session_archive.as_ref(),
+                    self.session_archive.as_deref(),
                     &mut self.ingest,
                     &projection,
                 )
                 .map_err(|e| wrap_err(committed, e))?;
                 tracing::info!(target: "netqmon::maintenance", tick_id, stage = "rotate_dictionary_build", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = 0u64, output_rows = 0u64, estimated_bytes = 0u64, executed = true, "maintenance stage complete");
             }
-            let stage_started = Instant::now();
-            Self::reclaim(
-                &self.archive,
-                &self.contrib_archive,
-                self.session_archive.as_ref(),
-                &self.ingest,
-            )
-            .map_err(|error| wrap_err(committed, error))?;
-            tracing::info!(target: "netqmon::maintenance", tick_id, stage = "reclaim", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = 0u64, output_rows = 0u64, estimated_bytes = 0u64, executed = true, "maintenance stage complete");
+            let deferred_reclaim = if defer_reclaim {
+                Some(
+                    self.prepare_deferred_reclaim(tick_id)
+                        .map_err(|error| wrap_err(committed, error))?,
+                )
+            } else {
+                let stage_started = Instant::now();
+                Self::reclaim(
+                    &self.archive,
+                    &self.contrib_archive,
+                    self.session_archive.as_deref(),
+                    &self.ingest,
+                )
+                .map_err(|error| wrap_err(committed, error))?;
+                tracing::info!(target: "netqmon::maintenance", tick_id, stage = "reclaim", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = 0u64, output_rows = 0u64, estimated_bytes = 0u64, executed = true, "maintenance stage complete");
+                None
+            };
             self.pending_retention_rotate = false;
-            Ok(())
+            Ok(deferred_reclaim)
         })();
 
         if step_result.is_err()
@@ -350,7 +546,13 @@ impl TrafficEngine {
             backup.restore(&mut projection);
         }
         self.projection = Some(projection);
-        step_result
+        // The archive failure is reported after the eviction/health/degraded
+        // stages have run, so backpressure and ceiling accounting are not lost.
+        match (step_result, archive_failure) {
+            (Err(error), _) => Err(error),
+            (Ok(_), Some(error)) => Err(error),
+            (Ok(deferred_reclaim), None) => Ok(deferred_reclaim),
+        }
     }
 
     fn apply_published_retention_checkpoint(
@@ -395,7 +597,7 @@ impl TrafficEngine {
         Self::with_unpinned_archives(
             &self.archive,
             &self.contrib_archive,
-            self.session_archive.as_ref(),
+            self.session_archive.as_deref(),
             || {
                 self.ingest
                     .prune_policy_flows(|id| referenced_policy_flows.contains(&id))?;
@@ -424,7 +626,8 @@ impl TrafficEngine {
                         self.sessions_retained_from_ms = Some(
                             manifest.map_or(0, |manifest| manifest.state.sessions_retained_from_ms),
                         );
-                        self.session_archive = Some(archive);
+                        self.session_archive = Some(Arc::new(archive));
+                        self.reset_session_archive_status();
                     }
                     Err(recovery_error) => {
                         tracing::warn!(%recovery_error, "cold session archive recovery failed")
@@ -471,42 +674,73 @@ impl TrafficEngine {
             state.sessions_retained_from_ms = previous_cutoff.max(cutoff);
         }
 
+        let stale_cutoff = {
+            let projection = self.projection()?;
+            i64::try_from(now_ms.saturating_sub(projection.stale_open_grace_ms)).map_err(invalid)?
+        };
         let mut rows = Vec::new();
         let mut archived_candidates = Vec::new();
+        let mut newly_archived: Vec<(FlowSessionKey, u64)> = Vec::new();
+        let mut discovered_status: Vec<(FlowSessionKey, Option<u64>)> = Vec::new();
         for (&key, session) in &self.projection()?.sessions {
             let Some(session_id) = session.cursor_id.as_deref() else {
                 continue;
             };
             let last_seen = last_seen_sort_value(session.fact.last_seen_at_ms);
-            if session.fact.ended_at_ms.is_none() || last_seen < state.sessions_retained_from_ms {
+            // A row already in the archive is refreshed whenever its revision
+            // moves. First-time archiving is gated on readiness: ended sessions
+            // cool with the attribution window, open sessions only after the
+            // stale grace. Archiving never implies the connection ended.
+            if last_seen < state.sessions_retained_from_ms {
                 continue;
             }
-            let existing = snapshot
-                .as_ref()
-                .map(|pin| {
-                    SessionArchive::lookup_in_snapshot(
-                        archive.directory(),
-                        archive.store(),
-                        pin,
-                        session_id,
-                    )
-                })
-                .transpose()?
-                .flatten();
-            let needs_archive = match &existing {
-                Some(row) => row.revision < session.fact.revision,
+            let existing_rev = if session.archive_status_known {
+                session.archived_revision
+            } else {
+                let rev = snapshot
+                    .as_ref()
+                    .map(|pin| {
+                        SessionArchive::lookup_in_snapshot(
+                            archive.directory(),
+                            archive.store(),
+                            pin,
+                            session_id,
+                        )
+                    })
+                    .transpose()?
+                    .flatten()
+                    .map(|row| row.revision);
+                discovered_status.push((key, rev));
+                rev
+            };
+            let needs_archive = match existing_rev {
+                Some(rev) => rev < session.fact.revision,
                 None => {
-                    last_seen < cool_before
-                        && session
-                            .recent_evidence_at_ms
-                            .is_none_or(|at| at < cool_before)
+                    Projection::session_cold_ready(
+                        session,
+                        cool_before,
+                        stale_cutoff,
+                        state.sessions_retained_from_ms,
+                    ) && session
+                        .recent_evidence_at_ms
+                        .is_none_or(|at| at < cool_before)
                 }
             };
             if needs_archive {
                 rows.push(cold_session_row(session)?);
                 archived_candidates.push(key);
-            } else if existing.is_some() {
+                newly_archived.push((key, session.fact.revision));
+            } else if existing_rev.is_some() {
                 archived_candidates.push(key);
+            }
+        }
+        if !discovered_status.is_empty() {
+            let projection = self.projection.as_mut().expect("validated projection");
+            for (key, rev) in discovered_status {
+                if let Some(session) = projection.sessions.get_mut(&key) {
+                    session.archived_revision = rev;
+                    session.archive_status_known = true;
+                }
             }
         }
         let writes_sessions = !rows.is_empty() || state.sessions_retained_from_ms > previous_cutoff;
@@ -551,6 +785,15 @@ impl TrafficEngine {
                 checkpoint_recalls,
             )?;
             self.sessions_retained_from_ms = Some(state.sessions_retained_from_ms);
+            if !newly_archived.is_empty() {
+                let projection = self.projection.as_mut().expect("validated projection");
+                for (key, rev) in newly_archived {
+                    if let Some(session) = projection.sessions.get_mut(&key) {
+                        session.archived_revision = Some(rev);
+                        session.archive_status_known = true;
+                    }
+                }
+            }
         } else {
             checkpoint_recalls()?;
         }

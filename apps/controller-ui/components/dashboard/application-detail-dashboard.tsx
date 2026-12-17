@@ -9,7 +9,6 @@ import {
   Info,
   Network,
   Users,
-  ExternalLink,
 } from "lucide-react";
 import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
@@ -23,6 +22,10 @@ import {
   type TimeRangeValue,
 } from "@/components/data/time-range-picker";
 import { ApplicationIdentity } from "@/components/network/application-identity";
+import {
+  DestinationValue,
+  LookupValue,
+} from "@/components/network/lookup-value";
 import { protocolApplicationName } from "@/lib/application-identity";
 import { FlowPanel } from "@/components/overlays/flow-panel";
 import { EmptyState } from "@/components/states/empty-state";
@@ -34,14 +37,11 @@ import {
 import { buttonVariants } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
-  cloudflareDomainUrl,
   formatBytes,
   formatIdentifier,
   formatPackets,
   formatPercent,
   formatTimestamp,
-  ipInfoUrl,
-  isLocalIp,
 } from "@/lib/formatters";
 import type {
   ApiEnvelope,
@@ -370,15 +370,7 @@ export function ApplicationDetailDashboard({
       id: "domain",
       header: "Domain",
       cell: (row) => (
-        <a
-          href={cloudflareDomainUrl(row.domain)}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="group inline-flex items-center gap-1 font-medium text-foreground hover:text-accent hover:underline"
-        >
-          <span>{row.domain}</span>
-          <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-        </a>
+        <LookupValue value={row.domain} kind="domain" className="font-medium" />
       ),
     },
     {
@@ -411,37 +403,11 @@ export function ApplicationDetailDashboard({
       id: "destination",
       header: "Destination",
       cell: (row) => (
-        <div>
-          {row.domain ? (
-            <a
-              href={cloudflareDomainUrl(row.domain)}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="group inline-flex items-center gap-1 font-medium text-foreground hover:text-accent hover:underline"
-            >
-              <span>{row.domain}</span>
-              <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-            </a>
-          ) : !isLocalIp(row.remote_ip) ? (
-            <a
-              href={ipInfoUrl(row.remote_ip)}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="group inline-flex items-center gap-1 font-mono font-medium text-foreground hover:text-accent hover:underline"
-              title={row.remote_ip}
-            >
-              <span>{row.remote_ip}</span>
-              <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-            </a>
-          ) : (
-            <div className="font-medium font-mono">{row.remote_ip}</div>
-          )}
-          {row.domain && (
-            <div className="font-mono text-[10px] text-foreground-muted">
-              {row.remote_ip}
-            </div>
-          )}
-        </div>
+        <DestinationValue
+          domain={row.domain}
+          ip={row.remote_ip}
+          className="max-w-64 font-medium"
+        />
       ),
     },
     {
@@ -484,30 +450,11 @@ export function ApplicationDetailDashboard({
       id: "destination",
       header: tFlows("destination"),
       cell: (row) => (
-        <div>
-          {row.domain ? (
-            <div>{row.domain}</div>
-          ) : !isLocalIp(row.remote_ip) ? (
-            <a
-              href={ipInfoUrl(row.remote_ip)}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={(e) => e.stopPropagation()}
-              className="group inline-flex items-center gap-1 font-mono text-foreground hover:text-accent hover:underline"
-              title={row.remote_ip}
-            >
-              <span>{row.remote_ip}</span>
-              <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-            </a>
-          ) : (
-            <div className="font-mono">{row.remote_ip}</div>
-          )}
-          {row.domain && (
-            <div className="font-mono text-[10px] text-foreground-muted">
-              {row.remote_ip}
-            </div>
-          )}
-        </div>
+        <DestinationValue
+          domain={row.domain}
+          ip={row.remote_ip}
+          className="max-w-64"
+        />
       ),
     },
     {
@@ -535,13 +482,13 @@ export function ApplicationDetailDashboard({
   ];
 
   const tableForTab = () => {
-    if (!data) return null;
     if (initialTab === "clients")
       return (
         <DataTable
           columns={clientColumns}
-          data={data.clients}
+          data={data?.clients ?? []}
           keyExtractor={(row) => row.id}
+          loading={loading}
           onRowClick={(row) => router.push(`/clients?id=${row.id}`)}
           emptyState={
             <EmptyState
@@ -553,34 +500,30 @@ export function ApplicationDetailDashboard({
         />
       );
     if (initialTab === "domains") {
+      const domains = data?.domains ?? [];
       const pageIndex = Math.min(
         domainsPage,
-        Math.max(
-          0,
-          Math.ceil(data.domains.length / DETAIL_RELATION_PAGE_SIZE) - 1,
-        ),
+        Math.max(0, Math.ceil(domains.length / DETAIL_RELATION_PAGE_SIZE) - 1),
       );
       const start = pageIndex * DETAIL_RELATION_PAGE_SIZE;
-      const end = Math.min(
-        start + DETAIL_RELATION_PAGE_SIZE,
-        data.domains.length,
-      );
+      const end = Math.min(start + DETAIL_RELATION_PAGE_SIZE, domains.length);
       return (
         <DataTable
           columns={domainColumns}
-          data={data.domains.slice(start, end)}
+          data={domains.slice(start, end)}
           keyExtractor={(row) => row.domain}
+          loading={loading}
           pagination={
-            data.domains.length > DETAIL_RELATION_PAGE_SIZE
+            !loading && domains.length > DETAIL_RELATION_PAGE_SIZE
               ? {
                   pageIndex,
                   pageSize: DETAIL_RELATION_PAGE_SIZE,
                   hasPrevious: pageIndex > 0,
-                  hasNext: end < data.domains.length,
+                  hasNext: end < domains.length,
                   onPreviousPage: () =>
                     setDomainsPage((current) => Math.max(0, current - 1)),
                   onNextPage: () => setDomainsPage((current) => current + 1),
-                  totalDisplay: `${start + 1}–${end} / ${data.domains.length}`,
+                  totalDisplay: `${start + 1}–${end} / ${domains.length}`,
                 }
               : undefined
           }
@@ -595,35 +538,37 @@ export function ApplicationDetailDashboard({
       );
     }
     if (initialTab === "destinations") {
+      const destinations = data?.destinations ?? [];
       const pageIndex = Math.min(
         destinationsPage,
         Math.max(
           0,
-          Math.ceil(data.destinations.length / DETAIL_RELATION_PAGE_SIZE) - 1,
+          Math.ceil(destinations.length / DETAIL_RELATION_PAGE_SIZE) - 1,
         ),
       );
       const start = pageIndex * DETAIL_RELATION_PAGE_SIZE;
       const end = Math.min(
         start + DETAIL_RELATION_PAGE_SIZE,
-        data.destinations.length,
+        destinations.length,
       );
       return (
         <DataTable
           columns={destinationColumns}
-          data={data.destinations.slice(start, end)}
+          data={destinations.slice(start, end)}
           keyExtractor={(row) => row.remote_ip}
+          loading={loading}
           pagination={
-            data.destinations.length > DETAIL_RELATION_PAGE_SIZE
+            !loading && destinations.length > DETAIL_RELATION_PAGE_SIZE
               ? {
                   pageIndex,
                   pageSize: DETAIL_RELATION_PAGE_SIZE,
                   hasPrevious: pageIndex > 0,
-                  hasNext: end < data.destinations.length,
+                  hasNext: end < destinations.length,
                   onPreviousPage: () =>
                     setDestinationsPage((current) => Math.max(0, current - 1)),
                   onNextPage: () =>
                     setDestinationsPage((current) => current + 1),
-                  totalDisplay: `${start + 1}–${end} / ${data.destinations.length}`,
+                  totalDisplay: `${start + 1}–${end} / ${destinations.length}`,
                 }
               : undefined
           }
@@ -641,8 +586,9 @@ export function ApplicationDetailDashboard({
       return (
         <DataTable
           columns={flowColumns}
-          data={data.flows}
+          data={data?.flows ?? []}
           keyExtractor={(row) => row.id}
+          loading={loading}
           onRowClick={setSelectedFlow}
           emptyState={
             <EmptyState
@@ -887,13 +833,6 @@ export function ApplicationDetailDashboard({
             </section>
           </div>
         </>
-      ) : loading ? (
-        <DataTable
-          columns={flowColumns}
-          data={[]}
-          keyExtractor={(row) => row.id}
-          loading
-        />
       ) : (
         tableForTab()
       )}

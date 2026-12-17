@@ -4,7 +4,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::dhcp::{DhcpLease, DhcpMetadata, DhcpObservation};
+use crate::dhcp::{DhcpLease, DhcpMetadata};
 use crate::identity::MacAddress;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,16 +58,6 @@ impl DeviceObservationCache {
                 observed_at,
             );
         }
-    }
-
-    pub(super) fn observe_dhcp(&mut self, observation: DhcpObservation, observed_at: SystemTime) {
-        self.observe(
-            observation.mac,
-            observation.ip,
-            observation.hostname.as_deref(),
-            Some(observation.metadata),
-            observed_at,
-        );
     }
 
     pub(super) fn observe(
@@ -302,37 +292,6 @@ mod tests {
                 .as_ref()
                 .map(|dhcp| dhcp.client_identifier.as_slice()),
             Some(&[1, 2, 0, 0, 0, 0, 20][..])
-        );
-    }
-
-    #[test]
-    fn dhcp_metadata_can_arrive_before_the_ip_address() {
-        let mut cache = DeviceObservationCache::default();
-        let mac = "02:00:00:00:00:20".parse().unwrap();
-        let seen = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        cache.observe_dhcp(
-            DhcpObservation {
-                mac,
-                ip: None,
-                hostname: Some("android".to_owned()),
-                metadata: DhcpMetadata {
-                    parameter_request_list: vec![1, 3, 6],
-                    vendor_class: Some("android-dhcp-13".to_owned()),
-                    client_identifier: vec![1, 2, 0, 0, 0, 0, 20],
-                },
-            },
-            seen,
-        );
-        cache.observe(mac, Some("192.0.2.20".parse().unwrap()), None, None, seen);
-
-        let observation = cache.snapshot().pop().unwrap();
-        assert_eq!(observation.hostname.as_deref(), Some("android"));
-        assert_eq!(
-            observation
-                .dhcp
-                .as_ref()
-                .and_then(|dhcp| dhcp.vendor_class.as_deref()),
-            Some("android-dhcp-13")
         );
     }
 }

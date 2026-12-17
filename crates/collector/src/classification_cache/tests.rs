@@ -7,7 +7,7 @@ use netqmon_classifier_client::{
     ClassificationBatchResult, ClassificationResult as WireResult, ClassifiedEntity,
     ClassifierVersion, ClientRequest, ServerResponse,
 };
-use netqmon_protocol::v1::TelemetryBatch;
+use netqmon_protocol::v1::{FlowDelta, TelemetryBatch};
 
 use super::*;
 use crate::dpi::{SampleAnalysis, SignatureApplicationMatch, engine::DpiResult};
@@ -233,9 +233,11 @@ fn classification_cache_hits_on_unchanged_evidence() {
     assert_eq!(mock.calls(), (2, 0));
 
     batch.flows[0].policy_flow_id = "policy-flow".to_owned();
-    classify(&mock, &mut cache, &batch, Some("cdn.example"), sample);
-    assert_eq!(mock.calls(), (4, 0));
-    assert_eq!((cache.stats().hits, cache.stats().misses), (1, 1));
+    let policy_hit = classify(&mock, &mut cache, &batch, Some("cdn.example"), sample);
+    assert_eq!(policy_hit[0].domain, first[0].domain);
+    assert_eq!(policy_hit[0].application_id, first[0].application_id);
+    assert_eq!(mock.calls(), (2, 0));
+    assert_eq!((cache.stats().hits, cache.stats().misses), (2, 1));
 }
 
 #[test]
@@ -338,7 +340,9 @@ fn classification_cache_misses_on_generation_change() {
     assert_eq!(mock.handle().rule_context().unwrap().rule_generation, 8);
 
     mock.generation.store(9, Ordering::SeqCst);
-    telemetry.flows.extend(batch(50002).flows);
+    let mut second = batch(50002);
+    second.flows[0].remote_port = 8443;
+    telemetry.flows.extend(second.flows);
     assert!(
         classify(&mock, &mut cache, &telemetry, None, None)
             .iter()
@@ -354,15 +358,20 @@ fn classification_cache_evicts_at_capacity() {
     let mock = MockClassifier::new();
     let mut cache = ClassificationCache::new(2);
     cache.test_now = Some(Instant::now());
-    for port in [50001, 50002, 50001, 50003] {
-        classify(&mock, &mut cache, &batch(port), None, None);
+    let batch_for_remote_port = |remote_port: u32| {
+        let mut b = batch(50001);
+        b.flows[0].remote_port = remote_port;
+        b
+    };
+    for port in [443, 8443, 443, 9443] {
+        classify(&mock, &mut cache, &batch_for_remote_port(port), None, None);
     }
     assert_eq!(cache.entries.len(), 2);
     assert_eq!(cache.lru.len(), 2);
     assert_eq!(cache.stats().evictions, 1);
-    classify(&mock, &mut cache, &batch(50001), None, None);
+    classify(&mock, &mut cache, &batch_for_remote_port(443), None, None);
     assert_eq!(mock.calls(), (3, 0));
-    classify(&mock, &mut cache, &batch(50002), None, None);
+    classify(&mock, &mut cache, &batch_for_remote_port(8443), None, None);
     assert_eq!(mock.calls(), (4, 0));
 }
 

@@ -570,7 +570,7 @@ fn rotation_uses_traffic_summaries_and_preserves_cold_session_dictionary_ids() {
     TrafficEngine::rotate(
         &engine.archive,
         &engine.contrib_archive,
-        engine.session_archive.as_ref(),
+        engine.session_archive.as_deref(),
         &mut engine.ingest,
         engine.projection.as_ref().unwrap(),
     )
@@ -646,7 +646,7 @@ fn rotation_defers_dictionary_pruning_while_an_old_session_generation_is_pinned(
         TrafficEngine::rotate(
             &engine.archive,
             &engine.contrib_archive,
-            engine.session_archive.as_ref(),
+            engine.session_archive.as_deref(),
             &mut engine.ingest,
             projection,
         )
@@ -1164,6 +1164,69 @@ fn cold_recall_with_unchanged_dimension_keeps_attribution_metadata() {
     assert_eq!(row.attribution.category_id, original.category_id);
     assert_eq!(row.attribution.traffic_role, original.traffic_role);
     assert_eq!(row.attribution.reason, original.reason);
+}
+
+#[test]
+fn new_session_merge_does_not_probe_cold_contributions() {
+    let (_dir, mut engine) = setup();
+    let before = engine.contrib_archive.test_lookups();
+    engine
+        .append_batch(
+            &batch(1, BASE, 10),
+            &[attributed_app("youtube", 0.9, "video")],
+            BASE,
+        )
+        .unwrap();
+    assert_eq!(
+        engine.contrib_archive.test_lookups(),
+        before,
+        "a session that started inside the cooling window cannot hold cold rows"
+    );
+
+    let mut late = batch(2, BASE + 30_000, 10);
+    late.flows[0].first_seen_unix_ms = BASE;
+    late.flows[0].last_seen_unix_ms = BASE + 30_000;
+    engine
+        .append_batch(
+            &late,
+            &[attributed_app("youtube-premium", 0.99, "video")],
+            BASE + 30_000,
+        )
+        .unwrap();
+    assert_eq!(
+        engine.contrib_archive.test_lookups(),
+        before,
+        "recently started sessions still cannot hold cold rows"
+    );
+}
+
+#[test]
+fn aged_session_key_change_still_loads_cold_contributions() {
+    let (_dir, mut engine) = setup();
+    engine
+        .append_batch(
+            &batch(1, BASE, 10),
+            &[attributed_app("youtube", 0.8, "video")],
+            BASE,
+        )
+        .unwrap();
+    let before = engine.contrib_archive.test_lookups();
+
+    let mut late = batch(2, BASE + 5 * 60_000, 10);
+    late.flows[0].first_seen_unix_ms = BASE;
+    late.flows[0].last_seen_unix_ms = BASE + 5 * 60_000;
+    engine
+        .append_batch(
+            &late,
+            &[attributed_app("youtube-premium", 0.99, "video")],
+            BASE + 5 * 60_000,
+        )
+        .unwrap();
+    assert_eq!(
+        engine.contrib_archive.test_lookups(),
+        before + 1,
+        "a session older than the cooling window must still consult cold rows"
+    );
 }
 
 #[test]
@@ -1886,4 +1949,89 @@ fn deferred_projection_checkpoint_does_not_rearchive_cooled_sessions() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn new_session_reclassify_skips_cold_contrib_archive_in_admission_and_commit() {
+    let (dir, mut engine) = setup();
+    let old_hour = BASE;
+    let new_hour = BASE + 2 * HOUR;
+
+    // Seed an old session and cool its contributions into contrib-archive.
+    let mut old_batch = batch(1, old_hour, 100);
+    old_batch.flows[0].client_port = 40_001;
+    engine
+        .append_batch(
+            &old_batch,
+            &[attributed_app("youtube", 0.7, "video")],
+            old_hour,
+        )
+        .unwrap();
+    engine
+        .maintain_retention(old_hour + HOUR, POLICY, 0)
+        .unwrap();
+    let cold_manifest = engine
+        .contrib_archive
+        .pin_for_query()
+        .unwrap()
+        .expect("old contribution must be cooled into contrib-archive");
+    let old_cidx = dir
+        .path()
+        .join("contrib-archive")
+        .join(&cold_manifest.manifest.entries[0].index_filename);
+    drop(cold_manifest);
+
+    // Corrupt the unrelated old hour's cidx file: any scan of that part during
+    // a brand-new session's ingest/reclassify would fail with InvalidData.
+    let mut corrupt = fs::read(&old_cidx).unwrap();
+    let mid = corrupt.len() / 2;
+    corrupt[mid] ^= 0xff;
+    fs::write(&old_cidx, corrupt).unwrap();
+
+    // Create a brand-new session inside the cooling window and reclassify it via
+    // both reclassify_flow and append_batch. Neither admission (contrib_cow_output)
+    // nor commit (load_session_buckets) may probe the cold contribution archive.
+    let mut fresh = batch(2, new_hour, 50);
+    fresh.flows[0].client_port = 40_002;
+    let lookups_before = engine.contrib_archive.test_lookups();
+    engine
+        .append_batch(&fresh, &[attributed_app("unknown", 0.1, "other")], new_hour)
+        .unwrap();
+    engine
+        .reclassify_flow(
+            "gateway",
+            &fresh.flows[0],
+            &attributed_app("netflix", 0.9, "video"),
+            new_hour + 10_000,
+        )
+        .unwrap();
+
+    let mut fresh_update = batch(3, new_hour + 20_000, 25);
+    fresh_update.flows[0].client_port = 40_002;
+    fresh_update.flows[0].first_seen_unix_ms = new_hour;
+    fresh_update.flows[0].last_seen_unix_ms = new_hour + 20_000;
+    engine
+        .append_batch(
+            &fresh_update,
+            &[attributed_app("netflix-uhd", 0.99, "video")],
+            new_hour + 20_000,
+        )
+        .unwrap();
+    assert_eq!(
+        engine.contrib_archive.test_lookups(),
+        lookups_before,
+        "new session inside cooling window must not probe cold contributions"
+    );
+
+    // Even after the new session ages past the cooling window, narrowing the
+    // cold lookup window to [session.first_minute_ms, last_seen + 1h] must still
+    // skip the unrelated older hour partition (`old_hour`).
+    engine
+        .reclassify_flow(
+            "gateway",
+            &fresh_update.flows[0],
+            &attributed_app("netflix-4k", 1.0, "video"),
+            new_hour + HOUR,
+        )
+        .unwrap();
 }

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub(crate) const HOUR_MS: i64 = 3_600_000;
-const VERIFIED_FILE_CACHE_CAPACITY: usize = 4_096;
+const VERIFIED_FILE_CACHE_CAPACITY: usize = 32_768;
 const UNKNOWN_GENERATION: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -525,6 +525,26 @@ impl VerifiedFileCache {
         self.verify_entry_charged(dir, entry, |_| Ok(()))
     }
 
+    pub(crate) fn verify_index(&mut self, dir: &Path, entry: &ColdPartEntry) -> io::Result<()> {
+        self.verify_one(
+            dir,
+            &entry.index_filename,
+            entry.index_size_bytes,
+            &entry.index_sha256,
+            &mut |_| Ok(()),
+        )
+    }
+
+    pub(crate) fn verify_data(&mut self, dir: &Path, entry: &ColdPartEntry) -> io::Result<()> {
+        self.verify_one(
+            dir,
+            &entry.filename,
+            entry.size_bytes,
+            &entry.sha256,
+            &mut |_| Ok(()),
+        )
+    }
+
     fn verify_entry_charged<E: From<io::Error>>(
         &mut self,
         dir: &Path,
@@ -799,6 +819,20 @@ impl<S: ColdState> ColdManifestStore<S> {
             .lock()
             .expect("verified cache poisoned")
             .verify_entry(&self.dir, entry)
+    }
+
+    pub(crate) fn verify_index_cached(&self, entry: &ColdPartEntry) -> io::Result<()> {
+        self.verified_cache
+            .lock()
+            .expect("verified cache poisoned")
+            .verify_index(&self.dir, entry)
+    }
+
+    pub(crate) fn verify_data_cached(&self, entry: &ColdPartEntry) -> io::Result<()> {
+        self.verified_cache
+            .lock()
+            .expect("verified cache poisoned")
+            .verify_data(&self.dir, entry)
     }
 
     pub(crate) fn verify_entry_cached_charged<E: From<io::Error>>(

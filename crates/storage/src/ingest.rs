@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dedup::{BatchIdentity, DedupCheckpoint, DedupOutcome, DedupRejection, DedupState};
 use crate::dictionary::DictionaryKind;
+use crate::domain::normalize_domain;
 use crate::journal::{JournalReader, JournalRecord, JournalWriter};
 
 const SEAL: &str = "ingest-seal.json";
@@ -652,37 +653,8 @@ impl DurabilityPipeline {
         File::open(&self.dir)?.sync_all()
     }
 
-    pub(crate) fn reclaim_segments(&self, checkpoint: Option<u64>) -> io::Result<()> {
-        let Some(start) = self.acknowledged.segment_start else {
-            return Ok(());
-        };
-        if checkpoint < start.checked_sub(1) {
-            return Err(invalid_data(
-                "manifest checkpoint does not cover the retired journal",
-            ));
-        }
-        for entry in fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let retired = name == BATCH_LOG
-                || [
-                    ("journal-", ".log"),
-                    ("ingest-batches-", ".log"),
-                    ("ingest-base-", ".json"),
-                ]
-                .iter()
-                .any(|(prefix, suffix)| {
-                    name.strip_prefix(prefix)
-                        .and_then(|name| name.strip_suffix(suffix))
-                        .and_then(|name| name.split('-').next()?.parse::<u64>().ok())
-                        .is_some_and(|sequence| sequence < start)
-                });
-            if retired {
-                fs::remove_file(entry.path())?;
-            }
-        }
-        File::open(&self.dir)?.sync_all()
+    pub(crate) fn segment_start(&self) -> Option<u64> {
+        self.acknowledged.segment_start
     }
 
     pub(crate) fn base_through(&self) -> Option<u64> {
@@ -747,7 +719,14 @@ impl DurabilityPipeline {
         let mut last_id = self.dictionary.last_id.clone();
         values
             .into_iter()
-            .filter(|(kind, value)| self.dictionary_id(*kind, value).is_none())
+            .filter(|(kind, value)| {
+                // Hard guard at the Domain dictionary boundary: an address or
+                // malformed value is never interned, even if a writer skipped
+                // collector normalization.
+                (*kind != DictionaryKind::Domain
+                    || normalize_domain(value).as_deref() == Some(value.as_str()))
+                    && self.dictionary_id(*kind, value).is_none()
+            })
             .map(|(kind, value)| {
                 let id = last_id.entry(kind).or_default();
                 *id = id
@@ -879,6 +858,48 @@ impl Syncer for PausedSyncer {
     }
 }
 
+pub(crate) fn reclaim_segments_in_dir(
+    dir: &Path,
+    segment_start: Option<u64>,
+    checkpoint: Option<u64>,
+) -> io::Result<()> {
+    let Some(start) = segment_start else {
+        return Ok(());
+    };
+    if checkpoint < start.checked_sub(1) {
+        return Err(invalid_data(
+            "manifest checkpoint does not cover the retired journal",
+        ));
+    }
+    let mut removed = false;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let retired = name == BATCH_LOG
+            || [
+                ("journal-", ".log"),
+                ("ingest-batches-", ".log"),
+                ("ingest-base-", ".json"),
+            ]
+            .iter()
+            .any(|(prefix, suffix)| {
+                name.strip_prefix(prefix)
+                    .and_then(|name| name.strip_suffix(suffix))
+                    .and_then(|name| name.split('-').next()?.parse::<u64>().ok())
+                    .is_some_and(|sequence| sequence < start)
+            });
+        if retired {
+            fs::remove_file(entry.path())?;
+            removed = true;
+        }
+    }
+    if removed {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
 pub(crate) fn publish(dir: &Path, name: &str, contents: &impl Serialize) -> io::Result<()> {
     publish_file(dir, name, |writer| {
         serde_json::to_writer(writer, contents)?;
@@ -899,7 +920,8 @@ pub(crate) fn publish_file(
     file.sync_all()?;
     crate::page_cache::dontneed(&file);
     fs::rename(temp, dir.join(name))?;
-    File::open(dir)?.sync_all()
+    File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 fn load_tombstones(dir: &Path) -> io::Result<DictTombstones> {
@@ -940,6 +962,100 @@ fn apply_tombstones(dictionary: &mut DictionaryRefs, tombstones: &DictTombstones
 
 fn invalid_data(message: &str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
+}
+
+/// Sealed dictionary only. No writer, recovery, lock or publish capability.
+pub(crate) struct FrozenDictionary(DictionaryRefs);
+
+impl FrozenDictionary {
+    pub(crate) fn resolve(&self, kind: DictionaryKind, id: u64) -> Option<&str> {
+        self.0.get(kind, id).map(AsRef::as_ref)
+    }
+
+    pub(crate) fn id(&self, kind: DictionaryKind, value: &str) -> Option<u64> {
+        self.0.id(kind, value)
+    }
+
+    /// Unlike writable recovery, require exact lengths and an already durable
+    /// dedup state. Rotation changes segment identity without advancing dedup.
+    pub(crate) fn load(dir: &Path, through: Option<u64>) -> io::Result<Self> {
+        let seal: Seal = serde_json::from_reader(File::open(dir.join(SEAL))?)?;
+        let (saved, checkpoint): (Seal, DedupCheckpoint) =
+            serde_json::from_reader(File::open(dir.join(CHECKPOINT))?)?;
+        let rotated = seal.segment_start.is_some_and(|start| {
+            start.checked_sub(1) == seal.last_seq
+                && seal.journal_len == 0
+                && seal.batch_log_len == 0
+                && saved.segment_start < Some(start)
+        });
+        if seal.version != VERSION
+            || seal.first_seq != crate::engine::FIRST_SEQ
+            || through != seal.last_seq
+            || saved.version != VERSION
+            || saved.first_seq != seal.first_seq
+            || saved.last_seq != through
+            || (saved != seal && !rotated)
+        {
+            return Err(invalid_data("inconsistent frozen seal or checkpoint"));
+        }
+        let prefix = |path: PathBuf, start, len| {
+            if fs::metadata(&path)?.len() != len {
+                return Err(invalid_data("unsealed or missing journal bytes"));
+            }
+            JournalReader::segment_prefix(&path, start, len)
+        };
+        let mut journal = prefix(
+            seal.journal_path(dir),
+            seal.segment_start.unwrap_or(seal.first_seq),
+            seal.journal_len,
+        )?;
+        let mut batches = prefix(seal.batch_path(dir), 0, seal.batch_log_len)?;
+        let tombstones = load_tombstones(dir)?;
+        let mut refs = DictionaryRefs::default();
+        let mut dedup = DedupState::default();
+        let mut base_through = None;
+        if let Some(start) = seal.segment_start {
+            let base: SegmentBase = serde_json::from_reader(io::BufReader::new(File::open(
+                dir.join(format!("ingest-base-{start}.json")),
+            )?))?;
+            if base.through.checked_add(1) != Some(start)
+                || Some(base.through) > through
+                || base
+                    .refs
+                    .iter()
+                    .any(|r| base.last_id.get(&r.kind) < Some(&r.id))
+            {
+                return Err(invalid_data("invalid segment base"));
+            }
+            base_through = Some(base.through);
+            dedup = DedupState::restore(&base.dedup.to_bytes()?)?;
+            refs.insert_refs(&base.refs)?;
+        }
+        while let Some(record) = batches.read_next()? {
+            let batch: BatchMetadata<BatchIdentity, Vec<DictRef>> =
+                serde_json::from_slice(&record.payload)?;
+            let event = journal
+                .read_next()?
+                .ok_or_else(|| invalid_data("missing traffic event"))?;
+            if batch.record_count != 1
+                || batch.journal_end != journal.valid_len()
+                || dedup.observe(&batch.identity) != DedupOutcome::Accepted
+            {
+                return Err(invalid_data("invalid frozen traffic batch"));
+            }
+            crate::engine::verify_event(&event.payload, &batch.identity)?;
+            tombstones.stage_replayed_refs(&mut refs, &batch.dict_refs)?;
+        }
+        if journal.report().last_seq.or(base_through) != through
+            || journal.valid_len() != seal.journal_len
+            || batches.valid_len() != seal.batch_log_len
+            || dedup.checkpoint().to_bytes()? != checkpoint.to_bytes()?
+        {
+            return Err(invalid_data("frozen journal does not match checkpoint"));
+        }
+        apply_tombstones(&mut refs, &tombstones);
+        Ok(Self(refs))
+    }
 }
 
 #[cfg(test)]

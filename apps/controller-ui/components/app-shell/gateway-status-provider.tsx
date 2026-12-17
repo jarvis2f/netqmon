@@ -10,21 +10,29 @@ type GatewayStatus = "online" | "offline" | "degraded" | "loading";
 interface GatewayState {
   gatewayName: string | null;
   gatewayStatus: GatewayStatus;
+  gatewayPublicAddress: string | null;
+  gatewayLatitude: number | null;
+  gatewayLongitude: number | null;
   streamStatus: "live" | "delayed" | "loading";
   controllerVersion: string | null;
   agentVersion: string | null;
   releases: Release[] | null;
   releaseCheckStatus: "loading" | "ready" | "error";
+  storageWarning: string | null;
 }
 
 const INITIAL_STATE: GatewayState = {
   gatewayName: null,
   gatewayStatus: "loading",
+  gatewayPublicAddress: null,
+  gatewayLatitude: null,
+  gatewayLongitude: null,
   streamStatus: "loading",
   controllerVersion: null,
   agentVersion: null,
   releases: null,
   releaseCheckStatus: "loading",
+  storageWarning: null,
 };
 const GatewayStatusContext = createContext(INITIAL_STATE);
 
@@ -107,13 +115,20 @@ function GatewayStatusConnection({ children }: { children: ReactNode }) {
       if (!active || document.hidden) return;
       setState((current) => {
         const next = { ...current, ...patch };
-        return current.gatewayName === next.gatewayName &&
+        if (
+          current.gatewayName === next.gatewayName &&
           current.gatewayStatus === next.gatewayStatus &&
+          current.gatewayPublicAddress === next.gatewayPublicAddress &&
+          current.gatewayLatitude === next.gatewayLatitude &&
+          current.gatewayLongitude === next.gatewayLongitude &&
           current.streamStatus === next.streamStatus &&
           current.controllerVersion === next.controllerVersion &&
-          current.agentVersion === next.agentVersion
-          ? current
-          : next;
+          current.agentVersion === next.agentVersion &&
+          current.storageWarning === next.storageWarning
+        ) {
+          return current;
+        }
+        return next;
       });
     };
     const refresh = async () => {
@@ -136,7 +151,11 @@ function GatewayStatusConnection({ children }: { children: ReactNode }) {
               last_seen: number;
               offline_after_ms: number;
               agent_version?: string;
+              public_address?: string | null;
+              latitude?: number | null;
+              longitude?: number | null;
             } | null;
+            storage?: { warning?: string | null } | null;
           };
         };
         if (!active || controller.signal.aborted || document.hidden) return;
@@ -148,6 +167,12 @@ function GatewayStatusConnection({ children }: { children: ReactNode }) {
           gatewayName: gateway?.name || gateway?.id || null,
           controllerVersion: data.controller_version || null,
           agentVersion: gateway?.agent_version || null,
+          gatewayPublicAddress: gateway?.public_address || null,
+          gatewayLatitude:
+            typeof gateway?.latitude === "number" ? gateway.latitude : null,
+          gatewayLongitude:
+            typeof gateway?.longitude === "number" ? gateway.longitude : null,
+          storageWarning: data.storage?.warning || null,
         });
         if (!gateway || gateway.last_seen >= lastSeen) {
           lastSeen = gateway?.last_seen ?? 0;
@@ -258,10 +283,14 @@ export function useGatewayStatus() {
   return {
     gatewayName: state.gatewayName,
     gatewayStatus: state.gatewayStatus,
+    gatewayPublicAddress: state.gatewayPublicAddress,
+    gatewayLatitude: state.gatewayLatitude,
+    gatewayLongitude: state.gatewayLongitude,
     controllerVersion: state.controllerVersion,
     agentVersion: state.agentVersion,
     releases: state.releases,
     releaseCheckStatus: state.releaseCheckStatus,
+    storageWarning: state.storageWarning,
     isLive:
       state.streamStatus === "loading"
         ? ("loading" as const)

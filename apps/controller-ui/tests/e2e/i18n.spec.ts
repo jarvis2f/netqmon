@@ -53,8 +53,13 @@ test.describe("i18n internationalization", () => {
     await expect(
       page.getByRole("heading", { name: "设置", exact: true }),
     ).toBeVisible();
-    await expect(page.getByRole("heading", { name: "系统诊断" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "界面偏好" })).toBeVisible();
+
+    await page.getByRole("tab", { name: "存储与缓存" }).click();
     await expect(page.getByRole("heading", { name: "数据保留" })).toBeVisible();
+
+    await page.getByRole("tab", { name: "系统诊断" }).click();
+    await expect(page.getByRole("heading", { name: "系统诊断" })).toBeVisible();
 
     await page.getByRole("button", { name: "切换语言" }).first().click();
     await page.getByRole("option", { name: "English" }).click();

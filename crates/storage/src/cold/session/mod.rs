@@ -31,7 +31,7 @@ use crate::cold::manifest::{
 };
 use crate::cold::xxh3::xxh3_64;
 use crate::cold::{BloomFilter, bytes_to_ip, ip_to_bytes};
-use crate::engine::{FlowSessionRecord, SessionPageFilter};
+use crate::engine::{FlowSessionRecord, SessionClientScanStats, SessionPageFilter};
 use crate::query::{QueryError, SessionScanBudget};
 
 pub(crate) const SESSION_ROW_GROUP_ROWS: usize = 16_384;
@@ -49,7 +49,7 @@ mod sidx;
 
 use parquet_io::*;
 pub(crate) use parquet_io::{
-    compute_session_dict_refs, seal_session_part_with_hasher, sort_session_rows,
+    ColdRecognitionRow, compute_session_dict_refs, seal_session_part_with_hasher, sort_session_rows,
 };
 use sidx::*;
 pub(crate) use sidx::{lookup_in_sidx, validate_sidx_file};
@@ -106,6 +106,36 @@ pub(crate) struct ColdAppClientRow<'a> {
     pub device_id: u64,
     pub ip_version: u8,
     pub client_ip: &'a [u8],
+}
+
+/// One projected session row for a single client's association aggregates.
+///
+/// Holds only columns that already exist in the session Parquet schema; the
+/// owner resolves dictionary ids and addresses.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ColdClientAssociationRow<'a> {
+    pub session_id: &'a str,
+    pub started_at_ms: i64,
+    pub last_seen_at_ms: i64,
+    pub protocol: u8,
+    pub remote_port: u16,
+    pub ip_version: u8,
+    pub remote_ip: &'a [u8],
+    pub application_id: u64,
+    pub protocol_id: u64,
+    pub category_id: u64,
+    pub domain_id: u64,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub packets: u64,
+    pub confidence: f64,
+}
+
+/// Location of one projected session row selected during a flows scan.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ColdClientFlowKey<'a> {
+    pub session_id: &'a str,
+    pub last_seen_at_ms: i64,
 }
 
 impl ColdSessionRow {
@@ -202,6 +232,7 @@ impl ColdState for SessionArchiveState {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct SessionScanStats {
     pub parts_total: usize,
@@ -213,6 +244,7 @@ pub(crate) struct SessionScanStats {
     pub rows_decoded: usize,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SessionScanQuery {
     pub from_ms: i64,
@@ -498,10 +530,18 @@ struct SupersededPartitionCache {
     by_part_seq: HashMap<u64, Vec<(usize, usize)>>,
 }
 
+const SESSION_METADATA_CACHE_CAPACITY: usize = 128;
+
 pub(crate) struct SessionArchive {
     store: ColdManifestStore<SessionArchiveState>,
-    cow_threshold: usize,
+    cow_threshold: std::sync::atomic::AtomicUsize,
     superseded_cache: Mutex<SupersededPartitionCache>,
+    /// Counts `.sidx` file opens in COW and compaction paths so tests can verify
+    /// batching and `started_at_ms` range pruning.
+    #[cfg(test)]
+    sidx_opens: std::sync::atomic::AtomicU64,
+    /// Bounded cache of immutable cold part Parquet footers (`filename -> (footer_len, metadata)`).
+    metadata_cache: Mutex<HashMap<String, (u64, ArrowReaderMetadata)>>,
 }
 
 impl SessionArchive {
@@ -520,22 +560,32 @@ impl SessionArchive {
         Ok((
             Self {
                 store,
-                cow_threshold: DEFAULT_SESSION_COW_THRESHOLD,
+                cow_threshold: std::sync::atomic::AtomicUsize::new(DEFAULT_SESSION_COW_THRESHOLD),
                 superseded_cache: Mutex::new(SupersededPartitionCache::default()),
+                #[cfg(test)]
+                sidx_opens: std::sync::atomic::AtomicU64::new(0),
+                metadata_cache: Mutex::new(HashMap::new()),
             },
             manifest,
         ))
     }
 
     #[cfg(test)]
-    pub(crate) fn with_cow_threshold(mut self, threshold: usize) -> Self {
-        self.cow_threshold = threshold;
+    pub(crate) fn test_sidx_opens(&self) -> u64 {
+        self.sidx_opens.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_cow_threshold(self, threshold: usize) -> Self {
+        self.cow_threshold
+            .store(threshold, std::sync::atomic::Ordering::Relaxed);
         self
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_cow_threshold(&mut self, threshold: usize) {
-        self.cow_threshold = threshold;
+    pub(crate) fn set_cow_threshold(&self, threshold: usize) {
+        self.cow_threshold
+            .store(threshold, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[must_use]
@@ -614,12 +664,29 @@ impl SessionArchive {
         let mut updates_by_partition: BTreeMap<(u64, i64), BTreeMap<String, ColdSessionRow>> =
             BTreeMap::new();
         let mut touched_ids: BTreeSet<String> = remove_ids.clone();
+        // Track exact (gateway_id, started_at_ms) per touched session ID when unambiguous
+        // so unrelated historical parts can be skipped before opening their `.sidx` files.
+        let mut touched_meta: BTreeMap<String, (Option<u64>, Option<i64>)> = BTreeMap::new();
+        for id in remove_ids {
+            touched_meta.insert(id.clone(), (None, parse_started_at_from_session_id(id)));
+        }
         for row in updates {
             row.validate()?;
             if row.last_seen_at_ms < new_state.sessions_retained_from_ms {
                 continue;
             }
             touched_ids.insert(row.session_id.clone());
+            touched_meta
+                .entry(row.session_id.clone())
+                .and_modify(|(gw, start)| {
+                    if *gw != Some(row.gateway_id) {
+                        *gw = None;
+                    }
+                    if *start != Some(row.started_at_ms) {
+                        *start = None;
+                    }
+                })
+                .or_insert((Some(row.gateway_id), Some(row.started_at_ms)));
             updates_by_partition
                 .entry((row.gateway_id, row.hour_bucket_ms()))
                 .or_default()
@@ -630,6 +697,17 @@ impl SessionArchive {
                     }
                 })
                 .or_insert_with(|| row.clone());
+        }
+
+        let mut touched_by_start: BTreeMap<i64, Vec<(Option<u64>, u64, &str)>> = BTreeMap::new();
+        let mut touched_without_start: Vec<(Option<u64>, u64, &str)> = Vec::new();
+        for (id, &(gw, start)) in &touched_meta {
+            let item = (gw, xxh3_64(id.as_bytes()), id.as_str());
+            if let Some(started_at) = start {
+                touched_by_start.entry(started_at).or_default().push(item);
+            } else {
+                touched_without_start.push(item);
+            }
         }
 
         let mut kept_entries = Vec::new();
@@ -667,14 +745,53 @@ impl SessionArchive {
             let mut total_hit_rows = 0usize;
 
             for entry in &parts {
-                self.store.verify_entry_cached(entry)?;
                 let mut part_hits = Vec::new();
                 if !touched_ids.is_empty() {
-                    let sidx_path = self.directory().join(&entry.index_filename);
-                    for id in &touched_ids {
-                        let hash = xxh3_64(id.as_bytes());
-                        if lookup_in_sidx(&sidx_path, hash, id)?.is_some() {
-                            part_hits.push(id.clone());
+                    let mut candidates: Vec<(u64, &str)> = Vec::new();
+                    match entry.stats {
+                        ColdPartStats::Sessions {
+                            min_started_at_ms,
+                            max_started_at_ms,
+                            ..
+                        } => {
+                            for (_, items) in
+                                touched_by_start.range(min_started_at_ms..=max_started_at_ms)
+                            {
+                                for &(opt_gw, hash, id) in items {
+                                    if opt_gw.is_none_or(|g| g == entry.gateway_id) {
+                                        candidates.push((hash, id));
+                                    }
+                                }
+                            }
+                            for &(opt_gw, hash, id) in &touched_without_start {
+                                if opt_gw.is_none_or(|g| g == entry.gateway_id) {
+                                    candidates.push((hash, id));
+                                }
+                            }
+                        }
+                        _ => {
+                            for items in touched_by_start.values() {
+                                for &(opt_gw, hash, id) in items {
+                                    if opt_gw.is_none_or(|g| g == entry.gateway_id) {
+                                        candidates.push((hash, id));
+                                    }
+                                }
+                            }
+                            for &(opt_gw, hash, id) in &touched_without_start {
+                                if opt_gw.is_none_or(|g| g == entry.gateway_id) {
+                                    candidates.push((hash, id));
+                                }
+                            }
+                        }
+                    }
+                    if !candidates.is_empty() {
+                        self.store.verify_index_cached(entry)?;
+                        #[cfg(test)]
+                        self.sidx_opens
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let sidx_path = self.directory().join(&entry.index_filename);
+                        for hit in lookup_matching_ids_in_sidx(&sidx_path, &candidates)? {
+                            part_hits.push(hit.to_owned());
                         }
                     }
                 }
@@ -701,10 +818,15 @@ impl SessionArchive {
                 continue;
             }
 
-            if total_hit_rows <= self.cow_threshold {
+            if total_hit_rows
+                <= self
+                    .cow_threshold
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            {
                 hit_parts.sort_by_key(|(p, _)| p.seq);
                 let mut merged: BTreeMap<String, (u64, ColdSessionRow)> = BTreeMap::new();
                 for (part, _) in &hit_parts {
+                    self.store.verify_data_cached(part)?;
                     for row in self.read_part_all(part)? {
                         if row.last_seen_at_ms < new_state.sessions_retained_from_ms {
                             continue;
@@ -818,6 +940,10 @@ impl SessionArchive {
             self.store.record_sealed(entry)?;
         }
         File::open(self.directory())?.sync_all()?;
+        #[cfg(test)]
+        if std::env::var("NQM_TEST_CRASH_AT").as_deref() == Ok("archive_before_manifest") {
+            std::process::abort();
+        }
         drop(lock);
         drop(current);
         self.store
@@ -916,25 +1042,67 @@ impl SessionArchive {
         next_entries.sort_by_key(|e| (e.gateway_id, e.hour_bucket_ms, e.seq));
 
         let mut next_superseded = manifest.superseded_sessions.clone();
-        let mut to_prune = Vec::new();
-        for (id, &min_seq) in &next_superseded {
-            let hash = xxh3_64(id.as_bytes());
-            let mut still_masked_part = false;
-            for entry in &next_entries {
-                if entry.seq < min_seq
-                    && lookup_in_sidx(&self.directory().join(&entry.index_filename), hash, id)?
-                        .is_some()
-                {
-                    still_masked_part = true;
-                    break;
+        if !next_superseded.is_empty() {
+            let mut sup_by_start: BTreeMap<i64, Vec<(u64, u64, &str)>> = BTreeMap::new();
+            let mut sup_without_start: Vec<(u64, u64, &str)> = Vec::new();
+            for (id, &min_seq) in &next_superseded {
+                let item = (min_seq, xxh3_64(id.as_bytes()), id.as_str());
+                if let Some(start) = parse_started_at_from_session_id(id) {
+                    sup_by_start.entry(start).or_default().push(item);
+                } else {
+                    sup_without_start.push(item);
                 }
             }
-            if !still_masked_part {
-                to_prune.push(id.clone());
+            let mut still_masked: BTreeSet<String> = BTreeSet::new();
+            for entry in &next_entries {
+                let mut candidates: Vec<(u64, &str)> = Vec::new();
+                match entry.stats {
+                    ColdPartStats::Sessions {
+                        min_started_at_ms,
+                        max_started_at_ms,
+                        ..
+                    } => {
+                        for (_, items) in sup_by_start.range(min_started_at_ms..=max_started_at_ms)
+                        {
+                            for &(min_seq, hash, id) in items {
+                                if entry.seq < min_seq && !still_masked.contains(id) {
+                                    candidates.push((hash, id));
+                                }
+                            }
+                        }
+                        for &(min_seq, hash, id) in &sup_without_start {
+                            if entry.seq < min_seq && !still_masked.contains(id) {
+                                candidates.push((hash, id));
+                            }
+                        }
+                    }
+                    _ => {
+                        for items in sup_by_start.values() {
+                            for &(min_seq, hash, id) in items {
+                                if entry.seq < min_seq && !still_masked.contains(id) {
+                                    candidates.push((hash, id));
+                                }
+                            }
+                        }
+                        for &(min_seq, hash, id) in &sup_without_start {
+                            if entry.seq < min_seq && !still_masked.contains(id) {
+                                candidates.push((hash, id));
+                            }
+                        }
+                    }
+                }
+                if !candidates.is_empty() {
+                    self.store.verify_index_cached(entry)?;
+                    #[cfg(test)]
+                    self.sidx_opens
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let sidx_path = self.directory().join(&entry.index_filename);
+                    for hit in lookup_matching_ids_in_sidx(&sidx_path, &candidates)? {
+                        still_masked.insert(hit.to_owned());
+                    }
+                }
             }
-        }
-        for id in to_prune {
-            next_superseded.remove(&id);
+            next_superseded.retain(|id, _| still_masked.contains(id));
         }
 
         let next_manifest = ColdManifest::new(
@@ -995,8 +1163,72 @@ impl SessionArchive {
         Ok(positions)
     }
 
+    fn read_cached_metadata(
+        &self,
+        filename: &str,
+        path: &Path,
+        budget: &SessionScanBudget,
+    ) -> Result<ArrowReaderMetadata, QueryError> {
+        {
+            let cache = self
+                .metadata_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((footer_bytes, metadata)) = cache.get(filename) {
+                budget.charge_bytes(*footer_bytes)?;
+                return Ok(metadata.clone());
+            }
+        }
+        let (footer_bytes, metadata) = read_page_metadata_with_size(path, budget)?;
+        let mut cache = self
+            .metadata_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= SESSION_METADATA_CACHE_CAPACITY {
+            cache.clear();
+        }
+        cache.insert(filename.to_owned(), (footer_bytes, metadata.clone()));
+        Ok(metadata)
+    }
+
+    fn read_cached_metadata_io(
+        &self,
+        filename: &str,
+        path: &Path,
+    ) -> io::Result<ArrowReaderMetadata> {
+        {
+            let cache = self
+                .metadata_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((_, metadata)) = cache.get(filename) {
+                return Ok(metadata.clone());
+            }
+        }
+        let mut file = File::open(path)?;
+        let footer_bytes = file
+            .metadata()?
+            .len()
+            .min(parquet::file::FOOTER_SIZE as u64);
+        let metadata =
+            ArrowReaderMetadata::load(&mut file, Default::default()).map_err(io::Error::other)?;
+        let mut cache = self
+            .metadata_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= SESSION_METADATA_CACHE_CAPACITY {
+            cache.clear();
+        }
+        cache.insert(filename.to_owned(), (footer_bytes, metadata.clone()));
+        Ok(metadata)
+    }
+
     fn recheck_part_error(&self, entry: &ColdPartEntry, error: QueryError) -> QueryError {
         if matches!(error, QueryError::Io(_)) {
+            self.metadata_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&entry.filename);
             let _ = self.store.invalidate_and_verify(entry);
         }
         error
@@ -1056,6 +1288,20 @@ impl SessionArchive {
             return Ok((0, ColdUniqueCountStats::default()));
         };
         self.count_rows(&snapshot, from_ms, Some(to_ms), hot_candidates, budget)
+    }
+
+    pub(crate) fn count_unique_sessions_in_snapshot(
+        &self,
+        snapshot: &ColdQuerySnapshot<SessionArchiveState>,
+        from_ms: i64,
+        to_ms: i64,
+        hot_candidates: &[HotSessionCandidate<'_>],
+        budget: Option<&SessionScanBudget>,
+    ) -> Result<(u64, ColdUniqueCountStats), QueryError> {
+        if from_ms >= to_ms {
+            return Ok((0, ColdUniqueCountStats::default()));
+        }
+        self.count_rows(snapshot, from_ms, Some(to_ms), hot_candidates, budget)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1404,7 +1650,7 @@ impl SessionArchive {
         candidates.sort_by_key(|entry| std::cmp::Reverse(entry.seq));
 
         for entry in candidates {
-            store.verify_entry_cached(entry)?;
+            store.verify_index_cached(entry)?;
             let sidx_path = dir.join(&entry.index_filename);
             let Some((row_group, row_offset)) = lookup_in_sidx(&sidx_path, target_hash, session_id)
                 .inspect_err(|_| {
@@ -1413,6 +1659,7 @@ impl SessionArchive {
             else {
                 continue;
             };
+            store.verify_data_cached(entry)?;
             let part_path = dir.join(&entry.filename);
             let row =
                 read_single_session_row(&part_path, row_group, row_offset).inspect_err(|_| {
@@ -1446,6 +1693,7 @@ impl SessionArchive {
         Self::scan_in_snapshot(self.directory(), &self.store, &snapshot, query)
     }
 
+    #[cfg(test)]
     pub(crate) fn visit_window_unordered(
         &self,
         query: SessionScanQuery,
@@ -1455,6 +1703,59 @@ impl SessionArchive {
             return Ok(SessionScanStats::default());
         };
         Self::visit_window_in_snapshot(self.directory(), &self.store, &snapshot, query, visit)
+    }
+
+    /// Stream only the 9 columns required for recognition diagnostics against an
+    /// already-pinned cold snapshot, reusing cached Parquet footers.
+    pub(crate) fn visit_recognition_rows_in_snapshot(
+        &self,
+        snapshot: &ColdQuerySnapshot<SessionArchiveState>,
+        from_ms: i64,
+        to_ms: i64,
+        visit: &mut impl FnMut(&ColdRecognitionRow<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let manifest = &snapshot.manifest;
+        let from = from_ms.max(manifest.state.sessions_retained_from_ms);
+        if from >= to_ms {
+            return Ok(());
+        }
+        for entry in &manifest.entries {
+            let (min_ls, max_ls) = entry.time_bounds();
+            if max_ls < from || min_ls >= to_ms {
+                continue;
+            }
+            self.store.verify_entry_cached(entry)?;
+            let path = self.directory().join(&entry.filename);
+            let metadata = self
+                .read_cached_metadata_io(&entry.filename, &path)
+                .inspect_err(|_| {
+                    self.metadata_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&entry.filename);
+                    let _ = self.store.invalidate_and_verify(entry);
+                })?;
+            read_pruned_recognition_rows(&path, &metadata, from, to_ms, &mut |row| {
+                if manifest
+                    .superseded_sessions
+                    .get(row.session_id)
+                    .is_some_and(|&min_seq| entry.seq < min_seq)
+                {
+                    return Ok(());
+                }
+                visit(row)
+            })
+            .inspect_err(|error| {
+                if error.kind() != io::ErrorKind::Interrupted {
+                    self.metadata_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&entry.filename);
+                    let _ = self.store.invalidate_and_verify(entry);
+                }
+            })?;
+        }
+        Ok(())
     }
 
     pub(crate) fn visit_app_clients(
@@ -1499,6 +1800,180 @@ impl SessionArchive {
         Ok((generation, retained_from))
     }
 
+    /// Visit this client's traffic-bearing sessions for association aggregates
+    /// against an already-pinned cold manifest snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn visit_client_associations_in_snapshot(
+        &self,
+        snapshot: &ColdQuerySnapshot<SessionArchiveState>,
+        from_ms: i64,
+        to_ms: i64,
+        device_id: u64,
+        scope: Option<u8>,
+        hot_ids: &HashSet<Arc<str>>,
+        budget: &SessionScanBudget,
+        visit: &mut impl FnMut(&ColdClientAssociationRow<'_>) -> Result<(), QueryError>,
+    ) -> Result<SessionClientScanStats, QueryError> {
+        let manifest = &snapshot.manifest;
+        let from = from_ms.max(manifest.state.sessions_retained_from_ms);
+        let mut stats = SessionClientScanStats {
+            parts_total: manifest.entries.len(),
+            ..SessionClientScanStats::default()
+        };
+        if from >= to_ms {
+            stats.parts_skipped = stats.parts_total;
+            return Ok(stats);
+        }
+        for entry in &manifest.entries {
+            let (min_ls, max_ls) = entry.time_bounds();
+            let outside_window = max_ls < from || min_ls >= to_ms;
+            let device_absent = entry
+                .dict_refs
+                .as_ref()
+                .is_some_and(|refs| !refs.device_ids.contains(&device_id));
+            if outside_window || device_absent {
+                stats.parts_skipped += 1;
+                continue;
+            }
+            stats.parts_examined += 1;
+            self.store.verify_entry_cached(entry)?;
+            let path = self.directory().join(&entry.filename);
+            let metadata = self
+                .read_cached_metadata(&entry.filename, &path, budget)
+                .map_err(|error| self.recheck_part_error(entry, error))?;
+            let mut matched = 0usize;
+            let decoded = read_pruned_client_association_rows(
+                &path,
+                &metadata,
+                from,
+                to_ms,
+                device_id,
+                scope,
+                budget,
+                &mut |row| {
+                    if hot_ids.contains(row.session_id)
+                        || manifest
+                            .superseded_sessions
+                            .get(row.session_id)
+                            .is_some_and(|&min_seq| entry.seq < min_seq)
+                    {
+                        return Ok(());
+                    }
+                    matched += 1;
+                    visit(row)
+                },
+            )
+            .map_err(|error| self.recheck_part_error(entry, error))?;
+            stats.rows_matched += matched;
+            stats.row_groups_decoded += decoded.row_groups;
+            stats.rows_decoded += decoded.rows;
+        }
+        Ok(stats)
+    }
+
+    /// Visit lightweight keys of this client's traffic-bearing sessions from
+    /// newest part and row group to oldest against an already-pinned snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn scan_client_flow_keys_in_snapshot(
+        &self,
+        snapshot: &ColdQuerySnapshot<SessionArchiveState>,
+        from_ms: i64,
+        to_ms: i64,
+        device_id: u64,
+        scope: Option<u8>,
+        hot_ids: &HashSet<Arc<str>>,
+        budget: &SessionScanBudget,
+        visit: &mut impl FnMut(&str, usize, usize, &ColdClientFlowKey<'_>) -> Result<(), QueryError>,
+        stop: &mut impl FnMut(i64) -> bool,
+    ) -> Result<SessionClientScanStats, QueryError> {
+        let manifest = &snapshot.manifest;
+        let from = from_ms.max(manifest.state.sessions_retained_from_ms);
+        let mut stats = SessionClientScanStats {
+            parts_total: manifest.entries.len(),
+            ..SessionClientScanStats::default()
+        };
+        if from >= to_ms {
+            stats.parts_skipped = stats.parts_total;
+            return Ok(stats);
+        }
+        for entry in manifest.entries.iter().rev() {
+            let (min_ls, max_ls) = entry.time_bounds();
+            let outside_window = max_ls < from || min_ls >= to_ms;
+            let device_absent = entry
+                .dict_refs
+                .as_ref()
+                .is_some_and(|refs| !refs.device_ids.contains(&device_id));
+            if outside_window || device_absent || stop(max_ls) {
+                stats.parts_skipped += 1;
+                continue;
+            }
+            stats.parts_examined += 1;
+            self.store.verify_entry_cached(entry)?;
+            let path = self.directory().join(&entry.filename);
+            let metadata = self
+                .read_cached_metadata(&entry.filename, &path, budget)
+                .map_err(|error| self.recheck_part_error(entry, error))?;
+            let mut matched = 0usize;
+            let decoded = read_pruned_client_flow_keys(
+                &path,
+                &metadata,
+                from,
+                to_ms,
+                device_id,
+                scope,
+                budget,
+                &mut |row_group, row_offset, row| {
+                    if hot_ids.contains(row.session_id)
+                        || manifest
+                            .superseded_sessions
+                            .get(row.session_id)
+                            .is_some_and(|&min_seq| entry.seq < min_seq)
+                    {
+                        return Ok(());
+                    }
+                    matched += 1;
+                    visit(&entry.filename, row_group, row_offset, row)
+                },
+                stop,
+            )
+            .map_err(|error| self.recheck_part_error(entry, error))?;
+            stats.rows_matched += matched;
+            stats.row_groups_decoded += decoded.row_groups;
+            stats.rows_decoded += decoded.rows;
+        }
+        Ok(stats)
+    }
+
+    /// Materialize selected row offsets of one cold part row group.
+    ///
+    /// Opens the file and charges the row group once regardless of how many
+    /// offsets belong to it.
+    pub(crate) fn materialize_client_flow_rows(
+        &self,
+        filename: &str,
+        row_group: usize,
+        offsets: &[usize],
+        budget: &SessionScanBudget,
+    ) -> Result<Vec<ColdSessionRow>, QueryError> {
+        let Some(snapshot) = self.store.pin_for_query()? else {
+            return Err(invalid_data("session part is no longer available").into());
+        };
+        let entry = snapshot
+            .manifest
+            .entries
+            .iter()
+            .find(|entry| entry.filename == filename)
+            .ok_or_else(|| invalid_data("session part rotated during client flows query"))?;
+        self.store.verify_entry_cached(entry)?;
+        let path = self.directory().join(&entry.filename);
+        let metadata = self
+            .read_cached_metadata(&entry.filename, &path, budget)
+            .map_err(|error| self.recheck_part_error(entry, error))?;
+        materialize_pruned_flow_rows(&path, &metadata, row_group, offsets, budget)
+            .map_err(|error| self.recheck_part_error(entry, error))
+    }
+
+    #[cfg(test)]
     fn visit_window_in_snapshot(
         dir: &Path,
         store: &ColdManifestStore<SessionArchiveState>,

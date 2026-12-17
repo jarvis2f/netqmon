@@ -1,5 +1,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_variables))]
 
+#[cfg(any(target_os = "linux", test, target_family = "unix"))]
+mod asymmetry;
 mod config;
 #[cfg(any(target_os = "linux", test, target_family = "unix"))]
 mod conntrack;
@@ -35,10 +37,11 @@ mod policy;
 #[cfg(any(target_os = "linux", test, target_family = "unix"))]
 mod probe;
 #[cfg(any(target_os = "linux", test, target_family = "unix"))]
+mod public_ip;
+#[cfg(any(target_os = "linux", test, target_family = "unix"))]
 mod sample;
 #[cfg(any(target_os = "linux", test, target_family = "unix"))]
 mod telemetry;
-#[cfg(any(target_os = "linux", test, target_family = "unix"))]
 mod topology;
 #[cfg(any(target_os = "linux", test, target_family = "unix"))]
 mod transport;

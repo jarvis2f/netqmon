@@ -233,10 +233,10 @@ export function Sidebar({
     gatewayStatus === "loading"
       ? "bg-foreground-muted"
       : gatewayStatus === "online"
-        ? "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.4)]"
+        ? "bg-emerald-500 ring-2 ring-emerald-500/20"
         : gatewayStatus === "degraded"
-          ? "bg-amber-500 shadow-[0_0_8px_rgba(245,158,11,0.4)]"
-          : "bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.4)]";
+          ? "bg-amber-500 ring-2 ring-amber-500/20"
+          : "bg-rose-500 ring-2 ring-rose-500/20";
 
   const statusTitle =
     gatewayStatus === "loading"
@@ -299,20 +299,20 @@ export function Sidebar({
         </nav>
       </div>
 
-      <div className="shrink-0 pt-2.5">
+      <div className="shrink-0 border-t border-border/60 pt-3">
         {isExpanded ? (
           <section
             aria-label={t("systemStatus")}
-            className="overflow-hidden rounded-xl border border-border/70 bg-surface-subtle/40"
+            className="space-y-2.5 px-1.5"
           >
             <div
-              className="flex items-center gap-2 px-3 py-3"
+              className="flex items-center gap-2"
               title={`${t("systemStatus")}: ${statusDesc}`}
             >
               <span
                 className={cn("size-1.5 shrink-0 rounded-full", statusColor)}
               />
-              <span className="text-[11px] font-semibold leading-none text-foreground">
+              <span className="truncate text-[11px] font-medium leading-none text-foreground">
                 {statusTitle}
               </span>
             </div>
@@ -320,10 +320,10 @@ export function Sidebar({
           </section>
         ) : (
           <div
-            className="flex flex-col items-center justify-center p-2 rounded-lg border border-border/60 bg-surface-subtle/50 text-center"
+            className="flex items-center justify-center py-1.5"
             title={`${t("systemStatus")}: ${statusTitle} (${statusDesc})`}
           >
-            <span className={cn("size-2.5 rounded-full", statusColor)} />
+            <span className={cn("size-2 rounded-full", statusColor)} />
           </div>
         )}
       </div>

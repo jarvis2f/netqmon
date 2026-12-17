@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain::normalize_domain;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FlowGroupSessionStats {
@@ -95,6 +96,17 @@ pub struct SessionPageFilteredStats {
     pub columns_projected_max: usize,
 }
 
+/// Bounded work observed while scanning one client's sessions.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SessionClientScanStats {
+    pub parts_total: usize,
+    pub parts_examined: usize,
+    pub parts_skipped: usize,
+    pub row_groups_decoded: usize,
+    pub rows_decoded: usize,
+    pub rows_matched: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppClassificationSummary {
     pub last_seen_at_ms: u64,
@@ -119,8 +131,12 @@ pub struct RecognitionSessionSummary {
     /// First millisecond covered completely within the requested window, or its
     /// exclusive end when the covered interval is empty.
     pub coverage_from: u64,
-    /// Whether the capacity of the cold summary shortened the window.
+    /// Whether the visible coverage is incomplete, whether because of retention
+    /// clipping or because the scan deadline was reached.
     pub recognition_truncated: bool,
+    /// Whether the scan stopped at an exhausted budget deadline. Unlike
+    /// retention clipping, a later scan may cover the remaining sessions.
+    pub deadline_hit: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -145,6 +161,20 @@ pub struct OwnedSessionRecord {
 }
 
 impl OwnedSessionRecord {
+    /// Clone one borrowed session record.
+    #[must_use]
+    pub(crate) fn from_record(record: FlowSessionRecord<'_>) -> Self {
+        Self {
+            fact: record.fact.clone(),
+            attribution: record.attribution.clone(),
+            path_type: record.path_type,
+            nat: record.nat,
+            source_segment: record.source_segment.to_owned(),
+            destination_segment: record.destination_segment.to_owned(),
+            contributions: None,
+        }
+    }
+
     #[must_use]
     pub fn as_record(&self) -> FlowSessionRecord<'_> {
         FlowSessionRecord {
@@ -285,8 +315,11 @@ impl Event {
                 (Organization, attr.organization_id.clone()),
                 (Protocol, attr.protocol_id.clone()),
             ]);
-            if let Some(domain) = &attr.domain {
-                values.insert((Domain, domain.clone()));
+            if let Some(domain) = attr.domain.as_deref().and_then(normalize_domain) {
+                // Hard guard: only canonical, non-address domain values enter
+                // the Domain dictionary. The collector normalizes first; this
+                // protects against any other writer.
+                values.insert((Domain, domain));
             }
         }
         values
@@ -348,6 +381,11 @@ impl Flow {
         {
             return Err(invalid("attribution confidence must be finite"));
         }
+        // Storage boundary guard: a domain persisted as a fact must also be a
+        // valid Domain dictionary entry. Invalid candidates are dropped rather
+        // than stored, keeping collector evidence (application/protocol) intact.
+        let mut attribution = attribution.clone();
+        attribution.domain = attribution.domain.as_deref().and_then(normalize_domain);
         Ok(Self {
             protocol: u8::try_from(flow.protocol).map_err(invalid)?,
             client_ip,
@@ -364,7 +402,7 @@ impl Flow {
             upload_bytes: flow.upload_bytes,
             download_bytes: flow.download_bytes,
             packets: flow.packets,
-            attribution: attribution.clone(),
+            attribution,
             path_type: flow.path_type,
             nat: flow.nat,
             source_segment: flow.source_segment.clone(),
@@ -435,7 +473,7 @@ pub fn session_id_string(key: &FlowSessionKey, gateway: &str) -> String {
     )
 }
 
-pub(super) fn parse_session_id(id: &str) -> Option<(&str, FlowSessionKey)> {
+pub(crate) fn parse_session_id(id: &str) -> Option<(&str, FlowSessionKey)> {
     pub(super) fn parse_hex_ip(text: &str, expected_v4: bool) -> Option<IpAddr> {
         let inner = text.strip_prefix('[')?.strip_suffix(']')?;
         let expected_len = if expected_v4 { 4 } else { 16 };

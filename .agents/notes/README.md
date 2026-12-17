@@ -19,4 +19,4 @@ Search implemented notes by subsystem before changing a cross-component contract
 |---|---|
 | Gateway | [TC attach](implemented/attach.md), [MIPS32](implemented/mips.md), [QoS ownership](implemented/qos.md) |
 | Traffic and attribution | [Local storage](implemented/storage.md), [aggregation](implemented/aggregation.md), [classification](implemented/classification.md) |
-| Controller | [Runtime and process boundaries](implemented/runtime.md) |
+| Controller | [Runtime and process boundaries](implemented/runtime.md), [recognition reporting](implemented/reporting.md) |

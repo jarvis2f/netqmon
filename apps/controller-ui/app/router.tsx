@@ -45,7 +45,9 @@ const CLIENT_DETAIL_TABS = new Set([
   "applications",
   "domains",
   "destinations",
+  "ports",
   "flows",
+  "behaviors",
 ]);
 const APPLICATION_DETAIL_TABS = new Set([
   "overview",
@@ -212,7 +214,13 @@ function ClientDetailRoute() {
       clientId={id}
       initialTab={
         tab as
-          "overview" | "applications" | "domains" | "destinations" | "flows"
+          | "overview"
+          | "applications"
+          | "domains"
+          | "destinations"
+          | "ports"
+          | "flows"
+          | "behaviors"
       }
     />
   );

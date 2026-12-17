@@ -7,6 +7,7 @@ import { Network, Search, Pencil } from "lucide-react";
 import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
 import { useRuntimeMode } from "@/components/runtime-mode-provider";
+import { useGatewayStatus } from "@/components/app-shell/gateway-status-provider";
 import { ClientDeviceIcon } from "@/components/icons/client-device-icon";
 import {
   ClientTrafficFlowMap,
@@ -107,6 +108,7 @@ export function ClientsDashboard({
   const { isDemo, demoEdition } = useRuntimeMode();
   const prevEditionRef = useRef(demoEdition);
   const router = useRouter();
+  const { gatewayPublicAddress } = useGatewayStatus();
   const searchRef = useRef<HTMLInputElement>(null);
 
   const [items, setItems] = useState<ClientSummary[]>([]);
@@ -479,6 +481,7 @@ export function ClientsDashboard({
               clients={filtered}
               topology={topology}
               agentName={agentName}
+              publicAddress={gatewayPublicAddress}
               internet={totalThroughput}
               realtimeRates={realtimeRates}
               activeInternetFlows={activeFlowCount}

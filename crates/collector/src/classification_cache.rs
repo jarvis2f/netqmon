@@ -4,11 +4,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use netqmon_classifier_client::RuleContext;
-use netqmon_protocol::v1::FlowDelta;
 use sha2::{Digest, Sha256};
 
+use crate::CacheGeneration;
 use crate::classifier::{ClassificationInput, ClassificationResult, ClassifierHandle};
-use crate::{CacheGeneration, decode_ip};
 
 #[cfg(test)]
 mod tests;
@@ -19,37 +18,24 @@ const GENERATION_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ClassificationKey {
-    gateway_id: Arc<str>,
-    client_ip: IpAddr,
-    client_port: u32,
     remote_ip: IpAddr,
-    remote_port: u32,
-    protocol: u32,
-    started_at_ms: u64,
+    remote_port: u16,
+    protocol: u8,
     evidence_digest: [u8; 32],
 }
 
 impl ClassificationKey {
     pub(super) fn new(
-        gateway_id: &Arc<str>,
-        flow: &FlowDelta,
         input: &ClassificationInput<'_>,
         dns_domain: Option<&str>,
         hostname: Option<&str>,
-    ) -> Option<Self> {
-        if !flow.policy_flow_id.is_empty() {
-            return None;
-        }
-        Some(Self {
-            gateway_id: Arc::clone(gateway_id),
-            client_ip: decode_ip(&flow.client_ip)?,
-            client_port: flow.client_port,
+    ) -> Self {
+        Self {
             remote_ip: input.remote_ip,
-            remote_port: flow.remote_port,
-            protocol: flow.protocol,
-            started_at_ms: flow.first_seen_unix_ms,
+            remote_port: input.remote_port,
+            protocol: input.protocol,
             evidence_digest: evidence_digest(input, dns_domain, hostname),
-        })
+        }
     }
 }
 

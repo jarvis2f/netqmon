@@ -353,7 +353,7 @@ fn checkpoint_rotation_reclaims_bounded_segments_and_recovers_reference_state() 
         TrafficEngine::rotate(
             &backend.archive,
             &backend.contrib_archive,
-            backend.session_archive.as_ref(),
+            backend.session_archive.as_deref(),
             &mut backend.ingest,
             &projection,
         )
@@ -448,7 +448,7 @@ fn rotation_defers_journal_reclamation_until_query_pin_drops() {
     TrafficEngine::rotate(
         &backend.archive,
         &backend.contrib_archive,
-        backend.session_archive.as_ref(),
+        backend.session_archive.as_deref(),
         &mut backend.ingest,
         &projection,
     )
@@ -762,7 +762,7 @@ fn zero_traffic_lifecycle_with_multiple_legacy_candidates_is_dropped() {
 }
 
 #[test]
-fn maintenance_evicts_stale_open_sessions_without_faking_an_end() {
+fn maintenance_archives_then_evicts_stale_open_sessions_without_faking_an_end() {
     let (_dir, mut backend) = setup();
     append_flow(
         &mut backend,
@@ -771,9 +771,31 @@ fn maintenance_evicts_stale_open_sessions_without_faking_an_end() {
         traffic_flow(BASE, BASE + 1, FlowLifecycle::Active),
     );
     backend.projection.as_mut().unwrap().stale_open_grace_ms = 1_000;
+    let session_id = backend
+        .projection()
+        .unwrap()
+        .sessions
+        .values()
+        .next()
+        .unwrap()
+        .cursor_id
+        .clone()
+        .expect("session has an id");
 
     backend.maintain_traffic(BASE + HOUR, POLICY).unwrap();
     assert_eq!(backend.projection().unwrap().sessions.len(), 0);
+    let archived = backend
+        .session_archive
+        .as_ref()
+        .unwrap()
+        .lookup_session(&session_id)
+        .unwrap()
+        .expect("stale open session must reach the cold archive before eviction");
+    assert_eq!(archived.upload_bytes, 10);
+    assert!(
+        archived.ended_at_ms.is_none(),
+        "archiving must not fabricate an end"
+    );
 }
 
 #[test]
@@ -1407,7 +1429,7 @@ fn cold_contrib_cow_failure_leaves_memory_and_archive_intact_and_recovers_on_reo
             Some(&archive_read),
             Some(&mut backend.contrib_archive),
             &mut SessionBaselines::Archive(SessionArchiveRead::new(
-                backend.session_archive.as_ref(),
+                backend.session_archive.as_deref(),
             )),
         );
         assert!(err.is_err());
@@ -1567,5 +1589,51 @@ fn cold_contrib_reattribution_is_idempotent_across_duplicate_evidence_maintain_a
             .pull_session_contributions(&sid, None)
             .unwrap(),
         expected_cold
+    );
+}
+
+#[test]
+fn storage_domain_dictionary_normalizes_and_rejects_invalid_values() {
+    let (_dir, mut backend) = setup();
+
+    // A valid domain with an HTTP Host port, uppercase and a root dot is stored
+    // once in canonical form.
+    let normalized = FlowAttribution {
+        domain: Some("Example.COM.:8443".into()),
+        application_id: "https".into(),
+        application_confidence: 0.9,
+        confidence: 0.9,
+        ..FlowAttribution::default()
+    };
+    backend
+        .append_batch(&batch(1, BASE, 10), &[normalized], BASE)
+        .unwrap();
+    let canonical = backend
+        .dictionary_id(Domain, "example.com")
+        .expect("canonical domain is interned");
+    assert!(backend.dictionary_id(Domain, "Example.COM.:8443").is_none());
+    assert!(backend.dictionary_id(Domain, "example.com.").is_none());
+
+    // An address literal is not a domain: no Domain dictionary entry is added
+    // and the fact keeps domain_id zero while application attribution survives.
+    let rejected = FlowAttribution {
+        domain: Some("192.0.2.1".into()),
+        application_id: "plain-ip".into(),
+        application_confidence: 0.9,
+        confidence: 0.9,
+        ..FlowAttribution::default()
+    };
+    backend
+        .append_batch(&batch(2, BASE + HOUR, 20), &[rejected], BASE + HOUR)
+        .unwrap();
+    assert!(backend.dictionary_id(Domain, "192.0.2.1").is_none());
+
+    let facts = sorted_facts(backend.query_window(ALL).unwrap());
+    assert!(facts.iter().any(|fact| fact.domain_id.0 == canonical));
+    assert!(facts.iter().any(|fact| fact.domain_id.0 == 0));
+    assert!(
+        facts
+            .iter()
+            .all(|fact| fact.domain_id.0 == canonical || fact.domain_id.0 == 0)
     );
 }

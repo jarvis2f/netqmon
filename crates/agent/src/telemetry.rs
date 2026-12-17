@@ -148,7 +148,7 @@ fn wire_scope(scope: FlowScope) -> WireFlowScope {
         FlowScope::Client => WireFlowScope::Internet,
         FlowScope::Internal => WireFlowScope::Internal,
         FlowScope::Tunnel => WireFlowScope::Tunnel,
-        FlowScope::Unknown | FlowScope::RouterLocal => WireFlowScope::Unknown,
+        FlowScope::Unknown | FlowScope::RouterLocal | FlowScope::Ignored => WireFlowScope::Unknown,
     }
 }
 

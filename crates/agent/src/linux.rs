@@ -22,6 +22,9 @@ use netqmon_protocol::v1::{
 use nix::net::if_::if_nametoindex;
 use signal_hook::consts::{SIGINT, SIGTERM};
 
+use crate::asymmetry::{
+    ASYMMETRIC_ROUTING_WARNING, AsymmetryDetector, AsymmetryTransition, apply_warning_transition,
+};
 use crate::bpf::FlowSkelBuilder;
 use crate::config::{AgentConfig, AttachOrder, LogLevel, TcxOrder};
 use crate::conntrack::{ConntrackContext, ConntrackStats, SharedConntrack};
@@ -196,6 +199,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         .map_err(|error| AgentError::Runtime(error.to_string()))?;
     let session_boot_id = session_boot_id();
     let flow_policy_boot_id = session_boot_id.clone();
+    let public_address = crate::public_ip::PublicAddress::spawn(Arc::clone(&shutdown));
     let policy_flows_enabled = Arc::new(AtomicBool::new(false));
     let flow_commands_enabled = Arc::new(AtomicBool::new(false));
     let flow_alias_cache = Arc::new(Mutex::new(PolicyFlowAliasCache::default()));
@@ -242,6 +246,16 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
             1
         })
         .map_err(|err| classify_map_error("sample_budgets", err))?;
+    if !config.sample_enabled {
+        let default_entries = open_skeleton.maps.sample_events.max_entries();
+        if let Some(size) = disabled_sample_ringbuf_size(system_page_size(), default_entries) {
+            open_skeleton
+                .maps
+                .sample_events
+                .set_max_entries(size)
+                .map_err(|err| classify_map_error("sample_events", err))?;
+        }
+    }
     open_skeleton.progs.netqmon_attach_probe.set_autoload(false);
     if let Some(rodata) = open_skeleton.maps.rodata_data.as_deref_mut() {
         rodata.sample_enabled = u8::from(config.sample_enabled);
@@ -503,6 +517,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
             ),
         );
     }
+    let shared_network = Arc::new(network.clone());
     let policy_receiver = crate::policy::receiver::PolicyReceiver::spawn(
         config.clone(),
         session_boot_id.clone(),
@@ -511,7 +526,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         Arc::clone(&flow_commands_enabled),
         Arc::clone(&flow_alias_cache),
         Arc::clone(&conntrack),
-        Arc::new(network.clone()),
+        Arc::clone(&shared_network),
         flow_verdict_writer,
         Arc::clone(&flow_bpf_ready),
         Arc::clone(&shutdown),
@@ -525,11 +540,15 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         .join(", ");
     let mut ring_buffer_builder = RingBufferBuilder::new();
     let captured_dns_observations = Arc::clone(&dns_observations);
+    let dns_network = Arc::clone(&shared_network);
     let dns_log_level = log_level;
     ring_buffer_builder
         .add(&skeleton.maps.dns_events, move |bytes| {
             match DnsEvent::try_from(bytes) {
                 Ok(event) => {
+                    if dns_network.is_excluded_device_address(event.client_address) {
+                        return 0;
+                    }
                     log_debug(
                         dns_log_level,
                         format_args!(
@@ -618,20 +637,22 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
             .map_err(|error| AgentError::Runtime(error.to_string()))?;
     }
     let captured_devices = Arc::clone(&devices);
+    let dhcp_network = Arc::clone(&shared_network);
     let dhcp_log_level = log_level;
     ring_buffer_builder
         .add(&skeleton.maps.dhcp_events, move |bytes| {
             match DhcpEvent::try_from(bytes) {
                 Ok(event) => match parse_packet(&event.payload) {
                     Ok(observation) => {
+                        let Some(address) = observation.device_address(&dhcp_network) else {
+                            return 0;
+                        };
                         log_debug(
                             dhcp_log_level,
                             format_args!(
                                 "dhcp observation mac={} ip={} hostname={} prl_len={} vendor_class={} client_id_len={}",
                                 observation.mac,
-                                observation
-                                    .ip
-                                    .map_or_else(|| "-".to_owned(), |ip| ip.to_string()),
+                                address,
                                 observation.hostname.as_deref().unwrap_or("-"),
                                 observation.metadata.parameter_request_list.len(),
                                 observation.metadata.vendor_class.as_deref().unwrap_or("-"),
@@ -639,7 +660,13 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                             ),
                         );
                         if let Ok(mut devices) = captured_devices.lock() {
-                            devices.observe_dhcp(observation, SystemTime::now());
+                            devices.observe(
+                                observation.mac,
+                                Some(address),
+                                observation.hostname.as_deref(),
+                                Some(observation.metadata),
+                                SystemTime::now(),
+                            );
                         }
                     }
                     Err(error) => log_warn(
@@ -656,6 +683,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         })
         .map_err(|error| AgentError::Runtime(error.to_string()))?;
     let captured_discovery = Arc::clone(&discovery_observations);
+    let discovery_network = Arc::clone(&shared_network);
     let discovery_log_level = log_level;
     let discovery_processor = Arc::new(Mutex::new(discovery::DiscoveryProcessor::default()));
     let captured_processor = Arc::clone(&discovery_processor);
@@ -663,7 +691,9 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         .add(&skeleton.maps.discovery_events, move |bytes| {
             if let Ok(mut processor) = captured_processor.lock() {
                 let observed_at = telemetry::unix_ms(SystemTime::now());
-                match processor.process(bytes, observed_at, Instant::now()) {
+                match processor.process_with_filter(bytes, observed_at, Instant::now(), |ip| {
+                    !discovery_network.is_excluded_device_address(ip)
+                }) {
                     Ok(observations) => {
                         if let Ok(mut pending) = captured_discovery.lock() {
                             let available = 10_000_usize.saturating_sub(pending.len());
@@ -689,10 +719,12 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
     );
     let poll_interval = Duration::from_millis(config.poll_interval_ms);
     let batch_interval = Duration::from_millis(config.batch_interval_ms);
+    let asymmetry_window = batch_interval.max(poll_interval);
     let started = Instant::now();
     let boot_epoch_ms = boot_epoch_ms();
     let mut next_poll = Instant::now() + poll_interval;
     let mut next_batch = Instant::now() + batch_interval;
+    let mut next_asymmetry_window = Instant::now() + asymmetry_window;
     let mut next_interface_reconcile = Instant::now() + Duration::from_secs(1);
     let mut last_interface_reconcile_error = None::<String>;
     let mut next_neighbor_refresh = Instant::now();
@@ -704,6 +736,8 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
     let mut sample_budget_gc = SampleBudgetGc::default();
     let mut deferred_sample_events = VecDeque::new();
     let mut pending_flows = Vec::new();
+    let mut ignored_flow_bytes = 0_u64;
+    let mut ignored_flow_packets = 0_u64;
     let mut policy_flow_cache_full = 0_u64;
     let mut policy_flow_partial_coverage = 0_u64;
     let mut asymmetry = AsymmetryDetector::default();
@@ -1079,6 +1113,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                     refresh_neighbors(
                         &mut devices,
                         u32::try_from(target_ifindex).unwrap_or_default(),
+                        &network,
                         log_level,
                     );
                 }
@@ -1094,7 +1129,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         if now >= next_dhcp_lease_refresh {
             let refresh_started = Instant::now();
             if let Ok(mut devices) = devices.lock() {
-                refresh_dhcp_leases(&mut devices, log_level);
+                refresh_dhcp_leases(&mut devices, &network, log_level);
             }
             last_dhcp_lease_refresh_duration_us = refresh_started.elapsed().as_micros() as u64;
             diagnostics_hub.update_refresh_durations(
@@ -1174,9 +1209,16 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                                 diagnostics_hub.record_router_local(1, delta.bytes, delta.packets);
                                 continue;
                             }
+                            if flow.scope == crate::normalization::FlowScope::Ignored {
+                                ignored_flow_bytes = ignored_flow_bytes.saturating_add(delta.bytes);
+                                ignored_flow_packets =
+                                    ignored_flow_packets.saturating_add(delta.packets);
+                                continue;
+                            }
                             diagnostics_hub.record_emitted(1, delta.bytes, delta.packets);
-                            asymmetry.observe(flow.direction, delta.packets);
+                            asymmetry.observe(delta.key.protocol, flow.direction, delta.packets);
                             let resolved_mac = device_snapshot.get(&flow.client_addr).copied();
+                            #[cfg(feature = "qos-client-priority")]
                             let client_mac = resolved_mac
                                 .map_or_else(|| "unknown".to_owned(), |mac| mac.to_string());
                             #[cfg(feature = "qos-client-priority")]
@@ -1188,28 +1230,32 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                                 .map(|ifindex| ifindex as i32);
                             #[cfg(not(feature = "qos-client-priority"))]
                             let priority_delivery_ifindex: Option<i32> = None;
-                            log_debug(
-                                log_level,
-                                format_args!(
-                                    "flow delta ip={} protocol={} client={}:{} remote={}:{} direction={} packets={} bytes={} client_mac={} policy_flow_id={} raw_hook={} raw_ifindex={} first_seen_ns={} path_type={:?} conntrack_resolved={}",
-                                    delta.key.ip_version,
-                                    delta.key.protocol,
-                                    flow.client_addr,
-                                    flow.client_port,
-                                    flow.remote_addr,
-                                    flow.remote_port,
-                                    flow.direction,
-                                    delta.packets,
-                                    delta.bytes,
-                                    client_mac,
-                                    delta.policy_flow_id.as_deref().unwrap_or("unavailable"),
-                                    delta.key.hook,
-                                    delta.key.ifindex,
-                                    delta.counters.first_seen_ns,
-                                    flow.path_type,
-                                    conntrack_snapshot.resolve(&delta.key).is_some()
-                                ),
-                            );
+                            if log_enabled(log_level, LogLevel::Debug) {
+                                let debug_mac = resolved_mac
+                                    .map_or_else(|| "unknown".to_owned(), |mac| mac.to_string());
+                                log_debug(
+                                    log_level,
+                                    format_args!(
+                                        "flow delta ip={} protocol={} client={}:{} remote={}:{} direction={} packets={} bytes={} client_mac={} policy_flow_id={} raw_hook={} raw_ifindex={} first_seen_ns={} path_type={:?} conntrack_resolved={}",
+                                        delta.key.ip_version,
+                                        delta.key.protocol,
+                                        flow.client_addr,
+                                        flow.client_port,
+                                        flow.remote_addr,
+                                        flow.remote_port,
+                                        flow.direction,
+                                        delta.packets,
+                                        delta.bytes,
+                                        debug_mac,
+                                        delta.policy_flow_id.as_deref().unwrap_or("unavailable"),
+                                        delta.key.hook,
+                                        delta.key.ifindex,
+                                        delta.counters.first_seen_ns,
+                                        flow.path_type,
+                                        conntrack_snapshot.resolve(&delta.key).is_some()
+                                    ),
+                                );
+                            }
                             if !is_controller_transport(&flow, &controller_endpoints) {
                                 if delta.policy_flow_id.is_some()
                                     && let Ok(mut aliases) = flow_alias_cache.lock()
@@ -1342,7 +1388,11 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                                 &mut conntrack_refresh_budget,
                             )
                         {
-                            if flow.scope == crate::normalization::FlowScope::RouterLocal {
+                            if matches!(
+                                flow.scope,
+                                crate::normalization::FlowScope::RouterLocal
+                                    | crate::normalization::FlowScope::Ignored
+                            ) {
                                 continue;
                             }
                             if !is_controller_transport(&flow, &controller_endpoints) {
@@ -1377,15 +1427,26 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
             }
             next_poll = now + poll_interval;
         }
-        if now >= next_batch {
-            if asymmetry.take_warning() {
-                const WARNING: &str =
-                    "Asymmetric routing suspected: reply packet coverage is below 5%.";
-                log_warn(log_level, format_args!("{WARNING}"));
-                if !topology_warnings.iter().any(|value| value == WARNING) {
-                    topology_warnings.push(WARNING.to_owned());
+        if now >= next_asymmetry_window {
+            let asymmetry_transition = asymmetry.evaluate_window();
+            match asymmetry_transition {
+                AsymmetryTransition::Triggered => {
+                    log_warn(log_level, format_args!("{ASYMMETRIC_ROUTING_WARNING}"));
                 }
+                AsymmetryTransition::Cleared => {
+                    log_info(
+                        log_level,
+                        format_args!(
+                            "Asymmetric routing warning cleared: TCP reply packet coverage recovered."
+                        ),
+                    );
+                }
+                AsymmetryTransition::Unchanged => {}
             }
+            apply_warning_transition(&mut topology_warnings, asymmetry_transition);
+            next_asymmetry_window = now + asymmetry_window;
+        }
+        if now >= next_batch {
             let sent_at = telemetry::unix_ms(SystemTime::now());
             let sample_events = read_indexed_counter(
                 &skeleton.maps.sample_counters,
@@ -1418,7 +1479,15 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
             let flow_delta_packets = pending_flows
                 .iter()
                 .fold(0_u64, |total, flow| total.saturating_add(flow.packets));
-            let interface_health = interface_counter.observe(flow_delta_bytes, flow_delta_packets);
+            let filtered_bytes = std::mem::take(&mut ignored_flow_bytes);
+            let filtered_packets = std::mem::take(&mut ignored_flow_packets);
+            if filtered_packets != 0 || filtered_bytes != 0 {
+                diagnostics_hub.record_crosstalk(filtered_bytes, filtered_packets);
+            }
+            let interface_health = interface_counter.observe(
+                flow_delta_bytes.saturating_add(filtered_bytes),
+                flow_delta_packets.saturating_add(filtered_packets),
+            );
             let dns = dns_observations
                 .lock()
                 .map(|mut pending| std::mem::take(&mut *pending))
@@ -1503,6 +1572,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                     )),
                     policy_flow_cache_full,
                     policy_flow_partial_coverage,
+                    public_address: public_address.current(),
                 }),
                 ..TelemetryBatch::default()
             };
@@ -1510,7 +1580,20 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
             next_batch = now + batch_interval;
         }
         let next_wakeup = next_poll.min(next_batch).min(next_interface_reconcile);
-        thread::sleep(SHUTDOWN_POLL_INTERVAL.min(next_wakeup.saturating_duration_since(now)));
+        let wait_timeout =
+            SHUTDOWN_POLL_INTERVAL.min(next_wakeup.saturating_duration_since(Instant::now()));
+        if !wait_timeout.is_zero() {
+            if wait_timeout < Duration::from_millis(1) {
+                // `libbpf-rs` truncates `Duration` to whole milliseconds; avoid
+                // calling non-blocking `ring_buffer__poll(..., 0)` in a tight spin.
+                thread::sleep(wait_timeout);
+            } else if let Err(error) = ring_buffer.poll(wait_timeout)
+                && error.kind() != ErrorKind::Interrupted
+            {
+                log_warn(log_level, format_args!("ring buffer poll failed: {error}"));
+                thread::sleep(wait_timeout);
+            }
+        }
     }
 
     policy_receiver.stop();
@@ -1672,12 +1755,6 @@ fn hook_description(ingress: bool, egress: bool, target_count: usize) -> &'stati
     }
 }
 
-#[derive(Default)]
-struct AsymmetryDetector {
-    original_packets: u64,
-    reply_packets: u64,
-}
-
 fn topology_summary(
     network: &TopologyContext,
     backend: tc::ActiveBackend,
@@ -1768,29 +1845,6 @@ fn wire_offload(value: Option<bool>) -> OffloadStatus {
     }
 }
 
-impl AsymmetryDetector {
-    fn observe(&mut self, direction: crate::normalization::Direction, packets: u64) {
-        match direction {
-            crate::normalization::Direction::Upload => {
-                self.original_packets = self.original_packets.saturating_add(packets)
-            }
-            crate::normalization::Direction::Download => {
-                self.reply_packets = self.reply_packets.saturating_add(packets)
-            }
-            crate::normalization::Direction::Internal
-            | crate::normalization::Direction::Unknown => {}
-        }
-    }
-
-    fn take_warning(&mut self) -> bool {
-        let warning = self.original_packets >= 100
-            && self.reply_packets.saturating_mul(20) < self.original_packets;
-        self.original_packets = 0;
-        self.reply_packets = 0;
-        warning
-    }
-}
-
 fn session_boot_id() -> String {
     let boot_id = read_trimmed("/proc/sys/kernel/random/boot_id");
     let started_at = telemetry::unix_ms(SystemTime::now());
@@ -1871,11 +1925,19 @@ fn log_debug(configured: LogLevel, args: std::fmt::Arguments<'_>) {
     }
 }
 
-fn refresh_neighbors(cache: &mut DeviceObservationCache, ifindex: u32, log_level: LogLevel) {
+fn refresh_neighbors(
+    cache: &mut DeviceObservationCache,
+    ifindex: u32,
+    network: &TopologyContext,
+    log_level: LogLevel,
+) {
     let observed_at = SystemTime::now();
     match neighbor::discover(ifindex) {
         Ok(entries) => {
             for entry in entries {
+                if network.is_excluded_device_address(entry.ip) {
+                    continue;
+                }
                 cache.observe(entry.mac, Some(entry.ip), None, None, observed_at);
             }
         }
@@ -1883,9 +1945,19 @@ fn refresh_neighbors(cache: &mut DeviceObservationCache, ifindex: u32, log_level
     }
 }
 
-fn refresh_dhcp_leases(cache: &mut DeviceObservationCache, log_level: LogLevel) {
+fn refresh_dhcp_leases(
+    cache: &mut DeviceObservationCache,
+    network: &TopologyContext,
+    log_level: LogLevel,
+) {
     match read_leases(Path::new(DEFAULT_LEASE_PATH)) {
-        Ok(leases) => cache.observe_leases(&leases, SystemTime::now()),
+        Ok(leases) => {
+            let leases = leases
+                .into_iter()
+                .filter(|lease| !network.is_excluded_device_address(lease.ip))
+                .collect::<Vec<_>>();
+            cache.observe_leases(&leases, SystemTime::now());
+        }
         Err(crate::dhcp::DhcpLeaseReadError::Io(error))
             if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => log_warn(
@@ -2073,9 +2145,12 @@ fn print_lifecycle_event(
         log_debug(
             log_level,
             format_args!(
-                "flow lifecycle state={} protocol={} client={}:{} remote={}:{} direction={}",
+                "flow lifecycle state={} protocol={} first_seen_ns={} hook={} ifindex={} client={}:{} remote={}:{} direction={}",
                 event.state,
                 event.key.protocol,
+                event.first_seen_ns,
+                event.key.hook,
+                event.key.ifindex,
                 flow.client_addr,
                 flow.client_port,
                 flow.remote_addr,
@@ -2381,11 +2456,12 @@ where
             break;
         }
     }
-    if !batch_supported || snapshot.is_empty() {
+    if !batch_supported {
         // Materialize keys before deleting stale entries. Deleting the current
         // key during BPF_MAP_GET_NEXT_KEY can restart traversal.
+        let keys: Vec<Vec<u8>> = map.keys().collect();
         let mut value = vec![0_u8; map.value_size() as usize];
-        for key in map.keys() {
+        for key in keys {
             keys_scanned = keys_scanned.saturating_add(1);
             if map
                 .lookup_into(&key, &mut value, MapFlags::ANY)
@@ -2704,13 +2780,12 @@ fn classify_tc_error(interface: &str, error: libbpf_rs::Error) -> AgentError {
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentError, AsymmetryDetector, BpfStage, ConntrackRefreshBudget, CounterSanityStatus,
-        PendingSampleEvents, SAMPLE_EVENT_HEADER_SIZE, SAMPLE_EVENT_MAX_PAYLOAD_SIZE,
-        classify_bpf_error, classify_map_error, classify_tc_error, counter_sanity_status,
+        AgentError, BpfStage, ConntrackRefreshBudget, CounterSanityStatus, PendingSampleEvents,
+        SAMPLE_EVENT_HEADER_SIZE, SAMPLE_EVENT_MAX_PAYLOAD_SIZE, classify_bpf_error,
+        classify_map_error, classify_tc_error, counter_sanity_status,
         firewall_hw_flow_offload_enabled, flow_is_idle, hook_description, observation_hooks,
     };
     use crate::flow::{FlowCounters, FlowKey};
-    use crate::normalization::Direction;
     use libbpf_rs::Error as LibbpfError;
     use nix::libc::{EINVAL, ENOSYS, EPERM};
 
@@ -2803,21 +2878,6 @@ config defaults
     }
 
     #[test]
-    fn warns_only_for_a_large_batch_with_less_than_five_percent_replies() {
-        let mut detector = AsymmetryDetector::default();
-        detector.observe(Direction::Upload, 99);
-        assert!(!detector.take_warning());
-
-        detector.observe(Direction::Upload, 100);
-        detector.observe(Direction::Download, 4);
-        assert!(detector.take_warning());
-
-        detector.observe(Direction::Upload, 100);
-        detector.observe(Direction::Download, 5);
-        assert!(!detector.take_warning());
-    }
-
-    #[test]
     fn limits_on_demand_conntrack_refresh_to_once_per_poll() {
         let mut budget = ConntrackRefreshBudget::default();
         assert!(budget.claim());
@@ -2881,6 +2941,55 @@ config defaults
             Some(SAMPLE_EVENT_HEADER_SIZE + 100)
         );
     }
+
+    #[test]
+    fn disabled_sample_ringbuf_aligns_to_kernel_page_size() {
+        const DEFAULT_RINGBUF: u32 = 1 << 20;
+        assert_eq!(
+            super::disabled_sample_ringbuf_size(Some(4096), DEFAULT_RINGBUF),
+            Some(4096)
+        );
+        assert_eq!(
+            super::disabled_sample_ringbuf_size(Some(16_384), DEFAULT_RINGBUF),
+            Some(16_384)
+        );
+        assert_eq!(
+            super::disabled_sample_ringbuf_size(Some(65_536), DEFAULT_RINGBUF),
+            Some(65_536)
+        );
+        assert_eq!(
+            super::disabled_sample_ringbuf_size(Some(DEFAULT_RINGBUF as usize), DEFAULT_RINGBUF),
+            None
+        );
+        assert_eq!(
+            super::disabled_sample_ringbuf_size(Some(12_288), DEFAULT_RINGBUF),
+            None
+        );
+        assert_eq!(
+            super::disabled_sample_ringbuf_size(None, DEFAULT_RINGBUF),
+            None
+        );
+    }
+}
+
+#[allow(unsafe_code)]
+fn system_page_size() -> Option<usize> {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and returns either the
+    // kernel page size or `-1` on error.
+    let size = unsafe { nix::libc::sysconf(nix::libc::_SC_PAGESIZE) };
+    usize::try_from(size).ok().filter(|&value| value > 0)
+}
+
+/// Computes the smallest valid `BPF_MAP_TYPE_RINGBUF` size (a power-of-two
+/// multiple of the kernel page size) when sampling is disabled, never growing
+/// beyond the compiled skeleton's default `max_entries`.
+fn disabled_sample_ringbuf_size(page_size: Option<usize>, default_entries: u32) -> Option<u32> {
+    let page = page_size?.max(4096);
+    if !page.is_power_of_two() {
+        return None;
+    }
+    let candidate = u32::try_from(page).ok()?;
+    (candidate < default_entries).then_some(candidate)
 }
 
 fn read_indexed_counter<M: MapCore>(map: &M, index: u32) -> u64 {

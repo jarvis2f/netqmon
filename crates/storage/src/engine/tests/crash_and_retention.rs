@@ -408,7 +408,7 @@ fn crash_before_journal_seal_switch_repairs_tail_and_rejects_damage_inside_ack_b
         TrafficEngine::rotate(
             &engine.archive,
             &engine.contrib_archive,
-            engine.session_archive.as_ref(),
+            engine.session_archive.as_deref(),
             &mut engine.ingest,
             engine.projection.as_ref().unwrap(),
         )
@@ -458,7 +458,7 @@ fn crash_before_journal_seal_switch_repairs_tail_and_rejects_damage_inside_ack_b
     TrafficEngine::rotate(
         &engine.archive,
         &engine.contrib_archive,
-        engine.session_archive.as_ref(),
+        engine.session_archive.as_deref(),
         &mut engine.ingest,
         engine.projection.as_ref().unwrap(),
     )
@@ -948,4 +948,97 @@ fn session_counts_summary_combines_hot_and_cold_manifest_without_scanning_parque
     assert_eq!(engine.session_counts_summary().unwrap(), summary);
 
     assert!(engine.session_by_id(&cold_id).is_err());
+}
+
+#[test]
+fn deferred_reclaim_and_detached_diagnostics_scan_match_direct_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = TrafficEngine::open(dir.path()).unwrap();
+    let base = BASE;
+    let mut flows = Vec::new();
+    let mut attrs = Vec::new();
+    for idx in 0..4u64 {
+        let mut f = traffic_flow(
+            base + idx * 60_000,
+            base + idx * 60_000 + 10,
+            FlowLifecycle::Ended,
+        );
+        f.client_port = 15_000 + idx as u32;
+        f.remote_port = 5000 + idx as u32;
+        flows.push(f);
+        attrs.push(FlowAttribution {
+            application_id: if idx % 2 == 0 {
+                "youtube".into()
+            } else {
+                "unknown".into()
+            },
+            evidence_json: if idx % 2 == 0 {
+                r#"[{"type":"domain_application","value":"youtube.com"}]"#.into()
+            } else {
+                r#"[{"type":"unmatched_ndpi_application","value":"CustomProto"}]"#.into()
+            },
+            ..Default::default()
+        });
+    }
+    let b = TelemetryBatch {
+        gateway_id: "gateway".to_owned(),
+        boot_id: "boot".to_owned(),
+        sequence: 1,
+        sent_at: base + 180_000,
+        flows,
+        ..TelemetryBatch::default()
+    };
+    engine.append_batch(&b, &attrs, base + 180_000).unwrap();
+
+    let now = base + 3 * HOUR;
+    engine.projection.as_mut().unwrap().max_sessions = 2;
+    let deferred = engine
+        .maintain_retention_with_deferred_reclaim(now, POLICY, 7)
+        .unwrap();
+    assert!(deferred.is_some());
+    // Run reclaim independently (simulating caller having released the engine lock).
+    deferred.unwrap().run().unwrap();
+
+    // Verify published lock-free session health handle matches `session_storage_health()`.
+    let published = engine
+        .session_storage_health_handle()
+        .read()
+        .unwrap()
+        .clone();
+    let direct = engine.session_storage_health();
+    assert_eq!(published.retained_unarchived, direct.retained_unarchived);
+    assert_eq!(published.detail_dropped, direct.detail_dropped);
+    assert_eq!(published.maintenance_failures, direct.maintenance_failures);
+    assert_eq!(published.last_error, direct.last_error);
+    assert_eq!(published.detail_loss.known, direct.detail_loss.known);
+    assert_eq!(published.detail_loss.rows, direct.detail_loss.rows);
+
+    // Verify detached DiagnosticsColdScan matches direct unique + recognition queries.
+    let query_engine = QueryEngine::new(QueryLimits::default()).unwrap();
+    let budget = query_engine.session_scan_budget();
+    let unique_window = TimeWindow {
+        from_ms: 0,
+        to_ms: i64::MAX,
+    };
+    let recog_window = TimeWindow {
+        from_ms: (now - DAY) as i64,
+        to_ms: (now + 1) as i64,
+    };
+    let direct_unique = engine
+        .unique_session_count_with_budget(unique_window, &budget)
+        .unwrap();
+    let direct_recog = engine
+        .recognition_session_summary_with_budget(recog_window, &budget)
+        .unwrap();
+    let detached = engine
+        .prepare_diagnostics_scan(unique_window, recog_window, &budget)
+        .unwrap();
+    let (detached_unique, detached_recog, _, _) = detached.execute(&budget).unwrap();
+    assert_eq!(detached_unique, direct_unique);
+    assert_eq!(detached_recog.groups, direct_recog.groups);
+    assert_eq!(detached_recog.coverage_from, direct_recog.coverage_from);
+    assert_eq!(
+        detached_recog.recognition_truncated,
+        direct_recog.recognition_truncated
+    );
 }

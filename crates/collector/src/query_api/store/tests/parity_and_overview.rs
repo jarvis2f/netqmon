@@ -1,5 +1,20 @@
 use super::*;
 
+/// The V1 baseline predates gateway location fields: they are additive and
+/// stay null until the agent reports a public address.
+fn with_gateway_location(mut body: serde_json::Value) -> serde_json::Value {
+    if let Some(gateway) = body["data"]["gateway"].as_object_mut() {
+        gateway.insert("public_address".to_owned(), serde_json::Value::Null);
+        gateway.insert(
+            "public_address_updated_at".to_owned(),
+            serde_json::Value::Null,
+        );
+        gateway.insert("latitude".to_owned(), serde_json::Value::Null);
+        gateway.insert("longitude".to_owned(), serde_json::Value::Null);
+    }
+    body
+}
+
 #[tokio::test]
 async fn query_api_parity_against_frozen_sqlite_on_fixtures() {
     let internal = FlowDelta {
@@ -446,7 +461,11 @@ async fn parity_covers_zero_byte_unknown_protocol_null_last_seen_and_paging() {
     let overview = ok(&traffic, "/internal/overview?summary=true").await;
     assert_eq!(
         overview,
-        frozen_v1_http("tests", 499, "/internal/overview?summary=true")
+        with_gateway_location(frozen_v1_http(
+            "tests",
+            499,
+            "/internal/overview?summary=true"
+        ))
     );
     assert_eq!(overview["data"]["device_count"], 1);
     assert_eq!(overview["data"]["application_count"], 2);
@@ -1079,8 +1098,12 @@ async fn overview_uses_traffic_store_when_legacy_tables_empty() {
         FlowAttribution::default(),
     ];
     let (_dir, traffic) = fixture(&[(b1, attrs1), (b2, attrs2)], false);
-    let expected_full = frozen_v1_http("tests", 1156, "/internal/overview");
-    let expected_summary = frozen_v1_http("tests", 1157, "/internal/overview?summary=true");
+    let expected_full = with_gateway_location(frozen_v1_http("tests", 1156, "/internal/overview"));
+    let expected_summary = with_gateway_location(frozen_v1_http(
+        "tests",
+        1157,
+        "/internal/overview?summary=true",
+    ));
 
     assert_no_legacy_tables(&traffic);
 
@@ -1499,4 +1522,55 @@ async fn flow_history_uses_traffic_store_with_paging() {
     assert_eq!(pure_unknown["data"].as_array().unwrap().len(), 1);
     assert_eq!(pure_unknown["data"][0]["remote_ip"], "198.51.100.3");
     assert_eq!(pure_unknown["data"][0]["protocol_id"], "unknown");
+}
+
+#[tokio::test]
+async fn overview_status_does_not_block_on_traffic_queries_mutex() {
+    let (_dir, state, _) = overview_fixture();
+    let _held_guard = state.traffic_queries.as_ref().unwrap().lock().unwrap();
+    let status = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        ok(&state, "/internal/overview/status"),
+    )
+    .await
+    .expect("/internal/overview/status must not wait on traffic_queries mutex");
+    assert!(status["data"]["gateway_status"].is_string());
+    assert!(status["data"]["storage"].is_object());
+}
+
+#[tokio::test]
+async fn traffic_include_points_false_preserves_breakdown_and_precision() {
+    let fixtures = [
+        (batch(1, HOUR, vec![flow(1, HOUR, 100)]), vec![]),
+        (batch(2, DAY, vec![flow(1, DAY, 200)]), vec![]),
+        (batch(3, 2 * DAY, vec![flow(1, 2 * DAY, 400)]), vec![]),
+    ];
+    let (_dir, traffic) = fixture(&fixtures, true);
+    let window = format!("from=0&to={}", 2 * DAY + MINUTE);
+    for group_by in ["category", "application", "client", "none"] {
+        let full = ok(
+            &traffic,
+            &format!("/internal/traffic?group_by={group_by}&{window}"),
+        )
+        .await;
+        let breakdown_only = ok(
+            &traffic,
+            &format!("/internal/traffic?group_by={group_by}&include_points=false&{window}"),
+        )
+        .await;
+        assert!(
+            !full["data"]["points"].as_array().unwrap().is_empty(),
+            "expected points when include_points defaults to true for {group_by}"
+        );
+        assert_eq!(breakdown_only["data"]["points"], json!([]), "{group_by}");
+        assert_eq!(
+            breakdown_only["data"]["breakdown"], full["data"]["breakdown"],
+            "{group_by}"
+        );
+        assert_eq!(
+            breakdown_only["data"]["bucket_ms"], full["data"]["bucket_ms"],
+            "{group_by}"
+        );
+        assert_eq!(breakdown_only["precision"], full["precision"], "{group_by}");
+    }
 }

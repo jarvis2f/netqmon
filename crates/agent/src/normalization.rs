@@ -32,6 +32,7 @@ pub enum FlowScope {
     RouterLocal,
     Internal,
     Tunnel,
+    Ignored,
     Unknown,
 }
 
@@ -91,23 +92,39 @@ pub fn normalize_with_resolution(
         ),
         |entry| original_orientation(key, entry),
     );
-    let source_segment = topology.segment(source);
-    let destination_segment = topology.segment(destination);
+    let (source_segment, source_group) = topology.classify_address(source);
+    let (destination_segment, destination_group) = topology.classify_address(destination);
     let source_local = topology.is_local(source);
-    let destination_local = topology.is_local(destination);
+    let destination_local = !destination_group && topology.is_local(destination);
     let source_internal = source_segment.is_some_and(|segment| segment.role.is_internal());
     let destination_internal =
-        destination_segment.is_some_and(|segment| segment.role.is_internal());
+        !destination_group && destination_segment.is_some_and(|segment| segment.role.is_internal());
     let source_tunnel = source_segment.is_some_and(|segment| segment.role == SegmentRole::Tunnel);
-    let destination_tunnel =
-        destination_segment.is_some_and(|segment| segment.role == SegmentRole::Tunnel);
+    let destination_tunnel = !destination_group
+        && destination_segment.is_some_and(|segment| segment.role == SegmentRole::Tunnel);
+    let source_excluded =
+        source_segment.is_some_and(|segment| segment.role.is_excluded_crosstalk());
+    let destination_excluded =
+        destination_segment.is_some_and(|segment| segment.role.is_excluded_crosstalk());
     let nat = tracked.map_or(NatInfo::default(), |entry| NatInfo {
         source_nat: entry.source_nat,
         destination_nat: entry.destination_nat,
     });
 
     let (client_addr, client_port, remote_addr, remote_port, direction, scope, path_type) =
-        if source_local && !destination_local {
+        if source_group
+            || (destination_group && !(source_local || source_internal || source_tunnel))
+        {
+            (
+                source,
+                source_port,
+                destination,
+                destination_port,
+                Direction::Unknown,
+                FlowScope::Ignored,
+                PathType::Unknown,
+            )
+        } else if source_local && !destination_local {
             (
                 source,
                 source_port,
@@ -179,6 +196,16 @@ pub fn normalize_with_resolution(
                 Direction::Download,
                 FlowScope::Client,
                 PathType::Forwarded,
+            )
+        } else if !source_local && !destination_local && (source_excluded || destination_excluded) {
+            (
+                source,
+                source_port,
+                destination,
+                destination_port,
+                Direction::Unknown,
+                FlowScope::Ignored,
+                PathType::Unknown,
             )
         } else {
             (
@@ -474,6 +501,134 @@ mod tests {
         .unwrap();
         assert_eq!(tunnel.scope, FlowScope::Tunnel);
         assert_eq!(internal.scope, FlowScope::Internal);
+    }
+
+    #[test]
+    fn broadcast_destinations_and_group_sources_do_not_create_clients() {
+        let mut topology = topology();
+        topology
+            .add_interface_address("198.51.100.254".parse().unwrap(), 31)
+            .unwrap();
+        let conntrack = ConntrackContext::default();
+
+        for (source, destination) in [
+            ("198.51.100.42", "192.168.2.255"),
+            ("192.168.2.255", "192.168.2.10"),
+            ("255.255.255.255", "192.168.2.10"),
+            ("224.0.0.251", "192.168.2.10"),
+            ("ff02::fb", "fd00::10"),
+        ] {
+            let flow = normalize(
+                &ip_key(source, 4000, destination, 5353, 17),
+                &topology,
+                &conntrack,
+            )
+            .unwrap();
+            assert_eq!(flow.scope, FlowScope::Ignored, "{source} -> {destination}");
+        }
+
+        let broadcast = normalize(
+            &ip_key("192.168.2.10", 4000, "192.168.2.255", 5353, 17),
+            &topology,
+            &conntrack,
+        )
+        .unwrap();
+        assert_eq!(
+            broadcast.client_addr,
+            "192.168.2.10".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(broadcast.direction, Direction::Upload);
+        assert_eq!(broadcast.scope, FlowScope::Client);
+
+        let point_to_point = normalize(
+            &key("198.51.100.255", 4000, "203.0.113.10", 443),
+            &topology,
+            &conntrack,
+        )
+        .unwrap();
+        assert_eq!(point_to_point.scope, FlowScope::Client);
+    }
+
+    #[test]
+    fn ignores_wan_and_explicitly_ignored_crosstalk_while_preserving_client_and_unknown_flows() {
+        let mut topology = topology();
+        topology.snapshot.segments.push(NetworkSegment {
+            subnet: "192.168.216.0/24".parse().unwrap(),
+            interface: Some("eth1".to_owned()),
+            role: SegmentRole::Wan,
+            source: SegmentSource::InterfaceAddress,
+            confidence: 70,
+        });
+        topology.snapshot.segments.push(NetworkSegment {
+            subnet: "10.99.0.0/24".parse().unwrap(),
+            interface: None,
+            role: SegmentRole::Ignore,
+            source: SegmentSource::Config,
+            confidence: 100,
+        });
+        topology.snapshot.segments.push(NetworkSegment {
+            subnet: "192.168.2.200/32".parse().unwrap(),
+            interface: None,
+            role: SegmentRole::Ignore,
+            source: SegmentSource::Config,
+            confidence: 100,
+        });
+
+        let conntrack = ConntrackContext::default();
+
+        // Shared-bridge WAN crosstalk (WAN -> WAN, WAN -> multicast/broadcast, WAN -> Internet)
+        for (src, dst) in [
+            ("192.168.216.83", "192.168.216.1"),
+            ("192.168.216.83", "224.0.0.251"),
+            ("192.168.216.83", "255.255.255.255"),
+            ("192.168.216.83", "1.1.1.1"),
+            ("10.99.0.5", "8.8.8.8"),
+            ("192.168.2.200", "1.1.1.1"),
+            ("10.77.0.5", "239.255.255.250"),
+            ("0.0.0.0", "255.255.255.255"),
+            ("fe80::1", "ff02::fb"),
+        ] {
+            let flow = normalize(&key(src, 51830, dst, 443), &topology, &conntrack).unwrap();
+            assert_eq!(flow.scope, FlowScope::Ignored, "{src} -> {dst}");
+            assert_eq!(flow.direction, Direction::Unknown, "{src} -> {dst}");
+        }
+
+        // LAN client communicating with a host in the WAN subnet remains a normal Client flow.
+        let lan_to_wan = normalize(
+            &key("192.168.2.10", 51000, "192.168.216.83", 443),
+            &topology,
+            &conntrack,
+        )
+        .unwrap();
+        assert_eq!(lan_to_wan.scope, FlowScope::Client);
+        assert_eq!(lan_to_wan.direction, Direction::Upload);
+
+        let wan_to_lan = normalize(
+            &key("192.168.216.83", 443, "192.168.2.10", 51000),
+            &topology,
+            &conntrack,
+        )
+        .unwrap();
+        assert_eq!(wan_to_lan.scope, FlowScope::Client);
+        assert_eq!(wan_to_lan.direction, Direction::Download);
+
+        let lan_multicast = normalize(
+            &key("192.168.2.10", 5353, "224.0.0.251", 5353),
+            &topology,
+            &conntrack,
+        )
+        .unwrap();
+        assert_eq!(lan_multicast.scope, FlowScope::Client);
+
+        // Unconfigured third-party subnets remain Unknown for topology visibility.
+        let unknown = normalize(
+            &key("10.77.0.5", 50000, "1.1.1.1", 443),
+            &topology,
+            &conntrack,
+        )
+        .unwrap();
+        assert_eq!(unknown.scope, FlowScope::Unknown);
+        assert_eq!(unknown.direction, Direction::Unknown);
     }
 
     fn topology() -> TopologyContext {

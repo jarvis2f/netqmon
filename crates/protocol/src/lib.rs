@@ -1,5 +1,6 @@
 //! Versioned protobuf messages and wire encoding shared by netqmon components.
 
+mod address;
 mod codec;
 pub mod policy;
 mod sample;
@@ -12,6 +13,7 @@ pub mod v1 {
     include!(concat!(env!("OUT_DIR"), "/netqmon.v1.rs"));
 }
 
+pub use address::normalize_public_address;
 pub use codec::{
     ContentEncoding, DecodeError, EncodeError, EncodedTelemetryBatch, decode_telemetry_batch,
     encode_telemetry_batch,

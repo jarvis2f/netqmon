@@ -490,6 +490,21 @@ const DEMO_GEO_ENTRIES: &[GeoEntry] = &[
         asn: 45102,
         organization: "Alibaba Cloud Singapore",
     },
+    // Synthetic gateway WAN address (RFC 5737 documentation range).
+    GeoEntry {
+        ip: Ipv4Addr::new(203, 0, 113, 42),
+        country_code: "AU",
+        country_en: "Australia",
+        country_zh: "澳大利亚",
+        region_en: "New South Wales",
+        region_zh: "新南威尔士州",
+        city_en: "Sydney",
+        city_zh: "悉尼",
+        latitude: -33.8688,
+        longitude: 151.2093,
+        asn: 1221,
+        organization: "Telstra Pty Ltd",
+    },
 ];
 
 /// Offline deterministic GeoIP provider for all synthetic demo destinations.

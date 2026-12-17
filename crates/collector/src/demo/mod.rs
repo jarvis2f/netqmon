@@ -1,3 +1,4 @@
+pub(crate) mod behaviors;
 pub(crate) mod geo;
 pub(crate) mod policies;
 pub(crate) mod seed;
@@ -1389,6 +1390,8 @@ mod tests {
         ));
         policies::initialize(&pro_state).expect("initialize pro demo policies");
         policies::initialize(&comm_state).expect("initialize community demo policies");
+        behaviors::install(&mut pro_state).expect("install pro demo behaviors");
+        behaviors::install(&mut comm_state).expect("install community demo behaviors");
 
         let pro_internal = crate::http_ingest::internal_router(pro_state.clone());
         let comm_internal = crate::http_ingest::internal_router(comm_state);
@@ -1506,6 +1509,79 @@ mod tests {
         let items = dest["data"].as_array().unwrap();
         assert!(!items.is_empty());
         assert!(items.iter().any(|item| item["latitude"].is_number()));
+
+        // 3b. /api/overview/status exposes the synthetic gateway WAN location and
+        //     confirmed session-detail storage health instead of a warning.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/overview/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let status: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let gateway = &status["data"]["gateway"];
+        assert_eq!(
+            gateway["public_address"],
+            json!(seed::DEMO_GATEWAY_PUBLIC_ADDRESS)
+        );
+        assert!(gateway["latitude"].is_number());
+        assert!(gateway["longitude"].is_number());
+        assert_eq!(
+            status["data"]["storage"]["session_archive"]["detail_loss"]["known"],
+            json!(true)
+        );
+        assert_eq!(
+            status["data"]["storage"]["warning"],
+            serde_json::Value::Null
+        );
+
+        // 3c. Behavior surfaces are ready and resolve to seeded clients.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/insights/behaviors")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let summary: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(summary["data"]["availability_state"], json!("ready"));
+        assert_eq!(summary["data"]["coverage"]["complete"], json!(true));
+        assert!(summary["data"]["active_count"].as_u64().unwrap() >= 3);
+        assert!(
+            summary["data"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["client"]["id"].is_number()),
+            "demo behaviors must resolve to seeded clients: {summary:?}"
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/clients/1/behavior-history?window=7d")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let history: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(history["data"]["availability_state"], json!("ready"));
+        assert!(
+            !history["data"]["items"].as_array().unwrap().is_empty(),
+            "demo behavior history must include seeded episodes: {history:?}"
+        );
 
         // 4. /api/system/releases stays offline
         let resp = app

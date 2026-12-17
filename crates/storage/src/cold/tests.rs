@@ -1133,3 +1133,349 @@ fn failed_directory_sync_invalidates_the_generation_hint() {
     assert_eq!(store.generation_hint(), GenerationHint::Known(2));
     store.set_fail_directory_sync(false);
 }
+
+#[test]
+fn contrib_compact_reduces_busy_hour_exceeding_working_set_and_preserves_supersession() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _) = ContribArchive::open(dir.path()).unwrap();
+    let archive = archive.with_cow_threshold(0); // force COW delta so superseded_sessions is exercised
+    let hour = 9 * HOUR_MS;
+
+    let mut generation = None;
+    for part_idx in 0..5u64 {
+        let mut rows = Vec::with_capacity(4_000);
+        for i in 0..4_000u64 {
+            let sid = format!("gw1:busy:{part_idx}:{i}");
+            rows.push(make_contrib(
+                1,
+                &sid,
+                hour + ((i % 60) as i64) * 60_000,
+                10 + part_idx,
+                100 + i,
+            ));
+        }
+        let manifest = archive
+            .append_contributions(generation, &rows, ContribArchiveState::default())
+            .unwrap();
+        generation = Some(manifest.generation);
+    }
+
+    // Supersede a session in part 0 via COW delta.
+    let updated = make_contrib(1, "gw1:busy:0:42", hour + 42 * 60_000, 99, 9999);
+    let manifest = archive
+        .cow_replace(
+            generation,
+            std::slice::from_ref(&updated),
+            &BTreeSet::new(),
+            ContribArchiveState::default(),
+        )
+        .unwrap();
+    assert_eq!(manifest.entries.len(), 6);
+    assert!(manifest.total_rows > super::contrib::MAX_COMPACTION_WORKING_SET_ROWS);
+    assert!(!manifest.superseded_sessions.is_empty());
+
+    let before_updated = archive
+        .pull_session_contributions("gw1:busy:0:42", None)
+        .unwrap();
+    let before_untouched = archive
+        .pull_session_contributions("gw1:busy:4:7", None)
+        .unwrap();
+
+    // First compaction merges a bounded subset (<= MAX_COMPACTION_WORKING_SET_ROWS).
+    assert!(archive.compact().unwrap());
+    let after_first = archive.pin_for_query().unwrap().unwrap();
+    assert!(after_first.manifest.entries.len() < 6);
+    assert!(
+        after_first
+            .manifest
+            .entries
+            .iter()
+            .all(|e| e.row_count <= super::contrib::MAX_COMPACTION_WORKING_SET_ROWS)
+    );
+    // Remaining uncompacted parts still require supersession metadata to stay intact.
+    assert!(!after_first.manifest.superseded_sessions.is_empty());
+    drop(after_first);
+
+    assert_eq!(
+        archive
+            .pull_session_contributions("gw1:busy:0:42", None)
+            .unwrap(),
+        before_updated
+    );
+    assert_eq!(
+        archive
+            .pull_session_contributions("gw1:busy:4:7", None)
+            .unwrap(),
+        before_untouched
+    );
+
+    // Further compactions terminate cleanly without looping forever.
+    let mut rounds = 0;
+    while archive.compact().unwrap() {
+        rounds += 1;
+        assert!(rounds < 10, "compaction must converge and terminate");
+    }
+    let final_pin = archive.pin_for_query().unwrap().unwrap();
+    assert_eq!(final_pin.manifest.entries.len(), 2);
+    drop(final_pin);
+
+    // Reopen and verify exact rows are preserved.
+    drop(archive);
+    let (reopened, _) = ContribArchive::open(dir.path()).unwrap();
+    assert_eq!(
+        reopened
+            .pull_session_contributions("gw1:busy:0:42", None)
+            .unwrap(),
+        before_updated
+    );
+    assert_eq!(
+        reopened
+            .pull_session_contributions("gw1:busy:4:7", None)
+            .unwrap(),
+        before_untouched
+    );
+}
+
+#[test]
+fn contrib_pull_verifies_only_index_for_non_matching_parts_and_detects_corrupt_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _) = ContribArchive::open(dir.path()).unwrap();
+    let hour = 10 * HOUR_MS;
+
+    // Pick two sessions in part A whose hashes bracket target_session in part B
+    // so part A passes the min/max hash filter and its cidx must be consulted.
+    let target = "gw1:target-session:10";
+    let target_hash = xxh3_64(target.as_bytes());
+    let mut low = None;
+    let mut high = None;
+    for i in 0..1_000u64 {
+        let candidate = format!("gw1:other:{i}");
+        let h = xxh3_64(candidate.as_bytes());
+        if h < target_hash && low.is_none() {
+            low = Some(candidate);
+        } else if h > target_hash && high.is_none() {
+            high = Some(candidate);
+        }
+        if low.is_some() && high.is_some() {
+            break;
+        }
+    }
+    let low = low.unwrap();
+    let high = high.unwrap();
+
+    let g1 = archive
+        .append_contributions(
+            None,
+            &[
+                make_contrib(1, &low, hour + 60_000, 10, 100),
+                make_contrib(1, &high, hour + 120_000, 10, 200),
+            ],
+            ContribArchiveState::default(),
+        )
+        .unwrap();
+    let g2 = archive
+        .append_contributions(
+            Some(g1.generation),
+            &[make_contrib(1, target, hour + 180_000, 20, 300)],
+            ContribArchiveState::default(),
+        )
+        .unwrap();
+    let other_part = &g2.entries[0];
+    let target_part = &g2.entries[1];
+    let other_data = archive.directory().join(&other_part.filename);
+    let other_idx = archive.directory().join(&other_part.index_filename);
+    let target_data = archive.directory().join(&target_part.filename);
+
+    // Corrupt part A's Parquet data file while leaving its cidx intact:
+    // pulling `target` does not match part A in cidx, so it must NOT hash part A's Parquet.
+    let other_data_backup = fs::read(&other_data).unwrap();
+    flip_middle_byte(&other_data);
+    let pulled = archive.pull_session_contributions(target, None).unwrap();
+    assert_eq!(pulled.len(), 1);
+    assert_eq!(pulled[0].upload_bytes, 300);
+    fs::write(&other_data, other_data_backup).unwrap();
+
+    // Corrupting part B's Parquet data file MUST fail closed when pulling `target`.
+    let target_data_backup = fs::read(&target_data).unwrap();
+    flip_middle_byte(&target_data);
+    assert_eq!(
+        archive
+            .pull_session_contributions(target, None)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+    fs::write(&target_data, target_data_backup).unwrap();
+
+    // Corrupting part A's cidx file MUST fail closed because part A's index is scanned.
+    let other_idx_backup = fs::read(&other_idx).unwrap();
+    flip_middle_byte(&other_idx);
+    assert_eq!(
+        archive
+            .pull_session_contributions(target, None)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+    fs::write(&other_idx, other_idx_backup).unwrap();
+}
+
+#[test]
+fn session_cow_skips_unrelated_historical_parts_and_batches_sidx_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _) = SessionArchive::open(dir.path()).unwrap();
+    let old_hour = 2 * HOUR_MS;
+    let mid_hour = 6 * HOUR_MS;
+    let fresh_hour = 10 * HOUR_MS;
+
+    let g1 = archive
+        .cow_replace(
+            None,
+            &[
+                make_session(1, old_hour + 1_000, old_hour + 5_000, 1),
+                make_session(1, old_hour + 2_000, old_hour + 6_000, 2),
+            ],
+            &BTreeSet::new(),
+            SessionArchiveState::default(),
+        )
+        .unwrap();
+
+    let mid_first = make_session(1, mid_hour + 1_000, mid_hour + 10_000, 10);
+    let mid_last = make_session(1, mid_hour + 20_000, mid_hour + 30_000, 11);
+    let g2 = archive
+        .cow_replace(
+            Some(g1.generation),
+            &[mid_first.clone(), mid_last.clone()],
+            &BTreeSet::new(),
+            SessionArchiveState::default(),
+        )
+        .unwrap();
+    let mid_entry = g2
+        .entries
+        .iter()
+        .find(|e| e.hour_bucket_ms == mid_hour)
+        .unwrap()
+        .clone();
+    let mid_sidx = archive.directory().join(&mid_entry.index_filename);
+    let mid_data = archive.directory().join(&mid_entry.filename);
+
+    // 1. Archiving 16 fresh sessions from `fresh_hour` must skip both unrelated
+    // historical parts completely (0 `.sidx` opens).
+    let opens_before_fresh = archive.test_sidx_opens();
+    let fresh_rows: Vec<ColdSessionRow> = (0..16u64)
+        .map(|i| {
+            make_session(
+                1,
+                fresh_hour + (i as i64) * 1_000,
+                fresh_hour + (i as i64) * 1_000 + 500,
+                100 + i,
+            )
+        })
+        .collect();
+    let g3 = archive
+        .cow_replace(
+            Some(g2.generation),
+            &fresh_rows,
+            &BTreeSet::new(),
+            SessionArchiveState::default(),
+        )
+        .unwrap();
+    assert_eq!(g3.entries.len(), 3);
+    assert_eq!(
+        archive.test_sidx_opens(),
+        opens_before_fresh,
+        "fresh sessions outside historical started_at_ms ranges must open 0 sidx files"
+    );
+
+    // 2. Archiving 16 brand-new sessions whose `started_at_ms` all fall inside `mid_hour`'s
+    // [min_started_at_ms, max_started_at_ms] must open `mid_hour`'s `.sidx` exactly ONCE
+    // (batched), not 16 times, and still skip `old_hour` and `fresh_hour`.
+    let opens_before_overlap = archive.test_sidx_opens();
+    let overlapping_misses: Vec<ColdSessionRow> = (0..16u64)
+        .map(|i| {
+            make_session(
+                1,
+                mid_hour + 2_000 + (i as i64) * 500,
+                fresh_hour + 50_000 + (i as i64) * 100,
+                200 + i,
+            )
+        })
+        .collect();
+    let g4 = archive
+        .cow_replace(
+            Some(g3.generation),
+            &overlapping_misses,
+            &BTreeSet::new(),
+            SessionArchiveState::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        archive.test_sidx_opens(),
+        opens_before_overlap + 1,
+        "overlapping batch must open the candidate sidx exactly once"
+    );
+
+    // 3. Point lookup of a non-matching session whose started_at falls in `mid_hour`
+    // only verifies `.sidx` and does NOT hash `mid_hour`'s `.parquet` when missed.
+    let mid_data_backup = fs::read(&mid_data).unwrap();
+    flip_middle_byte(&mid_data);
+    assert!(
+        archive
+            .lookup_session("gw1:4:6:[c0,0,2,99]:55555:[c6,33,64,1]:443:1:21605000")
+            .unwrap()
+            .is_none()
+    );
+
+    // 4. Updating an existing session in `mid_hour` hits `mid_hour`'s sidx and rewrites
+    // its Parquet, so the corrupted Parquet MUST fail closed with InvalidData.
+    let mut mid_updated = mid_first.clone();
+    mid_updated.revision += 1;
+    mid_updated.upload_bytes += 500;
+    assert_eq!(
+        archive
+            .cow_replace(
+                Some(g4.generation),
+                std::slice::from_ref(&mid_updated),
+                &BTreeSet::new(),
+                SessionArchiveState::default(),
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+    fs::write(&mid_data, mid_data_backup).unwrap();
+
+    // 5. Corrupting `mid_hour`'s sidx MUST fail closed when a candidate overlaps its range.
+    let mid_sidx_backup = fs::read(&mid_sidx).unwrap();
+    flip_middle_byte(&mid_sidx);
+    assert_eq!(
+        archive
+            .cow_replace(
+                Some(g4.generation),
+                std::slice::from_ref(&mid_updated),
+                &BTreeSet::new(),
+                SessionArchiveState::default(),
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+    fs::write(&mid_sidx, mid_sidx_backup).unwrap();
+
+    // 6. With files restored, batched update in `mid_hour` succeeds and preserves latest revision.
+    let g5 = archive
+        .cow_replace(
+            Some(g4.generation),
+            &[mid_updated.clone()],
+            &BTreeSet::new(),
+            SessionArchiveState::default(),
+        )
+        .unwrap();
+    assert_eq!(g5.generation, g4.generation + 1);
+    let fetched = archive
+        .lookup_session(&mid_updated.session_id)
+        .unwrap()
+        .expect("updated session must be readable");
+    assert_eq!(fetched.revision, mid_updated.revision);
+    assert_eq!(fetched.upload_bytes, mid_updated.upload_bytes);
+}

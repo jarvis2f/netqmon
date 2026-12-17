@@ -328,6 +328,50 @@ impl InsightMinutes {
             .retain(|&minute| minute >= updated);
     }
 
+    /// Read-only check matching [`Self::reassign`] without mutating or cloning
+    /// the table. Used to preview cold reattribution before committing archives.
+    #[must_use]
+    pub fn can_reassign(
+        &self,
+        old_key: InsightKey,
+        new_key: InsightKey,
+        delta: InsightDelta,
+        event_at_ms: i64,
+        observed_at_ms: i64,
+    ) -> bool {
+        if event_at_ms < 0
+            || observed_at_ms.saturating_sub(event_at_ms) > MAX_INSIGHT_RETENTION_MS
+            || delta.upload < 0
+            || delta.download < 0
+            || delta.packets < 0
+            || delta.flows < 0
+        {
+            return false;
+        }
+        if old_key == new_key {
+            return true;
+        }
+        let minute = event_at_ms / MINUTE_MS;
+        let Some(rows) = self.buckets.get(&minute) else {
+            return false;
+        };
+        let Some(old_current) = rows.get(&old_key) else {
+            return false;
+        };
+        let Some(old_next) = checked_adjust(*old_current, delta, false) else {
+            return false;
+        };
+        let old_becomes_empty = is_zero_counts(&old_next);
+        let new_existing = rows.get(&new_key);
+        let projected_len =
+            rows.len() - usize::from(old_becomes_empty) + usize::from(new_existing.is_none());
+        if projected_len > self.max_keys_per_bucket {
+            return false;
+        }
+        let new_base = new_existing.copied().unwrap_or_default();
+        checked_adjust(new_base, delta, true).is_some()
+    }
+
     /// Moves a contribution between attribution keys atomically. A correction
     /// older than retained history, with a missing source row, or blocked by
     /// destination capacity leaves the existing counts untouched and is counted.

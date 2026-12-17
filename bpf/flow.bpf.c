@@ -21,6 +21,7 @@ struct {
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, MAX_FLOW_VERDICT_ENTRIES);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
     __type(key, struct flow_key);
     __type(value, struct flow_verdict);
 } flow_verdict_map SEC(".maps");
@@ -84,6 +85,7 @@ struct {
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 65536);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
     __type(key, struct flow_key);
     __type(value, struct sample_budget);
 } sample_budgets SEC(".maps");
@@ -297,6 +299,7 @@ static NETQMON_BPF_SUBPROGRAM int NETQMON_SAMPLE_BODY(struct __sk_buff *skb,
         return 0;
     canonical = *key;
     canonical.ifindex = 0;
+    canonical.hook = 0;
     if (!sample_enabled || !length)
         return 0;
     if (!max_bytes || max_bytes > SAMPLE_MAX_BYTES_PER_FLOW ||
@@ -781,8 +784,8 @@ static __always_inline __u64 update_flow_value(struct flow_value *value,
 {
     __u64 previous = __sync_fetch_and_add(&value->packets, 1);
     __sync_fetch_and_add(&value->bytes, packet_length);
-    __sync_lock_test_and_set(&value->last_seen_ns, now);
-    if (tcp_flags)
+    value->last_seen_ns = now;
+    if (tcp_flags && (value->tcp_flags & tcp_flags) != tcp_flags)
         __sync_fetch_and_or(&value->tcp_flags, tcp_flags);
     return previous + 1;
 }
@@ -1217,6 +1220,11 @@ int netqmon_egress(struct __sk_buff *skb)
 #if defined(NETQMON_QOS_PATH_PROBE) && !defined(NETQMON_QOS_PRIORITY)
     qos_path_observe(skb, NETQMON_HOOK_EGRESS);
 #endif
+    /* This hook is a duplicate observation: the packet already entered an
+     * observed interface, so that ingress hook accounted its bytes and TCP
+     * flags. Do not record flags again here. This FlowKey differs by hook,
+     * ifindex and possibly NAT, so a second entry would not carry the
+     * accounted direction's lifecycle evidence and would double count. */
     int policy_only = !should_account_egress(skb);
     if (policy_only) {
         if (!flow_policy_state.enabled)

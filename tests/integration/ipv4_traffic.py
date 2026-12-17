@@ -119,6 +119,60 @@ def send_counter_fixture(
     print(len(frame))
 
 
+def send_tcp_close_fixture(
+    interface: str,
+    source_mac: str,
+    destination_mac: str,
+    source_address: str,
+    destination_address: str,
+    source_port: int,
+    destination_port: int,
+) -> None:
+    # One ACK|FIN segment with no payload. The TC parser only reads the TCP
+    # prefix, so the frame never needs a peer to complete the handshake.
+    tcp = struct.pack(
+        "!HHIIBBHHH",
+        source_port,
+        destination_port,
+        1,
+        1,
+        5 << 4,
+        0x11,
+        1024,
+        0,
+        0,
+    )
+    source_ip = socket.inet_aton(source_address)
+    destination_ip = socket.inet_aton(destination_address)
+    ipv4_without_checksum = struct.pack(
+        "!BBHHHBBH4s4s",
+        0x45,
+        0,
+        20 + len(tcp),
+        3,
+        0,
+        64,
+        socket.IPPROTO_TCP,
+        0,
+        source_ip,
+        destination_ip,
+    )
+    ipv4 = ipv4_without_checksum[:10] + struct.pack(
+        "!H", checksum(ipv4_without_checksum)
+    ) + ipv4_without_checksum[12:]
+    frame = (
+        mac_bytes(destination_mac)
+        + mac_bytes(source_mac)
+        + struct.pack("!H", 0x0800)
+        + ipv4
+        + tcp
+    )
+
+    with socket.socket(socket.AF_PACKET, socket.SOCK_RAW) as packet:
+        packet.bind((interface, 0))
+        packet.send(frame)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -143,6 +197,15 @@ def main() -> None:
     counter_parser.add_argument("--source-port", type=int, default=47000)
     counter_parser.add_argument("--destination-port", type=int, default=48000)
 
+    tcp_close_parser = subparsers.add_parser("tcp-close")
+    tcp_close_parser.add_argument("interface")
+    tcp_close_parser.add_argument("source_mac")
+    tcp_close_parser.add_argument("destination_mac")
+    tcp_close_parser.add_argument("--source-address", default="203.0.113.1")
+    tcp_close_parser.add_argument("--destination-address", default="203.0.113.2")
+    tcp_close_parser.add_argument("--source-port", type=int, default=47001)
+    tcp_close_parser.add_argument("--destination-port", type=int, default=48001)
+
     args = parser.parse_args()
     if args.command == "ip":
         send_ip_traffic(args.source, args.destination)
@@ -152,6 +215,16 @@ def main() -> None:
             args.source_mac,
             args.destination_mac,
             args.layers,
+        )
+    elif args.command == "tcp-close":
+        send_tcp_close_fixture(
+            args.interface,
+            args.source_mac,
+            args.destination_mac,
+            args.source_address,
+            args.destination_address,
+            args.source_port,
+            args.destination_port,
         )
     else:
         send_counter_fixture(

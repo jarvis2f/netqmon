@@ -148,6 +148,9 @@ max_flows = 65536             # eBPF 流跟踪表最大容量
 
 # 容灾与重试队列
 telemetry_retry_buffer_bytes = 8388608      # 重试队列最大内存（字节，默认 8MB）
+telemetry_timeout_ms = 30000                # 单次上传的总超时（毫秒），超时后重发同一批次
+                                            # 应大于 Collector 最慢的单批处理耗时；
+                                            # 重试间隔按 1s、2s、4s… 递增，上限 30s
 
 # 流空闲超时判断
 tcp_idle_timeout_seconds = 120              # TCP 流无报文关闭超时
@@ -188,8 +191,10 @@ tcx_order = "last"            # TCX 挂载顺序: "first", "last"（默认 "last
 | `NETQMON_ALLOW_INSECURE_POLICY_WS` | `allow_insecure_policy_ws` | `true`（仅回环或 RFC 1918/ULA IP 地址允许使用 `ws://`） |
 | `NETQMON_POLL_INTERVAL_MS` | `poll_interval_ms` | `1000` |
 | `NETQMON_BATCH_INTERVAL_MS`| `batch_interval_ms` | `1000` |
+| `NETQMON_TELEMETRY_TIMEOUT_MS` | `telemetry_timeout_ms` | `30000` |
 | `NETQMON_MAX_FLOWS` | `max_flows` | `65536` |
 | `NETQMON_SAMPLE_ENABLED` | `sample_enabled` | `true` |
+| `NETQMON_PUBLIC_ADDRESS_URL` | *(环境变量专用)* | 逗号或空白分隔的多个公网地址探测端点，按顺序尝试，默认 `https://api.ipify.org, https://ifconfig.me/ip, https://icanhazip.com, https://checkip.amazonaws.com`。每小时探测一次，绕过系统代理且不跟随重定向；只有回环或私网主机允许 `http://`。用于上报网关公网地址以在地图上定位，留空即禁用 |
 | `NETQMON_LOG_LEVEL` | `log_level` | `info` |
 | `NETQMON_SOCKET_PATH` | *(诊断套接字)* | `/var/run/netqmon-agent.sock` |
 

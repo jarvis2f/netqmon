@@ -447,7 +447,7 @@ fn collector_forwards_batch_local_geo_asns_to_classifier_and_late_dpi() {
             .filter(|request| request.remote_ip.as_deref() == Some("198.51.100.10"))
             .filter(|request| request.remote_asn.is_none())
             .count(),
-        2
+        1
     );
     assert_eq!(
         requests
@@ -455,7 +455,7 @@ fn collector_forwards_batch_local_geo_asns_to_classifier_and_late_dpi() {
             .filter(|request| request.remote_ip.as_deref() == Some("2001:db8::bad"))
             .filter(|request| request.remote_asn.is_none())
             .count(),
-        2
+        1
     );
     assert!(requests.iter().any(|request| {
         request.remote_ip.as_deref() == Some("203.0.113.10") && request.remote_asn == Some(64_514)
@@ -574,29 +574,44 @@ async fn overview_status_is_small_and_matches_overview() {
             assert_eq!(response.status(), StatusCode::OK);
             let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
             if path.ends_with("/status") {
-                assert!(body.len() < 1024);
+                assert!(body.len() < 2048);
             }
             responses.push(serde_json::from_slice::<serde_json::Value>(&body).unwrap());
         }
         let status = &responses[0]["data"];
         let full = &responses[1]["data"];
-        assert_eq!(status.as_object().unwrap().len(), 4);
+        assert_eq!(status.as_object().unwrap().len(), 5);
+        assert!(status["storage"].is_object());
+        assert!(status["storage"].get("session_archive").is_some());
         assert_eq!(status["controller_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(
             status["gateway_status"],
             if online { "online" } else { "offline" }
         );
         assert_eq!(status["gateway_status"], full["gateway_status"]);
-        assert_eq!(status["gateway"].as_object().unwrap().len(), 5);
+        assert_eq!(status["gateway"].as_object().unwrap().len(), 9);
         for field in [
             "id",
             "name",
             "last_seen",
             "offline_after_ms",
             "agent_version",
+            "public_address",
+            "public_address_updated_at",
+            "latitude",
+            "longitude",
         ] {
             assert_eq!(status["gateway"][field], full["gateway"][field]);
         }
+        // Nothing has been recorded yet, so the gateway location stays unknown
+        // rather than falling back to a guessed coordinate.
+        assert_eq!(status["gateway"]["public_address"], serde_json::Value::Null);
+        assert_eq!(
+            status["gateway"]["public_address_updated_at"],
+            serde_json::Value::Null
+        );
+        assert_eq!(status["gateway"]["latitude"], serde_json::Value::Null);
+        assert_eq!(status["gateway"]["longitude"], serde_json::Value::Null);
     }
 }
 
@@ -614,14 +629,16 @@ async fn overview_status_handles_unenrolled_gateway() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 1024).await.unwrap();
     let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        value["data"],
-        serde_json::json!({
-            "gateway_status": "unenrolled", "gateway": null,
-            "controller_version": env!("CARGO_PKG_VERSION"),
-            "topology": null,
-        })
-    );
+    let data = &value["data"];
+    assert_eq!(data["gateway_status"], "unenrolled");
+    assert_eq!(data["gateway"], serde_json::Value::Null);
+    assert_eq!(data["controller_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(data["topology"], serde_json::Value::Null);
+    // Additive storage section: shape is fixed, values depend on the engine
+    // state (a fresh engine has no detail-loss marker yet).
+    assert!(data["storage"].is_object());
+    assert!(data["storage"].get("session_archive").is_some());
+    assert!(data["storage"].get("warning").is_some());
 }
 
 #[tokio::test]
@@ -745,6 +762,7 @@ async fn internal_query_api_validates_pagination_ranges_and_unknown_fields() {
             "/internal/traffic?group_by=unsupported_group",
             "invalid_group_by",
         ),
+        ("/internal/traffic?include_points=notabool", "invalid_query"),
         ("/internal/insights?unexpected=true", "invalid_query"),
         (
             "/internal/insights?from=0&to=2678400000",
@@ -778,6 +796,41 @@ async fn request_timeout_returns_http_408() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+}
+
+#[tokio::test]
+async fn ingest_routes_have_no_request_deadline() {
+    // Control routes keep the short deadline, while a batch is answered even
+    // when it outlives it: the collector only acknowledges after committing, so
+    // cutting the response short would turn a slow batch into a retry.
+    let router = public_router(test_state());
+    let control = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/test/slow")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(control.status(), StatusCode::REQUEST_TIMEOUT);
+
+    let ingest = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/test/ingest-slow")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ingest.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(ingest.into_body(), usize::MAX).await.unwrap(),
+        "late but answered"
+    );
 }
 
 #[tokio::test]

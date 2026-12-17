@@ -41,6 +41,7 @@ mod auth_settings_samples;
 mod dns_and_caches;
 mod ingest_and_query;
 mod overview_and_retention;
+mod special_destinations;
 use asn_and_ui::{recorded_attribution, test_ui_router, ui_policy_spec};
 
 pub(crate) const LARGE_TEST_HOT_SESSION_BUDGET: u64 = 128 * 1024 * 1024;

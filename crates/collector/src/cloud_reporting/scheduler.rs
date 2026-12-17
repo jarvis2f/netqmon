@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -9,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use super::client::{self, SendOutcome, build_payload};
-use super::snapshot::{self, RecognitionAggregate};
+use super::snapshot::{self, MAX_REPORTED_ITEMS, RecognitionAggregate};
 use super::state::RecognitionReportingState;
 use crate::CollectorState;
 use crate::query_api::store::StoreQueries;
@@ -22,18 +23,21 @@ const MINUTE_MS: u64 = 60_000;
 const HOUR_MS: u64 = 60 * MINUTE_MS;
 const DAY_MS: u64 = 24 * HOUR_MS;
 
+#[derive(Debug)]
 enum ReportScan {
     Items,
     Empty,
-    TruncatedEmpty,
+    /// The scan stopped at its budget deadline before producing items, so a
+    /// later attempt may still find reportable rows.
+    DeadlineEmpty,
 }
 
 impl ReportScan {
     fn from_aggregate(aggregate: &RecognitionAggregate) -> Self {
         if !aggregate.domains.is_empty() || !aggregate.ndpi.is_empty() {
             Self::Items
-        } else if aggregate.truncated {
-            Self::TruncatedEmpty
+        } else if aggregate.deadline_hit {
+            Self::DeadlineEmpty
         } else {
             Self::Empty
         }
@@ -226,9 +230,6 @@ impl ReportingCoordinator {
         value.running = true;
         value.last_attempt_at = now_ms;
         value.last_manual_at = now_ms;
-        value.pending_report_id = Some(report_id.clone());
-        value.pending_window_start = manual_window(now_ms).from_ms as u64;
-        value.pending_window_end = manual_window(now_ms).to_ms as u64;
         save_state(state, &value, now_ms).map_err(ManualStartError::Storage)?;
 
         let coordinator = Arc::clone(self);
@@ -279,9 +280,6 @@ impl ReportingCoordinator {
             Ok(aggregate) => aggregate,
             Err(error) => {
                 tracing::warn!(%error, "recognition snapshot failed");
-                if manual {
-                    value.pending_report_id = None;
-                }
                 value.running = false;
                 value.last_result = "error".to_owned();
                 value.last_error = Some(error);
@@ -296,6 +294,15 @@ impl ReportingCoordinator {
         }
         let scan = ReportScan::from_aggregate(&filtered);
         if !matches!(scan, ReportScan::Items) {
+            tracing::info!(
+                scan = ?scan,
+                coverage_from = filtered.coverage_from,
+                truncated = filtered.truncated,
+                deadline_hit = filtered.deadline_hit,
+                window_start_ms = window.from_ms,
+                window_end_ms = window.to_ms,
+                "recognition report has no items"
+            );
             self.finish_non_item_scan(scan, manual, window, now_ms, &mut value);
             let _ = save_state(state, &value, now_ms);
             return;
@@ -313,60 +320,82 @@ impl ReportingCoordinator {
         let outcome = client::send(&self.http, &cloud_api_url(), &payload).await;
         let after = crate::http_ingest::unix_time_ms();
         value.running = false;
-        value.last_window_start = window_start_ms(window);
+        let uploaded = matches!(outcome, SendOutcome::Accepted | SendOutcome::Duplicate);
+        self.apply_send_outcome(&mut value, manual, window, after, outcome);
+        if uploaded {
+            let (reported_domains, reported_ndpi) = uploaded_items(&filtered);
+            value.record_reported(&reported_domains, &reported_ndpi, after);
+            tracing::info!(
+                domains = filtered.domains.len(),
+                ndpi = filtered.ndpi.len(),
+                "recognition report accepted"
+            );
+        }
+        let _ = save_state(state, &value, after);
+    }
+
+    /// Apply one send result. Manual runs never advance the automatic
+    /// checkpoint, clear its pending report or touch its retry backoff.
+    fn apply_send_outcome(
+        &self,
+        value: &mut RecognitionReportingState,
+        manual: bool,
+        window: TimeWindow,
+        after: u64,
+        outcome: SendOutcome,
+    ) {
         match outcome {
             SendOutcome::Accepted | SendOutcome::Duplicate => {
                 value.last_result = "sent".to_owned();
                 value.last_success_at = after;
                 value.last_error = None;
-                value.last_window_end = window_end_ms(window);
-                value.pending_report_id = None;
-                value.record_reported(&filtered.domains, &filtered.ndpi, after);
-                self.attempts.store(0, Ordering::Relaxed);
-                self.retry_after_ms.store(0, Ordering::Relaxed);
-                tracing::info!(
-                    domains = filtered.domains.len(),
-                    ndpi = filtered.ndpi.len(),
-                    "recognition report accepted"
-                );
+                if !manual {
+                    value.last_window_start = window_start_ms(window);
+                    value.last_window_end = window_end_ms(window);
+                    value.pending_report_id = None;
+                    self.attempts.store(0, Ordering::Relaxed);
+                    self.retry_after_ms.store(0, Ordering::Relaxed);
+                }
             }
             SendOutcome::RateLimited => {
                 value.last_result = "error".to_owned();
                 value.last_error = Some("cloud rate limit reached".to_owned());
-                value.pending_report_id = None;
-                value.last_window_end = window_end_ms(window);
-                self.attempts.store(0, Ordering::Relaxed);
-                self.retry_after_ms.store(0, Ordering::Relaxed);
-            }
-            SendOutcome::Rejected(message) => {
-                value.last_result = "error".to_owned();
-                value.last_error = Some(message);
-                value.pending_report_id = None;
-                value.last_window_end = window_end_ms(window);
-                self.attempts.store(0, Ordering::Relaxed);
-                self.retry_after_ms.store(0, Ordering::Relaxed);
-            }
-            SendOutcome::Retryable(message) => {
-                let attempts = self.attempts.fetch_add(1, Ordering::Relaxed) + 1;
-                value.last_result = "error".to_owned();
-                value.last_error = Some(message);
-                if attempts > MAX_RETRIES {
+                if !manual {
                     value.pending_report_id = None;
                     value.last_window_end = window_end_ms(window);
                     self.attempts.store(0, Ordering::Relaxed);
                     self.retry_after_ms.store(0, Ordering::Relaxed);
-                } else {
-                    self.retry_after_ms.store(
-                        after.saturating_add(backoff_delay(attempts).as_millis() as u64),
-                        Ordering::Relaxed,
-                    );
+                }
+            }
+            SendOutcome::Rejected(message) => {
+                value.last_result = "error".to_owned();
+                value.last_error = Some(message);
+                if !manual {
+                    value.pending_report_id = None;
+                    value.last_window_end = window_end_ms(window);
+                    self.attempts.store(0, Ordering::Relaxed);
+                    self.retry_after_ms.store(0, Ordering::Relaxed);
+                }
+            }
+            SendOutcome::Retryable(message) => {
+                value.last_result = "error".to_owned();
+                value.last_error = Some(message);
+                if !manual {
+                    let attempts = self.attempts.fetch_add(1, Ordering::Relaxed) + 1;
+                    if attempts > MAX_RETRIES {
+                        value.pending_report_id = None;
+                        value.last_window_end = window_end_ms(window);
+                        self.attempts.store(0, Ordering::Relaxed);
+                        self.retry_after_ms.store(0, Ordering::Relaxed);
+                    } else {
+                        self.retry_after_ms.store(
+                            after.saturating_add(backoff_delay(attempts).as_millis() as u64),
+                            Ordering::Relaxed,
+                        );
+                    }
                 }
             }
         }
-        if manual {
-            value.pending_report_id = None;
-        }
-        let _ = save_state(state, &value, after);
     }
 
     fn finish_non_item_scan(
@@ -378,32 +407,37 @@ impl ReportingCoordinator {
         value: &mut RecognitionReportingState,
     ) {
         value.running = false;
-        value.last_window_start = window_start_ms(window);
         match scan {
-            ReportScan::TruncatedEmpty => {
-                let attempts = self.attempts.fetch_add(1, Ordering::Relaxed) + 1;
+            ReportScan::DeadlineEmpty => {
                 value.last_result = "error".to_owned();
                 value.last_error =
                     Some("recognition scan truncated before producing items".to_owned());
-                if manual || attempts > MAX_RETRIES {
-                    value.pending_report_id = None;
-                    value.last_window_end = window_end_ms(window);
-                    self.attempts.store(0, Ordering::Relaxed);
-                    self.retry_after_ms.store(0, Ordering::Relaxed);
-                } else {
-                    self.retry_after_ms.store(
-                        now_ms.saturating_add(backoff_delay(attempts).as_millis() as u64),
-                        Ordering::Relaxed,
-                    );
+                if !manual {
+                    value.last_window_start = window_start_ms(window);
+                    let attempts = self.attempts.fetch_add(1, Ordering::Relaxed) + 1;
+                    if attempts > MAX_RETRIES {
+                        value.pending_report_id = None;
+                        value.last_window_end = window_end_ms(window);
+                        self.attempts.store(0, Ordering::Relaxed);
+                        self.retry_after_ms.store(0, Ordering::Relaxed);
+                    } else {
+                        self.retry_after_ms.store(
+                            now_ms.saturating_add(backoff_delay(attempts).as_millis() as u64),
+                            Ordering::Relaxed,
+                        );
+                    }
                 }
             }
             ReportScan::Empty => {
                 value.last_result = "empty".to_owned();
                 value.last_error = None;
-                value.last_window_end = window_end_ms(window);
-                value.pending_report_id = None;
-                self.attempts.store(0, Ordering::Relaxed);
-                self.retry_after_ms.store(0, Ordering::Relaxed);
+                if !manual {
+                    value.last_window_start = window_start_ms(window);
+                    value.last_window_end = window_end_ms(window);
+                    value.pending_report_id = None;
+                    self.attempts.store(0, Ordering::Relaxed);
+                    self.retry_after_ms.store(0, Ordering::Relaxed);
+                }
             }
             ReportScan::Items => {}
         }
@@ -433,13 +467,12 @@ impl ReportingCoordinator {
             auto_window(now_ms)
         };
         let window_end = window_end_ms(window);
+        if ensure_report_offset(&mut value) {
+            let _ = save_state(state, &value, now_ms);
+        }
         let due = next_run_at(now_ms, value.report_offset_secs);
         if now_ms < due || value.last_window_end >= window_end {
             return;
-        }
-        if value.report_offset_secs == 0 {
-            value.report_offset_secs = random_offset_secs();
-            let _ = save_state(state, &value, now_ms);
         }
         if self.active.swap(true, Ordering::SeqCst) {
             return;
@@ -493,9 +526,19 @@ async fn collect_aggregate(
     .map_err(|error| error.to_string())?
 }
 
+/// Assign the per-installation report offset before the due check so the first
+/// automatic run uses the same schedule as later runs. Zero means unassigned.
+fn ensure_report_offset(value: &mut RecognitionReportingState) -> bool {
+    if value.report_offset_secs != 0 {
+        return false;
+    }
+    value.report_offset_secs = random_offset_secs();
+    true
+}
+
 fn random_offset_secs() -> u64 {
     let bytes = uuid::Uuid::new_v4().into_bytes();
-    u64::from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])) % 21_600
+    u64::from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])) % 21_599 + 1
 }
 
 fn window_start_ms(window: TimeWindow) -> u64 {
@@ -504,6 +547,21 @@ fn window_start_ms(window: TimeWindow) -> u64 {
 
 fn window_end_ms(window: TimeWindow) -> u64 {
     u64::try_from(window.to_ms.max(0)).unwrap_or(0)
+}
+
+/// Return the domains and applications that the payload actually uploads.
+/// Only this subset may enter the seven-day automatic deduplication.
+fn uploaded_items(
+    aggregate: &RecognitionAggregate,
+) -> (BTreeMap<String, u64>, BTreeMap<String, u64>) {
+    (
+        snapshot::top_n(&aggregate.domains, MAX_REPORTED_ITEMS)
+            .into_iter()
+            .collect(),
+        snapshot::top_n(&aggregate.ndpi, MAX_REPORTED_ITEMS)
+            .into_iter()
+            .collect(),
+    )
 }
 
 pub(crate) fn install(state: &CollectorState) -> Result<Arc<ReportingCoordinator>, String> {
@@ -597,7 +655,7 @@ mod tests {
     }
 
     #[test]
-    fn truncated_empty_scan_retries_for_automatic_and_clears_pending_for_manual() {
+    fn deadline_empty_scan_retries_for_automatic_runs() {
         let coordinator = ReportingCoordinator::new();
         let window = TimeWindow {
             from_ms: 0,
@@ -610,7 +668,7 @@ mod tests {
         };
         for attempt in 1..=MAX_RETRIES {
             coordinator.finish_non_item_scan(
-                ReportScan::TruncatedEmpty,
+                ReportScan::DeadlineEmpty,
                 false,
                 window,
                 100 * HOUR,
@@ -623,7 +681,7 @@ mod tests {
             assert!(coordinator.retry_after_ms.load(Ordering::Relaxed) > 100 * HOUR);
         }
         coordinator.finish_non_item_scan(
-            ReportScan::TruncatedEmpty,
+            ReportScan::DeadlineEmpty,
             false,
             window,
             100 * HOUR,
@@ -633,22 +691,206 @@ mod tests {
         assert_eq!(auto_state.last_window_end, 24 * HOUR);
         assert_eq!(coordinator.attempts.load(Ordering::Relaxed), 0);
         assert_eq!(coordinator.retry_after_ms.load(Ordering::Relaxed), 0);
+    }
 
-        let mut manual_state = RecognitionReportingState {
-            running: true,
-            pending_report_id: Some("manual-1".to_owned()),
+    fn automatic_pending_state() -> RecognitionReportingState {
+        RecognitionReportingState {
+            pending_report_id: Some("auto-1".to_owned()),
+            pending_window_start: 1,
+            pending_window_end: 2,
+            last_window_start: 3,
+            last_window_end: 4,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn manual_non_item_scans_leave_automatic_state_untouched() {
+        let coordinator = ReportingCoordinator::new();
+        coordinator.attempts.store(2, Ordering::Relaxed);
+        coordinator.retry_after_ms.store(9_999, Ordering::Relaxed);
+        let window = TimeWindow {
+            from_ms: 0,
+            to_ms: (24 * HOUR) as i64,
         };
+        let mut state = automatic_pending_state();
+        state.running = true;
+
+        coordinator.finish_non_item_scan(ReportScan::Empty, true, window, 100 * HOUR, &mut state);
+        assert!(!state.running);
+        assert_eq!(state.last_result, "empty");
+        assert_eq!(state.last_error, None);
+        assert_eq!(state.pending_report_id.as_deref(), Some("auto-1"));
+        assert_eq!(state.pending_window_start, 1);
+        assert_eq!(state.pending_window_end, 2);
+        assert_eq!(state.last_window_start, 3);
+        assert_eq!(state.last_window_end, 4);
+        assert_eq!(coordinator.attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(coordinator.retry_after_ms.load(Ordering::Relaxed), 9_999);
+
+        state.running = true;
         coordinator.finish_non_item_scan(
-            ReportScan::TruncatedEmpty,
+            ReportScan::DeadlineEmpty,
             true,
             window,
             100 * HOUR,
-            &mut manual_state,
+            &mut state,
         );
-        assert!(!manual_state.running);
-        assert_eq!(manual_state.last_result, "error");
-        assert!(manual_state.pending_report_id.is_none());
+        assert!(!state.running);
+        assert_eq!(state.last_result, "error");
+        assert_eq!(state.pending_report_id.as_deref(), Some("auto-1"));
+        assert_eq!(state.last_window_end, 4);
+        assert_eq!(coordinator.attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(coordinator.retry_after_ms.load(Ordering::Relaxed), 9_999);
+    }
+
+    #[test]
+    fn manual_success_does_not_advance_the_automatic_checkpoint() {
+        let coordinator = ReportingCoordinator::new();
+        coordinator.attempts.store(2, Ordering::Relaxed);
+        coordinator.retry_after_ms.store(9_999, Ordering::Relaxed);
+        let window = manual_window(100 * HOUR);
+        let mut state = automatic_pending_state();
+
+        coordinator.apply_send_outcome(&mut state, true, window, 12_345, SendOutcome::Accepted);
+        assert_eq!(state.last_result, "sent");
+        assert_eq!(state.last_success_at, 12_345);
+        assert_eq!(state.last_error, None);
+        assert_eq!(state.pending_report_id.as_deref(), Some("auto-1"));
+        assert_eq!(state.pending_window_start, 1);
+        assert_eq!(state.pending_window_end, 2);
+        assert_eq!(state.last_window_start, 3);
+        assert_eq!(state.last_window_end, 4);
+        assert_eq!(coordinator.attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(coordinator.retry_after_ms.load(Ordering::Relaxed), 9_999);
+    }
+
+    #[test]
+    fn automatic_success_advances_the_checkpoint_and_clears_backoff() {
+        let coordinator = ReportingCoordinator::new();
+        coordinator.attempts.store(2, Ordering::Relaxed);
+        coordinator.retry_after_ms.store(9_999, Ordering::Relaxed);
+        let window = TimeWindow {
+            from_ms: 0,
+            to_ms: (24 * HOUR) as i64,
+        };
+        let mut state = automatic_pending_state();
+
+        coordinator.apply_send_outcome(&mut state, false, window, 12_345, SendOutcome::Duplicate);
+        assert_eq!(state.last_result, "sent");
+        assert_eq!(state.pending_report_id, None);
+        assert_eq!(state.last_window_start, 0);
+        assert_eq!(state.last_window_end, 24 * HOUR);
+        assert_eq!(coordinator.attempts.load(Ordering::Relaxed), 0);
+        assert_eq!(coordinator.retry_after_ms.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn manual_failures_do_not_touch_automatic_backoff() {
+        let coordinator = ReportingCoordinator::new();
+        let window = manual_window(100 * HOUR);
+        for outcome in [
+            SendOutcome::Retryable("timeout".to_owned()),
+            SendOutcome::RateLimited,
+            SendOutcome::Rejected("bad".to_owned()),
+        ] {
+            coordinator.attempts.store(2, Ordering::Relaxed);
+            coordinator.retry_after_ms.store(9_999, Ordering::Relaxed);
+            let mut state = automatic_pending_state();
+            coordinator.apply_send_outcome(&mut state, true, window, 12_345, outcome);
+            assert_eq!(state.last_result, "error");
+            assert_eq!(state.pending_report_id.as_deref(), Some("auto-1"));
+            assert_eq!(state.last_window_end, 4);
+            assert_eq!(coordinator.attempts.load(Ordering::Relaxed), 2);
+            assert_eq!(coordinator.retry_after_ms.load(Ordering::Relaxed), 9_999);
+        }
+    }
+
+    #[test]
+    fn ensure_report_offset_assigns_once_across_the_day() {
+        let mut state = RecognitionReportingState::default();
+        assert!(ensure_report_offset(&mut state));
+        let offset = state.report_offset_secs;
+        assert!((1..21_600).contains(&offset));
+        assert!(!ensure_report_offset(&mut state));
+        assert_eq!(state.report_offset_secs, offset);
+    }
+
+    fn aggregate(truncated: bool, deadline_hit: bool) -> RecognitionAggregate {
+        RecognitionAggregate {
+            truncated,
+            deadline_hit,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn scan_classification_retries_only_a_deadline_hit() {
+        assert!(matches!(
+            ReportScan::from_aggregate(&aggregate(false, false)),
+            ReportScan::Empty
+        ));
+        assert!(matches!(
+            ReportScan::from_aggregate(&aggregate(true, false)),
+            ReportScan::Empty
+        ));
+        assert!(matches!(
+            ReportScan::from_aggregate(&aggregate(true, true)),
+            ReportScan::DeadlineEmpty
+        ));
+        assert!(matches!(
+            ReportScan::from_aggregate(&aggregate(false, true)),
+            ReportScan::DeadlineEmpty
+        ));
+        let mut items = aggregate(true, true);
+        items.domains.insert("example.com".to_owned(), 1);
+        assert!(matches!(
+            ReportScan::from_aggregate(&items),
+            ReportScan::Items
+        ));
+    }
+
+    #[test]
+    fn only_uploaded_top_items_are_recorded_as_reported() {
+        let mut aggregate = RecognitionAggregate::default();
+        for index in 0..25_u64 {
+            aggregate
+                .domains
+                .insert(format!("d{index:02}.example.com"), index + 1);
+            aggregate.ndpi.insert(format!("app-{index:02}"), index + 1);
+        }
+        let (domains, ndpi) = uploaded_items(&aggregate);
+        assert_eq!(domains.len(), MAX_REPORTED_ITEMS);
+        assert_eq!(ndpi.len(), MAX_REPORTED_ITEMS);
+        assert!(domains.contains_key("d24.example.com"));
+        assert!(domains.contains_key("d05.example.com"));
+        assert!(!domains.contains_key("d04.example.com"));
+        assert!(ndpi.contains_key("app-24"));
+        assert!(!ndpi.contains_key("app-00"));
+    }
+
+    #[test]
+    fn coverage_empty_finishes_without_retry_or_pending_report() {
+        let coordinator = ReportingCoordinator::new();
+        coordinator.attempts.store(2, Ordering::Relaxed);
+        coordinator
+            .retry_after_ms
+            .store(u64::MAX, Ordering::Relaxed);
+        let window = TimeWindow {
+            from_ms: 0,
+            to_ms: (24 * HOUR) as i64,
+        };
+        let mut state = RecognitionReportingState {
+            running: true,
+            pending_report_id: Some("auto-1".to_owned()),
+            ..Default::default()
+        };
+        coordinator.finish_non_item_scan(ReportScan::Empty, false, window, 100 * HOUR, &mut state);
+        assert!(!state.running);
+        assert_eq!(state.last_result, "empty");
+        assert_eq!(state.last_error, None);
+        assert!(state.pending_report_id.is_none());
+        assert_eq!(state.last_window_end, 24 * HOUR);
         assert_eq!(coordinator.attempts.load(Ordering::Relaxed), 0);
         assert_eq!(coordinator.retry_after_ms.load(Ordering::Relaxed), 0);
     }
@@ -656,7 +898,7 @@ mod tests {
     #[test]
     fn random_offset_stays_in_first_six_hours() {
         for _ in 0..64 {
-            assert!(random_offset_secs() < 21_600);
+            assert!((1..21_600).contains(&random_offset_secs()));
         }
     }
 }

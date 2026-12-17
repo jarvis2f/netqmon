@@ -58,13 +58,19 @@ pub use crate::fact::{
 };
 pub use crate::store::TimeWindow;
 
+mod behavior;
+mod client_scan;
 mod maintenance;
 mod projection;
 mod session;
 mod session_query;
 mod summaries;
+
+pub use session_query::DiagnosticsColdScan;
 mod types;
 
+pub use behavior::{BehaviorChange, BehaviorChanges, InternetSlice, clickhouse_behavior_changes};
+pub use client_scan::ClientAssociationRecord;
 use projection::*;
 use session::*;
 use session_query::*;
@@ -73,12 +79,12 @@ use types::*;
 pub use types::{
     AppClassificationSummary, DestinationMetadata, FlowGroupSessionStats, FlowSessionRecord,
     InsightRow, InsightWindow, MaintainRetentionError, OwnedSessionRecord, RecognitionSessionGroup,
-    RecognitionSessionSummary, RetentionCommitStage, SessionCountsSummary, SessionDictMatch,
-    SessionPageFilter, SessionPageFilteredStats, session_id_string,
+    RecognitionSessionSummary, RetentionCommitStage, SessionClientScanStats, SessionCountsSummary,
+    SessionDictMatch, SessionPageFilter, SessionPageFilteredStats, session_id_string,
 };
 
-const FIRST_SEQ: u64 = 0;
-const PROJECTION_VERSION: u32 = 5;
+pub(crate) const FIRST_SEQ: u64 = 0;
+pub(crate) const PROJECTION_VERSION: u32 = 5;
 
 fn projection_checkpoint_interval_ms() -> u64 {
     std::env::var("NETQMON_PROJECTION_CHECKPOINT_INTERVAL_MS")
@@ -160,6 +166,15 @@ fn hot_session_evict_enabled() -> bool {
     )
 }
 const STALE_OPEN_GRACE_MS: u64 = 30 * 60 * 1_000;
+
+/// Absolute ceiling for resident sessions while the cold session archive is
+/// failing. Reaching it is an explicit degradation: the oldest detail is
+/// dropped with an error log, while rollup bytes stay accounted.
+const SESSION_HARD_CEILING_FACTOR: usize = 2;
+
+/// Floor for the degraded-mode ceiling so a small or zero configured cap cannot
+/// turn a single unarchived session into an immediate detail drop.
+const SESSION_HARD_CEILING_FLOOR: usize = 1_024;
 /// Safety-valve upper bound on retained hot session rows when budget-driven
 /// cold offloading cannot shrink the active window (for example burst un-ended flows).
 const MAX_SESSIONS: usize = 32_768;
@@ -238,11 +253,264 @@ impl AppClientColdCache {
     }
 }
 
+/// Process-local session storage health plus the durable detail-loss marker.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SessionStorageHealth {
+    /// Maintenance ticks that returned an error since process start.
+    pub maintenance_failures: u64,
+    /// Traffic sessions kept hot because their cold row was not durable.
+    pub retained_unarchived: u64,
+    /// Session rows dropped by the degraded ceiling since process start.
+    pub detail_dropped: u64,
+    /// Duration of the last retention tick.
+    pub last_tick_duration_ms: u64,
+    pub last_error: Option<String>,
+    pub detail_loss: SessionDetailLossView,
+}
+
+/// Durable summary of session detail that was dropped while the archive was
+/// unavailable. Fixed size; no per-session state.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SessionDetailLossView {
+    /// False when the marker is missing or unreadable: completeness cannot be
+    /// confirmed for the period before it was written.
+    pub known: bool,
+    pub rows: u64,
+    pub bytes: u64,
+    pub first_ms: Option<i64>,
+    pub last_ms: Option<i64>,
+    /// Completeness is confirmed only from this time onward.
+    pub since_ms: Option<i64>,
+}
+
+/// Whether the durable marker describes committed state. A `Dirty` marker was
+/// written ahead of a detail drop and is only an intent: it must never be
+/// reported as complete coverage, because the checkpoint that persists the
+/// drop may not have been published.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SessionDetailLossState {
+    Dirty,
+    #[default]
+    Clean,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SessionDetailLossFile {
+    version: u32,
+    /// Defaults to `Clean` so a version-1 marker (written after the drop) is
+    /// still interpreted conservatively as a completed summary.
+    #[serde(default)]
+    state: SessionDetailLossState,
+    rows: u64,
+    bytes: u64,
+    first_ms: Option<i64>,
+    last_ms: Option<i64>,
+    since_ms: i64,
+    updated_ms: i64,
+}
+
+impl SessionDetailLossFile {
+    fn empty(state: SessionDetailLossState, now_ms: i64) -> Self {
+        Self {
+            version: SESSION_DETAIL_LOSS_VERSION,
+            state,
+            rows: 0,
+            bytes: 0,
+            first_ms: None,
+            last_ms: None,
+            since_ms: now_ms,
+            updated_ms: now_ms,
+        }
+    }
+}
+
+/// Planned (or applied) detail loss, used for the write-ahead marker.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct DetailLossDelta {
+    pub(super) rows: u64,
+    pub(super) bytes: u64,
+    pub(super) first_ms: i64,
+    pub(super) last_ms: i64,
+}
+
+const SESSION_DETAIL_LOSS_FILE: &str = "session-detail-loss.json";
+const SESSION_DETAIL_LOSS_VERSION: u32 = 2;
+/// First retry delay after a marker write failure. The delay grows per failed
+/// attempt up to [`DETAIL_LOSS_RETRY_MAX_MS`]; the cap keeps retries bounded and
+/// prevents a tight loop while still recovering in-process.
+const DETAIL_LOSS_RETRY_BASE_MS: u64 = 1_000;
+const DETAIL_LOSS_RETRY_MAX_MS: u64 = 5 * 60 * 1_000;
+
+fn read_session_detail_loss(dir: &Path) -> io::Result<Option<SessionDetailLossFile>> {
+    match File::open(dir.join(SESSION_DETAIL_LOSS_FILE)) {
+        Ok(file) => {
+            let loss = serde_json::from_reader::<_, SessionDetailLossFile>(BufReader::new(file))
+                .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+            // An unknown marker version cannot be interpreted: report
+            // unconfirmed instead of assuming the old summary still applies.
+            // Version 1 predates the dirty/clean split; it was written after
+            // the drop, so it is treated as clean.
+            Ok(matches!(loss.version, 1 | SESSION_DETAIL_LOSS_VERSION).then_some(loss))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn persist_session_detail_loss(dir: &Path, loss: &SessionDetailLossFile) -> io::Result<()> {
+    let temporary = dir.join(format!("{SESSION_DETAIL_LOSS_FILE}.tmp"));
+    {
+        let mut file = File::create(&temporary)?;
+        serde_json::to_writer(&mut file, loss)
+            .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+        file.sync_all()?;
+    }
+    fs::rename(&temporary, dir.join(SESSION_DETAIL_LOSS_FILE))?;
+    // Best effort: some filesystems (notably APFS) reject fsync on a directory.
+    if let Ok(directory) = File::open(dir) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
+/// File-reclamation work detached from [`TrafficEngine`] so periodic
+/// maintenance can drop the engine mutex before scanning directories, unlinking
+/// retired files, and running directory `fsync`s.
+pub struct DeferredReclaim {
+    archive_dir: std::path::PathBuf,
+    contrib_archive: Arc<ContribArchive>,
+    session_archive: Option<Arc<SessionArchive>>,
+    ingest_dir: std::path::PathBuf,
+    segment_start: Option<u64>,
+    committed_checkpoint: Option<u64>,
+    tick_id: u64,
+}
+
+impl DeferredReclaim {
+    /// Execute retired-file reclamation without holding the `TrafficEngine` lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if archive or journal directory cleanup fails.
+    pub fn run(self) -> io::Result<()> {
+        let stage_started = Instant::now();
+        reclaim_dirs(
+            &self.archive_dir,
+            &self.contrib_archive,
+            self.session_archive.as_deref(),
+            &self.ingest_dir,
+            self.segment_start,
+            self.committed_checkpoint,
+            false,
+        )?;
+        tracing::info!(
+            target: "netqmon::maintenance",
+            tick_id = self.tick_id,
+            stage = "reclaim",
+            elapsed_ms = stage_started.elapsed().as_millis() as u64,
+            input_rows = 0u64,
+            output_rows = 0u64,
+            estimated_bytes = 0u64,
+            executed = true,
+            "maintenance stage complete"
+        );
+        Ok(())
+    }
+}
+
+fn reclaim_dirs(
+    archive_dir: &Path,
+    contrib_archive: &ContribArchive,
+    session_archive: Option<&SessionArchive>,
+    ingest_dir: &Path,
+    segment_start: Option<u64>,
+    committed_checkpoint: Option<u64>,
+    remove_projection_temps: bool,
+) -> io::Result<()> {
+    crate::manifest::reclaim(archive_dir, 1, &[])?;
+    let committed_contrib = contrib_archive.latest_committed_generation(committed_checkpoint)?;
+    let active_readers: Vec<u64> = committed_contrib.into_iter().collect();
+    contrib_archive.store().reclaim(1, &active_readers)?;
+    if let Some(archive) = session_archive {
+        archive.store().reclaim(1, &[])?;
+    }
+    crate::manifest::with_unpinned_generations(archive_dir, |manifest| {
+        let generation = manifest.as_ref().and_then(|manifest| manifest.checkpoint);
+        let through = manifest.and_then(|manifest| {
+            manifest.checkpoint?;
+            manifest.archive?.through
+        });
+        crate::ingest::reclaim_segments_in_dir(ingest_dir, segment_start, through)?;
+        let mut removed_projection = false;
+        for entry in fs::read_dir(ingest_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("projection-"))
+            else {
+                continue;
+            };
+            let temporary = name.ends_with(".tmp");
+            if temporary && !remove_projection_temps {
+                // Concurrent appends may be staging a newer `.tmp` checkpoint.
+                continue;
+            }
+            let name = name.strip_suffix(".tmp").unwrap_or(name);
+            let candidate = name
+                .strip_suffix(".json.zst")
+                .and_then(|name| name.parse::<u64>().ok());
+            let should_remove = if remove_projection_temps {
+                candidate.is_some() && (temporary || candidate != generation)
+            } else {
+                // When detached from the engine lock, only remove checkpoints
+                // strictly older than the pinned manifest generation so a
+                // concurrent hot-pressure checkpoint is never deleted.
+                matches!((candidate, generation), (Some(cand), Some(gen_id)) if cand < gen_id)
+            };
+            if should_remove {
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => removed_projection = true,
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        if removed_projection {
+            File::open(ingest_dir)?.sync_all()?;
+        }
+        Ok(())
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrafficDiskUsage {
+    pub traffic_archive_bytes: u64,
+    pub session_archive_bytes: u64,
+    pub contrib_archive_bytes: u64,
+    pub journal_bytes: u64,
+}
+
+impl TrafficDiskUsage {
+    #[must_use]
+    pub const fn parquet_bytes(self) -> u64 {
+        self.traffic_archive_bytes
+            .saturating_add(self.session_archive_bytes)
+            .saturating_add(self.contrib_archive_bytes)
+    }
+
+    #[must_use]
+    pub const fn total_bytes(self) -> u64 {
+        self.parquet_bytes().saturating_add(self.journal_bytes)
+    }
+}
+
 pub struct TrafficEngine {
     ingest: DurabilityPipeline,
     archive: Archive,
-    contrib_archive: ContribArchive,
-    session_archive: Option<SessionArchive>,
+    contrib_archive: Arc<ContribArchive>,
+    session_archive: Option<Arc<SessionArchive>>,
     sessions_retained_from_ms: Option<i64>,
     projection: Option<Projection>,
     pending_admission_checkpoint: Option<AdmissionCheckpoint>,
@@ -256,6 +524,29 @@ pub struct TrafficEngine {
     app_client_build: std::sync::Mutex<()>,
     pending_app_client_observations: Vec<CachedAppClient>,
     last_projection_checkpoint_ms: Option<u64>,
+    session_health: SessionStorageHealth,
+    published_session_health: Arc<std::sync::RwLock<SessionStorageHealth>>,
+    session_detail_loss: Option<SessionDetailLossFile>,
+    /// True only when a clean marker matching the in-memory summary is durable.
+    detail_loss_persisted: bool,
+    /// True when the dirty marker was written by this process and its planned
+    /// drops can be sealed by a successful checkpoint. A dirty marker loaded
+    /// from disk stays unconfirmed: the checkpoint that would prove the drop
+    /// may never have been published.
+    detail_loss_sealable: bool,
+    /// True once a published checkpoint covers the current dirty summary.
+    detail_loss_checkpointed: bool,
+    detail_loss_retry_attempts: u32,
+    detail_loss_retry_at_ms: Option<u64>,
+    disk_usage_cache: std::sync::Mutex<
+        Option<(
+            std::time::Instant,
+            [Option<std::time::SystemTime>; 3],
+            u64,
+            u64,
+            u64,
+        )>,
+    >,
     #[cfg(test)]
     app_client_rebuilds: std::sync::atomic::AtomicU64,
     _writer: File,
@@ -466,13 +757,14 @@ impl TrafficEngine {
             }
         } else {
             let (archive, manifest) = SessionArchive::open(dir)?;
-            (Some(archive), manifest)
+            (Some(Arc::new(archive)), manifest)
         };
         let sessions_retained_from_ms =
             session_manifest.map_or(0, |manifest| manifest.state.sessions_retained_from_ms);
         let checkpoint = snapshot.as_ref().and_then(Snapshot::checkpoint);
-        let (mut contrib_archive, contrib_manifest) =
+        let (contrib_archive, contrib_manifest) =
             Self::recover_contribution_archive(dir, checkpoint)?;
+        let contrib_archive = Arc::new(contrib_archive);
         if !cold_contrib_enabled()
             && contrib_manifest
                 .as_ref()
@@ -501,8 +793,8 @@ impl TrafficEngine {
         let mut projection = Self::recover_projection(
             &ingest,
             &archive,
-            session_archive.as_ref(),
-            &mut contrib_archive,
+            session_archive.as_deref(),
+            &contrib_archive,
             checkpoint,
             state,
             limit,
@@ -511,8 +803,8 @@ impl TrafficEngine {
         if pruned > 0 {
             tracing::info!(pruned, "pruned zero-traffic ghost sessions");
         }
-        projection.restore_cold_app_clients(&ingest, session_archive.as_ref())?;
-        projection.refresh_app_classification(&ingest, session_archive.as_ref())?;
+        projection.restore_cold_app_clients(&ingest, session_archive.as_deref())?;
+        projection.refresh_app_classification(&ingest, session_archive.as_deref())?;
         drop(snapshot);
         let rehydrated = !TierLayout::cold_minute_enabled()
             && state.layout.hot_minute_from() > state.layout.minute_from();
@@ -555,7 +847,7 @@ impl TrafficEngine {
             Self::rotate(
                 &archive,
                 &contrib_archive,
-                session_archive.as_ref(),
+                session_archive.as_deref(),
                 &mut ingest,
                 &projection,
             )?;
@@ -563,10 +855,26 @@ impl TrafficEngine {
         Self::reclaim(
             &archive,
             &contrib_archive,
-            session_archive.as_ref(),
+            session_archive.as_deref(),
             &ingest,
         )?;
-        Ok(Self {
+        let session_detail_loss = match read_session_detail_loss(ingest.directory()) {
+            Ok(loss) => loss,
+            Err(error) => {
+                tracing::warn!(%error, "session detail loss marker is unreadable");
+                None
+            }
+        };
+        if session_archive.is_some() {
+            for session in projection.sessions.values_mut() {
+                session.archive_status_known = false;
+                session.archived_revision = None;
+            }
+        }
+        let detail_loss_persisted = session_detail_loss
+            .as_ref()
+            .is_some_and(|loss| loss.state == SessionDetailLossState::Clean);
+        let engine = Self {
             ingest,
             archive,
             contrib_archive,
@@ -584,6 +892,17 @@ impl TrafficEngine {
             app_client_build: std::sync::Mutex::new(()),
             pending_app_client_observations: Vec::new(),
             last_projection_checkpoint_ms: None,
+            session_health: SessionStorageHealth::default(),
+            published_session_health: Arc::new(std::sync::RwLock::new(
+                SessionStorageHealth::default(),
+            )),
+            detail_loss_persisted,
+            session_detail_loss,
+            detail_loss_sealable: false,
+            detail_loss_checkpointed: false,
+            detail_loss_retry_attempts: 0,
+            detail_loss_retry_at_ms: None,
+            disk_usage_cache: std::sync::Mutex::new(None),
             #[cfg(test)]
             app_client_rebuilds: std::sync::atomic::AtomicU64::new(0),
             _writer: writer,
@@ -597,14 +916,16 @@ impl TrafficEngine {
             test_hot_session_evict_enabled: None,
             #[cfg(any(test, feature = "test-support"))]
             test_hot_session_max_bytes: None,
-        })
+        };
+        engine.publish_session_health();
+        Ok(engine)
     }
 
     fn recover_projection(
         ingest: &DurabilityPipeline,
         archive: &Archive,
         session_archive: Option<&SessionArchive>,
-        contrib_archive: &mut ContribArchive,
+        contrib_archive: &ContribArchive,
         checkpoint: Option<u64>,
         state: ArchiveState,
         limit: DurableContributionLimit,
@@ -622,7 +943,7 @@ impl TrafficEngine {
                 snapshot: OnceCell::new(),
             };
             let mut reader = ingest.committed_records()?;
-            let mut tail_contrib = cold_contrib_enabled().then_some(contrib_archive);
+            let tail_contrib = cold_contrib_enabled().then_some(contrib_archive);
             let cold_sessions = SessionArchiveRead::new(session_archive);
             let session_archive_through = cold_sessions
                 .snapshot()?
@@ -636,7 +957,7 @@ impl TrafficEngine {
                         serde_json::from_slice(&record.payload)?,
                         record.ts_ms,
                         Some(&archive_read),
-                        tail_contrib.as_deref_mut(),
+                        tail_contrib,
                         if session_archive_through < Some(record.seq) {
                             &mut cold_baselines
                         } else {
@@ -904,43 +1225,33 @@ impl TrafficEngine {
         session_archive: Option<&SessionArchive>,
         ingest: &DurabilityPipeline,
     ) -> io::Result<()> {
-        archive.reclaim()?;
         let committed_checkpoint = archive
             .snapshot()?
             .and_then(|snapshot| snapshot.checkpoint());
-        let committed_contrib =
-            contrib_archive.latest_committed_generation(committed_checkpoint)?;
-        let active_readers: Vec<u64> = committed_contrib.into_iter().collect();
-        contrib_archive.store().reclaim(1, &active_readers)?;
-        if let Some(archive) = session_archive {
-            archive.store().reclaim(1, &[])?;
-        }
-        crate::manifest::with_unpinned_generations(archive.directory(), |manifest| {
-            let generation = manifest.as_ref().and_then(|manifest| manifest.checkpoint);
-            let through = manifest.and_then(|manifest| {
-                manifest.checkpoint?;
-                manifest.archive?.through
-            });
-            ingest.reclaim_segments(through)?;
-            for entry in fs::read_dir(ingest.directory())? {
-                let entry = entry?;
-                let name = entry.file_name();
-                let Some(name) = name
-                    .to_str()
-                    .and_then(|name| name.strip_prefix("projection-"))
-                else {
-                    continue;
-                };
-                let temporary = name.ends_with(".tmp");
-                let name = name.strip_suffix(".tmp").unwrap_or(name);
-                let candidate = name
-                    .strip_suffix(".json.zst")
-                    .and_then(|name| name.parse::<u64>().ok());
-                if candidate.is_some() && (temporary || candidate != generation) {
-                    fs::remove_file(entry.path())?;
-                }
-            }
-            File::open(ingest.directory())?.sync_all()
+        reclaim_dirs(
+            archive.directory(),
+            contrib_archive,
+            session_archive,
+            ingest.directory(),
+            ingest.segment_start(),
+            committed_checkpoint,
+            true,
+        )
+    }
+
+    pub(super) fn prepare_deferred_reclaim(&self, tick_id: u64) -> io::Result<DeferredReclaim> {
+        let committed_checkpoint = self
+            .archive
+            .snapshot()?
+            .and_then(|snapshot| snapshot.checkpoint());
+        Ok(DeferredReclaim {
+            archive_dir: self.archive.directory().to_path_buf(),
+            contrib_archive: Arc::clone(&self.contrib_archive),
+            session_archive: self.session_archive.as_ref().map(Arc::clone),
+            ingest_dir: self.ingest.directory().to_path_buf(),
+            segment_start: self.ingest.segment_start(),
+            committed_checkpoint,
+            tick_id,
         })
     }
 
@@ -1054,7 +1365,9 @@ impl TrafficEngine {
         let projection = self.projection()?;
         let Some((key, recalled)) = projection.evidence_target(
             &self.ingest,
-            &mut SessionBaselines::Archive(SessionArchiveRead::new(self.session_archive.as_ref())),
+            &mut SessionBaselines::Archive(SessionArchiveRead::new(
+                self.session_archive.as_deref(),
+            )),
             gateway,
             &flow,
         )?
@@ -1076,19 +1389,24 @@ impl TrafficEngine {
         let old_attr_bytes = attribution_string_bytes(&existing.attribution);
         let new_attr_bytes = attribution_string_bytes(&merged);
         let recalled_bytes = recalled.as_ref().map_or(0, session_estimated_bytes);
-        let session_window = Some((
-            layout.day_from(),
-            existing
-                .fact
-                .last_seen_at_ms
-                .saturating_add(3_600_000)
-                .cast_signed(),
-        ));
-        let batch_output = self.contrib_cow_output(
-            std::iter::once(existing.session_id(&self.ingest)?),
-            layout.day_from(),
-            session_window,
-        )?;
+        let observed_at_i64 = i64::try_from(observed_at_ms).map_err(invalid)?;
+        let batch_output = if existing.cold_contrib_possible(observed_at_i64) {
+            let session_window = Some((
+                existing.cold_contrib_from_ms(layout.day_from()),
+                existing
+                    .fact
+                    .last_seen_at_ms
+                    .saturating_add(3_600_000)
+                    .cast_signed(),
+            ));
+            self.contrib_cow_output(
+                std::iter::once(existing.session_id(&self.ingest)?),
+                layout.day_from(),
+                session_window,
+            )?
+        } else {
+            0
+        };
         disk_reservation.reserve(batch_output)?;
 
         let event = Event::Evidence {
@@ -1136,10 +1454,14 @@ impl TrafficEngine {
                 let archived_candidates =
                     self.maintain_session_archive(observed_at_ms, cutoff, 0, disk_reservation)?;
                 let projection = self.projection()?;
+                let stale_cutoff =
+                    i64::try_from(observed_at_ms.saturating_sub(projection.stale_open_grace_ms))
+                        .map_err(invalid)?;
                 archived_candidates
                     .into_iter()
                     .filter(|candidate| {
-                        *candidate != key && projection.is_hot_evict_eligible(*candidate, cutoff)
+                        *candidate != key
+                            && projection.is_hot_evict_eligible(*candidate, cutoff, stale_cutoff)
                     })
                     .collect()
             } else {
@@ -1370,6 +1692,255 @@ impl TrafficEngine {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Return a lock-free readable handle to the latest published session
+    /// storage health snapshot (e.g. for `/internal/overview/status`).
+    #[must_use]
+    pub fn session_storage_health_handle(&self) -> Arc<std::sync::RwLock<SessionStorageHealth>> {
+        Arc::clone(&self.published_session_health)
+    }
+
+    pub(super) fn publish_session_health(&self) {
+        let snapshot = self.session_storage_health();
+        *self
+            .published_session_health
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+    }
+
+    /// Session storage health for status/diagnostics endpoints.
+    #[must_use]
+    pub fn session_storage_health(&self) -> SessionStorageHealth {
+        let mut health = self.session_health.clone();
+        health.detail_loss = self.session_detail_loss.as_ref().map_or_else(
+            || SessionDetailLossView {
+                known: false,
+                ..SessionDetailLossView::default()
+            },
+            |loss| SessionDetailLossView {
+                // Only a durable clean marker proves complete coverage. A
+                // dirty marker records intent, not a committed drop.
+                known: self.detail_loss_persisted && loss.state == SessionDetailLossState::Clean,
+                rows: loss.rows,
+                bytes: loss.bytes,
+                first_ms: loss.first_ms,
+                last_ms: loss.last_ms,
+                since_ms: Some(loss.since_ms),
+            },
+        );
+        health
+    }
+
+    /// Fold one eviction outcome into the process health. Marker writes are
+    /// handled separately, before (dirty) and after (clean) the drop.
+    fn record_session_storage_health(&mut self, outcome: &EvictionOutcome) {
+        // Sessions that were kept equal the unarchived backlog minus the rows
+        // the degraded ceiling actually dropped.
+        self.session_health.retained_unarchived = outcome
+            .retained_unarchived
+            .saturating_sub(outcome.detail_dropped);
+        self.session_health.detail_dropped = self
+            .session_health
+            .detail_dropped
+            .saturating_add(outcome.detail_dropped);
+        self.publish_session_health();
+    }
+
+    fn detail_loss_retry_ready(&self, now_ms: u64) -> bool {
+        self.detail_loss_retry_at_ms
+            .is_none_or(|retry_at| now_ms >= retry_at)
+    }
+
+    fn reset_detail_loss_retry(&mut self) {
+        self.detail_loss_retry_attempts = 0;
+        self.detail_loss_retry_at_ms = None;
+    }
+
+    fn record_detail_loss_failure(&mut self, now_ms: u64, error: &io::Error) {
+        self.detail_loss_retry_attempts = self.detail_loss_retry_attempts.saturating_add(1);
+        let shift = self.detail_loss_retry_attempts.min(8);
+        let backoff = DETAIL_LOSS_RETRY_BASE_MS
+            .saturating_mul(1u64 << shift)
+            .min(DETAIL_LOSS_RETRY_MAX_MS);
+        self.detail_loss_retry_at_ms = Some(now_ms.saturating_add(backoff));
+        // The on-disk marker no longer provably matches the in-memory summary.
+        self.detail_loss_persisted = false;
+        self.session_health.last_error = Some(format!("session detail loss marker: {error}"));
+        self.publish_session_health();
+    }
+
+    fn store_detail_loss(&mut self, loss: SessionDetailLossFile) {
+        self.session_detail_loss = Some(loss);
+    }
+
+    /// Durably write the intended loss range and delta *before* removing any
+    /// detail. If this fails, the caller must keep the sessions resident.
+    fn stage_detail_loss(
+        &mut self,
+        delta: DetailLossDelta,
+        clear_before: i64,
+        now_ms: u64,
+    ) -> io::Result<()> {
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let (mut next, sealable) = match &self.session_detail_loss {
+            Some(loss) if loss.last_ms.is_some_and(|last| last < clear_before) => {
+                // The previous range left retention, so the summary restarts.
+                (
+                    SessionDetailLossFile::empty(SessionDetailLossState::Dirty, now),
+                    true,
+                )
+            }
+            Some(loss)
+                if loss.state == SessionDetailLossState::Dirty && !self.detail_loss_sealable =>
+            {
+                // A dirty marker loaded from disk (or dirtied by an earlier
+                // process) stays unconfirmed. Fold the new delta in but never
+                // seal it as complete.
+                (loss.clone(), false)
+            }
+            Some(loss) => (loss.clone(), true),
+            None => (
+                SessionDetailLossFile::empty(SessionDetailLossState::Dirty, now),
+                true,
+            ),
+        };
+        next.version = SESSION_DETAIL_LOSS_VERSION;
+        next.state = SessionDetailLossState::Dirty;
+        next.rows = next.rows.saturating_add(delta.rows);
+        next.bytes = next.bytes.saturating_add(delta.bytes);
+        next.first_ms = Some(
+            next.first_ms
+                .map_or(delta.first_ms, |first| first.min(delta.first_ms)),
+        );
+        next.last_ms = Some(
+            next.last_ms
+                .map_or(delta.last_ms, |last| last.max(delta.last_ms)),
+        );
+        next.updated_ms = now;
+        persist_session_detail_loss(self.ingest.directory(), &next)?;
+        self.detail_loss_sealable = sealable;
+        // The new delta is not covered by a checkpoint yet.
+        self.detail_loss_checkpointed = false;
+        self.store_detail_loss(next);
+        // The durable marker is now dirty: coverage is unconfirmed until a
+        // successful checkpoint lets us seal it.
+        self.detail_loss_persisted = false;
+        self.publish_session_health();
+        Ok(())
+    }
+
+    /// Rewrite the marker as a clean summary after the drop is covered by a
+    /// published checkpoint. Failure leaves the dirty marker in place.
+    fn seal_detail_loss(&mut self, now_ms: u64) {
+        if !self.detail_loss_sealable
+            || !self.detail_loss_checkpointed
+            || !self.detail_loss_retry_ready(now_ms)
+        {
+            return;
+        }
+        let Some(loss) = self.session_detail_loss.clone() else {
+            return;
+        };
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let mut clean = loss;
+        clean.version = SESSION_DETAIL_LOSS_VERSION;
+        clean.state = SessionDetailLossState::Clean;
+        clean.updated_ms = now;
+        match persist_session_detail_loss(self.ingest.directory(), &clean) {
+            Ok(()) => {
+                self.store_detail_loss(clean);
+                self.detail_loss_persisted = true;
+                self.detail_loss_sealable = false;
+                self.detail_loss_checkpointed = false;
+                self.reset_detail_loss_retry();
+                self.publish_session_health();
+            }
+            Err(error) => {
+                self.detail_loss_persisted = false;
+                self.record_detail_loss_failure(now_ms, &error);
+            }
+        }
+    }
+
+    /// Write a clean zero summary. Used to establish the confirmation window
+    /// and to clear a loss range that has left session retention. Unlike a
+    /// drop marker this is not an intent, so it can be written directly.
+    fn write_clean_detail_loss(&mut self, loss: SessionDetailLossFile, now_ms: u64) {
+        if !self.detail_loss_retry_ready(now_ms) {
+            return;
+        }
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let mut clean = loss;
+        clean.version = SESSION_DETAIL_LOSS_VERSION;
+        clean.state = SessionDetailLossState::Clean;
+        clean.updated_ms = now;
+        match persist_session_detail_loss(self.ingest.directory(), &clean) {
+            Ok(()) => {
+                self.store_detail_loss(clean);
+                self.detail_loss_persisted = true;
+                self.detail_loss_sealable = false;
+                self.detail_loss_checkpointed = false;
+                self.reset_detail_loss_retry();
+                self.publish_session_health();
+            }
+            Err(error) => {
+                self.detail_loss_persisted = false;
+                self.record_detail_loss_failure(now_ms, &error);
+            }
+        }
+    }
+
+    fn ensure_detail_loss_marker(&mut self, now_ms: u64) {
+        if self.session_detail_loss.is_none() {
+            let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+            self.write_clean_detail_loss(
+                SessionDetailLossFile::empty(SessionDetailLossState::Clean, now),
+                now_ms,
+            );
+        }
+    }
+
+    fn clear_expired_detail_loss(&mut self, clear_before: i64, now_ms: u64) {
+        let expired = self
+            .session_detail_loss
+            .as_ref()
+            .is_some_and(|loss| loss.last_ms.is_some_and(|last| last < clear_before));
+        if expired {
+            let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+            self.write_clean_detail_loss(
+                SessionDetailLossFile::empty(SessionDetailLossState::Clean, now),
+                now_ms,
+            );
+        } else if self.session_detail_loss.is_some() && !self.detail_loss_persisted {
+            // A previous dirty or failed marker can become clean once its
+            // range has left retention; otherwise retry only when due.
+            self.seal_detail_loss(now_ms);
+        }
+    }
+
+    /// Declares session detail complete from `since_ms`.
+    ///
+    /// Imported or synthesized history was never subject to live eviction, but
+    /// without a marker every window before the first maintenance tick reports
+    /// unconfirmed completeness. Rewrites the marker as a clean summary so
+    /// query coverage reflects the imported history.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the marker cannot be persisted.
+    pub fn confirm_session_detail_from(&mut self, since_ms: i64, now_ms: u64) -> io::Result<()> {
+        self.write_clean_detail_loss(
+            SessionDetailLossFile::empty(SessionDetailLossState::Clean, since_ms.max(0)),
+            now_ms,
+        );
+        if self.detail_loss_persisted {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "session detail completeness marker could not be persisted",
+            ))
+        }
+    }
+
     fn projection(&self) -> io::Result<&Projection> {
         self.projection
             .as_ref()
@@ -1398,7 +1969,7 @@ impl TrafficEngine {
         let mut recalled_sessions = HashMap::new();
         let mut possible_corrections = Vec::new();
         let mut changed_keys = HashSet::new();
-        let archive = SessionArchiveRead::new(self.session_archive.as_ref());
+        let archive = SessionArchiveRead::new(self.session_archive.as_deref());
         for flow in flows {
             let event_at_ms = flow.event_at_ms(sent_at_ms)?;
             let bucket = projection.traffic.layout.bucket(event_at_ms)?;
@@ -1451,7 +2022,10 @@ impl TrafficEngine {
                     || changed_keys.contains(&key)
                 {
                     changed_keys.insert(key);
-                    possible_corrections.push(session.session_id(&self.ingest)?);
+                    let received_at_i64 = i64::try_from(received_at_ms).map_err(invalid)?;
+                    if session.cold_contrib_possible(received_at_i64) {
+                        possible_corrections.push(session.session_id(&self.ingest)?);
+                    }
                 }
             } else if !delta_has_traffic {
                 let mut attribution = FlowAttribution::default();
@@ -1483,9 +2057,12 @@ impl TrafficEngine {
                     } else {
                         Vec::new()
                     };
+                    let received_at_i64 = i64::try_from(received_at_ms).map_err(invalid)?;
                     for candidate in candidates {
-                        possible_corrections
-                            .push(projection.sessions[&candidate].session_id(&self.ingest)?);
+                        let candidate_session = &projection.sessions[&candidate];
+                        if candidate_session.cold_contrib_possible(received_at_i64) {
+                            possible_corrections.push(candidate_session.session_id(&self.ingest)?);
+                        }
                     }
                 }
             }
@@ -1539,10 +2116,14 @@ impl TrafficEngine {
             let archived_candidates =
                 self.maintain_session_archive(received_at_ms, cutoff, 0, disk_reservation)?;
             let projection = self.projection()?;
+            let stale_cutoff =
+                i64::try_from(received_at_ms.saturating_sub(projection.stale_open_grace_ms))
+                    .unwrap_or(i64::MAX);
             archived_candidates
                 .into_iter()
                 .filter(|key| {
-                    !totals.contains_key(key) && projection.is_hot_evict_eligible(*key, cutoff)
+                    !totals.contains_key(key)
+                        && projection.is_hot_evict_eligible(*key, cutoff, stale_cutoff)
                 })
                 .collect()
         } else {
@@ -1609,6 +2190,15 @@ impl TrafficEngine {
         Ok(recalled_sessions)
     }
 
+    fn reset_session_archive_status(&mut self) {
+        if let Some(projection) = self.projection.as_mut() {
+            for session in projection.sessions.values_mut() {
+                session.archive_status_known = false;
+                session.archived_revision = None;
+            }
+        }
+    }
+
     fn recover_admission_checkpoint(&mut self) -> io::Result<()> {
         if self.pending_retention_manifest_sync {
             File::open(self.archive.directory())?.sync_all()?;
@@ -1618,7 +2208,8 @@ impl TrafficEngine {
             let (archive, manifest) = SessionArchive::open(self.ingest.directory())?;
             self.sessions_retained_from_ms =
                 Some(manifest.map_or(0, |manifest| manifest.state.sessions_retained_from_ms));
-            self.session_archive = Some(archive);
+            self.session_archive = Some(Arc::new(archive));
+            self.reset_session_archive_status();
             self.pending_retention_session_recovery = false;
         }
         let Some(pending) = self.pending_admission_checkpoint.as_ref() else {
@@ -1633,7 +2224,8 @@ impl TrafficEngine {
         if current == previous {
             self.contrib_archive
                 .rollback_uncommitted_checkpoints(current)?;
-            (self.contrib_archive, _) = ContribArchive::open(self.ingest.directory())?;
+            let (contrib_archive, _) = ContribArchive::open(self.ingest.directory())?;
+            self.contrib_archive = Arc::new(contrib_archive);
         } else {
             File::open(self.archive.directory())?.sync_all()?;
             let evicted = self
@@ -1690,7 +2282,7 @@ impl TrafficEngine {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn set_test_session_cow_threshold(&mut self, threshold: usize) {
-        if let Some(archive) = &mut self.session_archive {
+        if let Some(archive) = &self.session_archive {
             archive.set_cow_threshold(threshold);
         }
     }
@@ -1700,12 +2292,36 @@ impl TrafficEngine {
         Ok(self.projection()?.hot_sessions_bytes())
     }
 
+    /// Measures on-disk bytes across the traffic, session, and contribution
+    /// Parquet archives plus top-level journal and checkpoint files.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if a storage directory cannot be read.
+    pub fn disk_usage(&self) -> io::Result<TrafficDiskUsage> {
+        let traffic_archive_bytes = directory_file_bytes(self.archive.directory())?;
+        let session_archive_bytes = match self.session_archive.as_deref() {
+            Some(archive) => directory_file_bytes(archive.directory())?,
+            None => 0,
+        };
+        let contrib_archive_bytes = directory_file_bytes(self.contrib_archive.directory())?;
+        let journal_bytes = directory_file_bytes(self.ingest.directory())?;
+        Ok(TrafficDiskUsage {
+            traffic_archive_bytes,
+            session_archive_bytes,
+            contrib_archive_bytes,
+            journal_bytes,
+        })
+    }
+
     fn total_cold_and_temp_disk_usage(&self) -> io::Result<(u64, u64)> {
         let mut cold_bytes = 0u64;
         let mut temp_bytes = 0u64;
         let dirs = [
             Some(self.contrib_archive.directory()),
-            self.session_archive.as_ref().map(SessionArchive::directory),
+            self.session_archive
+                .as_deref()
+                .map(SessionArchive::directory),
             Some(self.archive.directory()),
         ];
         for dir in dirs.into_iter().flatten() {
@@ -1721,20 +2337,60 @@ impl TrafficEngine {
         cold_limit: u64,
         temp_limit: u64,
     ) -> io::Result<DiskWriteReservation> {
-        let (cold, temp) = self.total_cold_and_temp_disk_usage()?;
-        let available = [
-            self.ingest.directory(),
-            self.archive.directory(),
-            self.contrib_archive.directory(),
+        #[cfg(any(test, feature = "test-support"))]
+        let bypass_cache = self.test_budgets.is_some() || self.test_hot_session_max_bytes.is_some();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let bypass_cache = false;
+
+        let dir_mtimes = [
+            fs::metadata(self.contrib_archive.directory())
+                .ok()
+                .and_then(|m| m.modified().ok()),
             self.session_archive
                 .as_ref()
-                .map_or(self.ingest.directory(), SessionArchive::directory),
-        ]
-        .into_iter()
-        .map(fs2::available_space)
-        .try_fold(u64::MAX, |available, free| {
-            Ok::<_, io::Error>(available.min(free?))
-        })?;
+                .and_then(|a| fs::metadata(a.directory()).ok())
+                .and_then(|m| m.modified().ok()),
+            fs::metadata(self.archive.directory())
+                .ok()
+                .and_then(|m| m.modified().ok()),
+        ];
+
+        let (cold, temp, available) = if !bypass_cache
+            && let Some((at, cached_mtimes, cold, temp, available)) = *self
+                .disk_usage_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            && at.elapsed() < std::time::Duration::from_secs(2)
+            && cached_mtimes == dir_mtimes
+            && available >= 64 * 1024 * 1024
+            && cold <= cold_limit / 2
+            && temp <= temp_limit / 2
+        {
+            (cold, temp, available)
+        } else {
+            let (cold, temp) = self.total_cold_and_temp_disk_usage()?;
+            let available = [
+                self.ingest.directory(),
+                self.archive.directory(),
+                self.contrib_archive.directory(),
+                self.session_archive
+                    .as_deref()
+                    .map_or(self.ingest.directory(), SessionArchive::directory),
+            ]
+            .into_iter()
+            .map(fs2::available_space)
+            .try_fold(u64::MAX, |available, free| {
+                Ok::<_, io::Error>(available.min(free?))
+            })?;
+            if !bypass_cache {
+                *self
+                    .disk_usage_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((std::time::Instant::now(), dir_mtimes, cold, temp, available));
+            }
+            (cold, temp, available)
+        };
         let mut reservation = DiskWriteReservation {
             cold,
             temp,
@@ -1791,7 +2447,7 @@ impl TrafficEngine {
                 continue;
             }
             let store = self.contrib_archive.store();
-            store.verify_entry_cached(entry)?;
+            store.verify_index_cached(entry)?;
             let path = store.directory().join(&entry.index_filename);
             let mut index = CidxLookup::open(&path)?;
             for (&hash, (_, rows, previous_bytes, partitions)) in matches {
@@ -1999,7 +2655,9 @@ impl TrafficEngine {
     #[doc(hidden)]
     #[must_use]
     pub fn test_session_archive_dir(&self) -> Option<&Path> {
-        self.session_archive.as_ref().map(SessionArchive::directory)
+        self.session_archive
+            .as_deref()
+            .map(SessionArchive::directory)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2078,16 +2736,16 @@ impl TrafficEngine {
             archive: &self.archive,
             snapshot: OnceCell::new(),
         };
-        let mut commit_contrib = cold_contrib_enabled().then_some(&mut self.contrib_archive);
+        let commit_contrib = cold_contrib_enabled().then_some(self.contrib_archive.as_ref());
         projection.apply(
             &self.ingest,
             event,
             ts_ms,
             Some(&archive_read),
-            commit_contrib.as_mut().map(|archive| &mut **archive),
+            commit_contrib,
             &mut SessionBaselines::Prepared(recalled),
         )?;
-        projection.refresh_app_classification(&self.ingest, self.session_archive.as_ref())?;
+        projection.refresh_app_classification(&self.ingest, self.session_archive.as_deref())?;
         drop(archive_read);
         self.projection = Some(projection);
         let layout = self.projection()?.traffic.layout;
@@ -2121,7 +2779,7 @@ impl TrafficEngine {
             Self::rotate(
                 &self.archive,
                 &self.contrib_archive,
-                self.session_archive.as_ref(),
+                self.session_archive.as_deref(),
                 &mut self.ingest,
                 &projection,
             )?;
@@ -2131,7 +2789,7 @@ impl TrafficEngine {
             Self::reclaim(
                 &self.archive,
                 &self.contrib_archive,
-                self.session_archive.as_ref(),
+                self.session_archive.as_deref(),
                 &self.ingest,
             )?;
         }
@@ -2213,6 +2871,37 @@ fn rollup_part_tier(layout: TierLayout, entry: &crate::manifest::PartEntry) -> O
 fn cold_output_estimate(rows: u64, parts: usize) -> u64 {
     rows.saturating_mul(COLD_FIXED_ROW_BYTES)
         .saturating_add((parts as u64).saturating_mul(COLD_PART_OVERHEAD_BYTES))
+}
+
+fn directory_file_bytes(path: &Path) -> io::Result<u64> {
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut total = 0u64;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        total = total.saturating_add(metadata.len());
+    }
+    Ok(total)
 }
 
 fn contribution_disk_usage(path: &Path) -> io::Result<(u64, u64)> {
@@ -2356,6 +3045,62 @@ fn session_query_io_error(error: QueryError) -> io::Error {
 
 fn invalid(error: impl ToString) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, error.to_string())
+}
+
+pub(crate) use types::parse_session_id;
+
+/// Read the serialized counter directly. Session recovery intentionally skips it.
+#[derive(Deserialize)]
+pub(crate) struct FrozenSession {
+    pub fact: FlowSessionFact,
+    contributions: HotContributionMap,
+    pub dropped_contributions: u64,
+}
+
+impl FrozenSession {
+    pub(crate) fn minutes(&self) -> impl Iterator<Item = TrafficFact> + '_ {
+        self.contributions
+            .0
+            .iter()
+            .map(|(key, value)| key.fact(value.total, Tier::Minute, key.minute_start_ms))
+    }
+}
+
+pub(crate) fn frozen_minute(row: &ColdContribRow) -> io::Result<TrafficFact> {
+    let (key, total, _) = cold_row_to_contribution(row)?;
+    Ok(key.fact(total, Tier::Minute, key.minute_start_ms))
+}
+
+pub(crate) fn frozen_detail_loss(dir: &Path) -> SessionDetailLossView {
+    read_session_detail_loss(dir).ok().flatten().map_or_else(
+        SessionDetailLossView::default,
+        |loss| SessionDetailLossView {
+            known: loss.state == SessionDetailLossState::Clean,
+            rows: loss.rows,
+            bytes: loss.bytes,
+            first_ms: loss.first_ms,
+            last_ms: loss.last_ms,
+            since_ms: Some(loss.since_ms),
+        },
+    )
+}
+
+pub(crate) fn verify_event(payload: &[u8], batch: &BatchIdentity) -> io::Result<()> {
+    let matches = match serde_json::from_slice::<Event>(payload)? {
+        Event::Batch { gateway, boot, .. } => {
+            !gateway.is_empty()
+                && !boot.is_empty()
+                && gateway == batch.gateway_id
+                && boot == batch.boot_id
+        }
+        Event::Evidence { .. } => {
+            batch.gateway_id.is_empty() && batch.boot_id == "evidence" && !batch.one_based
+        }
+    };
+    if !matches {
+        return Err(invalid("journal event identity mismatch"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

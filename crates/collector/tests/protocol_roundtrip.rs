@@ -48,6 +48,7 @@ fn sample_batch() -> TelemetryBatch {
         health: Some(AgentHealth {
             observed_at_unix_ms: 1_700_000_000_000,
             uptime_seconds: 3600,
+            public_address: "203.0.114.10".to_owned(),
             ..AgentHealth::default()
         }),
         ..TelemetryBatch::default()

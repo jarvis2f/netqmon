@@ -6,10 +6,13 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use netqmon_protocol::v1::FlowScope;
+#[cfg(test)]
+use netqmon_storage::engine::SessionClientScanStats;
 use netqmon_storage::engine::{
     ApplicationId, DeviceId, DictionaryKind, FlowGroupSessionStats, OrganizationId, ProtocolId,
     TrafficEngine, TrafficRetention,
 };
+use netqmon_storage::is_ip_literal_domain;
 use netqmon_storage::query::{
     Dimension, FactKey, FactRow, MAX_PAGE_END, QueryEngine, QueryError, QueryLimits, QueryPlan,
     QueryPruning, RollupPage, RollupProjection, RollupResult, RollupRow, Tier, TimeWindow,
@@ -23,12 +26,16 @@ mod details;
 mod flows;
 mod insights;
 
-pub(crate) use details::serve_result;
+pub(crate) use details::{DiagnosticsPlan, device_identity, serve_result};
 
 pub(crate) struct StoreQueries {
     pub(crate) backend: TrafficEngine,
     engine: QueryEngine,
     overview_cache: RefCell<details::OverviewCache>,
+    geo_cache: RefCell<geo_cache::GeoLookupCache>,
+    /// Bounded-work statistics of the most recent client relations scan.
+    #[cfg(test)]
+    last_client_scan: std::cell::Cell<Option<SessionClientScanStats>>,
     diagnostics_cache: RefCell<
         Option<(
             std::time::Instant,
@@ -46,6 +53,9 @@ impl StoreQueries {
             backend: TrafficEngine::open(dir)?,
             engine: QueryEngine::new(QueryLimits::from_env())?,
             overview_cache: RefCell::default(),
+            geo_cache: RefCell::default(),
+            #[cfg(test)]
+            last_client_scan: std::cell::Cell::new(None),
             diagnostics_cache: RefCell::new(None),
         })
     }
@@ -110,6 +120,15 @@ impl StoreQueries {
         )?)
     }
 
+    pub(super) fn lookup_geo_many(
+        &self,
+        provider: &dyn netqmon_geo::GeoProvider,
+        ips: impl IntoIterator<Item = IpAddr>,
+        lang: Option<&str>,
+    ) -> HashMap<IpAddr, netqmon_geo::GeoRecord> {
+        self.geo_cache.borrow_mut().lookup_many(provider, ips, lang)
+    }
+
     pub(super) fn resolve(&self, kind: DictionaryKind, id: u64) -> Result<&str, ApiError> {
         self.backend.resolve(kind, id).ok_or_else(|| {
             io::Error::new(
@@ -171,6 +190,7 @@ impl StoreQueries {
         Ok(effective_application_id(application, protocol))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn traffic(
         &self,
         inner: &QueryContext<'_>,
@@ -179,6 +199,7 @@ impl StoreQueries {
         page: Page,
         scope: Option<i64>,
         direction: Option<i64>,
+        include_points: bool,
     ) -> Response {
         let (from, to) = window;
         let result = (|| {
@@ -190,22 +211,32 @@ impl StoreQueries {
                 ..RollupProjection::default()
             };
             let requested = to_i64((to - from).div_ceil(180).max(60_000).div_ceil(60_000) * 60_000);
-            let chart = self.rollup(
-                window,
-                Dimension::Total,
-                RollupProjection {
-                    chart_bucket_ms: Some(requested),
-                    ..filter
-                },
-            )?;
-            let mut points = chart.rows;
-            points.sort_unstable_by_key(|row| row.chart_start_ms);
-            let precision = precision(&chart.pruning, window);
-            let bucket_ms = chart_bucket_ms(requested, &chart.pruning.tiers);
-            let breakdown = if group_by == "none" {
-                vec![total_breakdown(&points, &chart.pruning)?]
+            let (points, chart_pruning) = if include_points {
+                let chart = self.rollup(
+                    window,
+                    Dimension::Total,
+                    RollupProjection {
+                        chart_bucket_ms: Some(requested),
+                        ..filter
+                    },
+                )?;
+                let mut rows = chart.rows;
+                rows.sort_unstable_by_key(|row| row.chart_start_ms);
+                (rows, Some(chart.pruning))
+            } else {
+                (Vec::new(), None)
+            };
+            let (breakdown, breakdown_pruning) = if group_by == "none" {
+                if let Some(pruning) = chart_pruning.as_ref() {
+                    (vec![total_breakdown(&points, pruning)?], None)
+                } else {
+                    let rollup = self.rollup(window, Dimension::Total, filter)?;
+                    let breakdown = vec![total_breakdown(&rollup.rows, &rollup.pruning)?];
+                    (breakdown, Some(rollup.pruning))
+                }
             } else if group_by == "application" {
-                self.application_breakdown(inner, window, filter, page)?
+                let (items, pruning) = self.application_breakdown(inner, window, filter, page)?;
+                (items, Some(pruning))
             } else {
                 let dimension = match group_by {
                     "client" => Dimension::Device,
@@ -221,8 +252,13 @@ impl StoreQueries {
                         groups.push((bytes(&row.traffic), id, item));
                     }
                 }
-                page_items(groups, page).0
+                (page_items(groups, page).0, Some(rollup.pruning))
             };
+            let pruning = chart_pruning
+                .or(breakdown_pruning)
+                .expect("traffic query always executes at least one rollup");
+            let precision = precision(&pruning, window);
+            let bucket_ms = chart_bucket_ms(requested, &pruning.tiers);
             let points: Vec<_> = points
                 .into_iter()
                 .map(|row| {
@@ -250,7 +286,7 @@ impl StoreQueries {
         window: Option<(i64, i64)>,
         filter: RollupProjection,
         page: Page,
-    ) -> Result<Vec<Value>, ApiError> {
+    ) -> Result<(Vec<Value>, QueryPruning), ApiError> {
         let rollup = self.rollup(window, Dimension::ApplicationProtocol, filter)?;
         let mut applications: HashMap<_, RollupRow> = HashMap::new();
         for row in rollup.rows {
@@ -266,9 +302,18 @@ impl StoreQueries {
                 }
             }
         }
-        let groups = applications
+        let mut groups: Vec<(u128, String, RollupRow)> = applications
             .into_iter()
-            .map(|(id, row)| {
+            .map(|(id, row)| (bytes(&row.traffic), id.into_owned(), row))
+            .collect();
+        groups.sort_unstable_by(|left, right| {
+            right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1))
+        });
+        let items = groups
+            .into_iter()
+            .skip(page.offset as usize)
+            .take(page.limit as usize)
+            .map(|(_, id, row)| {
                 let metadata = inner.classifier.application_metadata(&id);
                 let mut item = metrics(&row.traffic);
                 item["id"] = json!(id);
@@ -276,10 +321,10 @@ impl StoreQueries {
                 item["icon"] = icon_json(metadata);
                 item["mac"] = Value::Null;
                 item["last_seen"] = json!(last_minute(row.last_bucket_ms, &rollup.pruning));
-                (bytes(&row.traffic), id.into_owned(), item)
+                item
             })
             .collect();
-        Ok(page_items(groups, page).0)
+        Ok((items, rollup.pruning))
     }
 
     fn breakdown_row(
@@ -334,15 +379,18 @@ impl StoreQueries {
             let time_window = window.map(|(from_ms, to_ms)| TimeWindow { from_ms, to_ms });
             let device_timestamps = self.backend.device_last_traffic_seen(time_window)?;
             let mut sqlite_devices = HashMap::new();
-            if !result.rows.is_empty() || !device_timestamps.is_empty() {
+            let mut all_device_ids = Vec::new();
+            {
                 let mut statement =
                     connection.prepare_cached("SELECT gateway_id, mac, id FROM devices")?;
                 let mut devices = statement.query([])?;
                 while let Some(device) = devices.next()? {
                     let gateway: String = device.get(0)?;
                     let mac: Vec<u8> = device.get(1)?;
+                    let sqlite_id: i64 = device.get(2)?;
+                    all_device_ids.push(sqlite_id);
                     if let Some(id) = self.backend.device_id(&gateway, &mac) {
-                        sqlite_devices.insert(id, device.get::<_, i64>(2)?);
+                        sqlite_devices.insert(id, sqlite_id);
                     }
                 }
             }
@@ -358,18 +406,25 @@ impl StoreQueries {
                     )
                 })
             };
-            let mut rows = Vec::new();
+            let mut traffic_by_device: HashMap<i64, (i64, i64, i64)> =
+                HashMap::with_capacity(result.rows.len());
             for row in result.rows {
                 let FactKey::Device(id) = row.traffic.key else {
                     unreachable!("client rollup returns device keys");
                 };
                 if id != DeviceId::UNIDENTIFIED {
-                    rows.push((
-                        lookup(id)?,
-                        signed(row.traffic.upload_bytes)?,
-                        signed(row.traffic.download_bytes)?,
-                        signed(row.traffic.flow_count)?,
-                    ));
+                    let sqlite_id = lookup(id)?;
+                    let up = signed(row.traffic.upload_bytes)?;
+                    let down = signed(row.traffic.download_bytes)?;
+                    let flows = signed(row.traffic.flow_count)?;
+                    traffic_by_device
+                        .entry(sqlite_id)
+                        .and_modify(|totals| {
+                            totals.0 = totals.0.saturating_add(up);
+                            totals.1 = totals.1.saturating_add(down);
+                            totals.2 = totals.2.saturating_add(flows);
+                        })
+                        .or_insert((up, down, flows));
                 }
             }
             let mut last_traffic_seen = HashMap::new();
@@ -379,8 +434,29 @@ impl StoreQueries {
                     .and_modify(|current: &mut i64| *current = (*current).max(ts))
                     .or_insert(ts);
             }
-            let rows = json!(rows).to_string();
-            let (items, total) = query_clients(connection, page, &rows, &last_traffic_seen)?;
+            let total = all_device_ids.len() as u64;
+            all_device_ids.sort_unstable_by(|left, right| {
+                let left_bytes = traffic_by_device
+                    .get(left)
+                    .map_or(0_i128, |&(up, down, _)| i128::from(up) + i128::from(down));
+                let right_bytes = traffic_by_device
+                    .get(right)
+                    .map_or(0_i128, |&(up, down, _)| i128::from(up) + i128::from(down));
+                right_bytes.cmp(&left_bytes).then_with(|| left.cmp(right))
+            });
+            let page_rows: Vec<(i64, i64, i64, i64)> = all_device_ids
+                .into_iter()
+                .skip(page.offset as usize)
+                .take(page.limit as usize)
+                .map(|sqlite_id| {
+                    let (up, down, flows) = traffic_by_device
+                        .get(&sqlite_id)
+                        .copied()
+                        .unwrap_or((0, 0, 0));
+                    (sqlite_id, up, down, flows)
+                })
+                .collect();
+            let items = query_clients_page(connection, &page_rows, &last_traffic_seen)?;
             Ok(paged(items, page, total, &result.pruning, window))
         })())
     }
@@ -528,8 +604,12 @@ impl StoreQueries {
         respond((|| {
             let result =
                 self.rollup_page(None, Dimension::Domain, RollupProjection::default(), page)?;
-            let items = result
-                .rows
+            let RollupPage {
+                rows,
+                total,
+                pruning,
+            } = result;
+            let items = rows
                 .into_iter()
                 .map(|row| {
                     let FactKey::Domain(id) = row.traffic.key else {
@@ -540,13 +620,22 @@ impl StoreQueries {
                     } else {
                         self.resolve(DictionaryKind::Domain, id.0)?
                     };
+                    // Legacy rows may still hold an address in the Domain
+                    // dictionary. Hide it from the UI list without rewriting
+                    // or deleting the stored fact.
+                    if is_ip_literal_domain(domain) {
+                        return Ok(None);
+                    }
                     let mut item = metrics(&row.traffic);
                     item["domain"] = json!(domain);
-                    item["last_seen"] = json!(last_minute(row.last_bucket_ms, &result.pruning));
-                    Ok(item)
+                    item["last_seen"] = json!(last_minute(row.last_bucket_ms, &pruning));
+                    Ok(Some(item))
                 })
-                .collect::<Result<Vec<_>, ApiError>>()?;
-            Ok(paged(items, page, result.total, &result.pruning, None))
+                .collect::<Result<Vec<_>, ApiError>>()?
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+            Ok(paged(items, page, total, &pruning, None))
         })())
     }
 
@@ -647,6 +736,7 @@ impl StoreQueries {
                 .collect::<Result<Vec<_>, ApiError>>()?;
             let ips: Vec<_> = page_rows.iter().map(|(ip, _)| *ip).collect();
             let metadata_by_ip = self.backend.destination_metadata(&ips)?;
+            let mut geo_by_ip = self.lookup_geo_many(inner.geo_provider.as_ref(), ips, lang);
             let items = page_rows
                 .into_iter()
                 .map(|(ip, row)| {
@@ -661,8 +751,8 @@ impl StoreQueries {
                         meta.domain,
                         signed(meta.client_count)?,
                         meta.application,
+                        geo_by_ip.remove(&ip).unwrap_or_default(),
                         inner,
-                        lang,
                     );
                     item["last_seen"] = json!(last_minute(row.last_bucket_ms, &result.pruning));
                     Ok(item)
@@ -681,16 +771,16 @@ impl StoreQueries {
         respond((|| {
             let result = self.internet_destinations(window)?;
             let mut accumulator = geo_accumulator::GeoAccumulator::new();
+            let mut geo_cache = self.geo_cache.borrow_mut();
             for row in result.rows {
                 let address = self.remote_address(row.traffic.key)?;
-                let traffic = row.traffic;
-                accumulate_geo_value(
-                    inner,
-                    &mut accumulator,
-                    address,
-                    traffic.upload_bytes.saturating_add(traffic.download_bytes),
-                    lang,
-                )?;
+                let total_bytes = row
+                    .traffic
+                    .upload_bytes
+                    .saturating_add(row.traffic.download_bytes);
+                let record = crate::decode_ip(&address)
+                    .and_then(|ip| geo_cache.lookup(inner.geo_provider.as_ref(), ip, lang));
+                accumulate_geo_record(&mut accumulator, record, total_bytes)?;
             }
             Ok(success(
                 accumulator.finish()?,
@@ -838,7 +928,7 @@ fn paged(
 }
 
 #[derive(Debug)]
-pub(super) enum ApiError {
+pub(crate) enum ApiError {
     Query(QueryError),
     Metadata(rusqlite::Error),
 }
@@ -911,6 +1001,20 @@ pub(crate) fn with_retry_after(mut response: Response) -> Response {
 
 #[cfg(test)]
 mod tests;
+
+pub(super) fn respond_query_error(error: QueryError) -> Response {
+    respond(Err(error.into()))
+}
+
+pub(super) fn serve_or_error<T>(
+    queries: &Mutex<StoreQueries>,
+    endpoint: impl FnOnce(&StoreQueries) -> Result<T, Response>,
+) -> Result<T, Response> {
+    match lock_for_query(queries) {
+        Ok(queries) => endpoint(&queries),
+        Err(error) => Err(respond(Err(error.into()))),
+    }
+}
 
 pub(super) fn serve(
     queries: &Mutex<StoreQueries>,

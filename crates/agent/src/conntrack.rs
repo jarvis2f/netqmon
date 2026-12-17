@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
@@ -83,7 +84,8 @@ pub struct ConntrackStatsSnapshot {
 
 #[derive(Clone, Debug, Default)]
 pub struct ConntrackContext {
-    observed: HashMap<FlowTuple, ConntrackEntry>,
+    entries: Vec<ConntrackEntry>,
+    observed: HashMap<FlowTuple, u32>,
 }
 
 /// Exact accepted TCP connections owned by local proxy listeners.
@@ -187,8 +189,29 @@ pub(crate) type SharedConntrack = Arc<RwLock<Arc<ConntrackContext>>>;
 impl ConntrackContext {
     pub fn discover() -> Self {
         for path in ["/proc/net/nf_conntrack", "/proc/net/ip_conntrack"] {
-            if let Ok(contents) = fs::read_to_string(path) {
-                return Self::parse(&contents);
+            if let Ok(file) = File::open(path) {
+                let mut reader = BufReader::with_capacity(64 * 1024, file);
+                let mut context = Self::default();
+                let mut line = String::with_capacity(256);
+                let mut read_ok = true;
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if let Some(entry) = parse_entry(&line) {
+                                context.insert(entry);
+                            }
+                        }
+                        Err(_) => {
+                            read_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if read_ok {
+                    return context;
+                }
             }
         }
         Self::default()
@@ -205,14 +228,25 @@ impl ConntrackContext {
     }
 
     fn insert(&mut self, entry: ConntrackEntry) {
-        self.observed.insert(entry.original, entry);
-        self.observed.insert(entry.reply, entry);
-        self.observed.insert(reverse(entry.reply), entry);
-        self.observed.insert(reverse(entry.original), entry);
+        let Ok(index) = u32::try_from(self.entries.len()) else {
+            return;
+        };
+        self.entries.push(entry);
+        self.observed.insert(entry.original, index);
+        self.observed.insert(entry.reply, index);
+        self.observed.insert(reverse(entry.reply), index);
+        self.observed.insert(reverse(entry.original), index);
     }
 
     pub fn resolve(&self, key: &FlowKey) -> Option<ConntrackEntry> {
-        FlowTuple::from_key(key).and_then(|tuple| self.observed.get(&tuple).copied())
+        let tuple = FlowTuple::from_key(key)?;
+        self.resolve_tuple(&tuple)
+    }
+
+    fn resolve_tuple(&self, tuple: &FlowTuple) -> Option<ConntrackEntry> {
+        self.observed
+            .get(tuple)
+            .and_then(|&index| self.entries.get(index as usize).copied())
     }
 
     pub fn len(&self) -> usize {
@@ -243,49 +277,68 @@ fn reverse(tuple: FlowTuple) -> FlowTuple {
     }
 }
 
+#[derive(Default)]
+struct RawTuple<'a> {
+    src: Option<&'a str>,
+    dst: Option<&'a str>,
+    sport: Option<&'a str>,
+    dport: Option<&'a str>,
+}
+
+impl RawTuple<'_> {
+    fn into_flow_tuple(self, protocol: u8) -> Option<FlowTuple> {
+        Some(FlowTuple {
+            protocol,
+            source: self.src?.parse().ok()?,
+            destination: self.dst?.parse().ok()?,
+            source_port: self.sport.and_then(|value| value.parse().ok()).unwrap_or(0),
+            destination_port: self.dport.and_then(|value| value.parse().ok()).unwrap_or(0),
+        })
+    }
+}
+
 fn parse_entry(line: &str) -> Option<ConntrackEntry> {
-    let fields = line.split_whitespace().collect::<Vec<_>>();
-    let protocol = fields.iter().find_map(|field| match *field {
-        "tcp" => Some(6),
-        "udp" => Some(17),
-        "icmp" => Some(1),
-        "icmpv6" => Some(58),
-        _ => None,
-    })?;
-    let mut tuples = Vec::new();
-    let mut current = HashMap::new();
-    for field in fields {
+    let mut protocol = None;
+    let mut tuple_idx = 0usize;
+    let mut tuples = [RawTuple::default(), RawTuple::default()];
+    for field in line.split_whitespace() {
+        if protocol.is_none() {
+            protocol = match field {
+                "tcp" => Some(6),
+                "udp" => Some(17),
+                "icmp" => Some(1),
+                "icmpv6" => Some(58),
+                _ => None,
+            };
+            if protocol.is_some() {
+                continue;
+            }
+        }
         let Some((name, value)) = field.split_once('=') else {
             continue;
         };
-        if name == "src" && current.contains_key("src") {
-            tuples.push(std::mem::take(&mut current));
+        if name == "src" && tuples[tuple_idx].src.is_some() {
+            tuple_idx += 1;
+            if tuple_idx >= 2 {
+                break;
+            }
         }
-        if matches!(name, "src" | "dst" | "sport" | "dport") {
-            current.insert(name, value);
+        let current = &mut tuples[tuple_idx];
+        match name {
+            "src" => current.src = Some(value),
+            "dst" => current.dst = Some(value),
+            "sport" => current.sport = Some(value),
+            "dport" => current.dport = Some(value),
+            _ => {}
         }
     }
-    tuples.push(current);
-    if tuples.len() < 2 {
+    let protocol = protocol?;
+    if tuple_idx == 0 {
         return None;
     }
-    let tuple = |fields: &HashMap<&str, &str>| -> Option<FlowTuple> {
-        Some(FlowTuple {
-            protocol,
-            source: fields.get("src")?.parse().ok()?,
-            destination: fields.get("dst")?.parse().ok()?,
-            source_port: fields
-                .get("sport")
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(0),
-            destination_port: fields
-                .get("dport")
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(0),
-        })
-    };
-    let original = tuple(&tuples[0])?;
-    let reply = tuple(&tuples[1])?;
+    let [raw_orig, raw_reply] = tuples;
+    let original = raw_orig.into_flow_tuple(protocol)?;
+    let reply = raw_reply.into_flow_tuple(protocol)?;
     Some(ConntrackEntry {
         original,
         reply,
@@ -326,8 +379,7 @@ mod tests {
             "ipv4 2 tcp 6 431999 ESTABLISHED src=192.168.2.100 dst=1.1.1.1 sport=50000 dport=443 src=1.1.1.1 dst=192.168.2.8 sport=443 dport=50000 [ASSURED]",
         );
         let entry = context
-            .observed
-            .get(&FlowTuple {
+            .resolve_tuple(&FlowTuple {
                 protocol: 6,
                 source: "192.168.2.8".parse().unwrap(),
                 source_port: 50000,

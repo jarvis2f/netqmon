@@ -11,6 +11,7 @@ use netqmon_storage::query::{
 };
 use netqmon_storage::{
     DeviceEvidenceUpdate, DeviceIdentityUpdate, FlowAttribution, RetentionPolicy, Storage,
+    StorageBackend,
 };
 use sha2::{Digest, Sha256};
 
@@ -19,6 +20,9 @@ use crate::{CollectorState, unix_time_ms};
 
 pub(crate) const DEMO_GATEWAY_ID: &str = "demo-gateway";
 pub(crate) const DEMO_GATEWAY_NAME: &str = "OpenWrt Demo Gateway";
+/// Documentation-range WAN address for the synthetic gateway. `DemoGeoProvider`
+/// resolves it to the same Sydney location the demo map has always used.
+pub(crate) const DEMO_GATEWAY_PUBLIC_ADDRESS: &str = "203.0.113.42";
 pub(crate) const DEMO_BOOT_ID: &str = "demo-boot-v120";
 pub(crate) const DEMO_AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const DEMO_KERNEL_VERSION: &str = "6.6.73";
@@ -1317,6 +1321,9 @@ pub(crate) fn seed_demo_storage(
             ],
         )
         .map_err(|error| format!("update demo gateway metadata: {error}"))?;
+    sqlite
+        .record_gateway_public_address(DEMO_GATEWAY_ID, DEMO_GATEWAY_PUBLIC_ADDRESS, aligned_now)
+        .map_err(|error| format!("record demo gateway public address: {error}"))?;
 
     // 2. Build compact multi-resolution batches spanning the full 7 days:
     //    - Days -7..-2 (5 days): 2-hour samples, 1 batch per day (5 batches)
@@ -1452,6 +1459,15 @@ pub(crate) fn seed_demo_storage(
             .execute(&sql, [])
             .map_err(|error| format!("clear demo {table}: {error}"))?;
     }
+
+    // 5. Declare the synthesized 7-day history as confirmed session detail.
+    //    Demo traffic never goes through live eviction, so without the durable
+    //    marker every window before the first maintenance tick would report
+    //    unconfirmed completeness in the storage status and flow coverage.
+    traffic
+        .backend
+        .confirm_session_detail_from(i64::try_from(start_ms).unwrap_or(i64::MAX), aligned_now)
+        .map_err(|error| format!("confirm demo session detail history: {error}"))?;
 
     traffic
         .backend
@@ -1670,6 +1686,14 @@ pub(crate) fn spawn_demo_dual_ingestion_task(
                     run_retention,
                     DemoEdition::Community,
                 );
+                for (edition, state) in [
+                    (DemoEdition::Pro, &pro_clone),
+                    (DemoEdition::Community, &comm_clone),
+                ] {
+                    if let Err(error) = crate::demo::behaviors::refresh(state) {
+                        tracing::warn!(%error, edition = edition.as_str(), "demo behavior refresh failed");
+                    }
+                }
                 pro_res.and(comm_res)
             })
             .await

@@ -12,6 +12,10 @@
       "refresh": "刷新",
       "copy": "复制",
       "copied": "已复制",
+      "copyValue": "复制 {value}",
+      "copyFailed": "复制失败，请选中文本后手动复制。",
+      "valueActions": "{value} 的操作",
+      "lookUpValue": "在 {service} 查询 {value}（在新标签页打开）",
       "filter": "筛选",
       "clearAll": "清除全部",
       "viewAll": "查看全部",
@@ -183,6 +187,7 @@
       "routed_lan": "路由 LAN 网络",
       "tunnel": "隧道网络",
       "wan": "WAN 网络",
+      "ignore": "已忽略",
       "unknown": "未知",
       "unresolved": "未识别"
     },
@@ -271,7 +276,8 @@
       "updateAvailable": "有新版本",
       "updateAction": "更新",
       "upToDate": "已是最新",
-      "viewRelease": "查看 {name} v{version} 发布说明"
+      "viewRelease": "查看 {name} v{version} 发布说明",
+      "storageWarning": "会话存储降级"
     }
   },
   "auth": {
@@ -348,7 +354,23 @@
     "captureNoTelemetry": "尚未报告抓包健康遥测数据",
     "offlineThreshold": "在离线阈值时间内未收到网关遥测",
     "decodeError": "实时快照数据无法解析",
-    "loadError": "无法加载概览数据"
+    "loadError": "无法加载概览数据",
+    "behaviors": {
+      "title": "流量行为观测（10 分钟 Internet）",
+      "badge": "中性观测",
+      "viewInInsights": "在洞察中查看",
+      "activeCount": "{count} 项活跃",
+      "moreCount": "另有 {count} 项",
+      "moreTruncated": "另有 {count}+ 项",
+      "truncatedBadge": "仅展示前段条目",
+      "remoteIps": "{count} 个远端 IP",
+      "activeMinutes": "活跃 {active}/{total} 分钟",
+      "uploadMetric": "上传 {bytes}",
+      "downloadMetric": "下载 {bytes}",
+      "coverageNotice": "当前窗口覆盖状态为“{completeness}”，观测结果可能不完整。",
+      "footerNote": "仅展示最近 10 分钟 Internet 流量模式的中性观测，不作为告警或应用识别标签；各条目字节可能重叠，不计入总流量或覆盖率。",
+      "openClientAria": "查看 {client} 的 {behavior} 行为详情"
+    }
   },
   "traffic": {
     "title": "流量",
@@ -660,6 +682,11 @@
       "waitingTraffic": "等待客户端流量",
       "clientOffline": "客户端离线",
       "knownAddresses": "已知网络地址",
+      "tabErrorTitle": "该分区加载失败",
+      "truncated": {
+        "title": "结果可能不完整",
+        "description": "采集器在查询预算用尽时停止统计，部分条目可能缺失。可缩小统计范围以查看更多内容。"
+      },
       "evidence": {
         "source": "来源",
         "field": "字段",
@@ -673,7 +700,9 @@
         "applications": "应用",
         "domains": "域名",
         "destinations": "目标",
-        "flows": "连接流"
+        "flows": "连接流",
+        "ports": "端口",
+        "behaviors": "行为"
       },
       "empty": {
         "noApps": "无应用",
@@ -683,7 +712,181 @@
         "noDestinations": "无目标",
         "noDestinationsDesc": "未记录到此客户端访问的远端端点。",
         "noFlows": "无连接流",
-        "noFlowsDesc": "没有与此客户端关联的持久化连接流。"
+        "noFlowsDesc": "没有与此客户端关联的持久化连接流。",
+        "noPorts": "无目标端口",
+        "noPortsDesc": "所选窗口内没有此客户端的目标端口。"
+      },
+      "coverage": {
+        "title": "会话覆盖范围",
+        "retention": "会话明细覆盖 {effectiveFrom} – {effectiveTo}，而不是请求的 {requestedFrom} – {requestedTo}。",
+        "unconfirmed": "持久化标记缺失或不可读，无法确认明细完整性。",
+        "detailLoss": "有 {rows} 行（{bytes}）会话明细被丢弃；该窗口的统计可能偏低。",
+        "partial": "会话扫描在查询预算用尽时停止，当前统计为下限。",
+        "pageTruncated": "仅显示第一页分组，其余字节计入“其他”。",
+        "historyUnconfirmed": "{from} 之前的明细完整性无法确认。",
+        "rollupTitle": "窗口流量覆盖范围",
+        "rollupIncomplete": "汇总保留期未覆盖整个请求窗口。",
+        "rollupPrecision": "统计使用 {tier} 汇总桶（{bucket}），更窄的窗口可能更精确。"
+      },
+      "unattributed": {
+        "title": "未归属",
+        "unknown": "未知",
+        "other": "其他",
+        "total": "合计",
+        "partial": "扫描不完整",
+        "page": "分页截断"
+      },
+      "ports": {
+        "port": "端口",
+        "firstSeen": "首次出现",
+        "lastSeen": "最近出现"
+      },
+      "basis": {
+        "rollup_window": "汇总窗口",
+        "session_lifetime": "会话生命周期"
+      },
+      "behaviors": {
+        "title": "最近完成的 10 分钟 Internet 行为分析",
+        "subtitle": "基于最近已完成 10 分钟窗口内已入账 Internet 流量的中性行为模式观测。",
+        "computedAt": "更新于 {time}",
+        "scopeNotice": {
+          "title": "行为分析当前仅覆盖 Internet 范围",
+          "description": "当前顶部所选的“{selectedScope}”范围不适用于行为分析，本页继续展示最近完成的 10 分钟 Internet 行为分析，不会按其他范围重新查询。"
+        },
+        "availability": {
+          "disabledTitle": "行为分析未启用",
+          "disabledDesc": "采集器配置中当前关闭了后台 10 分钟行为评估功能。",
+          "unsupportedTitle": "当前存储后端不支持行为分析",
+          "unsupportedDesc": "当前存储后端配置暂不支持基于分钟贡献账本的行为分析。",
+          "notReadyTitle": "正在等待启动后攒满 10 分钟完整 Internet 观测",
+          "notReadyDesc": "采集器启动后需先累计满一个完整的 10 分钟 Internet 窗口，之后才会输出行为评估结果。"
+        },
+        "empty": {
+          "completeTitle": "最近完成的 10 分钟 Internet 窗口内未观测到持续传输或多节点行为",
+          "completeDesc": "该窗口已完成完整评估，未命中多节点上传、持续上传或持续下载模式。",
+          "incompleteTitle": "最近 10 分钟 Internet 窗口的行为评估不完整",
+          "incompleteDesc": "由于当前窗口覆盖状态为部分、过期或不可用，空列表不能代表不存在相关行为。"
+        },
+        "truncated": {
+          "title": "行为条目已截断",
+          "description": "该客户端的行为条目数已达到单客户端返回上限，可能还有更多被观测分组未展示。"
+        },
+        "completeness": {
+          "complete": "完整",
+          "partial": "部分",
+          "stale": "已过期",
+          "unavailable": "不可用"
+        },
+        "coverage": {
+          "heading": {
+            "complete": "窗口覆盖状态",
+            "partial": "窗口覆盖不完整",
+            "stale": "行为评估已过期",
+            "unavailable": "窗口覆盖不可用"
+          },
+          "scanPartial": "后台评估触及扫描或候选预算上限，观测结果可能不完整。"
+        },
+        "reasons": {
+          "invalid_window": "窗口边界无效",
+          "unaligned_window": "窗口未对齐整分钟",
+          "parse_session_id_failed": "会话标识解析失败",
+          "missing_dictionary_entry": "字典引用缺失",
+          "dropped_contributions": "存在被丢弃的贡献行",
+          "detail_loss_overlap": "明细缺失与窗口重叠",
+          "retention_clipped": "受数据保留边界截断",
+          "history_unconfirmed": "历史完整性尚未确认",
+          "scan_partial": "部分扫描",
+          "budget_rows_exceeded": "达到行读取预算上限",
+          "budget_memory_exceeded": "达到内存预算上限",
+          "budget_time_exceeded": "达到耗时预算上限",
+          "budget_candidates_exceeded": "达到候选轮转上限",
+          "budget_groups_exceeded": "达到分组追踪上限",
+          "budget_peers_exceeded": "达到对端追踪上限",
+          "counter_overflow": "触发计数器溢出保护",
+          "snapshot_inconsistent": "快照一致性校验失败",
+          "unsupported_backend": "不支持当前存储后端",
+          "not_ready": "正在累计 10 分钟窗口",
+          "cancelled": "评估已取消"
+        },
+        "rules": {
+          "multi_peer_upload": {
+            "name": "多节点上传",
+            "summary": "观测到单一客户端端口在窗口内向大量不同远端 IP 持续上传流量。"
+          },
+          "sustained_upload": {
+            "name": "持续上传",
+            "summary": "观测到设备在 10 分钟窗口的多数分钟内持续产生较高 Internet 上传流量。"
+          },
+          "sustained_download": {
+            "name": "持续下载",
+            "summary": "观测到设备在 10 分钟窗口的多数分钟内持续产生较高 Internet 下载流量。"
+          },
+          "sustained_bidirectional": {
+            "name": "持续双向大流量",
+            "summary": "观测到设备在 10 分钟窗口的多数分钟内同时持续产生较高的 Internet 上传与下载流量。"
+          },
+          "device_multi_peer_upload": {
+            "name": "跨端口多节点上传",
+            "summary": "观测到设备在窗口内跨多个本地端口向大量不同远端 IP 持续分散上传流量。"
+          }
+        },
+        "states": {
+          "active": "活跃",
+          "observing": "观察中",
+          "resolved": "已结束",
+          "stale": "已过期"
+        },
+        "group": {
+          "device": "设备级",
+          "port": "客户端端口"
+        },
+        "lifecycle": {
+          "consecutiveHits": "连续命中 {count} 次",
+          "consecutiveMisses": "连续未命中 {count} 次",
+          "activeSince": "自 {time} 起活跃"
+        },
+        "metrics": {
+          "upload": "上传",
+          "download": "下载",
+          "shareOfTraffic": "占窗口流量 {share}",
+          "distinctRemoteIps": "不同远端 IP",
+          "distinctRemotePorts": "{count} 个远端端口",
+          "directedSessions": "有向会话数",
+          "bidirectionalPeers": "{count} 个双向对端",
+          "activeUploadMinutes": "活跃上传分钟",
+          "minutesRatio": "{active} / {total} 分钟",
+          "activeDownloadMinutesShort": "活跃下载：{active} / {total} 分钟",
+          "top10PeerUploadShare": "Top-10 对端上传占比",
+          "unknownBytesShare": "未归属流量占比",
+          "bidirectionalShare": "双向对端占比"
+        },
+        "evidenceUnavailable": "最近一次评估窗口未记录特征明细快照。",
+        "lastHitEvidenceNotice": "当前展示最近一次命中窗口（{window}）的特征明细；最新评估窗口未触发该规则。",
+        "drilldownLabel": "窗口内相关流量",
+        "drilldownHint": "打开该客户端在同一 10 分钟窗口内的 Internet 连接流（并非精确客户端端口子集）。",
+        "history": {
+          "title": "行为历史记录",
+          "subtitle": "已落库保存的确认行为事件（最长保留 {days} 天）。",
+          "windows": {
+            "24h": "24小时",
+            "7d": "7天",
+            "30d": "30天"
+          },
+          "empty": "所选时间范围内暂无已确认的行为历史记录。",
+          "truncated": "仅展示最近 {count} 条记录。",
+          "peakHits": "峰值连续命中 {count} 轮",
+          "peakWindowLabel": "峰值 10 分钟窗口",
+          "ongoing": "持续中",
+          "drilldownPeak": "查看峰值流量",
+          "loadError": "无法加载行为历史记录。"
+        },
+        "methodology": {
+          "title": "观测口径与解释说明",
+          "notClassification": "行为观测仅描述流量通信模式，不代表应用、PCDN 或恶意软件识别结论。",
+          "overlappingTraffic": "不同行为卡片覆盖的流量可能存在重叠，请勿将不同卡片的字节数直接加总。",
+          "directedSessions": "会话数为有向会话计数（单条双向连接最多计为 2 个有向会话）。",
+          "notCompleteMap": "观测到的远端对端仅反映已入账流量，不构成完整网络地图。"
+        }
       }
     }
   },
@@ -710,7 +913,21 @@
     "map": "地图",
     "mapTitle": "网络流量去向分布",
     "mapSubtitle": "从网关到全球外部目的地的流量流向",
+    "mapSummary": "{hubs} 个汇聚区域 · {destinations} 个目标",
+    "mapGatewayLegend": "网关",
+    "mapControls": "地图控制",
+    "mapZoomIn": "放大地图",
+    "mapZoomOut": "缩小地图",
+    "mapFitView": "自适应视图",
+    "mapPauseMotion": "暂停流向动画",
+    "mapResumeMotion": "恢复流向动画",
+    "mapClearFilter": "清除国家筛选",
+    "mapCloseInspector": "关闭区域详情",
+    "mapHubMeta": "{destinations} 个目标 · {flows} 条连接流",
+    "mapZoomHub": "放大拆分该区域",
+    "mapClickClusterHint": "点击查看全部 {count} 个目标",
     "sourceGateway": "源节点：{name}",
+    "sourceGatewayUnknown": "源节点：{name}（位置未知）",
     "download": "下载",
     "upload": "上传",
     "total": "总计",
@@ -854,7 +1071,8 @@
       "traffic": "流量与突发",
       "security": "安全与隧道",
       "quality": "质量与分类",
-      "system": "系统与抓包"
+      "system": "系统与抓包",
+      "behaviors": "流量行为观测"
     },
     "matchesCount": "{count} 条匹配",
     "noMatching": "无匹配洞察",
@@ -872,6 +1090,33 @@
     "evidence": "观测证据",
     "encryptedDnsDisclaimer": "此结果来自传输层/服务商规则推断。netqmon 不会解密加密 DNS 内容，也不会从此观测中断言具体域名。",
     "inspectAria": "查看 {title} 的证据详情",
+    "behaviors": {
+      "title": "流量行为观测（10 分钟 Internet）",
+      "subtitle": "来自最近完成的 10 分钟 Internet 窗口的有界摘要。仅为中性流量模式观测，不触发告警，也不推断应用身份。",
+      "neutralBadge": "中性观测",
+      "activeCount": "{count} 项活跃",
+      "truncatedBadge": "已截断，仅展示前 {shown} 项",
+      "openClient": "查看客户端行为",
+      "openClientAria": "打开 {client} 的 {behavior} 行为标签页",
+      "remoteIps": "{count} 个远端 IP",
+      "activeMinutes": "活跃 {active}/{total} 分钟",
+      "uploadMetric": "上传 {bytes}",
+      "downloadMetric": "下载 {bytes}",
+      "alsoInMultiPeerBadge": "同时在 10 分钟多节点上传行为中观测到",
+      "coexistenceHeading": "已与目标扇出异常关联分组",
+      "coexistenceDescription": "以下多节点上传行为所属客户端同时出现在洞察列表的“目标扇出异常”中，此处合并关联展示以避免重复的扇出提示。",
+      "inspectFanoutInsight": "查看扇出洞察详情",
+      "scopeDistinctionTitle": "口径区分",
+      "scopeDistinctionNote": "目标扇出异常（destination.fanout_spike）观测洞察窗口内客户端联系的不同远端 IP 数量（>= 50/100 个）；多节点上传（multi_peer_upload）观测最近 10 分钟 Internet 单客户端端口的上传分布特征（>= 500 个远端 IP、>= 64 MiB 上传、上传占比 >= 70%、Top-10 对端占比 <= 50%）。两者均为中性流量观测，不构成告警或应用识别标签。",
+      "sidePanelCoexistenceTitle": "关联的 10 分钟多节点上传观测",
+      "sidePanelCoexistenceDesc": "该客户端同时命中了 10 分钟 Internet 多节点上传行为（{summary}）。",
+      "historyTitle": "近期行为历史",
+      "historyRetention": "保留 {days} 天",
+      "historyEmpty": "所选时间范围内暂无持久化行为记录。",
+      "historyOngoing": "持续中",
+      "historyPeakHits": "峰值命中 {count} 轮",
+      "footerNote": "行为观测摘要不改变洞察条数、总流量统计或识别覆盖率，也不推断具体应用、用途或恶意属性。"
+    },
     "categories": {
       "device": "设备",
       "traffic": "流量",
@@ -1070,9 +1315,32 @@
   "settings": {
     "title": "设置",
     "subtitle": "管理网关偏好、遥测存储保留、分类规则、Geo 数据库与系统诊断",
+    "groups": {
+      "configuration": "配置管理",
+      "system": "系统与诊断"
+    },
+    "summary": {
+      "license": "授权版本",
+      "storage": "数据存储",
+      "recognition": "识别与地理库",
+      "gateway": "网关与数据面",
+      "community": "社区版",
+      "pro": "专业版",
+      "geoOn": "Geo 已启用",
+      "geoOff": "Geo 未启用",
+      "warningsCount": "{count} 项告警",
+      "healthy": "正常",
+      "database": "数据库"
+    },
+    "sections": {
+      "storageDescription": "配置历史遥测数据保留周期，并管理 Collector 的远程图标缓存。",
+      "recognitionDescription": "管理流量分类规则、GeoIP 与 ASN 地理库，以及匿名未识别项上报。"
+    },
     "tabs": {
       "general": "偏好设置",
       "license": "许可证",
+      "storage": "存储与缓存",
+      "recognition": "识别与地理库",
       "iconCache": "图标缓存",
       "retention": "存储与保留",
       "classification": "分类规则",
@@ -1093,7 +1361,9 @@
       "account": "当前账户",
       "accountDescription": "当前控制台会话登录身份。",
       "role": "系统权限",
-      "adminRole": "系统管理员 (Admin)"
+      "adminRole": "系统管理员 (Admin)",
+      "sessionStatus": "会话状态",
+      "authenticated": "已认证"
     },
     "license": {
       "title": "许可证与版本",
@@ -1140,6 +1410,8 @@
       "buildDate": "发布/构建日期",
       "fileSize": "文件体积",
       "lastModified": "修改时间",
+      "records": "记录数",
+      "sourceLabel": "数据来源",
       "source": "官方源",
       "autoSourceNotice": "自动从 GeoLite2 同步镜像源拉取最新的 City 与 ASN 数据库，并原子更新至本地目录。"
     },
@@ -1179,12 +1451,19 @@
       "collectorVersion": "Collector 版本",
       "dbBackend": "数据库后端",
       "dbSize": "数据库体积",
+      "parquetSize": "Parquet 归档体积",
+      "totalStorageSize": "总存储占用",
       "activeFlows": "活跃连接流",
       "unknownRatio": "未知流量占比",
       "geoDb": "Geo 数据库",
       "enabled": "已启用",
       "disabled": "未启用",
       "gatewayInfo": "网关硬件与系统",
+      "gatewayDescription": "边缘探针标识、Agent 版本与 Linux 内核信息。",
+      "collectorTitle": "Collector 与存储",
+      "collectorDescription": "Collector 运行态、存储后端与实时遥测指标。",
+      "online": "在线",
+      "rawPayload": "原始诊断遥测数据 (JSON)",
       "gatewayName": "网关名称",
       "gatewayId": "网关 ID",
       "agentVersion": "Agent 版本",
@@ -1234,11 +1513,14 @@
     },
     "iconCache": {
       "title": "图标缓存",
-      "description": "存储在 Collector 内存中的远程 favicon 缓存。",
+      "description": "持久化存储在 Collector 磁盘中的远程 favicon 缓存。",
       "badge": "展示层",
       "cardDescription": "通过 Collector 图标服务获取的外部图标。",
       "clear": "清空图标缓存",
+      "confirmTitle": "确认清空图标缓存？",
+      "confirmAction": "确认清空",
       "confirmClear": "确认清空已缓存的外部图标？\n\n当前可见的图标可能会在需要时重新下载。",
+      "usage": "容量占用",
       "clearSuccess": "图标缓存已清空",
       "clearError": "清空图标缓存失败",
       "loadError": "加载图标缓存统计失败",
@@ -1251,25 +1533,42 @@
       "ttlHours": "{count} 小时",
       "ttlSeconds": "{count} 秒"
     },
+    "storageUsage": {
+      "title": "存储空间占用",
+      "description": "控制面 SQLite 数据库、Parquet 归档文件与日志检查点的磁盘占用统计。",
+      "total": "总存储占用",
+      "sqlite": "SQLite",
+      "sqliteSubtext": "控制面与 WAL 日志",
+      "parquet": "Parquet 归档",
+      "parquetSubtext": "流量、会话与贡献归档",
+      "journal": "日志与检查点",
+      "journalSubtext": "预写日志与状态快照",
+      "trafficArchive": "流量归档 (Parquet)",
+      "sessionArchive": "会话归档 (Parquet)",
+      "contribArchive": "贡献归档 (Parquet)",
+      "unavailable": "暂无法获取存储占用详情。"
+    },
     "retention": {
       "title": "数据保留",
-      "description": "配置历史数据保留时长。设置为 0 表示永久保留，DNS 观测记录除外（0 表示仅保留至 TTL 到期）。",
+      "description": "配置历史数据保留时长。分钟与小时聚合到期后会自动降采样合并到下一粒度，天级聚合到期后删除；设置为 0 表示永久保留，DNS 观测记录除外（0 表示仅保留至 TTL 到期）。",
       "storageOverview": "存储概况",
+      "rawDataGroup": "原始明细数据",
+      "rollupGroup": "聚合汇总数据",
       "presets": "快速预设策略",
-      "presetStandard": "标准策略 (30天)",
-      "presetCompact": "精简策略 (7天)",
-      "presetExtended": "扩展策略 (90天)",
+      "presetStandard": "标准策略 (7天流 / 30天)",
+      "presetCompact": "精简策略 (3天流 / 30天)",
+      "presetExtended": "扩展策略 (14天流 / 180天)",
       "daysUnit": "天",
       "flowSessions": "连接流会话保留 (天)",
       "flowSessionsMin": "最小: 1",
       "dnsObservations": "DNS 观测记录保留 (天)",
       "dnsObservationsMin": "最小: 0 (0 = 仅保留至 TTL)",
       "minuteRollups": "分钟聚合数据保留 (天)",
-      "minuteRollupsMin": "最小: 1",
+      "minuteRollupsMin": "最小: 1（到期自动聚合为小时级）",
       "hourRollups": "小时聚合数据保留 (天)",
-      "hourRollupsMin": "最小: 0 (0 = 永久)",
+      "hourRollupsMin": "最小: 0（0 = 永久；到期自动聚合为天级）",
       "dayRollups": "天聚合数据保留 (天)",
-      "dayRollupsMin": "最小: 0 (0 = 永久)",
+      "dayRollupsMin": "最小: 0（0 = 永久；到期删除）",
       "save": "保存更改",
       "saving": "正在保存…",
       "runNow": "立即执行清理",
@@ -1319,7 +1618,10 @@
       "dropRate": "Sample 丢弃率",
       "theoretical": "理论最大带宽",
       "basis": "根据实际采样量、网络流量和丢弃情况评估影响。理论上限按当前 Flow 预算与近期新增 Flow 速率计算；新增 Flow 数根据观测到的五元组估算。",
-      "privacy": "启用采样会捕获部分原始网络载荷，仅在 Collector 内存中用于 DPI。分析后释放原始载荷，不持久化、不写日志，也不通过 API 返回。可在 Agent 或 LuCI 中调整采样配置。"
+      "privacy": "启用采样会捕获部分原始网络载荷，仅在 Collector 内存中用于 DPI。分析后释放原始载荷，不持久化、不写日志，也不通过 API 返回。可在 Agent 或 LuCI 中调整采样配置。",
+      "showDetails": "展开详细采样遥测",
+      "hideDetails": "收起详细采样遥测",
+      "engineStatus": "DPI 引擎"
     }
   },
   "policies": {

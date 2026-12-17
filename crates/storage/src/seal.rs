@@ -155,15 +155,21 @@ pub(crate) fn fact_batch(facts: &[TrafficFact]) -> io::Result<RecordBatch> {
 pub(crate) fn read_part(dir: &Path, part: &PartEntry) -> io::Result<Vec<TrafficFact>> {
     let path = dir.join(&part.filename);
     let file_bytes = File::open(&path)?.metadata()?.len();
-    let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&path)?)
-        .and_then(ParquetRecordBatchReaderBuilder::build)
-        .map_err(io::Error::other)?;
-    let mut facts = Vec::new();
+    let builder =
+        ParquetRecordBatchReaderBuilder::try_new(File::open(&path)?).map_err(io::Error::other)?;
+    let footer_rows = u64::try_from(builder.metadata().file_metadata().num_rows()).ok();
+    if footer_rows != Some(part.row_count) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Parquet rows disagree with the manifest",
+        ));
+    }
+    let reader = builder.build().map_err(io::Error::other)?;
+    let initial_cap = usize::try_from(part.row_count).unwrap_or(0).min(65_536);
+    let mut facts = Vec::with_capacity(initial_cap);
     for batch in reader {
         let batch = batch.map_err(io::Error::other)?;
-        for row in 0..batch.num_rows() {
-            facts.push(decode_fact(&batch, row)?);
-        }
+        decode_batch_facts(&batch, &mut facts)?;
     }
     if facts.len() as u64 != part.row_count
         || facts.iter().map(|fact| fact.bucket_start_ms).min() != Some(part.min_bucket_ms)
@@ -186,51 +192,83 @@ pub(crate) fn read_part(dir: &Path, part: &PartEntry) -> io::Result<Vec<TrafficF
     Ok(facts)
 }
 
-fn decode_fact(batch: &RecordBatch, row: usize) -> io::Result<TrafficFact> {
-    macro_rules! column {
+fn decode_batch_facts(batch: &RecordBatch, out: &mut Vec<TrafficFact>) -> io::Result<()> {
+    macro_rules! col {
         ($name:ident, $array:ident) => {
             batch
                 .column_by_name(stringify!($name))
                 .and_then(|column| column.as_any().downcast_ref::<$array>())
-                .filter(|column| !column.is_null(row))
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         concat!("invalid Parquet column: ", stringify!($name)),
                     )
                 })?
-                .value(row)
         };
     }
-    let invalid_enum = |error| io::Error::new(io::ErrorKind::InvalidData, error);
-    Ok(TrafficFact {
-        gateway_id: GatewayId(column!(gateway_id, UInt64Array)),
-        scope: FlowScope::try_from(i32::from(column!(scope, UInt8Array))).map_err(invalid_enum)?,
-        direction: Direction::try_from(i32::from(column!(direction, UInt8Array)))
-            .map_err(invalid_enum)?,
-        protocol: column!(protocol, UInt8Array),
-        ip_version: match column!(ip_version, UInt8Array) {
-            4 => IpVersion::V4,
-            6 => IpVersion::V6,
-            _ => {
+    macro_rules! val {
+        ($col:ident, $name:ident, $row:expr) => {{
+            if $col.is_null($row) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "invalid IP version",
+                    concat!("invalid Parquet column: ", stringify!($name)),
                 ));
             }
-        },
-        device_id: DeviceId(column!(device_id, UInt64Array)),
-        application_id: ApplicationId(column!(application_id, UInt64Array)),
-        category_id: CategoryId(column!(category_id, UInt64Array)),
-        organization_id: OrganizationId(column!(organization_id, UInt64Array)),
-        protocol_id: ProtocolId(column!(protocol_id, UInt64Array)),
-        domain_id: DomainId(column!(domain_id, UInt64Array)),
-        remote_ip_id: RemoteIpId(column!(remote_ip_id, UInt64Array)),
-        upload_bytes: column!(upload_bytes, UInt64Array),
-        download_bytes: column!(download_bytes, UInt64Array),
-        packets: column!(packets, UInt64Array),
-        flow_count: column!(flow_count, UInt64Array),
-        bucket_start_ms: column!(bucket_start_ms, Int64Array),
-        bucket_ms: column!(bucket_ms, Int32Array),
-    })
+            $col.value($row)
+        }};
+    }
+    let gateway_id = col!(gateway_id, UInt64Array);
+    let scope = col!(scope, UInt8Array);
+    let direction = col!(direction, UInt8Array);
+    let protocol = col!(protocol, UInt8Array);
+    let ip_version = col!(ip_version, UInt8Array);
+    let device_id = col!(device_id, UInt64Array);
+    let application_id = col!(application_id, UInt64Array);
+    let category_id = col!(category_id, UInt64Array);
+    let organization_id = col!(organization_id, UInt64Array);
+    let protocol_id = col!(protocol_id, UInt64Array);
+    let domain_id = col!(domain_id, UInt64Array);
+    let remote_ip_id = col!(remote_ip_id, UInt64Array);
+    let upload_bytes = col!(upload_bytes, UInt64Array);
+    let download_bytes = col!(download_bytes, UInt64Array);
+    let packets = col!(packets, UInt64Array);
+    let flow_count = col!(flow_count, UInt64Array);
+    let bucket_start_ms = col!(bucket_start_ms, Int64Array);
+    let bucket_ms = col!(bucket_ms, Int32Array);
+
+    let invalid_enum = |error| io::Error::new(io::ErrorKind::InvalidData, error);
+    out.reserve(batch.num_rows());
+    for row in 0..batch.num_rows() {
+        out.push(TrafficFact {
+            gateway_id: GatewayId(val!(gateway_id, gateway_id, row)),
+            scope: FlowScope::try_from(i32::from(val!(scope, scope, row))).map_err(invalid_enum)?,
+            direction: Direction::try_from(i32::from(val!(direction, direction, row)))
+                .map_err(invalid_enum)?,
+            protocol: val!(protocol, protocol, row),
+            ip_version: match val!(ip_version, ip_version, row) {
+                4 => IpVersion::V4,
+                6 => IpVersion::V6,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid IP version",
+                    ));
+                }
+            },
+            device_id: DeviceId(val!(device_id, device_id, row)),
+            application_id: ApplicationId(val!(application_id, application_id, row)),
+            category_id: CategoryId(val!(category_id, category_id, row)),
+            organization_id: OrganizationId(val!(organization_id, organization_id, row)),
+            protocol_id: ProtocolId(val!(protocol_id, protocol_id, row)),
+            domain_id: DomainId(val!(domain_id, domain_id, row)),
+            remote_ip_id: RemoteIpId(val!(remote_ip_id, remote_ip_id, row)),
+            upload_bytes: val!(upload_bytes, upload_bytes, row),
+            download_bytes: val!(download_bytes, download_bytes, row),
+            packets: val!(packets, packets, row),
+            flow_count: val!(flow_count, flow_count, row),
+            bucket_start_ms: val!(bucket_start_ms, bucket_start_ms, row),
+            bucket_ms: val!(bucket_ms, bucket_ms, row),
+        });
+    }
+    Ok(())
 }

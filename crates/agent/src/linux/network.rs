@@ -127,6 +127,9 @@ fn infer_segments_with_openwrt(
     snapshot: &TopologySnapshot,
     openwrt_networks: Option<&str>,
 ) -> Result<Vec<NetworkSegment>, String> {
+    let openwrt = openwrt_networks
+        .map(parse_openwrt_networks)
+        .unwrap_or_default();
     let default_interfaces = snapshot
         .routes
         .iter()
@@ -135,7 +138,9 @@ fn infer_segments_with_openwrt(
         .collect::<Vec<_>>();
     let mut segments = Vec::new();
     let is_wan = |name: &str| {
-        default_interfaces.contains(&name)
+        (default_interfaces.contains(&name)
+            || (!config.interfaces.iter().any(|interface| interface == name)
+                && openwrt.wan_devices.iter().any(|device| device == name)))
             && !(snapshot.mode == TopologyMode::OneArmRouter && name == config.interface)
     };
     for interface in &snapshot.interfaces {
@@ -166,8 +171,35 @@ fn infer_segments_with_openwrt(
         }
     }
     for route in &snapshot.routes {
-        if route.destination.prefix_length == 0
-            || route.destination.network.is_loopback()
+        if route.destination.prefix_length == 0 {
+            // Link-local prefixes are interface-scoped. Only the identified
+            // upstream next hop is evidence of a WAN address.
+            if is_wan(&route.interface)
+                && !config.interfaces.contains(&route.interface)
+                && !snapshot
+                    .interfaces
+                    .iter()
+                    .any(|interface| interface.name == route.interface && interface.is_tunnel)
+                && let Some(IpAddr::V6(gateway)) = route.gateway
+                && gateway.is_unicast_link_local()
+            {
+                upsert_segment(
+                    &mut segments,
+                    NetworkSegment {
+                        subnet: NetworkPrefix {
+                            network: gateway.into(),
+                            prefix_length: 128,
+                        },
+                        interface: Some(route.interface.clone()),
+                        role: SegmentRole::Wan,
+                        source: SegmentSource::KernelRoute,
+                        confidence: 85,
+                    },
+                );
+            }
+            continue;
+        }
+        if route.destination.network.is_loopback()
             || route.destination.network.is_multicast()
             || is_link_local(route.destination.network)
         {
@@ -204,7 +236,7 @@ fn infer_segments_with_openwrt(
             },
         );
     }
-    merge_openwrt_segments(&mut segments, snapshot, openwrt_networks);
+    merge_openwrt_segments(&mut segments, snapshot, openwrt.segments);
     for configured in &config.topology_networks {
         upsert_segment(
             &mut segments,
@@ -223,13 +255,10 @@ fn infer_segments_with_openwrt(
 fn merge_openwrt_segments(
     segments: &mut Vec<NetworkSegment>,
     snapshot: &TopologySnapshot,
-    openwrt_networks: Option<&str>,
+    openwrt_networks: Vec<NetworkSegment>,
 ) {
-    let Some(openwrt) = openwrt_networks else {
-        return;
-    };
     let has_live_topology = !snapshot.interfaces.is_empty() || !snapshot.routes.is_empty();
-    for segment in parse_openwrt_networks(openwrt) {
+    for segment in openwrt_networks {
         if has_live_topology
             && !segments
                 .iter()
@@ -272,7 +301,13 @@ fn has_openwrt_role_token(name: &str, role: &str) -> bool {
         })
 }
 
-fn parse_openwrt_networks(contents: &str) -> Vec<NetworkSegment> {
+#[derive(Default)]
+struct OpenWrtNetworks {
+    segments: Vec<NetworkSegment>,
+    wan_devices: Vec<String>,
+}
+
+fn parse_openwrt_networks(contents: &str) -> OpenWrtNetworks {
     #[derive(Default)]
     struct Section {
         active: bool,
@@ -283,7 +318,7 @@ fn parse_openwrt_networks(contents: &str) -> Vec<NetworkSegment> {
         protocol: Option<String>,
         disabled: bool,
     }
-    fn finish(section: &Section, output: &mut Vec<NetworkSegment>) {
+    fn finish(section: &Section, output: &mut OpenWrtNetworks) {
         if !section.active || section.disabled {
             return;
         }
@@ -305,11 +340,16 @@ fn parse_openwrt_networks(contents: &str) -> Vec<NetworkSegment> {
         } else {
             SegmentRole::Unknown
         };
+        if role == SegmentRole::Wan
+            && let Some(device) = device.as_ref()
+        {
+            output.wan_devices.push(device.clone());
+        }
         for address in &section.addresses {
             let Some(subnet) = parse_openwrt_subnet(address, section.netmask.as_deref()) else {
                 continue;
             };
-            output.push(NetworkSegment {
+            output.segments.push(NetworkSegment {
                 subnet,
                 interface: device.clone(),
                 role,
@@ -318,7 +358,7 @@ fn parse_openwrt_networks(contents: &str) -> Vec<NetworkSegment> {
             });
         }
     }
-    let mut output = Vec::new();
+    let mut output = OpenWrtNetworks::default();
     let mut section = Section::default();
     for line in contents
         .lines()
@@ -738,7 +778,7 @@ mod tests {
     fn parses_openwrt_lan_and_tunnel_networks() {
         let networks = parse_openwrt_networks(
             "config interface 'lan'\n option device 'br-lan'\n option ipaddr '192.168.2.8'\n option netmask '255.255.255.0'\nconfig interface 'vpn'\n option proto 'wireguard'\n option ipaddr '10.10.10.1/24'",
-        );
+        ).segments;
         assert_eq!(networks[0].role, SegmentRole::Lan);
         assert_eq!(networks[1].role, SegmentRole::Tunnel);
         assert!(
@@ -1009,7 +1049,8 @@ config interface 'WAN6'
     option device 'eth7'
     option ip6addr '2001:db8:1::1/64'
 ",
-        );
+        )
+        .segments;
         assert_eq!(networks.len(), 2);
         assert_eq!(networks[0].subnet.to_string(), "192.168.68.0/23");
         assert_eq!(networks[0].role, SegmentRole::Lan);
@@ -1061,6 +1102,95 @@ config interface 'guest_lan'
         assert_eq!(hd.role, SegmentRole::Unknown);
         assert_eq!(hd.source, SegmentSource::Config);
         assert_eq!(hd.interface.as_deref(), Some("eth4"));
+    }
+
+    #[test]
+    fn ipv6_wan_inference_handles_declared_devices_and_scoped_next_hops() {
+        let config = AgentConfig::default();
+        let mut snapshot = TopologySnapshot {
+            interfaces: vec![
+                InterfaceInfo {
+                    name: "eth1".into(),
+                    addresses: vec![
+                        ("fd00:216::1".parse().unwrap(), 64),
+                        ("2001:db8:216::1".parse().unwrap(), 64),
+                        ("fe80::2".parse().unwrap(), 64),
+                    ],
+                    is_bridge: false,
+                    is_tunnel: false,
+                },
+                InterfaceInfo {
+                    name: "br-lan".into(),
+                    addresses: vec![("fd00:3::1".parse().unwrap(), 64)],
+                    is_bridge: true,
+                    is_tunnel: false,
+                },
+            ],
+            ..TopologySnapshot::default()
+        };
+        let openwrt = "config interface 'wan6'\n option device 'eth1'\n option proto 'dhcpv6'";
+        snapshot.segments = infer_segments_with_openwrt(&config, &snapshot, Some(openwrt)).unwrap();
+        let context = TopologyContext {
+            snapshot: snapshot.clone(),
+        };
+        assert!(context.is_excluded_device_address("fd00:216::83".parse().unwrap()));
+        assert!(context.is_excluded_device_address("2001:db8:216::83".parse().unwrap()));
+        assert!(!context.is_excluded_device_address("fd00:3::83".parse().unwrap()));
+        assert!(!context.is_excluded_device_address("fe80::1".parse().unwrap()));
+
+        snapshot.routes.push(RouteInfo {
+            destination: "::/0".parse().unwrap(),
+            gateway: Some("fe80::1".parse().unwrap()),
+            interface: "eth1".into(),
+        });
+        snapshot.segments = infer_segments_with_openwrt(&config, &snapshot, None).unwrap();
+        let context = TopologyContext {
+            snapshot: snapshot.clone(),
+        };
+        assert!(context.is_excluded_device_address("fe80::1".parse().unwrap()));
+        assert!(!context.is_excluded_device_address("fe80::83".parse().unwrap()));
+
+        snapshot.routes[0].interface = "br-lan".into();
+        snapshot.mode = TopologyMode::OneArmRouter;
+        snapshot.segments = infer_segments_with_openwrt(&config, &snapshot, None).unwrap();
+        let context = TopologyContext { snapshot };
+        assert!(!context.is_excluded_device_address("fe80::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn configured_ignore_network_registers_and_overrides_inferred_segment() {
+        let config = AgentConfig {
+            interface: "eth2".to_owned(),
+            interfaces: vec!["eth2".to_owned(), "eth4".to_owned()],
+            topology_networks: vec![
+                crate::config::ConfiguredNetwork {
+                    subnet: "192.168.18.0/23".to_owned(),
+                    role: "ignore".to_owned(),
+                    interface: None,
+                },
+                crate::config::ConfiguredNetwork {
+                    subnet: "10.99.0.0/24".to_owned(),
+                    role: "ignore".to_owned(),
+                    interface: None,
+                },
+            ],
+            ..AgentConfig::default()
+        };
+        let snapshot = multi_lan_router_snapshot();
+        let segments = infer_segments_with_openwrt(&config, &snapshot, None).unwrap();
+        let overridden = segments
+            .iter()
+            .find(|segment| segment.subnet.to_string() == "192.168.18.0/23")
+            .unwrap();
+        assert_eq!(overridden.role, SegmentRole::Ignore);
+        assert_eq!(overridden.source, SegmentSource::Config);
+
+        let added = segments
+            .iter()
+            .find(|segment| segment.subnet.to_string() == "10.99.0.0/24")
+            .unwrap();
+        assert_eq!(added.role, SegmentRole::Ignore);
+        assert_eq!(added.source, SegmentSource::Config);
     }
 
     #[test]
@@ -1137,7 +1267,8 @@ config interface 'lan'
     option ip6addr 'fd00:1234:5678::1'
     list ip6addr 'fd00:1234:5678::1/64'
 ",
-        );
+        )
+        .segments;
         assert_eq!(dual_stack.len(), 2);
         assert_eq!(dual_stack[0].subnet.to_string(), "192.168.10.0/24");
         assert_eq!(dual_stack[1].subnet.to_string(), "fd00:1234:5678::/64");
@@ -1159,7 +1290,7 @@ config interface 'WG'
     list addresses '192.168.67.8/24'
     list addresses 'fd00:67::1/64'
 ";
-        let parsed = parse_openwrt_networks(openwrt);
+        let parsed = parse_openwrt_networks(openwrt).segments;
         assert_eq!(parsed.len(), 2);
         assert!(parsed.iter().all(|seg| seg.role == SegmentRole::Tunnel));
         assert!(
@@ -1209,7 +1340,8 @@ config interface 'corp_wan'
     option proto 'wireguard'
     list addresses '10.66.0.1/24'
 ",
-        );
+        )
+        .segments;
         assert_eq!(wg_wan.len(), 1);
         assert_eq!(wg_wan[0].role, SegmentRole::Tunnel);
         assert_eq!(wg_wan[0].interface.as_deref(), Some("corp_wan"));

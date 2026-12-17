@@ -15,6 +15,10 @@ pub(super) struct Session {
     pub(super) contributions: HotContributionMap,
     #[serde(skip_deserializing)]
     pub(super) dropped_contributions: u64,
+    #[serde(skip)]
+    pub(super) archived_revision: Option<u64>,
+    #[serde(skip)]
+    pub(super) archive_status_known: bool,
 }
 
 pub(super) fn cold_session_row(session: &Session) -> io::Result<ColdSessionRow> {
@@ -285,6 +289,8 @@ impl Session {
         }
         Ok(Self {
             cursor_id: Some(session_id.into()),
+            archived_revision: Some(record.fact.revision),
+            archive_status_known: true,
             fact: record.fact,
             attribution: record.attribution,
             path_type: record.path_type,
@@ -303,6 +309,22 @@ impl Session {
             self.fact.download_bytes,
             self.fact.packets,
         )
+    }
+
+    pub(super) fn cold_contrib_possible(&self, observed_at_ms: i64) -> bool {
+        if !self.has_traffic() {
+            return false;
+        }
+        let first_minute_ms =
+            Tier::Minute.floor(i64::try_from(self.fact.key.started_at_ms).unwrap_or(0));
+        let cooling_cutoff_ms = observed_at_ms.saturating_sub(CONTRIBUTION_COOLING_WINDOW_MS);
+        first_minute_ms < cooling_cutoff_ms
+    }
+
+    pub(super) fn cold_contrib_from_ms(&self, day_from: i64) -> i64 {
+        let earliest_ms =
+            i64::try_from(self.fact.key.started_at_ms.min(self.fact.last_seen_at_ms)).unwrap_or(0);
+        Tier::Minute.floor(earliest_ms).max(day_from)
     }
 
     pub(super) fn policy_lifecycle_key(&self) -> Option<PolicyLifecycleKey> {
@@ -369,6 +391,8 @@ impl Session {
             recent_evidence_at_ms: None,
             contributions: HotContributionMap::default(),
             dropped_contributions: 0,
+            archived_revision: None,
+            archive_status_known: true,
         }
     }
 
@@ -394,7 +418,7 @@ impl Session {
         traffic: &mut TrafficProjection,
         insights: &mut InsightMinutes,
         archive: Option<&ArchiveRead<'_>>,
-        mut contrib_archive: Option<&mut ContribArchive>,
+        contrib_archive: Option<&ContribArchive>,
     ) -> io::Result<()> {
         let mut merged_attribution = self.attribution.clone();
         let attribution_changed = if prefer_incoming_on_tie {
@@ -402,7 +426,20 @@ impl Session {
         } else {
             merged_attribution.merge(incoming)
         };
-        let new_device_id = target_device_id.unwrap_or(self.fact.device_id);
+        let mut new_device_id = target_device_id
+            .filter(|_| self.fact.device_id == DeviceId::UNIDENTIFIED)
+            .unwrap_or(self.fact.device_id);
+        if let Some(target) = target_device_id
+            && self.fact.device_id != DeviceId::UNIDENTIFIED
+            && target != self.fact.device_id
+        {
+            tracing::debug!(
+                key = ?self.fact.key,
+                current = self.fact.device_id.0,
+                evidence = target.0,
+                "ignoring conflicting client identity for an already-identified session"
+            );
+        }
         let new_scope = target_scope.unwrap_or(self.fact.scope);
         let device_changed = self.has_traffic() && new_device_id != self.fact.device_id;
         let scope_changed = self.has_traffic() && new_scope != self.fact.scope;
@@ -440,70 +477,141 @@ impl Session {
         let mut loaded_cold = None;
         let mut updated_insights = None;
 
-        if self.has_traffic()
-            && let Some(contrib_archive) = contrib_archive.as_deref()
+        // Cold rows only carry a session's older minutes, so they can only
+        // need rewriting when a contribution key component changes. Loading
+        // them for an unchanged merge opens every contribution part that could
+        // hold the session hash, which re-reads the whole cold archive on the
+        // per-flow merge path.
+        let cold_keys_may_change = attribution_changed || device_changed || scope_changed;
+        // Cooling only moves minutes older than the cooling window, so a
+        // session that started inside it cannot have cold rows yet. New flows
+        // create such sessions constantly, and probing the archive for them
+        // scans every part that covers the session hash.
+        let cold_rows_possible = self.cold_contrib_possible(observed_at_ms);
+
+        // A device change is only safe when every contribution that carries the
+        // session's traffic can move with it. Missing hot/cold rows would leave
+        // rollup bytes on the old device, so keep the existing device instead.
+        let mut covered = [0u64; 3];
+        for value in self.contributions.0.values() {
+            covered[0] = covered[0].saturating_add(value.total.upload_bytes);
+            covered[1] = covered[1].saturating_add(value.total.download_bytes);
+            covered[2] = covered[2].saturating_add(value.total.packets);
+        }
+        if cold_rows_possible
+            && cold_keys_may_change
+            && let Some(contrib_archive) = contrib_archive
         {
             let session_id = self.session_id(ingest)?;
-            if let Some(loaded) = contrib_archive.load_session_buckets(&session_id, day_from)? {
-                let mut cold_changed = false;
+            let cold_from_ms = self.cold_contrib_from_ms(day_from);
+            if let Some(loaded) = contrib_archive.load_session_buckets(&session_id, cold_from_ms)? {
                 for row in &loaded.rows {
-                    let (old_key, tally, tracked) = cold_row_to_contribution(row)?;
-                    let updated_key = ContributionKey {
-                        scope: new_scope,
-                        device_id: new_device_id,
-                        application_id: new_app_id,
-                        category_id: new_cat_id,
-                        organization_id: new_org_id,
-                        protocol_id: new_proto_id,
-                        domain_id: new_domain_id,
-                        traffic_role: new_role,
-                        ..old_key
-                    };
-                    let start = old_key.minute_start_ms;
-                    let previous = old_key.fact(tally, Tier::Minute, start);
-                    let updated = updated_key.fact(tally, Tier::Minute, start);
-                    let old_insight_key =
-                        insight_key(&self.fact.key, &previous, old_key.insight_meta())?;
-                    let new_insight_key =
-                        insight_key(&self.fact.key, &updated, updated_key.insight_meta())?;
-                    let next_tracked = if tracked && old_insight_key != new_insight_key {
+                    covered[0] = covered[0].saturating_add(row.upload_bytes);
+                    covered[1] = covered[1].saturating_add(row.download_bytes);
+                    covered[2] = covered[2].saturating_add(row.packets);
+                }
+                loaded_cold = Some((session_id, loaded));
+            }
+        }
+        if new_device_id != self.fact.device_id
+            && (self.dropped_contributions != 0 || covered != self.traffic())
+        {
+            tracing::debug!(
+                key = ?self.fact.key,
+                current = self.fact.device_id.0,
+                evidence = new_device_id.0,
+                "keeping session device unchanged: contributions do not cover all traffic"
+            );
+            new_device_id = self.fact.device_id;
+        }
+
+        let mut deferred_insight_moves: Vec<(InsightKey, InsightKey, ContributionTally)> =
+            Vec::new();
+        let mut seen_insight_minutes: HashSet<i64> = HashSet::new();
+        if let Some((session_id, loaded)) = loaded_cold.take() {
+            let mut cold_changed = false;
+            for row in &loaded.rows {
+                let (old_key, tally, tracked) = cold_row_to_contribution(row)?;
+                let updated_key = ContributionKey {
+                    scope: new_scope,
+                    device_id: new_device_id,
+                    application_id: new_app_id,
+                    category_id: new_cat_id,
+                    organization_id: new_org_id,
+                    protocol_id: new_proto_id,
+                    domain_id: new_domain_id,
+                    traffic_role: new_role,
+                    ..old_key
+                };
+                let start = old_key.minute_start_ms;
+                let previous = old_key.fact(tally, Tier::Minute, start);
+                let updated = updated_key.fact(tally, Tier::Minute, start);
+                let old_insight_key =
+                    insight_key(&self.fact.key, &previous, old_key.insight_meta())?;
+                let new_insight_key =
+                    insight_key(&self.fact.key, &updated, updated_key.insight_meta())?;
+                let next_tracked = if tracked && old_insight_key != new_insight_key {
+                    let minute = tally.min_event_at_ms / 60_000;
+                    if updated_insights.is_none() && seen_insight_minutes.insert(minute) {
+                        let delta = InsightDelta {
+                            upload: i64::try_from(tally.upload_bytes).map_err(invalid)?,
+                            download: i64::try_from(tally.download_bytes).map_err(invalid)?,
+                            packets: i64::try_from(tally.packets).map_err(invalid)?,
+                            flows: i64::try_from(tally.flow_count).map_err(invalid)?,
+                        };
+                        let movable = insights.can_reassign(
+                            old_insight_key,
+                            new_insight_key,
+                            delta,
+                            tally.min_event_at_ms,
+                            observed_at_ms,
+                        );
+                        deferred_insight_moves.push((old_insight_key, new_insight_key, tally));
+                        movable
+                    } else {
+                        let clone = updated_insights.get_or_insert_with(|| {
+                            let mut cloned = insights.clone();
+                            for (o, n, t) in deferred_insight_moves.drain(..) {
+                                let _ = reassign_insight(&mut cloned, o, n, t, observed_at_ms);
+                            }
+                            cloned
+                        });
                         reassign_insight(
-                            updated_insights.get_or_insert_with(|| insights.clone()),
+                            clone,
                             old_insight_key,
                             new_insight_key,
                             tally,
                             observed_at_ms,
                         )?
-                    } else {
-                        tracked
-                    };
-                    let changed = updated_key != old_key || next_tracked != tracked;
-                    cold_changed |= changed;
-                    let next_version = if changed {
-                        row.contrib_version.saturating_add(1)
-                    } else {
-                        row.contrib_version
-                    };
-                    match updated_cold_rows.entry((updated_key, next_tracked)) {
-                        Entry::Vacant(entry) => {
-                            entry.insert((tally, next_version));
-                        }
-                        Entry::Occupied(mut entry) => {
-                            let (acc_tally, acc_ver) = entry.get_mut();
-                            *acc_tally = acc_tally.checked_add(tally)?;
-                            *acc_ver = (*acc_ver).max(next_version);
-                        }
                     }
-                    cold_transfers.push((old_key, updated_key, tally));
+                } else {
+                    tracked
+                };
+                let changed = updated_key != old_key || next_tracked != tracked;
+                cold_changed |= changed;
+                let next_version = if changed {
+                    row.contrib_version.saturating_add(1)
+                } else {
+                    row.contrib_version
+                };
+                match updated_cold_rows.entry((updated_key, next_tracked)) {
+                    Entry::Vacant(entry) => {
+                        entry.insert((tally, next_version));
+                    }
+                    Entry::Occupied(mut entry) => {
+                        let (acc_tally, acc_ver) = entry.get_mut();
+                        *acc_tally = acc_tally.checked_add(tally)?;
+                        *acc_ver = (*acc_ver).max(next_version);
+                    }
                 }
-                if cold_changed || updated_cold_rows.len() != loaded.rows.len() {
-                    loaded_cold = Some((session_id, loaded));
-                }
+                cold_transfers.push((old_key, updated_key, tally));
+            }
+            if cold_changed || updated_cold_rows.len() != loaded.rows.len() {
+                loaded_cold = Some((session_id, loaded));
             }
         }
 
-        if let (Some(contrib_archive), Some((session_id, loaded))) =
-            (contrib_archive.as_deref_mut(), loaded_cold)
+        if let (Some(contrib_archive), Some((session_id, loaded))) = (contrib_archive, loaded_cold)
         {
             let session_key_hash = xxh3_64(session_id.as_bytes());
             let mut replacement_rows = Vec::with_capacity(updated_cold_rows.len());
@@ -545,6 +653,9 @@ impl Session {
         self.fact.domain_id = new_domain_id;
 
         for (old_key, updated_key, tally) in cold_transfers {
+            if let Some(changes) = &mut traffic.behavior {
+                changes.record(ingest, self.fact.key, Some(old_key), updated_key, tally);
+            }
             reattribute_contribution_traffic(
                 old_key,
                 updated_key,
@@ -556,6 +667,16 @@ impl Session {
         }
         if let Some(updated_insights) = updated_insights {
             *insights = updated_insights;
+        } else {
+            for (old_insight_key, new_insight_key, tally) in deferred_insight_moves {
+                let _ = reassign_insight(
+                    insights,
+                    old_insight_key,
+                    new_insight_key,
+                    tally,
+                    observed_at_ms,
+                )?;
+            }
         }
 
         for (key, mut value) in std::mem::take(&mut self.contributions).0 {
@@ -581,6 +702,9 @@ impl Session {
                 insights,
                 archive,
             )?;
+            if let Some(changes) = &mut traffic.behavior {
+                changes.record(ingest, self.fact.key, Some(key), updated_key, value.total);
+            }
             if !kept {
                 value.insight = TrackedInsight::None;
             }
@@ -638,6 +762,9 @@ impl Session {
                 insight: TrackedInsight::All,
             },
         )?;
+        if let Some(changes) = &mut projection.behavior {
+            changes.record(ingest, self.fact.key, None, key, total);
+        }
         Ok(Some(insight_key(
             &self.fact.key,
             &fact,

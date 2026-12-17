@@ -2,7 +2,6 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "@/lib/navigation";
-import { ExternalLink } from "lucide-react";
 import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
 import { useRuntimeMode } from "@/components/runtime-mode-provider";
@@ -10,6 +9,7 @@ import { ApplicationIcon } from "@/components/icons/application-icon";
 import { CategoryIcon } from "@/components/icons/category-icon";
 import { ClientDeviceIcon } from "@/components/icons/client-device-icon";
 import { ProtocolIcon } from "@/components/icons/protocol-icon";
+import { DestinationValue } from "@/components/network/lookup-value";
 import {
   DataTable,
   type ColumnDef,
@@ -33,14 +33,16 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { SimpleTooltip } from "@/components/ui/tooltip";
 import { useTopologyLabels } from "@/hooks/use-topology-labels";
-import { protocolDisplayName } from "@/lib/application-identity";
+import {
+  flowClassificationSecondary,
+  knownClassifierValue,
+  protocolDisplayName,
+} from "@/lib/application-identity";
 import {
   formatBytes,
   formatDuration,
   formatIdentifier,
   formatTimestamp,
-  ipInfoUrl,
-  isLocalIp,
 } from "@/lib/formatters";
 import type { ApiEnvelope, FlowSummary } from "@/lib/network-types";
 
@@ -510,6 +512,9 @@ export function FlowsDashboard(props: Props) {
           : applicationId === "unknown"
             ? tStatus("unknown")
             : row.application_name || formatIdentifier(applicationId);
+        const categoryLabel =
+          knownClassifierValue(row.category) ?? tStatus("unknown");
+        const secondaryLabel = flowClassificationSecondary(row);
         return (
           <div className="flex min-w-0 items-center gap-2">
             {applicationId !== "unknown" ? (
@@ -529,8 +534,9 @@ export function FlowsDashboard(props: Props) {
             <div className="min-w-0">
               <div className="truncate font-medium">{name}</div>
               <div className="truncate text-[10px] text-foreground-muted">
-                {row.category || tStatus("unknown")} ·{" "}
-                {row.traffic_role || row.organization || tStatus("unknown")}
+                {secondaryLabel
+                  ? `${categoryLabel} · ${secondaryLabel}`
+                  : categoryLabel}
               </div>
             </div>
           </div>
@@ -541,34 +547,11 @@ export function FlowsDashboard(props: Props) {
       id: "destination",
       header: t("columns.destination"),
       cell: (row) => (
-        <div>
-          {row.domain ? (
-            <div className="max-w-56 truncate" title={row.domain}>
-              {row.domain}
-            </div>
-          ) : !isLocalIp(row.remote_ip) ? (
-            <a
-              href={ipInfoUrl(row.remote_ip)}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={(e) => e.stopPropagation()}
-              className="group inline-flex max-w-56 items-center gap-1 truncate font-mono text-foreground hover:text-accent hover:underline"
-              title={row.remote_ip}
-            >
-              <span className="truncate">{row.remote_ip}</span>
-              <ExternalLink className="size-3 shrink-0 opacity-0 group-hover:opacity-70 transition-opacity" />
-            </a>
-          ) : (
-            <div className="max-w-56 truncate font-mono" title={row.remote_ip}>
-              {row.remote_ip}
-            </div>
-          )}
-          {row.domain && (
-            <div className="font-mono text-[10px] text-foreground-muted">
-              {row.remote_ip}
-            </div>
-          )}
-        </div>
+        <DestinationValue
+          domain={row.domain}
+          ip={row.remote_ip}
+          className="max-w-56"
+        />
       ),
     },
     {

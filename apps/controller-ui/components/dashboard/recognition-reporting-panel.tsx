@@ -13,7 +13,10 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
-import { useAnimatedToastStack } from "@/components/motion/animated-toast-stack";
+import {
+  useAnimatedToastStack,
+  type ToastInput,
+} from "@/components/motion/animated-toast-stack";
 import type {
   ApiEnvelope,
   RecognitionReportingStatus,
@@ -27,9 +30,14 @@ async function fetchReportingStatus(): Promise<RecognitionReportingStatus> {
   return payload.data;
 }
 
-export function RecognitionReportingPanel() {
+export function RecognitionReportingPanel({
+  onToast,
+}: {
+  onToast?: (toast: ToastInput) => string;
+} = {}) {
   const t = useTranslations("settings.diagnostics.recognitionReporting");
-  const { showToast } = useAnimatedToastStack();
+  const localToastStack = useAnimatedToastStack();
+  const showToast = onToast ?? localToastStack.showToast;
   const [status, setStatus] = useState<RecognitionReportingStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const refresh = async () => {
@@ -127,14 +135,18 @@ export function RecognitionReportingPanel() {
 
   return (
     <Card>
-      <CardHeader>
-        <div className="flex items-center gap-2">
+      <CardHeader className="border-b border-border/50">
+        <div className="flex items-center gap-2.5">
           <span className="shrink-0 rounded-md bg-accent-soft p-1.5 text-accent">
             <Send aria-hidden="true" className="size-4" />
           </span>
           <div>
-            <CardTitle>{t("title")}</CardTitle>
-            <CardDescription>{t("description")}</CardDescription>
+            <CardTitle className="text-sm">
+              <h3>{t("title")}</h3>
+            </CardTitle>
+            <CardDescription className="text-xs">
+              {t("description")}
+            </CardDescription>
           </div>
         </div>
       </CardHeader>

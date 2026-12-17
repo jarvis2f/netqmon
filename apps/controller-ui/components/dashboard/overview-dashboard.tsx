@@ -10,6 +10,7 @@ import { DemoComparisonBanner } from "@/components/demo/demo-comparison-banner";
 import { useRuntimeMode } from "@/components/runtime-mode-provider";
 import { MetricCard } from "@/components/data/metric-card";
 import { RankList, type RankItem } from "@/components/data/rank-list";
+import { LookupValue } from "@/components/network/lookup-value";
 import { SimpleTooltip } from "@/components/ui/tooltip";
 import {
   CategoryDistribution,
@@ -19,6 +20,7 @@ import {
   GatewayHealth,
   type GatewayHealthData,
 } from "@/components/dashboard/gateway-health";
+import { OverviewBehaviorsCard } from "@/components/dashboard/behavior-summary-section";
 import { ApplicationIcon } from "@/components/icons/application-icon";
 import { ClientDeviceIcon } from "@/components/icons/client-device-icon";
 import { CountryFlag } from "@/components/icons/country-flag";
@@ -27,7 +29,10 @@ import {
   type TrafficDataPoint,
 } from "@/components/data/traffic-chart";
 import { formatIdentifier, splitBitrate } from "@/lib/formatters";
-import type { IconMetadata } from "@/lib/network-types";
+import type {
+  IconMetadata,
+  InsightsBehaviorsSummaryPayload,
+} from "@/lib/network-types";
 
 const MAX_REALTIME_POINTS = 900;
 
@@ -100,6 +105,13 @@ interface SummaryItem {
   download_bytes: number;
 }
 
+interface CategoryBreakdownItem {
+  id?: string;
+  name?: string;
+  upload_bytes: number;
+  download_bytes: number;
+}
+
 const EMPTY_SNAPSHOT: RealtimeSnapshot = {
   generated_at: 0,
   total: { upload_bytes_per_second: 0, download_bytes_per_second: 0 },
@@ -139,6 +151,10 @@ export function OverviewDashboard({ username }: { username: string }) {
   const [topClients, setTopClients] = useState<RankItem[]>([]);
   const [topDestinations, setTopDestinations] = useState<RankItem[]>([]);
   const [categories, setCategories] = useState<CategoryItem[]>([]);
+  const [categoriesLoading, setCategoriesLoading] = useState(true);
+  const [categoriesError, setCategoriesError] = useState<string | undefined>(
+    undefined,
+  );
   const [rankLoading, setRankLoading] = useState({
     applications: true,
     clients: true,
@@ -148,6 +164,8 @@ export function OverviewDashboard({ username }: { username: string }) {
     Partial<Record<RankingResource, string>>
   >({});
   const [gateway, setGateway] = useState<GatewayHealthData | null>(null);
+  const [behaviorSummary, setBehaviorSummary] =
+    useState<InsightsBehaviorsSummaryPayload | null>(null);
   const mounted = useRef(true);
 
   const rankItems = useCallback(
@@ -203,32 +221,38 @@ export function OverviewDashboard({ username }: { username: string }) {
   );
 
   const categoryItems = useCallback(
-    (items: SummaryItem[]): CategoryItem[] => {
+    (items: CategoryBreakdownItem[]): CategoryItem[] => {
       const totals = new Map<string, number>();
       for (const item of items) {
-        const category = item.category_id || "unknown";
-        totals.set(
-          category,
-          (totals.get(category) ?? 0) + item.upload_bytes + item.download_bytes,
-        );
+        const value = item.upload_bytes + item.download_bytes;
+        if (value <= 0) continue;
+        const category = item.id || "unknown";
+        totals.set(category, (totals.get(category) ?? 0) + value);
       }
       const sorted = [...totals.entries()].sort(
         (left, right) => right[1] - left[1],
       );
-      if (sorted.length <= 6)
+      if (sorted.length <= 6) {
         return sorted.map(([id, value]) => ({
           id,
-          name: formatIdentifier(id),
+          name: id === "other" ? t("other") : formatIdentifier(id),
           value,
         }));
-      const visible = sorted
+      }
+      const nonOther = sorted.filter(([id]) => id !== "other");
+      const visible = nonOther
         .slice(0, 5)
         .map(([id, value]) => ({ id, name: formatIdentifier(id), value }));
-      visible.push({
-        id: "other",
-        name: t("other"),
-        value: sorted.slice(5).reduce((sum, [, value]) => sum + value, 0),
-      });
+      const remaining =
+        nonOther.slice(5).reduce((sum, [, value]) => sum + value, 0) +
+        (totals.get("other") ?? 0);
+      if (remaining > 0) {
+        visible.push({
+          id: "other",
+          name: t("other"),
+          value: remaining,
+        });
+      }
       return visible;
     },
     [t],
@@ -390,11 +414,40 @@ export function OverviewDashboard({ username }: { username: string }) {
     }
 
     const to = Date.now();
+    const from = to - 24 * 60 * 60 * 1_000;
     const summaryParams = new URLSearchParams({
       limit: "5",
-      from: String(to - 24 * 60 * 60 * 1_000),
+      from: String(from),
       to: String(to),
     });
+    async function loadCategories() {
+      setCategoriesLoading(true);
+      setCategoriesError(undefined);
+      try {
+        const params = new URLSearchParams({
+          group_by: "category",
+          include_points: "false",
+          limit: "200",
+          from: String(from),
+          to: String(to),
+        });
+        const response = await fetch(`/api/traffic?${params}`, {
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error("Category breakdown request failed");
+        const payload = (await response.json()) as ApiEnvelope<{
+          breakdown?: CategoryBreakdownItem[];
+        }>;
+        if (!active()) return;
+        setCategories(categoryItems(payload.data?.breakdown ?? []));
+      } catch (err) {
+        if ((err as Error).name !== "AbortError" && active()) {
+          setCategoriesError(t("loadError"));
+        }
+      } finally {
+        if (active()) setCategoriesLoading(false);
+      }
+    }
     async function loadRank(resource: RankingResource) {
       if (!editionChanged) {
         setRankLoading((current) => ({ ...current, [resource]: true }));
@@ -417,7 +470,6 @@ export function OverviewDashboard({ username }: { username: string }) {
         if (!active()) return;
         if (resource === "applications") {
           setTopApplications(rankItems(items, "application"));
-          setCategories(categoryItems(items));
         } else if (resource === "clients") {
           setTopClients(rankItems(items, "client"));
         } else {
@@ -436,10 +488,29 @@ export function OverviewDashboard({ username }: { username: string }) {
       }
     }
 
+    async function loadBehaviorSummary() {
+      try {
+        const response = await fetch("/api/insights/behaviors", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!response.ok) return;
+        const payload =
+          (await response.json()) as ApiEnvelope<InsightsBehaviorsSummaryPayload>;
+        if (active() && payload.data) {
+          setBehaviorSummary(payload.data);
+        }
+      } catch {
+        // Optional neutral observation strip: keep Overview untouched on error.
+      }
+    }
+
     void loadOverview();
+    void loadCategories();
     void loadRank("applications");
     void loadRank("clients");
     void loadRank("destinations");
+    void loadBehaviorSummary();
     const stopRealtime = subscribeVisibleEventSource(
       "/api/realtime?summary=true",
       (events) => {
@@ -593,8 +664,8 @@ export function OverviewDashboard({ username }: { username: string }) {
         <CategoryDistribution
           variant="category"
           items={categories}
-          loading={rankLoading.applications}
-          emptyMessage={rankErrors.applications}
+          loading={categoriesLoading}
+          emptyMessage={categoriesError}
           className="min-w-0 xl:min-h-[364px]"
         />
       </div>
@@ -626,11 +697,21 @@ export function OverviewDashboard({ username }: { username: string }) {
           loading={rankLoading.destinations}
           emptyMessage={rankErrors.destinations}
           viewAllHref="/destinations"
+          renderName={(item) => {
+            if (item.name !== item.id) {
+              return <LookupValue value={item.name} kind="domain" />;
+            }
+            return item.id === "unknown" ? null : (
+              <LookupValue value={item.id} kind="ip" />
+            );
+          }}
           onItemClick={(item) =>
             router.push(`/destinations?id=${encodeURIComponent(item.id)}`)
           }
         />
       </div>
+
+      <OverviewBehaviorsCard summary={behaviorSummary} />
 
       <GatewayHealth gateway={gateway} />
     </AppLayout>

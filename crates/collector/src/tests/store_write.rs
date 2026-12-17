@@ -414,6 +414,8 @@ async fn new_database_creates_only_control_plane_tables() {
             "ingest_batches",
             "self_host_endpoint_evidence",
             "control_plane_schema_migrations",
+            "gateway_public_addresses",
+            "behavior_episodes",
         ] {
             assert!(
                 tables.iter().any(|name| name == required),

@@ -78,6 +78,15 @@ impl fmt::Display for CapabilityReport {
             write_segments(formatter, "Tunnel Networks", snapshot, |role| {
                 role == crate::topology::SegmentRole::Tunnel
             })?;
+            if snapshot
+                .segments
+                .iter()
+                .any(|segment| segment.role == crate::topology::SegmentRole::Ignore)
+            {
+                write_segments(formatter, "Ignored Networks", snapshot, |role| {
+                    role == crate::topology::SegmentRole::Ignore
+                })?;
+            }
             writeln!(
                 formatter,
                 "Default Gateway: {}",

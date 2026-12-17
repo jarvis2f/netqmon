@@ -9,7 +9,7 @@ export interface ApplicationSummary {
   download_bytes: number;
   packets: number;
   flow_count: number;
-  last_seen: number;
+  last_seen: number | null;
   client_count: number;
   confidence?: number;
   classifier_reason?: string;
@@ -76,7 +76,7 @@ export interface DomainSummary {
   download_bytes: number;
   packets: number;
   flow_count: number;
-  last_seen: number;
+  last_seen: number | null;
 }
 
 export interface DestinationSummary {
@@ -90,14 +90,329 @@ export interface DestinationSummary {
   latitude: number | null;
   longitude: number | null;
   asn: number | null;
-  organization: string | null;
+  /** Geo/ASN organization kept for the existing destination views. */
+  organization?: string | null;
+  /** ISP from the same MMDB record, separate from application organizations. */
+  isp?: string | null;
   upload_bytes: number;
   download_bytes: number;
   packets: number;
   flow_count: number;
   client_count: number;
-  last_seen: number;
+  first_seen?: number | null;
+  last_seen: number | null;
   application_name?: string | null;
+}
+
+/** Bytes that are intentionally not represented by a named row. */
+export interface AssociationBucket {
+  upload_bytes: number;
+  download_bytes: number;
+  packets: number;
+  flow_count: number;
+  first_seen: number | null;
+  last_seen: number | null;
+}
+
+export type AssociationBasis = "rollup_window" | "session_lifetime";
+
+export interface ClientAssociationGroup<T> {
+  items: T[];
+  unattributed: {
+    /** Rows without a usable identity, e.g. sessions without a domain. */
+    unknown: AssociationBucket;
+    /** Rows outside the returned page; their bytes remain in `total`. */
+    other: AssociationBucket;
+  };
+  /** The session scan stopped at its deadline; totals are a lower bound. */
+  partial: boolean;
+  /** More group rows exist than this page returned. */
+  truncated: boolean;
+  total: AssociationBucket;
+  total_items: number;
+  /** Whether `total` is a rollup window aggregate or session-lifetime bytes. */
+  basis: AssociationBasis;
+  /** Coverage object this group should be read with. */
+  coverage_ref: "coverage.rollup" | "coverage.session";
+  /** Destination labels come from session rows even when totals are rollups. */
+  labels_basis?: "session_lifetime";
+  labels_coverage_ref?: "coverage.session";
+}
+
+export interface ClientDetailLoss {
+  known: boolean;
+  rows: number;
+  bytes: number;
+  first_ms: number | null;
+  last_ms: number | null;
+  since_ms: number | null;
+  overlaps_window: boolean;
+}
+
+export interface RollupCoverage {
+  basis: "rollup_window";
+  requested: { from: number; to: number };
+  effective: { from: number; to: number };
+  /** True when the available rollup tiers cover the requested window. */
+  complete: boolean;
+  precision: {
+    tier: string;
+    bucket_ms: number | null;
+    effective_from: number | null;
+    effective_to: number | null;
+    slices: Array<{
+      tier: string;
+      bucket_ms: number | null;
+      from: number;
+      to: number | null;
+    }>;
+  } | null;
+}
+
+export interface ClientCoverage {
+  basis: "session_lifetime";
+  requested: { from: number; to: number };
+  /** Session range actually available after retention clipping. */
+  effective: { from: number; to: number };
+  retained_from: number;
+  retention_clipped: boolean;
+  /** Completeness is durable only from this timestamp onward. */
+  confirmed_from: number | null;
+  history_unconfirmed: boolean;
+  complete: boolean;
+  scan_partial: boolean;
+  page_truncated: boolean;
+  rows_decoded: number;
+  rows_matched: number;
+  parts_skipped: number;
+  detail_loss: ClientDetailLoss;
+}
+
+export interface PortSummary {
+  /** IPv4/IPv6 transport protocol number, e.g. 6 = TCP, 17 = UDP. */
+  protocol: number;
+  port: number;
+  upload_bytes: number;
+  download_bytes: number;
+  packets: number;
+  flow_count: number;
+  first_seen: number | null;
+  last_seen: number | null;
+}
+
+export interface ClientAssociationsPayload {
+  contract: "client-associations-v2";
+  applications: ClientAssociationGroup<ApplicationSummary>;
+  domains: ClientAssociationGroup<DomainSummary>;
+  destinations: ClientAssociationGroup<DestinationSummary>;
+  ports: ClientAssociationGroup<PortSummary>;
+  /** Session-based cross-checks; the named tabs use the rollup groups above. */
+  session: {
+    applications: ClientAssociationGroup<ApplicationSummary>;
+    domains: ClientAssociationGroup<DomainSummary>;
+    destinations: ClientAssociationGroup<DestinationSummary>;
+  };
+  totals: {
+    rollup: AssociationBucket;
+    session: AssociationBucket;
+  };
+  coverage: {
+    rollup: RollupCoverage;
+    session: ClientCoverage;
+  };
+}
+
+export type BehaviorAvailabilityState =
+  "disabled" | "unsupported_backend" | "not_ready" | "ready";
+
+export type BehaviorScope =
+  "internet" | "internal" | "tunnel" | "unknown" | "unspecified";
+
+export type BehaviorRuleId =
+  | "multi_peer_upload"
+  | "sustained_upload"
+  | "sustained_download"
+  | "sustained_bidirectional"
+  | "device_multi_peer_upload";
+
+export type BehaviorLifecycleState =
+  "observing" | "active" | "resolved" | "stale";
+
+export type BehaviorCompleteness =
+  "complete" | "partial" | "stale" | "unavailable";
+
+export type BehaviorReasonCode =
+  | "invalid_window"
+  | "unaligned_window"
+  | "parse_session_id_failed"
+  | "missing_dictionary_entry"
+  | "dropped_contributions"
+  | "detail_loss_overlap"
+  | "retention_clipped"
+  | "history_unconfirmed"
+  | "scan_partial"
+  | "budget_rows_exceeded"
+  | "budget_memory_exceeded"
+  | "budget_time_exceeded"
+  | "budget_candidates_exceeded"
+  | "budget_groups_exceeded"
+  | "budget_peers_exceeded"
+  | "counter_overflow"
+  | "snapshot_inconsistent"
+  | "unsupported_backend"
+  | "not_ready"
+  | "cancelled"
+  | (string & {});
+
+export interface BehaviorWindowBounds {
+  from_ms: number;
+  to_ms: number;
+}
+
+export interface BehaviorCoverage {
+  basis: "contribution_minute" | (string & {});
+  requested: BehaviorWindowBounds | null;
+  effective: BehaviorWindowBounds | null;
+  retained_from: number | null;
+  retention_clipped: boolean;
+  confirmed_from: number | null;
+  history_unconfirmed: boolean;
+  complete: boolean;
+  scan_partial: boolean;
+  detail_loss: ClientDetailLoss;
+  completeness: BehaviorCompleteness;
+  reason_codes: BehaviorReasonCode[];
+}
+
+export interface BehaviorDeviceGroupKey {
+  kind: "device";
+  gateway_id: number;
+  device_id: number;
+  scope: BehaviorScope;
+}
+
+export interface BehaviorPortGroupKey {
+  kind: "port";
+  gateway_id: number;
+  device_id: number;
+  client_ip: string;
+  protocol: number;
+  client_port: number;
+  scope: BehaviorScope;
+}
+
+export type BehaviorGroupKey = BehaviorDeviceGroupKey | BehaviorPortGroupKey;
+
+export interface BehaviorFeatureSummary {
+  upload_bytes: number;
+  download_bytes: number;
+  active_upload_minutes: number;
+  active_download_minutes: number;
+  distinct_remote_ips: number;
+  distinct_remote_ports: number;
+  unique_sessions: number;
+  bidirectional_peers: number;
+  top10_peer_upload_bytes: number;
+  unknown_bytes: number;
+}
+
+export interface BehaviorItem {
+  behavior_id: BehaviorRuleId | (string & {});
+  state: BehaviorLifecycleState;
+  rule_version: string;
+  stable_group_id: string;
+  group: BehaviorGroupKey;
+  window: BehaviorWindowBounds;
+  consecutive_hits: number;
+  consecutive_misses: number;
+  active_since_window_end_ms: number | null;
+  last_evaluated_window_end_ms: number;
+  evidence: BehaviorFeatureSummary | null;
+  last_hit_window?: BehaviorWindowBounds | null;
+  last_hit_evidence?: BehaviorFeatureSummary | null;
+  coverage: BehaviorCoverage;
+}
+
+export interface ClientBehaviorsPayload {
+  contract: "client-behaviors-v1";
+  availability_state: BehaviorAvailabilityState;
+  scope: BehaviorScope;
+  window: BehaviorWindowBounds | null;
+  computed_at_ms: number | null;
+  coverage: BehaviorCoverage;
+  truncated: boolean;
+  items: BehaviorItem[];
+}
+
+export interface BehaviorSummaryClient {
+  id: number;
+  name: string;
+  mac: string | null;
+  ip: string | null;
+}
+
+export interface InsightsBehaviorSummaryItem extends BehaviorItem {
+  client: BehaviorSummaryClient;
+}
+
+export interface InsightsBehaviorsSummaryPayload {
+  contract: "insights-behaviors-summary-v1";
+  availability_state: BehaviorAvailabilityState;
+  scope: BehaviorScope;
+  window: BehaviorWindowBounds | null;
+  computed_at_ms: number | null;
+  coverage: BehaviorCoverage;
+  active_count: number;
+  truncated: boolean;
+  items: InsightsBehaviorSummaryItem[];
+}
+
+export type BehaviorHistoryWindowPreset = "24h" | "7d" | "30d";
+
+export interface BehaviorEpisodeGroup {
+  kind: "device" | "port";
+  client_ip?: string;
+  protocol?: number;
+  client_port?: number;
+}
+
+export interface BehaviorEpisode {
+  behavior_id: BehaviorRuleId | (string & {});
+  state: BehaviorLifecycleState | (string & {});
+  rule_version: string;
+  stable_group_id: string;
+  group: BehaviorEpisodeGroup;
+  started_at_ms: number;
+  ended_at_ms: number | null;
+  active_since_window_end_ms: number;
+  last_evaluated_window_end_ms: number;
+  peak_consecutive_hits: number;
+  peak_window: BehaviorWindowBounds;
+  peak_evidence: BehaviorFeatureSummary | null;
+}
+
+export interface ClientBehaviorHistoryPayload {
+  contract: "client-behaviors-history-v1";
+  availability_state: BehaviorAvailabilityState;
+  scope: BehaviorScope;
+  window: BehaviorWindowBounds | null;
+  retention_days: number;
+  truncated: boolean;
+  items: BehaviorEpisode[];
+}
+
+export interface InsightsBehaviorHistoryItem extends BehaviorEpisode {
+  client: BehaviorSummaryClient;
+}
+
+export interface InsightsBehaviorHistoryPayload {
+  contract: "insights-behaviors-history-v1";
+  availability_state: BehaviorAvailabilityState;
+  scope: BehaviorScope;
+  window: BehaviorWindowBounds | null;
+  retention_days: number;
+  truncated: boolean;
+  items: InsightsBehaviorHistoryItem[];
 }
 
 export interface GeoSummary {
@@ -134,6 +449,7 @@ export interface FlowSummary {
   direction: number;
   domain: string | null;
   organization?: string;
+  organization_name?: string | null;
   application: string;
   application_name?: string | null;
   icon?: IconMetadata | null;
@@ -198,6 +514,8 @@ export interface Insight {
 export interface ApiEnvelope<T> {
   schema_version: number;
   data: T;
+  /** Set when a list response was cut short by the collector query budget. */
+  truncated?: boolean;
   pagination?: {
     limit: number;
     offset?: number;
@@ -409,10 +727,21 @@ export interface RetentionPolicy {
   day_days: number;
 }
 
+export interface StorageUsageBreakdown {
+  sqlite_bytes: number;
+  parquet_bytes: number;
+  traffic_archive_bytes: number;
+  session_archive_bytes: number;
+  contrib_archive_bytes: number;
+  journal_bytes: number;
+  total_bytes: number;
+}
+
 export interface DiagnosticsInfo {
   collector_version: string;
   db_backend: string;
   db_size_bytes: number;
+  storage_usage?: StorageUsageBreakdown | null;
   gateway: {
     id: string;
     name: string;

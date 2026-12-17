@@ -216,12 +216,65 @@ pub(crate) async fn diagnostics(State(state): State<CollectorState>) -> Response
         .gateway_health
         .as_ref()
         .and_then(|health| health.topology.clone());
-    let inner = state.query();
     if let Some(traffic_queries) = &state.traffic_queries {
-        return store::serve(traffic_queries, |queries| {
-            queries.diagnostics(&inner, topology, state.sampling.diagnostics())
-        });
+        let sampling = state.sampling.diagnostics();
+        let plan = {
+            let inner = state.query();
+            match store::serve_or_error(traffic_queries, |queries| {
+                queries.prepare_diagnostics(&inner, topology.clone(), sampling.clone())
+            }) {
+                Ok(plan) => plan,
+                Err(response) => return response,
+            }
+        };
+        return match plan {
+            store::DiagnosticsPlan::Ready(response) => response,
+            store::DiagnosticsPlan::Scan {
+                counts,
+                budget,
+                scan,
+            } => {
+                // Execute cold Parquet scanning off both the global StoreQueries
+                // mutex and the Tokio async worker thread so ingestion and
+                // status endpoints stay unblocked.
+                let scan_outcome = tokio::task::spawn_blocking(move || {
+                    let result = scan.execute(&budget);
+                    (budget, result)
+                })
+                .await;
+                let (budget, result) = match scan_outcome {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        tracing::error!(%error, "diagnostics cold scan task failed");
+                        return api_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "storage_error",
+                            "diagnostics cold scan failed",
+                        );
+                    }
+                };
+                let (session_records, summary, unique_ms, recognition_ms) = match result {
+                    Ok(values) => values,
+                    Err(error) => return store::respond_query_error(error),
+                };
+                let inner = state.query();
+                store::serve(traffic_queries, |queries| {
+                    queries.finish_diagnostics(
+                        &inner,
+                        topology,
+                        sampling,
+                        counts,
+                        &budget,
+                        session_records,
+                        summary,
+                        unique_ms,
+                        recognition_ms,
+                    )
+                })
+            }
+        };
     }
+    let inner = state.query();
     let result = (|| -> Result<Value, String> {
         let ch = inner
             .storage
@@ -261,6 +314,7 @@ pub(crate) async fn diagnostics(State(state): State<CollectorState>) -> Response
             "collector_version": env!("CARGO_PKG_VERSION"),
             "db_backend": inner.storage.backend_name(),
             "db_size_bytes": db_size,
+            "storage_usage": Value::Null,
             "sqlite": Value::Null,
             "gateway": gateway,
             "active_flows": active_flows,

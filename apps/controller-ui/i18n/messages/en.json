@@ -12,6 +12,10 @@
       "refresh": "Refresh",
       "copy": "Copy",
       "copied": "Copied",
+      "copyValue": "Copy {value}",
+      "copyFailed": "Could not copy. Select the text to copy it manually.",
+      "valueActions": "Actions for {value}",
+      "lookUpValue": "Look up {value} on {service} (opens in a new tab)",
       "filter": "Filter",
       "clearAll": "Clear all",
       "viewAll": "View all",
@@ -183,6 +187,7 @@
       "routed_lan": "Routed LAN",
       "tunnel": "Tunnel",
       "wan": "WAN",
+      "ignore": "Ignored",
       "unknown": "Unknown",
       "unresolved": "Unresolved"
     },
@@ -271,7 +276,8 @@
       "updateAvailable": "Update",
       "updateAction": "Update",
       "upToDate": "Up to date",
-      "viewRelease": "View {name} v{version} release notes"
+      "viewRelease": "View {name} v{version} release notes",
+      "storageWarning": "Session storage degraded"
     }
   },
   "auth": {
@@ -348,7 +354,23 @@
     "captureNoTelemetry": "Capture health telemetry has not been reported",
     "offlineThreshold": "No gateway telemetry has arrived within the offline threshold",
     "decodeError": "Realtime snapshot could not be decoded",
-    "loadError": "Unable to load overview"
+    "loadError": "Unable to load overview",
+    "behaviors": {
+      "title": "Traffic Behaviors (10m Internet)",
+      "badge": "Neutral observation",
+      "viewInInsights": "View in Insights",
+      "activeCount": "{count} active",
+      "moreCount": "+{count} more",
+      "moreTruncated": "+{count}+ more",
+      "truncatedBadge": "More in cache",
+      "remoteIps": "{count} remote IPs",
+      "activeMinutes": "{active}/{total}m active",
+      "uploadMetric": "Upload {bytes}",
+      "downloadMetric": "Download {bytes}",
+      "coverageNotice": "Coverage is {completeness}; observations may be incomplete.",
+      "footerNote": "Neutral 10-minute Internet pattern observations — not alerts or application labels; item bytes may overlap and are not added to traffic totals.",
+      "openClientAria": "Open {client} behavior details for {behavior}"
+    }
   },
   "traffic": {
     "title": "Traffic",
@@ -660,6 +682,11 @@
       "waitingTraffic": "Waiting for client traffic",
       "clientOffline": "Client is offline",
       "knownAddresses": "Known addresses",
+      "tabErrorTitle": "This section could not be loaded",
+      "truncated": {
+        "title": "Results may be incomplete",
+        "description": "The collector stopped at its query budget, so some entries may be missing. Narrow the scope to see more."
+      },
       "evidence": {
         "source": "Source",
         "field": "Field",
@@ -673,7 +700,9 @@
         "applications": "Applications",
         "domains": "Domains",
         "destinations": "Destinations",
-        "flows": "Flows"
+        "flows": "Flows",
+        "ports": "Ports",
+        "behaviors": "Behaviors"
       },
       "empty": {
         "noApps": "No applications",
@@ -683,7 +712,181 @@
         "noDestinations": "No destinations",
         "noDestinationsDesc": "No remote endpoints were recorded for this client.",
         "noFlows": "No flows",
-        "noFlowsDesc": "No persisted flows are associated with this client."
+        "noFlowsDesc": "No persisted flows are associated with this client.",
+        "noPorts": "No destination ports",
+        "noPortsDesc": "No remote ports are available for this client in the selected window."
+      },
+      "coverage": {
+        "title": "Session coverage",
+        "retention": "Session detail covers {effectiveFrom} – {effectiveTo}, not the requested {requestedFrom} – {requestedTo}.",
+        "unconfirmed": "Detail completeness is unconfirmed because the durable marker is missing or unreadable.",
+        "detailLoss": "{rows} rows ({bytes}) of session detail were dropped; totals may understate this window.",
+        "partial": "The session scan stopped at its query budget; these totals are a lower bound.",
+        "pageTruncated": "Only the first page of groups is shown; remaining bytes are counted as Other.",
+        "historyUnconfirmed": "Detail completeness is unconfirmed before {from}.",
+        "rollupTitle": "Window traffic coverage",
+        "rollupIncomplete": "Rollup retention does not cover the whole requested window.",
+        "rollupPrecision": "Totals use {tier} rollup buckets ({bucket}); narrower windows may be more precise."
+      },
+      "unattributed": {
+        "title": "Unattributed",
+        "unknown": "Unknown",
+        "other": "Other",
+        "total": "Total",
+        "partial": "Partial scan",
+        "page": "Page truncated"
+      },
+      "ports": {
+        "port": "Port",
+        "firstSeen": "First seen",
+        "lastSeen": "Last seen"
+      },
+      "basis": {
+        "rollup_window": "Rollup window",
+        "session_lifetime": "Session lifetime"
+      },
+      "behaviors": {
+        "title": "Latest completed 10-minute Internet behavior analysis",
+        "subtitle": "Neutral traffic-pattern observations from accounted Internet traffic in the latest completed 10-minute window.",
+        "computedAt": "Updated {time}",
+        "scopeNotice": {
+          "title": "Behavior analysis currently covers Internet scope only",
+          "description": "The selected {selectedScope} scope does not apply here. Showing the latest completed 10-minute Internet behavior analysis without re-querying."
+        },
+        "availability": {
+          "disabledTitle": "Behavior analysis is disabled",
+          "disabledDesc": "Background 10-minute behavior evaluation is turned off in collector configuration.",
+          "unsupportedTitle": "Behavior analysis is not supported on this storage backend",
+          "unsupportedDesc": "Contribution-minute behavior analysis is not available for the active storage backend configuration.",
+          "notReadyTitle": "Waiting for 10 complete minutes of Internet observations after startup",
+          "notReadyDesc": "Behavior evaluation starts once the collector has recorded a full 10-minute completed Internet window after startup."
+        },
+        "empty": {
+          "completeTitle": "No sustained or multi-peer behaviors observed in the latest completed 10-minute Internet window",
+          "completeDesc": "The window was completely evaluated and no multi-peer upload, sustained upload, or sustained download patterns matched.",
+          "incompleteTitle": "Behavior evaluation is incomplete for the latest 10-minute Internet window",
+          "incompleteDesc": "Coverage for this window is partial, stale, or unavailable, so an empty list does not confirm the absence of behavior."
+        },
+        "truncated": {
+          "title": "Behavior list truncated",
+          "description": "This client reached the per-client behavior response limit; additional observed behavior groups may not be shown."
+        },
+        "completeness": {
+          "complete": "Complete",
+          "partial": "Partial",
+          "stale": "Stale",
+          "unavailable": "Unavailable"
+        },
+        "coverage": {
+          "heading": {
+            "complete": "Window coverage",
+            "partial": "Partial window coverage",
+            "stale": "Stale behavior evaluation",
+            "unavailable": "Window coverage unavailable"
+          },
+          "scanPartial": "The background evaluation hit a scan or candidate budget limit; observations may be incomplete."
+        },
+        "reasons": {
+          "invalid_window": "Invalid window bounds",
+          "unaligned_window": "Window not aligned to whole minutes",
+          "parse_session_id_failed": "Session identity decode error",
+          "missing_dictionary_entry": "Missing dictionary reference",
+          "dropped_contributions": "Dropped contribution rows",
+          "detail_loss_overlap": "Detail loss overlaps window",
+          "retention_clipped": "Clipped by retention boundary",
+          "history_unconfirmed": "History completeness unconfirmed",
+          "scan_partial": "Partial scan",
+          "budget_rows_exceeded": "Row read budget reached",
+          "budget_memory_exceeded": "Memory budget reached",
+          "budget_time_exceeded": "Evaluation time budget reached",
+          "budget_candidates_exceeded": "Candidate rotation cap reached",
+          "budget_groups_exceeded": "Group tracking cap reached",
+          "budget_peers_exceeded": "Peer tracking cap reached",
+          "counter_overflow": "Counter overflow guard triggered",
+          "snapshot_inconsistent": "Snapshot consistency check failed",
+          "unsupported_backend": "Unsupported storage backend",
+          "not_ready": "Warming up 10-minute window",
+          "cancelled": "Evaluation cancelled"
+        },
+        "rules": {
+          "multi_peer_upload": {
+            "name": "Multi-Peer Upload",
+            "summary": "Observed upload-heavy traffic from one client port distributed across many distinct remote IPs."
+          },
+          "sustained_upload": {
+            "name": "Sustained Upload",
+            "summary": "Observed sustained Internet upload volume across most minutes of the 10-minute window."
+          },
+          "sustained_download": {
+            "name": "Sustained Download",
+            "summary": "Observed sustained Internet download volume across most minutes of the 10-minute window."
+          },
+          "sustained_bidirectional": {
+            "name": "Sustained Bidirectional Traffic",
+            "summary": "Observed sustained Internet upload and download volume simultaneously across most minutes of the 10-minute window."
+          },
+          "device_multi_peer_upload": {
+            "name": "Cross-Port Multi-Peer Upload",
+            "summary": "Observed upload-heavy traffic from one device distributed across many distinct remote IPs across local ports."
+          }
+        },
+        "states": {
+          "active": "Active",
+          "observing": "Observing",
+          "resolved": "Resolved",
+          "stale": "Stale"
+        },
+        "group": {
+          "device": "Device scope",
+          "port": "Client port"
+        },
+        "lifecycle": {
+          "consecutiveHits": "{count} consecutive hits",
+          "consecutiveMisses": "{count} consecutive misses",
+          "activeSince": "Active since {time}"
+        },
+        "metrics": {
+          "upload": "Upload",
+          "download": "Download",
+          "shareOfTraffic": "{share} of window traffic",
+          "distinctRemoteIps": "Distinct Remote IPs",
+          "distinctRemotePorts": "{count} remote ports",
+          "directedSessions": "Directed Sessions",
+          "bidirectionalPeers": "{count} bidirectional peers",
+          "activeUploadMinutes": "Active Upload Minutes",
+          "minutesRatio": "{active} / {total} min",
+          "activeDownloadMinutesShort": "Download active: {active} / {total} min",
+          "top10PeerUploadShare": "Top-10 Peer Upload Share",
+          "unknownBytesShare": "Unknown Bytes Share",
+          "bidirectionalShare": "Bidirectional Peer Share"
+        },
+        "evidenceUnavailable": "No feature measurement snapshot was recorded for the latest evaluated window.",
+        "lastHitEvidenceNotice": "Showing features from the last matched window ({window}); the latest evaluated window did not trigger this rule.",
+        "drilldownLabel": "Related traffic in window",
+        "drilldownHint": "Opens this client's Internet flows for the same 10-minute window (not an exact client-port subset).",
+        "history": {
+          "title": "Behavior History",
+          "subtitle": "Persisted confirmed behavior episodes (retained up to {days} days).",
+          "windows": {
+            "24h": "24h",
+            "7d": "7d",
+            "30d": "30d"
+          },
+          "empty": "No confirmed behavior episodes recorded in this window.",
+          "truncated": "Showing the latest {count} episodes.",
+          "peakHits": "Peak {count} consecutive windows",
+          "peakWindowLabel": "Peak 10m window",
+          "ongoing": "Ongoing",
+          "drilldownPeak": "Peak window flows",
+          "loadError": "Could not load behavior history."
+        },
+        "methodology": {
+          "title": "Observation scope & interpretation notes",
+          "notClassification": "Behavior observation describes traffic patterns only and is not application, PCDN, or malware identification.",
+          "overlappingTraffic": "Different behavior cards may cover overlapping traffic; do not sum bytes across cards.",
+          "directedSessions": "Session counts reflect directed unique sessions (a bidirectional connection may count up to 2).",
+          "notCompleteMap": "Observed remote peers reflect accounted traffic only and are not a complete network map."
+        }
       }
     }
   },
@@ -710,7 +913,21 @@
     "map": "Map",
     "mapTitle": "Network Traffic Destination Map",
     "mapSubtitle": "Traffic flow from gateway to external destinations",
+    "mapSummary": "{hubs, plural, one {# hub} other {# hubs}} · {destinations, plural, one {# destination} other {# destinations}}",
+    "mapGatewayLegend": "Gateway",
+    "mapControls": "Map controls",
+    "mapZoomIn": "Zoom in",
+    "mapZoomOut": "Zoom out",
+    "mapFitView": "Fit all destinations",
+    "mapPauseMotion": "Pause flow animation",
+    "mapResumeMotion": "Resume flow animation",
+    "mapClearFilter": "Clear country filter",
+    "mapCloseInspector": "Close hub inspector",
+    "mapHubMeta": "{destinations, plural, one {# destination} other {# destinations}} · {flows} flows",
+    "mapZoomHub": "Zoom in to split area",
+    "mapClickClusterHint": "Click to inspect all {count} destinations",
     "sourceGateway": "Source: {name}",
+    "sourceGatewayUnknown": "Source: {name} (location unavailable)",
     "download": "Download",
     "upload": "Upload",
     "total": "Total",
@@ -854,7 +1071,8 @@
       "traffic": "Traffic & Spikes",
       "security": "Security & Tunnel",
       "quality": "Quality & Classification",
-      "system": "System & Capture"
+      "system": "System & Capture",
+      "behaviors": "Traffic Behaviors"
     },
     "matchesCount": "{count} MATCHES",
     "noMatching": "No matching insights",
@@ -872,6 +1090,33 @@
     "evidence": "Evidence",
     "encryptedDnsDisclaimer": "This is a transport/provider rule inference. netqmon does not inspect encrypted DNS contents and does not claim a domain from this observation.",
     "inspectAria": "Inspect evidence for {title}",
+    "behaviors": {
+      "title": "Traffic Behaviors (10m Internet)",
+      "subtitle": "Bounded highlights from the latest completed 10-minute Internet window. Neutral observations only — never alerts or application labels.",
+      "neutralBadge": "Neutral observation",
+      "activeCount": "{count} active",
+      "truncatedBadge": "Showing top {shown} (truncated)",
+      "openClient": "Client behaviors",
+      "openClientAria": "Open {client} behaviors tab for {behavior}",
+      "remoteIps": "{count} remote IPs",
+      "activeMinutes": "{active}/{total}m active",
+      "uploadMetric": "Upload {bytes}",
+      "downloadMetric": "Download {bytes}",
+      "alsoInMultiPeerBadge": "Also observed in 10m Multi-Peer Upload behavior",
+      "coexistenceHeading": "Grouped with Destination Fanout Anomaly",
+      "coexistenceDescription": "The following multi-peer upload observations match a client that also has a Destination Fanout Anomaly in the Insights feed, grouped here to avoid duplicate fan-out notices.",
+      "inspectFanoutInsight": "Inspect fan-out insight",
+      "scopeDistinctionTitle": "Scope distinction",
+      "scopeDistinctionNote": "Destination Fanout Anomaly (destination.fanout_spike) observes clients contacting >= 50/100 distinct remote IPs across the Insights window, whereas Multi-Peer Upload (multi_peer_upload) observes 10-minute Internet client-port upload distribution (>= 500 remote IPs, >= 64 MiB upload, >= 70% upload share, Top-10 peers <= 50%). Both are neutral traffic observations rather than alerts or application labels.",
+      "sidePanelCoexistenceTitle": "Related 10m Multi-Peer Upload observation",
+      "sidePanelCoexistenceDesc": "This client also matched a 10-minute Internet Multi-Peer Upload behavior ({summary}).",
+      "historyTitle": "Recent Behavior History",
+      "historyRetention": "Retained {days}d",
+      "historyEmpty": "No persisted behavior episodes in this window.",
+      "historyOngoing": "Ongoing",
+      "historyPeakHits": "Peak {count} hits",
+      "footerNote": "Behavior highlights do not alter Insight counts, traffic totals, or recognition coverage, and do not infer application identity or intent."
+    },
     "categories": {
       "device": "Device",
       "traffic": "Traffic",
@@ -1070,9 +1315,32 @@
   "settings": {
     "title": "Settings",
     "subtitle": "Manage gateway preferences, telemetry retention, classification rules, Geo databases and system diagnostics",
+    "groups": {
+      "configuration": "Configuration",
+      "system": "System & Diagnostics"
+    },
+    "summary": {
+      "license": "License",
+      "storage": "Storage",
+      "recognition": "Recognition & Geo",
+      "gateway": "Gateway & Dataplane",
+      "community": "Community",
+      "pro": "Pro",
+      "geoOn": "Geo On",
+      "geoOff": "Geo Off",
+      "warningsCount": "{count} warnings",
+      "healthy": "Healthy",
+      "database": "Database"
+    },
+    "sections": {
+      "storageDescription": "Configure historical telemetry retention windows and manage Collector's remote favicon cache.",
+      "recognitionDescription": "Manage classification rules, GeoIP & ASN databases, and anonymous recognition gap reporting."
+    },
     "tabs": {
       "general": "General",
       "license": "License",
+      "storage": "Storage & Cache",
+      "recognition": "Recognition & Geo",
       "iconCache": "Icon Cache",
       "retention": "Storage & Retention",
       "classification": "Classification Rules",
@@ -1093,7 +1361,9 @@
       "account": "Active Account",
       "accountDescription": "Current authenticated console session identity.",
       "role": "Role & Scope",
-      "adminRole": "System Administrator (Admin)"
+      "adminRole": "System Administrator (Admin)",
+      "sessionStatus": "Session Status",
+      "authenticated": "Authenticated"
     },
     "license": {
       "title": "License & Edition",
@@ -1140,6 +1410,8 @@
       "buildDate": "Release / Build Date",
       "fileSize": "File Size",
       "lastModified": "Modified At",
+      "records": "Records",
+      "sourceLabel": "Source",
       "source": "Official Source",
       "autoSourceNotice": "Automatically downloads and installs the latest GeoLite2 City and ASN MMDB databases from the community-synced mirror."
     },
@@ -1179,12 +1451,19 @@
       "collectorVersion": "Collector Version",
       "dbBackend": "Database Backend",
       "dbSize": "Database Size",
+      "parquetSize": "Parquet Archives",
+      "totalStorageSize": "Total Storage",
       "activeFlows": "Active Flows",
       "unknownRatio": "Unknown Ratio",
       "geoDb": "Geo DB",
       "enabled": "Enabled",
       "disabled": "Disabled",
       "gatewayInfo": "Gateway Hardware & System",
+      "gatewayDescription": "Edge probe identity, agent version and Linux kernel.",
+      "collectorTitle": "Collector & Storage",
+      "collectorDescription": "Collector runtime, storage backend and live telemetry metrics.",
+      "online": "Online",
+      "rawPayload": "Raw Diagnostic Telemetry Payload",
       "gatewayName": "Gateway Name",
       "gatewayId": "Gateway ID",
       "agentVersion": "Agent Version",
@@ -1234,11 +1513,14 @@
     },
     "iconCache": {
       "title": "Icon Cache",
-      "description": "Remote favicon cache stored in Collector memory.",
+      "description": "Remote favicon cache persisted on Collector disk.",
       "badge": "Presentation",
       "cardDescription": "External icons fetched through the Collector icon service.",
       "clear": "Clear icon cache",
+      "confirmTitle": "Clear Icon Cache?",
+      "confirmAction": "Clear Cache",
       "confirmClear": "Clear cached external icons?\n\nIcons currently visible may be downloaded again when needed.",
+      "usage": "Capacity usage",
       "clearSuccess": "Icon cache cleared",
       "clearError": "Failed to clear icon cache",
       "loadError": "Failed to load icon cache stats",
@@ -1251,25 +1533,42 @@
       "ttlHours": "{count} hours",
       "ttlSeconds": "{count}s"
     },
+    "storageUsage": {
+      "title": "Storage Usage",
+      "description": "Disk space used by the SQLite control plane, Parquet archives, and journal files.",
+      "total": "Total Storage",
+      "sqlite": "SQLite",
+      "sqliteSubtext": "Control plane & WAL",
+      "parquet": "Parquet Archives",
+      "parquetSubtext": "Traffic, sessions & contrib",
+      "journal": "Journal & Checkpoints",
+      "journalSubtext": "Write-ahead log & snapshots",
+      "trafficArchive": "Traffic Parquet Archive",
+      "sessionArchive": "Session Parquet Archive",
+      "contribArchive": "Contribution Archive",
+      "unavailable": "Storage usage details are unavailable."
+    },
     "retention": {
       "title": "Data Retention",
-      "description": "Configure how long historical data is kept. Setting a value to 0 keeps data forever, except for DNS observations where 0 means keeping only until TTL expires.",
+      "description": "Configure how long historical data is kept. Minute and hour rollups automatically downsample to the next tier when expired; setting a value to 0 keeps data forever, except DNS observations (0 = keep until TTL expires).",
       "storageOverview": "Storage Overview",
+      "rawDataGroup": "Raw Telemetry",
+      "rollupGroup": "Aggregated Rollups",
       "presets": "Retention Presets",
-      "presetStandard": "Standard (30d)",
-      "presetCompact": "Compact (7d)",
-      "presetExtended": "Extended (90d)",
+      "presetStandard": "Standard (7d / 30d)",
+      "presetCompact": "Compact (3d / 30d)",
+      "presetExtended": "Extended (14d / 180d)",
       "daysUnit": "days",
       "flowSessions": "Flow sessions (days)",
       "flowSessionsMin": "Min: 1",
       "dnsObservations": "DNS observations (days)",
       "dnsObservationsMin": "Min: 0 (0 = TTL only)",
       "minuteRollups": "Minute rollups (days)",
-      "minuteRollupsMin": "Min: 1",
+      "minuteRollupsMin": "Min: 1 (rolls up to hourly after expiry)",
       "hourRollups": "Hour rollups (days)",
-      "hourRollupsMin": "Min: 0 (0 = forever)",
+      "hourRollupsMin": "Min: 0 (0 = forever; rolls up to daily after expiry)",
       "dayRollups": "Day rollups (days)",
-      "dayRollupsMin": "Min: 0 (0 = forever)",
+      "dayRollupsMin": "Min: 0 (0 = forever; deleted after expiry)",
       "save": "Save Changes",
       "saving": "Saving…",
       "runNow": "Run Cleanup Now",
@@ -1319,7 +1618,10 @@
       "dropRate": "Sample drop rate",
       "theoretical": "Theoretical maximum",
       "basis": "Impact uses observed sample bytes, network traffic and drops. The theoretical maximum uses the current flow budget and recent flow rate. New flows are estimated from observed tuples.",
-      "privacy": "Sampling captures portions of original network payload for Collector DPI in memory. Raw payload is released after analysis and is never stored, logged or returned by the API. Configure sampling on the Agent or in LuCI."
+      "privacy": "Sampling captures portions of original network payload for Collector DPI in memory. Raw payload is released after analysis and is never stored, logged or returned by the API. Configure sampling on the Agent or in LuCI.",
+      "showDetails": "Show detailed sampling telemetry",
+      "hideDetails": "Hide detailed sampling telemetry",
+      "engineStatus": "DPI Engine"
     }
   },
   "policies": {

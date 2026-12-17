@@ -1,9 +1,10 @@
 {
   "name": "@netqmon/controller-ui",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "scripts": {
     "dev": "vite",
+    "dev:mock": "node scripts/dev-mock.mjs",
     "build": "tsc -b && vite build",
     "e2e": "vite build && playwright test",
     "e2e:server": "node tests/e2e/support/e2e-server.mjs",

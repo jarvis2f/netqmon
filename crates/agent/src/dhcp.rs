@@ -36,6 +36,17 @@ pub(super) struct DhcpObservation {
     pub(super) metadata: DhcpMetadata,
 }
 
+impl DhcpObservation {
+    pub(super) fn device_address(
+        &self,
+        topology: &crate::topology::TopologyContext,
+    ) -> Option<IpAddr> {
+        // A Discover without an IP can arrive from either side of a shared bridge.
+        self.ip
+            .filter(|address| !topology.is_excluded_device_address(*address))
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn read_leases(path: &Path) -> Result<Vec<DhcpLease>, DhcpLeaseReadError> {
     let contents = fs::read_to_string(path).map_err(DhcpLeaseReadError::Io)?;
@@ -101,6 +112,7 @@ pub(super) fn parse_packet(payload: &[u8]) -> Result<DhcpObservation, DhcpPacket
 
     let mut hostname = None;
     let mut requested_ip = None;
+    let mut discover = false;
     let mut parameter_request_list = Vec::new();
     let mut vendor_class = None;
     let mut client_identifier = Vec::new();
@@ -130,6 +142,7 @@ pub(super) fn parse_packet(payload: &[u8]) -> Result<DhcpObservation, DhcpPacket
                     value[0], value[1], value[2], value[3],
                 )));
             }
+            53 if value == [1] => discover = true,
             55 => parameter_request_list = value.to_vec(),
             60 => vendor_class = ascii_option(value),
             61 => client_identifier = value.to_vec(),
@@ -138,9 +151,13 @@ pub(super) fn parse_packet(payload: &[u8]) -> Result<DhcpObservation, DhcpPacket
         index += length;
     }
 
-    let ciaddr = ipv4_at(payload, 12);
-    let yiaddr = ipv4_at(payload, 16);
-    let ip = yiaddr.or(ciaddr).or(requested_ip);
+    let ip = if discover {
+        None
+    } else {
+        ipv4_at(payload, 16)
+            .or_else(|| ipv4_at(payload, 12))
+            .or(requested_ip)
+    };
     Ok(DhcpObservation {
         mac,
         ip,
@@ -347,6 +364,56 @@ mod tests {
         assert_eq!(
             observation.metadata.client_identifier,
             vec![1, 2, 0, 0, 0, 20]
+        );
+    }
+
+    #[test]
+    fn shared_bridge_discover_does_not_admit_device_metadata() {
+        use crate::topology::{NetworkSegment, SegmentRole, SegmentSource, TopologyContext};
+
+        let mut topology = TopologyContext::default();
+        topology
+            .add_interface_address("192.168.3.1".parse().unwrap(), 24)
+            .unwrap();
+        topology.snapshot.segments.push(NetworkSegment {
+            subnet: "192.168.216.0/24".parse().unwrap(),
+            interface: None,
+            role: SegmentRole::Wan,
+            source: SegmentSource::KernelRoute,
+            confidence: 85,
+        });
+        let mut packet = vec![0_u8; 240];
+        packet[0] = 1;
+        packet[2] = 6;
+        packet[28..34].copy_from_slice(&[2, 0, 0, 0, 0, 20]);
+        packet[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        packet.extend_from_slice(&[53, 1, 1, 12, 3, b't', b'v', b'1', 55, 2, 1, 6, 255]);
+
+        let discover = parse_packet(&packet).unwrap();
+        assert_eq!(discover.hostname.as_deref(), Some("tv1"));
+        assert_eq!(discover.device_address(&topology), None);
+
+        // A preferred IP carried by Discover still cannot identify the client.
+        packet.pop();
+        packet.extend_from_slice(&[50, 4, 192, 168, 3, 20, 255]);
+        assert_eq!(
+            parse_packet(&packet).unwrap().device_address(&topology),
+            None
+        );
+
+        packet[242] = 3; // DHCPREQUEST with the requested LAN address.
+        let request = parse_packet(&packet).unwrap();
+        assert_eq!(
+            request.device_address(&topology),
+            Some("192.168.3.20".parse().unwrap())
+        );
+        assert_eq!(request.metadata.parameter_request_list, [1, 6]);
+
+        let length = packet.len();
+        packet[length - 3] = 216;
+        assert_eq!(
+            parse_packet(&packet).unwrap().device_address(&topology),
+            None
         );
     }
 

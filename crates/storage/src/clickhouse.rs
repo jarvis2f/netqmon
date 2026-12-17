@@ -22,10 +22,12 @@ use netqmon_protocol::v1::{FlowLifecycle, TelemetryBatch};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::domain::is_ip_literal_domain;
 use crate::{
-    ActiveFlow, DeviceEvidenceRecord, DeviceIdentityUpdate, FlowAttribution, FlowKey,
-    GatewayRecord, PersistDisposition, RetentionPolicy, SessionRecord, StorageBackend,
-    StorageError, StorageResult, TrafficTotal, UserRecord, flow_lifecycle_end_at,
+    ActiveFlow, BehaviorEpisodeQuery, BehaviorEpisodeRecord, DeviceEvidenceRecord,
+    DeviceIdentityUpdate, FlowAttribution, FlowKey, GatewayPublicAddressRecord, GatewayRecord,
+    PersistDisposition, RetentionPolicy, SessionRecord, StorageBackend, StorageError,
+    StorageResult, TrafficTotal, UserRecord, flow_lifecycle_end_at,
 };
 
 fn flow_scope_name(value: i32) -> &'static str {
@@ -69,7 +71,7 @@ const PROTOCOL_ONLY_APPLICATION_MIGRATION: &str =
     include_str!("../../../migrations/clickhouse/0006_protocol_only_app_rollup.sql");
 const PROTOCOL_APPLICATION_ROLLUP_MIGRATION: &str =
     include_str!("../../../migrations/clickhouse/0007_protocol_application_rollup.sql");
-const MIGRATIONS: [(u32, &str); 8] = [
+const MIGRATIONS: [(u32, &str); 10] = [
     (1, INITIAL_MIGRATION),
     (2, PROTOCOL_MIGRATION),
     (3, BATCH_DEDUPLICATION_MIGRATION),
@@ -80,6 +82,14 @@ const MIGRATIONS: [(u32, &str); 8] = [
     (
         8,
         include_str!("../../../migrations/clickhouse/0008_device_type_override.sql"),
+    ),
+    (
+        9,
+        include_str!("../../../migrations/clickhouse/0009_gateway_public_addresses.sql"),
+    ),
+    (
+        10,
+        include_str!("../../../migrations/clickhouse/0010_behavior_episodes.sql"),
     ),
 ];
 const MINUTE_MS: i64 = 60 * 1_000;
@@ -533,6 +543,17 @@ struct IngestBatchKey<'a> {
     gateway_id: &'a str,
     boot_id: &'a str,
     sequence: u64,
+}
+
+/// Client identity resolved from committed ClickHouse rows for the read-only
+/// behavior endpoints.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClickHouseBehaviorClient {
+    pub id: i64,
+    pub gateway_id: String,
+    pub mac: Vec<u8>,
+    pub name: String,
+    pub ip: Option<String>,
 }
 
 impl ClickHouseStorage {
@@ -1145,6 +1166,7 @@ impl ClickHouseStorage {
     /// # Errors
     ///
     /// Returns `StorageError` when either ClickHouse query fails.
+    #[allow(clippy::too_many_arguments)]
     pub fn query_traffic_breakdown(
         &self,
         from_ms: u64,
@@ -1155,6 +1177,7 @@ impl ClickHouseStorage {
         scope: Option<i64>,
         direction: Option<i64>,
         bucket_ms: u64,
+        include_points: bool,
     ) -> StorageResult<Value> {
         let from = to_i64(from_ms);
         let to = to_i64(to_ms);
@@ -1162,29 +1185,33 @@ impl ClickHouseStorage {
         let scope_clause = scope.map_or_else(String::new, |value| format!(" AND scope = {value}"));
         let direction_clause =
             direction.map_or_else(String::new, |value| format!(" AND direction = {value}"));
-        let points_sql = format!(
-            "SELECT intDiv(timestamp, {bucket}) * {bucket} AS bucket_timestamp,
-                    sum(upload_bytes) AS upload_bytes, sum(download_bytes) AS download_bytes,
-                    sum(packets) AS packets, sum(flow_count) AS flow_count
-             FROM traffic_scope_minute
-             WHERE timestamp >= {from} AND timestamp < {to}{scope_clause}{direction_clause}
-             GROUP BY bucket_timestamp ORDER BY bucket_timestamp FORMAT JSON"
-        );
-        let points_result = self.client.query_json(&points_sql)?;
-        let points = points_result["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|row| {
-                json!({
-                    "timestamp": json_i64(&row["bucket_timestamp"]),
-                    "upload_bytes": json_i64(&row["upload_bytes"]),
-                    "download_bytes": json_i64(&row["download_bytes"]),
-                    "packets": json_i64(&row["packets"]),
-                    "flow_count": json_i64(&row["flow_count"]),
+        let points = if include_points {
+            let points_sql = format!(
+                "SELECT intDiv(timestamp, {bucket}) * {bucket} AS bucket_timestamp,
+                        sum(upload_bytes) AS upload_bytes, sum(download_bytes) AS download_bytes,
+                        sum(packets) AS packets, sum(flow_count) AS flow_count
+                 FROM traffic_scope_minute
+                 WHERE timestamp >= {from} AND timestamp < {to}{scope_clause}{direction_clause}
+                 GROUP BY bucket_timestamp ORDER BY bucket_timestamp FORMAT JSON"
+            );
+            let points_result = self.client.query_json(&points_sql)?;
+            points_result["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|row| {
+                    json!({
+                        "timestamp": json_i64(&row["bucket_timestamp"]),
+                        "upload_bytes": json_i64(&row["upload_bytes"]),
+                        "download_bytes": json_i64(&row["download_bytes"]),
+                        "packets": json_i64(&row["packets"]),
+                        "flow_count": json_i64(&row["flow_count"]),
+                    })
                 })
-            })
-            .collect::<Vec<_>>();
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
 
         let (select, from_sql, group_sql, order_sql, paginated) = match group_by {
             "client" => (
@@ -1727,6 +1754,139 @@ impl ClickHouseStorage {
         Ok(true)
     }
 
+    /// Minimal client identity resolved from committed ClickHouse rows for the
+    /// read-only behavior endpoints.
+    ///
+    /// The collector must never open a SQLite connection on this backend, so
+    /// identity, display name and primary address are read directly from the
+    /// `devices` and `device_addresses` tables with a bounded timeout and row
+    /// cap. The same MAC may appear under more than one gateway; callers match
+    /// on both fields and never merge their histories.
+    ///
+    /// # Errors
+    ///
+    /// Returns backend errors from the bounded device or address lookups.
+    pub fn behavior_clients(&self, ids: &[i64]) -> StorageResult<Vec<ClickHouseBehaviorClient>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique_ids = ids.to_vec();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+        unique_ids.truncate(1024);
+        let id_list = unique_ids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let client = self.client.with_timeout_ms(2_000);
+        let sql = format!(
+            "SELECT id, gateway_id, mac, hostname, display_name
+             FROM devices FINAL WHERE id IN ({id_list})
+             ORDER BY id, gateway_id LIMIT 1024 FORMAT JSON"
+        );
+        let result = client.query_json(&sql)?;
+        let Some(rows) = result["data"].as_array() else {
+            return Ok(Vec::new());
+        };
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let address_sql = format!(
+            "SELECT device_id, ip FROM device_addresses FINAL
+             WHERE device_id IN ({id_list})
+             ORDER BY device_id, last_seen DESC, ip
+             LIMIT 1 BY device_id LIMIT 1024 FORMAT JSON"
+        );
+        let addresses = client.query_json(&address_sql)?;
+        let mut primary_ip = HashMap::<i64, Option<String>>::new();
+        if let Some(address_rows) = addresses["data"].as_array() {
+            for address in address_rows {
+                primary_ip
+                    .entry(json_i64(&address["device_id"]))
+                    .or_insert_with(|| {
+                        address["ip"]
+                            .as_str()
+                            .and_then(|hex| from_hex(hex).ok())
+                            .map(|bytes| format_ip_bytes(&bytes))
+                    });
+            }
+        }
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let id = json_i64(&row["id"]);
+                let mac = row["mac"]
+                    .as_str()
+                    .and_then(|hex| from_hex(hex).ok())
+                    .unwrap_or_default();
+                let name =
+                    first_non_empty(&[row["display_name"].as_str(), row["hostname"].as_str()])
+                        .unwrap_or_else(|| match mac.len() {
+                            6 => format_mac_bytes(&mac),
+                            _ => format!("Client #{id}"),
+                        });
+                ClickHouseBehaviorClient {
+                    id,
+                    gateway_id: row["gateway_id"].as_str().unwrap_or_default().to_owned(),
+                    mac,
+                    name,
+                    ip: primary_ip.get(&id).cloned().flatten(),
+                }
+            })
+            .collect())
+    }
+
+    /// Resolves which of the supplied MACs belong to a registered device on
+    /// the gateway. Used by the live behavior feed to mirror the Local
+    /// projection's `DeviceId::UNIDENTIFIED` rule without reading the journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns backend errors from the bounded device lookup.
+    pub fn behavior_known_device_macs(
+        &self,
+        gateway_id: &str,
+        macs: &[Vec<u8>],
+    ) -> StorageResult<HashSet<Vec<u8>>> {
+        let mut unique_macs = macs
+            .iter()
+            .filter(|mac| mac.len() == 6)
+            .map(|mac| to_hex(mac))
+            .collect::<Vec<_>>();
+        unique_macs.sort_unstable();
+        unique_macs.dedup();
+        if unique_macs.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let escaped_gateway = escape_sql(gateway_id);
+        let client = self.client.with_timeout_ms(2_000);
+        let mut known = HashSet::new();
+        for chunk in unique_macs.chunks(512) {
+            let mac_list = chunk
+                .iter()
+                .map(|mac| format!("'{mac}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT mac FROM devices FINAL
+                 WHERE gateway_id = '{escaped_gateway}' AND mac IN ({mac_list})
+                 ORDER BY mac LIMIT 512 FORMAT JSON"
+            );
+            let result = client.query_json(&sql)?;
+            for mac in result["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row["mac"].as_str())
+                .filter_map(|hex| from_hex(hex).ok())
+            {
+                known.insert(mac);
+            }
+        }
+        Ok(known)
+    }
+
     /// Queries one of the client detail relations exposed by the collector API.
     ///
     /// # Errors
@@ -1824,6 +1984,10 @@ impl ClickHouseStorage {
             .as_array()
             .into_iter()
             .flatten()
+            .filter(|row| {
+                relation != "domains"
+                    || !is_ip_literal_domain(row["domain"].as_str().unwrap_or_default())
+            })
             .map(|row| match relation {
                 "applications" => json!({
                     "application_id": row["application_id"].as_str().unwrap_or("unknown"),
@@ -2321,6 +2485,11 @@ impl ClickHouseStorage {
         };
         let evidence_by_device = self.device_identity_evidence_by_keys(&device_keys)?;
         for row in &rows {
+            if relation == "domains"
+                && is_ip_literal_domain(row["domain"].as_str().unwrap_or_default())
+            {
+                continue;
+            }
             let item = match relation {
                 "clients" => {
                     let mac_hex = row["mac"].as_str().unwrap_or_default();
@@ -2493,8 +2662,12 @@ impl ClickHouseStorage {
         let mut items = Vec::new();
         if let Some(rows) = res["data"].as_array() {
             for r in rows {
+                let domain = r["domain"].as_str().unwrap_or("");
+                if is_ip_literal_domain(domain) {
+                    continue;
+                }
                 items.push(json!({
-                    "domain": r["domain"].as_str().unwrap_or(""),
+                    "domain": domain,
                     "upload_bytes": r["up"].as_i64().or_else(|| r["up"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
                     "download_bytes": r["down"].as_i64().or_else(|| r["down"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
                     "packets": r["pkts"].as_i64().or_else(|| r["pkts"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0),
@@ -2834,6 +3007,200 @@ impl StorageBackend for ClickHouseStorage {
         } else {
             Ok(None)
         }
+    }
+
+    fn record_gateway_public_address(
+        &mut self,
+        gateway_id: &str,
+        address: &str,
+        now_ms: u64,
+    ) -> StorageResult<bool> {
+        let sql = format!(
+            "SELECT seq, address FROM gateway_public_addresses
+             WHERE gateway_id = '{}' ORDER BY seq DESC LIMIT 1 FORMAT JSON",
+            escape_sql(gateway_id)
+        );
+        let result = self.client.query_json(&sql)?;
+        let latest = result["data"].as_array().and_then(|rows| rows.first());
+        if latest
+            .and_then(|row| row["address"].as_str())
+            .is_some_and(|latest| latest == address)
+        {
+            return Ok(false);
+        }
+        let seq = latest
+            .map_or(0, |row| json_u64(&row["seq"]))
+            .saturating_add(1);
+        let record = json!({
+            "gateway_id": gateway_id,
+            "seq": seq,
+            "address": address,
+            "updated_at": to_i64(now_ms),
+        });
+        self.client
+            .insert_json_each_row("gateway_public_addresses", &[record])?;
+        Ok(true)
+    }
+
+    fn gateway_public_address(
+        &self,
+        gateway_id: &str,
+    ) -> StorageResult<Option<GatewayPublicAddressRecord>> {
+        let sql = format!(
+            "SELECT address, updated_at FROM gateway_public_addresses
+             WHERE gateway_id = '{}' ORDER BY seq DESC LIMIT 1 FORMAT JSON",
+            escape_sql(gateway_id)
+        );
+        let result = self.client.query_json(&sql)?;
+        Ok(result["data"]
+            .as_array()
+            .and_then(|rows| rows.first())
+            .map(|row| GatewayPublicAddressRecord {
+                address: row["address"].as_str().unwrap_or_default().to_owned(),
+                updated_at: json_u64(&row["updated_at"]),
+            }))
+    }
+
+    fn upsert_behavior_episode(&mut self, record: &BehaviorEpisodeRecord) -> StorageResult<()> {
+        let row = json!({
+            "gateway_id": record.gateway_id,
+            "device_mac": to_hex(&record.device_mac),
+            "behavior_id": record.behavior_id,
+            "stable_group_id": record.stable_group_id,
+            "rule_version": record.rule_version,
+            "active_since_window_end_ms": record.active_since_window_end_ms,
+            "group_kind": record.group_kind,
+            "client_ip": record.client_ip,
+            "protocol": record.protocol,
+            "client_port": record.client_port,
+            "state": record.state,
+            "retracted": 0_u8,
+            "started_at_ms": record.started_at_ms,
+            "ended_at_ms": record.ended_at_ms,
+            "last_evaluated_window_end_ms": record.last_evaluated_window_end_ms,
+            "peak_consecutive_hits": record.peak_consecutive_hits,
+            "peak_window_from_ms": record.peak_window_from_ms,
+            "peak_window_to_ms": record.peak_window_to_ms,
+            "peak_evidence_json": record.peak_evidence_json,
+            "updated_at_ms": record.updated_at_ms,
+        });
+        self.client
+            .with_timeout_ms(2_000)
+            .insert_json_each_row("behavior_episodes", &[row])
+    }
+
+    fn retract_behavior_episode(
+        &mut self,
+        gateway_id: &str,
+        device_mac: &[u8],
+        behavior_id: &str,
+        stable_group_id: &str,
+        rule_version: &str,
+        active_since_window_end_ms: i64,
+        updated_at_ms: i64,
+    ) -> StorageResult<()> {
+        let row = json!({
+            "gateway_id": gateway_id,
+            "device_mac": to_hex(device_mac),
+            "behavior_id": behavior_id,
+            "stable_group_id": stable_group_id,
+            "rule_version": rule_version,
+            "active_since_window_end_ms": active_since_window_end_ms,
+            "group_kind": "device",
+            "client_ip": Value::Null,
+            "protocol": Value::Null,
+            "client_port": Value::Null,
+            "state": "retracted",
+            "retracted": 1_u8,
+            "started_at_ms": active_since_window_end_ms,
+            "ended_at_ms": active_since_window_end_ms,
+            "last_evaluated_window_end_ms": active_since_window_end_ms,
+            "peak_consecutive_hits": 0_u64,
+            "peak_window_from_ms": active_since_window_end_ms,
+            "peak_window_to_ms": active_since_window_end_ms,
+            "peak_evidence_json": "{}",
+            "updated_at_ms": updated_at_ms,
+        });
+        self.client
+            .with_timeout_ms(2_000)
+            .insert_json_each_row("behavior_episodes", &[row])
+    }
+
+    fn query_behavior_episodes(
+        &self,
+        query: &BehaviorEpisodeQuery,
+    ) -> StorageResult<Vec<BehaviorEpisodeRecord>> {
+        let limit = query.limit.clamp(1, 200);
+        let mut filters = vec![
+            "retracted = 0".to_owned(),
+            format!("last_evaluated_window_end_ms >= {}", query.from_ms),
+            format!("started_at_ms < {}", query.to_ms),
+        ];
+        if let Some(gateway_id) = &query.gateway_id {
+            filters.push(format!("gateway_id = '{}'", escape_sql(gateway_id)));
+        }
+        if let Some(device_mac) = &query.device_mac {
+            filters.push(format!("device_mac = '{}'", to_hex(device_mac)));
+        }
+        if let Some(behavior_id) = &query.behavior_id {
+            filters.push(format!("behavior_id = '{}'", escape_sql(behavior_id)));
+        }
+        let sql = format!(
+            "SELECT gateway_id, device_mac, behavior_id, stable_group_id, rule_version,
+                    active_since_window_end_ms, group_kind, client_ip, protocol, client_port,
+                    state, started_at_ms, ended_at_ms, last_evaluated_window_end_ms,
+                    peak_consecutive_hits, peak_window_from_ms, peak_window_to_ms,
+                    peak_evidence_json, updated_at_ms
+             FROM behavior_episodes FINAL
+             WHERE {}
+             ORDER BY last_evaluated_window_end_ms DESC, started_at_ms DESC,
+                      gateway_id ASC, device_mac ASC, behavior_id ASC, stable_group_id ASC
+             LIMIT {limit} FORMAT JSON",
+            filters.join(" AND ")
+        );
+        let result = self.client.with_timeout_ms(2_000).query_json(&sql)?;
+        let Some(rows) = result["data"].as_array() else {
+            return Ok(Vec::new());
+        };
+        Ok(rows
+            .iter()
+            .map(|row| BehaviorEpisodeRecord {
+                gateway_id: row["gateway_id"].as_str().unwrap_or_default().to_owned(),
+                device_mac: row["device_mac"]
+                    .as_str()
+                    .and_then(|hex| from_hex(hex).ok())
+                    .unwrap_or_default(),
+                behavior_id: row["behavior_id"].as_str().unwrap_or_default().to_owned(),
+                stable_group_id: row["stable_group_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                rule_version: row["rule_version"].as_str().unwrap_or_default().to_owned(),
+                active_since_window_end_ms: json_i64(&row["active_since_window_end_ms"]),
+                group_kind: row["group_kind"].as_str().unwrap_or_default().to_owned(),
+                client_ip: row["client_ip"].as_str().map(ToOwned::to_owned),
+                protocol: row["protocol"].as_u64().and_then(|v| u8::try_from(v).ok()),
+                client_port: row["client_port"]
+                    .as_u64()
+                    .and_then(|v| u16::try_from(v).ok()),
+                state: row["state"].as_str().unwrap_or_default().to_owned(),
+                started_at_ms: json_i64(&row["started_at_ms"]),
+                ended_at_ms: (!row["ended_at_ms"].is_null()).then(|| json_i64(&row["ended_at_ms"])),
+                last_evaluated_window_end_ms: json_i64(&row["last_evaluated_window_end_ms"]),
+                peak_consecutive_hits: json_u64(&row["peak_consecutive_hits"]),
+                peak_window_from_ms: json_i64(&row["peak_window_from_ms"]),
+                peak_window_to_ms: json_i64(&row["peak_window_to_ms"]),
+                peak_evidence_json: row["peak_evidence_json"]
+                    .as_str()
+                    .unwrap_or("{}")
+                    .to_owned(),
+                updated_at_ms: json_i64(&row["updated_at_ms"]),
+            })
+            .collect())
+    }
+
+    fn prune_behavior_episodes(&mut self, _cutoff_ms: i64) -> StorageResult<u64> {
+        Ok(0)
     }
 
     fn save_gateway(
@@ -4007,13 +4374,42 @@ pub fn from_hex(s: &str) -> StorageResult<Vec<u8>> {
         .collect()
 }
 
-fn device_id_from_mac(mac: &[u8]) -> i64 {
+/// Stable 64-bit identifier for a MAC-addressed device.
+///
+/// This is the same value persisted in `devices.id`, so a live behavior feed
+/// reconstructed from a committed batch groups under the identifier clients
+/// already use.
+#[must_use]
+pub fn behavior_device_id(mac: &[u8]) -> u64 {
+    fnv1a(mac) & 0x7fff_ffff_ffff_ffff
+}
+
+/// Stable non-zero identifier for a gateway name.
+///
+/// ClickHouse keeps gateways as text. The bounded behavior cache still needs a
+/// numeric key that never merges two gateways, so it derives one from the name.
+#[must_use]
+pub fn behavior_gateway_id(gateway: &str) -> u64 {
+    fnv1a(gateway.as_bytes()).max(1)
+}
+
+/// Stable identifier for an application attribution.
+#[must_use]
+pub fn behavior_application_id(application: &str) -> u64 {
+    fnv1a(application.as_bytes())
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in mac {
+    for &b in bytes {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    (hash & 0x7fff_ffff_ffff_ffff) as i64
+    hash
+}
+
+fn device_id_from_mac(mac: &[u8]) -> i64 {
+    behavior_device_id(mac) as i64
 }
 
 fn ip_version(ip: &[u8]) -> Option<u8> {
@@ -4086,6 +4482,15 @@ fn format_mac_bytes(bytes: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect::<Vec<_>>()
         .join(":")
+}
+
+fn first_non_empty(values: &[Option<&str>]) -> Option<String> {
+    values
+        .iter()
+        .flatten()
+        .map(|value| value.trim())
+        .find(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 #[cfg(test)]

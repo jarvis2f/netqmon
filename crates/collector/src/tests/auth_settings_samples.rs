@@ -256,11 +256,11 @@ async fn settings_retention_endpoints_and_manual_run() {
     assert_eq!(response.status(), StatusCode::OK);
     let json = parse_json(response).await;
     assert_eq!(json["schema_version"], 1);
-    assert_eq!(json["data"]["flow_sessions_days"], 1);
-    assert_eq!(json["data"]["dns_days"], 7);
-    assert_eq!(json["data"]["minute_days"], 30);
-    assert_eq!(json["data"]["hour_days"], 365);
-    assert_eq!(json["data"]["day_days"], 0);
+    assert_eq!(json["data"]["flow_sessions_days"], 7);
+    assert_eq!(json["data"]["dns_days"], 0);
+    assert_eq!(json["data"]["minute_days"], 1);
+    assert_eq!(json["data"]["hour_days"], 7);
+    assert_eq!(json["data"]["day_days"], 30);
 
     let response = router
         .clone()
@@ -349,7 +349,7 @@ async fn settings_icon_cache_endpoints_report_and_clear_stats() {
     assert_eq!(json["entry_count"], 0);
     assert_eq!(json["weighted_size_bytes"], 0);
     assert_eq!(json["capacity_bytes"], 32 * 1024 * 1024);
-    assert_eq!(json["positive_ttl_seconds"], 24 * 60 * 60);
+    assert_eq!(json["positive_ttl_seconds"], 30 * 24 * 60 * 60);
     assert_eq!(json["negative_ttl_seconds"], 60 * 60);
 
     let response = router
@@ -414,6 +414,20 @@ async fn settings_diagnostics_endpoint() {
     assert_eq!(json["schema_version"], 1);
     assert_eq!(json["data"]["db_backend"], "local");
     assert!(json["data"]["db_size_bytes"].as_i64().unwrap() > 0);
+    let usage = &json["data"]["storage_usage"];
+    let sqlite_bytes = usage["sqlite_bytes"].as_u64().unwrap();
+    let parquet_bytes = usage["parquet_bytes"].as_u64().unwrap();
+    let traffic_archive_bytes = usage["traffic_archive_bytes"].as_u64().unwrap();
+    let session_archive_bytes = usage["session_archive_bytes"].as_u64().unwrap();
+    let contrib_archive_bytes = usage["contrib_archive_bytes"].as_u64().unwrap();
+    let journal_bytes = usage["journal_bytes"].as_u64().unwrap();
+    let total_bytes = usage["total_bytes"].as_u64().unwrap();
+    assert!(sqlite_bytes > 0);
+    assert_eq!(
+        parquet_bytes,
+        traffic_archive_bytes + session_archive_bytes + contrib_archive_bytes
+    );
+    assert_eq!(total_bytes, sqlite_bytes + parquet_bytes + journal_bytes);
     assert!(json["data"]["sqlite"]["page_size_bytes"].as_i64().unwrap() > 0);
     assert!(json["data"]["sqlite"]["freelist_pages"].as_i64().unwrap() >= 0);
     assert!(json["data"]["sqlite"]["wal_file_bytes"].is_null());

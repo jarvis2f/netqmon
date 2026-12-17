@@ -43,3 +43,22 @@ export function protocolDisplayName(protocol: string): string {
     ? PROTOCOL_LABELS[normalized]
     : formatIdentifier(protocol);
 }
+
+/** Return a trimmed classifier field value unless it is empty or `"unknown"`. */
+export function knownClassifierValue(value?: string | null): string | null {
+  const trimmed = value?.trim();
+  return trimmed && trimmed.toLowerCase() !== "unknown" ? trimmed : null;
+}
+
+/** Pick the secondary flow classification label: traffic role, then organization, or null. */
+export function flowClassificationSecondary(flow: {
+  traffic_role?: string | null;
+  organization_name?: string | null;
+  organization?: string | null;
+}): string | null {
+  return (
+    knownClassifierValue(flow.traffic_role) ??
+    knownClassifierValue(flow.organization_name) ??
+    knownClassifierValue(flow.organization)
+  );
+}

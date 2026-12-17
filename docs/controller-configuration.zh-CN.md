@@ -42,13 +42,19 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 | `NETQMON_TRAFFIC_DATA_DIR` | `<NETQMON_COLLECTOR_DATABASE_PATH>.traffic` | 独立流量数据目录（存放 `journal-*.log`、`ingest-seal.json`、`ingest-checkpoint.json`、`ingest-batches.log`、`.traffic-writer.lock` 与 `traffic-archive/` 下的 `manifest-*.json`、`part-*.parquet`）。`NETQMON_STORAGE_BACKEND=local` 时由读写与维护路径共用。 |
 | `NETQMON_HOT_SESSION_MAX_BYTES` | `67108864`（64 MiB） | 本地后端热会话的最大常驻字节数。预算耗尽时遥测写入会返回 `503 CapacityExhausted: hot session budget exceeded`，网关及其客户端会显示离线，直到会话归档或调高上限。繁忙网关可提高到 `268435456`（256 MiB）。该值只约束内存占用，不改变保留期。 |
 | `NETQMON_LICENSE_STATE_PATH` | `/data/license.json` | 持久化许可证身份与安装凭据。必须位于持久化的 `/data` 中，确保替换容器后安装实例 ID 不变。 |
+| `NETQMON_ICON_CACHE_PATH` | `<NETQMON_COLLECTOR_DATABASE_PATH 所在目录>/icon-cache.db`（默认 `/data/icon-cache.db`） | 远程 favicon 磁盘持久化缓存的 SQLite 文件路径（重启不失效；设为 `memory` 或 `:memory:` 可切回纯内存模式）。 |
+| `NETQMON_ICON_CACHE_MAX_BYTES` | `33554432`（32 MiB） | 图标缓存触发 LRU 淘汰前的最大总字节数上限。 |
+| `NETQMON_ICON_CACHE_TTL_SECONDS` | `2592000` | 命中图标的正缓存有效期（秒，默认 30 天）。 |
+| `NETQMON_ICON_NEGATIVE_TTL_SECONDS` | `3600` | 拉取失败或不存在图标的负缓存有效期（秒，默认 1 小时）。 |
+| `NETQMON_ICON_MAX_OBJECT_BYTES` | `524288`（512 KiB） | 单个远程图标允许缓存的最大字节数。 |
+| `NETQMON_ICON_FETCH_TIMEOUT_MS` | `3000` | 拉取单个远程图标的 HTTP 请求超时时间（毫秒）。 |
 | `NETQMON_CLICKHOUSE_URL` | `http://clickhouse:8123` | ClickHouse HTTP 连接地址（当后端为 `clickhouse` 时生效）。 |
 | `NETQMON_CLICKHOUSE_DATABASE` | `default` | ClickHouse 数据库名称。 |
 | `NETQMON_CLICKHOUSE_USER` | `default` | ClickHouse 认证用户名（可选）。 |
 | `NETQMON_CLICKHOUSE_PASSWORD` | *(空)* | ClickHouse 认证密码（可选）。 |
-| `NETQMON_QUERY_TIMEOUT_MS` | `5000` | 流量查询的单请求截止时间。只有能接受更长交互延迟的主机才需要调大。 |
+| `NETQMON_QUERY_TIMEOUT_MS` | `10000` | 流量查询的单请求截止时间。只有能接受更长交互延迟的主机才需要调大。 |
 | `NETQMON_QUERY_HOT_SCAN_ROWS` | `2000000` | 单个请求最多遍历的内存会话条数。繁忙网关每连接一个会话，该值必须高于保留期内的会话总数，否则全量索引端点（`/internal/settings/diagnostics`、`/internal/insights`）会返回 `query_budget_exceeded`。 |
-| `NETQMON_QUERY_SCAN_ROWS` | `4000000` | 单个请求最多扫描的归档行数。 |
+| `NETQMON_QUERY_SCAN_ROWS` | `20000000` | 单个请求最多扫描的归档行数。 |
 | `NETQMON_QUERY_SCAN_BYTES` | `1073741824` | 单次扫描计入的最大字节数。 |
 
 热会话预算：本地后端会把活跃及刚结束的流量会话保留在内存中，上限由 `NETQMON_HOT_SESSION_MAX_BYTES` 控制（默认 64 MiB）。预算耗尽后，遥测写入会返回 `503 CapacityExhausted: hot session budget exceeded`，网关会显示离线，策略也无法对新流量分类。繁忙网关应调高该值（例如 `268435456`，即 256 MiB）并重启 Collector。该预算只约束常驻内存，不改变保留期和 Parquet 归档；可结合 `traffic resident composition` 日志中的 `hot_session_bytes` 调整。
@@ -63,7 +69,7 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 
 ```text
 <data-root>/
-├── netqmon.db                 # 仅含 SQLite 控制面表（sites、gateways、users、auth_sessions、devices、settings、dns_observations、ingest_batches、control_plane_schema_migrations；不含 flow_sessions/traffic_* 表）
+├── netqmon.db                 # 仅含 SQLite 控制面表（sites、gateways、gateway_public_addresses、users、auth_sessions、devices、settings、dns_observations、ingest_batches、control_plane_schema_migrations；不含 flow_sessions/traffic_* 表）
 ├── netqmon.db-wal             # 控制面 WAL
 ├── netqmon.db-shm             # 控制面 SHM
 ├── netqmon.db.traffic/        # 独立流量数据目录（可通过 NETQMON_TRAFFIC_DATA_DIR 显式指定）
@@ -76,6 +82,7 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 │       ├── manifest-*.json    # 原子发布的快照 Manifest
 │       └── part-*.parquet     # 不可变 ZSTD Parquet 分片
 ├── netqmon-policies.db        # 独立策略 SQLite 库（NETQMON_COLLECTOR_POLICY_DB_PATH）
+├── icon-cache.db              # 持久化远程图标缓存 SQLite 库（NETQMON_ICON_CACHE_PATH）
 └── license.json               # 许可证状态（NETQMON_LICENSE_STATE_PATH）
 ```
 
@@ -159,7 +166,36 @@ netqmon-migrate --from /data/netqmon.db --to /data/netqmon-1.2.db
 - 上报前会排除公共后缀列表未收录的域名（如 `.local`、`.lan`、`.internal`），以及 `home.arpa` 等 `.arpa` 域名。
 - 不上报 MAC、IP、主机名、完整 URL 或报文内容。
 - 自动上报会跳过最近 7 天已上报过的域名；手动上报可绕过该过滤。
+- 只有实际包含在已接受上报中的条目（当前为按流量排序的前 20 个域名与前 20 个应用）才进入该 7 天去重，因此超出上传上限的条目仍可在之后的上报中出现。
 - 单次上报最多 20 个域名与 20 个应用。
+
+覆盖范围与空结果：
+
+- 自动上报的目标窗口是上一个完整 UTC 日，并在该日结束后 0–6 小时内按本机偏移触发。
+- 上报会被裁剪到会话保留区间内；`coverage.from` 与 `coverage.truncated` 描述实际扫描到的范围。目标日整体早于保留起点时，扫描以 `empty` 结束，而不是报错。
+- 扫描完成但没有任何可上报项时记为 `empty`：不上传、不重试该窗口。只有达到 `NETQMON_RECOGNITION_SCAN_TIMEOUT_MS` 的扫描预算截断才会重试（最多 3 次，带退避），因为稍后重试仍可能读到同一窗口的数据。
+- 手动上报使用独立的上报 ID 与最近 24 小时窗口，不会推进自动上报的检查点、占用其待上报记录或改变其重试退避，因此手动上报不会抑制当天的自动上报。
+- 将 `flow_sessions_days` 设为 `1` 时，自动上报运行前上一个 UTC 日的开头已被保留策略淘汰，因此日常上报必然带部分覆盖截断。需要全天覆盖时，保持 `flow_sessions_days >= 2`（默认值为 `7`）；更长的会话保留期会增加会话归档的磁盘占用。
+
+### 2.8 流量行为分析（实验性）
+
+可选：基于有界 10 分钟内存滑窗的公网通信行为模式观测（`tb-v2`：多节点上传、持续上传、持续下载、持续双向大流量、跨端口多节点上传）。默认关闭；启用后已确认进入 `active` 状态的行为事件会异步落库至 `behavior_episodes` 以支持 24h/7d/30d 历史回看。在 `local` 与 `clickhouse` 存储后端均支持实时遥测分析。
+
+| 环境变量 | 默认值 | 作用说明 |
+| :--- | :--- | :--- |
+| `NETQMON_TRAFFIC_BEHAVIOR_ENABLED` | `false` | 显式启用开关（`true` 或 `1`）。关闭时零后台任务、零额外行为查询。 |
+| `NETQMON_TRAFFIC_BEHAVIOR_RULE_VERSION` | `tb-v2` | 启用的行为规则集版本（`tb-v2` 启用全部 5 条规则，含 `sustained_bidirectional` 与 `device_multi_peer_upload`；可设为 `tb-v1` 回退至原始 3 条基线规则）。 |
+| `NETQMON_TRAFFIC_BEHAVIOR_TICK_INTERVAL_SECONDS` | `60` | 评估周期（秒，范围 `1..=3600`）。 |
+| `NETQMON_TRAFFIC_BEHAVIOR_TICK_DEADLINE_MS` | `200` | 单轮评估软截止时间（毫秒，范围 `1..=60000`）；超限时降级为 `partial`，绝不阻塞遥测写入。 |
+| `NETQMON_TRAFFIC_BEHAVIOR_MAX_CANDIDATES_PER_TICK` | `32` | 单轮最大候选组评估数（范围 `1..=32`），带公平轮转游标防止饿死。 |
+| `NETQMON_TRAFFIC_BEHAVIOR_MAX_MEMORY_BYTES` | `16777216` | 热态滑窗与缓存的内存上限（字节，默认 `16 MiB`，最高可配置至 `256 MiB`）。 |
+| `NETQMON_TRAFFIC_BEHAVIOR_LATE_RECOMPUTE_MINUTES` | `2` | 迟到流量重算窗口上限（分钟，上限 `2`）。 |
+| `NETQMON_TRAFFIC_BEHAVIOR_STALE_TOLERANCE_MS` | `180000` | 缓存结果标记为 `stale` 的超时阈值（毫秒）。 |
+| `NETQMON_TRAFFIC_BEHAVIOR_CACHE_TTL_MS` | `1800000` | 缓存条目最大存活时间（毫秒，默认 `30` 分钟）。 |
+| `NETQMON_TRAFFIC_BEHAVIOR_MAX_CACHED_ENTRIES` | `1024` | 缓存客户端/端口行为条目上限（范围 `1..=1024`）。 |
+| `NETQMON_TRAFFIC_BEHAVIOR_HISTORY_DAYS` | `30` | 已确认行为事件历史（`behavior_episodes`）的落库保留天数（范围 `1..=365`）。 |
+
+行为观测仅描述通信流量模式，不代表应用、PCDN 或恶意软件识别结论。
 
 ---
 

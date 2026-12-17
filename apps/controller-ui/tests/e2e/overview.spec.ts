@@ -54,14 +54,31 @@ test("renders live overview metrics and links to ranked applications", async ({
       url.searchParams.get("summary") === "true"
     );
   });
+  const categoryBreakdown = page.waitForRequest((request) => {
+    const url = new URL(request.url());
+    return (
+      url.pathname === "/api/traffic" &&
+      url.searchParams.get("group_by") === "category" &&
+      url.searchParams.get("include_points") === "false"
+    );
+  });
   await login(page);
-  await rankings;
+  await Promise.all([rankings, categoryBreakdown]);
 
   await expect(page.getByText("LIVE", { exact: true })).toBeVisible();
   await expect(page.getByText("Internet Download").first()).toBeVisible();
   await expect(page.getByText("Internet Upload").first()).toBeVisible();
   await expect(page.getByText("Active Internet Flows")).toBeVisible();
   await expect(page.getByText("Top Applications")).toBeVisible();
+  const categorySection = page.locator("section", {
+    has: page.getByRole("heading", { name: "Category Distribution" }),
+  });
+  const categoryList = categorySection.getByRole("list");
+  await expect(categoryList.getByText("Web", { exact: true })).toBeVisible();
+  await expect(
+    categoryList.getByText("File Transfer", { exact: true }),
+  ).toBeVisible();
+  await expect(categoryList.getByText("Other", { exact: true })).toBeVisible();
   await expect(page.getByText("youtube").first()).toBeVisible();
   await expect(
     page.getByText("video.youtube.com", { exact: true }),
@@ -72,6 +89,24 @@ test("renders live overview metrics and links to ranked applications", async ({
   await expect(page).toHaveURL(/\/applications\?id=youtube$/);
   await expect(
     page.getByRole("heading", { name: "Applications" }),
+  ).toBeVisible();
+});
+
+test("a category traffic failure leaves overview and applications available", async ({
+  page,
+  request,
+}) => {
+  await setCollectorScenario(request, "live");
+  await page.route("**/api/traffic?**", (route) =>
+    route.fulfill({ status: 503, json: { error: "unavailable" } }),
+  );
+  await login(page);
+  await expect(page.getByText("youtube").first()).toBeVisible();
+  const categorySection = page.locator("section", {
+    has: page.getByRole("heading", { name: "Category Distribution" }),
+  });
+  await expect(
+    categorySection.getByText("Unable to load overview", { exact: true }),
   ).toBeVisible();
 });
 

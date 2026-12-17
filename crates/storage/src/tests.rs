@@ -19,6 +19,105 @@ fn setup() -> SqliteStorage {
 }
 
 #[test]
+fn gateway_public_address_history_records_only_changes() {
+    let mut storage = Storage::Sqlite(setup());
+    assert_eq!(
+        storage.gateway_public_address("gateway-1").unwrap(),
+        None,
+        "no address is recorded before the agent reports one"
+    );
+
+    assert!(
+        storage
+            .record_gateway_public_address("gateway-1", "8.8.8.8", NOW)
+            .unwrap()
+    );
+    assert!(
+        !storage
+            .record_gateway_public_address("gateway-1", "8.8.8.8", NOW + 1_000)
+            .unwrap(),
+        "an unchanged address must not append a history row"
+    );
+    assert!(
+        storage
+            .record_gateway_public_address("gateway-1", "1.1.1.1", NOW + 2_000)
+            .unwrap()
+    );
+    assert!(
+        storage
+            .record_gateway_public_address("gateway-1", "8.8.8.8", NOW + 3_000)
+            .unwrap(),
+        "returning to an earlier address is a change"
+    );
+    assert_eq!(
+        storage
+            .gateway_public_address("gateway-1")
+            .unwrap()
+            .map(|record| record.address),
+        Some("8.8.8.8".to_owned())
+    );
+
+    let rows: Vec<(i64, String, i64)> = storage
+        .connection()
+        .prepare(
+            "SELECT seq, address, updated_at FROM gateway_public_addresses
+             WHERE gateway_id = 'gateway-1' ORDER BY seq",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (1, "8.8.8.8".to_owned(), i64::try_from(NOW).unwrap()),
+            (2, "1.1.1.1".to_owned(), i64::try_from(NOW + 2_000).unwrap()),
+            (3, "8.8.8.8".to_owned(), i64::try_from(NOW + 3_000).unwrap()),
+        ]
+    );
+
+    // A wall-clock step backwards must not hide the newest change: seq orders
+    // the history independently of updated_at.
+    assert!(
+        storage
+            .record_gateway_public_address("gateway-1", "9.9.9.9", NOW - 60_000)
+            .unwrap()
+    );
+    assert_eq!(
+        storage
+            .gateway_public_address("gateway-1")
+            .unwrap()
+            .map(|record| (record.address, record.updated_at)),
+        Some(("9.9.9.9".to_owned(), NOW - 60_000))
+    );
+
+    // Rapid address flapping stays bounded while keeping the newest row.
+    for index in 0..300_u64 {
+        let address = if index % 2 == 0 { "8.8.8.8" } else { "1.1.1.1" };
+        storage
+            .record_gateway_public_address("gateway-1", address, NOW + 10_000 + index)
+            .unwrap();
+    }
+    let retained: i64 = storage
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM gateway_public_addresses WHERE gateway_id = 'gateway-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(retained, 256);
+    assert_eq!(
+        storage
+            .gateway_public_address("gateway-1")
+            .unwrap()
+            .map(|record| record.address),
+        Some("1.1.1.1".to_owned())
+    );
+}
+
+#[test]
 fn generic_settings_and_retention_round_trip() {
     let mut backend = SqliteStorage::open_control_plane_in_memory().unwrap();
     let mut storage = Storage::Sqlite(SqliteStorage::open_control_plane_in_memory().unwrap());
@@ -121,12 +220,14 @@ fn empty_control_plane_migrates_and_configures_pragmas() {
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN (
                 'control_plane_schema_migrations', 'sites', 'gateways', 'users',
                 'auth_sessions', 'devices', 'device_addresses', 'device_evidence',
-                'dns_observations', 'ingest_batches', 'settings', 'self_host_endpoint_evidence')",
+                'dns_observations', 'ingest_batches', 'settings',
+                'self_host_endpoint_evidence', 'gateway_public_addresses',
+                'behavior_episodes')",
             [],
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(count, 12);
+    assert_eq!(count, 14);
     let legacy_tables: i64 = storage
         .connection()
         .query_row(
@@ -177,7 +278,102 @@ fn control_plane_migration_and_gateway_survive_reopen() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(migrations, 1);
+    assert_eq!(migrations, 3);
+}
+
+#[test]
+fn behavior_episodes_upsert_query_retract_and_prune_round_trip() {
+    let mut storage = SqliteStorage::open_control_plane_in_memory().unwrap();
+    storage
+        .save_gateway("gw-1", "gw", "1.2.1", &[1; 32], 1_700_000_000_000)
+        .unwrap();
+
+    let mut episode = BehaviorEpisodeRecord {
+        gateway_id: "gw-1".into(),
+        device_mac: vec![0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+        behavior_id: "sustained_download".into(),
+        stable_group_id: "device".into(),
+        rule_version: "tb-v1".into(),
+        active_since_window_end_ms: 1_700_000_600_000,
+        group_kind: "device".into(),
+        client_ip: None,
+        protocol: None,
+        client_port: None,
+        state: "active".into(),
+        started_at_ms: 1_700_000_000_000,
+        ended_at_ms: None,
+        last_evaluated_window_end_ms: 1_700_000_660_000,
+        peak_consecutive_hits: 3,
+        peak_window_from_ms: 1_700_000_060_000,
+        peak_window_to_ms: 1_700_000_660_000,
+        peak_evidence_json: r#"{"download_bytes":100000000}"#.into(),
+        updated_at_ms: 1_700_000_660_010,
+    };
+    storage.upsert_behavior_episode(&episode).unwrap();
+
+    // Update to resolved with newer updated_at_ms.
+    episode.state = "resolved".into();
+    episode.ended_at_ms = Some(1_700_000_840_000);
+    episode.last_evaluated_window_end_ms = 1_700_000_840_000;
+    episode.peak_consecutive_hits = 5;
+    episode.updated_at_ms = 1_700_000_840_010;
+    storage.upsert_behavior_episode(&episode).unwrap();
+
+    // Older updated_at_ms write must not overwrite newer state.
+    let mut stale_write = episode.clone();
+    stale_write.state = "active".into();
+    stale_write.updated_at_ms = 1_700_000_700_000;
+    storage.upsert_behavior_episode(&stale_write).unwrap();
+
+    let rows = storage
+        .query_behavior_episodes(&BehaviorEpisodeQuery {
+            from_ms: 1_700_000_000_000,
+            to_ms: 1_700_001_000_000,
+            gateway_id: Some("gw-1".into()),
+            device_mac: Some(vec![0x02, 0x00, 0x00, 0x00, 0x00, 0x01]),
+            behavior_id: Some("sustained_download".into()),
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0], episode);
+
+    // Retraction removes the episode cleanly.
+    storage
+        .retract_behavior_episode(
+            "gw-1",
+            &[0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+            "sustained_download",
+            "device",
+            "tb-v1",
+            1_700_000_600_000,
+            1_700_000_900_000,
+        )
+        .unwrap();
+    assert!(
+        storage
+            .query_behavior_episodes(&BehaviorEpisodeQuery {
+                from_ms: 1_700_000_000_000,
+                to_ms: 1_700_001_000_000,
+                gateway_id: None,
+                device_mac: None,
+                behavior_id: None,
+                limit: 10,
+            })
+            .unwrap()
+            .is_empty()
+    );
+
+    // Re-insert and verify retention pruning.
+    storage.upsert_behavior_episode(&episode).unwrap();
+    assert_eq!(
+        storage.prune_behavior_episodes(1_700_000_800_000).unwrap(),
+        0
+    );
+    assert_eq!(
+        storage.prune_behavior_episodes(1_700_000_900_000).unwrap(),
+        1
+    );
 }
 
 #[test]
@@ -972,11 +1168,11 @@ fn duplicate_device_identity_updates_keep_first_match() {
 fn retention_policy_roundtrip() {
     let mut storage = SqliteStorage::open_control_plane_in_memory().unwrap();
     let default = storage.load_retention_policy().unwrap();
-    assert_eq!(default.flow_sessions_days, 1);
-    assert_eq!(default.dns_days, 7);
-    assert_eq!(default.minute_days, 30);
-    assert_eq!(default.hour_days, 365);
-    assert_eq!(default.day_days, 0);
+    assert_eq!(default.flow_sessions_days, 7);
+    assert_eq!(default.dns_days, 0);
+    assert_eq!(default.minute_days, 1);
+    assert_eq!(default.hour_days, 7);
+    assert_eq!(default.day_days, 30);
 
     let custom = RetentionPolicy {
         flow_sessions_days: 14,
@@ -1000,7 +1196,7 @@ fn retention_policy_roundtrip() {
     storage.save_retention_policy(&updated, NOW + 1000).unwrap();
     let reloaded = storage.load_retention_policy().unwrap();
     assert_eq!(reloaded.flow_sessions_days, 1);
-    assert_eq!(reloaded.dns_days, 7);
+    assert_eq!(reloaded.dns_days, 0);
 }
 
 #[test]

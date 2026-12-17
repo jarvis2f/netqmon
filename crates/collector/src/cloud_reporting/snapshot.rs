@@ -11,6 +11,11 @@ use crate::query_api::store::StoreQueries;
 
 pub(crate) const MAX_AGGREGATE_KEYS: usize = 100_000;
 
+/// Number of domains and applications included in one upload. The same subset
+/// is recorded for the seven-day automatic deduplication so an item that was
+/// never sent is not suppressed.
+pub(crate) const MAX_REPORTED_ITEMS: usize = 20;
+
 const DEFAULT_REPORTING_SCAN_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn reporting_scan_timeout() -> Duration {
@@ -28,7 +33,12 @@ pub(crate) struct RecognitionAggregate {
     pub domains: BTreeMap<String, u64>,
     pub ndpi: BTreeMap<String, u64>,
     pub coverage_from: u64,
+    /// Whether visible coverage is incomplete for any reason. This is the
+    /// payload `coverage.truncated` bit.
     pub truncated: bool,
+    /// Whether the last scan stopped at its budget deadline rather than at a
+    /// retention boundary. Only this case benefits from a retry.
+    pub deadline_hit: bool,
 }
 
 pub(crate) fn local_aggregate(
@@ -49,6 +59,7 @@ pub(crate) fn local_aggregate(
     let mut aggregate = RecognitionAggregate {
         coverage_from: summary.coverage_from,
         truncated: summary.recognition_truncated,
+        deadline_hit: summary.deadline_hit,
         ..Default::default()
     };
     for group in summary.groups {

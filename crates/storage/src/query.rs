@@ -35,10 +35,12 @@ pub use crate::store::{FactDimension as Dimension, FactKey, FactRow, TimeWindow}
 
 const MIB: u64 = 1024 * 1024;
 const PART_CACHE_CAPACITY: usize = 4096;
+const PART_SUMMARY_CACHE_CAPACITY: usize = 2048;
+const MAX_PART_SUMMARY_GROUPS: usize = 4096;
 pub const DEFAULT_MEMORY_LIMIT_BYTES: u64 = 128 * MIB;
-pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_SCAN_BYTES: u64 = 1024 * MIB;
-pub const DEFAULT_SCAN_ROWS: u64 = 4_000_000;
+pub const DEFAULT_SCAN_ROWS: u64 = 20_000_000;
 pub const DEFAULT_SCAN_PARTS: usize = 1024;
 pub const DEFAULT_HOT_SCAN_ROWS: usize = 2_000_000;
 pub const MAX_PAGE_ROWS: u32 = 1000;
@@ -533,14 +535,13 @@ impl QueryEngine {
         plan: QueryPlan,
         include_overlapping_buckets: bool,
         run: impl FnOnce(
-            &mut PartCache,
+            &Mutex<PartCache>,
             &Sources<'_>,
             RustQueryInput<'_>,
             Instant,
         ) -> Result<R, QueryError>,
     ) -> Result<(R, u64, Duration, QueryPruning), QueryError> {
         let start = Instant::now();
-        let mut parts = lock_for_query(&self.parts)?;
         let deadline = start.checked_add(self.limits.timeout).ok_or_else(|| {
             QueryError::InvalidPlan("query timeout exceeds monotonic clock range".into())
         })?;
@@ -557,7 +558,10 @@ impl QueryEngine {
         if sources.hot.is_some() && hot.fact_count() > self.limits.hot_scan_rows {
             return Err(QueryError::ScanBudget("hot projection rows"));
         }
-        let targets = sources.verify(dir, &mut parts, deadline)?;
+        let targets = {
+            let mut parts = lock_for_query(&self.parts)?;
+            sources.verify(dir, &mut parts, deadline)?
+        };
         check_deadline(deadline)?;
 
         let result = if plan.limit == 0 || (targets.is_empty() && sources.hot.is_none()) {
@@ -572,7 +576,7 @@ impl QueryEngine {
                 dirty_buckets: &sources.dirty_buckets,
                 parts: &targets,
             };
-            run(&mut parts, &sources, input, deadline)?
+            run(&self.parts, &sources, input, deadline)?
         };
         Ok((
             result,
@@ -764,6 +768,7 @@ impl<'a> Sources<'a> {
                     part: part.clone(),
                     path,
                     selected_row_groups: pruned.selected_row_groups,
+                    verified_key: pruned.verified_key,
                 })
             })
             .collect()
@@ -799,28 +804,74 @@ impl PartIdentity {
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
-struct VerifiedPart {
+pub(super) struct VerifiedPart {
     path: PathBuf,
     identity: PartIdentity,
     expected_sha256: String,
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(super) enum PartSummaryKind {
+    Total,
+    ApplicationProtocol,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PartRollupSummaryRow {
+    pub key_id: u64,
+    pub sub_id: u64,
+    pub last_bucket_ms: i64,
+    pub totals: [u128; 4],
 }
 
 #[derive(Clone)]
 struct PrunedPart {
     pruned_row_groups: usize,
     selected_row_groups: Arc<[usize]>,
+    verified_key: Option<VerifiedPart>,
+}
+
+#[derive(Clone, Copy)]
+struct RowGroupBucketBounds {
+    min_bucket_ms: Option<i64>,
+    max_bucket_ms: Option<i64>,
 }
 
 #[derive(Default)]
 struct PartCache {
     verified: LinkedHashMap<VerifiedPart, ()>,
-    pruning: LinkedHashMap<(VerifiedPart, i64, i64), PrunedPart>,
+    row_group_bounds: LinkedHashMap<VerifiedPart, Arc<[RowGroupBucketBounds]>>,
+    rollup_summaries: LinkedHashMap<(VerifiedPart, PartSummaryKind), Arc<[PartRollupSummaryRow]>>,
 }
 
 impl PartCache {
     fn invalidate(&mut self, path: &Path) {
         self.verified.retain(|key, _| key.path != path);
-        self.pruning.retain(|(key, _, _), _| key.path != path);
+        self.row_group_bounds.retain(|key, _| key.path != path);
+        self.rollup_summaries.retain(|(key, _), _| key.path != path);
+    }
+
+    pub(super) fn get_rollup_summary(
+        &mut self,
+        key: &VerifiedPart,
+        kind: PartSummaryKind,
+    ) -> Option<Arc<[PartRollupSummaryRow]>> {
+        self.rollup_summaries.to_back(&(key.clone(), kind)).cloned()
+    }
+
+    pub(super) fn insert_rollup_summary(
+        &mut self,
+        key: VerifiedPart,
+        kind: PartSummaryKind,
+        rows: Arc<[PartRollupSummaryRow]>,
+    ) {
+        if rows.len() > MAX_PART_SUMMARY_GROUPS {
+            return;
+        }
+        self.rollup_summaries.insert((key, kind), rows);
+        if self.rollup_summaries.len() > PART_SUMMARY_CACHE_CAPACITY {
+            self.rollup_summaries.pop_front();
+        }
     }
 
     fn verify_and_prune(
@@ -834,7 +885,8 @@ impl PartCache {
         check_deadline(deadline)?;
         let Some(identity) = PartIdentity::read(path)? else {
             part.verify_for_query(dir, || check_deadline_io(deadline))?;
-            return pruned_row_groups(path, window);
+            let bounds = read_row_group_bounds(path)?;
+            return Ok(prune_bounds(&bounds, window, None));
         };
         if identity.size != part.size_bytes {
             return Err(io::Error::new(
@@ -854,13 +906,12 @@ impl PartCache {
             part.verify_for_query(dir, || check_deadline_io(deadline))?;
         }
 
-        let pruning_key = (key.clone(), window.from_ms, window.to_ms);
-        let cached = self.pruning.to_back(&pruning_key).cloned();
-        let pruned = match cached {
-            Some(ref pruned) => pruned.clone(),
-            None => pruned_row_groups(path, window)?,
+        let cached_bounds = self.row_group_bounds.to_back(&key).cloned();
+        let bounds = match cached_bounds {
+            Some(ref bounds) => Arc::clone(bounds),
+            None => read_row_group_bounds(path)?,
         };
-        if !verified || cached.is_none() {
+        if !verified || cached_bounds.is_none() {
             if PartIdentity::read(path)?.as_ref() != Some(&key.identity) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -871,18 +922,19 @@ impl PartCache {
             check_deadline(deadline)?;
         }
         if !verified {
-            self.verified.insert(key, ());
+            self.verified.insert(key.clone(), ());
             if self.verified.len() > PART_CACHE_CAPACITY {
                 self.verified.pop_front();
             }
         }
-        if cached.is_none() {
-            self.pruning.insert(pruning_key, pruned.clone());
-            if self.pruning.len() > PART_CACHE_CAPACITY {
-                self.pruning.pop_front();
+        if cached_bounds.is_none() {
+            self.row_group_bounds
+                .insert(key.clone(), Arc::clone(&bounds));
+            if self.row_group_bounds.len() > PART_CACHE_CAPACITY {
+                self.row_group_bounds.pop_front();
             }
         }
-        Ok(pruned)
+        Ok(prune_bounds(&bounds, window, Some(key)))
     }
 }
 
@@ -891,33 +943,53 @@ thread_local! {
     static PRUNING_READS: Cell<usize> = const { Cell::new(0) };
 }
 
-fn pruned_row_groups(path: &Path, window: TimeWindow) -> Result<PrunedPart, QueryError> {
+fn read_row_group_bounds(path: &Path) -> Result<Arc<[RowGroupBucketBounds]>, QueryError> {
     #[cfg(test)]
     PRUNING_READS.with(|reads| reads.set(reads.get() + 1));
     let reader = SerializedFileReader::new(File::open(path)?).map_err(io::Error::other)?;
     let row_groups = reader.metadata().row_groups();
-    let mut pruned_row_groups = 0;
-    let mut selected_row_groups = Vec::with_capacity(row_groups.len());
-    for (index, group) in row_groups.iter().enumerate() {
-        let excluded = group.columns().iter().any(|column| {
+    let mut bounds = Vec::with_capacity(row_groups.len());
+    for group in row_groups {
+        let mut min_bucket_ms = None;
+        let mut max_bucket_ms = None;
+        for column in group.columns() {
             if column.column_path().string() == "bucket_start_ms"
                 && let Some(Statistics::Int64(stats)) = column.statistics()
             {
-                return stats.max_opt().is_some_and(|&max| max < window.from_ms)
-                    || stats.min_opt().is_some_and(|&min| min >= window.to_ms);
+                min_bucket_ms = stats.min_opt().copied();
+                max_bucket_ms = stats.max_opt().copied();
+                break;
             }
-            false
+        }
+        bounds.push(RowGroupBucketBounds {
+            min_bucket_ms,
+            max_bucket_ms,
         });
+    }
+    Ok(Arc::from(bounds))
+}
+
+fn prune_bounds(
+    bounds: &[RowGroupBucketBounds],
+    window: TimeWindow,
+    verified_key: Option<VerifiedPart>,
+) -> PrunedPart {
+    let mut pruned_row_groups = 0;
+    let mut selected_row_groups = Vec::with_capacity(bounds.len());
+    for (index, group) in bounds.iter().enumerate() {
+        let excluded = group.max_bucket_ms.is_some_and(|max| max < window.from_ms)
+            || group.min_bucket_ms.is_some_and(|min| min >= window.to_ms);
         if excluded {
             pruned_row_groups += 1;
         } else {
             selected_row_groups.push(index);
         }
     }
-    Ok(PrunedPart {
+    PrunedPart {
         pruned_row_groups,
         selected_row_groups: Arc::from(selected_row_groups),
-    })
+        verified_key,
+    }
 }
 
 fn add_budget(

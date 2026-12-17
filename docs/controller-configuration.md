@@ -42,13 +42,19 @@ In a standard deployment (such as via `docker-compose.yml`), the Controller cont
 | `NETQMON_TRAFFIC_DATA_DIR` | `<NETQMON_COLLECTOR_DATABASE_PATH>.traffic` | Dedicated directory for local traffic storage (`journal-*.log`, `ingest-seal.json`, `ingest-checkpoint.json`, `ingest-batches.log`, `.traffic-writer.lock`, and `traffic-archive/` containing `manifest-*.json` and `part-*.parquet`). Used by read, write, and maintenance paths when `NETQMON_STORAGE_BACKEND=local`. |
 | `NETQMON_HOT_SESSION_MAX_BYTES` | `67108864` (64 MiB) | Maximum resident bytes for hot flow sessions in the local backend. When the budget is exhausted, ingest rejects telemetry with `503 CapacityExhausted: hot session budget exceeded`, and the gateway and its clients appear offline until sessions are archived or the limit is raised. Raise it for busy gateways (for example `268435456` / 256 MiB). The value bounds memory and does not change retention. |
 | `NETQMON_LICENSE_STATE_PATH` | `/data/license.json` | Persistent license identity and installation credential state. Keep this path on the persistent `/data` volume so the installation ID survives container replacement. |
+| `NETQMON_ICON_CACHE_PATH` | `<parent of NETQMON_COLLECTOR_DATABASE_PATH>/icon-cache.db` (e.g. `/data/icon-cache.db`) | SQLite file path for the persistent remote favicon cache (survives restarts; set to `memory` or `:memory:` for in-memory only). |
+| `NETQMON_ICON_CACHE_MAX_BYTES` | `33554432` (32 MiB) | Maximum total weighted size in bytes for cached remote icons before LRU eviction. |
+| `NETQMON_ICON_CACHE_TTL_SECONDS` | `2592000` | Positive cache TTL in seconds for fetched remote icons (default 30 days). |
+| `NETQMON_ICON_NEGATIVE_TTL_SECONDS` | `3600` | Negative cache TTL in seconds for domains whose icon fetch returned not found or failed (default 1 hour). |
+| `NETQMON_ICON_MAX_OBJECT_BYTES` | `524288` (512 KiB) | Maximum byte size accepted for a single fetched icon. |
+| `NETQMON_ICON_FETCH_TIMEOUT_MS` | `3000` | HTTP request timeout in milliseconds when fetching a remote icon. |
 | `NETQMON_CLICKHOUSE_URL` | `http://clickhouse:8123` | ClickHouse HTTP endpoint URL (applicable when `NETQMON_STORAGE_BACKEND=clickhouse`). |
 | `NETQMON_CLICKHOUSE_DATABASE` | `default` | ClickHouse database name. |
 | `NETQMON_CLICKHOUSE_USER` | `default` | ClickHouse authentication username (optional). |
 | `NETQMON_CLICKHOUSE_PASSWORD` | *(empty)* | ClickHouse authentication password (optional). |
-| `NETQMON_QUERY_TIMEOUT_MS` | `5000` | Per-request deadline for traffic queries. Raise it only on hosts that can tolerate longer interactive latency. |
+| `NETQMON_QUERY_TIMEOUT_MS` | `10000` | Per-request deadline for traffic queries. Raise it only on hosts that can tolerate longer interactive latency. |
 | `NETQMON_QUERY_HOT_SCAN_ROWS` | `2000000` | Maximum in-memory session records one request may walk. A busy gateway creates one session per connection, so this must stay above the retained session count or full-index endpoints (`/internal/settings/diagnostics`, `/internal/insights`) answer `query_budget_exceeded`. |
-| `NETQMON_QUERY_SCAN_ROWS` | `4000000` | Maximum archived rows one request may scan. |
+| `NETQMON_QUERY_SCAN_ROWS` | `20000000` | Maximum archived rows one request may scan. |
 | `NETQMON_QUERY_SCAN_BYTES` | `1073741824` | Maximum charged bytes for one scan. |
 
 Hot-session budget: the local backend keeps active and recently ended flow sessions in memory up to `NETQMON_HOT_SESSION_MAX_BYTES` (64 MiB by default). When the budget is exhausted, ingest rejects telemetry with `503 CapacityExhausted: hot session budget exceeded`; the gateway then appears offline and policies cannot classify new flows. Raise the limit for busy gateways (for example `268435456`, 256 MiB) and restart the Collector. The budget bounds resident memory only; retention and the Parquet archive are unchanged. Use the `traffic resident composition` log line (`hot_session_bytes`) to size it.
@@ -63,7 +69,7 @@ When `NETQMON_STORAGE_BACKEND=local` (default) starts on a clean data root (for 
 
 ```text
 <data-root>/
-├── netqmon.db                 # SQLite control-plane DB only (sites, gateways, users, auth_sessions, devices, settings, dns_observations, ingest_batches, control_plane_schema_migrations; no flow_sessions/traffic_* tables)
+├── netqmon.db                 # SQLite control-plane DB only (sites, gateways, gateway_public_addresses, users, auth_sessions, devices, settings, dns_observations, ingest_batches, control_plane_schema_migrations; no flow_sessions/traffic_* tables)
 ├── netqmon.db-wal             # SQLite control-plane WAL
 ├── netqmon.db-shm             # SQLite control-plane SHM
 ├── netqmon.db.traffic/        # Separate traffic data dir (overridable via NETQMON_TRAFFIC_DATA_DIR)
@@ -76,6 +82,7 @@ When `NETQMON_STORAGE_BACKEND=local` (default) starts on a clean data root (for 
 │       ├── manifest-*.json    # Atomic published snapshot manifests
 │       └── part-*.parquet     # Immutable ZSTD Parquet traffic parts
 ├── netqmon-policies.db        # Independent policy SQLite DB (NETQMON_COLLECTOR_POLICY_DB_PATH)
+├── icon-cache.db              # Persistent remote favicon cache SQLite DB (NETQMON_ICON_CACHE_PATH)
 └── license.json               # License identity state (NETQMON_LICENSE_STATE_PATH)
 ```
 
@@ -161,8 +168,37 @@ Privacy:
 - Only registrable domains (eTLD+1) and nDPI application names are sent, together with aggregate flow counts and version/window metadata.
 - Domain reporting excludes names with suffixes absent from the Public Suffix List, such as `.local`, `.lan`, and `.internal`, as well as names under `.arpa` such as `home.arpa`.
 - No MAC addresses, IP addresses, hostnames, full URLs, or payload contents are collected or uploaded.
-- Domains reported within the last 7 days are skipped for automatic runs; manual runs can bypass this filter.
+- Domains and applications reported within the last 7 days are skipped for automatic runs; manual runs can bypass this filter.
+- Only the items actually included in an accepted report (currently the top 20 domains and top 20 applications by flow count) enter that seven-day deduplication, so an item outside the upload cap can still be reported on a later day.
 - The report payload is capped at 20 domains and 20 applications per submission.
+
+Coverage and empty reports:
+
+- The automatic report targets the last complete UTC day and starts within six hours after it ends, using a per-installation offset.
+- Reports are clipped to the retained session interval. `coverage.from` and `coverage.truncated` describe the portion actually scanned. When the target day predates session retention entirely, the scan finishes as `empty` rather than as an error.
+- A completed scan with no reportable items is recorded as `empty`: nothing is uploaded and the window is not retried. Only a scan that reaches `NETQMON_RECOGNITION_SCAN_TIMEOUT_MS` is retried (up to three times with backoff), because a later attempt can still examine the same window.
+- Manual runs use their own report ID and rolling 24-hour window. They do not advance the automatic checkpoint, consume its pending report or change its retry backoff, so a manual report cannot suppress that day's automatic report.
+- With `flow_sessions_days=1`, the start of the previous UTC day is already outside the retention window when the report runs, so routine reports are partially truncated. Keep `flow_sessions_days >= 2` (the default is `7`) when full-day coverage is required; longer session retention increases archived session disk usage.
+
+### 2.8 Traffic Behavior Analysis (Experimental)
+
+Optional bounded 10-minute sliding-window analysis of Internet-scoped communication patterns (`tb-v2`: multi-peer upload, sustained upload, sustained download, sustained bidirectional traffic, and cross-port multi-peer upload). Off by default; when enabled, confirmed `active` episodes are persisted asynchronously to `behavior_episodes` for 24h/7d/30d history queries. Supported for live telemetry on both `local` and `clickhouse` storage backends.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `NETQMON_TRAFFIC_BEHAVIOR_ENABLED` | `false` | Opt-in toggle (`true` or `1`) to enable the bounded background behavior worker. When disabled, zero background tasks or behavior queries run. |
+| `NETQMON_TRAFFIC_BEHAVIOR_RULE_VERSION` | `tb-v2` | Rule preset to evaluate (`tb-v2` enables all 5 rules including `sustained_bidirectional` and `device_multi_peer_upload`; set `tb-v1` for the original 3-rule baseline). |
+| `NETQMON_TRAFFIC_BEHAVIOR_TICK_INTERVAL_SECONDS` | `60` | Evaluation cadence in seconds (clamped to `1..=3600`). |
+| `NETQMON_TRAFFIC_BEHAVIOR_TICK_DEADLINE_MS` | `200` | Soft per-tick budget in milliseconds (clamped to `1..=60000`). Exceeding the deadline degrades the window to `partial` rather than blocking ingest. |
+| `NETQMON_TRAFFIC_BEHAVIOR_MAX_CANDIDATES_PER_TICK` | `32` | Maximum candidate groups evaluated per tick with fair round-robin rotation (`1..=32`). |
+| `NETQMON_TRAFFIC_BEHAVIOR_MAX_MEMORY_BYTES` | `16777216` | Upper bound in bytes for the hot sliding window and cache (default `16 MiB`, configurable up to `256 MiB`). |
+| `NETQMON_TRAFFIC_BEHAVIOR_LATE_RECOMPUTE_MINUTES` | `2` | Maximum late-arrival re-fold window in minutes (`<= 2`). |
+| `NETQMON_TRAFFIC_BEHAVIOR_STALE_TOLERANCE_MS` | `180000` | Threshold in milliseconds before cached observations are surfaced as `stale`. |
+| `NETQMON_TRAFFIC_BEHAVIOR_CACHE_TTL_MS` | `1800000` | Maximum cache entry lifetime in milliseconds (`30` minutes default). |
+| `NETQMON_TRAFFIC_BEHAVIOR_MAX_CACHED_ENTRIES` | `1024` | Hard cap on cached client/port behavior entries (`1..=1024`). |
+| `NETQMON_TRAFFIC_BEHAVIOR_HISTORY_DAYS` | `30` | Retention window in days (`1..=365`) for persisted confirmed behavior episodes (`behavior_episodes`). |
+
+Behavior observations describe observed communication patterns only; they are not application, PCDN, or malware identification.
 
 ---
 

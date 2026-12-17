@@ -725,6 +725,7 @@ pub struct ClassifierClient {
     request_sequence: AtomicU64,
     negotiated_protocol_version: AtomicU64,
     v1_fallback: AtomicBool,
+    supports_payload_b64: AtomicBool,
 }
 
 struct Connection {
@@ -765,7 +766,14 @@ impl ClassifierClient {
             request_sequence: AtomicU64::new(1),
             negotiated_protocol_version: AtomicU64::new(1),
             v1_fallback: AtomicBool::new(false),
+            supports_payload_b64: AtomicBool::new(false),
         })
+    }
+
+    /// Returns whether the connected classifier negotiated `payload_b64_v1`.
+    #[must_use]
+    pub fn supports_payload_b64(&self) -> bool {
+        self.supports_payload_b64.load(Ordering::Acquire)
     }
 
     /// Returns the configuration with which this client was created.
@@ -1061,7 +1069,15 @@ impl ClassifierClient {
                     ..
                 } if request_id == handshake_id => {
                     self.negotiated_protocol_version
-                        .store(u64::from(handshake.max_protocol_version), Ordering::Relaxed);
+                        .store(u64::from(handshake.max_protocol_version), Ordering::Release);
+                    self.v1_fallback.store(false, Ordering::Release);
+                    self.supports_payload_b64.store(
+                        handshake
+                            .capabilities
+                            .iter()
+                            .any(|cap| cap == "payload_b64_v1"),
+                        Ordering::Release,
+                    );
                     connected.max_frame_bytes = if handshake.max_frame_bytes == 0 {
                         LEGACY_FRAME_BYTES
                     } else {
@@ -1071,8 +1087,9 @@ impl ClassifierClient {
                 ServerResponse::Error {
                     request_id, code, ..
                 } if request_id == handshake_id && code == "invalid_request" => {
-                    self.negotiated_protocol_version.store(1, Ordering::Relaxed);
-                    self.v1_fallback.store(true, Ordering::Relaxed);
+                    self.negotiated_protocol_version.store(1, Ordering::Release);
+                    self.v1_fallback.store(true, Ordering::Release);
+                    self.supports_payload_b64.store(false, Ordering::Release);
                     connected.max_frame_bytes = LEGACY_FRAME_BYTES;
                 }
                 ServerResponse::Handshake {
@@ -1112,6 +1129,7 @@ impl ClassifierClient {
             .as_ref()
             .is_err_and(ClassifierClientError::invalidates_connection)
         {
+            self.supports_payload_b64.store(false, Ordering::Release);
             *connection = None;
         }
         result
@@ -2199,5 +2217,102 @@ mod tests {
                 request_id: "stats-1".into(),
             }
         );
+    }
+
+    #[test]
+    fn supports_payload_b64_resets_on_disconnect_and_v1_fallback() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let socket_path = tempdir.path().join("classifier.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = thread::spawn(move || {
+            // Connection 1: v2 with payload_b64_v1, handles one health call, then drops.
+            {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let ClientRequest::Handshake { request_id, .. } =
+                    serde_json::from_str(line.trim_end()).unwrap()
+                else {
+                    panic!("expected v2 handshake");
+                };
+                writeln!(
+                    writer,
+                    "{}",
+                    serde_json::to_string(&ServerResponse::Handshake {
+                        request_id,
+                        handshake: Handshake {
+                            min_protocol_version: 1,
+                            max_protocol_version: 2,
+                            capabilities: vec!["payload_b64_v1".into()],
+                            max_frame_bytes: MAX_FRAME_BYTES,
+                        },
+                        accepted: true,
+                        error: None,
+                    })
+                    .unwrap()
+                )
+                .unwrap();
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                let request: ClientRequest = serde_json::from_str(line.trim_end()).unwrap();
+                writeln!(
+                    writer,
+                    "{}",
+                    serde_json::to_string(&response_for(request)).unwrap()
+                )
+                .unwrap();
+                // Drop connection so next call sees EOF and invalidates connection.
+            }
+            // Connection 2: legacy v1 daemon rejecting handshake with invalid_request.
+            {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let ClientRequest::Handshake { request_id, .. } =
+                    serde_json::from_str(line.trim_end()).unwrap()
+                else {
+                    panic!("expected handshake on reconnect");
+                };
+                writeln!(
+                    writer,
+                    "{}",
+                    serde_json::to_string(&ServerResponse::Error {
+                        request_id,
+                        code: "invalid_request".into(),
+                        message: "legacy v1".into(),
+                    })
+                    .unwrap()
+                )
+                .unwrap();
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                let request: ClientRequest = serde_json::from_str(line.trim_end()).unwrap();
+                writeln!(
+                    writer,
+                    "{}",
+                    serde_json::to_string(&response_for(request)).unwrap()
+                )
+                .unwrap();
+            }
+        });
+
+        let client = ClassifierClient::new(test_config(socket_path)).unwrap();
+        assert!(!client.supports_payload_b64());
+        client.health().unwrap();
+        assert!(client.supports_payload_b64());
+
+        // Connection 1 dropped -> error invalidates connection and clears capability flag.
+        assert!(client.health().is_err());
+        assert!(!client.supports_payload_b64());
+
+        // Reconnects to legacy v1 daemon -> capability stays false.
+        client.health().unwrap();
+        assert!(client.v1_fallback());
+        assert!(!client.supports_payload_b64());
+        server.join().unwrap();
     }
 }
