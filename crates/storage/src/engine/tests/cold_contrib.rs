@@ -2261,3 +2261,88 @@ fn pressure_probes_are_throttled_but_hard_limits_are_not() {
     assert_eq!(engine.ingest.acknowledged_through(), before);
     assert!(engine.contrib_archive.pin_for_query().unwrap().is_none());
 }
+
+#[test]
+fn pressure_legacy_partial_checkpoint_keeps_original_attribution() {
+    let (dir, mut engine) = setup();
+    let first = batch(1, BASE, 10);
+    engine.append_batch(&first, &[], BASE).unwrap();
+    let original = engine.query_window(ALL).unwrap();
+    // Reproduce the partial session serialized by cfe7776c, with no
+    // matching cold contribution for the missing minute.
+    let projection = engine.projection.as_mut().unwrap();
+    let session = projection.sessions.values_mut().next().unwrap();
+    session.contributions.0.clear();
+    session.dropped_contributions = 1;
+    let layout = projection.traffic.layout;
+    TrafficEngine::publish_checkpoint(
+        &engine.archive,
+        &engine.contrib_archive,
+        &engine.ingest,
+        projection,
+        layout,
+        None,
+    )
+    .unwrap();
+    drop(engine);
+    let mut engine = TrafficEngine::open(dir.path()).unwrap();
+    let ack = engine.ingest.acknowledged_through();
+    engine
+        .reclassify_flow(
+            "gateway",
+            &first.flows[0],
+            &attributed_app("youtube", 0.99, ""),
+            BASE + 2,
+        )
+        .unwrap();
+    assert_eq!(ack, engine.ingest.acknowledged_through());
+    let session = engine
+        .projection()
+        .unwrap()
+        .sessions
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(session.dropped_contributions, 1);
+    assert_eq!(session.fact.application_id, original[0].application_id);
+    assert_eq!(engine.query_window(ALL).unwrap(), original);
+}
+
+#[test]
+fn pressure_same_minute_delta_after_spill_corrects_hot_and_cold_rows() {
+    let (dir, mut engine) = setup();
+    engine.set_test_budgets(256, u64::MAX, u64::MAX);
+    append(&mut engine, 1, BASE, 10);
+    engine.set_test_hot_session_max_bytes(2 * engine.hot_sessions_bytes().unwrap() - 128);
+    append(&mut engine, 2, BASE + 1, 20);
+    assert!(engine.contrib_archive.pin_for_query().unwrap().is_some());
+    engine.set_test_hot_session_max_bytes(DEFAULT_HOT_SESSION_BUDGET);
+    let mut delta = batch(3, BASE + 10, 40);
+    delta.flows[0].first_seen_unix_ms = BASE;
+    engine.append_batch(&delta, &[], BASE + 10).unwrap();
+    engine
+        .reclassify_flow(
+            "gateway",
+            &delta.flows[0],
+            &attributed_app("youtube", 0.99, ""),
+            BASE + 15,
+        )
+        .unwrap();
+    let check = |engine: &TrafficEngine| {
+        let facts = engine.query_window(ALL).unwrap();
+        assert_eq!(totals(&facts), [70, 35, 6, 3]);
+        let app = engine.ingest.dictionary_id(Application, "youtube").unwrap();
+        assert_eq!(
+            facts
+                .iter()
+                .filter(|f| f.application_id.0 == app)
+                .map(|f| f.upload_bytes)
+                .sum::<u64>(),
+            50
+        );
+        assert_insight_total(engine, [70, 35, 6, 3]);
+    };
+    check(&engine);
+    drop(engine);
+    check(&TrafficEngine::open(dir.path()).unwrap());
+}
