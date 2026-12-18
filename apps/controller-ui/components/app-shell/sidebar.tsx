@@ -1,6 +1,11 @@
 "use client";
 
-import React, { useEffect, useRef, useSyncExternalStore } from "react";
+import React, {
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useNavigation } from "react-router";
 import { Link, usePathname } from "@/lib/navigation";
 import { useTranslations } from "use-intl";
@@ -66,6 +71,15 @@ interface SidebarProps {
 
 const SIDEBAR_COLLAPSED_KEY = "netqmon_sidebar_collapsed";
 const SIDEBAR_CHANGE_EVENT = "netqmon-sidebar-change";
+// Nav links are h-9 (36px) with space-y-1 (4px) between items.
+const NAV_ITEM_PITCH = 40;
+let lastActiveNavIndex: number | null = null;
+
+function isNavItemActive(item: NavItem, pathname: string) {
+  return item.href === "/netqmon"
+    ? pathname === "/netqmon" || pathname === "/" || pathname === "/overview"
+    : pathname.startsWith(item.href);
+}
 
 function NavigationPending({ href }: { href: string }) {
   const navigation = useNavigation();
@@ -160,15 +174,18 @@ export function Sidebar({
 
   const isExpanded = !collapsed || mobileOpen;
 
+  const activeIndex = NAV_ITEMS.findIndex((item) =>
+    isNavItemActive(item, pathname),
+  );
+  const [initialActiveIndex] = useState(() => lastActiveNavIndex ?? -1);
+  useEffect(() => {
+    if (activeIndex >= 0) lastActiveNavIndex = activeIndex;
+  }, [activeIndex]);
+
   const renderNavItem = (item: NavItem) => {
     const Icon = item.icon;
     const label = t(item.key);
-    const isActive =
-      item.href === "/netqmon"
-        ? pathname === "/netqmon" ||
-          pathname === "/" ||
-          pathname === "/overview"
-        : pathname.startsWith(item.href);
+    const isActive = isNavItemActive(item, pathname);
 
     return (
       <Link
@@ -184,14 +201,6 @@ export function Sidebar({
           !isExpanded && "justify-center px-0",
         )}
       >
-        {isActive ? (
-          <motion.span
-            layoutId="sidebar-active-indicator"
-            transition={reduce ? { duration: 0 } : SPRING_LAYOUT}
-            className="absolute inset-0 rounded-lg bg-accent-soft shadow-2xs"
-          />
-        ) : null}
-
         <Icon
           className={cn(
             "relative z-10 size-[18px] shrink-0 transition-colors",
@@ -289,7 +298,20 @@ export function Sidebar({
           </div>
         )}
 
-        <nav className="space-y-1" aria-label={t("mainNavigation")}>
+        <nav className="relative space-y-1" aria-label={t("mainNavigation")}>
+          {activeIndex >= 0 && (
+            <motion.span
+              aria-hidden="true"
+              initial={
+                initialActiveIndex >= 0
+                  ? { y: initialActiveIndex * NAV_ITEM_PITCH }
+                  : false
+              }
+              animate={{ y: activeIndex * NAV_ITEM_PITCH }}
+              transition={reduce ? { duration: 0 } : SPRING_LAYOUT}
+              className="pointer-events-none absolute inset-x-0 top-0 h-9 rounded-lg bg-accent-soft shadow-2xs"
+            />
+          )}
           {NAV_ITEMS.map(renderNavItem)}
         </nav>
       </div>
