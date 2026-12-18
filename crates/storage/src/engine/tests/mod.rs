@@ -402,3 +402,26 @@ fn cooled_session_window_boundaries_match_hot_reference() {
         );
     }
 }
+
+#[test]
+fn contribution_disk_usage_tolerates_missing_directory_and_vanished_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("contrib-archive");
+    assert_eq!(contribution_disk_usage(&archive).unwrap(), (0, 0));
+
+    fs::create_dir_all(&archive).unwrap();
+    fs::write(archive.join("cold.parquet"), vec![0u8; 11]).unwrap();
+    fs::write(archive.join("staged.tmp"), vec![0u8; 5]).unwrap();
+    assert_eq!(contribution_disk_usage(&archive).unwrap(), (11, 5));
+
+    let vanished_path = archive.join("vanished.parquet");
+    fs::write(&vanished_path, vec![0u8; 7]).unwrap();
+    let vanished = fs::read_dir(&archive)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| entry.file_name() == "vanished.parquet")
+        .unwrap();
+    fs::remove_file(&vanished_path).unwrap();
+    assert_eq!(contribution_entry_usage(&vanished).unwrap(), None);
+    assert_eq!(contribution_disk_usage(&archive).unwrap(), (11, 5));
+}

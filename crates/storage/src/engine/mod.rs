@@ -3062,15 +3062,43 @@ fn directory_file_bytes(path: &Path) -> io::Result<u64> {
     Ok(total)
 }
 
+/// Entry inspections tolerate `NotFound` because deferred reclamation can unlink
+/// retired archive files after `read_dir` yields them.
+fn contribution_entry_usage(entry: &fs::DirEntry) -> io::Result<Option<(bool, u64)>> {
+    let file_type = match entry.file_type() {
+        Ok(file_type) => file_type,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !file_type.is_file() {
+        return Ok(None);
+    }
+    let metadata = match entry.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let temporary = entry.path().extension().is_some_and(|ext| ext == "tmp");
+    Ok(Some((temporary, metadata.len())))
+}
+
 fn contribution_disk_usage(path: &Path) -> io::Result<(u64, u64)> {
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok((0, 0)),
+        Err(error) => return Err(error),
+    };
     let (mut cold_bytes, mut temp_bytes) = (0u64, 0u64);
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let Some((temporary, len)) = contribution_entry_usage(&entry)? else {
             continue;
-        }
-        let len = entry.metadata()?.len();
-        if entry.path().extension().is_some_and(|ext| ext == "tmp") {
+        };
+        if temporary {
             temp_bytes = temp_bytes.saturating_add(len);
         } else {
             cold_bytes = cold_bytes.saturating_add(len);
