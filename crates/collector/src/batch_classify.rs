@@ -680,17 +680,8 @@ pub(crate) fn classify_resolved_batch(
         let ambiguous_signature_ids = &ambiguous_signature_ids_per_flow[index];
         let ambiguous_signatures = !ambiguous_signature_ids.is_empty();
         let mut classification = std::mem::take(&mut classifications[index]);
-        if ambiguous_signatures {
-            classification.application = None;
-            classification.traffic_class = None;
-            classification.traffic_role = None;
-            classification.evidence.retain(|evidence| {
-                !matches!(
-                    evidence.evidence_type.as_str(),
-                    "payload_signature" | "domain_application"
-                )
-            });
-        }
+        let ambiguous_application_cleared =
+            ambiguous_signatures && clear_ambiguous_signature_application(&mut classification);
         let organization_id = classification
             .organization
             .as_ref()
@@ -756,7 +747,7 @@ pub(crate) fn classify_resolved_batch(
             application_confidence,
             protocol_confidence,
             confidence,
-            reason: if ambiguous_signatures {
+            reason: if ambiguous_application_cleared {
                 format!(
                     "ambiguous_application_signatures:{}",
                     ambiguous_signature_ids.join(",")
@@ -769,7 +760,7 @@ pub(crate) fn classify_resolved_batch(
             },
             evidence_json,
         };
-        if ambiguous_signatures {
+        if ambiguous_application_cleared {
             attribution.evidence_json = append_evidence(
                 &attribution.evidence_json,
                 json!({
@@ -796,7 +787,7 @@ pub(crate) fn classify_resolved_batch(
             protocol: u8::try_from(flow.protocol).unwrap_or(0),
             port: u16::try_from(flow.remote_port).unwrap_or(0),
         };
-        if attribution.application_id == "unknown" && !ambiguous_signatures {
+        if attribution.application_id == "unknown" && !ambiguous_application_cleared {
             if let Some(identity) = favicon_endpoints.identity(&endpoint_key, flow_observed_at) {
                 attribution
                     .organization_id
@@ -815,7 +806,7 @@ pub(crate) fn classify_resolved_batch(
                     .clone_from(&identity.evidence_json);
             }
         }
-        if !ambiguous_signatures {
+        if !ambiguous_application_cleared {
             service_bindings.apply(
                 endpoint_key,
                 decode_ip(&flow.client_ip),
@@ -831,6 +822,43 @@ pub(crate) fn classify_resolved_batch(
     }
 
     Ok(attributions)
+}
+
+/// Whether ambiguous payload signatures should supersede an already selected
+/// application. The classifier has already ranked its candidates (strong
+/// domain > signature > weak domain > CIDR > ASN), so only a payload-signature
+/// win or a low-confidence application may be cleared here.
+fn ambiguous_signature_overrides_application(classification: &ClassificationResult) -> bool {
+    let Some(application) = &classification.application else {
+        // Keep marking already-unattributed flows as ambiguous so favicon and
+        // service-binding fallbacks do not guess an application.
+        return true;
+    };
+    if classification
+        .evidence
+        .iter()
+        .any(|evidence| evidence.evidence_type == "payload_signature")
+    {
+        return true;
+    }
+    !application.confidence.is_finite()
+        || application.confidence < MIN_UNAMBIGUOUS_SIGNATURE_CONFIDENCE
+}
+
+fn clear_ambiguous_signature_application(classification: &mut ClassificationResult) -> bool {
+    if !ambiguous_signature_overrides_application(classification) {
+        return false;
+    }
+    classification.application = None;
+    classification.traffic_class = None;
+    classification.traffic_role = None;
+    classification.evidence.retain(|evidence| {
+        !matches!(
+            evidence.evidence_type.as_str(),
+            "payload_signature" | "domain_application"
+        )
+    });
+    true
 }
 
 pub(crate) fn ambiguous_signature_application_ids(
@@ -1163,7 +1191,115 @@ pub(crate) fn is_private_endpoint(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::classifier::{
+        ClassificationEvidence, EntityClassification, TrafficClassClassification,
+    };
     use netqmon_protocol::v1::{DeviceObservation, DnsObservation, FlowDelta};
+
+    fn classification_with_evidence(
+        application: Option<(&str, f64)>,
+        evidence_type: &str,
+        evidence_value: &str,
+        evidence_weight: f64,
+    ) -> ClassificationResult {
+        ClassificationResult {
+            application: application.map(|(id, confidence)| EntityClassification {
+                id: id.to_owned(),
+                confidence,
+            }),
+            traffic_class: Some(TrafficClassClassification {
+                id: "web".to_owned(),
+                confidence: 1.0,
+            }),
+            evidence: vec![ClassificationEvidence {
+                evidence_type: evidence_type.to_owned(),
+                value: evidence_value.to_owned(),
+                source: "test".to_owned(),
+                weight: evidence_weight,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ambiguous_signatures_do_not_clear_strong_domain_attribution() {
+        let mut classification = classification_with_evidence(
+            Some(("baidu-netdisk", 1.0)),
+            "domain_suffix",
+            "pan.baidu.com",
+            1.0,
+        );
+        assert!(!clear_ambiguous_signature_application(&mut classification));
+        assert_eq!(
+            classification
+                .application
+                .as_ref()
+                .map(|app| app.id.as_str()),
+            Some("baidu-netdisk")
+        );
+        assert_eq!(
+            classification
+                .traffic_class
+                .as_ref()
+                .map(|class| class.id.as_str()),
+            Some("web")
+        );
+        assert_eq!(classification.evidence.len(), 1);
+    }
+
+    #[test]
+    fn ambiguous_signatures_do_not_clear_high_confidence_ndpi_attribution() {
+        let mut classification = classification_with_evidence(
+            Some(("youtube", 0.8)),
+            "ndpi_application",
+            "YouTube",
+            0.8,
+        );
+        assert!(!clear_ambiguous_signature_application(&mut classification));
+        assert_eq!(
+            classification
+                .application
+                .as_ref()
+                .map(|app| app.id.as_str()),
+            Some("youtube")
+        );
+    }
+
+    #[test]
+    fn ambiguous_signatures_clear_payload_signature_attribution() {
+        let mut classification = classification_with_evidence(
+            Some(("netqmon_qos_test", 0.95)),
+            "payload_signature",
+            "netqmon_qos_test",
+            0.95,
+        );
+        assert!(clear_ambiguous_signature_application(&mut classification));
+        assert!(classification.application.is_none());
+        assert!(classification.traffic_class.is_none());
+        assert!(classification.traffic_role.is_none());
+        assert!(classification.evidence.is_empty());
+    }
+
+    #[test]
+    fn ambiguous_signatures_clear_low_confidence_application() {
+        let mut classification = classification_with_evidence(
+            Some(("weak-app", 0.79)),
+            "domain_suffix",
+            "weak.example.test",
+            0.79,
+        );
+        assert!(clear_ambiguous_signature_application(&mut classification));
+        assert!(classification.application.is_none());
+        assert_eq!(classification.evidence.len(), 1);
+        assert_eq!(classification.evidence[0].evidence_type, "domain_suffix");
+    }
+
+    #[test]
+    fn ambiguous_signatures_mark_already_unattributed_flow() {
+        let mut classification = ClassificationResult::default();
+        assert!(clear_ambiguous_signature_application(&mut classification));
+        assert!(classification.application.is_none());
+    }
 
     /// Straightforward translation of the pre-index implementation: it is the
     /// semantic oracle for the indexed lookup.
