@@ -212,7 +212,7 @@ impl ContribArchive {
             }
         }
         if removed {
-            File::open(self.directory())?.sync_all()?;
+            crate::sync_all(&File::open(self.directory())?)?;
         }
         Ok(removed)
     }
@@ -1088,7 +1088,7 @@ pub(crate) fn seal_contrib_part_with_hasher(
         writer.write(&batch?).map_err(io::Error::other)?;
     }
     writer.close().map_err(io::Error::other)?;
-    file.sync_all()?;
+    crate::sync_all(&file)?;
     drop(file);
 
     let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&part_temp)?)
@@ -1121,7 +1121,7 @@ pub(crate) fn seal_contrib_part_with_hasher(
 
     finalize_temp_file(&part_temp, &part_path, size_bytes, &sha256)?;
     finalize_temp_file(&cidx_temp, &cidx_path, index_size_bytes, &index_sha256)?;
-    directory.sync_all()?;
+    crate::sync_all(&directory)?;
 
     let dict_refs = compute_contrib_dict_refs(rows);
 
@@ -1206,7 +1206,7 @@ fn write_cidx_temp(
         }
         writer.flush()?;
     }
-    file.sync_all()
+    crate::sync_all(&file)
 }
 
 struct CidxHeader {

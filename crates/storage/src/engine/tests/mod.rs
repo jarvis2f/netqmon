@@ -425,3 +425,20 @@ fn contribution_disk_usage_tolerates_missing_directory_and_vanished_entries() {
     assert_eq!(contribution_entry_usage(&vanished).unwrap(), None);
     assert_eq!(contribution_disk_usage(&archive).unwrap(), (11, 5));
 }
+
+#[test]
+fn memsim_override_intervals_control_prune_and_checkpoint() {
+    let (_dir, mut backend) = setup();
+    backend.set_policy_flow_prune_interval_ms(300_000);
+    backend.last_policy_flow_prune_ms = Some(BASE);
+    assert!(!backend.policy_flow_prune_due(BASE + 299_999));
+    assert!(backend.policy_flow_prune_due(BASE + 300_000));
+    backend.set_policy_flow_prune_interval_ms(0);
+    assert!(backend.policy_flow_prune_due(BASE + 1));
+
+    backend.set_projection_checkpoint_interval_ms(300_000);
+    assert_eq!(backend.projection_checkpoint_interval_ms, 300_000);
+    backend.set_projection_checkpoint_interval_ms(0);
+    assert_eq!(backend.projection_checkpoint_interval_ms, 0);
+}
+}

@@ -12,6 +12,9 @@ mod http_ingest;
 mod icons;
 pub mod insights;
 mod license;
+#[cfg(feature = "memory-sim")]
+#[doc(hidden)]
+pub mod memprobe;
 mod policy;
 mod query_api;
 mod realtime;

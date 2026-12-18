@@ -394,8 +394,11 @@ impl TrafficEngine {
                 .refresh_app_classification(&self.ingest, self.session_archive.as_deref())
                 .map_err(|error| wrap_err(committed, error))?;
             tracing::info!(target: "netqmon::maintenance", tick_id, stage = "app_classification_refresh", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = 0u64, output_rows = 0u64, estimated_bytes = 0u64, executed = true, "maintenance stage complete");
-            self.prune_unpinned_policy_flows(&projection)
-                .map_err(|error| wrap_err(committed, error))?;
+            if self.policy_flow_prune_due(now_ms) {
+                self.prune_unpinned_policy_flows(&projection)
+                    .map_err(|error| wrap_err(committed, error))?;
+                self.last_policy_flow_prune_ms = Some(now_ms);
+            }
             let hot_evict_keys: HashSet<FlowSessionKey> = if hot_evict_enabled {
                 archived_candidates
                     .into_iter()
@@ -438,7 +441,7 @@ impl TrafficEngine {
                             .map_err(|error| wrap_err(committed, error))?);
             let urgency = projection_checkpoint_urgency(
                 checkpoint_needed,
-                projection_checkpoint_interval_ms(),
+                self.projection_checkpoint_interval_ms,
                 self.last_projection_checkpoint_ms,
                 now_ms,
                 committed

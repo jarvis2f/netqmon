@@ -702,7 +702,7 @@ impl DurabilityPipeline {
         )?;
         let batches =
             JournalWriter::resume_segment(&seal.batch_path(&self.dir), &self.dir, 0, Some(0))?;
-        File::open(&self.dir)?.sync_all()?;
+        crate::sync_all(&File::open(&self.dir)?)?;
         self.recovery_required = true;
         publish(&self.dir, SEAL, &seal)?;
         self.acknowledged = seal;
@@ -722,7 +722,7 @@ impl DurabilityPipeline {
             previous.journal_path(&self.dir),
             self.dir.join(format!("journal-{first}-{through}.log")),
         )?;
-        File::open(&self.dir)?.sync_all()
+        crate::sync_all(&File::open(&self.dir)?)
     }
 
     pub(crate) fn segment_start(&self) -> Option<u64> {
@@ -989,7 +989,7 @@ pub(crate) fn reclaim_segments_in_dir(
         }
     }
     if removed {
-        File::open(dir)?.sync_all()?;
+        crate::sync_all(&File::open(dir)?)?;
     }
     Ok(())
 }
@@ -1011,10 +1011,10 @@ pub(crate) fn publish_file(
     let mut writer = BufWriter::new(&file);
     write(&mut writer)?;
     writer.flush()?;
-    file.sync_all()?;
+    crate::sync_all(&file)?;
     crate::page_cache::dontneed(&file);
     fs::rename(temp, dir.join(name))?;
-    File::open(dir)?.sync_all()?;
+    crate::sync_all(&File::open(dir)?)?;
     Ok(())
 }
 

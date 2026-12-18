@@ -11,6 +11,12 @@ repository.workspace = true
 [features]
 default = []
 rust-heap-meter = []
+memory-sim = ["netqmon-storage/memory-sim"]
+
+[[bin]]
+name = "netqmon-memsim"
+path = "src/bin/netqmon-memsim.rs"
+required-features = ["memory-sim"]
 
 [dependencies]
 argon2 = "0.5.3"

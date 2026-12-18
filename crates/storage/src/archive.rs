@@ -233,7 +233,7 @@ impl Archive {
     pub(crate) fn open(root: &Path) -> io::Result<(Self, Option<Snapshot>)> {
         let dir = root.join("traffic-archive");
         fs::create_dir_all(&dir)?;
-        File::open(root)?.sync_all()?;
+        crate::sync_all(&File::open(root)?)?;
         let archive = Self {
             dir,
             verified_cache: Mutex::new(VerifiedPartCache::default()),
@@ -620,7 +620,7 @@ impl Archive {
             for path in unpublished {
                 fs::remove_file(path)?;
             }
-            File::open(&self.dir)?.sync_all()?;
+            crate::sync_all(&File::open(&self.dir)?)?;
         }
         Ok(report.snapshot)
     }

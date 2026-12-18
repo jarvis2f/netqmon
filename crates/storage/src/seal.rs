@@ -66,7 +66,7 @@ pub(crate) fn seal(dir: &Path, seq: u64, facts: &[TrafficFact]) -> io::Result<Pa
         ));
     }
     let (size_bytes, sha256) = fingerprint(&temp_path)?;
-    file.sync_all()?;
+    crate::sync_all(&file)?;
     match fingerprint(&path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => fs::rename(&temp_path, path)?,
         Ok((existing_size, existing_sha))
@@ -84,7 +84,7 @@ pub(crate) fn seal(dir: &Path, seq: u64, facts: &[TrafficFact]) -> io::Result<Pa
         Err(error) => return Err(error),
     }
     let dict_refs = compute_dict_refs(facts);
-    directory.sync_all()?;
+    crate::sync_all(&directory)?;
     if let Ok(file) = File::open(dir.join(&filename)) {
         crate::page_cache::dontneed(&file);
     }

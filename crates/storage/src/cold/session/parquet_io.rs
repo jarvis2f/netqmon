@@ -130,7 +130,7 @@ pub(crate) fn seal_session_part_with_hasher(
         stage_session_part(dir, seq, is_cow_delta, rows, hasher, &mut |_| Ok(()))?;
     temporary.cleanup = false;
     temporary.finalize(dir, &entry)?;
-    File::open(dir)?.sync_all()?;
+    crate::sync_all(&File::open(dir)?)?;
     Ok(entry)
 }
 
@@ -288,7 +288,7 @@ pub(super) fn stage_session_part(
         writer.write(&batch?).map_err(parquet_write_error)?;
     }
     writer.close().map_err(parquet_write_error)?;
-    file.sync_all()?;
+    crate::sync_all(&file)?;
 
     let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&temporary.parquet)?)
         .map_err(io::Error::other)?;

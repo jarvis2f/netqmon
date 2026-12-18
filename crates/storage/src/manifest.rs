@@ -402,7 +402,7 @@ fn load_current_inner(
     let lock = open_lock(&dir.join(".archive.lock"))?;
     FileExt::lock_shared(&lock)?;
     let inventory = Inventory::read(dir)?;
-    File::open(dir)?.sync_all()?;
+    crate::sync_all(&File::open(dir)?)?;
     let snapshot = if let Some((&generation, path)) = inventory.manifests.last_key_value() {
         let pin = File::open(path)?;
         FileExt::lock_shared(&pin)?;
@@ -528,14 +528,14 @@ fn commit_inner(
     if retry {
         return sync_published_manifest(dir, &directory);
     }
-    directory.sync_all()?;
+    crate::sync_all(&directory)?;
     let final_name = format!("manifest-{}.json", manifest.generation);
     let temp_path = dir.join(format!("{final_name}.tmp"));
     let temp = File::create(&temp_path)?;
     let mut writer = BufWriter::new(&temp);
     serde_json::to_writer(&mut writer, manifest)?;
     writer.flush()?;
-    temp.sync_all()?;
+    crate::sync_all(&temp)?;
     fs::rename(temp_path, dir.join(final_name))?;
     sync_published_manifest(dir, &directory)
 }
@@ -545,10 +545,10 @@ fn sync_published_manifest(dir: &Path, directory: &File) -> io::Result<()> {
     let sync = if FAIL_NEXT_MANIFEST_SYNC.replace(false) {
         Err(io::Error::other("injected post-rename sync failure"))
     } else {
-        directory.sync_all()
+        crate::sync_all(&directory)
     };
     #[cfg(not(test))]
-    let sync = directory.sync_all();
+    let sync = crate::sync_all(&directory);
     sync.map_err(|error| {
         io::Error::new(
             error.kind(),
@@ -616,11 +616,11 @@ pub(crate) fn reclaim(dir: &Path, keep_generations: u64, active_readers: &[u64])
     }
 
     let directory = File::open(dir)?;
-    directory.sync_all()?;
+    crate::sync_all(&directory)?;
     for path in retired_manifests {
         fs::remove_file(path)?;
     }
-    directory.sync_all()?;
+    crate::sync_all(&directory)?;
     for filename in retired_parts {
         if !kept_parts.contains(&filename) {
             match fs::remove_file(dir.join(filename)) {
@@ -630,7 +630,7 @@ pub(crate) fn reclaim(dir: &Path, keep_generations: u64, active_readers: &[u64])
             }
         }
     }
-    directory.sync_all()
+    crate::sync_all(&directory)
 }
 
 struct Inventory {

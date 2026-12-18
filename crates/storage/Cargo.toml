@@ -9,6 +9,7 @@ repository.workspace = true
 
 [features]
 test-support = []
+memory-sim = []
 
 [[test]]
 name = "oracle_equivalence"

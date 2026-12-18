@@ -119,7 +119,21 @@ impl PendingFlowSamples {
 }
 
 impl FlowContextCache {
-    pub(crate) fn observe(&mut self, batch: &TelemetryBatch, now: Instant) {
+    #[cfg(feature = "memory-sim")]
+    pub(crate) fn memprobe_stats(&self) -> (usize, usize, usize, usize) {
+        let explicit = self.entries.len();
+        let anonymous = self.anonymous_entries.len();
+        let identities = self.identities.len() + self.anonymous_identities.len();
+        let ambiguities = self.anonymous_ambiguities.len();
+        (explicit, anonymous, identities, ambiguities)
+    }
+
+    #[cfg(feature = "memory-sim")]
+    pub(crate) fn memprobe_expire(&mut self, now: Instant) {
+        self.expire(now);
+    }
+
+    fn expire(&mut self, now: Instant) {
         loop {
             let explicit_expired = self
                 .expirations
@@ -134,6 +148,10 @@ impl FlowContextCache {
             }
             self.remove_oldest();
         }
+    }
+
+    pub(crate) fn observe(&mut self, batch: &TelemetryBatch, now: Instant) {
+        self.expire(now);
         for flow in &batch.flows {
             let identity = FlowIdentity::from_flow(&batch.gateway_id, &batch.boot_id, flow);
             let anonymous_key = (identity.clone(), flow.first_seen_unix_ms);

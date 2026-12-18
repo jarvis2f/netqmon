@@ -641,7 +641,7 @@ impl<S: ColdState> ColdManifestStore<S> {
     pub(crate) fn open(root: &Path) -> io::Result<(Self, Option<ColdManifest<S>>)> {
         let dir = root.join(S::kind().dir_name());
         fs::create_dir_all(&dir)?;
-        File::open(root)?.sync_all()?;
+        crate::sync_all(&File::open(root)?)?;
         let store = Self {
             dir,
             verified_cache: Mutex::new(VerifiedFileCache::default()),
@@ -687,7 +687,7 @@ impl<S: ColdState> ColdManifestStore<S> {
         if self.fail_directory_sync.load(Ordering::Acquire) {
             return Err(io::Error::other("injected directory sync failure"));
         }
-        directory.sync_all()
+        crate::sync_all(&directory)
     }
 
     #[must_use]
@@ -697,7 +697,7 @@ impl<S: ColdState> ColdManifestStore<S> {
 
     fn open_and_recover(&self) -> io::Result<Option<ColdManifest<S>>> {
         let lock = lock_exclusive(&self.dir, S::kind())?;
-        File::open(&self.dir)?.sync_all()?;
+        crate::sync_all(&File::open(&self.dir)?)?;
         let inventory = Inventory::read(&self.dir, S::kind())?;
 
         let mut referenced_files = HashSet::new();
@@ -742,7 +742,7 @@ impl<S: ColdState> ColdManifestStore<S> {
             }
         }
         if removed_any {
-            File::open(&self.dir)?.sync_all()?;
+            crate::sync_all(&File::open(&self.dir)?)?;
         }
         drop(lock);
         Ok(latest_manifest)
@@ -943,7 +943,7 @@ impl<S: ColdState> ColdManifestStore<S> {
             }
         }
 
-        directory.sync_all()?;
+        crate::sync_all(&directory)?;
         if retry {
             self.generation_hint
                 .store(manifest.generation, Ordering::Release);
@@ -956,7 +956,7 @@ impl<S: ColdState> ColdManifestStore<S> {
         let mut writer = BufWriter::new(&temp);
         serde_json::to_writer(&mut writer, manifest)?;
         writer.flush()?;
-        temp.sync_all()?;
+        crate::sync_all(&temp)?;
         fs::rename(temp_path, self.dir.join(final_name))?;
         if let Err(error) = self.sync_directory(&directory) {
             self.invalidate_generation_hint();
@@ -1041,11 +1041,11 @@ impl<S: ColdState> ColdManifestStore<S> {
         }
 
         let directory = File::open(&self.dir)?;
-        directory.sync_all()?;
+        crate::sync_all(&directory)?;
         for path in retired_manifests {
             fs::remove_file(path)?;
         }
-        directory.sync_all()?;
+        crate::sync_all(&directory)?;
         remove_data(RetiredData {
             root: &self.dir,
             directory,
@@ -1072,7 +1072,7 @@ impl RetiredData<'_> {
                 Err(error) => return Err(error),
             }
         }
-        self.directory.sync_all()
+        crate::sync_all(&self.directory)
     }
 }
 

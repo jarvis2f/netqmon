@@ -732,6 +732,71 @@ fn record_flow_completion<F: Fn(CachedResult)>(
     }
 }
 
+#[cfg(feature = "memory-sim")]
+pub(crate) struct DpiCacheProbe {
+    stats: Stats,
+}
+
+#[cfg(feature = "memory-sim")]
+impl DpiCacheProbe {
+    pub(crate) fn new() -> Self {
+        Self {
+            stats: Stats::default(),
+        }
+    }
+
+    pub(crate) fn memprobe_observe(&mut self, gateway: &str, boot: &str, index: u64, now: Instant) {
+        self.stats.cleanup_if_due(now);
+        let flow = FlowSampleKey {
+            ip_version: 4,
+            protocol: 6,
+            client_ip: vec![10, 0, 1, u8::try_from(index % 250).unwrap_or(0)],
+            remote_ip: vec![198, 51, 100, u8::try_from(index % 250).unwrap_or(0)],
+            client_port: 40_000 + u32::try_from(index % 20_000).unwrap_or(0),
+            remote_port: 443,
+            first_seen_unix_ms: 0,
+        };
+        let id = (
+            gateway.to_owned(),
+            boot.to_owned(),
+            format!("dpi-{index:08}"),
+        );
+        let result = CachedResult {
+            gateway: gateway.to_owned(),
+            boot: boot.to_owned(),
+            key: flow,
+            last_packet_ms: 0,
+            result: Some(DpiResult {
+                protocol: "tls".to_owned(),
+                confidence: 0.9,
+                metadata: [("sni".to_owned(), format!("d{index}.example.com"))].into(),
+                source: "memsim".to_owned(),
+            }),
+            signatures: vec![SignatureApplicationMatch {
+                application_id: format!("app-{}", index % 200),
+                confidence: 0.9,
+                signature_hits: 1,
+            }],
+            policy_flow_ids: vec![format!("{:032x}", index)],
+            expires: now + CACHE_TTL,
+        };
+        let _ = self.stats.insert_result(id, result, now);
+    }
+
+    pub(crate) fn memprobe_expire(&mut self, now: Instant) {
+        self.stats.expire_results(now);
+    }
+
+    pub(crate) fn memprobe_stats(&self) -> (usize, u64) {
+        let results = self.stats.results.len();
+        let bytes = results
+            * (std::mem::size_of::<(CacheKey, CachedResult)>()
+                + std::mem::size_of::<SignatureApplicationMatch>()
+                + 256);
+        (results, bytes as u64)
+    }
+}
+
 pub struct SamplingService {
     sender: mpsc::SyncSender<FlowSampleBatch>,
     stats: Arc<Mutex<Stats>>,

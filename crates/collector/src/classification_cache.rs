@@ -114,6 +114,42 @@ impl Default for ClassificationCache {
 }
 
 impl ClassificationCache {
+    #[cfg(feature = "memory-sim")]
+    pub(crate) fn memprobe_stats(&self) -> (usize, u64) {
+        let entries = self.entries.len();
+        let per_entry =
+            std::mem::size_of::<(Arc<VersionedKey>, Entry)>() + 3 * std::mem::size_of::<usize>();
+        let payload: usize = self
+            .entries
+            .values()
+            .map(|entry| {
+                let result = &entry.result;
+                let mut bytes = 64;
+                if let Some(app) = &result.application {
+                    bytes += app.id.len();
+                }
+                if let Some(org) = &result.organization {
+                    bytes += org.id.len();
+                }
+                if let Some(proto) = &result.protocol {
+                    bytes += proto.id.len();
+                }
+                if let Some(role) = &result.traffic_role {
+                    bytes += role.len();
+                }
+                bytes += result
+                    .evidence
+                    .iter()
+                    .map(|item| {
+                        item.evidence_type.len() + item.value.len() + item.source.len() + 32
+                    })
+                    .sum::<usize>();
+                bytes
+            })
+            .sum();
+        (entries, (entries * per_entry + payload) as u64)
+    }
+
     fn new(capacity: usize) -> Self {
         Self {
             entries: HashMap::new(),

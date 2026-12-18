@@ -26,12 +26,52 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const DESTINATION_CACHE_CAPACITY: usize = 8_192;
 
 #[derive(Debug, Default)]
-struct DestinationEvidenceCache {
+pub(crate) struct DestinationEvidenceCache {
     generation: Option<CacheGeneration>,
     entries: HashMap<String, Vec<DeviceEvidenceResult>>,
 }
 
 impl DestinationEvidenceCache {
+    fn insert_updates(
+        &mut self,
+        updates: impl IntoIterator<Item = (String, Vec<DeviceEvidenceResult>)>,
+    ) {
+        let updates: Vec<_> = updates.into_iter().collect();
+        if self.entries.len().saturating_add(updates.len()) > DESTINATION_CACHE_CAPACITY {
+            self.entries.clear();
+        }
+        for (domain, matched) in updates {
+            self.entries.insert(domain, matched);
+        }
+    }
+
+    #[cfg(feature = "memory-sim")]
+    pub(crate) fn memprobe_insert(&mut self, domain: String, values: Vec<DeviceEvidenceResult>) {
+        self.insert_updates([(domain, values)]);
+    }
+
+    #[cfg(feature = "memory-sim")]
+    pub(crate) fn memprobe_stats(&self) -> (usize, u64) {
+        let mut bytes = self.entries.capacity()
+            * (std::mem::size_of::<(String, Vec<DeviceEvidenceResult>)>() + 1);
+        for (domain, values) in &self.entries {
+            bytes += domain.len();
+            bytes += values.capacity() * std::mem::size_of::<DeviceEvidenceResult>();
+            for value in values {
+                bytes += value.source.len()
+                    + value.field.len()
+                    + value.value.len()
+                    + value.rule_id.as_ref().map_or(0, String::len)
+                    + value
+                        .metadata
+                        .iter()
+                        .map(|(key, val)| key.len() + val.len() + 32)
+                        .sum::<usize>();
+            }
+        }
+        (self.entries.len(), bytes as u64)
+    }
+
     fn sync_generation(&mut self, context: Option<&RuleContext>) -> bool {
         let Some(context) = context else {
             self.entries.clear();
@@ -252,14 +292,7 @@ impl DeviceIdentifier {
             {
                 let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
                 if guard.sync_generation(Some(&context)) {
-                    if guard.entries.len().saturating_add(cache_updates.len())
-                        > DESTINATION_CACHE_CAPACITY
-                    {
-                        guard.entries.clear();
-                    }
-                    for (domain, matched) in cache_updates {
-                        guard.entries.insert(domain, matched);
-                    }
+                    guard.insert_updates(cache_updates);
                 }
             }
         }
