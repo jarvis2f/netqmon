@@ -1,0 +1,202 @@
+name: Performance
+
+on:
+  workflow_dispatch:
+    inputs:
+      sessions:
+        description: Number of synthetic sessions to replay
+        required: false
+        type: string
+        default: '200000'
+      idle_seconds:
+        description: Idle-phase query sampling duration in seconds
+        required: false
+        type: string
+        default: '120'
+  schedule:
+    - cron: '0 3 * * 1'
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/actions/rust-ci-setup/**'
+      - '.github/workflows/performance.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'crates/classifier-client/**'
+      - 'crates/collector/**'
+      - 'crates/protocol/**'
+      - 'crates/storage/**'
+      - 'scripts/benchmark/**'
+  pull_request:
+    branches:
+      - main
+      - dev
+    paths:
+      - '.github/actions/rust-ci-setup/**'
+      - '.github/workflows/performance.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'crates/classifier-client/**'
+      - 'crates/collector/**'
+      - 'crates/protocol/**'
+      - 'crates/storage/**'
+      - 'scripts/benchmark/**'
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: performance-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  controller-replay:
+    name: Controller Replay Benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PERF_SESSIONS: ${{ inputs.sessions || '200000' }}
+      PERF_IDLE_SECONDS: ${{ inputs.idle_seconds || '120' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Rust CI environment
+        uses: ./.github/actions/rust-ci-setup
+        with:
+          save_cache: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
+
+      - name: Build controller benchmark binaries
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p netqmon-collector --bins
+          cargo build --release --locked -p netqmon-classifier-client --example mock-classifierd
+
+      - name: Fetch previous published result
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bench previous
+          if git ls-remote --exit-code --heads origin benchmark-results >/dev/null 2>&1; then
+            git fetch origin +refs/heads/benchmark-results:refs/remotes/origin/benchmark-results
+            if git cat-file -e refs/remotes/origin/benchmark-results:latest.json 2>/dev/null; then
+              git show refs/remotes/origin/benchmark-results:latest.json > previous/previous.json
+            fi
+          fi
+          if [ -s previous/previous.json ]; then
+            echo "Found previous benchmark result"
+          else
+            echo "No previous benchmark result published yet"
+          fi
+
+      - name: Run controller replay benchmark
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/benchmark/controller_perf.py \
+            --output-dir bench \
+            --sessions "${PERF_SESSIONS}" \
+            --idle-seconds "${PERF_IDLE_SECONDS}"
+
+      - name: Render benchmark comparison
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f bench/summary.json ]; then
+            echo "### Controller replay benchmark did not produce summary.json" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          args=(--current bench/summary.json --output bench/summary.md)
+          if [ -s previous/previous.json ]; then
+            args+=(--previous previous/previous.json)
+          fi
+          python3 scripts/benchmark/controller_perf_report.py "${args[@]}"
+          cat bench/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish result to benchmark-results branch
+        if: always()
+        shell: bash
+        env:
+          PUBLISH: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        run: |
+          set -euo pipefail
+          if [ "${PUBLISH}" != "true" ]; then
+            echo "Skipping publish for event ${GITHUB_EVENT_NAME} on ${GITHUB_REF}"
+            exit 0
+          fi
+          if [ ! -s bench/summary.json ]; then
+            echo "No summary.json; skipping publish"
+            exit 0
+          fi
+          if ! python3 -c 'import json,sys; data=json.load(open("bench/summary.json")); sys.exit(1 if data.get("validation_errors") else 0)'; then
+            echo "Benchmark validation failed; not updating benchmark-results baseline"
+            exit 0
+          fi
+          work="$RUNNER_TEMP/perf-results"
+          rm -rf "$work"
+          if git ls-remote --exit-code --heads origin benchmark-results >/dev/null 2>&1; then
+            git fetch origin +refs/heads/benchmark-results:refs/remotes/origin/benchmark-results
+            git worktree add --detach "$work" refs/remotes/origin/benchmark-results
+            git -C "$work" checkout -B benchmark-results
+          else
+            git worktree add --detach "$work" HEAD
+            git -C "$work" checkout --orphan benchmark-results
+            git -C "$work" rm -rf --cached . >/dev/null
+            find "$work" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          fi
+          stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+          short_sha="${GITHUB_SHA:0:8}"
+          mkdir -p "$work/history"
+          cp bench/summary.json "$work/history/${stamp}-${short_sha}.json"
+          cp bench/summary.md "$work/latest.md"
+          cp bench/summary.json "$work/latest.json"
+          cat > "$work/README.md" <<'EOF'
+          # Controller performance benchmark results
+
+          Published by `.github/workflows/performance.yml`.
+
+          - `latest.md` / `latest.json`: most recent completed run and comparison
+          - `history/`: one summary JSON per published run
+          EOF
+          git -C "$work" add .
+          git -C "$work" config user.name "github-actions[bot]"
+          git -C "$work" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$work" commit -m "perf: record ${GITHUB_SHA:0:7} (${stamp})"
+          for attempt in 1 2 3; do
+            if git -C "$work" push origin HEAD:benchmark-results; then
+              echo "Published benchmark result to benchmark-results"
+              exit 0
+            fi
+            echo "Push attempt ${attempt} failed; retrying after refresh"
+            sleep $((attempt * 3))
+            git fetch origin +refs/heads/benchmark-results:refs/remotes/origin/benchmark-results || true
+            git -C "$work" rebase refs/remotes/origin/benchmark-results || {
+              git -C "$work" rebase --abort || true
+              break
+            }
+          done
+          echo "Failed to push benchmark-results" >&2
+          exit 1
+
+      - name: Upload benchmark result artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: controller-performance-${{ github.run_id }}
+          path: |
+            bench/summary.json
+            bench/summary.md
+            bench/queries.jsonl
+            bench/cgroup.csv
+            bench/collector.log
+            bench/classifier.log
+            bench/loadgen.json
+            bench/loadgen.log
+            bench/dataset.json
+          if-no-files-found: warn
+          retention-days: 30

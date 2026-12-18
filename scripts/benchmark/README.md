@@ -53,6 +53,44 @@ The runner uses the collector, load generator, and classifier binaries. Use the
 select explicit builds. Each output directory includes the metrics, replay
 report, logs, and run metadata.
 
+### Controller replay performance (GitHub Actions)
+
+`.github/workflows/performance.yml` runs the 200k-session controller replay in
+GitHub Actions (weekly, on perf-relevant pull requests, and on manual dispatch).
+The job builds release binaries, runs the replay under a 2048 MiB memory /
+200% CPU cgroup scope when `systemd-run --user --scope` is available (the
+headroom keeps the 200k-session replay from clamping at the limit), samples six
+internal query endpoints during ingest and idle phases (idle probes are paced
+at 5/s), and publishes:
+
+- the Markdown comparison and per-endpoint p95/max table to the workflow run
+  **Summary** and its `controller-performance-<run_id>` artifact;
+- `latest.json`, `latest.md` and timestamped `history/*.json` entries on the
+  `benchmark-results` branch; each run compares against the previous
+  `latest.json` on that branch.
+
+Run the same benchmark locally on Linux with prebuilt binaries:
+
+```sh
+python3 scripts/benchmark/controller_perf.py --output-dir /tmp/netqmon-perf
+python3 scripts/benchmark/controller_perf_report.py \
+  --current /tmp/netqmon-perf/summary.json --output /tmp/netqmon-perf/summary.md
+```
+
+`controller_perf.py` synthesizes a deterministic 200k-session CSV with domains
+spread evenly over 20 hours (`--sessions`, `--devices`, `--seed`,
+`--span-hours`) with 1-second sessions ending 38 hours ago
+(`--dataset-age-hours`, `--session-duration-ms`), so events use the hourly
+archive tier, stay inside the 7-day session-detail retention and avoid minute
+partition counts exceeding the query scan-part budget. It starts
+mock-classifierd and the collector, runs saturating loadgen batches
+(`--flow-batch 128 --concurrency 2`), and writes raw `queries.jsonl`,
+`cgroup.csv`, `collector.log`, `loadgen.json`, `summary.json` and optional
+Markdown comparison. Query probes retry once on transient 5xx or connection
+errors; replay errors, rejected rows, non-204 responses or persistent query
+errors make the command exit non-zero. The report script can be checked with
+`python3 -m unittest scripts/benchmark/test_controller_perf_report.py`.
+
 ### Metrics collector tests
 
 `test_collect_metrics.py` exercises process and SQLite metric parsing and
