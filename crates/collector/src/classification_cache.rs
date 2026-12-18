@@ -117,8 +117,13 @@ impl ClassificationCache {
     #[cfg(feature = "memory-sim")]
     pub(crate) fn memprobe_stats(&self) -> (usize, u64) {
         let entries = self.entries.len();
-        let per_entry =
-            std::mem::size_of::<(Arc<VersionedKey>, Entry)>() + 3 * std::mem::size_of::<usize>();
+        let map_table =
+            self.entries.capacity() * (std::mem::size_of::<(Arc<VersionedKey>, Entry)>() + 8);
+        let arc_nodes = entries * (16 + std::mem::size_of::<VersionedKey>());
+        let lru_nodes = self.lru.len() * (std::mem::size_of::<(u64, Arc<VersionedKey>)>() + 24);
+        let generation_bytes = self.generation.as_ref().map_or(0, |generation| {
+            std::mem::size_of::<CacheGeneration>() + generation.instance_id.capacity()
+        });
         let payload: usize = self
             .entries
             .values()
@@ -126,28 +131,35 @@ impl ClassificationCache {
                 let result = &entry.result;
                 let mut bytes = 64;
                 if let Some(app) = &result.application {
-                    bytes += app.id.len();
+                    bytes += app.id.capacity();
                 }
                 if let Some(org) = &result.organization {
-                    bytes += org.id.len();
+                    bytes += org.id.capacity();
                 }
                 if let Some(proto) = &result.protocol {
-                    bytes += proto.id.len();
+                    bytes += proto.id.capacity();
                 }
                 if let Some(role) = &result.traffic_role {
-                    bytes += role.len();
+                    bytes += role.capacity();
                 }
+                bytes += result.evidence.capacity()
+                    * std::mem::size_of::<netqmon_classifier_client::ClassificationEvidence>();
                 bytes += result
                     .evidence
                     .iter()
                     .map(|item| {
-                        item.evidence_type.len() + item.value.len() + item.source.len() + 32
+                        item.evidence_type.capacity()
+                            + item.value.capacity()
+                            + item.source.capacity()
                     })
                     .sum::<usize>();
                 bytes
             })
             .sum();
-        (entries, (entries * per_entry + payload) as u64)
+        (
+            entries,
+            (map_table + arc_nodes + lru_nodes + generation_bytes + payload) as u64,
+        )
     }
 
     fn new(capacity: usize) -> Self {

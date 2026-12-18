@@ -18,6 +18,9 @@ pub(super) struct Projection {
     pub(super) stale_open_grace_ms: u64,
     pub(super) hot_sessions_bytes_total: u64,
     pub(super) hot_contributions_total: u64,
+    /// PolicyFlow IDs whose hot reference was removed; maintenance re-checks
+    /// whether any cold archive part still references them.
+    pub(super) released_policy_flows: Vec<u64>,
 }
 
 impl Default for Projection {
@@ -40,6 +43,7 @@ impl Default for Projection {
             stale_open_grace_ms: STALE_OPEN_GRACE_MS,
             hot_sessions_bytes_total: 0,
             hot_contributions_total: 0,
+            released_policy_flows: Vec::new(),
         }
     }
 }
@@ -998,6 +1002,10 @@ impl Projection {
         })
     }
 
+    pub(super) fn take_released_policy_flows(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.released_policy_flows)
+    }
+
     pub(super) fn evict_hot_session_to_cold(&mut self, key: FlowSessionKey) -> bool {
         if let Some(session) = self.sessions.get(&key) {
             self.summaries.record_cold_device_summary(session);
@@ -1008,6 +1016,9 @@ impl Projection {
     /// Remove a session together with every derived index entry.
     pub(super) fn remove_session(&mut self, key: FlowSessionKey) -> Option<Session> {
         let session = self.sessions.remove(&key)?;
+        if let Some(policy) = session.fact.policy_flow {
+            self.released_policy_flows.push(policy.flow_id.0);
+        }
         self.hot_sessions_bytes_total = self
             .hot_sessions_bytes_total
             .saturating_sub(session_estimated_bytes(&session));
@@ -1478,7 +1489,14 @@ impl Projection {
                         archive,
                         contrib_archive,
                     )?;
-                    session.fact.policy_flow = policy_flow.or(session.fact.policy_flow);
+                    let previous_policy = session.fact.policy_flow;
+                    let next_policy = policy_flow.or(previous_policy);
+                    if let (Some(previous), Some(next)) = (previous_policy, next_policy)
+                        && previous.flow_id != next.flow_id
+                    {
+                        self.released_policy_flows.push(previous.flow_id.0);
+                    }
+                    session.fact.policy_flow = next_policy;
                     session.path_type = flow.path_type;
                     session.nat = flow.nat;
                     session.source_segment.clone_from(&flow.source_segment);

@@ -86,6 +86,16 @@ pub use types::{
 pub(crate) const FIRST_SEQ: u64 = 0;
 pub(crate) const PROJECTION_VERSION: u32 = 5;
 
+fn compaction_parts_exceeded(
+    traffic_parts: usize,
+    session_parts: usize,
+    contrib_parts: usize,
+    max_parts: usize,
+) -> bool {
+    max_parts > 0
+        && (traffic_parts > max_parts || session_parts > max_parts || contrib_parts > max_parts)
+}
+
 fn projection_checkpoint_interval_ms() -> u64 {
     std::env::var("NETQMON_PROJECTION_CHECKPOINT_INTERVAL_MS")
         .ok()
@@ -93,6 +103,7 @@ fn projection_checkpoint_interval_ms() -> u64 {
         .unwrap_or(0)
 }
 
+const COMPACTION_PART_TRIGGER_PARTS: usize = crate::query::DEFAULT_SCAN_PARTS / 2;
 const DEFAULT_CONTRIBUTION_LIMIT: usize = 4096;
 const CONTRIBUTION_COOLING_WINDOW_MS: i64 = crate::aggregate::ATTRIBUTION_WINDOW_MS;
 
@@ -610,6 +621,9 @@ pub struct TrafficEngine {
     projection_checkpoint_interval_ms: u64,
     last_policy_flow_prune_ms: Option<u64>,
     policy_flow_prune_interval_ms: u64,
+    policy_flow_prune_full_pending: bool,
+    pending_policy_flow_prune_candidates: HashSet<u64>,
+    traffic_part_json_sizes: std::sync::Mutex<HashMap<String, u64>>,
     session_health: SessionStorageHealth,
     published_session_health: Arc<std::sync::RwLock<SessionStorageHealth>>,
     session_detail_loss: Option<SessionDetailLossFile>,
@@ -904,6 +918,46 @@ impl TrafficEngine {
         ))
     }
 
+    /// Whether archive part counts recommend running compaction before the
+    /// regular interval elapses. Keeps the default query scan-parts budget
+    /// from being exceeded if the timer lags or a compaction attempt fails.
+    pub fn compaction_recommended(&self) -> io::Result<bool> {
+        self.compaction_recommended_with_limit(COMPACTION_PART_TRIGGER_PARTS)
+    }
+
+    /// Same as [`Self::compaction_recommended`] with an explicit part threshold.
+    /// A zero threshold disables the count trigger.
+    pub fn compaction_recommended_with_limit(&self, max_parts: usize) -> io::Result<bool> {
+        if max_parts == 0 {
+            return Ok(false);
+        }
+        let session_parts = self.session_archive.as_ref().map_or(Ok(0), |archive| {
+            archive
+                .pin_for_query()
+                .map(|pin| pin.map_or(0, |snapshot| snapshot.manifest.entries.len()))
+        })?;
+        let contrib_parts = self
+            .contrib_archive
+            .pin_for_query()?
+            .map_or(0, |snapshot| snapshot.manifest.entries.len());
+        let traffic_parts = self
+            .archive
+            .snapshot()?
+            .and_then(|snapshot| {
+                snapshot
+                    .entries_for_query()
+                    .ok()
+                    .map(<[crate::manifest::PartEntry]>::len)
+            })
+            .unwrap_or(0);
+        Ok(compaction_parts_exceeded(
+            traffic_parts,
+            session_parts,
+            contrib_parts,
+            max_parts,
+        ))
+    }
+
     /// Estimated contribution bytes that trigger a cooling probe.
     #[must_use]
     pub fn hot_contribution_target(&self) -> u64 {
@@ -1158,6 +1212,9 @@ impl TrafficEngine {
             projection_checkpoint_interval_ms: projection_checkpoint_interval_ms(),
             last_policy_flow_prune_ms: None,
             policy_flow_prune_interval_ms: 0,
+            policy_flow_prune_full_pending: true,
+            pending_policy_flow_prune_candidates: HashSet::new(),
+            traffic_part_json_sizes: std::sync::Mutex::new(HashMap::new()),
             session_health: SessionStorageHealth::default(),
             published_session_health: Arc::new(std::sync::RwLock::new(
                 SessionStorageHealth::default(),
@@ -2814,7 +2871,28 @@ impl TrafficEngine {
                         .next()
                         .is_none();
                 if unchanged {
-                    output = output.saturating_add(serialized_size(part)?);
+                    let cached = self
+                        .traffic_part_json_sizes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&part.filename)
+                        .copied();
+                    let part_bytes = match cached {
+                        Some(bytes) => bytes,
+                        None => {
+                            let bytes = serialized_size(part)?;
+                            let mut cache = self
+                                .traffic_part_json_sizes
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if cache.len() >= 16_384 {
+                                cache.clear();
+                            }
+                            cache.insert(part.filename.clone(), bytes);
+                            bytes
+                        }
+                    };
+                    output = output.saturating_add(part_bytes);
                 } else {
                     let mut time = part.min_bucket_ms.max(layout.day_from());
                     let end = part

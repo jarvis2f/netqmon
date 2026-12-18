@@ -206,6 +206,7 @@ struct Config {
     day_days: u32,
     policy_flow_ids: bool,
     compaction_every_ticks: u64,
+    compaction_trigger_parts: usize,
     maintenance_every_ticks: u64,
     checkpoint_interval_ms: u64,
     policy_prune_interval_ms: u64,
@@ -247,6 +248,7 @@ impl Default for Config {
             day_days: 30,
             policy_flow_ids: true,
             compaction_every_ticks: 5,
+            compaction_trigger_parts: 512,
             maintenance_every_ticks: 5,
             checkpoint_interval_ms: 3_600_000,
             policy_prune_interval_ms: 0,
@@ -275,7 +277,7 @@ fn print_usage() {
         "usage: netqmon-memsim [--dir PATH] [--days N] [--flows-per-minute N] [--clients N] \
          [--domains N] [--seed N] [--retention-days N] [--minute-days N] [--hour-days N] \
          [--day-days N] [--policy-flow-ids true|false] [--compaction-every-ticks N] \
-         [--maintenance-every-ticks N] [--checkpoint-interval-ms MS] \
+         [--compaction-trigger-parts N] [--maintenance-every-ticks N] [--checkpoint-interval-ms MS] \
          [--policy-prune-interval-ms MS] [--query-every-ticks N] [--query-window-hours N] \
          [--query-kind all|rollup|flows|applications] [--collector-caches true|false] \
          [--protocol-roundtrip true|false] [--auth-roundtrip true|false] \
@@ -345,6 +347,11 @@ fn parse_config() -> Result<Config, String> {
             "--compaction-every-ticks" => {
                 config.compaction_every_ticks =
                     parse_u64(&mut arguments, "--compaction-every-ticks")?.max(1);
+            }
+            "--compaction-trigger-parts" => {
+                config.compaction_trigger_parts =
+                    usize::try_from(parse_u64(&mut arguments, "--compaction-trigger-parts")?)
+                        .map_err(|_| "--compaction-trigger-parts is too large")?;
             }
             "--maintenance-every-ticks" => {
                 config.maintenance_every_ticks =
@@ -1134,7 +1141,7 @@ fn run(config: &Config) -> Result<Value, String> {
         day_days: config.day_days,
     };
     let mut sequence = 0u64;
-    let query_engine = QueryEngine::new(QueryLimits::default())
+    let query_engine = QueryEngine::new(QueryLimits::from_env())
         .map_err(|error| format!("failed to create query engine: {error}"))?;
     let total_ticks = config.days * TICKS_PER_DAY;
     let mut day_reports = Vec::new();
@@ -1341,7 +1348,13 @@ fn run(config: &Config) -> Result<Value, String> {
         };
         phase.maintenance = rss_delta(after_ingest, after_maintenance).unwrap_or(0);
         let compaction_started = Instant::now();
-        if tick % config.compaction_every_ticks == 0 {
+        let compaction_triggered = config.compaction_trigger_parts > 0
+            && engine
+                .compaction_recommended_with_limit(config.compaction_trigger_parts)
+                .map_err(|error| {
+                    format!("compaction recommendation failed at tick {tick}: {error}")
+                })?;
+        if tick % config.compaction_every_ticks == 0 || compaction_triggered {
             compact(&mut engine)?;
             let after_compact = if config.phase_sampling {
                 sample_memory()
@@ -1535,6 +1548,7 @@ fn run(config: &Config) -> Result<Value, String> {
             "flow_batch": config.flow_batch,
             "replay_rows": replay_rows,
             "compaction_every_ticks": config.compaction_every_ticks,
+            "compaction_trigger_parts": config.compaction_trigger_parts,
             "maintenance_every_ticks": config.maintenance_every_ticks,
             "checkpoint_interval_ms": config.checkpoint_interval_ms,
             "policy_prune_interval_ms": config.policy_prune_interval_ms,

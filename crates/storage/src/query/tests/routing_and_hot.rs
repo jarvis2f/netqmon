@@ -1002,12 +1002,14 @@ fn query_limits_apply_environment_overrides() {
         "NETQMON_QUERY_SCAN_ROWS" => Some("123".to_owned()),
         "NETQMON_QUERY_HOT_SCAN_ROWS" => Some("456".to_owned()),
         "NETQMON_QUERY_SCAN_BYTES" => Some("789".to_owned()),
+        "NETQMON_QUERY_SCAN_PARTS" => Some("321".to_owned()),
         _ => None,
     });
     assert_eq!(limits.timeout, std::time::Duration::from_millis(9000));
     assert_eq!(limits.scan_rows, 123);
     assert_eq!(limits.hot_scan_rows, 456);
     assert_eq!(limits.scan_bytes, 789);
+    assert_eq!(limits.scan_parts, 321);
 }
 
 #[test]
@@ -1017,12 +1019,14 @@ fn query_limits_ignore_invalid_environment_values() {
         "NETQMON_QUERY_TIMEOUT_MS" => Some("zero".to_owned()),
         "NETQMON_QUERY_SCAN_ROWS" => Some("-1".to_owned()),
         "NETQMON_QUERY_HOT_SCAN_ROWS" => Some("0".to_owned()),
+        "NETQMON_QUERY_SCAN_PARTS" => Some("-5".to_owned()),
         _ => None,
     });
     assert_eq!(limits.timeout, defaults.timeout);
     assert_eq!(limits.scan_rows, defaults.scan_rows);
     assert_eq!(limits.hot_scan_rows, defaults.hot_scan_rows);
     assert_eq!(limits.scan_bytes, defaults.scan_bytes);
+    assert_eq!(limits.scan_parts, defaults.scan_parts);
 }
 
 #[test]

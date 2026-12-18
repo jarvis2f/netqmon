@@ -132,7 +132,7 @@ fn legacy_dns_observe(cache: &mut DnsDomainCache, batch: &TelemetryBatch) {
             Some(_) => {}
             None => {
                 cache.entries.insert(
-                    key,
+                    Arc::new(key),
                     DnsDomainValue {
                         domain: observation.domain.clone(),
                         observed_at,

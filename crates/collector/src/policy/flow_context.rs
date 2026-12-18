@@ -129,6 +129,101 @@ impl FlowContextCache {
     }
 
     #[cfg(feature = "memory-sim")]
+    pub(crate) fn memprobe_bytes(&self) -> u64 {
+        fn key_heap(key: &Key) -> usize {
+            key.0.capacity() + key.1.capacity() + key.2.capacity()
+        }
+        fn flow_heap(flow: &FlowDelta) -> usize {
+            std::mem::size_of::<FlowDelta>()
+                + flow.client_ip.capacity()
+                + flow.remote_ip.capacity()
+                + flow.client_mac.capacity()
+                + flow.protocol_hint.capacity()
+                + flow.source_segment.capacity()
+                + flow.destination_segment.capacity()
+        }
+        fn identity_heap(identity: &FlowIdentity) -> usize {
+            identity.gateway.capacity()
+                + identity.boot.capacity()
+                + identity.client_ip.capacity()
+                + identity.remote_ip.capacity()
+        }
+        let mut bytes = self
+            .entries
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(Key, (Instant, FlowDelta))>() + 1);
+        for (key, (_, flow)) in &self.entries {
+            bytes = bytes
+                .saturating_add(key_heap(key))
+                .saturating_add(flow_heap(flow));
+        }
+        bytes = bytes.saturating_add(
+            self.expirations
+                .len()
+                .saturating_mul(std::mem::size_of::<(Instant, Key)>() + 24),
+        );
+        for (_, key) in &self.expirations {
+            bytes = bytes.saturating_add(key_heap(key));
+        }
+        bytes = bytes.saturating_add(
+            self.identities
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(FlowIdentity, HashSet<Key>)>() + 1),
+        );
+        for (identity, keys) in &self.identities {
+            bytes = bytes
+                .saturating_add(identity_heap(identity))
+                .saturating_add(keys.capacity().saturating_mul(std::mem::size_of::<Key>()));
+            for key in keys {
+                bytes = bytes.saturating_add(key_heap(key));
+            }
+        }
+        bytes = bytes.saturating_add(
+            self.anonymous_entries
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(AnonymousKey, (Instant, FlowDelta))>() + 1),
+        );
+        for (key, (_, flow)) in &self.anonymous_entries {
+            bytes = bytes
+                .saturating_add(identity_heap(&key.0))
+                .saturating_add(flow_heap(flow));
+        }
+        bytes = bytes.saturating_add(
+            self.anonymous_expirations
+                .len()
+                .saturating_mul(std::mem::size_of::<(Instant, AnonymousKey)>() + 24),
+        );
+        for (_, key) in &self.anonymous_expirations {
+            bytes = bytes.saturating_add(identity_heap(&key.0));
+        }
+        bytes = bytes.saturating_add(
+            self.anonymous_identities
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(FlowIdentity, HashSet<AnonymousKey>)>() + 1),
+        );
+        for (identity, keys) in &self.anonymous_identities {
+            bytes = bytes
+                .saturating_add(identity_heap(identity))
+                .saturating_add(
+                    keys.capacity()
+                        .saturating_mul(std::mem::size_of::<AnonymousKey>()),
+                );
+            for key in keys {
+                bytes = bytes.saturating_add(identity_heap(&key.0));
+            }
+        }
+        bytes = bytes.saturating_add(
+            self.anonymous_ambiguities
+                .capacity()
+                .saturating_mul(std::mem::size_of::<AnonymousKey>() + 1),
+        );
+        for key in &self.anonymous_ambiguities {
+            bytes = bytes.saturating_add(identity_heap(&key.0));
+        }
+        bytes as u64
+    }
+
+    #[cfg(feature = "memory-sim")]
     pub(crate) fn memprobe_expire(&mut self, now: Instant) {
         self.expire(now);
     }

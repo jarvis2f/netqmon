@@ -38,13 +38,18 @@ matrix. Use `--keep-dir` to retain the generated state for inspection.
 - Every virtual minute: ingest; every `--maintenance-every-ticks`:
   `maintain_retention_with_deferred_reclaim`; every
   `--compaction-every-ticks`: traffic/contrib/session compaction.
+  `--compaction-trigger-parts N` (default 512) also runs compaction early when
+  any archive manifest exceeds N parts, matching the Collector safety trigger;
+  set it to `0` for an explicit no-compaction control run.
 - `--checkpoint-interval-ms` controls projection-checkpoint frequency. The
   simulator defaults to hourly (3,600,000 ms) for speed; pass `0` to reproduce
-  the production every-tick checkpoint.
+  the production every-tick checkpoint. Layout, rotation, and pending-retention
+  recovery events still checkpoint immediately; the interval defers ordinary
+  maintenance ticks, including retention-watermark updates.
 - `--policy-prune-interval-ms` controls how often unreferenced PolicyFlow IDs
-  are scanned/pruned. `0` is the production every-maintenance-tick behavior;
-  long simulator runs can set e.g. `3600000` to avoid an O(retained) scan every
-  virtual minute.
+  are pruned. `0` is the production every-maintenance-tick behavior; pruning
+  uses incremental hot/cold reference tracking, so tick cost tracks released
+  references rather than all retained data.
 - `--input-csv FILE` replays a `netqmon-loadgen` replay CSV (12 or 13
   columns, optional trailing `domain`) once into the engine, then runs
   `--days` virtual days of maintenance/retention. Replay uses
@@ -124,8 +129,8 @@ override.
 - `maintenance_every_ticks` defaults to 5 and checkpointing to hourly so a
   single day at low load finishes in seconds. For strict production-tick
   fidelity use `--maintenance-every-ticks 1 --checkpoint-interval-ms 0`; expect
-  much longer runs because `prune_unpinned_policy_flows` and checkpointing are
-  O(retained data) per tick.
+  longer runs because maintenance and compaction still scan retained session
+  and manifest state every tick.
 - `netqmon-loadgen` and `pcap-feeder` currently send empty `policy_flow_id`
   fields, so this simulator generates them itself.
 - `--dir` safety: the simulator writes a `.netqmon-memsim-owned` marker and

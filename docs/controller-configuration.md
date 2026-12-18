@@ -60,6 +60,7 @@ In a standard deployment (such as via `docker-compose.yml`), the Controller cont
 | `NETQMON_QUERY_HOT_SCAN_ROWS` | `2000000` | Maximum in-memory session records one request may walk. A busy gateway creates one session per connection, so this must stay above the retained session count or full-index endpoints (`/internal/settings/diagnostics`, `/internal/insights`) answer `query_budget_exceeded`. |
 | `NETQMON_QUERY_SCAN_ROWS` | `20000000` | Maximum archived rows one request may scan. |
 | `NETQMON_QUERY_SCAN_BYTES` | `1073741824` | Maximum charged bytes for one scan. |
+| `NETQMON_QUERY_SCAN_PARTS` | `1024` | Maximum Parquet parts one query may scan. Keep compaction ahead of this budget; raise only as an emergency fallback. |
 
 Hot-session budget: the local backend keeps active and recently ended flow sessions in memory up to `NETQMON_HOT_SESSION_MAX_BYTES` (64 MiB by default). When the budget is exhausted, ingest rejects telemetry with `503 CapacityExhausted: hot session budget exceeded`; the gateway then appears offline and policies cannot classify new flows. Raise the limit for busy gateways (for example `268435456`, 256 MiB) and restart the Collector. The budget bounds resident memory only; retention and the Parquet archive are unchanged. Use the `traffic resident composition` log line (`hot_session_bytes`) to size it.
 

@@ -3,13 +3,14 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch, UInt8Array, UInt64Array};
 use netqmon_protocol::v1::{Direction, FlowScope};
 use parquet::arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
+use parquet::schema::types::ColumnPath;
 
 use crate::fact::{
     ApplicationId, CategoryId, DeviceId, DomainId, GatewayId, IpVersion, OrganizationId,
@@ -19,6 +20,33 @@ use crate::manifest::{PartDictRefs, PartEntry, fingerprint, lock_exclusive};
 
 const ROW_GROUP_ROWS: usize = 65_536;
 const BATCH_ROWS: usize = 8_192;
+
+/// Reuse immutable Parquet properties across every part and disable dictionary
+/// encoding for high-cardinality columns. Their per-row-group `Interner`/dictionary
+/// tables dominate short-lived allocations and rarely reduce Zstd output.
+fn traffic_writer_properties() -> WriterProperties {
+    static PROPERTIES: OnceLock<WriterProperties> = OnceLock::new();
+    PROPERTIES
+        .get_or_init(|| {
+            let mut builder = WriterProperties::builder()
+                .set_compression(Compression::ZSTD(
+                    ZstdLevel::try_new(1).expect("static zstd level is valid"),
+                ))
+                .set_max_row_group_row_count(Some(ROW_GROUP_ROWS));
+            for column in [
+                "domain_id",
+                "remote_ip_id",
+                "upload_bytes",
+                "download_bytes",
+                "packets",
+                "flow_count",
+            ] {
+                builder = builder.set_column_dictionary_enabled(ColumnPath::from(column), false);
+            }
+            builder.build()
+        })
+        .clone()
+}
 
 /// Write one nonempty batch. The caller chooses the time boundary, row order and part size.
 /// Reuse the same sequence and ordered facts on replay. The final name is immutable.
@@ -41,12 +69,7 @@ pub(crate) fn seal(dir: &Path, seq: u64, facts: &[TrafficFact]) -> io::Result<Pa
     let mut batches = facts.chunks(BATCH_ROWS).map(fact_batch);
     let first_batch = batches.next().unwrap()?;
     let schema = first_batch.schema();
-    let props = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(
-            ZstdLevel::try_new(1).map_err(io::Error::other)?,
-        ))
-        .set_max_row_group_row_count(Some(ROW_GROUP_ROWS))
-        .build();
+    let props = traffic_writer_properties();
     let mut writer = ArrowWriter::try_new(&mut file, Arc::clone(&schema), Some(props))
         .map_err(io::Error::other)?;
     writer.write(&first_batch).map_err(io::Error::other)?;
@@ -152,7 +175,18 @@ pub(crate) fn fact_batch(facts: &[TrafficFact]) -> io::Result<RecordBatch> {
     .map_err(io::Error::other)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn read_part(dir: &Path, part: &PartEntry) -> io::Result<Vec<TrafficFact>> {
+    let mut facts = Vec::new();
+    read_part_into(dir, part, &mut facts)?;
+    Ok(facts)
+}
+
+pub(crate) fn read_part_into(
+    dir: &Path,
+    part: &PartEntry,
+    facts: &mut Vec<TrafficFact>,
+) -> io::Result<()> {
     let path = dir.join(&part.filename);
     let file_bytes = File::open(&path)?.metadata()?.len();
     let builder =
@@ -166,30 +200,34 @@ pub(crate) fn read_part(dir: &Path, part: &PartEntry) -> io::Result<Vec<TrafficF
     }
     let reader = builder.build().map_err(io::Error::other)?;
     let initial_cap = usize::try_from(part.row_count).unwrap_or(0).min(65_536);
-    let mut facts = Vec::with_capacity(initial_cap);
+    let start = facts.len();
+    facts.reserve(initial_cap);
     for batch in reader {
         let batch = batch.map_err(io::Error::other)?;
-        decode_batch_facts(&batch, &mut facts)?;
+        decode_batch_facts(&batch, facts)?;
     }
-    if facts.len() as u64 != part.row_count
-        || facts.iter().map(|fact| fact.bucket_start_ms).min() != Some(part.min_bucket_ms)
-        || facts.iter().map(|fact| fact.bucket_start_ms).max() != Some(part.max_bucket_ms)
+    let decoded = &facts[start..];
+    if u64::try_from(decoded.len()) != Ok(part.row_count)
+        || decoded.iter().map(|fact| fact.bucket_start_ms).min() != Some(part.min_bucket_ms)
+        || decoded.iter().map(|fact| fact.bucket_start_ms).max() != Some(part.max_bucket_ms)
     {
+        facts.truncate(start);
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Parquet rows disagree with the manifest",
         ));
     }
     if let Some(expected) = &part.dict_refs
-        && compute_dict_refs(&facts) != *expected
+        && compute_dict_refs(decoded) != *expected
     {
+        facts.truncate(start);
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Parquet dict_refs disagree with the manifest",
         ));
     }
     crate::page_cache::completed_read(&path, file_bytes);
-    Ok(facts)
+    Ok(())
 }
 
 fn decode_batch_facts(batch: &RecordBatch, out: &mut Vec<TrafficFact>) -> io::Result<()> {

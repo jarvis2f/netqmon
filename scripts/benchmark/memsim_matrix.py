@@ -37,6 +37,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--clients-scale", type=float, default=1.0)
     p.add_argument("--maintenance-every-ticks", type=int, default=None)
     p.add_argument("--compaction-every-ticks", type=int, default=None)
+    p.add_argument("--compaction-trigger-parts", type=int, default=512,
+                   help="Trigger compaction early above this manifest part count (0 disables)")
     p.add_argument("--checkpoint-interval-ms", type=int, default=3_600_000)
     p.add_argument("--policy-prune-interval-ms", type=int, default=3_600_000)
     p.add_argument("--idle-ticks", type=int, default=5)
@@ -69,6 +71,7 @@ def run_case(binary: Path, out_dir: Path, profile_name: str, profile: dict,
         "--domains", str(profile["domains"]),
         "--maintenance-every-ticks", str(maint),
         "--compaction-every-ticks", str(compact),
+        "--compaction-trigger-parts", str(args.compaction_trigger_parts),
         "--checkpoint-interval-ms", str(args.checkpoint_interval_ms),
         "--policy-prune-interval-ms", str(args.policy_prune_interval_ms),
         "--idle-ticks", str(args.idle_ticks),

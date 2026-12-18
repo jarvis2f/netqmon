@@ -45,8 +45,14 @@ pub struct CollectorCacheSnapshot {
     pub dns_estimated_bytes: u64,
     pub classification_entries: usize,
     pub classification_estimated_bytes: u64,
+    pub classification_evictions: u64,
+    pub classification_generation_invalidations: u64,
     pub destination_entries: usize,
     pub destination_estimated_bytes: u64,
+    pub destination_evictions: u64,
+    pub destination_clears: u64,
+    pub dns_evictions: u64,
+    pub dns_expirations: u64,
     pub dpi_entries: usize,
     pub dpi_estimated_bytes: u64,
     pub classifier_ipc_calls: u64,
@@ -379,23 +385,15 @@ impl CollectorCacheProbe {
     #[must_use]
     pub fn snapshot(&self) -> CollectorCacheSnapshot {
         let (explicit, anonymous, identities, ambiguities) = self.flow_context.memprobe_stats();
-        let flow_context_estimated_bytes = (explicit + anonymous)
-            .saturating_mul(512)
-            .saturating_add(identities.saturating_mul(128))
-            .saturating_add(ambiguities.saturating_mul(64))
-            as u64;
+        let flow_context_estimated_bytes = self.flow_context.memprobe_bytes();
         let dns_entries = self.dns_cache.entries.len();
-        let dns_estimated_bytes: u64 = self
-            .dns_cache
-            .entries
-            .iter()
-            .map(|(key, value)| {
-                (160 + key.client_ip.len() + key.answer_ip.len() + value.domain.len()) as u64
-            })
-            .sum();
+        let dns_estimated_bytes = self.dns_cache.memprobe_bytes();
         let (classification_entries, classification_estimated_bytes) =
             self.classification.memprobe_stats();
+        let classification_stats = self.classification.stats();
         let (destination_entries, destination_estimated_bytes) = self.destination.memprobe_stats();
+        let (destination_evictions, destination_clears) = self.destination.memprobe_counters();
+        let (dns_evictions, dns_expirations) = self.dns_cache.memprobe_counters();
         let (dpi_entries, dpi_estimated_bytes) = self.dpi.memprobe_stats();
         let (classifier_ipc_calls, classifier_ipc_errors) = self
             .classifier_ipc
@@ -416,8 +414,14 @@ impl CollectorCacheProbe {
             dns_estimated_bytes,
             classification_entries,
             classification_estimated_bytes,
+            classification_evictions: classification_stats.evictions,
+            classification_generation_invalidations: classification_stats.generation_invalidations,
             destination_entries,
             destination_estimated_bytes,
+            destination_evictions,
+            destination_clears,
+            dns_evictions,
+            dns_expirations,
             dpi_entries,
             dpi_estimated_bytes,
             classifier_ipc_calls,
