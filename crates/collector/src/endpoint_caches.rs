@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::*;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -271,30 +273,106 @@ pub(crate) struct DnsDomainValue {
 }
 
 pub(crate) const DNS_DOMAIN_CACHE_MAX_ENTRIES: usize = 100_000;
+const DNS_BUCKET_MS: u64 = 1_000;
+
+fn dns_bucket_key(observed_at: u64) -> u64 {
+    observed_at / DNS_BUCKET_MS
+}
 
 #[derive(Debug)]
 pub(crate) struct DnsDomainCache {
-    pub(crate) entries: HashMap<DnsDomainKey, DnsDomainValue>,
+    pub(crate) entries: HashMap<Arc<DnsDomainKey>, DnsDomainValue>,
+    /// Observed-at buckets share the Arc key with `entries`, so expiration
+    /// removes whole buckets instead of scanning the full cache on every batch.
+    pub(crate) buckets: BTreeMap<u64, Vec<Arc<DnsDomainKey>>>,
     pub(crate) ttl_ms: u64,
     pub(crate) max_entries: usize,
     pub(crate) evicted_until: Option<u64>,
     pub(crate) oldest_observed_at: Option<u64>,
+    pub(crate) evictions: u64,
+    pub(crate) expirations: u64,
 }
 
 impl Default for DnsDomainCache {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            buckets: BTreeMap::new(),
             ttl_ms: 6 * 60 * 60 * 1_000,
             max_entries: DNS_DOMAIN_CACHE_MAX_ENTRIES,
             evicted_until: None,
             oldest_observed_at: None,
+            evictions: 0,
+            expirations: 0,
         }
     }
 }
 
 impl DnsDomainCache {
+    fn rebuild_buckets(&mut self) {
+        self.buckets.clear();
+        for (key, value) in &self.entries {
+            self.buckets
+                .entry(dns_bucket_key(value.observed_at))
+                .or_default()
+                .push(Arc::clone(key));
+        }
+        self.oldest_observed_at = self.oldest_entry_timestamp();
+    }
+
+    fn oldest_entry_timestamp(&self) -> Option<u64> {
+        let (_, bucket) = self.buckets.first_key_value()?;
+        bucket
+            .iter()
+            .filter_map(|key| {
+                self.entries
+                    .get(key.as_ref())
+                    .map(|value| value.observed_at)
+            })
+            .min()
+    }
+
+    fn remove_bucket_entry(&mut self, key: &Arc<DnsDomainKey>, observed_at: u64) {
+        let bucket_key = dns_bucket_key(observed_at);
+        if let Some(bucket) = self.buckets.get_mut(&bucket_key) {
+            if let Some(index) = bucket.iter().position(|item| Arc::ptr_eq(item, key)) {
+                bucket.swap_remove(index);
+            }
+            if bucket.is_empty() {
+                self.buckets.remove(&bucket_key);
+            }
+        }
+    }
+
+    fn evict_oldest(&mut self) -> Option<u64> {
+        let (bucket_key, index, key) = {
+            let (&bucket_key, bucket) = self.buckets.first_key_value()?;
+            let (index, key) = bucket
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, key)| {
+                    self.entries
+                        .get(key.as_ref())
+                        .map_or(u64::MAX, |value| value.observed_at)
+                })
+                .map(|(index, key)| (index, key.clone()))?;
+            (bucket_key, index, key)
+        };
+        if let Some(bucket) = self.buckets.get_mut(&bucket_key) {
+            bucket.swap_remove(index);
+            if bucket.is_empty() {
+                self.buckets.remove(&bucket_key);
+            }
+        }
+        let value = self.entries.remove(key.as_ref())?;
+        self.evictions = self.evictions.saturating_add(1);
+        Some(value.observed_at)
+    }
+
     pub(crate) fn observe(&mut self, batch: &TelemetryBatch) {
+        if self.buckets.is_empty() && !self.entries.is_empty() {
+            self.rebuild_buckets();
+        }
         let mut gateway_id: Option<Arc<str>> = None;
         for observation in &batch.dns_observations {
             if observation.domain.is_empty() || observation.answer_ip.is_empty() {
@@ -302,62 +380,102 @@ impl DnsDomainCache {
             }
             let gateway_id =
                 Arc::clone(gateway_id.get_or_insert_with(|| Arc::from(batch.gateway_id.as_str())));
-            let key = DnsDomainKey {
+            let key = Arc::new(DnsDomainKey {
                 gateway_id,
                 client_ip: observation.client_ip.clone(),
                 answer_ip: observation.answer_ip.clone(),
-            };
+            });
             let observed_at = observation.observed_at_unix_ms;
-            match self.entries.get_mut(&key) {
-                Some(value) if value.observed_at <= observed_at => {
-                    value.domain.clone_from(&observation.domain);
-                    value.observed_at = observed_at;
-                }
-                Some(_) => {}
-                None => {
-                    let max_entries = self.max_entries.max(1);
-                    if self.entries.len() >= max_entries
-                        && let Some((evicted, evicted_at)) = self
-                            .entries
-                            .iter()
-                            .next()
-                            .map(|(key, value)| (key.clone(), value.observed_at))
-                    {
-                        self.entries.remove(&evicted);
-                        self.evicted_until = Some(
-                            self.evicted_until
-                                .map_or(evicted_at.saturating_add(self.ttl_ms), |until| {
-                                    until.max(evicted_at.saturating_add(self.ttl_ms))
-                                }),
-                        );
+            if let Some((stored_key, current)) = self
+                .entries
+                .get_key_value(key.as_ref())
+                .map(|(stored, value)| (Arc::clone(stored), value.observed_at))
+            {
+                if current <= observed_at {
+                    if let Some(value) = self.entries.get_mut(key.as_ref()) {
+                        value.domain.clone_from(&observation.domain);
+                        value.observed_at = observed_at;
                     }
-                    self.oldest_observed_at = Some(
-                        self.oldest_observed_at
-                            .map_or(observed_at, |oldest| oldest.min(observed_at)),
-                    );
-                    self.entries.insert(
-                        key,
-                        DnsDomainValue {
-                            domain: observation.domain.clone(),
-                            observed_at,
-                        },
-                    );
+                    if dns_bucket_key(current) != dns_bucket_key(observed_at) {
+                        self.remove_bucket_entry(&stored_key, current);
+                        self.buckets
+                            .entry(dns_bucket_key(observed_at))
+                            .or_default()
+                            .push(stored_key);
+                    }
                 }
+                continue;
             }
+            let max_entries = self.max_entries.max(1);
+            while self.entries.len() >= max_entries {
+                let Some(evicted_at) = self.evict_oldest() else {
+                    break;
+                };
+                self.evicted_until = Some(
+                    self.evicted_until
+                        .map_or(evicted_at.saturating_add(self.ttl_ms), |until| {
+                            until.max(evicted_at.saturating_add(self.ttl_ms))
+                        }),
+                );
+            }
+            self.buckets
+                .entry(dns_bucket_key(observed_at))
+                .or_default()
+                .push(Arc::clone(&key));
+            self.entries.insert(
+                key,
+                DnsDomainValue {
+                    domain: observation.domain.clone(),
+                    observed_at,
+                },
+            );
         }
         let oldest = batch.sent_at.saturating_sub(self.ttl_ms);
-        if self.oldest_observed_at.is_some_and(|seen| seen < oldest) {
-            let mut next_oldest: Option<u64> = None;
-            self.entries.retain(|_, value| {
-                if value.observed_at < oldest {
-                    return false;
+        loop {
+            let Some((&bucket_key, _)) = self.buckets.first_key_value() else {
+                break;
+            };
+            let bucket_start = bucket_key.saturating_mul(DNS_BUCKET_MS);
+            if bucket_start >= oldest {
+                break;
+            }
+            let bucket_end = bucket_start.saturating_add(DNS_BUCKET_MS);
+            if bucket_end <= oldest {
+                let Some(expired) = self.buckets.remove(&bucket_key) else {
+                    break;
+                };
+                for key in expired {
+                    if self.entries.remove(key.as_ref()).is_some() {
+                        self.expirations = self.expirations.saturating_add(1);
+                    }
                 }
-                next_oldest =
-                    Some(next_oldest.map_or(value.observed_at, |seen| seen.min(value.observed_at)));
-                true
-            });
-            self.oldest_observed_at = next_oldest;
+            } else {
+                let Some(bucket) = self.buckets.get_mut(&bucket_key) else {
+                    break;
+                };
+                let mut retained = Vec::with_capacity(bucket.len());
+                for key in bucket.drain(..) {
+                    if self
+                        .entries
+                        .get(key.as_ref())
+                        .is_some_and(|value| value.observed_at < oldest)
+                    {
+                        if self.entries.remove(key.as_ref()).is_some() {
+                            self.expirations = self.expirations.saturating_add(1);
+                        }
+                    } else {
+                        retained.push(key);
+                    }
+                }
+                if retained.is_empty() {
+                    self.buckets.remove(&bucket_key);
+                } else {
+                    *bucket = retained;
+                }
+                break;
+            }
         }
+        self.oldest_observed_at = self.oldest_entry_timestamp();
         if self
             .evicted_until
             .is_some_and(|until| batch.sent_at > until)
@@ -368,6 +486,37 @@ impl DnsDomainCache {
 
     pub(crate) fn has_live_evicted_history(&self) -> bool {
         self.evicted_until.is_some()
+    }
+
+    #[cfg(feature = "memory-sim")]
+    pub(crate) fn memprobe_counters(&self) -> (u64, u64) {
+        (self.evictions, self.expirations)
+    }
+
+    #[cfg(feature = "memory-sim")]
+    pub(crate) fn memprobe_bytes(&self) -> u64 {
+        let mut bytes = self.entries.capacity()
+            * (std::mem::size_of::<(Arc<DnsDomainKey>, DnsDomainValue)>() + 1);
+        bytes += self
+            .buckets
+            .len()
+            .saturating_mul(std::mem::size_of::<(u64, Vec<Arc<DnsDomainKey>>)>() + 24);
+        for bucket in self.buckets.values() {
+            bytes = bytes.saturating_add(
+                bucket
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Arc<DnsDomainKey>>()),
+            );
+        }
+        for (key, value) in &self.entries {
+            bytes = bytes
+                .saturating_add(16 + std::mem::size_of::<DnsDomainKey>())
+                .saturating_add(key.gateway_id.len())
+                .saturating_add(key.client_ip.capacity())
+                .saturating_add(key.answer_ip.capacity())
+                .saturating_add(value.domain.capacity());
+        }
+        bytes as u64
     }
 
     pub(crate) fn resolve(

@@ -1,7 +1,7 @@
 //! Single-writer journal commit protocol. The seal is the authority for replay.
 //! Bytes beyond it can survive a crash and must be discarded before writing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, File};
@@ -702,7 +702,7 @@ impl DurabilityPipeline {
         )?;
         let batches =
             JournalWriter::resume_segment(&seal.batch_path(&self.dir), &self.dir, 0, Some(0))?;
-        File::open(&self.dir)?.sync_all()?;
+        crate::sync_all(&File::open(&self.dir)?)?;
         self.recovery_required = true;
         publish(&self.dir, SEAL, &seal)?;
         self.acknowledged = seal;
@@ -722,7 +722,7 @@ impl DurabilityPipeline {
             previous.journal_path(&self.dir),
             self.dir.join(format!("journal-{first}-{through}.log")),
         )?;
-        File::open(&self.dir)?.sync_all()
+        crate::sync_all(&File::open(&self.dir)?)
     }
 
     pub(crate) fn segment_start(&self) -> Option<u64> {
@@ -776,6 +776,7 @@ impl DurabilityPipeline {
         bytes
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn prune_policy_flows(
         &mut self,
         keep: impl Fn(u64) -> bool,
@@ -790,6 +791,37 @@ impl DurabilityPipeline {
                 });
             }
         }
+        self.publish_policy_flow_tombstones(removed)
+    }
+
+    /// Remove only the supplied candidate `PolicyFlow` IDs. Maintenance uses
+    /// incremental hot/cold reference tracking to avoid scanning the entire
+    /// retained dictionary and archive on every tick.
+    pub(crate) fn prune_policy_flow_candidates(
+        &mut self,
+        candidates: impl IntoIterator<Item = u64>,
+    ) -> io::Result<PolicyFlowPrune> {
+        let mut seen = HashSet::new();
+        let mut removed = Vec::new();
+        for id in candidates {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(value) = self.dictionary.get(DictionaryKind::PolicyFlow, id) {
+                removed.push(DictTombstone {
+                    kind: DictionaryKind::PolicyFlow,
+                    id,
+                    value: Arc::from(value),
+                });
+            }
+        }
+        self.publish_policy_flow_tombstones(removed)
+    }
+
+    fn publish_policy_flow_tombstones(
+        &mut self,
+        removed: Vec<DictTombstone>,
+    ) -> io::Result<PolicyFlowPrune> {
         if removed.is_empty() {
             return Ok(PolicyFlowPrune::Unchanged);
         }
@@ -804,6 +836,28 @@ impl DurabilityPipeline {
         }
         self.dictionary.compact();
         Ok(PolicyFlowPrune::TombstonesPublished(count))
+    }
+
+    pub(crate) fn visit_policy_flow_ids(&self, mut visit: impl FnMut(u64)) {
+        for (id, _) in self.dictionary.flows.iter() {
+            visit(id);
+        }
+        if let Some(values) = self.dictionary.by_id.get(&DictionaryKind::PolicyFlow) {
+            for (index, value) in values.iter().enumerate() {
+                if value.is_some() {
+                    visit((index as u64) + 1);
+                }
+            }
+        }
+        if let Some(values) = self
+            .dictionary
+            .by_id_sparse
+            .get(&DictionaryKind::PolicyFlow)
+        {
+            for &id in values.keys() {
+                visit(id);
+            }
+        }
     }
 
     pub(crate) fn prepare_refs(
@@ -989,7 +1043,7 @@ pub(crate) fn reclaim_segments_in_dir(
         }
     }
     if removed {
-        File::open(dir)?.sync_all()?;
+        crate::sync_all(&File::open(dir)?)?;
     }
     Ok(())
 }
@@ -1011,10 +1065,10 @@ pub(crate) fn publish_file(
     let mut writer = BufWriter::new(&file);
     write(&mut writer)?;
     writer.flush()?;
-    file.sync_all()?;
+    crate::sync_all(&file)?;
     crate::page_cache::dontneed(&file);
     fs::rename(temp, dir.join(name))?;
-    File::open(dir)?.sync_all()?;
+    crate::sync_all(&File::open(dir)?)?;
     Ok(())
 }
 

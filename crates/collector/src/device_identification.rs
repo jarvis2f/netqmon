@@ -25,25 +25,153 @@ const DEFAULT_LICENSE: &str = "IEEE Registration Authority public registry";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const DESTINATION_CACHE_CAPACITY: usize = 8_192;
 
-#[derive(Debug, Default)]
-struct DestinationEvidenceCache {
+#[derive(Debug)]
+struct DestinationCacheEntry {
+    matched: Vec<DeviceEvidenceResult>,
+    access: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct DestinationEvidenceCache {
     generation: Option<CacheGeneration>,
-    entries: HashMap<String, Vec<DeviceEvidenceResult>>,
+    entries: HashMap<Arc<str>, DestinationCacheEntry>,
+    lru: BTreeMap<u64, Arc<str>>,
+    access: u64,
+    capacity: usize,
+    evictions: u64,
+    clears: u64,
+}
+
+impl Default for DestinationEvidenceCache {
+    fn default() -> Self {
+        Self {
+            generation: None,
+            entries: HashMap::new(),
+            lru: BTreeMap::new(),
+            access: 0,
+            capacity: DESTINATION_CACHE_CAPACITY,
+            evictions: 0,
+            clears: 0,
+        }
+    }
 }
 
 impl DestinationEvidenceCache {
+    fn next_access(&mut self) -> u64 {
+        self.access = self.access.saturating_add(1);
+        self.access
+    }
+
+    fn get(&mut self, domain: &str) -> Option<Vec<DeviceEvidenceResult>> {
+        let access = self.entries.get(domain)?.access;
+        let matched = self.entries.get(domain)?.matched.clone();
+        let key = self.lru.remove(&access).expect("entry is in LRU");
+        let next = self.next_access();
+        if let Some(entry) = self.entries.get_mut(domain) {
+            entry.access = next;
+        }
+        self.lru.insert(next, key);
+        Some(matched)
+    }
+
+    fn insert_updates(
+        &mut self,
+        updates: impl IntoIterator<Item = (String, Vec<DeviceEvidenceResult>)>,
+    ) {
+        if self.capacity == 0 {
+            return;
+        }
+        for (domain, matched) in updates {
+            if let Some(previous) = self.entries.get(domain.as_str()) {
+                let old_access = previous.access;
+                let key = self.lru.remove(&old_access);
+                let next = self.next_access();
+                if let Some(entry) = self.entries.get_mut(domain.as_str()) {
+                    entry.matched = matched;
+                    entry.access = next;
+                }
+                if let Some(key) = key {
+                    self.lru.insert(next, key);
+                }
+                continue;
+            }
+            while self.entries.len() >= self.capacity {
+                let Some((_, oldest)) = self.lru.pop_first() else {
+                    break;
+                };
+                if self.entries.remove(oldest.as_ref()).is_some() {
+                    self.evictions = self.evictions.saturating_add(1);
+                }
+            }
+            let key: Arc<str> = Arc::from(domain);
+            let next = self.next_access();
+            self.lru.insert(next, Arc::clone(&key));
+            self.entries.insert(
+                key,
+                DestinationCacheEntry {
+                    matched,
+                    access: next,
+                },
+            );
+        }
+    }
+
+    #[cfg(feature = "memory-sim")]
+    pub(crate) fn memprobe_insert(&mut self, domain: String, values: Vec<DeviceEvidenceResult>) {
+        self.insert_updates([(domain, values)]);
+    }
+
+    #[cfg(feature = "memory-sim")]
+    pub(crate) fn memprobe_stats(&self) -> (usize, u64) {
+        let mut bytes = self.entries.capacity()
+            * (std::mem::size_of::<(Arc<str>, DestinationCacheEntry)>() + 1);
+        bytes += self
+            .lru
+            .len()
+            .saturating_mul(std::mem::size_of::<(u64, Arc<str>)>() + 24);
+        for (domain, entry) in &self.entries {
+            bytes += 16 + domain.len();
+            bytes += entry.matched.capacity() * std::mem::size_of::<DeviceEvidenceResult>();
+            for value in &entry.matched {
+                bytes += value.source.len()
+                    + value.field.len()
+                    + value.value.len()
+                    + value.rule_id.as_ref().map_or(0, String::len)
+                    + value
+                        .metadata
+                        .iter()
+                        .map(|(key, val)| key.len() + val.len() + 32)
+                        .sum::<usize>();
+            }
+        }
+        (self.entries.len(), bytes as u64)
+    }
+
+    #[cfg(feature = "memory-sim")]
+    pub(crate) fn memprobe_counters(&self) -> (u64, u64) {
+        (self.evictions, self.clears)
+    }
+
     fn sync_generation(&mut self, context: Option<&RuleContext>) -> bool {
         let Some(context) = context else {
-            self.entries.clear();
+            self.clear();
             self.generation = None;
             return false;
         };
         let next = CacheGeneration::from_context(context);
         if self.generation.as_ref() != Some(&next) {
-            self.entries.clear();
+            self.clear();
             self.generation = Some(next);
         }
         true
+    }
+
+    fn clear(&mut self) {
+        if !self.entries.is_empty() {
+            self.clears = self.clears.saturating_add(1);
+        }
+        self.entries.clear();
+        self.lru.clear();
     }
 }
 
@@ -211,8 +339,8 @@ impl DeviceIdentifier {
             cache_enabled = guard.sync_generation(context.as_ref());
             if cache_enabled {
                 for (id, &domain) in domain_list.iter().enumerate() {
-                    if let Some(cached) = guard.entries.get(domain) {
-                        domain_results[id] = Some(cached.clone());
+                    if let Some(cached) = guard.get(domain) {
+                        domain_results[id] = Some(cached);
                     } else {
                         misses.push((id, domain));
                     }
@@ -252,14 +380,7 @@ impl DeviceIdentifier {
             {
                 let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
                 if guard.sync_generation(Some(&context)) {
-                    if guard.entries.len().saturating_add(cache_updates.len())
-                        > DESTINATION_CACHE_CAPACITY
-                    {
-                        guard.entries.clear();
-                    }
-                    for (domain, matched) in cache_updates {
-                        guard.entries.insert(domain, matched);
-                    }
+                    guard.insert_updates(cache_updates);
                 }
             }
         }
@@ -1900,5 +2021,23 @@ mod tests {
             dataset.vendors.offsets.len().saturating_sub(1),
             probes.len(),
         );
+    }
+    #[test]
+    fn destination_cache_evicts_lru_entry_instead_of_clearing() {
+        let mut cache = DestinationEvidenceCache {
+            capacity: 2,
+            ..Default::default()
+        };
+        cache.insert_updates([
+            ("a.example".to_owned(), Vec::new()),
+            ("b.example".to_owned(), Vec::new()),
+        ]);
+        assert!(cache.get("a.example").is_some());
+        cache.insert_updates([("c.example".to_owned(), Vec::new())]);
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.entries.contains_key("a.example"));
+        assert!(!cache.entries.contains_key("b.example"));
+        assert_eq!(cache.clears, 0);
+        assert_eq!(cache.evictions, 1);
     }
 }

@@ -60,6 +60,7 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 | `NETQMON_QUERY_HOT_SCAN_ROWS` | `2000000` | 单个请求最多遍历的内存会话条数。繁忙网关每连接一个会话，该值必须高于保留期内的会话总数，否则全量索引端点（`/internal/settings/diagnostics`、`/internal/insights`）会返回 `query_budget_exceeded`。 |
 | `NETQMON_QUERY_SCAN_ROWS` | `20000000` | 单个请求最多扫描的归档行数。 |
 | `NETQMON_QUERY_SCAN_BYTES` | `1073741824` | 单次扫描计入的最大字节数。 |
+| `NETQMON_QUERY_SCAN_PARTS` | `1024` | 单次查询最多扫描的 Parquet part 数。应让 compaction 保持领先；仅在紧急兜底时调大。 |
 
 热会话预算：本地后端会把活跃及刚结束的流量会话保留在内存中，上限由 `NETQMON_HOT_SESSION_MAX_BYTES` 控制（默认 64 MiB）。预算耗尽后，遥测写入会返回 `503 CapacityExhausted: hot session budget exceeded`，网关会显示离线，策略也无法对新流量分类。繁忙网关应调高该值（例如 `268435456`，即 256 MiB）并重启 Collector。该预算只约束常驻内存，不改变保留期和 Parquet 归档；可结合 `traffic resident composition` 日志中的 `hot_session_bytes` 调整。
 

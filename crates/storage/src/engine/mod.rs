@@ -86,6 +86,16 @@ pub use types::{
 pub(crate) const FIRST_SEQ: u64 = 0;
 pub(crate) const PROJECTION_VERSION: u32 = 5;
 
+fn compaction_parts_exceeded(
+    traffic_parts: usize,
+    session_parts: usize,
+    contrib_parts: usize,
+    max_parts: usize,
+) -> bool {
+    max_parts > 0
+        && (traffic_parts > max_parts || session_parts > max_parts || contrib_parts > max_parts)
+}
+
 fn projection_checkpoint_interval_ms() -> u64 {
     std::env::var("NETQMON_PROJECTION_CHECKPOINT_INTERVAL_MS")
         .ok()
@@ -93,6 +103,7 @@ fn projection_checkpoint_interval_ms() -> u64 {
         .unwrap_or(0)
 }
 
+const COMPACTION_PART_TRIGGER_PARTS: usize = crate::query::DEFAULT_SCAN_PARTS / 2;
 const DEFAULT_CONTRIBUTION_LIMIT: usize = 4096;
 const CONTRIBUTION_COOLING_WINDOW_MS: i64 = crate::aggregate::ATTRIBUTION_WINDOW_MS;
 
@@ -424,12 +435,12 @@ fn persist_session_detail_loss(dir: &Path, loss: &SessionDetailLossFile) -> io::
         let mut file = File::create(&temporary)?;
         serde_json::to_writer(&mut file, loss)
             .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
-        file.sync_all()?;
+        crate::sync_all(&file)?;
     }
     fs::rename(&temporary, dir.join(SESSION_DETAIL_LOSS_FILE))?;
     // Best effort: some filesystems (notably APFS) reject fsync on a directory.
     if let Ok(directory) = File::open(dir) {
-        let _ = directory.sync_all();
+        let _ = crate::sync_all(&directory);
     }
     Ok(())
 }
@@ -538,7 +549,7 @@ fn reclaim_dirs(
             }
         }
         if removed_projection {
-            File::open(ingest_dir)?.sync_all()?;
+            crate::sync_all(&File::open(ingest_dir)?)?;
         }
         Ok(())
     })
@@ -566,6 +577,26 @@ impl TrafficDiskUsage {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct MemoryBreakdown {
+    pub summary_app_org_entries: usize,
+    pub summary_destination_entries: usize,
+    pub summary_destination_client_entries: usize,
+    pub summary_org_group_entries: usize,
+    pub summary_proto_group_entries: usize,
+    pub summary_group_client_entries: usize,
+    pub summary_device_traffic_devices: usize,
+    pub summary_device_traffic_timestamps: usize,
+    pub summary_app_classification_entries: usize,
+    pub summary_app_clients_hot_entries: usize,
+    pub session_manifest_entries: usize,
+    pub session_manifest_rows: u64,
+    pub session_manifest_dict_ref_ids: usize,
+    pub contrib_manifest_entries: usize,
+    pub contrib_manifest_dict_ref_ids: usize,
+    pub traffic_manifest_entries: usize,
+}
+
 pub struct TrafficEngine {
     ingest: DurabilityPipeline,
     archive: Archive,
@@ -587,6 +618,12 @@ pub struct TrafficEngine {
     app_client_build: std::sync::Mutex<()>,
     pending_app_client_observations: Vec<CachedAppClient>,
     last_projection_checkpoint_ms: Option<u64>,
+    projection_checkpoint_interval_ms: u64,
+    last_policy_flow_prune_ms: Option<u64>,
+    policy_flow_prune_interval_ms: u64,
+    policy_flow_prune_full_pending: bool,
+    pending_policy_flow_prune_candidates: HashSet<u64>,
+    traffic_part_json_sizes: std::sync::Mutex<HashMap<String, u64>>,
     session_health: SessionStorageHealth,
     published_session_health: Arc<std::sync::RwLock<SessionStorageHealth>>,
     session_detail_loss: Option<SessionDetailLossFile>,
@@ -653,6 +690,133 @@ impl TrafficEngine {
     /// Excludes allocator rounding, tombstones and archive references.
     pub fn dictionary_estimated_bytes(&self) -> u64 {
         self.ingest.dictionary_estimated_bytes()
+    }
+
+    /// Structural memory breakdown used by the virtual-time memory simulator.
+    /// Counts are intentionally cheap and exclude allocator overhead.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the projection or archive manifests cannot be read.
+    pub fn memory_breakdown(&self) -> io::Result<MemoryBreakdown> {
+        let projection = self.projection()?;
+        let summaries = &projection.summaries;
+        let (session_manifest_entries, session_manifest_rows, session_manifest_dict_ref_ids) = self
+            .session_archive
+            .as_ref()
+            .and_then(|archive| archive.pin_for_query().ok().flatten())
+            .map_or((0, 0, 0), |pin| {
+                let ids = pin
+                    .manifest
+                    .entries
+                    .iter()
+                    .filter_map(|entry| entry.dict_refs.as_ref())
+                    .map(|refs| {
+                        refs.device_ids.len()
+                            + refs.application_ids.len()
+                            + refs.category_ids.len()
+                            + refs.organization_ids.len()
+                            + refs.protocol_ids.len()
+                            + refs.domain_ids.len()
+                            + refs.remote_ip_ids.len()
+                            + refs.policy_boot_ids.len()
+                            + refs.policy_flow_ids.len()
+                    })
+                    .sum();
+                (pin.manifest.entries.len(), pin.manifest.total_rows, ids)
+            });
+        let (contrib_manifest_entries, contrib_manifest_dict_ref_ids) = self
+            .contrib_archive
+            .pin_for_query()
+            .ok()
+            .flatten()
+            .map_or((0, 0), |pin| {
+                let ids = pin
+                    .manifest
+                    .entries
+                    .iter()
+                    .filter_map(|entry| entry.dict_refs.as_ref())
+                    .map(|refs| {
+                        refs.device_ids.len()
+                            + refs.application_ids.len()
+                            + refs.category_ids.len()
+                            + refs.organization_ids.len()
+                            + refs.protocol_ids.len()
+                            + refs.domain_ids.len()
+                            + refs.remote_ip_ids.len()
+                            + refs.policy_boot_ids.len()
+                            + refs.policy_flow_ids.len()
+                    })
+                    .sum();
+                (pin.manifest.entries.len(), ids)
+            });
+        let traffic_manifest_entries = self
+            .archive
+            .snapshot()
+            .ok()
+            .flatten()
+            .and_then(|snapshot| {
+                snapshot
+                    .entries_for_query()
+                    .ok()
+                    .map(<[crate::manifest::PartEntry]>::len)
+            })
+            .unwrap_or(0);
+        Ok(MemoryBreakdown {
+            summary_app_org_entries: summaries.app_org.entries.len(),
+            summary_destination_entries: summaries.dest_meta.entries.len(),
+            summary_destination_client_entries: summaries
+                .dest_meta
+                .entries
+                .values()
+                .map(|entry| entry.clients.len())
+                .sum(),
+            summary_org_group_entries: summaries.org_stats.entries.len(),
+            summary_proto_group_entries: summaries.proto_stats.entries.len(),
+            summary_group_client_entries: summaries
+                .org_stats
+                .entries
+                .values()
+                .map(|entry| entry.clients.len())
+                .sum::<usize>()
+                + summaries
+                    .proto_stats
+                    .entries
+                    .values()
+                    .map(|entry| entry.clients.len())
+                    .sum::<usize>(),
+            summary_device_traffic_devices: summaries.device_last_traffic.entries.len(),
+            summary_device_traffic_timestamps: summaries.device_last_traffic.order.len(),
+            summary_app_classification_entries: summaries.app_classification.entries.len(),
+            summary_app_clients_hot_entries: summaries.app_clients.hot.len(),
+            session_manifest_entries,
+            session_manifest_rows,
+            session_manifest_dict_ref_ids,
+            contrib_manifest_entries,
+            contrib_manifest_dict_ref_ids,
+            traffic_manifest_entries,
+        })
+    }
+
+    /// Override the projection checkpoint interval for an isolated simulator
+    /// run. Production builds use `NETQMON_PROJECTION_CHECKPOINT_INTERVAL_MS`
+    /// (default 0 = every maintenance tick).
+    pub fn set_projection_checkpoint_interval_ms(&mut self, interval_ms: u64) {
+        self.projection_checkpoint_interval_ms = interval_ms;
+    }
+
+    /// Override how often maintenance prunes unreferenced `PolicyFlow` IDs.
+    /// `0` (the production default) checks on every maintenance tick. The
+    /// simulator can raise this to avoid an O(retained) scan per virtual minute.
+    pub fn set_policy_flow_prune_interval_ms(&mut self, interval_ms: u64) {
+        self.policy_flow_prune_interval_ms = interval_ms;
+    }
+
+    fn policy_flow_prune_due(&self, now_ms: u64) -> bool {
+        self.policy_flow_prune_interval_ms == 0
+            || self.last_policy_flow_prune_ms.is_none_or(|last| {
+                now_ms.saturating_sub(last) >= self.policy_flow_prune_interval_ms
+            })
     }
 
     /// Ingest dictionary and cold app-client cache composition for the
@@ -754,6 +918,46 @@ impl TrafficEngine {
         ))
     }
 
+    /// Whether archive part counts recommend running compaction before the
+    /// regular interval elapses. Keeps the default query scan-parts budget
+    /// from being exceeded if the timer lags or a compaction attempt fails.
+    pub fn compaction_recommended(&self) -> io::Result<bool> {
+        self.compaction_recommended_with_limit(COMPACTION_PART_TRIGGER_PARTS)
+    }
+
+    /// Same as [`Self::compaction_recommended`] with an explicit part threshold.
+    /// A zero threshold disables the count trigger.
+    pub fn compaction_recommended_with_limit(&self, max_parts: usize) -> io::Result<bool> {
+        if max_parts == 0 {
+            return Ok(false);
+        }
+        let session_parts = self.session_archive.as_ref().map_or(Ok(0), |archive| {
+            archive
+                .pin_for_query()
+                .map(|pin| pin.map_or(0, |snapshot| snapshot.manifest.entries.len()))
+        })?;
+        let contrib_parts = self
+            .contrib_archive
+            .pin_for_query()?
+            .map_or(0, |snapshot| snapshot.manifest.entries.len());
+        let traffic_parts = self
+            .archive
+            .snapshot()?
+            .and_then(|snapshot| {
+                snapshot
+                    .entries_for_query()
+                    .ok()
+                    .map(<[crate::manifest::PartEntry]>::len)
+            })
+            .unwrap_or(0);
+        Ok(compaction_parts_exceeded(
+            traffic_parts,
+            session_parts,
+            contrib_parts,
+            max_parts,
+        ))
+    }
+
     /// Estimated contribution bytes that trigger a cooling probe.
     #[must_use]
     pub fn hot_contribution_target(&self) -> u64 {
@@ -825,6 +1029,11 @@ impl TrafficEngine {
     ///
     /// Returns an error if the committed journal cannot be opened or projected.
     pub fn open(dir: &Path) -> io::Result<Self> {
+        #[cfg(feature = "memory-sim")]
+        tracing::warn!(
+            target: "netqmon::storage",
+            "memory-sim feature enabled: OS fsync barriers are disabled; this build must not serve production data"
+        );
         Self::open_with_contribution_limit(dir, std::env::var(CONTRIBUTION_LIMIT_ENV))
     }
 
@@ -1000,6 +1209,12 @@ impl TrafficEngine {
             app_client_build: std::sync::Mutex::new(()),
             pending_app_client_observations: Vec::new(),
             last_projection_checkpoint_ms: None,
+            projection_checkpoint_interval_ms: projection_checkpoint_interval_ms(),
+            last_policy_flow_prune_ms: None,
+            policy_flow_prune_interval_ms: 0,
+            policy_flow_prune_full_pending: true,
+            pending_policy_flow_prune_candidates: HashSet::new(),
+            traffic_part_json_sizes: std::sync::Mutex::new(HashMap::new()),
             session_health: SessionStorageHealth::default(),
             published_session_health: Arc::new(std::sync::RwLock::new(
                 SessionStorageHealth::default(),
@@ -2343,7 +2558,7 @@ impl TrafficEngine {
 
     fn recover_admission_checkpoint(&mut self) -> io::Result<()> {
         if self.pending_retention_manifest_sync {
-            File::open(self.archive.directory())?.sync_all()?;
+            crate::sync_all(&File::open(self.archive.directory())?)?;
             self.pending_retention_manifest_sync = false;
         }
         if self.pending_retention_session_recovery {
@@ -2369,7 +2584,7 @@ impl TrafficEngine {
             let (contrib_archive, _) = ContribArchive::open(self.ingest.directory())?;
             self.contrib_archive = Arc::new(contrib_archive);
         } else {
-            File::open(self.archive.directory())?.sync_all()?;
+            crate::sync_all(&File::open(self.archive.directory())?)?;
             let evicted = self
                 .pending_admission_checkpoint
                 .as_mut()
@@ -2656,7 +2871,28 @@ impl TrafficEngine {
                         .next()
                         .is_none();
                 if unchanged {
-                    output = output.saturating_add(serialized_size(part)?);
+                    let cached = self
+                        .traffic_part_json_sizes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&part.filename)
+                        .copied();
+                    let part_bytes = match cached {
+                        Some(bytes) => bytes,
+                        None => {
+                            let bytes = serialized_size(part)?;
+                            let mut cache = self
+                                .traffic_part_json_sizes
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if cache.len() >= 16_384 {
+                                cache.clear();
+                            }
+                            cache.insert(part.filename.clone(), bytes);
+                            bytes
+                        }
+                    };
+                    output = output.saturating_add(part_bytes);
                 } else {
                     let mut time = part.min_bucket_ms.max(layout.day_from());
                     let end = part

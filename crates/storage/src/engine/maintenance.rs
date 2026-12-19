@@ -394,8 +394,11 @@ impl TrafficEngine {
                 .refresh_app_classification(&self.ingest, self.session_archive.as_deref())
                 .map_err(|error| wrap_err(committed, error))?;
             tracing::info!(target: "netqmon::maintenance", tick_id, stage = "app_classification_refresh", elapsed_ms = stage_started.elapsed().as_millis() as u64, input_rows = 0u64, output_rows = 0u64, estimated_bytes = 0u64, executed = true, "maintenance stage complete");
-            self.prune_unpinned_policy_flows(&projection)
-                .map_err(|error| wrap_err(committed, error))?;
+            if self.policy_flow_prune_due(now_ms) {
+                self.prune_unpinned_policy_flows(&mut projection)
+                    .map_err(|error| wrap_err(committed, error))?;
+                self.last_policy_flow_prune_ms = Some(now_ms);
+            }
             let hot_evict_keys: HashSet<FlowSessionKey> = if hot_evict_enabled {
                 archived_candidates
                     .into_iter()
@@ -438,11 +441,10 @@ impl TrafficEngine {
                             .map_err(|error| wrap_err(committed, error))?);
             let urgency = projection_checkpoint_urgency(
                 checkpoint_needed,
-                projection_checkpoint_interval_ms(),
+                self.projection_checkpoint_interval_ms,
                 self.last_projection_checkpoint_ms,
                 now_ms,
-                committed
-                    || layout != current
+                layout != current
                     || rotate_needed
                     || outcome.detail_dropped > 0
                     || self.pending_retention_checkpoint
@@ -580,30 +582,80 @@ impl TrafficEngine {
         self.pending_retention_rotate |= rotate_needed;
     }
 
-    fn prune_unpinned_policy_flows(&mut self, projection: &Projection) -> io::Result<()> {
-        let mut referenced_policy_flows = ReferencedFlows::default();
-        for session in projection.sessions.values() {
-            if let Some(policy) = session.fact.policy_flow {
-                referenced_policy_flows.insert(policy.flow_id.0);
-            }
-        }
-        let mut mark = |refs: &ColdDictRefs| {
-            referenced_policy_flows.mark(&refs.policy_flow_ids);
-        };
-        self.contrib_archive.visit_dict_refs(&mut mark)?;
+    fn prune_unpinned_policy_flows(&mut self, projection: &mut Projection) -> io::Result<()> {
+        let full_sweep = self.policy_flow_prune_full_pending;
+        let mut pending = std::mem::take(&mut self.pending_policy_flow_prune_candidates);
+        pending.extend(projection.take_released_policy_flows());
         if let Some(archive) = self.session_archive.as_ref() {
-            archive.visit_dict_refs(&mut mark)?;
+            pending.extend(archive.store().take_released_policy_flows());
         }
-        Self::with_unpinned_archives(
+        pending.extend(self.contrib_archive.store().take_released_policy_flows());
+        if full_sweep {
+            self.ingest.visit_policy_flow_ids(|id| {
+                pending.insert(id);
+            });
+        }
+        if pending.is_empty() {
+            if full_sweep {
+                self.policy_flow_prune_full_pending = false;
+            }
+            return Ok(());
+        }
+        let hot: HashSet<u64> = projection
+            .sessions
+            .values()
+            .filter_map(|session| session.fact.policy_flow.map(|policy| policy.flow_id.0))
+            .filter(|id| pending.contains(id))
+            .collect();
+        let mut unreferenced = Vec::new();
+        for id in pending.iter().copied() {
+            if hot.contains(&id) {
+                continue;
+            }
+            let session_refs = self
+                .session_archive
+                .as_ref()
+                .map_or(0, |archive| archive.store().policy_flow_ref_count(id));
+            if session_refs != 0 {
+                continue;
+            }
+            if self.contrib_archive.store().policy_flow_ref_count(id) != 0 {
+                continue;
+            }
+            unreferenced.push(id);
+        }
+        if unreferenced.is_empty() {
+            if full_sweep {
+                self.policy_flow_prune_full_pending = false;
+            }
+            return Ok(());
+        }
+        let mut executed = false;
+        let result = Self::with_unpinned_archives(
             &self.archive,
             &self.contrib_archive,
             self.session_archive.as_deref(),
             || {
+                executed = true;
                 self.ingest
-                    .prune_policy_flows(|id| referenced_policy_flows.contains(id))?;
-                Ok(())
+                    .prune_policy_flow_candidates(unreferenced.iter().copied())
+                    .map(|_| ())
             },
-        )
+        );
+        match result {
+            Ok(()) => {
+                if executed {
+                    self.policy_flow_prune_full_pending = false;
+                } else {
+                    self.pending_policy_flow_prune_candidates = pending;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.pending_policy_flow_prune_candidates.extend(pending);
+                Err(error)
+            }
+        }
     }
 
     pub(super) fn maintain_session_archive(
@@ -875,7 +927,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn checkpoint_urgency_defers_within_interval_unless_retention_committed() {
+    fn checkpoint_urgency_defers_within_interval_unless_immediate_event() {
         assert_eq!(
             projection_checkpoint_urgency(false, 60_000, Some(10_000), 20_000, false),
             CheckpointUrgency::NotNeeded

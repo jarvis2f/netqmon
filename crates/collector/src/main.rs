@@ -4,6 +4,10 @@ use mimalloc::MiMalloc;
 static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "memory-sim")]
+    eprintln!(
+        "WARNING: netqmon-collector built with memory-sim: storage fsync barriers are disabled; not for production"
+    );
     netqmon_collector::tune_allocator();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

@@ -98,7 +98,8 @@ impl QueryLimits {
     /// for anything unset or unparsable.
     ///
     /// Supported variables: `NETQMON_QUERY_TIMEOUT_MS`, `NETQMON_QUERY_SCAN_ROWS`,
-    /// `NETQMON_QUERY_HOT_SCAN_ROWS`, `NETQMON_QUERY_SCAN_BYTES`.
+    /// `NETQMON_QUERY_HOT_SCAN_ROWS`, `NETQMON_QUERY_SCAN_BYTES`,
+    /// `NETQMON_QUERY_SCAN_PARTS`.
     pub fn from_env() -> Self {
         Self::from_lookup(|key| std::env::var(key).ok())
     }
@@ -127,6 +128,11 @@ impl QueryLimits {
             u64::try_from(value).ok().filter(|bytes| *bytes > 0)
         }) {
             limits.scan_bytes = parsed;
+        }
+        if let Some(parsed) = parse_env(&lookup, "NETQMON_QUERY_SCAN_PARTS", |value| {
+            usize::try_from(value).ok().filter(|parts| *parts > 0)
+        }) {
+            limits.scan_parts = parsed;
         }
         limits
     }

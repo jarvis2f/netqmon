@@ -1,7 +1,7 @@
 //! Independent COW manifest, locking, CAS, pinning, two-phase reclaim, and
 //! startup integrity verification for cold session and contribution archives.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -493,11 +493,12 @@ impl VerifiedFileCache {
         size_bytes: u64,
         sha256: &str,
         charge: &mut impl FnMut(u64) -> Result<(), E>,
-    ) -> Result<(), E> {
+    ) -> Result<bool, E> {
         let path = dir.join(filename);
         let Some(identity) = FileIdentity::read(&path)? else {
             charge(size_bytes)?;
-            return Ok(verify_file_sha256(&path, size_bytes, sha256)?);
+            verify_file_sha256(&path, size_bytes, sha256)?;
+            return Ok(true);
         };
         if identity.size != size_bytes {
             return Err(invalid_data(format!("size mismatch for {filename}")).into());
@@ -508,7 +509,7 @@ impl VerifiedFileCache {
             identity,
         };
         if self.entries.to_back(&key).is_some() {
-            return Ok(());
+            return Ok(false);
         }
         charge(size_bytes)?;
         verify_file_sha256(&path, size_bytes, sha256)?;
@@ -518,11 +519,33 @@ impl VerifiedFileCache {
             );
         }
         self.insert(key);
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn verify_entry(&mut self, dir: &Path, entry: &ColdPartEntry) -> io::Result<()> {
         self.verify_entry_charged(dir, entry, |_| Ok(()))
+    }
+
+    fn verify_entry_status(
+        &mut self,
+        dir: &Path,
+        entry: &ColdPartEntry,
+    ) -> io::Result<(bool, bool)> {
+        let data_new = self.verify_one(
+            dir,
+            &entry.filename,
+            entry.size_bytes,
+            &entry.sha256,
+            &mut |_| Ok::<(), io::Error>(()),
+        )?;
+        let index_new = self.verify_one(
+            dir,
+            &entry.index_filename,
+            entry.index_size_bytes,
+            &entry.index_sha256,
+            &mut |_| Ok::<(), io::Error>(()),
+        )?;
+        Ok((data_new, index_new))
     }
 
     pub(crate) fn verify_index(&mut self, dir: &Path, entry: &ColdPartEntry) -> io::Result<()> {
@@ -531,8 +554,9 @@ impl VerifiedFileCache {
             &entry.index_filename,
             entry.index_size_bytes,
             &entry.index_sha256,
-            &mut |_| Ok(()),
+            &mut |_| Ok::<(), io::Error>(()),
         )
+        .map(|_| ())
     }
 
     pub(crate) fn verify_data(&mut self, dir: &Path, entry: &ColdPartEntry) -> io::Result<()> {
@@ -541,8 +565,9 @@ impl VerifiedFileCache {
             &entry.filename,
             entry.size_bytes,
             &entry.sha256,
-            &mut |_| Ok(()),
+            &mut |_| Ok::<(), io::Error>(()),
         )
+        .map(|_| ())
     }
 
     fn verify_entry_charged<E: From<io::Error>>(
@@ -564,28 +589,23 @@ impl VerifiedFileCache {
             entry.index_size_bytes,
             &entry.index_sha256,
             &mut charge,
-        )
+        )?;
+        Ok(())
     }
 
     pub(crate) fn record_sealed(&mut self, dir: &Path, entry: &ColdPartEntry) -> io::Result<()> {
-        for (filename, size_bytes, sha256) in [
-            (&entry.filename, entry.size_bytes, &entry.sha256),
-            (
-                &entry.index_filename,
-                entry.index_size_bytes,
-                &entry.index_sha256,
-            ),
-        ] {
-            let path = dir.join(filename);
-            if let Some(identity) = FileIdentity::read(&path)?
-                && identity.size == size_bytes
-            {
-                self.insert(VerifiedFileKey {
-                    filename: filename.clone(),
-                    expected_sha256: sha256.clone(),
-                    identity,
-                });
-            }
+        // Record the freshly written data file; leave the sidecar out of the
+        // verified cache so its first manifest commit still hashes it and runs
+        // the structural sidecar validation before later commits reuse it.
+        let path = dir.join(&entry.filename);
+        if let Some(identity) = FileIdentity::read(&path)?
+            && identity.size == entry.size_bytes
+        {
+            self.insert(VerifiedFileKey {
+                filename: entry.filename.clone(),
+                expected_sha256: entry.sha256.clone(),
+                identity,
+            });
         }
         Ok(())
     }
@@ -605,6 +625,73 @@ impl VerifiedFileCache {
         self.entries.insert(key, ());
         while self.entries.len() > VERIFIED_FILE_CACHE_CAPACITY {
             self.entries.pop_front();
+        }
+    }
+}
+
+#[derive(Default)]
+struct PolicyFlowRefState {
+    counts: HashMap<u64, u32>,
+    released: Vec<u64>,
+}
+
+impl PolicyFlowRefState {
+    fn add_entry(&mut self, entry: &ColdPartEntry) {
+        if let Some(refs) = &entry.dict_refs {
+            for &id in &refs.policy_flow_ids {
+                let count = self.counts.entry(id).or_default();
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+
+    fn rebuild(&mut self, entries: &[ColdPartEntry]) {
+        self.counts.clear();
+        self.released.clear();
+        for entry in entries {
+            self.add_entry(entry);
+        }
+    }
+
+    fn apply_diff(&mut self, previous: &[ColdPartEntry], next: &[ColdPartEntry]) {
+        let old_names: HashSet<&str> = previous
+            .iter()
+            .map(|entry| entry.filename.as_str())
+            .collect();
+        let new_names: HashSet<&str> = next.iter().map(|entry| entry.filename.as_str()).collect();
+        let mut deltas: HashMap<u64, i64> = HashMap::new();
+        for entry in previous {
+            if new_names.contains(entry.filename.as_str()) {
+                continue;
+            }
+            if let Some(refs) = &entry.dict_refs {
+                for &id in &refs.policy_flow_ids {
+                    *deltas.entry(id).or_default() -= 1;
+                }
+            }
+        }
+        for entry in next {
+            if old_names.contains(entry.filename.as_str()) {
+                continue;
+            }
+            if let Some(refs) = &entry.dict_refs {
+                for &id in &refs.policy_flow_ids {
+                    *deltas.entry(id).or_default() += 1;
+                }
+            }
+        }
+        for (id, delta) in deltas {
+            let previous_count = i64::from(*self.counts.get(&id).unwrap_or(&0));
+            let next_count = previous_count.saturating_add(delta);
+            if next_count <= 0 {
+                if previous_count > 0 {
+                    self.counts.remove(&id);
+                    self.released.push(id);
+                }
+            } else {
+                self.counts
+                    .insert(id, u32::try_from(next_count).unwrap_or(u32::MAX));
+            }
         }
     }
 }
@@ -629,6 +716,7 @@ pub(crate) struct ColdManifestStore<S> {
     dir: PathBuf,
     verified_cache: Mutex<VerifiedFileCache>,
     manifest_cache: Mutex<Option<(FileIdentity, Arc<ColdManifest<S>>)>>,
+    policy_flow_refs: Mutex<PolicyFlowRefState>,
     generation_hint: AtomicU64,
     #[cfg(test)]
     fail_directory_sync: AtomicBool,
@@ -641,16 +729,26 @@ impl<S: ColdState> ColdManifestStore<S> {
     pub(crate) fn open(root: &Path) -> io::Result<(Self, Option<ColdManifest<S>>)> {
         let dir = root.join(S::kind().dir_name());
         fs::create_dir_all(&dir)?;
-        File::open(root)?.sync_all()?;
+        crate::sync_all(&File::open(root)?)?;
         let store = Self {
             dir,
             verified_cache: Mutex::new(VerifiedFileCache::default()),
             manifest_cache: Mutex::new(None),
+            policy_flow_refs: Mutex::new(PolicyFlowRefState::default()),
             generation_hint: AtomicU64::new(0),
             #[cfg(test)]
             fail_directory_sync: AtomicBool::new(false),
         };
         let manifest = store.open_and_recover()?;
+        store
+            .policy_flow_refs
+            .lock()
+            .expect("policy flow ref cache poisoned")
+            .rebuild(
+                manifest
+                    .as_ref()
+                    .map_or(&[], |manifest| manifest.entries.as_slice()),
+            );
         store.generation_hint.store(
             manifest.as_ref().map_or(0, |manifest| manifest.generation),
             Ordering::Release,
@@ -687,7 +785,7 @@ impl<S: ColdState> ColdManifestStore<S> {
         if self.fail_directory_sync.load(Ordering::Acquire) {
             return Err(io::Error::other("injected directory sync failure"));
         }
-        directory.sync_all()
+        crate::sync_all(&directory)
     }
 
     #[must_use]
@@ -697,7 +795,7 @@ impl<S: ColdState> ColdManifestStore<S> {
 
     fn open_and_recover(&self) -> io::Result<Option<ColdManifest<S>>> {
         let lock = lock_exclusive(&self.dir, S::kind())?;
-        File::open(&self.dir)?.sync_all()?;
+        crate::sync_all(&File::open(&self.dir)?)?;
         let inventory = Inventory::read(&self.dir, S::kind())?;
 
         let mut referenced_files = HashSet::new();
@@ -717,10 +815,8 @@ impl<S: ColdState> ColdManifestStore<S> {
         }
 
         if let Some(manifest) = &latest_manifest {
-            let mut cache = self.verified_cache.lock().expect("verified cache poisoned");
             for entry in &manifest.entries {
-                cache.verify_entry(&self.dir, entry)?;
-                S::validate_sidecar(&self.dir.join(&entry.index_filename), entry)?;
+                self.verify_entry_with_sidecar(entry)?;
             }
         }
 
@@ -742,7 +838,7 @@ impl<S: ColdState> ColdManifestStore<S> {
             }
         }
         if removed_any {
-            File::open(&self.dir)?.sync_all()?;
+            crate::sync_all(&File::open(&self.dir)?)?;
         }
         drop(lock);
         Ok(latest_manifest)
@@ -860,6 +956,54 @@ impl<S: ColdState> ColdManifestStore<S> {
             .record_sealed(&self.dir, entry)
     }
 
+    /// Read a cached external reference count for a `PolicyFlow` dictionary ID.
+    ///
+    /// The count is the number of current manifest parts whose `dict_refs`
+    /// include the ID. It is rebuilt on open and updated incrementally from
+    /// committed manifest generations, so maintenance pruning can test
+    /// references without walking every part on each tick.
+    pub(crate) fn policy_flow_ref_count(&self, id: u64) -> u32 {
+        *self
+            .policy_flow_refs
+            .lock()
+            .expect("policy flow ref cache poisoned")
+            .counts
+            .get(&id)
+            .unwrap_or(&0)
+    }
+
+    /// Take IDs whose last known cold reference disappeared in a committed manifest.
+    pub(crate) fn take_released_policy_flows(&self) -> Vec<u64> {
+        std::mem::take(
+            &mut self
+                .policy_flow_refs
+                .lock()
+                .expect("policy flow ref cache poisoned")
+                .released,
+        )
+    }
+
+    fn verify_entry_with_sidecar(&self, entry: &ColdPartEntry) -> io::Result<()> {
+        let mut cache = self.verified_cache.lock().expect("verified cache poisoned");
+        let (_, index_new) = cache.verify_entry_status(&self.dir, entry)?;
+        if index_new {
+            S::validate_sidecar(&self.dir.join(&entry.index_filename), entry)?;
+        }
+        Ok(())
+    }
+
+    fn update_policy_flow_refs(&self, previous: Option<&ColdManifest<S>>, next: &ColdManifest<S>) {
+        let mut state = self
+            .policy_flow_refs
+            .lock()
+            .expect("policy flow ref cache poisoned");
+        if let Some(previous) = previous {
+            state.apply_diff(&previous.entries, &next.entries);
+        } else {
+            state.rebuild(&next.entries);
+        }
+    }
+
     /// Atomically publishes a new manifest generation using `expected_generation` CAS.
     /// `expected_generation` = `None` (or `Some(0)`) requires no prior manifest and `manifest.generation == 1`.
     /// `expected_generation` = `Some(g)` (g >= 1) requires current generation == `g` and `manifest.generation == g + 1`.
@@ -877,12 +1021,14 @@ impl<S: ColdState> ColdManifestStore<S> {
         let directory = File::open(&self.dir)?;
 
         let expected_cur = expected_generation.filter(|&g| g > 0);
-        let retry = if let Some((&cur_gen, path)) = current {
-            cur_gen == manifest.generation
-                && read_manifest::<S>(cur_gen, &File::open(path)?)? == *manifest
+        let current_manifest = if let Some((&cur_gen, path)) = current {
+            Some((cur_gen, read_manifest::<S>(cur_gen, &File::open(path)?)?))
         } else {
-            false
+            None
         };
+        let retry = current_manifest
+            .as_ref()
+            .is_some_and(|(cur_gen, prev)| *cur_gen == manifest.generation && prev == manifest);
 
         if !retry {
             let actual_cur = current.map(|(&g, _)| g);
@@ -907,8 +1053,7 @@ impl<S: ColdState> ColdManifestStore<S> {
                     ),
                 ));
             }
-            if let Some((&cur_gen, path)) = current {
-                let prev = read_manifest::<S>(cur_gen, &File::open(path)?)?;
+            if let Some((_, prev)) = &current_manifest {
                 if manifest.state.retained_from_ms() < prev.state.retained_from_ms() {
                     return Err(invalid_data(
                         "retained_from_ms must be monotonically non-decreasing",
@@ -935,15 +1080,11 @@ impl<S: ColdState> ColdManifestStore<S> {
             None
         };
 
-        {
-            let mut cache = self.verified_cache.lock().expect("verified cache poisoned");
-            for entry in &manifest.entries {
-                cache.verify_entry(&self.dir, entry)?;
-                S::validate_sidecar(&self.dir.join(&entry.index_filename), entry)?;
-            }
+        for entry in &manifest.entries {
+            self.verify_entry_with_sidecar(entry)?;
         }
 
-        directory.sync_all()?;
+        crate::sync_all(&directory)?;
         if retry {
             self.generation_hint
                 .store(manifest.generation, Ordering::Release);
@@ -956,8 +1097,12 @@ impl<S: ColdState> ColdManifestStore<S> {
         let mut writer = BufWriter::new(&temp);
         serde_json::to_writer(&mut writer, manifest)?;
         writer.flush()?;
-        temp.sync_all()?;
+        crate::sync_all(&temp)?;
         fs::rename(temp_path, self.dir.join(final_name))?;
+        self.update_policy_flow_refs(
+            current_manifest.as_ref().map(|(_, manifest)| manifest),
+            manifest,
+        );
         if let Err(error) = self.sync_directory(&directory) {
             self.invalidate_generation_hint();
             return Err(error);
@@ -1041,11 +1186,11 @@ impl<S: ColdState> ColdManifestStore<S> {
         }
 
         let directory = File::open(&self.dir)?;
-        directory.sync_all()?;
+        crate::sync_all(&directory)?;
         for path in retired_manifests {
             fs::remove_file(path)?;
         }
-        directory.sync_all()?;
+        crate::sync_all(&directory)?;
         remove_data(RetiredData {
             root: &self.dir,
             directory,
@@ -1072,7 +1217,7 @@ impl RetiredData<'_> {
                 Err(error) => return Err(error),
             }
         }
-        self.directory.sync_all()
+        crate::sync_all(&self.directory)
     }
 }
 

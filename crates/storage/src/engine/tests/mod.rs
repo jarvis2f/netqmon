@@ -425,3 +425,100 @@ fn contribution_disk_usage_tolerates_missing_directory_and_vanished_entries() {
     assert_eq!(contribution_entry_usage(&vanished).unwrap(), None);
     assert_eq!(contribution_disk_usage(&archive).unwrap(), (11, 5));
 }
+
+#[test]
+fn memsim_override_intervals_control_prune_and_checkpoint() {
+    let (_dir, mut backend) = setup();
+    backend.set_policy_flow_prune_interval_ms(300_000);
+    backend.last_policy_flow_prune_ms = Some(BASE);
+    assert!(!backend.policy_flow_prune_due(BASE + 299_999));
+    assert!(backend.policy_flow_prune_due(BASE + 300_000));
+    backend.set_policy_flow_prune_interval_ms(0);
+    assert!(backend.policy_flow_prune_due(BASE + 1));
+
+    backend.set_projection_checkpoint_interval_ms(300_000);
+    assert_eq!(backend.projection_checkpoint_interval_ms, 300_000);
+    backend.set_projection_checkpoint_interval_ms(0);
+    assert_eq!(backend.projection_checkpoint_interval_ms, 0);
+}
+
+#[test]
+fn compaction_trigger_matches_part_count_safety_limit() {
+    assert!(!super::compaction_parts_exceeded(4, 25, 25, 512));
+    assert!(super::compaction_parts_exceeded(513, 0, 0, 512));
+    assert!(super::compaction_parts_exceeded(0, 513, 0, 512));
+    assert!(super::compaction_parts_exceeded(0, 0, 513, 512));
+    assert!(!super::compaction_parts_exceeded(
+        usize::MAX,
+        usize::MAX,
+        usize::MAX,
+        0
+    ));
+}
+
+#[test]
+fn incremental_policy_flow_prune_removes_released_references() {
+    let (_dir, mut backend) = setup();
+    backend.set_test_hot_session_evict_enabled(false);
+    let mut old = batch(1, BASE, 10);
+    old.flows[0].policy_flow_id = "policy-old".into();
+    backend.append_batch(&old, &[], BASE).unwrap();
+    let old_id = backend
+        .ingest
+        .dictionary_id(PolicyFlow, "policy-old")
+        .unwrap();
+    let now = BASE + HOUR;
+    backend.maintain_retention(now, POLICY, 7).unwrap();
+    assert_eq!(
+        backend.ingest.resolve(PolicyFlow, old_id),
+        Some("policy-old")
+    );
+
+    let newer_at = BASE + 2 * DAY + 5 * 60_000;
+    let mut recent = batch(2, newer_at - 120_000, 20);
+    recent.flows[0].policy_flow_id = "policy-recent".into();
+    backend
+        .append_batch(&recent, &[], newer_at - 120_000)
+        .unwrap();
+    let recent_id = backend
+        .ingest
+        .dictionary_id(PolicyFlow, "policy-recent")
+        .unwrap();
+    backend.maintain_retention(newer_at, POLICY, 1).unwrap();
+    assert_eq!(backend.ingest.resolve(PolicyFlow, old_id), None);
+    assert_eq!(
+        backend.ingest.resolve(PolicyFlow, recent_id),
+        Some("policy-recent")
+    );
+    // The second maintenance tick has no released candidates and must keep
+    // the referenced PolicyFlow entry.
+    backend
+        .maintain_retention(newer_at + 5 * 60_000, POLICY, 1)
+        .unwrap();
+    assert_eq!(
+        backend.ingest.resolve(PolicyFlow, recent_id),
+        Some("policy-recent")
+    );
+}
+
+#[test]
+fn projection_checkpoint_interval_defers_retention_watermark_ticks() {
+    let (_dir, mut backend) = setup();
+    backend.set_projection_checkpoint_interval_ms(300_000);
+    append(&mut backend, 1, BASE, 10);
+    let now = BASE + DAY + HOUR;
+    backend.maintain_retention(now, POLICY, 1).unwrap();
+    let checkpointed_at = backend.last_projection_checkpoint_ms;
+    assert_eq!(checkpointed_at, Some(now));
+
+    append(&mut backend, 2, now - 120_000, 20);
+    backend.maintain_retention(now + 60_000, POLICY, 1).unwrap();
+    assert_eq!(
+        backend.last_projection_checkpoint_ms, checkpointed_at,
+        "interval must defer an ordinary retention-watermark tick"
+    );
+    backend
+        .maintain_retention(now + 300_000, POLICY, 1)
+        .unwrap();
+    assert_eq!(backend.last_projection_checkpoint_ms, Some(now + 300_000));
+}

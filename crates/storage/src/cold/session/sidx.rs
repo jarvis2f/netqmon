@@ -79,7 +79,7 @@ pub(super) fn write_sidx_temp(
         writer.write_all(&pool)?;
         writer.flush()?;
     }
-    file.sync_all()
+    crate::sync_all(&file)
 }
 
 pub(super) struct SidxHeader {

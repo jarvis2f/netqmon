@@ -12,6 +12,9 @@ mod http_ingest;
 mod icons;
 pub mod insights;
 mod license;
+#[cfg(feature = "memory-sim")]
+#[doc(hidden)]
+pub mod memprobe;
 mod policy;
 mod query_api;
 mod realtime;
@@ -1589,8 +1592,25 @@ impl CollectorState {
             let due = self
                 .last_compaction_ms
                 .load(std::sync::atomic::Ordering::Relaxed);
+            let parts_trigger = {
+                let guard = traffic
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match guard.backend.compaction_recommended() {
+                    Ok(recommended) => recommended,
+                    Err(error) => {
+                        tracing::warn!(%error, "traffic compaction part-count check failed");
+                        false
+                    }
+                }
+            };
             let mut compaction = CompactionOutcome::NotDue;
-            if now.saturating_sub(due) >= COMPACTION_INTERVAL_MS {
+            if now.saturating_sub(due) >= COMPACTION_INTERVAL_MS || parts_trigger {
+                if parts_trigger && now.saturating_sub(due) < COMPACTION_INTERVAL_MS {
+                    tracing::info!(
+                        "running traffic archive compaction early: manifest part count exceeds the query safety threshold"
+                    );
+                }
                 compaction = CompactionOutcome::Completed;
                 if let Err(error) = traffic
                     .lock()

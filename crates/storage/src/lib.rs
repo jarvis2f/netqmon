@@ -43,6 +43,33 @@ pub(crate) use sqlite::{
     wal_sidecar_path,
 };
 
+/// Durability barrier for storage writes.
+///
+/// The `memory-sim` feature skips OS fsync barriers so a virtual-time
+/// simulator can exercise the full state machine without paying per-tick disk
+/// latency. Production builds keep the real barriers.
+#[cfg(feature = "memory-sim")]
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn sync_all(_file: &std::fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(feature = "memory-sim"))]
+pub(crate) fn sync_all(file: &std::fs::File) -> std::io::Result<()> {
+    file.sync_all()
+}
+
+#[cfg(feature = "memory-sim")]
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn sync_data(_file: &std::fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(feature = "memory-sim"))]
+pub(crate) fn sync_data(file: &std::fs::File) -> std::io::Result<()> {
+    file.sync_data()
+}
+
 /// Default database location for the single-container deployment.
 pub const DEFAULT_DATABASE_PATH: &str = "/data/netqmon.db";
 

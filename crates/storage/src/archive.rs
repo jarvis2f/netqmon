@@ -4,14 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
 use crate::aggregate::{FactAddress, HotAggregator};
 use crate::fact::TrafficFact;
 use crate::manifest::{self, Manifest, PartEntry, Snapshot, VerifiedPartCache};
-use crate::seal::{read_part, seal};
+use crate::seal::seal;
 use crate::store::TimeWindow;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -223,6 +223,12 @@ impl ArchiveState {
 pub(crate) struct Archive {
     dir: PathBuf,
     verified_cache: Mutex<VerifiedPartCache>,
+    manifest_cache: Mutex<
+        Option<(
+            crate::manifest::PartFileIdentity,
+            Arc<crate::manifest::Manifest>,
+        )>,
+    >,
 }
 
 impl Archive {
@@ -233,17 +239,22 @@ impl Archive {
     pub(crate) fn open(root: &Path) -> io::Result<(Self, Option<Snapshot>)> {
         let dir = root.join("traffic-archive");
         fs::create_dir_all(&dir)?;
-        File::open(root)?.sync_all()?;
+        crate::sync_all(&File::open(root)?)?;
         let archive = Self {
             dir,
             verified_cache: Mutex::new(VerifiedPartCache::default()),
+            manifest_cache: Mutex::new(None),
         };
         let snapshot = archive.load_for_write()?;
         Ok((archive, snapshot))
     }
 
     pub(crate) fn snapshot(&self) -> io::Result<Option<Snapshot>> {
-        Ok(manifest::load_current_cached(&self.dir, &self.verified_cache)?.snapshot)
+        manifest::load_current_snapshot_cached(
+            &self.dir,
+            &self.verified_cache,
+            &self.manifest_cache,
+        )
     }
 
     #[cfg(test)]
@@ -557,11 +568,13 @@ impl Archive {
         let checkpoint = snapshot.checkpoint();
         let mut merged = Vec::with_capacity(entries.len());
         let mut cursor = 0;
+        let mut facts = Vec::new();
         for chunk in &chunks {
             merged.extend_from_slice(&entries[cursor..chunk.start]);
-            let mut facts = self.read(&entries[chunk.start], chunk.tier)?;
+            facts.clear();
+            self.read_into(&entries[chunk.start], chunk.tier, &mut facts)?;
             for part in &entries[chunk.start + 1..chunk.end] {
-                facts.extend(self.read(part, chunk.tier)?);
+                self.read_into(part, chunk.tier, &mut facts)?;
             }
             merged.push(self.seal_part(generation, &facts)?);
             cursor = chunk.end;
@@ -603,7 +616,8 @@ impl Archive {
     }
 
     pub(crate) fn load_for_write(&self) -> io::Result<Option<Snapshot>> {
-        let report = manifest::load_current_cached(&self.dir, &self.verified_cache)?;
+        let report =
+            manifest::load_current_cached(&self.dir, &self.verified_cache, &self.manifest_cache)?;
         let mut unpublished = report.orphan_parts;
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
@@ -620,29 +634,43 @@ impl Archive {
             for path in unpublished {
                 fs::remove_file(path)?;
             }
-            File::open(&self.dir)?.sync_all()?;
+            crate::sync_all(&File::open(&self.dir)?)?;
         }
         Ok(report.snapshot)
     }
 
     fn read(&self, part: &PartEntry, tier: Tier) -> io::Result<Vec<TrafficFact>> {
-        let result = read_part(&self.dir, part).and_then(|rows| {
-            if rows.iter().any(|row| {
+        let mut rows = Vec::new();
+        self.read_into(part, tier, &mut rows)?;
+        Ok(rows)
+    }
+
+    fn read_into(
+        &self,
+        part: &PartEntry,
+        tier: Tier,
+        rows: &mut Vec<TrafficFact>,
+    ) -> io::Result<()> {
+        let start = rows.len();
+        let result = crate::seal::read_part_into(&self.dir, part, rows).and_then(|()| {
+            if rows[start..].iter().any(|row| {
                 row.bucket_ms != tier.bucket_ms()
                     || row.bucket_start_ms != tier.floor(row.bucket_start_ms)
             }) {
+                rows.truncate(start);
                 return Err(invalid("Parquet bucket disagrees with the archive tier"));
             }
-            Ok(rows)
+            Ok(())
         });
         if let Err(error) = result {
+            rows.truncate(start);
             self.verified_cache
                 .lock()
                 .expect("verified cache poisoned")
                 .invalidate_and_verify(&self.dir, part)?;
             return Err(error);
         }
-        result
+        Ok(())
     }
 }
 

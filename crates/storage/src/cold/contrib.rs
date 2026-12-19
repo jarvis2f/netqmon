@@ -212,7 +212,7 @@ impl ContribArchive {
             }
         }
         if removed {
-            File::open(self.directory())?.sync_all()?;
+            crate::sync_all(&File::open(self.directory())?)?;
         }
         Ok(removed)
     }
@@ -989,6 +989,41 @@ pub(crate) fn compute_contrib_dict_refs(rows: &[ColdContribRow]) -> ColdDictRefs
 }
 
 #[allow(clippy::too_many_lines)]
+fn contrib_writer_properties() -> WriterProperties {
+    static PROPERTIES: std::sync::OnceLock<WriterProperties> = std::sync::OnceLock::new();
+    PROPERTIES
+        .get_or_init(|| {
+            let mut builder = WriterProperties::builder()
+                .set_compression(Compression::ZSTD(
+                    ZstdLevel::try_new(1).expect("static zstd level is valid"),
+                ))
+                .set_max_row_group_row_count(Some(CONTRIB_ROW_GROUP_ROWS))
+                .set_statistics_enabled(EnabledStatistics::Page)
+                .set_column_statistics_enabled(
+                    ColumnPath::from("session_key_hash"),
+                    EnabledStatistics::Page,
+                )
+                .set_column_statistics_enabled(
+                    ColumnPath::from("minute_start_ms"),
+                    EnabledStatistics::Page,
+                );
+            for column in [
+                "session_key_hash",
+                "session_id",
+                "min_event_at_ms",
+                "max_event_at_ms",
+                "upload_bytes",
+                "download_bytes",
+                "packets",
+                "flow_count",
+            ] {
+                builder = builder.set_column_dictionary_enabled(ColumnPath::from(column), false);
+            }
+            builder.build()
+        })
+        .clone()
+}
+
 pub(crate) fn seal_contrib_part_with_hasher(
     dir: &Path,
     seq: u64,
@@ -1068,18 +1103,7 @@ pub(crate) fn seal_contrib_part_with_hasher(
     let mut batches = rows.chunks(CONTRIB_BATCH_ROWS).map(contrib_batch);
     let first_batch = batches.next().expect("non-empty rows")?;
     let schema = first_batch.schema();
-    let props = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(
-            ZstdLevel::try_new(1).map_err(io::Error::other)?,
-        ))
-        .set_max_row_group_row_count(Some(CONTRIB_ROW_GROUP_ROWS))
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .set_column_statistics_enabled(
-            ColumnPath::from("session_key_hash"),
-            EnabledStatistics::Page,
-        )
-        .set_column_statistics_enabled(ColumnPath::from("minute_start_ms"), EnabledStatistics::Page)
-        .build();
+    let props = contrib_writer_properties();
     let mut writer = ArrowWriter::try_new(&mut file, Arc::clone(&schema), Some(props))
         .map_err(io::Error::other)?;
     writer.write(&first_batch).map_err(io::Error::other)?;
@@ -1088,7 +1112,7 @@ pub(crate) fn seal_contrib_part_with_hasher(
         writer.write(&batch?).map_err(io::Error::other)?;
     }
     writer.close().map_err(io::Error::other)?;
-    file.sync_all()?;
+    crate::sync_all(&file)?;
     drop(file);
 
     let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&part_temp)?)
@@ -1121,7 +1145,7 @@ pub(crate) fn seal_contrib_part_with_hasher(
 
     finalize_temp_file(&part_temp, &part_path, size_bytes, &sha256)?;
     finalize_temp_file(&cidx_temp, &cidx_path, index_size_bytes, &index_sha256)?;
-    directory.sync_all()?;
+    crate::sync_all(&directory)?;
 
     let dict_refs = compute_contrib_dict_refs(rows);
 
@@ -1206,7 +1230,7 @@ fn write_cidx_temp(
         }
         writer.flush()?;
     }
-    file.sync_all()
+    crate::sync_all(&file)
 }
 
 struct CidxHeader {
