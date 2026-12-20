@@ -101,7 +101,60 @@ function interfaceMetrics(seed = 0) {
   };
 }
 
-function defaultDesired() {
+function defaultDesired(pro = false) {
+  if (pro) {
+    return {
+      enabled: true,
+      passive_enabled: true,
+      active_enabled: true,
+      deep_enabled: true,
+      retransmission_enabled: true,
+      congestion_enabled: true,
+      upload_bps: 50_000_000,
+      download_bps: 500_000_000,
+      targets: [
+        {
+          id: "cloudflare-dns",
+          label: "Cloudflare DNS",
+          host: "1.1.1.1",
+          family: "ipv4",
+          method: "icmp",
+          port: 0,
+          path: "wan",
+          interval_seconds: 5,
+          timeout_ms: 2000,
+          enabled: true,
+          confirmed: true,
+        },
+        {
+          id: "google-dns",
+          label: "Google DNS",
+          host: "8.8.8.8",
+          family: "ipv4",
+          method: "dns",
+          port: 53,
+          path: "wan",
+          interval_seconds: 30,
+          timeout_ms: 2000,
+          enabled: true,
+          confirmed: true,
+        },
+        {
+          id: "public-https",
+          label: "Public HTTPS",
+          host: "example.com",
+          family: "ipv4",
+          method: "https",
+          port: 443,
+          path: "",
+          interval_seconds: 30,
+          timeout_ms: 2000,
+          enabled: true,
+          confirmed: true,
+        },
+      ],
+    };
+  }
   return {
     enabled: true,
     passive_enabled: true,
@@ -115,11 +168,11 @@ function defaultDesired() {
   };
 }
 
-export function createQualityState() {
-  const desired = defaultDesired();
+export function createQualityState({ pro = false } = {}) {
+  const desired = defaultDesired(pro);
   return {
     config_epoch: "00000000-0000-4000-8000-000000000001",
-    revision: 0,
+    revision: pro ? 1 : 0,
     desired,
     effective: clone(desired),
   };

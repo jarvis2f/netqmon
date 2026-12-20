@@ -223,8 +223,8 @@
       "deep_enabled": "Breaks down observed quality by client and application to help identify which traffic is affected.",
       "retransmission_enabled": "Estimates how much TCP data was sent again. A higher rate can indicate a connection problem, but does not directly measure packet loss.",
       "congestion_enabled": "Looks for congestion using link load and changes in probe latency. Enable active checks and confirm at least one target first.",
-      "upload_bps": "Enter the upload speed in bits per second to calculate utilization. For 20 Mbps, enter 20000000. This does not limit speed.",
-      "download_bps": "Enter the download speed in bits per second to calculate utilization. For 100 Mbps, enter 100000000. This does not limit speed.",
+      "upload_bps": "Choose a unit and enter the upload speed to calculate utilization, such as 20 Mbps. This does not limit speed.",
+      "download_bps": "Choose a unit and enter the download speed to calculate utilization, such as 100 Mbps. This does not limit speed.",
       "targetEnabled": "Include this target in active checks. Disable it to pause checks without deleting the target.",
       "label": "Choose a name you will recognize in charts and filters, such as Office DNS.",
       "host": "Enter a hostname or IP address, without a URL scheme, port or path. Use only destinations you are authorized to check.",
@@ -234,7 +234,12 @@
       "port": "Use the service port on the target, from 1 to 65535. ICMP does not use a port.",
       "interval_seconds": "Seconds between checks, up to 86400. The minimum is 2 for ICMP and 10 for other methods. Shorter intervals use more traffic.",
       "timeout_ms": "Wait 200 to 10000 milliseconds for a response. A short timeout can count slow responses as timeouts.",
-      "confirm": "Confirm that you have permission to probe this destination. Editing the target clears this confirmation."
+      "confirm": "Confirm that you have permission to probe this destination. Editing the target clears this confirmation.",
+      "wal": "Disk space currently used by the quality SQLite write-ahead log. It may grow temporarily during heavy writes and shrinks after background checkpoints.",
+      "historyDays": "Number of days covered from the oldest retained quality record to now, bounded by storage limits and retention policy.",
+      "sampling": "Current passive observation sampling level on the agent. 0 means full observation; higher levels sample more conservatively under load or storage pressure.",
+      "pendingAttribution": "Quality observations waiting to be linked to a specific client or application. Records are backfilled once flow classification or client identification finishes.",
+      "diagnosisDelay": "Processing lag in seconds between the latest observation window and congestion diagnosis rules. 0 means diagnosis is up to date."
     },
     "desired": "Desired",
     "effective": "Effective",
@@ -246,8 +251,8 @@
     "congestion_enabled": "Congestion monitoring",
     "on": "On",
     "off": "Off",
-    "upload_bps": "Upload capacity (bps)",
-    "download_bps": "Download capacity (bps)",
+    "upload_bps": "Upload capacity",
+    "download_bps": "Download capacity",
     "consent": "Active checks send regular traffic from the gateway. Only confirm destinations you have permission to probe. Presets require confirmation too.",
     "remove": "Remove",
     "label": "Name",
@@ -284,7 +289,31 @@
     "locked": "Pro is required for this view. Basic client summaries and interface health remain available.",
     "disabled": "Enable the corresponding monitor in settings and wait for gateway confirmation.",
     "basic": "Basic summaries are available. Detailed client trends require Pro.",
-    "clientScope": "Client quality across all traffic scopes over the last 24 hours."
+    "clientScope": "Client quality across all traffic scopes over the last 24 hours.",
+    "defaultRoute": "Default route",
+    "paused": "Paused",
+    "unattributed": "Unattributed",
+    "other": "Other",
+    "rowsCount": "{count} items",
+    "targetSchedule": "Every {interval}s · timeout {timeout} ms",
+    "latencyDistribution": "Latency percentiles",
+    "probePhases": "Probe phase breakdown",
+    "bandwidthUnit": "{field} unit",
+    "statusLabels": {
+      "healthy": "Healthy",
+      "partial": "Partial",
+      "degraded": "Degraded",
+      "stale": "Stale",
+      "no_data": "No data",
+      "disabled": "Disabled",
+      "unavailable": "Unavailable"
+    },
+    "eventStates": {
+      "active": "Active",
+      "resolved": "Resolved",
+      "ended": "Ended",
+      "uncertain": "Uncertain"
+    }
   },
   "navigation": {
     "quality": "Network Quality",

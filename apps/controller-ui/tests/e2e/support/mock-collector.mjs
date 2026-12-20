@@ -2145,7 +2145,9 @@ export function createMockCollectorServer(options = {}) {
     ? options.scenario
     : "live";
   const demo = Boolean(options.demo);
+  const pro = Boolean(options.pro);
   const demoState = demo ? createDemoState(gatewayId) : null;
+  const nowSec = Math.floor(Date.now() / 1000);
   const state = {
     scenario: initialScenario,
     demo,
@@ -2157,7 +2159,19 @@ export function createMockCollectorServer(options = {}) {
     retention: demoState ? demoState.retention : null,
     iconCache: demoState ? demoState.iconCache : null,
     reporting: demoState ? demoState.reporting : null,
-    quality: createQualityState(),
+    quality: createQualityState({ pro }),
+    license: pro
+      ? {
+          installation_id: "00000000-0000-0000-0000-000000000001",
+          activated: true,
+          edition: "pro",
+          license_status: "active",
+          rule_version: "2026.09.08-pro",
+          lease_valid_until: nowSec + 86400 * 30,
+          last_success_at: nowSec,
+          last_error: null,
+        }
+      : undefined,
   };
   return http.createServer((request, response) => {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");

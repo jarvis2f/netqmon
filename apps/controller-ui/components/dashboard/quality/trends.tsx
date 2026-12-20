@@ -1,5 +1,15 @@
 import { useState } from "react";
 import { useTranslations } from "use-intl";
+import {
+  Activity,
+  AlertTriangle,
+  BarChart3,
+  CheckCircle2,
+  Gauge,
+  Layers,
+  Radar,
+  Timer,
+} from "lucide-react";
 import { MetricCard } from "@/components/data/metric-card";
 import { Card } from "@/components/ui/card";
 import { formatBytes, formatTimestamp } from "@/lib/formatters";
@@ -10,6 +20,15 @@ import {
   type Point,
   type QualityData,
 } from "@/lib/quality";
+
+const METRIC_ICONS = {
+  latency_ms: Timer,
+  jitter_ms: Activity,
+  loss_pct: AlertTriangle,
+  availability_pct: CheckCircle2,
+  coverage_pct: Radar,
+  attempts: BarChart3,
+} as const;
 
 export function reading(
   key: keyof Point | "qlen",
@@ -22,9 +41,38 @@ export function reading(
     (key.endsWith("_pct") ? "%" : key.endsWith("_ms") ? " ms" : "")
   );
 }
+const PERCENTILE_BAR_TONE = {
+  latency_p50_ms: "bg-success/80",
+  latency_p95_ms: "bg-warning/85",
+  latency_p99_ms: "bg-danger/80",
+} as const;
+
+const PHASE_SEGMENTS = [
+  { key: "dns", bar: "bg-sky-500/85", dot: "bg-sky-500" },
+  { key: "connect", bar: "bg-indigo-500/85", dot: "bg-indigo-500" },
+  { key: "tls", bar: "bg-violet-500/85", dot: "bg-violet-500" },
+  { key: "ttfb", bar: "bg-emerald-500/85", dot: "bg-emerald-500" },
+] as const;
+
 export function SummaryCards({ overview }: Pick<QualityData, "overview">) {
   const t = useTranslations("quality");
   if (!overview) return null;
+  const activePercentiles = percentiles.filter((key) => overview[key] != null);
+  const activePhases = phases.filter((key) => overview.phase_ms?.[key] != null);
+  const maxPercentile = Math.max(
+    1,
+    ...activePercentiles.map((key) => overview[key] ?? 0),
+  );
+  const segmentSum = PHASE_SEGMENTS.reduce(
+    (sum, seg) => sum + Math.max(0, overview.phase_ms?.[seg.key] ?? 0),
+    0,
+  );
+  const phaseDenominator = Math.max(
+    segmentSum,
+    overview.phase_ms?.total ?? 0,
+    0.01,
+  );
+  const hasBoth = activePercentiles.length > 0 && activePhases.length > 0;
   return (
     <>
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 2xl:grid-cols-6">
@@ -32,6 +80,7 @@ export function SummaryCards({ overview }: Pick<QualityData, "overview">) {
           <MetricCard
             key={key}
             label={t(key)}
+            icon={METRIC_ICONS[key]}
             value={reading(key, overview[key])}
             subtext={
               key === "attempts"
@@ -44,30 +93,118 @@ export function SummaryCards({ overview }: Pick<QualityData, "overview">) {
           />
         ))}
       </div>
-      {(percentiles.some((key) => overview[key] != null) ||
-        phases.some((key) => overview.phase_ms?.[key] != null)) && (
-        <dl className="flex flex-wrap gap-x-6 gap-y-2 rounded-lg border border-border px-4 py-3 text-xs">
-          {percentiles.map(
-            (key) =>
-              overview[key] != null && (
-                <div key={key}>
-                  <dt className="text-foreground-muted">{t(key)}</dt>
-                  <dd className="font-mono">{reading(key, overview[key])}</dd>
+      {(activePercentiles.length > 0 || activePhases.length > 0) && (
+        <Card size="sm" className="overflow-hidden p-0">
+          <div
+            className={
+              hasBoth
+                ? "grid grid-cols-1 divide-y divide-border lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] lg:divide-x lg:divide-y-0"
+                : "grid grid-cols-1"
+            }
+          >
+            {activePercentiles.length > 0 && (
+              <div className="space-y-3 p-4">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-foreground-secondary">
+                  <Timer
+                    className="size-3.5 text-foreground-muted"
+                    aria-hidden="true"
+                  />
+                  <span>{t("latencyDistribution")}</span>
                 </div>
-              ),
-          )}
-          {phases.map(
-            (key) =>
-              overview.phase_ms?.[key] != null && (
-                <div key={key}>
-                  <dt className="text-foreground-muted">{t(`phase_${key}`)}</dt>
-                  <dd className="font-mono">
-                    {reading("latency_ms", overview.phase_ms[key])}
-                  </dd>
+                <dl className="grid grid-cols-3 gap-2.5">
+                  {activePercentiles.map((key) => {
+                    const value = overview[key] ?? 0;
+                    const pct = Math.max(
+                      6,
+                      Math.min(100, (value / maxPercentile) * 100),
+                    );
+                    return (
+                      <div
+                        key={key}
+                        className="rounded-md border border-border/70 bg-surface-subtle/50 px-3 py-2"
+                      >
+                        <dt className="text-[11px] text-foreground-muted">
+                          {t(key)}
+                        </dt>
+                        <dd className="mt-1 font-mono text-sm font-semibold tabular-nums text-foreground">
+                          {reading(key, value)}
+                        </dd>
+                        <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-border/60">
+                          <div
+                            className={`h-full rounded-full ${PERCENTILE_BAR_TONE[key]}`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </dl>
+              </div>
+            )}
+            {activePhases.length > 0 && (
+              <div className="space-y-3 p-4">
+                <div className="flex items-center justify-between gap-2 text-xs font-medium text-foreground-secondary">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Layers
+                      className="size-3.5 text-foreground-muted"
+                      aria-hidden="true"
+                    />
+                    <span>{t("probePhases")}</span>
+                  </span>
+                  {overview.phase_ms?.total != null && (
+                    <span className="font-mono text-[11px] tabular-nums text-foreground-muted">
+                      {reading("latency_ms", overview.phase_ms.total)}
+                    </span>
+                  )}
                 </div>
-              ),
-          )}
-        </dl>
+                {segmentSum > 0 && (
+                  <div
+                    className="flex h-2 w-full overflow-hidden rounded-full bg-surface-subtle"
+                    aria-hidden="true"
+                  >
+                    {PHASE_SEGMENTS.map((seg) => {
+                      const val = overview.phase_ms?.[seg.key];
+                      if (val == null || val <= 0) return null;
+                      return (
+                        <div
+                          key={seg.key}
+                          className={`h-full ${seg.bar} first:rounded-l-full last:rounded-r-full`}
+                          style={{
+                            width: `${(val / phaseDenominator) * 100}%`,
+                          }}
+                        />
+                      );
+                    })}
+                  </div>
+                )}
+                <dl className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 xl:grid-cols-5">
+                  {activePhases.map((key) => {
+                    const seg = PHASE_SEGMENTS.find((s) => s.key === key);
+                    return (
+                      <div
+                        key={key}
+                        className="rounded-md border border-border/70 bg-surface-subtle/50 px-2.5 py-2"
+                      >
+                        <dt className="flex items-center gap-1.5 text-[11px] text-foreground-muted">
+                          {seg && (
+                            <span
+                              className={`size-1.5 shrink-0 rounded-full ${seg.dot}`}
+                              aria-hidden="true"
+                            />
+                          )}
+                          <span className="truncate">{t(`phase_${key}`)}</span>
+                        </dt>
+                        <dd className="mt-1 font-mono text-xs font-semibold tabular-nums text-foreground">
+                          {reading("latency_ms", overview.phase_ms?.[key])}
+                        </dd>
+                      </div>
+                    );
+                  })}
+                </dl>
+              </div>
+            )}
+          </div>
+        </Card>
       )}
     </>
   );
@@ -110,13 +247,18 @@ export function Trends({
           data.config.effective?.retransmission_enabled,
       )
     : connectivity;
+  const TrendIcon = congested ? Gauge : Activity;
   return (
     <Card className="gap-3 p-4">
-      <div className="flex flex-wrap justify-between gap-2">
-        <h2 className="text-sm font-semibold">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="flex items-center gap-2 text-sm font-semibold">
+          <TrendIcon
+            className="size-4 shrink-0 text-foreground-muted"
+            aria-hidden="true"
+          />
           {t(congested ? "congestion" : "trend")}
         </h2>
-        <span className="text-xs text-foreground-muted">
+        <span className="font-mono text-xs tabular-nums text-foreground-muted">
           {formatTimestamp(selected?.at_ms, "tooltip")}
         </span>
       </div>

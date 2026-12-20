@@ -223,8 +223,8 @@
       "deep_enabled": "按客户端和应用分别查看网络质量，帮助定位受影响的流量。",
       "retransmission_enabled": "估算 TCP 数据重复发送的比例。数值偏高可能提示连接异常，不能直接当作丢包率。",
       "congestion_enabled": "结合线路负载与探测延迟变化识别拥塞。请先开启主动探测并确认至少一个目标。",
-      "upload_bps": "填写上行带宽，用于计算利用率。例如 20 Mbps 填 20000000。此设置不会限速。",
-      "download_bps": "填写下行带宽，用于计算利用率。例如 100 Mbps 填 100000000。此设置不会限速。",
+      "upload_bps": "选择单位并填写上行带宽，用于计算链路利用率（例如 20 Mbps）。此设置不会限速。",
+      "download_bps": "选择单位并填写下行带宽，用于计算链路利用率（例如 100 Mbps）。此设置不会限速。",
       "targetEnabled": "开启后，此目标将参与主动探测。关闭可暂停探测并保留目标配置。",
       "label": "为图表和筛选器中的目标取一个容易识别的名称，例如“办公网 DNS”。",
       "host": "填写主机名或 IP 地址，无需协议前缀、端口或路径。请仅填写获准探测的地址。",
@@ -234,7 +234,12 @@
       "port": "填写目标服务的端口，范围为 1 至 65535。ICMP 无需端口。",
       "interval_seconds": "两次探测之间的秒数，最长 86400 秒。ICMP 最短 2 秒，其他方式最短 10 秒。间隔越短，流量越多。",
       "timeout_ms": "等待响应的时间，范围为 200 至 10000 毫秒。设置过短可能把较慢的响应记为超时。",
-      "confirm": "请确认你有权探测此地址。修改目标配置后需要重新确认。"
+      "confirm": "请确认你有权探测此地址。修改目标配置后需要重新确认。",
+      "wal": "质量数据库（SQLite）预写日志当前占用的磁盘空间。写入繁忙时可能短暂增长，后台检查点完成后会自动回收。",
+      "historyDays": "当前质量数据库中保留的最早观测记录距今的天数，受存储空间上限与保留策略约束。",
+      "sampling": "Agent 当前的被动采样降级档位。0 表示全量观测，数值越高说明在负载或存储压力下采样越保守。",
+      "pendingAttribution": "尚未关联到具体客户端或应用的质量观测记录数。流分类或设备识别完成后会自动回填归因。",
+      "diagnosisDelay": "拥塞与异常诊断规则相对于最新观测时间窗口的处理滞后秒数，0 表示已实时跟进。"
     },
     "desired": "期望",
     "effective": "生效",
@@ -246,8 +251,8 @@
     "congestion_enabled": "拥塞监测",
     "on": "开启",
     "off": "关闭",
-    "upload_bps": "上行带宽 (bps)",
-    "download_bps": "下行带宽 (bps)",
+    "upload_bps": "上行带宽",
+    "download_bps": "下行带宽",
     "consent": "主动探测会从网关定期发送流量。请仅确认获准探测的目标，预设目标也需确认。",
     "remove": "移除",
     "label": "名称",
@@ -284,7 +289,31 @@
     "locked": "此视图需要 Pro 授权。仍可查看客户端基础摘要和接口健康。",
     "disabled": "请在监测设置中开启对应功能，等待网关确认生效。",
     "basic": "当前显示基础摘要。客户端详细趋势需要 Pro 授权。",
-    "clientScope": "此客户端最近 24 小时在所有流量范围内的网络质量。"
+    "clientScope": "此客户端最近 24 小时在所有流量范围内的网络质量。",
+    "defaultRoute": "默认路由",
+    "paused": "已暂停",
+    "unattributed": "未归属",
+    "other": "其他",
+    "rowsCount": "共 {count} 项",
+    "targetSchedule": "每 {interval} 秒 · 超时 {timeout} ms",
+    "latencyDistribution": "延迟分位",
+    "probePhases": "探测阶段耗时",
+    "bandwidthUnit": "{field}单位",
+    "statusLabels": {
+      "healthy": "正常",
+      "partial": "部分受限",
+      "degraded": "降级",
+      "stale": "数据陈旧",
+      "no_data": "暂无数据",
+      "disabled": "已停用",
+      "unavailable": "不可用"
+    },
+    "eventStates": {
+      "active": "进行中",
+      "resolved": "已恢复",
+      "ended": "已结束",
+      "uncertain": "不确定"
+    }
   },
   "navigation": {
     "quality": "网络质量",

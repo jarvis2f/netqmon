@@ -95,7 +95,138 @@ export type Row = Summary & {
   drops: number | null;
   backlog_bytes: number | null;
   qlen?: number | null;
+  qdiscs?: string[];
 };
+
+const INTERFACE_ENTITY_RE = /^(\d+)-(\d+)-([^-]*)-(\d+)-(\d+)$/;
+
+/**
+ * Merges raw agent interface rows (which split link counters and qdisc counters
+ * and increment generation on restarts, e.g. `13-1--0-0` + `13-1-noqueue-0-4294967295`)
+ * into a single coherent row per interface. Non-composite IDs are kept as-is.
+ */
+export function aggregateInterfaceRows(rows: Row[]): Row[] {
+  const result: Row[] = [];
+  const groups = new Map<
+    string,
+    {
+      base: Row;
+      rxSum: number;
+      rxCount: number;
+      txSum: number;
+      txCount: number;
+      drops: number | null;
+      backlog: number | null;
+      qlen: number | null;
+      latestGen: number;
+      qdiscsByGen: Map<number, Set<string>>;
+    }
+  >();
+
+  for (const row of rows) {
+    const match = INTERFACE_ENTITY_RE.exec(row.id);
+    if (!match) {
+      result.push(row);
+      continue;
+    }
+    const [, ifindex, genStr, qdiscKind] = match;
+    const gen = Number(genStr);
+    const name = row.path || `if-${ifindex}`;
+    const key = row.path ? `path:${row.path}` : `ifindex:${ifindex}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        base: {
+          ...row,
+          id: name,
+          label: name,
+          path: row.path || name,
+        },
+        rxSum: 0,
+        rxCount: 0,
+        txSum: 0,
+        txCount: 0,
+        drops: null,
+        backlog: null,
+        qlen: null,
+        latestGen: gen,
+        qdiscsByGen: new Map(),
+      };
+      groups.set(key, group);
+    }
+    if (gen > group.latestGen) group.latestGen = gen;
+    if (qdiscKind) {
+      let set = group.qdiscsByGen.get(gen);
+      if (!set) {
+        set = new Set();
+        group.qdiscsByGen.set(gen, set);
+      }
+      set.add(qdiscKind);
+    }
+    if (row.rx_bps != null) {
+      group.rxSum += row.rx_bps;
+      group.rxCount += 1;
+    }
+    if (row.tx_bps != null) {
+      group.txSum += row.tx_bps;
+      group.txCount += 1;
+    }
+    if (row.drops != null) {
+      group.drops = (group.drops ?? 0) + row.drops;
+    }
+    if (row.backlog_bytes != null) {
+      group.backlog =
+        group.backlog == null
+          ? row.backlog_bytes
+          : Math.max(group.backlog, row.backlog_bytes);
+    }
+    if (row.qlen != null) {
+      group.qlen =
+        group.qlen == null ? row.qlen : Math.max(group.qlen, row.qlen);
+    }
+  }
+
+  for (const group of groups.values()) {
+    const latestQdiscs = group.qdiscsByGen.get(group.latestGen);
+    const allQdiscs = new Set<string>();
+    if (latestQdiscs && latestQdiscs.size > 0) {
+      for (const q of latestQdiscs) allQdiscs.add(q);
+    } else {
+      for (const set of group.qdiscsByGen.values()) {
+        for (const q of set) allQdiscs.add(q);
+      }
+    }
+    result.push({
+      ...group.base,
+      rx_bps: group.rxCount > 0 ? group.rxSum / group.rxCount : null,
+      tx_bps: group.txCount > 0 ? group.txSum / group.txCount : null,
+      drops: group.drops,
+      backlog_bytes: group.backlog,
+      qlen: group.qlen,
+      qdiscs: Array.from(allQdiscs),
+    });
+  }
+
+  return result;
+}
+
+export function buildTargetMap(config?: Config | null): Map<string, Target> {
+  const map = new Map<string, Target>();
+  for (const target of config?.desired.targets ?? []) {
+    map.set(target.id, target);
+  }
+  for (const target of config?.effective?.targets ?? []) {
+    map.set(target.id, target);
+  }
+  return map;
+}
+
+export function formatTargetEndpoint(target: Target): string {
+  if (target.method === "icmp" || !target.port) return target.host;
+  return target.host.includes(":")
+    ? `[${target.host}]:${target.port}`
+    : `${target.host}:${target.port}`;
+}
 export interface QualityEvent {
   id: string;
   kind: string;

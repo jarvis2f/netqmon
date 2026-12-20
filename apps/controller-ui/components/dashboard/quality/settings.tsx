@@ -1,4 +1,5 @@
-import { CircleHelp, Plus, Trash2 } from "lucide-react";
+import { CircleHelp, Crosshair, Plus, Trash2 } from "lucide-react";
+import { formatBitrate } from "@/lib/formatters";
 import {
   Tooltip,
   TooltipContent,
@@ -18,6 +19,7 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import {
+  formatTargetEndpoint,
   methods,
   switches,
   QualityError,
@@ -99,6 +101,113 @@ function FieldLabel({
     <div className="flex items-center gap-0.5 font-medium">
       {id ? <label htmlFor={id}>{t(field)}</label> : <span>{t(field)}</span>}
       <SettingHelp field={field} />
+    </div>
+  );
+}
+
+const BANDWIDTH_UNITS = {
+  bps: 1,
+  Kbps: 1_000,
+  Mbps: 1_000_000,
+  Gbps: 1_000_000_000,
+} as const;
+type BandwidthUnit = keyof typeof BANDWIDTH_UNITS;
+const BANDWIDTH_UNIT_LIST: BandwidthUnit[] = ["Mbps", "Gbps", "Kbps", "bps"];
+
+function decomposeBandwidth(bps: number | null): {
+  amount: string;
+  unit: BandwidthUnit;
+} {
+  if (bps == null || bps <= 0) {
+    return { amount: bps === 0 ? "0" : "", unit: "Mbps" };
+  }
+  if (bps >= 1_000_000_000 && bps % 100_000_000 === 0) {
+    return { amount: String(bps / 1_000_000_000), unit: "Gbps" };
+  }
+  if (bps >= 1_000_000 && bps % 100_000 === 0) {
+    return { amount: String(bps / 1_000_000), unit: "Mbps" };
+  }
+  if (bps >= 1_000 && bps % 100 === 0) {
+    return { amount: String(bps / 1_000), unit: "Kbps" };
+  }
+  return { amount: String(bps), unit: "bps" };
+}
+
+function CapacityInput({
+  field,
+  value,
+  effective,
+  disabled,
+  onChange,
+}: {
+  field: "upload_bps" | "download_bps";
+  value: number | null;
+  effective: number | null | undefined;
+  disabled: boolean;
+  onChange: (bps: number | null) => void;
+}) {
+  const t = useTranslations("quality");
+  const initial = decomposeBandwidth(value);
+  const [amount, setAmount] = useState(initial.amount);
+  const [unit, setUnit] = useState<BandwidthUnit>(initial.unit);
+
+  const commit = (nextAmount: string, nextUnit: BandwidthUnit) => {
+    const trimmed = nextAmount.trim();
+    if (!trimmed) {
+      onChange(null);
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      onChange(Math.round(parsed * BANDWIDTH_UNITS[nextUnit]));
+    }
+  };
+
+  return (
+    <div className="flex min-w-0 flex-col justify-end gap-1">
+      <FieldLabel field={field} id={field} />
+      <div className="flex items-center gap-1.5">
+        <Input
+          id={field}
+          type="number"
+          min={0}
+          step="any"
+          disabled={disabled}
+          value={amount}
+          onChange={(e) => {
+            const next = e.target.value;
+            setAmount(next);
+            commit(next, unit);
+          }}
+          className="min-w-0 flex-1"
+        />
+        <Select
+          disabled={disabled}
+          value={unit}
+          onValueChange={(next) => {
+            const nextUnit = next as BandwidthUnit;
+            setUnit(nextUnit);
+            commit(amount, nextUnit);
+          }}
+        >
+          <SelectTrigger
+            aria-label={t("bandwidthUnit", { field: t(field) })}
+            className="w-20 shrink-0"
+          >
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {BANDWIDTH_UNIT_LIST.map((u) => (
+              <SelectItem key={u} value={u}>
+                {u}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      <p className="text-[11px] text-foreground-muted">
+        {t("effective")} · {effective ? formatBitrate(effective) : "—"}
+      </p>
     </div>
   );
 }
@@ -328,31 +437,16 @@ export function QualitySettings({
           </section>
           <section className="space-y-2">
             <h3 className="text-sm font-semibold">{t("capacity")}</h3>
-            <div className="grid grid-cols-2 items-end gap-3">
+            <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-2">
               {(["upload_bps", "download_bps"] as const).map((key) => (
-                <div
-                  key={key}
-                  className="flex min-w-0 flex-col justify-end gap-1"
-                >
-                  <FieldLabel field={key} id={key} />
-                  <Input
-                    id={key}
-                    type="number"
-                    min={0}
-                    disabled={readOnly || !status.pro}
-                    value={draft[key] ?? ""}
-                    onChange={(e) =>
-                      setDraft({
-                        ...draft,
-                        [key]: e.target.value ? Number(e.target.value) : null,
-                      })
-                    }
-                  />
-                  <p className="text-[11px] text-foreground-muted">
-                    {t("effective")} ·{" "}
-                    {config.effective?.[key]?.toLocaleString() ?? "—"}
-                  </p>
-                </div>
+                <CapacityInput
+                  key={`${key}-${base.revision}`}
+                  field={key}
+                  value={draft[key]}
+                  effective={config.effective?.[key]}
+                  disabled={readOnly || !status.pro}
+                  onChange={(bps) => setDraft({ ...draft, [key]: bps })}
+                />
               ))}
             </div>
           </section>
@@ -393,18 +487,46 @@ export function QualitySettings({
           <details className="rounded-lg border border-border p-3">
             <summary className="cursor-pointer font-medium">
               {t("effective")} · {t("targets")}
+              {config.effective?.targets?.length
+                ? ` (${config.effective.targets.length})`
+                : ""}
             </summary>
             {config.effective?.targets?.length ? (
-              config.effective.targets.map((target) => (
-                <div
-                  key={target.id}
-                  className="mt-2 break-all text-foreground-secondary"
-                >
-                  {target.label} · {target.host} · {target.method.toUpperCase()}{" "}
-                  {target.port || ""} · {target.family.toUpperCase()} ·{" "}
-                  {target.path || "—"} · {t(target.enabled ? "on" : "off")}
-                </div>
-              ))
+              <div className="mt-2.5 divide-y divide-border rounded-md border border-border bg-surface-subtle/40">
+                {config.effective.targets.map((target) => (
+                  <div
+                    key={target.id}
+                    className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate font-medium text-foreground">
+                        {target.label || target.host}
+                      </div>
+                      <div className="truncate font-mono text-[11px] text-foreground-muted">
+                        {formatTargetEndpoint(target)} ·{" "}
+                        {target.path || t("defaultRoute")}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <span className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] text-foreground-secondary">
+                        {target.method.toUpperCase()}
+                      </span>
+                      <span className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] text-foreground-muted">
+                        {target.family.toUpperCase()}
+                      </span>
+                      <span
+                        className={
+                          target.enabled
+                            ? "rounded bg-success-soft px-1.5 py-0.5 text-[10px] text-success"
+                            : "rounded bg-surface-subtle px-1.5 py-0.5 text-[10px] text-foreground-muted"
+                        }
+                      >
+                        {t(target.enabled ? "on" : "off")}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
             ) : (
               <p className="mt-2 text-foreground-muted">—</p>
             )}
@@ -425,6 +547,7 @@ export function QualitySettings({
                     checked={target.enabled}
                     onCheckedChange={(enabled) => update(i, { enabled })}
                   />
+                  <Crosshair className="size-3.5 shrink-0 text-foreground-muted" />
                   <span className="truncate font-medium">
                     {target.label || t("targetNumber", { number: i + 1 })}
                   </span>
