@@ -12,7 +12,6 @@ struct Contribution {
     method: String,
     family: String,
     path: String,
-    revision: String,
     deep: bool,
     stats: Stats,
 }
@@ -90,12 +89,11 @@ impl Window<'_> {
             d.method,
             d.family,
             d.path,
-            d.revision
         ];
         let mut read = db.prepare_cached(
             "SELECT stats FROM quality_bucket
              WHERE gateway_id=? AND dimension=? AND deep=? AND width_ms=? AND at_ms=?
-             AND id=? AND method=? AND family=? AND path=? AND config_revision=?",
+             AND id=? AND method=? AND family=? AND path=?",
         )?;
         let current = read.query_row(key, |r| r.get::<_, String>(0)).optional()?;
         if current.is_none() && subtract {
@@ -111,12 +109,12 @@ impl Window<'_> {
             db.prepare_cached(
                 "DELETE FROM quality_bucket
                  WHERE gateway_id=? AND dimension=? AND deep=? AND width_ms=? AND at_ms=?
-                 AND id=? AND method=? AND family=? AND path=? AND config_revision=?",
+                 AND id=? AND method=? AND family=? AND path=?",
             )?
             .execute(key)?;
         } else {
             let mut upsert = db.prepare_cached(
-                "INSERT INTO quality_bucket VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                "INSERT INTO quality_bucket VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT DO UPDATE SET stats=excluded.stats,
                  latest_observed_at=max(latest_observed_at,excluded.latest_observed_at),
                  ingested_at=excluded.ingested_at",
@@ -131,7 +129,6 @@ impl Window<'_> {
                 d.method,
                 d.family,
                 d.path,
-                d.revision,
                 encode(&stats)?,
                 self.observed,
                 self.now
@@ -210,7 +207,6 @@ pub(super) fn record(
         method: method.into(),
         family: obs.family.clone(),
         path: obs.path.clone(),
-        revision: obs.config_revision.to_string(),
         deep,
         stats: Stats::from_observation(obs)?,
     };
@@ -264,7 +260,7 @@ impl QualityStore {
         gateway: &str,
         stream: &str,
         flow: &str,
-        revision: u64,
+        evidence_order: u64,
         client_id: Option<&str>,
         application_id: Option<&str>,
         now_ms: u64,
@@ -281,16 +277,16 @@ impl QualityStore {
             return Err(Error::InvalidQuery);
         }
         let tx = self.db.transaction()?;
-        let rev = revision.to_be_bytes();
+        let order_bytes = evidence_order.to_be_bytes();
         let mut count = 0;
         {
             let mut stmt=tx.prepare("SELECT rowid,observed_at,client_id,application_id,contribution FROM quality_attribution_pending
- WHERE gateway_id=? AND stream_id=? AND quality_flow_id=? AND revision<? AND observed_at>? ORDER BY rowid")?;
+ WHERE gateway_id=? AND stream_id=? AND quality_flow_id=? AND evidence_order<? AND observed_at>? ORDER BY rowid")?;
             let mut rows = stmt.query(params![
                 gateway,
                 stream,
                 flow,
-                rev,
+                order_bytes,
                 now_ms.saturating_sub(6 * HOUR)
             ])?;
             while let Some(row) = rows.next()? {
@@ -309,8 +305,8 @@ impl QualityStore {
                 window.project(&tx, "client", &client, Some(&old_client))?;
                 window.project(&tx, "application", &app, Some(&old_app))?;
                 tx.execute(
-                    "UPDATE quality_attribution_pending SET revision=?,client_id=?,application_id=? WHERE rowid=?",
-                    params![rev,client,app,row.get::<_,i64>(0)?],
+                    "UPDATE quality_attribution_pending SET evidence_order=?,client_id=?,application_id=? WHERE rowid=?",
+                    params![order_bytes,client,app,row.get::<_,i64>(0)?],
                 )?;
                 count += 1;
                 if count % 16 == 0 {

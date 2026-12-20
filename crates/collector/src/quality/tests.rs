@@ -1,6 +1,6 @@
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, IF_MATCH};
+use axum::http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE};
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -139,15 +139,11 @@ fn deep_settings() -> QualitySettings {
 }
 
 fn config_ack(
-    epoch: &str,
-    revision: u64,
     desired: &QualitySettings,
     status: &str,
     effective: &QualitySettings,
 ) -> QualityConfigAck {
     QualityConfigAck {
-        config_epoch: epoch.to_owned(),
-        revision,
         hash: protocol::settings_hash(desired),
         status: status.to_owned(),
         reasons: Vec::new(),
@@ -195,33 +191,26 @@ async fn send_quality_sync(
     decode_sync(response).await
 }
 
-async fn put_config(internal: &Router, settings: &QualitySettings, revision: u64) {
+async fn put_config(internal: &Router, settings: &QualitySettings) {
     let response = internal
         .clone()
-        .oneshot(put_config_request(
-            json!(settings),
-            Some(SESSION_TOKEN),
-            Some((IF_MATCH.as_str(), revision.to_string())),
-        ))
+        .oneshot(put_config_request(json!(settings), Some(SESSION_TOKEN)))
         .await
         .unwrap();
     let (status, body) = parse_json(response).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
-async fn current_config(internal: &Router) -> (String, u64, QualitySettings) {
+async fn current_config(internal: &Router) -> QualitySettings {
     let (status, body) = get_internal(internal, "/internal/quality/config").await;
     assert_eq!(status, StatusCode::OK);
     let data = &body["data"];
-    let epoch = data["config_epoch"].as_str().unwrap().to_owned();
-    let revision = data["revision"].as_u64().unwrap();
     let desired: QualitySettings = serde_json::from_value(data["desired"].clone()).unwrap();
-    (epoch, revision, desired)
+    desired
 }
 
 fn tcp_observation(
     observed_at_ms: u64,
-    revision: u64,
     grant_id: &str,
     client_id: &str,
     deep: bool,
@@ -235,7 +224,6 @@ fn tcp_observation(
         family: "ipv4".to_owned(),
         client_id: client_id.to_owned(),
         quality_flow_id: String::new(),
-        config_revision: revision,
         grant_id: grant_id.to_owned(),
         metrics,
         detail: Some(Detail::Tcp(TcpQualityWindow {
@@ -522,20 +510,13 @@ async fn get_internal(internal: &Router, uri: &str) -> (StatusCode, Value) {
     parse_json(response).await
 }
 
-fn put_config_request(
-    body: Value,
-    token: Option<&str>,
-    precondition: Option<(&'static str, String)>,
-) -> Request<Body> {
+fn put_config_request(body: Value, token: Option<&str>) -> Request<Body> {
     let mut builder = Request::builder()
         .method("PUT")
         .uri("/internal/quality/config")
         .header(CONTENT_TYPE, "application/json");
     if let Some(token) = token {
         builder = builder.header(AUTHORIZATION, bearer(token));
-    }
-    if let Some((name, value)) = precondition {
-        builder = builder.header(name, value);
     }
     builder.body(Body::from(body.to_string())).unwrap()
 }
@@ -570,7 +551,6 @@ fn active_observation(observed_at_ms: u64) -> QualityObservation {
         family: "ipv4".to_owned(),
         client_id: "client-1".to_owned(),
         quality_flow_id: "flow-1".to_owned(),
-        config_revision: 0,
         grant_id: String::new(),
         metrics: Some(valid_metrics()),
         detail: Some(Detail::Active(ActiveProbeWindow {
@@ -677,17 +657,13 @@ async fn sync_stream(
 ) -> QualityConfigSyncResponse {
     let (status, initial) = get_internal(internal, "/internal/quality/config").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(initial["data"]["revision"], 0);
-    let epoch = initial["data"]["config_epoch"].as_str().unwrap().to_owned();
-    assert!(protocol::valid_id(&epoch));
+    assert_eq!(initial["data"]["desired"], json!(protocol::defaults()));
     let request = QualityConfigSyncRequest {
         gateway_id: enrollment.gateway_id.clone(),
         stream_id: stream_id.to_owned(),
         quality_protocol_version: protocol::VERSION,
         capabilities: vec!["icmp".to_owned()],
         ack: Some(QualityConfigAck {
-            config_epoch: epoch,
-            revision: 0,
             hash: protocol::settings_hash(&protocol::defaults()),
             status: "applied".to_owned(),
             reasons: Vec::new(),
@@ -819,11 +795,7 @@ async fn agent_identity_and_internal_session_scope_enforce_route_boundaries() {
 
     let response = internal
         .clone()
-        .oneshot(put_config_request(
-            json!(protocol::defaults()),
-            None,
-            Some((IF_MATCH.as_str(), "0".to_owned())),
-        ))
+        .oneshot(put_config_request(json!(protocol::defaults()), None))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
@@ -832,7 +804,6 @@ async fn agent_identity_and_internal_session_scope_enforce_route_boundaries() {
         .oneshot(put_config_request(
             json!(protocol::defaults()),
             Some(SESSION_TOKEN),
-            Some((IF_MATCH.as_str(), "0".to_owned())),
         ))
         .await
         .unwrap();
@@ -845,13 +816,10 @@ async fn config_sync_authenticates_gateway_and_fails_closed_without_signed_entit
     let (status, initial) = get_internal(&internal, "/internal/quality/config").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(initial["schema_version"], 1);
-    assert_eq!(initial["data"]["revision"], 0);
     assert_eq!(initial["data"]["desired"], json!(protocol::defaults()));
     assert!(initial["data"]["effective"].is_null());
     assert_eq!(initial["data"]["ack_status"], "pending");
     assert_eq!(initial["data"]["reasons"], json!([]));
-    let epoch = initial["data"]["config_epoch"].as_str().unwrap().to_owned();
-    assert!(protocol::valid_id(&epoch));
 
     let mut request = QualityConfigSyncRequest {
         gateway_id: enrollment.gateway_id.clone(),
@@ -863,8 +831,6 @@ async fn config_sync_authenticates_gateway_and_fails_closed_without_signed_entit
             "congestion".to_owned(),
         ],
         ack: Some(QualityConfigAck {
-            config_epoch: epoch.clone(),
-            revision: 0,
             hash: protocol::settings_hash(&protocol::defaults()),
             status: "applied".to_owned(),
             reasons: Vec::new(),
@@ -1037,8 +1003,6 @@ async fn config_sync_authenticates_gateway_and_fails_closed_without_signed_entit
         "unsigned capability claims must not mint a grant"
     );
     let snapshot = synced.snapshot.unwrap();
-    assert_eq!(snapshot.config_epoch, epoch);
-    assert_eq!(snapshot.revision, 0);
     assert_eq!(
         snapshot.hash,
         protocol::settings_hash(&protocol::defaults())
@@ -1047,7 +1011,6 @@ async fn config_sync_authenticates_gateway_and_fails_closed_without_signed_entit
 
     let (status, applied) = get_internal(&internal, "/internal/quality/config").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(applied["data"]["revision"], 0);
     assert_eq!(applied["data"]["ack_status"], "applied");
     assert_eq!(applied["data"]["effective"], json!(protocol::defaults()));
     assert_eq!(applied["data"]["reasons"], json!([]));
@@ -1055,23 +1018,16 @@ async fn config_sync_authenticates_gateway_and_fails_closed_without_signed_entit
     let settings = active_settings(1_000, 2_000);
     let response = internal
         .clone()
-        .oneshot(put_config_request(
-            json!(settings),
-            Some(SESSION_TOKEN),
-            Some((IF_MATCH.as_str(), "0".to_owned())),
-        ))
+        .oneshot(put_config_request(json!(settings), Some(SESSION_TOKEN)))
         .await
         .unwrap();
     let (status, updated) = parse_json(response).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(updated["data"]["revision"], 1);
     assert_eq!(updated["data"]["desired"], json!(settings));
     assert_eq!(updated["data"]["ack_status"], "pending");
     assert_eq!(updated["data"]["effective"], json!(protocol::defaults()));
 
     request.ack = Some(QualityConfigAck {
-        config_epoch: epoch.clone(),
-        revision: 1,
         hash: protocol::settings_hash(&settings),
         status: "applied".to_owned(),
         reasons: Vec::new(),
@@ -1089,14 +1045,11 @@ async fn config_sync_authenticates_gateway_and_fails_closed_without_signed_entit
     let synced = decode_sync(response).await;
     assert!(synced.grant.is_none());
     let snapshot = synced.snapshot.unwrap();
-    assert_eq!(snapshot.config_epoch, epoch);
-    assert_eq!(snapshot.revision, 1);
     assert_eq!(snapshot.hash, protocol::settings_hash(&settings));
     assert_eq!(snapshot.desired, Some(settings.clone()));
 
     let (status, applied) = get_internal(&internal, "/internal/quality/config").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(applied["data"]["revision"], 1);
     assert_eq!(applied["data"]["ack_status"], "applied");
     assert_eq!(applied["data"]["effective"], json!(settings));
 
@@ -1123,7 +1076,6 @@ async fn config_put_enforces_cas_and_rejects_invalid_or_forbidden_settings() {
     let (_state, _public, _enrollment, internal) = enrolled_with_session().await;
     let (status, initial) = get_internal(&internal, "/internal/quality/config").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(initial["data"]["revision"], 0);
     assert_eq!(initial["data"]["desired"], json!(protocol::defaults()));
     assert!(initial["data"]["effective"].is_null());
 
@@ -1132,75 +1084,49 @@ async fn config_put_enforces_cas_and_rejects_invalid_or_forbidden_settings() {
         .oneshot(put_config_request(
             json!(protocol::defaults()),
             Some(SESSION_TOKEN),
-            None,
-        ))
-        .await
-        .unwrap();
-    assert_failure(
-        response,
-        StatusCode::PRECONDITION_REQUIRED,
-        "expected_revision_required",
-    )
-    .await;
-
-    let response = internal
-        .clone()
-        .oneshot(put_config_request(
-            json!(protocol::defaults()),
-            Some(SESSION_TOKEN),
-            Some((IF_MATCH.as_str(), "0".to_owned())),
         ))
         .await
         .unwrap();
     let (status, same) = parse_json(response).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(same["data"]["revision"], 0);
     assert_eq!(same["data"]["desired"], json!(protocol::defaults()));
 
     let settings = active_settings(1_000, 2_000);
     let response = internal
         .clone()
-        .oneshot(put_config_request(
-            json!(settings),
-            Some(SESSION_TOKEN),
-            Some((IF_MATCH.as_str(), "0".to_owned())),
-        ))
+        .oneshot(put_config_request(json!(settings), Some(SESSION_TOKEN)))
         .await
         .unwrap();
     let (status, updated) = parse_json(response).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(updated["data"]["revision"], 1);
     assert_eq!(updated["data"]["desired"], json!(settings));
     assert_eq!(updated["data"]["ack_status"], "pending");
 
     let response = internal
         .clone()
-        .oneshot(put_config_request(
-            json!(settings),
-            Some(SESSION_TOKEN),
-            Some(("x-expected-quality-revision", "1".to_owned())),
-        ))
+        .oneshot(put_config_request(json!(settings), Some(SESSION_TOKEN)))
         .await
         .unwrap();
     let (status, same) = parse_json(response).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(same["data"]["revision"], 1);
     assert_eq!(same["data"]["desired"], json!(settings));
 
     let stale = active_settings(3_000, 4_000);
     let response = internal
         .clone()
         .oneshot(put_config_request(
-            json!(stale),
+            {
+                let mut value = json!(stale);
+                value["previous"] = json!(protocol::defaults());
+                value
+            },
             Some(SESSION_TOKEN),
-            Some((IF_MATCH.as_str(), "0".to_owned())),
         ))
         .await
         .unwrap();
-    assert_failure(response, StatusCode::CONFLICT, "revision_conflict").await;
+    assert_failure(response, StatusCode::CONFLICT, "settings_changed").await;
     let (status, unchanged) = get_internal(&internal, "/internal/quality/config").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(unchanged["data"]["revision"], 1);
     assert_eq!(unchanged["data"]["desired"], json!(settings));
 
     let response = internal
@@ -1210,7 +1136,6 @@ async fn config_put_enforces_cas_and_rejects_invalid_or_forbidden_settings() {
                 .method("PUT")
                 .uri("/internal/quality/config")
                 .header(AUTHORIZATION, bearer(SESSION_TOKEN))
-                .header(IF_MATCH, "1")
                 .body(Body::from("{not json"))
                 .unwrap(),
         )
@@ -1223,7 +1148,6 @@ async fn config_put_enforces_cas_and_rejects_invalid_or_forbidden_settings() {
         .oneshot(put_config_request(
             json!({"enabled": true, "unknown_field": true}),
             Some(SESSION_TOKEN),
-            Some((IF_MATCH.as_str(), "1".to_owned())),
         ))
         .await
         .unwrap();
@@ -1237,7 +1161,6 @@ async fn config_put_enforces_cas_and_rejects_invalid_or_forbidden_settings() {
         .oneshot(put_config_request(
             json!(invalid_target),
             Some(SESSION_TOKEN),
-            Some((IF_MATCH.as_str(), "1".to_owned())),
         ))
         .await
         .unwrap();
@@ -1252,7 +1175,6 @@ async fn config_put_enforces_cas_and_rejects_invalid_or_forbidden_settings() {
         .oneshot(put_config_request(
             json!(too_many_targets),
             Some(SESSION_TOKEN),
-            Some((IF_MATCH.as_str(), "1".to_owned())),
         ))
         .await
         .unwrap();
@@ -1274,11 +1196,7 @@ async fn config_put_enforces_cas_and_rejects_invalid_or_forbidden_settings() {
     ] {
         let response = internal
             .clone()
-            .oneshot(put_config_request(
-                json!(forbidden),
-                Some(SESSION_TOKEN),
-                Some((IF_MATCH.as_str(), "1".to_owned())),
-            ))
+            .oneshot(put_config_request(json!(forbidden), Some(SESSION_TOKEN)))
             .await
             .unwrap();
         assert_failure(response, StatusCode::FORBIDDEN, "quality_pro_required").await;
@@ -1286,7 +1204,6 @@ async fn config_put_enforces_cas_and_rejects_invalid_or_forbidden_settings() {
 
     let (status, unchanged) = get_internal(&internal, "/internal/quality/config").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(unchanged["data"]["revision"], 1);
     assert_eq!(unchanged["data"]["desired"], json!(settings));
 
     let normalized = json!({
@@ -1311,16 +1228,11 @@ async fn config_put_enforces_cas_and_rejects_invalid_or_forbidden_settings() {
     });
     let response = internal
         .clone()
-        .oneshot(put_config_request(
-            normalized,
-            Some(SESSION_TOKEN),
-            Some((IF_MATCH.as_str(), "1".to_owned())),
-        ))
+        .oneshot(put_config_request(normalized, Some(SESSION_TOKEN)))
         .await
         .unwrap();
     let (status, updated) = parse_json(response).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(updated["data"]["revision"], 2);
     assert_eq!(updated["data"]["desired"]["upload_bps"], 0);
     assert_eq!(updated["data"]["desired"]["download_bps"], 0);
     assert_eq!(updated["data"]["desired"]["targets"][0]["path"], "");
@@ -1335,7 +1247,6 @@ async fn config_reports_unenrolled_gateway_and_rejects_mutations() {
 
     let (status, config) = get_internal(&internal, "/internal/quality/config").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(config["data"]["revision"], 0);
     assert_eq!(config["data"]["desired"], json!(protocol::defaults()));
     assert!(config["data"]["effective"].is_null());
     assert_eq!(config["data"]["ack_status"], "offline");
@@ -1345,11 +1256,38 @@ async fn config_reports_unenrolled_gateway_and_rejects_mutations() {
         .oneshot(put_config_request(
             json!(protocol::defaults()),
             Some(SESSION_TOKEN),
-            Some((IF_MATCH.as_str(), "0".to_owned())),
         ))
         .await
         .unwrap();
     assert_failure(response, StatusCode::CONFLICT, "not_enrolled").await;
+}
+
+#[tokio::test]
+async fn target_measurements_stay_together_across_settings_changes() {
+    let (_state, public, enrollment, internal) = enrolled_with_session().await;
+    let now = unix_time_ms();
+    let (from, to) = window(now);
+    for sequence in 1..=2 {
+        put_config(&internal, &active_settings(1000 * sequence, 2000)).await;
+        let batch = basic_batch(&enrollment.gateway_id, sequence, now);
+        let response = public
+            .clone()
+            .oneshot(ingest_request(&batch, Some(&enrollment.agent_token)))
+            .await
+            .unwrap();
+        assert_eq!(decode_ack(response).await.sequence, sequence);
+    }
+    let (status, result) = get_internal(
+        &internal,
+        &format!("/internal/quality/targets?from_ms={from}&to_ms={to}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = result["data"]["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["attempts"], 8);
+    assert_eq!(rows[0]["source_status"], "single");
+    assert_eq!(rows[0]["latency_ms"], 4.0);
 }
 
 #[tokio::test]
@@ -1778,7 +1716,6 @@ async fn ingest_filters_pro_depth_and_forged_grants_without_signed_entitlement()
             family: "ipv4".to_owned(),
             client_id: "client-1".to_owned(),
             quality_flow_id: String::new(),
-            config_revision: 0,
             grant_id: String::new(),
             metrics: None,
             detail: Some(Detail::Tcp(TcpQualityWindow {
@@ -1795,7 +1732,6 @@ async fn ingest_filters_pro_depth_and_forged_grants_without_signed_entitlement()
             family: "ipv4".to_owned(),
             client_id: "client-1".to_owned(),
             quality_flow_id: String::new(),
-            config_revision: 0,
             grant_id: String::new(),
             metrics: None,
             detail: Some(Detail::Tcp(TcpQualityWindow {
@@ -1811,7 +1747,6 @@ async fn ingest_filters_pro_depth_and_forged_grants_without_signed_entitlement()
             family: "ipv4".to_owned(),
             client_id: "client-1".to_owned(),
             quality_flow_id: String::new(),
-            config_revision: 0,
             grant_id: "forged-grant".to_owned(),
             metrics: None,
             detail: Some(Detail::Dns(DnsQualityWindow {
@@ -1825,7 +1760,6 @@ async fn ingest_filters_pro_depth_and_forged_grants_without_signed_entitlement()
             family: "ipv4".to_owned(),
             client_id: "client-1".to_owned(),
             quality_flow_id: "flow-attributed".to_owned(),
-            config_revision: 0,
             grant_id: "forged-grant".to_owned(),
             metrics: None,
             detail: Some(Detail::Attribution(AttributionRevision {
@@ -1868,7 +1802,6 @@ async fn quality_queries_enforce_scope_validation_and_pro_boundaries() {
         family: "ipv4".to_owned(),
         client_id: "client-1".to_owned(),
         quality_flow_id: "flow-basic".to_owned(),
-        config_revision: 0,
         grant_id: String::new(),
         metrics: None,
         detail: Some(Detail::Tcp(TcpQualityWindow {
@@ -1931,7 +1864,14 @@ async fn quality_queries_enforce_scope_validation_and_pro_boundaries() {
     assert_eq!(items[0]["method"], "https");
     assert_eq!(items[0]["family"], "ipv4");
     assert_eq!(items[0]["path"], "wan");
-    assert_eq!(items[0]["config_revision"], "0");
+
+    let (status, grouped) = get_internal(
+        &internal,
+        &format!("/internal/quality/targets?{query}&group_by=latest"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(grouped["data"]["items"][0]["method"], "https");
 
     let (status, clients) = get_internal(
         &internal,
@@ -2120,8 +2060,8 @@ async fn status_reports_storage_wal_retention_attribution_and_rule_lag() {
         let guard = state.quality.store.lock().unwrap();
         let db = guard.as_ref().unwrap().connection();
         db.execute(
-            "INSERT INTO quality_bucket(gateway_id,dimension,deep,width_ms,at_ms,id,method,family,path,config_revision,stats,latest_observed_at,ingested_at)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO quality_bucket(gateway_id,dimension,deep,width_ms,at_ms,id,method,family,path,stats,latest_observed_at,ingested_at)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             rusqlite::params![
                 enrollment.gateway_id,
                 "target",
@@ -2132,7 +2072,6 @@ async fn status_reports_storage_wal_retention_attribution_and_rule_lag() {
                 "https",
                 "ipv4",
                 "wan",
-                "0",
                 "{}",
                 old_at as i64,
                 old_at as i64
@@ -2155,7 +2094,7 @@ async fn status_reports_storage_wal_retention_attribution_and_rule_lag() {
             ("other-gateway", "flow-pending-3", "unattributed", 100_i64),
         ] {
             db.execute(
-                "INSERT INTO quality_attribution_pending(gateway_id,stream_id,quality_flow_id,sequence,ordinal,observed_at,revision,client_id,application_id,contribution,size_bytes)
+                "INSERT INTO quality_attribution_pending(gateway_id,stream_id,quality_flow_id,sequence,ordinal,observed_at,evidence_order,client_id,application_id,contribution,size_bytes)
                  VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 rusqlite::params![
                     gateway,
@@ -2621,9 +2560,8 @@ async fn pro_grant_honors_local_locks_and_local_disabled_effective_config() {
     let (state, public, enrollment, internal) = enrolled_with_session().await;
     let _license = publish_pro_license(&state);
     let desired = pro_settings();
-    put_config(&internal, &desired, 0).await;
-    let (epoch, revision, snapshot) = current_config(&internal).await;
-    assert_eq!(revision, 1);
+    put_config(&internal, &desired).await;
+    let snapshot = current_config(&internal).await;
     assert_eq!(snapshot, desired);
 
     let request = sync_request_with(
@@ -2643,13 +2581,12 @@ async fn pro_grant_honors_local_locks_and_local_disabled_effective_config() {
             "retransmission_enabled",
             "congestion_enabled",
         ],
-        config_ack(&epoch, revision, &desired, "local_disabled", &desired),
+        config_ack(&desired, "local_disabled", &desired),
     );
     let synced = send_quality_sync(&public, &enrollment, &request).await;
     let grant = synced
         .grant
         .expect("locked local features must still receive a Pro grant under local_disabled");
-    assert_eq!(grant.revision, revision);
     assert_eq!(grant.generation, state.license.quality_access().unwrap().1);
     assert_eq!(
         grant.allowed_features,
@@ -2684,7 +2621,7 @@ async fn pro_grant_honors_local_locks_and_local_disabled_effective_config() {
             "local_congestion",
         ],
         &[],
-        config_ack(&epoch, revision, &desired, "local_disabled", &desired),
+        config_ack(&desired, "local_disabled", &desired),
     );
     let synced = send_quality_sync(&public, &enrollment, &unlocked).await;
     assert!(
@@ -2698,8 +2635,8 @@ async fn pro_grant_gates_deep_and_retransmission_on_capabilities_and_local_inten
     let (state, public, enrollment, internal) = enrolled_with_session().await;
     let _license = publish_pro_license(&state);
     let desired = deep_settings();
-    put_config(&internal, &desired, 0).await;
-    let (epoch, revision, snapshot) = current_config(&internal).await;
+    put_config(&internal, &desired).await;
+    let snapshot = current_config(&internal).await;
     assert_eq!(snapshot, desired);
 
     let cases = vec![
@@ -2738,7 +2675,7 @@ async fn pro_grant_gates_deep_and_retransmission_on_capabilities_and_local_inten
             &stream_id,
             capabilities,
             locked,
-            config_ack(&epoch, revision, &desired, "partial", &desired),
+            config_ack(&desired, "partial", &desired),
         );
         let synced = send_quality_sync(&public, &enrollment, &request).await;
         let actual = synced
@@ -2770,14 +2707,14 @@ async fn pro_grant_generation_is_monotonic_across_collector_restart_and_discards
     let internal = crate::internal_router(state.clone());
     let _license = publish_pro_license(&state);
     let desired = deep_settings();
-    put_config(&internal, &desired, 0).await;
-    let (epoch, revision, snapshot) = current_config(&internal).await;
+    put_config(&internal, &desired).await;
+    let snapshot = current_config(&internal).await;
     let request = sync_request_with(
         &enrollment,
         STREAM_ID,
         &["deep"],
         &[],
-        config_ack(&epoch, revision, &snapshot, "applied", &desired),
+        config_ack(&snapshot, "applied", &desired),
     );
     let first = send_quality_sync(&public, &enrollment, &request).await;
     let old_grant = first.grant.expect("initial Pro deep grant expected");
@@ -2788,7 +2725,6 @@ async fn pro_grant_generation_is_monotonic_across_collector_restart_and_discards
     let mut batch = basic_batch(&enrollment.gateway_id, 1, now);
     batch.observations = vec![tcp_observation(
         now,
-        revision,
         &old_grant.grant_id,
         "client-1",
         true,
@@ -2816,9 +2752,7 @@ async fn pro_grant_generation_is_monotonic_across_collector_restart_and_discards
     let _license = publish_pro_license(&restarted);
     let public = production_deadline_public_router(restarted.clone());
     let internal = crate::internal_router(restarted.clone());
-    let (persisted_epoch, persisted_revision, persisted) = current_config(&internal).await;
-    assert_eq!(persisted_epoch, epoch);
-    assert_eq!(persisted_revision, revision);
+    let persisted = current_config(&internal).await;
     assert_eq!(persisted, desired);
 
     let synced = send_quality_sync(&public, &enrollment, &request).await;
@@ -2831,13 +2765,11 @@ async fn pro_grant_generation_is_monotonic_across_collector_restart_and_discards
         new_grant.generation
     );
     assert_eq!(new_grant.allowed_features, vec!["deep"]);
-    assert_eq!(new_grant.revision, revision);
 
     let now = unix_time_ms();
     let mut old_batch = basic_batch(&enrollment.gateway_id, 2, now);
     old_batch.observations = vec![tcp_observation(
         now,
-        revision,
         &old_grant.grant_id,
         "client-1",
         true,
@@ -2863,7 +2795,6 @@ async fn pro_grant_generation_is_monotonic_across_collector_restart_and_discards
     let mut new_batch = basic_batch(&enrollment.gateway_id, 3, now);
     new_batch.observations = vec![tcp_observation(
         now,
-        revision,
         &new_grant.grant_id,
         "client-1",
         true,
@@ -2888,22 +2819,21 @@ async fn pro_grant_reuses_unchanged_grant_and_toggle_never_resurrects_old_grant(
     let (state, public, enrollment, internal) = enrolled_with_session().await;
     let _license = publish_pro_license(&state);
     let desired = deep_settings();
-    put_config(&internal, &desired, 0).await;
-    let (epoch, revision, snapshot) = current_config(&internal).await;
+    put_config(&internal, &desired).await;
+    let snapshot = current_config(&internal).await;
 
     let request_a = sync_request_with(
         &enrollment,
         STREAM_ID,
         &["deep"],
         &[],
-        config_ack(&epoch, revision, &snapshot, "applied", &desired),
+        config_ack(&snapshot, "applied", &desired),
     );
     let first = send_quality_sync(&public, &enrollment, &request_a)
         .await
         .grant
         .expect("first Pro deep grant expected");
     assert_eq!(first.allowed_features, vec!["deep"]);
-    assert_eq!(first.revision, revision);
 
     let reused = send_quality_sync(&public, &enrollment, &request_a)
         .await
@@ -2912,7 +2842,6 @@ async fn pro_grant_reuses_unchanged_grant_and_toggle_never_resurrects_old_grant(
     assert_eq!(reused.grant_id, first.grant_id);
     assert_eq!(reused.generation, first.generation);
     assert_eq!(reused.allowed_features, first.allowed_features);
-    assert_eq!(reused.revision, first.revision);
     assert!(reused.ttl_ms > 0 && reused.ttl_ms <= first.ttl_ms);
 
     let request_b = sync_request_with(
@@ -2920,7 +2849,7 @@ async fn pro_grant_reuses_unchanged_grant_and_toggle_never_resurrects_old_grant(
         STREAM_ID,
         &["deep", "retransmission"],
         &[],
-        config_ack(&epoch, revision, &snapshot, "applied", &desired),
+        config_ack(&snapshot, "applied", &desired),
     );
     let second = send_quality_sync(&public, &enrollment, &request_b)
         .await
@@ -2958,8 +2887,8 @@ async fn pro_grant_is_withheld_when_generation_write_fails() {
     let (state, public, enrollment, internal) = enrolled_with_session().await;
     let _license = publish_pro_license(&state);
     let desired = deep_settings();
-    put_config(&internal, &desired, 0).await;
-    let (epoch, revision, snapshot) = current_config(&internal).await;
+    put_config(&internal, &desired).await;
+    let snapshot = current_config(&internal).await;
     {
         let guard = state.quality.store.lock().unwrap();
         let store = guard.as_ref().unwrap();
@@ -2977,14 +2906,13 @@ async fn pro_grant_is_withheld_when_generation_write_fails() {
         STREAM_ID,
         &["deep"],
         &[],
-        config_ack(&epoch, revision, &snapshot, "applied", &desired),
+        config_ack(&snapshot, "applied", &desired),
     );
     let synced = send_quality_sync(&public, &enrollment, &request).await;
     let response_snapshot = synced
         .snapshot
         .expect("config snapshot must still be returned");
-    assert_eq!(response_snapshot.config_epoch, epoch);
-    assert_eq!(response_snapshot.revision, revision);
+    assert_eq!(response_snapshot.desired.as_ref(), Some(&snapshot));
     assert!(
         synced.grant.is_none(),
         "a failed generation write must not issue a grant"
@@ -3019,30 +2947,27 @@ async fn pro_grant_mixed_batch_reports_license_filtered_and_commits_authorized_d
     let (state, public, enrollment, internal) = enrolled_with_session().await;
     let _license = publish_pro_license(&state);
     let desired = deep_settings();
-    put_config(&internal, &desired, 0).await;
-    let (epoch, revision, snapshot) = current_config(&internal).await;
+    put_config(&internal, &desired).await;
+    let snapshot = current_config(&internal).await;
     let request = sync_request_with(
         &enrollment,
         STREAM_ID,
         &["deep"],
         &[],
-        config_ack(&epoch, revision, &snapshot, "applied", &desired),
+        config_ack(&snapshot, "applied", &desired),
     );
     let synced = send_quality_sync(&public, &enrollment, &request).await;
     let grant = synced.grant.expect("Pro deep grant expected");
     assert_eq!(grant.allowed_features, vec!["deep"]);
-    assert_eq!(grant.revision, revision);
 
     let now = unix_time_ms();
     let mut batch = basic_batch(&enrollment.gateway_id, 1, now);
     batch.observations = vec![
         QualityObservation {
-            config_revision: revision,
             ..active_observation(now)
         },
         tcp_observation(
             now,
-            revision,
             &grant.grant_id,
             "client-1",
             true,
@@ -3052,7 +2977,6 @@ async fn pro_grant_mixed_batch_reports_license_filtered_and_commits_authorized_d
         ),
         tcp_observation(
             now,
-            revision,
             &grant.grant_id,
             "client-1",
             true,
@@ -3062,7 +2986,6 @@ async fn pro_grant_mixed_batch_reports_license_filtered_and_commits_authorized_d
         ),
         tcp_observation(
             now,
-            revision,
             "forged-grant",
             "client-1",
             true,
@@ -3076,7 +2999,6 @@ async fn pro_grant_mixed_batch_reports_license_filtered_and_commits_authorized_d
             family: "ipv4".to_owned(),
             client_id: "client-dns".to_owned(),
             quality_flow_id: String::new(),
-            config_revision: revision,
             grant_id: grant.grant_id.clone(),
             metrics: None,
             detail: Some(Detail::Dns(DnsQualityWindow {
@@ -3130,14 +3052,14 @@ async fn revoking_pro_denies_history_and_same_batch_replay_does_not_resurrect() 
     let (state, public, enrollment, internal) = enrolled_with_session().await;
     let (_key, keys, installation_id) = publish_pro_license(&state);
     let desired = deep_settings();
-    put_config(&internal, &desired, 0).await;
-    let (epoch, revision, snapshot) = current_config(&internal).await;
+    put_config(&internal, &desired).await;
+    let snapshot = current_config(&internal).await;
     let request = sync_request_with(
         &enrollment,
         STREAM_ID,
         &["deep", "retransmission"],
         &[],
-        config_ack(&epoch, revision, &snapshot, "applied", &desired),
+        config_ack(&snapshot, "applied", &desired),
     );
     let synced = send_quality_sync(&public, &enrollment, &request).await;
     let grant = synced
@@ -3149,12 +3071,10 @@ async fn revoking_pro_denies_history_and_same_batch_replay_does_not_resurrect() 
     let mut batch = basic_batch(&enrollment.gateway_id, 1, now);
     batch.observations = vec![
         QualityObservation {
-            config_revision: revision,
             ..active_observation(now)
         },
         tcp_observation(
             now,
-            revision,
             &grant.grant_id,
             "client-1",
             true,
@@ -3164,7 +3084,6 @@ async fn revoking_pro_denies_history_and_same_batch_replay_does_not_resurrect() 
         ),
         tcp_observation(
             now,
-            revision,
             "forged-grant",
             "client-1",
             true,
@@ -3263,12 +3182,10 @@ async fn revoking_pro_denies_history_and_same_batch_replay_does_not_resurrect() 
     let mut next = basic_batch(&enrollment.gateway_id, 2, next_now);
     next.observations = vec![
         QualityObservation {
-            config_revision: revision,
             ..active_observation(next_now)
         },
         tcp_observation(
             next_now,
-            revision,
             &grant.grant_id,
             "client-1",
             true,
@@ -3329,11 +3246,7 @@ async fn invalid_quality_config_does_not_affect_traffic_or_basic_quality_ingest(
     invalid.targets[0].confirmed = false;
     let response = internal
         .clone()
-        .oneshot(put_config_request(
-            json!(invalid),
-            Some(SESSION_TOKEN),
-            Some((IF_MATCH.as_str(), "0".to_owned())),
-        ))
+        .oneshot(put_config_request(json!(invalid), Some(SESSION_TOKEN)))
         .await
         .unwrap();
     assert_failure(response, StatusCode::UNPROCESSABLE_ENTITY, "invalid_target").await;
@@ -3358,7 +3271,6 @@ async fn invalid_quality_config_does_not_affect_traffic_or_basic_quality_ingest(
 
     let (status, config) = get_internal(&internal, "/internal/quality/config").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(config["data"]["revision"], 0);
     assert_eq!(config["data"]["desired"], json!(protocol::defaults()));
 
     let synced = apply_default_sync(&public, &internal, &enrollment).await;

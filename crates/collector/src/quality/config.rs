@@ -6,53 +6,39 @@ use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch("
+    db.execute_batch(
+        "
     CREATE TABLE IF NOT EXISTS quality_agent_health(
        gateway TEXT PRIMARY KEY, stream TEXT NOT NULL, seen INTEGER NOT NULL, health BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS quality_config_desired(
-       gateway TEXT PRIMARY KEY, epoch TEXT NOT NULL, revision INTEGER NOT NULL, settings BLOB NOT NULL);
+       gateway TEXT PRIMARY KEY, settings BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS quality_grant_generation(
        gateway TEXT PRIMARY KEY, generation INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS quality_config_ack(
        gateway TEXT PRIMARY KEY, stream TEXT NOT NULL, ack BLOB NOT NULL, seen INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS quality_config_audit(
-       gateway TEXT NOT NULL, revision INTEGER NOT NULL, changed INTEGER NOT NULL, hash TEXT NOT NULL,
-       PRIMARY KEY(gateway,revision));")
+    ",
+    )
 }
 
 pub(super) fn snapshot(db: &Connection, gateway: &str) -> rusqlite::Result<QualityConfigSnapshot> {
-    let row = db
+    let bytes = db
         .query_row(
-            "SELECT epoch,revision,settings FROM quality_config_desired WHERE gateway=?1",
+            "SELECT settings FROM quality_config_desired WHERE gateway=?1",
             [gateway],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, u64>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
-                ))
-            },
+            |r| r.get::<_, Vec<u8>>(0),
         )
         .optional()?;
-    let (epoch, revision, desired) = match row {
-        Some((epoch, rev, bytes)) => (
-            epoch,
-            rev,
-            QualitySettings::decode(&*bytes).map_err(|_| rusqlite::Error::InvalidQuery)?,
-        ),
-        None => {
-            let epoch = Uuid::new_v4().to_string();
-            let desired = protocol::defaults();
-            db.execute(
-                "INSERT INTO quality_config_desired VALUES(?1,?2,0,?3)",
-                params![gateway, epoch, desired.encode_to_vec()],
-            )?;
-            (epoch, 0, desired)
-        }
+    let desired = if let Some(bytes) = bytes {
+        QualitySettings::decode(&*bytes).map_err(|_| rusqlite::Error::InvalidQuery)?
+    } else {
+        let desired = protocol::defaults();
+        db.execute(
+            "INSERT INTO quality_config_desired VALUES(?1,?2)",
+            params![gateway, desired.encode_to_vec()],
+        )?;
+        desired
     };
     Ok(QualityConfigSnapshot {
-        config_epoch: epoch,
-        revision,
         hash: protocol::settings_hash(&desired),
         desired: Some(desired),
     })
@@ -83,9 +69,7 @@ pub(super) fn effective_config(
     let current = snapshot(db, gateway)?;
     Ok(ack(db, gateway)?
         .filter(|(a, seen)| {
-            a.revision == current.revision
-                && a.config_epoch == current.config_epoch
-                && a.hash == current.hash
+            a.hash == current.hash
                 && matches!(a.status.as_str(), "applied" | "partial" | "local_disabled")
                 && unix_time_ms().saturating_sub(*seen) < 120000
         })
@@ -172,7 +156,6 @@ fn grant(
         generation,
         ttl_ms,
         allowed_features,
-        revision: snapshot.revision,
     };
     let mut ledger = state.quality.grants.lock().ok()?;
     ledger.retain(|g| {
@@ -183,8 +166,7 @@ fn grant(
         .rev()
         .find(|g| g.gateway == req.gateway_id && g.stream == req.stream_id)
         .filter(|g| {
-            g.token.revision == snapshot.revision
-                && g.token.allowed_features == token.allowed_features
+            g.token.allowed_features == token.allowed_features
                 && g.until > issued + 60000
                 && g.until <= issued + ttl_ms
         })

@@ -107,7 +107,7 @@ fn validate_format(db: &Connection) -> Result<()> {
         "SELECT max(version) FROM quality_schema_migrations",
         [],
         |r| r.get::<_, i64>(0),
-    )? != 1
+    )? != 2
         || db.query_row("PRAGMA page_size", [], |r| r.get::<_, u64>(0))? != 4096
     {
         return Err(Error::InvalidQuery);
@@ -422,8 +422,8 @@ impl QualityStore {
                 };
                 while budget > 0 && start.elapsed() < Duration::from_millis(20) {
                     let limit = budget.min(32);
-                    let sql="DELETE FROM quality_bucket WHERE (gateway_id,dimension,deep,width_ms,at_ms,id,method,family,path,config_revision) IN
- (SELECT gateway_id,dimension,deep,width_ms,at_ms,id,method,family,path,config_revision FROM quality_bucket
+                    let sql="DELETE FROM quality_bucket WHERE (gateway_id,dimension,deep,width_ms,at_ms,id,method,family,path) IN
+ (SELECT gateway_id,dimension,deep,width_ms,at_ms,id,method,family,path FROM quality_bucket
  WHERE dimension=? AND width_ms=? AND at_ms<? ORDER BY at_ms LIMIT ?)";
                     let cutoff = now_ms.saturating_sub(age) / width * width;
                     let n = tx.execute(sql, params![dimension, width, cutoff, limit])?;

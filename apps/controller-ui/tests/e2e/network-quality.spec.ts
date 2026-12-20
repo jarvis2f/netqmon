@@ -70,9 +70,6 @@ function expectRowItem(rawItem: unknown, label: string) {
   expect(typeof item.method, `${label}.method`).toBe("string");
   expect(typeof item.family, `${label}.family`).toBe("string");
   expect(typeof item.path, `${label}.path`).toBe("string");
-  expect(typeof item.config_revision, `${label}.config_revision`).toBe(
-    "string",
-  );
   expectOverviewMetrics(item);
 }
 
@@ -166,19 +163,14 @@ async function putConfig(
 
 async function configureProMonitoring(page: Page) {
   const config = await fetchConfig(page);
-  const revision = config.data.revision as number;
   const desired = config.data.desired as Record<string, unknown>;
-  const configured = await putConfig(
-    page,
-    {
-      ...desired,
-      active_enabled: true,
-      deep_enabled: true,
-      congestion_enabled: true,
-      targets: [NEXT_TARGET],
-    },
-    { "if-match": String(revision) },
-  );
+  const configured = await putConfig(page, {
+    ...desired,
+    active_enabled: true,
+    deep_enabled: true,
+    congestion_enabled: true,
+    targets: [NEXT_TARGET],
+  });
   expect(configured.status()).toBe(200);
 }
 
@@ -210,7 +202,6 @@ test.describe("network quality API", () => {
       headers: {
         origin: API_BASE,
         "content-type": "application/json",
-        "if-match": "0",
       },
       data: {},
     });
@@ -419,16 +410,12 @@ test.describe("network quality API", () => {
     expectEventList(responses.get("events"));
 
     const config = responses.get("config") as {
-      revision?: unknown;
-      config_epoch?: unknown;
       desired?: Record<string, unknown>;
       effective?: Record<string, unknown>;
       ack_status?: unknown;
       reasons?: unknown;
       targets?: unknown[];
     };
-    expect(Number.isInteger(config.revision)).toBe(true);
-    expect(typeof config.config_epoch).toBe("string");
     expect(typeof config.ack_status).toBe("string");
     expect(Array.isArray(config.reasons)).toBe(true);
     for (const reason of config.reasons as unknown[]) {
@@ -612,7 +599,6 @@ test.describe("network quality API", () => {
       .context()
       .request.get(`${API_BASE}/api/quality/config`);
     const before = await beforeResponse.json();
-    const revision = before.data.revision as number;
     const nextDesired = {
       ...before.data.desired,
       enabled: false,
@@ -625,7 +611,6 @@ test.describe("network quality API", () => {
     ]) {
       const headers: Record<string, string> = {
         "content-type": "application/json",
-        "if-match": String(revision),
       };
       if (origin) headers.origin = origin;
       const response = await page
@@ -642,14 +627,10 @@ test.describe("network quality API", () => {
       .context()
       .request.get(`${API_BASE}/api/quality/config`);
     const after = await afterResponse.json();
-    expect(after.data.revision).toBe(revision);
     expect(after.data.desired).toEqual(before.data.desired);
   });
 
-  test("accepts a direct desired payload and forwards revision precondition headers", async ({
-    page,
-    request,
-  }) => {
+  test("accepts a direct desired payload", async ({ page, request }) => {
     await loginAndReset(page, request);
 
     const configResponse = await page
@@ -657,7 +638,6 @@ test.describe("network quality API", () => {
       .request.get(`${API_BASE}/api/quality/config`);
     const config = await configResponse.json();
     expectEnvelope(config);
-    const revision = config.data.revision as number;
     const desired = config.data.desired as Record<string, unknown>;
 
     expect(desired.enabled).toBe(true);
@@ -675,128 +655,29 @@ test.describe("network quality API", () => {
       targets: [...(desired.targets as Record<string, unknown>[]), NEXT_TARGET],
     };
 
-    const updatedResponse = await putConfig(page, nextDesired, {
-      "if-match": String(revision),
-    });
+    const updatedResponse = await putConfig(page, nextDesired);
     expect(updatedResponse.status()).toBe(200);
     const updated = await updatedResponse.json();
     expectEnvelope(updated);
-    expect(updated.data.revision).toBe(revision + 1);
     expect(updated.data.desired).toEqual(nextDesired);
     expect(updated.data.effective).toEqual(nextDesired);
 
-    const currentRevision = updated.data.revision as number;
     const secondDesired = { ...nextDesired, passive_enabled: false };
-    const secondResponse = await putConfig(page, secondDesired, {
-      "if-match": String(currentRevision),
-      "x-expected-quality-revision": String(currentRevision),
-    });
+    const secondResponse = await putConfig(page, secondDesired);
     expect(secondResponse.status()).toBe(200);
     const second = await secondResponse.json();
-    expect(second.data.revision).toBe(currentRevision + 1);
     expect(second.data.desired).toEqual(secondDesired);
   });
 
-  test("returns 412 for missing or invalid revision preconditions and 409 for stale revisions without changing state", async ({
-    page,
-    request,
-  }) => {
+  test("rejects a save based on stale settings", async ({ page, request }) => {
     await loginAndReset(page, request);
-
-    const configResponse = await page
-      .context()
-      .request.get(`${API_BASE}/api/quality/config`);
-    const config = await configResponse.json();
-    const revision = config.data.revision as number;
-    const desired = config.data.desired as Record<string, unknown>;
-    const changedDesired = { ...desired, enabled: false };
-
-    const missingPrecondition = await putConfig(page, changedDesired);
-    expect(missingPrecondition.status()).toBe(412);
-    expectQualityFailure(
-      await missingPrecondition.json(),
-      "expected_revision_required",
-    );
-
-    const invalidIfMatch = await putConfig(page, changedDesired, {
-      "if-match": "not-a-revision",
-    });
-    expect(invalidIfMatch.status()).toBe(412);
-    expectQualityFailure(
-      await invalidIfMatch.json(),
-      "expected_revision_required",
-    );
-
-    const invalidExpected = await putConfig(page, changedDesired, {
-      "x-expected-quality-revision": "not-a-revision",
-    });
-    expect(invalidExpected.status()).toBe(412);
-    expectQualityFailure(
-      await invalidExpected.json(),
-      "expected_revision_required",
-    );
-
-    const invalidIfMatchWins = await putConfig(page, changedDesired, {
-      "if-match": "not-a-revision",
-      "x-expected-quality-revision": String(revision),
-    });
-    expect(invalidIfMatchWins.status()).toBe(412);
-    expectQualityFailure(
-      await invalidIfMatchWins.json(),
-      "expected_revision_required",
-    );
-
-    const staleIfMatch = await putConfig(page, changedDesired, {
-      "if-match": String(revision + 99),
-    });
-    expect(staleIfMatch.status()).toBe(409);
-    expectQualityFailure(await staleIfMatch.json(), "revision_conflict");
-
-    const staleExpected = await putConfig(page, changedDesired, {
-      "x-expected-quality-revision": String(revision + 99),
-    });
-    expect(staleExpected.status()).toBe(409);
-    expectQualityFailure(await staleExpected.json(), "revision_conflict");
-
-    const unchangedResponse = await page
-      .context()
-      .request.get(`${API_BASE}/api/quality/config`);
-    const unchanged = await unchangedResponse.json();
-    expect(unchanged.data.revision).toBe(revision);
-    expect(unchanged.data.desired).toEqual(desired);
-
-    const expectedOnly = await putConfig(page, changedDesired, {
-      "x-expected-quality-revision": String(revision),
-    });
-    expect(expectedOnly.status()).toBe(200);
-    const expectedOnlyBody = await expectedOnly.json();
-    expectEnvelope(expectedOnlyBody);
-    expect(expectedOnlyBody.data.revision).toBe(revision + 1);
-    expect(expectedOnlyBody.data.desired).toEqual(changedDesired);
-
-    const secondDesired = { ...changedDesired, passive_enabled: false };
-    const precedence = await putConfig(page, secondDesired, {
-      "if-match": String(revision + 1),
-      "x-expected-quality-revision": String(revision + 99),
-    });
-    expect(precedence.status()).toBe(200);
-    const precedenceBody = await precedence.json();
-    expect(precedenceBody.data.revision).toBe(revision + 2);
-    expect(precedenceBody.data.desired).toEqual(secondDesired);
-
-    const replay = await putConfig(page, desired, {
-      "if-match": String(revision),
-    });
-    expect(replay.status()).toBe(409);
-    expectQualityFailure(await replay.json(), "revision_conflict");
-
-    const quoted = await putConfig(page, secondDesired, {
-      "if-match": `"${revision + 2}"`,
-    });
-    expect(quoted.status()).toBe(200);
-    const quotedBody = await quoted.json();
-    expect(quotedBody.data.revision).toBe(revision + 2);
-    expect(quotedBody.data.desired).toEqual(secondDesired);
+    const previous = (await fetchConfig(page)).data.desired;
+    const changed = { ...previous, passive_enabled: !previous.passive_enabled };
+    expect((await putConfig(page, changed)).status()).toBe(200);
+    const stale = await putConfig(page, { ...previous, previous });
+    expect(stale.status()).toBe(409);
+    expectQualityFailure(await stale.json(), "settings_changed");
+    expect((await fetchConfig(page)).data.desired).toEqual(changed);
   });
 
   test("accepts capacity fields without Pro and returns protocol validation codes", async ({
@@ -806,23 +687,18 @@ test.describe("network quality API", () => {
     await loginAndReset(page, request);
 
     const config = await fetchConfig(page);
-    const revision = config.data.revision as number;
     const desired = config.data.desired as Record<string, unknown>;
     const capacity = {
       ...desired,
       upload_bps: 10_000_000,
       download_bps: 20_000_000,
     };
-    const capacityResponse = await putConfig(page, capacity, {
-      "if-match": String(revision),
-    });
+    const capacityResponse = await putConfig(page, capacity);
     expect(capacityResponse.status()).toBe(200);
     const capacityBody = await capacityResponse.json();
     expectEnvelope(capacityBody);
-    expect(capacityBody.data.revision).toBe(revision + 1);
     expect(capacityBody.data.desired).toEqual(capacity);
 
-    const currentRevision = String(revision + 1);
     const invalidCases = [
       {
         desired: { ...capacity, unknown_field: true },
@@ -859,16 +735,12 @@ test.describe("network quality API", () => {
       const response = await putConfig(
         page,
         testCase.desired as Record<string, unknown>,
-        {
-          "if-match": currentRevision,
-        },
       );
       expect(response.status(), testCase.code).toBe(testCase.status);
       expectQualityFailure(await response.json(), testCase.code);
     }
 
     const latest = await fetchConfig(page);
-    expect(latest.data.revision).toBe(revision + 1);
     expect(latest.data.desired).toEqual(capacity);
   });
 
@@ -884,7 +756,6 @@ test.describe("network quality API", () => {
     expect(statusBefore.data.pro).toBe(false);
 
     const config = await fetchConfig(page);
-    const revision = config.data.revision as number;
     const desired = config.data.desired as Record<string, unknown>;
     const activeDesired = {
       ...desired,
@@ -899,17 +770,12 @@ test.describe("network quality API", () => {
     ];
 
     for (const mutation of proMutations) {
-      const response = await putConfig(
-        page,
-        { ...activeDesired, ...mutation },
-        { "if-match": String(revision) },
-      );
+      const response = await putConfig(page, { ...activeDesired, ...mutation });
       expect(response.status(), JSON.stringify(mutation)).toBe(403);
       expectQualityFailure(await response.json(), "quality_pro_required");
     }
 
     const unchanged = await fetchConfig(page);
-    expect(unchanged.data.revision).toBe(revision);
     expect(unchanged.data.desired).toEqual(desired);
 
     await activatePro(page);
@@ -926,12 +792,9 @@ test.describe("network quality API", () => {
       upload_bps: 10_000_000,
       download_bps: 20_000_000,
     };
-    const unlocked = await putConfig(page, unlockedDesired, {
-      "if-match": String(revision),
-    });
+    const unlocked = await putConfig(page, unlockedDesired);
     expect(unlocked.status()).toBe(200);
     const unlockedBody = await unlocked.json();
-    expect(unlockedBody.data.revision).toBe(revision + 1);
     expect(unlockedBody.data.desired).toEqual(unlockedDesired);
   });
 });
@@ -1081,10 +944,66 @@ test.describe("network quality page", () => {
 
     const active = requestsFor("active");
     await page.getByRole("tab", { name: /^Connectivity/ }).click();
-    await active;
+    for (const req of await active) {
+      const query = new URL(req.url()).searchParams;
+      expect(query.get("target_id")).toBe("gateway");
+      expect(query.get("method")).toBe("icmp");
+      expect(query.get("family")).toBe("ipv4");
+      expect(query.get("path")).toBe("wan");
+    }
     await expect(
       page.getByRole("img", { name: "Latency", exact: true }),
     ).toBeVisible();
+  });
+
+  test("selects one path for mixed passive measurements and follows a family change", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    const sources = ["ipv4", "ipv6"].map((family) => ({
+      id: "",
+      method: "passive_tcp",
+      family,
+      path: "if-2",
+    }));
+    await page.route("**/api/quality/overview*", (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      const family = params.get("family");
+      return route.fulfill({
+        json: {
+          schema_version: 1,
+          truncated: false,
+          data: family
+            ? {
+                source_status: "single",
+                latency_ms: family === "ipv4" ? 11 : 29,
+              }
+            : { source_status: "mixed", source_options: sources },
+        },
+      });
+    });
+    const seriesFor = (family: string) =>
+      page.waitForRequest((req) => {
+        const url = new URL(req.url());
+        return (
+          url.pathname === "/api/quality/series" &&
+          url.searchParams.get("family") === family &&
+          url.searchParams.get("path") === "if-2" &&
+          url.searchParams.get("id") === ""
+        );
+      });
+    const first = seriesFor("ipv4");
+    await page.goto("/network-quality");
+    await first;
+    const selector = page.getByRole("button", { name: "Observation path" });
+    await expect(selector).toContainText("IPV4");
+    const second = seriesFor("ipv6");
+    await selector.click();
+    await page.getByRole("option", { name: /IPV6/ }).click();
+    await second;
+    await expect(selector).toContainText("IPV6");
+    await expect(page.getByText("29 ms", { exact: true })).toBeVisible();
   });
 
   test("shows one interface row and loads its link and queue details", async ({
@@ -1103,6 +1022,12 @@ test.describe("network quality page", () => {
       .getByRole("main")
       .getByRole("button", { name: "wan", exact: true });
     await expect(wan).toHaveCount(1);
+    await page.getByRole("columnheader", { name: "Drops" }).hover();
+    await expect(
+      page.getByText(
+        "Packets dropped by the link or queue during the selected period.",
+      ),
+    ).toBeVisible();
     await wan.click();
     const details = page.getByRole("dialog");
     await expect(
@@ -1111,9 +1036,7 @@ test.describe("network quality page", () => {
     await expect(
       details.getByRole("row", { name: /^fq_codel · 1\/2 Sample generation/ }),
     ).toBeVisible();
-    await expect(
-      details.getByText("Sample generation 7 · Config revision 0"),
-    ).toHaveCount(2);
+    await expect(details.getByText("Sample generation 7")).toHaveCount(2);
   });
 
   test("saves automatic gateway and system DNS targets without an address entry", async ({
@@ -1252,11 +1175,10 @@ test.describe("network quality page", () => {
     expect((await putResponse).status()).toBe(200);
     await expect(dialog).toHaveCount(0);
     await expect(
-      page.getByRole("main").getByText(/Revision 1 · Gateway ACK applied/),
+      page.getByRole("main").getByText(/Gateway ACK applied/),
     ).toBeVisible();
 
     const saved = await fetchConfig(page);
-    expect(saved.data.revision).toBe(1);
     expect(saved.data.desired.active_enabled).toBe(true);
     const added = (
       saved.data.desired.targets as Record<string, unknown>[]
@@ -1269,9 +1191,30 @@ test.describe("network quality page", () => {
     expect(added?.method).toBe("tcp");
     expect(added?.port).toBe(443);
     expect(added?.interval_seconds).toBe(30);
+
+    await page.getByRole("tab", { name: /^Connectivity/ }).click();
+    await page.getByRole("button", { name: "Targets" }).click();
+    await page.getByRole("option", { name: "1.1.1.1", exact: true }).click();
+    await settings.click();
+    await port.fill("8443");
+    await dialog
+      .getByRole("checkbox", { name: "I authorize checks to this target" })
+      .check();
+    await save.click();
+    await expect(dialog).toHaveCount(0);
+    const replaced = (await fetchConfig(page)).data.desired.targets as Record<
+      string,
+      unknown
+    >[];
+    expect(replaced).toHaveLength(1);
+    expect(replaced[0].port).toBe(8443);
+    expect(replaced[0].id).not.toBe(added?.id);
+    await expect(page.getByRole("button", { name: "Targets" })).toHaveText(
+      "1.1.1.1",
+    );
   });
 
-  test("reloads settings after a revision conflict", async ({
+  test("reloads settings after a concurrent edit", async ({
     page,
     request,
   }) => {
@@ -1284,14 +1227,11 @@ test.describe("network quality page", () => {
     await configResponse;
 
     const before = await fetchConfig(page);
-    const revision = before.data.revision as number;
-    const external = await putConfig(
-      page,
-      { ...before.data.desired, passive_enabled: false },
-      { "if-match": String(revision) },
-    );
+    const external = await putConfig(page, {
+      ...before.data.desired,
+      passive_enabled: false,
+    });
     expect(external.status()).toBe(200);
-    expect((await external.json()).data.revision).toBe(revision + 1);
 
     await page.getByRole("button", { name: "Monitoring settings" }).click();
     const dialog = page.getByRole("dialog", { name: "Monitoring settings" });
@@ -1305,7 +1245,7 @@ test.describe("network quality page", () => {
     await dialog.getByRole("button", { name: "Save Changes" }).click();
     expect((await conflictResponse).status()).toBe(409);
     await expect(dialog.getByRole("alert")).toHaveText(
-      "Settings have changed. Reload to discard your edits and review the latest revision.",
+      "Settings have changed. Reload to discard your edits and review the current settings.",
     );
 
     const reloadResponse = page.waitForResponse(
@@ -1315,7 +1255,6 @@ test.describe("network quality page", () => {
     );
     await dialog.getByRole("button", { name: "Reload settings" }).click();
     const reloaded = await (await reloadResponse).json();
-    expect(reloaded.data.revision).toBe(revision + 1);
     expect(reloaded.data.desired.passive_enabled).toBe(false);
     await expect(dialog.getByRole("alert")).toHaveCount(0);
 
@@ -1331,8 +1270,34 @@ test.describe("network quality page", () => {
     await expect(dialog).toHaveCount(0);
 
     const saved = await fetchConfig(page);
-    expect(saved.data.revision).toBe(revision + 1);
     expect(saved.data.desired.passive_enabled).toBe(false);
+  });
+
+  test("explains why monitoring settings are read-only without a gateway", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    await page.route("**/api/quality/**", async (route) => {
+      const url = new URL(route.request().url());
+      url.searchParams.delete("gateway_id");
+      const response = await route.fetch({ url: url.href });
+      const body = await response.json();
+      if (url.pathname.endsWith("/status")) body.data.gateway_id = "";
+      await route.fulfill({ response, json: body });
+    });
+    await page.goto("/network-quality");
+    await page.getByRole("button", { name: "Monitoring settings" }).click();
+    const dialog = page.getByRole("dialog", { name: "Monitoring settings" });
+    await expect(dialog.getByRole("alert")).toHaveText(
+      "Connect a gateway before editing monitoring settings.",
+    );
+    await expect(
+      dialog.getByRole("button", { name: "Save Changes" }),
+    ).toBeDisabled();
+    await expect(
+      dialog.getByRole("button", { name: "Reload settings" }),
+    ).toHaveCount(0);
   });
 
   test("disables settings when the gateway reports a local lock", async ({
@@ -1522,7 +1487,8 @@ test.describe("network quality page", () => {
     const d = await path.getAttribute("d");
     expect(d?.match(/M/g)?.length).toBe(3);
     expect(d?.match(/L/g)?.length).toBe(2);
-    await expect(chart.locator("circle")).toHaveCount(1);
+    expect(d?.match(/h-?4/g)?.length).toBe(1);
+    await expect(chart.locator("circle")).toHaveCount(0);
   });
 
   test("renders latency percentiles and probe phases from the overview", async ({
@@ -1632,7 +1598,6 @@ test.describe("network quality page", () => {
     await activatePro(page);
 
     const config = await fetchConfig(page);
-    const revision = config.data.revision as number;
     const desired = config.data.desired as Record<string, unknown>;
     const proConfig = {
       ...desired,
@@ -1641,9 +1606,7 @@ test.describe("network quality page", () => {
       congestion_enabled: true,
       targets: [NEXT_TARGET],
     };
-    const configured = await putConfig(page, proConfig, {
-      "if-match": String(revision),
-    });
+    const configured = await putConfig(page, proConfig);
     expect(configured.status()).toBe(200);
 
     await page.goto("/network-quality?tab=events");
@@ -1685,7 +1648,7 @@ test.describe("network quality page", () => {
     ).toHaveCount(0);
   });
 
-  test("passes the congestion target filter only to congestion requests", async ({
+  test("pins congestion to a probe without narrowing interface health", async ({
     page,
     request,
   }) => {
@@ -1693,18 +1656,13 @@ test.describe("network quality page", () => {
     await activatePro(page);
 
     const config = await fetchConfig(page);
-    const revision = config.data.revision as number;
     const desired = config.data.desired as Record<string, unknown>;
-    const configured = await putConfig(
-      page,
-      {
-        ...desired,
-        active_enabled: true,
-        congestion_enabled: true,
-        targets: [NEXT_TARGET],
-      },
-      { "if-match": String(revision) },
-    );
+    const configured = await putConfig(page, {
+      ...desired,
+      active_enabled: true,
+      congestion_enabled: true,
+      targets: [NEXT_TARGET],
+    });
     expect(configured.status()).toBe(200);
 
     const qualityRequests: Array<{
@@ -1726,7 +1684,8 @@ test.describe("network quality page", () => {
     await expect
       .poll(() =>
         qualityRequests.some(
-          (entry) => entry.resource === "congestion" && entry.targetId === null,
+          (entry) =>
+            entry.resource === "congestion" && entry.targetId === "gateway",
         ),
       )
       .toBe(true);
@@ -1774,7 +1733,9 @@ test.describe("network quality page", () => {
     ).toBe(true);
     expect(interfaces.every((entry) => entry.targetId === null)).toBe(true);
     for (const entry of qualityRequests) {
-      if (entry.resource !== "congestion") {
+      if (entry.resource === "targets") {
+        expect(entry.targetId).toBe("quality-check");
+      } else if (entry.resource !== "congestion") {
         expect(entry.targetId, entry.resource).toBeNull();
       }
     }
@@ -1822,6 +1783,8 @@ test.describe("network quality page", () => {
     ).toBeVisible();
     await expect(main.getByText(/^Storage/)).toContainText("4.0 KB");
     await expect(main.getByRole("button", { name: "Refresh" })).toHaveCount(0);
+    await expect(main.getByText(GATEWAY_ID, { exact: true })).toHaveCount(0);
+    await expect(main.getByText("Measurement details")).toHaveCount(0);
     const details = main.locator("[data-quality-diagnostics]");
     await expect(details).toBeVisible();
     const diagnostic = (label: string) =>
@@ -2057,34 +2020,29 @@ test.describe("network quality page", () => {
     await activatePro(page);
 
     const before = await fetchConfig(page);
-    const revision = before.data.revision as number;
     const desired = before.data.desired as Record<string, unknown>;
-    const updated = await putConfig(
-      page,
-      {
-        ...desired,
-        enabled: true,
-        passive_enabled: true,
-        active_enabled: true,
-        deep_enabled: true,
-        targets: [
-          {
-            id: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
-            label: "Cloudflare DNS",
-            host: "1.1.1.1",
-            family: "ipv4",
-            method: "tcp",
-            port: 443,
-            path: "",
-            interval_seconds: 30,
-            timeout_ms: 2000,
-            enabled: true,
-            confirmed: true,
-          },
-        ],
-      },
-      { "if-match": String(revision) },
-    );
+    const updated = await putConfig(page, {
+      ...desired,
+      enabled: true,
+      passive_enabled: true,
+      active_enabled: true,
+      deep_enabled: true,
+      targets: [
+        {
+          id: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+          label: "Cloudflare DNS",
+          host: "1.1.1.1",
+          family: "ipv4",
+          method: "tcp",
+          port: 443,
+          path: "",
+          interval_seconds: 30,
+          timeout_ms: 2000,
+          enabled: true,
+          confirmed: true,
+        },
+      ],
+    });
     expect(updated.status()).toBe(200);
 
     await page.route("**/api/quality/interfaces*", (route) => {

@@ -2295,15 +2295,14 @@ class QualityResourceRunner(qe2e.QualityAgentE2E):
         }
 
 
-    def ensure_desired_settings(self, scenario: str) -> tuple[dict, int]:
+    def ensure_desired_settings(self, scenario: str) -> dict:
         assert self.api is not None
         target = settings_for_scenario(scenario)
         current = self.api.config()
         current_desired = current.get("desired")
-        if desired_matches(current_desired, target):
-            return target, int(current.get("revision", 0))
-        result = self.api.put_config(target, int(current.get("revision", 0)))
-        return target, int(result["revision"])
+        if not desired_matches(current_desired, target):
+            self.api.put_config(target)
+        return target
 
     def read_local_quality_status(self) -> dict:
         if self.jail is None:
@@ -2337,7 +2336,6 @@ class QualityResourceRunner(qe2e.QualityAgentE2E):
     def wait_quality_config_applied(
         self,
         scenario: str,
-        expected_revision: int,
         desired: dict,
         proxy_before: dict,
         agent_started_ms: int,
@@ -2362,7 +2360,7 @@ class QualityResourceRunner(qe2e.QualityAgentE2E):
             if ack_seen is None or ack_seen < agent_started_ms:
                 return None
             config = self.api.config()
-            if int(config.get("revision", -1)) != expected_revision:
+            if not desired_matches(config.get("desired"), desired):
                 return None
             ack_status = config.get("ack_status")
             effective = config.get("effective") or {}
@@ -2821,7 +2819,6 @@ class QualityResourceRunner(qe2e.QualityAgentE2E):
         agent_started_ms: int,
         proxy_before: dict,
         desired: dict,
-        expected_revision: int,
     ) -> dict:
         assert self.proxy is not None and self.api is not None
         stats = self.proxy.state.stats()
@@ -2873,8 +2870,6 @@ class QualityResourceRunner(qe2e.QualityAgentE2E):
         try:
             config = self.api.config()
             evidence["config"] = {
-                "revision": config.get("revision"),
-                "expected_revision": expected_revision,
                 "ack_status": config.get("ack_status"),
                 "reasons": config.get("reasons"),
                 "desired": config.get("desired"),
@@ -2988,8 +2983,7 @@ class QualityResourceRunner(qe2e.QualityAgentE2E):
             self.clean_jail_runtime()
             expect = scenario_expectations(scenario)
             self.ensure_collector_license_mode(scenario)
-            desired, expected_revision = self.ensure_desired_settings(scenario)
-            result["desired_revision"] = expected_revision
+            desired = self.ensure_desired_settings(scenario)
             result["scenario_expected"] = {
                 "quality_enabled": expect["quality_enabled"],
                 "passive_enabled": expect["passive_enabled"],
@@ -3011,13 +3005,11 @@ class QualityResourceRunner(qe2e.QualityAgentE2E):
                 if expect["quality_enabled"]:
                     config = self.wait_quality_config_applied(
                         scenario,
-                        expected_revision,
                         desired,
                         proxy_before,
                         agent_started_ms,
                     )
                     result["config_ack"] = {
-                        "revision": config.get("revision"),
                         "ack_status": config.get("ack_status"),
                         "reasons": config.get("reasons"),
                         "effective": config.get("effective"),
@@ -3084,7 +3076,6 @@ class QualityResourceRunner(qe2e.QualityAgentE2E):
                     agent_started_ms,
                     proxy_before,
                     desired,
-                    expected_revision,
                 )
                 deltas = quality_evidence.get("proxy_request_deltas") or {}
                 if scenario in (SCENARIO_BASELINE_OLD, SCENARIO_QUALITY_DISABLED):

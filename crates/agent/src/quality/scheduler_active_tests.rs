@@ -508,7 +508,7 @@ async fn scheduler_jitter_is_average_adjacent_icmp_success_difference() {
     probe_target.interval_seconds = 0;
     responder.set_delay(Duration::from_millis(10));
 
-    let stream = scheduler.stream(0, &probe_target, 9);
+    let stream = scheduler.stream(0, &probe_target);
     tokio::pin!(stream);
     let deadline = Instant::now() + Duration::from_millis(5_000);
     let mut second_delay_set = false;
@@ -596,7 +596,7 @@ async fn scheduler_1000_deterministic_timeouts_keep_denominator_and_no_jitter() 
                     due: RefCell::default(),
                 };
                 let probe_target = target("127.0.0.1", "dns", port, 200);
-                let stream = scheduler.stream(0, &probe_target, 7);
+                let stream = scheduler.stream(0, &probe_target);
                 tokio::pin!(stream);
                 let deadline = Instant::now() + Duration::from_secs(2);
                 loop {

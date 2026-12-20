@@ -219,11 +219,14 @@ const limits = {
   timeout_ms: { min: 200, max: 10000 },
 };
 const ports = { icmp: 0, tcp: 443, dns: 53, https: 443 };
+function targetId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
+    n.toString(16).padStart(2, "0"),
+  ).join("");
+}
 function newTarget(host = ""): Target {
   return {
-    id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
-      n.toString(16).padStart(2, "0"),
-    ).join(""),
+    id: targetId(),
     label: host,
     host,
     family: "ipv4",
@@ -239,10 +242,12 @@ function newTarget(host = ""): Target {
 export function QualitySettings({
   data,
   onClose,
+  onSaved,
   reload,
 }: {
   data: Pick<QualityData, "status" | "config">;
   onClose: () => void;
+  onSaved: (targets: Map<string, Target>) => void;
   reload: () => void;
 }) {
   const t = useTranslations("quality");
@@ -252,12 +257,14 @@ export function QualitySettings({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const { config, status } = data;
-  const locked = [
-    ...config.reasons,
-    ...status.reason_codes,
-    config.ack_status,
-  ].some((code) => /local.*lock|lock.*local|local_override/i.test(code));
-  const conflict = error === "conflict" || base.revision !== config.revision;
+  const locked =
+    !status.gateway_id ||
+    [...config.reasons, ...status.reason_codes, config.ack_status].some(
+      (code) => /local.*lock|lock.*local|local_override/i.test(code),
+    );
+  const conflict =
+    error === "conflict" ||
+    JSON.stringify(base.desired) !== JSON.stringify(config.desired);
   const readOnly = locked || saving || conflict;
   const confirmed = draft.targets.some(
     (target) => target.enabled && target.confirmed,
@@ -289,19 +296,28 @@ export function QualitySettings({
     setSaving(true);
     setError("");
     try {
+      // A replacement endpoint must not inherit the old host's measurements.
+      const targets = draft.targets.map((target) => {
+        const saved = base.desired.targets.find(
+          (item) => item.id === target.id,
+        );
+        if (saved && (saved.host !== target.host || saved.port !== target.port))
+          return { ...target, id: targetId() };
+        return target;
+      });
       await qualityRequest("config", query, {
         method: "PUT",
         headers: {
           "Content-Type": "application/json",
-          "If-Match": String(base.revision),
         },
-        body: JSON.stringify(draft),
+        body: JSON.stringify({ ...draft, targets, previous: base.desired }),
       });
+      onSaved(new Map(targets.map((item, i) => [draft.targets[i].id, item])));
       reload();
       onClose();
     } catch (err) {
       setError(
-        err instanceof QualityError && err.status === 409
+        err instanceof QualityError && err.code === "settings_changed"
           ? "conflict"
           : err instanceof QualityError && err.status === 403
             ? "denied"
@@ -333,17 +349,16 @@ export function QualitySettings({
         if (!saving) onClose();
       }}
       title={t("settings")}
-      subtitle={t("revision", {
-        revision: config.revision,
-        ack: config.ack_status,
-      })}
+      subtitle={t("gatewayAck", { ack: config.ack_status })}
       footerActions={
         <div className="w-full space-y-2">
           {(locked || conflict || error || invalid) && (
             <p role="alert" className="text-xs text-warning">
               {t(
                 locked
-                  ? "local"
+                  ? status.gateway_id
+                    ? "local"
+                    : "notEnrolled"
                   : conflict
                     ? "conflict"
                     : error || "confirmRequired",
@@ -410,7 +425,7 @@ export function QualitySettings({
                   <div className="flex flex-wrap items-center gap-x-1">
                     <FieldLabel field={key} />
                     {pro && (
-                      <span className="rounded bg-surface-subtle px-1.5 py-0.5 text-[10px] font-medium text-foreground-muted">
+                      <span className="rounded bg-surface-subtle px-1.5 py-0.5 text-[11px] font-medium text-foreground-muted">
                         · Pro
                       </span>
                     )}
@@ -442,7 +457,7 @@ export function QualitySettings({
             <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-2">
               {(["upload_bps", "download_bps"] as const).map((key) => (
                 <CapacityInput
-                  key={`${key}-${base.revision}`}
+                  key={key + "-" + base.desired[key]}
                   field={key}
                   value={draft[key]}
                   effective={config.effective?.[key]}
@@ -518,7 +533,7 @@ export function QualitySettings({
                               ? t(preset)
                               : target.host}
                         </div>
-                        <div className="truncate font-mono text-[11px] text-foreground-muted">
+                        <div className="truncate text-[11px] text-foreground-muted">
                           {preset
                             ? t("automaticTarget", { name: t(preset) })
                             : formatTargetEndpoint(target)}{" "}
@@ -526,17 +541,17 @@ export function QualitySettings({
                         </div>
                       </div>
                       <div className="flex shrink-0 items-center gap-1.5">
-                        <span className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] text-foreground-secondary">
+                        <span className="rounded border border-border bg-surface px-1.5 py-0.5 text-[11px] text-foreground-secondary">
                           {target.method.toUpperCase()}
                         </span>
-                        <span className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] text-foreground-muted">
+                        <span className="rounded border border-border bg-surface px-1.5 py-0.5 text-[11px] text-foreground-muted">
                           {target.family.toUpperCase()}
                         </span>
                         <span
                           className={
                             target.enabled
-                              ? "rounded bg-success-soft px-1.5 py-0.5 text-[10px] text-success"
-                              : "rounded bg-surface-subtle px-1.5 py-0.5 text-[10px] text-foreground-muted"
+                              ? "rounded bg-success-soft px-1.5 py-0.5 text-[11px] text-success"
+                              : "rounded bg-surface-subtle px-1.5 py-0.5 text-[11px] text-foreground-muted"
                           }
                         >
                           {t(target.enabled ? "on" : "off")}

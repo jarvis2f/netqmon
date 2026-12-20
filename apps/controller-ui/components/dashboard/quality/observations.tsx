@@ -124,7 +124,6 @@ export function Observations({
   kind,
   onSelect,
   targets,
-  targetRevision,
   clients,
   applications,
 }: {
@@ -132,7 +131,6 @@ export function Observations({
   kind: "clients" | "applications" | "interfaces" | "targets";
   onSelect?: (id: string) => void;
   targets?: Map<string, Target>;
-  targetRevision?: string;
   clients?: Map<string, ClientSummary>;
   applications?: Map<string, ApplicationSummary>;
 }) {
@@ -142,6 +140,13 @@ export function Observations({
     direction: null,
   });
   const KindIcon = KIND_ICON[kind];
+  const peakRate =
+    kind === "interfaces"
+      ? Math.max(
+          1,
+          ...rows.flatMap((row) => [row.rx_bps ?? 0, row.tx_bps ?? 0]),
+        )
+      : 1;
 
   const sortedRows = useMemo(() => {
     if (!sort.columnId || !sort.direction) return rows;
@@ -172,17 +177,22 @@ export function Observations({
               className="flex min-w-0 cursor-pointer items-center gap-2.5 text-accent hover:underline"
               onClick={() => onSelect?.(row.id)}
             >
-              <Network className="size-4 shrink-0 text-foreground-muted" />
+              <span className="grid size-7 shrink-0 place-items-center rounded-md bg-accent-soft text-accent">
+                <Network className="size-4" />
+              </span>
               <span className="truncate font-medium">{ifaceName}</span>
+              <ChevronRight
+                className="size-3.5 text-foreground-muted"
+                aria-hidden
+              />
             </button>
           );
         }
 
         if (kind === "targets") {
           const meta = targets?.get(row.id);
-          const matchesRevision =
-            row.config_revision == null ||
-            row.config_revision === targetRevision;
+          const matchesTarget =
+            meta?.method === row.method && meta.family === row.family;
           const preset = meta && automaticTargetKind(meta.host);
           const displayName =
             (preset && meta?.label === meta?.host ? t(preset) : meta?.label) ||
@@ -190,7 +200,7 @@ export function Observations({
             (row.label && row.label !== row.id ? row.label : null) ||
             meta?.host ||
             row.id;
-          const endpoint = !matchesRevision
+          const endpoint = !matchesTarget
             ? null
             : preset
               ? t("automaticTarget", { name: t(preset) })
@@ -198,7 +208,7 @@ export function Observations({
                 ? formatTargetEndpoint(meta)
                 : null;
           const schedule =
-            meta && matchesRevision
+            meta && matchesTarget
               ? t("targetSchedule", {
                   interval: meta.interval_seconds,
                   timeout: meta.timeout_ms,
@@ -219,19 +229,14 @@ export function Observations({
                     {displayName}
                   </button>
                   {meta && !meta.enabled && (
-                    <span className="rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[10px] text-foreground-muted">
+                    <span className="rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] text-foreground-muted">
                       {t("paused")}
                     </span>
                   )}
                 </div>
                 {(endpoint || schedule) && (
-                  <div className="truncate font-mono text-[10px] text-foreground-muted">
+                  <div className="truncate text-[11px] text-foreground-muted">
                     {[endpoint, schedule].filter(Boolean).join(" · ")}
-                  </div>
-                )}
-                {row.config_revision && (
-                  <div className="text-[10px] text-foreground-muted">
-                    {t("targetRevision", { revision: row.config_revision })}
                   </div>
                 )}
               </div>
@@ -290,7 +295,7 @@ export function Observations({
                   {name}
                 </div>
                 {subtitle && (
-                  <div className="truncate font-mono text-[10px] text-foreground-muted">
+                  <div className="truncate text-[11px] text-foreground-muted">
                     {subtitle}
                   </div>
                 )}
@@ -354,7 +359,7 @@ export function Observations({
         cell: (row) => {
           const val = row.method?.toUpperCase();
           return val ? (
-            <span className="inline-flex items-center rounded border border-border bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground-secondary">
+            <span className="inline-flex items-center rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] font-medium text-foreground-secondary">
               {val}
             </span>
           ) : (
@@ -368,9 +373,7 @@ export function Observations({
         cell: (row) => {
           const val = row.family?.toUpperCase();
           return val ? (
-            <span className="font-mono text-[11px] text-foreground-secondary">
-              {val}
-            </span>
+            <span className="text-[11px] text-foreground-secondary">{val}</span>
           ) : (
             "—"
           );
@@ -382,7 +385,7 @@ export function Observations({
         cell: (row) => {
           const path = row.path;
           return path ? (
-            <span className="inline-flex items-center rounded border border-border bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] text-foreground-secondary">
+            <span className="inline-flex items-center rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] text-foreground-secondary">
               {path}
             </span>
           ) : (
@@ -404,12 +407,28 @@ export function Observations({
           const value = row[key];
           if (value == null)
             return <span className="text-foreground-muted">—</span>;
+          if (key === "drops")
+            return (
+              <span className={metricTone(key, value)}>
+                {reading(key, value)}
+              </span>
+            );
           return (
-            <span className={metricTone(key, value)}>
-              {key === "rx_bps" || key === "tx_bps"
-                ? formatBitrate(value)
-                : reading(key, value)}
-            </span>
+            <div className="ml-auto flex items-center justify-end gap-3">
+              <span
+                aria-hidden
+                className="hidden h-1 w-20 overflow-hidden rounded-full bg-surface-subtle sm:block"
+              >
+                <span
+                  className={cn(
+                    "block h-full rounded-full",
+                    key === "rx_bps" ? "bg-accent" : "bg-teal-500",
+                  )}
+                  style={{ width: `${(100 * value) / peakRate}%` }}
+                />
+              </span>
+              <span className="min-w-20">{formatBitrate(value)}</span>
+            </div>
           );
         },
       });
@@ -463,8 +482,16 @@ export function Observations({
           )}
         </div>
       </div>
+      {kind === "interfaces" && (
+        <p className="text-xs leading-relaxed text-foreground-muted">
+          {t("interfaceHint")}
+        </p>
+      )}
       <DataTable
-        columns={columns}
+        columns={columns.map((column) => ({
+          ...column,
+          tooltip: t(`headers.${column.id === "label" ? kind : column.id}`),
+        }))}
         data={sortedRows}
         sortState={sort}
         onSortChange={setSort}
@@ -545,7 +572,6 @@ function InterfaceDetails({
             <div className="text-foreground-muted">
               {t("interfaceGeneration", {
                 generation,
-                revision: source.config_revision ?? "—",
               })}
             </div>
           </div>
@@ -571,7 +597,12 @@ function InterfaceDetails({
     ),
   ];
   return (
-    <SidePanel open onClose={onClose} title={row.label || row.id}>
+    <SidePanel
+      open
+      width="lg"
+      onClose={onClose}
+      title={row.path || row.label || row.id}
+    >
       {current && !current.data ? (
         <div role="alert" className="space-y-2 text-sm">
           <p>{t("loadError")}</p>
@@ -584,15 +615,13 @@ function InterfaceDetails({
         </div>
       ) : (
         <DataTable
-          columns={columns}
+          columns={columns.map((column) => ({
+            ...column,
+            tooltip: t(`headers.${column.id}`),
+          }))}
           data={current?.data?.items ?? []}
           keyExtractor={(source) =>
-            [
-              source.id,
-              source.method,
-              source.family,
-              source.config_revision,
-            ].join("/")
+            [source.id, source.method, source.family].join("/")
           }
           loading={!current}
           emptyState={

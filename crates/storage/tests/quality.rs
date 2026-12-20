@@ -99,9 +99,9 @@ fn create_quality_database(path: &Path, page_size: u32, version: i64) {
     .unwrap();
     db.execute_batch(include_str!("../../../migrations/quality/001.sql"))
         .unwrap();
-    if version != 1 {
+    if version != 2 {
         db.execute(
-            "UPDATE quality_schema_migrations SET version=?1 WHERE rowid=1",
+            "UPDATE quality_schema_migrations SET version=?1 WHERE rowid=2",
             params![version],
         )
         .unwrap();
@@ -139,7 +139,7 @@ fn batch(
         gateway_id: gateway.to_owned(),
         stream_id: stream.to_owned(),
         sequence,
-        quality_protocol_version: 1,
+        quality_protocol_version: netqmon_protocol::quality::VERSION,
         observations,
         ..Default::default()
     }
@@ -164,7 +164,6 @@ fn active_obs(
     method: &str,
     path: &str,
     family: &str,
-    revision: u64,
     at_ms: u64,
     metrics: QualityMetrics,
 ) -> QualityObservation {
@@ -172,7 +171,6 @@ fn active_obs(
         observed_at_ms: at_ms,
         path: path.to_owned(),
         family: family.to_owned(),
-        config_revision: revision,
         metrics: Some(metrics),
         detail: Some(Detail::Active(ActiveProbeWindow {
             target_id: target_id.to_owned(),
@@ -202,7 +200,6 @@ fn tcp_obs(
         family: "ipv4".to_owned(),
         client_id: client_id.to_owned(),
         quality_flow_id: flow_id.to_owned(),
-        config_revision: 1,
         grant_id: grant_id.to_owned(),
         metrics: Some(metrics),
         detail: Some(Detail::Tcp(TcpQualityWindow {
@@ -325,7 +322,6 @@ fn replay_conflicts_tombstones_and_rollback_are_atomic() {
             "icmp",
             "wan",
             "ipv4",
-            1,
             BASE,
             attempt_metrics(2),
         )],
@@ -334,7 +330,10 @@ fn replay_conflicts_tombstones_and_rollback_are_atomic() {
     assert_eq!(ack1.gateway_id, GATEWAY);
     assert_eq!(ack1.stream_id, STREAM);
     assert_eq!(ack1.sequence, 1);
-    assert_eq!(ack1.quality_protocol_version, 1);
+    assert_eq!(
+        ack1.quality_protocol_version,
+        netqmon_protocol::quality::VERSION
+    );
     assert_eq!(ack1.license_filtered, 0);
 
     let replay = store
@@ -363,7 +362,6 @@ fn replay_conflicts_tombstones_and_rollback_are_atomic() {
                 "icmp",
                 "wan",
                 "ipv4",
-                1,
                 BASE + 10_000,
                 attempt_metrics(2),
             ),
@@ -372,7 +370,6 @@ fn replay_conflicts_tombstones_and_rollback_are_atomic() {
                 "icmp",
                 "wan",
                 "ipv4",
-                1,
                 BASE + 10_000,
                 attempt_metrics(2),
             ),
@@ -411,7 +408,6 @@ fn replay_conflicts_tombstones_and_rollback_are_atomic() {
             "icmp",
             "wan",
             "ipv4",
-            1,
             BASE + 20_000,
             attempt_metrics(7),
         )],
@@ -444,7 +440,6 @@ fn replay_conflicts_tombstones_and_rollback_are_atomic() {
         "icmp",
         "wan",
         "ipv4",
-        1,
         BASE + 30_000,
         attempt_metrics(3),
     );
@@ -459,7 +454,6 @@ fn replay_conflicts_tombstones_and_rollback_are_atomic() {
                 "icmp",
                 "wan",
                 "ipv4",
-                1,
                 BASE + 30_000,
                 attempt_metrics(3),
             ),
@@ -496,7 +490,6 @@ fn replay_conflicts_tombstones_and_rollback_are_atomic() {
             "icmp",
             "wan",
             "ipv4",
-            1,
             BASE + 2 * DAY,
             attempt_metrics(1),
         )],
@@ -571,7 +564,6 @@ fn bucket_aggregation_alignment_and_query_windows() {
             "icmp",
             "wan",
             "ipv4",
-            1,
             BASE + SECOND,
             m1,
         )],
@@ -585,7 +577,6 @@ fn bucket_aggregation_alignment_and_query_windows() {
             "icmp",
             "wan",
             "ipv4",
-            1,
             BASE + 5 * SECOND,
             m2,
         )],
@@ -594,7 +585,6 @@ fn bucket_aggregation_alignment_and_query_windows() {
         observed_at_ms: BASE + 7 * SECOND,
         path: "wan".to_owned(),
         family: String::new(),
-        config_revision: 1,
         metrics: Some(QualityMetrics {
             observed: 1,
             eligible: 1,
@@ -682,7 +672,6 @@ fn bucket_aggregation_alignment_and_query_windows() {
     assert_eq!(items[0]["method"], json!("icmp"));
     assert_eq!(items[0]["family"], json!("ipv4"));
     assert_eq!(items[0]["path"], json!("wan"));
-    assert_eq!(items[0]["config_revision"], json!("1"));
     assert_eq!(items[0]["attempts"], json!(6));
 
     let interface_filters = filters(&[("download_bps", "100000000"), ("upload_bps", "50000000")]);
@@ -730,7 +719,6 @@ fn bucket_aggregation_alignment_and_query_windows() {
             "tcp",
             "wan",
             "ipv4",
-            1,
             BASE + 9 * SECOND,
             attempt_metrics(1),
         )],
@@ -763,7 +751,6 @@ fn permission_filtering_and_pro_query_boundaries() {
         "icmp",
         "wan",
         "ipv4",
-        1,
         BASE,
         attempt_metrics(9),
     );
@@ -795,7 +782,6 @@ fn permission_filtering_and_pro_query_boundaries() {
         observed_at_ms: BASE + SECOND,
         path: "wan".to_owned(),
         family: "ipv4".to_owned(),
-        config_revision: 1,
         metrics: Some(attempt_metrics(9)),
         detail: Some(Detail::Dns(DnsQualityWindow {
             scope: "lan".to_owned(),
@@ -910,7 +896,7 @@ fn detail_key_admission_is_bounded_per_minute() {
 }
 
 #[test]
-fn late_attribution_correction_is_idempotent_and_revision_bounded() {
+fn late_attribution_correction_is_idempotent_and_evidence_order_bounded() {
     let (_dir, path) = temp_path("quality.sqlite3");
     let mut store = QualityStore::open(&path).unwrap();
     let now = BASE + 10 * SECOND;
@@ -1035,7 +1021,7 @@ fn late_attribution_correction_is_idempotent_and_revision_bounded() {
         let mut stmt = store
             .connection()
             .prepare(
-                "SELECT revision,client_id,application_id FROM quality_attribution_pending
+                "SELECT evidence_order,client_id,application_id FROM quality_attribution_pending
                  ORDER BY rowid",
             )
             .unwrap();
@@ -1045,8 +1031,8 @@ fn late_attribution_correction_is_idempotent_and_revision_bounded() {
             .collect()
     };
     assert_eq!(rows.len(), 2);
-    for (revision, client, app) in rows {
-        assert_eq!(revision, 1u64.to_be_bytes());
+    for (evidence_order, client, app) in rows {
+        assert_eq!(evidence_order, 1u64.to_be_bytes());
         assert_eq!(client, "client-new");
         assert_eq!(app, "app-new");
     }
@@ -1153,7 +1139,6 @@ fn late_attribution_correction_is_idempotent_and_revision_bounded() {
         family: "ipv4".to_owned(),
         client_id: "client-a".to_owned(),
         quality_flow_id: flow.to_owned(),
-        config_revision: 1,
         grant_id: "grant-1".to_owned(),
         detail: Some(Detail::Attribution(AttributionRevision {
             first_seen_ns: 123,
@@ -1199,7 +1184,6 @@ fn retention_timeliness_and_maintenance_expire_correctly() {
                 "icmp",
                 "wan",
                 "ipv4",
-                1,
                 recent,
                 attempt_metrics(2),
             )],
@@ -1213,7 +1197,6 @@ fn retention_timeliness_and_maintenance_expire_correctly() {
                 "icmp",
                 "wan",
                 "ipv4",
-                1,
                 old_two_days,
                 attempt_metrics(4),
             )],
@@ -1227,7 +1210,6 @@ fn retention_timeliness_and_maintenance_expire_correctly() {
                 "icmp",
                 "wan",
                 "ipv4",
-                1,
                 expired,
                 attempt_metrics(8),
             )],
@@ -1241,7 +1223,6 @@ fn retention_timeliness_and_maintenance_expire_correctly() {
                 "icmp",
                 "wan",
                 "ipv4",
-                1,
                 boundary,
                 attempt_metrics(16),
             )],
@@ -1272,7 +1253,6 @@ fn retention_timeliness_and_maintenance_expire_correctly() {
                 family: "ipv4".to_owned(),
                 client_id: "client-1".to_owned(),
                 quality_flow_id: "flow-attr".to_owned(),
-                config_revision: 1,
                 grant_id: "grant-1".to_owned(),
                 detail: Some(Detail::Attribution(AttributionRevision {
                     first_seen_ns: 1,
@@ -1361,7 +1341,6 @@ fn retention_timeliness_and_maintenance_expire_correctly() {
             "icmp",
             "wan",
             "ipv4",
-            1,
             old_two_days,
             attempt_metrics(999),
         )],
@@ -1410,7 +1389,6 @@ fn backup_snapshot_is_independent_and_integrity_checked() {
             "icmp",
             "wan",
             "ipv4",
-            1,
             BASE + SECOND,
             attempt_metrics(4),
         )],
@@ -1464,7 +1442,6 @@ fn backup_snapshot_is_independent_and_integrity_checked() {
             "icmp",
             "wan",
             "ipv4",
-            1,
             BASE + 10 * SECOND,
             attempt_metrics(5),
         )],
@@ -1584,7 +1561,6 @@ fn storage_pressure_rejects_metrics_and_detail_at_thresholds() {
             "icmp",
             "wan",
             "ipv4",
-            1,
             BASE + 3 * SECOND,
             attempt_metrics(9),
         )],
@@ -1629,7 +1605,6 @@ fn maintenance_pressure_evicts_bounded_detail_and_preserves_summaries() {
                 "icmp",
                 "wan",
                 "ipv4",
-                1,
                 BASE - index * 10_000,
                 attempt_metrics(1),
             )
@@ -1734,7 +1709,7 @@ fn unsupported_schema_version_is_rejected() {
         store
             .connection()
             .execute(
-                "UPDATE quality_schema_migrations SET version=2 WHERE rowid=1",
+                "UPDATE quality_schema_migrations SET version=3 WHERE rowid=2",
                 [],
             )
             .unwrap();
@@ -1748,7 +1723,7 @@ fn unsupported_schema_version_is_rejected() {
 #[test]
 fn incompatible_page_size_is_rejected_without_side_effects() {
     let (dir, path) = temp_path("quality-8k.sqlite3");
-    create_quality_database(&path, 8192, 1);
+    create_quality_database(&path, 8192, 2);
     #[cfg(unix)]
     set_file_mode(&path, 0o640);
     let before = snapshot_database(&path);
@@ -1775,7 +1750,7 @@ fn incompatible_page_size_is_rejected_without_side_effects() {
 #[test]
 fn unsupported_schema_version_is_rejected_before_permission_changes() {
     let (dir, path) = temp_path("quality-v2.sqlite3");
-    create_quality_database(&path, 4096, 2);
+    create_quality_database(&path, 4096, 3);
     #[cfg(unix)]
     set_file_mode(&path, 0o640);
     let before = snapshot_database(&path);
@@ -1802,7 +1777,7 @@ fn unsupported_schema_version_is_rejected_before_permission_changes() {
 #[test]
 fn normal_4kib_quality_database_opens_and_backs_up() {
     let (dir, path) = temp_path("quality-4k.sqlite3");
-    create_quality_database(&path, 4096, 1);
+    create_quality_database(&path, 4096, 2);
     #[cfg(unix)]
     set_file_mode(&path, 0o640);
 
@@ -1860,7 +1835,6 @@ fn reader_is_read_only_and_holds_independent_snapshots() {
             "icmp",
             "wan",
             "ipv4",
-            1,
             BASE + SECOND,
             attempt_metrics(4),
         )],
@@ -1904,7 +1878,6 @@ fn reader_is_read_only_and_holds_independent_snapshots() {
             "icmp",
             "wan",
             "ipv4",
-            1,
             BASE + 10 * SECOND,
             attempt_metrics(5),
         )],
@@ -1943,7 +1916,6 @@ fn backup_existing_snapshots_live_store_and_refuses_overwrite() {
             "icmp",
             "wan",
             "ipv4",
-            1,
             BASE + SECOND,
             attempt_metrics(4),
         )],
@@ -1983,7 +1955,6 @@ fn backup_existing_snapshots_live_store_and_refuses_overwrite() {
             "icmp",
             "wan",
             "ipv4",
-            1,
             BASE + 10 * SECOND,
             attempt_metrics(5),
         )],
@@ -2034,7 +2005,7 @@ fn backup_existing_rejects_invalid_sources() {
         store
             .connection()
             .execute(
-                "UPDATE quality_schema_migrations SET version=2 WHERE rowid=1",
+                "UPDATE quality_schema_migrations SET version=3 WHERE rowid=2",
                 [],
             )
             .unwrap();

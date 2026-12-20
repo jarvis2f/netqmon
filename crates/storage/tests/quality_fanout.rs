@@ -25,7 +25,7 @@ const STREAM: &str = "0123456789abcdef0123456789abcdef";
 
 const FANOUT_CLIENTS: usize = 32;
 const FANOUT_MINUTES: u64 = 24 * 60;
-const FANOUT_REVISION_MINUTES: u64 = 6 * 60;
+const FANOUT_PATH_MINUTES: u64 = 6 * 60;
 const FANOUT_OBS_ATTEMPTS: u64 = 2;
 const FANOUT_OBS_LATENCY_SUM_US: u64 = 3_000;
 const FANOUT_OBS_MIN_US: u64 = 1_000;
@@ -47,7 +47,7 @@ fn batch(sequence: u64, observations: Vec<QualityObservation>) -> QualityBatch {
         gateway_id: GATEWAY.to_owned(),
         stream_id: STREAM.to_owned(),
         sequence,
-        quality_protocol_version: 1,
+        quality_protocol_version: netqmon_protocol::quality::VERSION,
         observations,
         ..Default::default()
     }
@@ -75,7 +75,6 @@ fn tcp_obs_custom(
     grant_id: &str,
     family: &str,
     path: &str,
-    revision: u64,
     deep: bool,
     retransmitted: u64,
     segments: u64,
@@ -87,7 +86,6 @@ fn tcp_obs_custom(
         family: family.to_owned(),
         client_id: client_id.to_owned(),
         quality_flow_id: flow_id.to_owned(),
-        config_revision: revision,
         grant_id: grant_id.to_owned(),
         metrics: Some(metrics),
         detail: Some(Detail::Tcp(TcpQualityWindow {
@@ -115,7 +113,6 @@ fn tcp_obs(
         grant_id,
         "ipv4",
         "wan",
-        1,
         deep,
         if deep { 10 } else { 0 },
         if deep { 100 } else { 0 },
@@ -129,7 +126,6 @@ fn dns_obs(
     grant_id: &str,
     family: &str,
     path: &str,
-    revision: u64,
     metrics: QualityMetrics,
 ) -> QualityObservation {
     QualityObservation {
@@ -137,7 +133,6 @@ fn dns_obs(
         path: path.to_owned(),
         family: family.to_owned(),
         client_id: client_id.to_owned(),
-        config_revision: revision,
         grant_id: grant_id.to_owned(),
         metrics: Some(metrics),
         detail: Some(Detail::Dns(DnsQualityWindow {
@@ -186,7 +181,7 @@ fn assert_close(value: &Value, expected: f64) {
     );
 }
 
-type ClientKey = (String, String, String, String, String);
+type ClientKey = (String, String, String, String);
 
 fn item_key(item: &Value) -> ClientKey {
     (
@@ -194,7 +189,6 @@ fn item_key(item: &Value) -> ClientKey {
         item["method"].as_str().unwrap().to_owned(),
         item["family"].as_str().unwrap().to_owned(),
         item["path"].as_str().unwrap().to_owned(),
-        item["config_revision"].as_str().unwrap().to_owned(),
     )
 }
 
@@ -285,8 +279,8 @@ fn seed_fanout(store: &mut QualityStore) -> Result<(), String> {
         let mut insert = tx
             .prepare(
                 "INSERT INTO quality_bucket(gateway_id,dimension,deep,width_ms,at_ms,id,method,
-                 family,path,config_revision,stats,latest_observed_at,ingested_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                 family,path,stats,latest_observed_at,ingested_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             )
             .map_err(|error| format!("prepare bucket insert: {error}"))?;
         let widths = [(MINUTE, 1_u64), (15 * MINUTE, 15_u64), (HOUR, 60_u64)];
@@ -295,15 +289,15 @@ fn seed_fanout(store: &mut QualityStore) -> Result<(), String> {
             for bucket_index in 0..bucket_count {
                 let at_ms = BASE + bucket_index * width;
                 let first_minute = bucket_index * bucket_minutes;
-                let revision = 1 + first_minute / FANOUT_REVISION_MINUTES;
+                let path_group = 1 + first_minute / FANOUT_PATH_MINUTES;
                 let last_minute = first_minute + bucket_minutes - 1;
-                if 1 + last_minute / FANOUT_REVISION_MINUTES != revision {
+                if 1 + last_minute / FANOUT_PATH_MINUTES != path_group {
                     return Err(format!(
-                        "fanout bucket at {at_ms} crosses revision boundary"
+                        "fanout bucket at {at_ms} crosses path_group boundary"
                     ));
                 }
                 let latest_observed_at = at_ms + (bucket_minutes - 1) * MINUTE;
-                let revision_text = revision.to_string();
+                let path_group_text = path_group.to_string();
 
                 for client_index in 0..FANOUT_CLIENTS {
                     let id = format!("client-{client_index:02}");
@@ -323,8 +317,7 @@ fn seed_fanout(store: &mut QualityStore) -> Result<(), String> {
                             id,
                             "passive_tcp",
                             "ipv4",
-                            "wan",
-                            revision_text,
+                            path_group_text,
                             stats,
                             i64::try_from(latest_observed_at).unwrap(),
                             i64::try_from(BASE + DAY).unwrap()
@@ -355,8 +348,7 @@ fn seed_fanout(store: &mut QualityStore) -> Result<(), String> {
                             id,
                             "passive_tcp",
                             "ipv4",
-                            "wan",
-                            revision_text,
+                            path_group_text,
                             stats,
                             i64::try_from(latest_observed_at).unwrap(),
                             i64::try_from(BASE + DAY).unwrap()
@@ -475,7 +467,8 @@ fn run_fanout_stress(report: &mut Map<String, Value>) -> Result<(), String> {
 
     let expected_keys: Vec<(String, String)> = (0..FANOUT_CLIENTS)
         .flat_map(|client| {
-            (1..=4_u64).map(move |revision| (format!("client-{client:02}"), revision.to_string()))
+            (1..=4_u64)
+                .map(move |path_group| (format!("client-{client:02}"), path_group.to_string()))
         })
         .collect();
     report.insert(
@@ -484,8 +477,8 @@ fn run_fanout_stress(report: &mut Map<String, Value>) -> Result<(), String> {
             "clients": FANOUT_CLIENTS,
             "minutes": FANOUT_MINUTES,
             "observations": FANOUT_CLIENTS as u64 * FANOUT_MINUTES,
-            "revision_minutes": FANOUT_REVISION_MINUTES,
-            "revisions": 4,
+            "path_group_minutes": FANOUT_PATH_MINUTES,
+            "path_groups": 4,
             "from_ms": FANOUT_WINDOW_FROM,
             "to_ms": FANOUT_WINDOW_TO,
             "page_limit": FANOUT_PAGE_LIMIT,
@@ -557,26 +550,25 @@ fn run_fanout_stress(report: &mut Map<String, Value>) -> Result<(), String> {
         }
         let mut page_attempts = 0_u64;
         for (index, item) in items.iter().enumerate() {
-            let (expected_id, expected_revision) = &expected_slice[index];
+            let (expected_id, expected_path_group) = &expected_slice[index];
             let id = item["id"].as_str().unwrap_or("");
-            let revision = item["config_revision"].as_str().unwrap_or("");
-            if id != expected_id || revision != expected_revision {
+            let path_group = item["path"].as_str().unwrap_or("");
+            if id != expected_id || path_group != expected_path_group {
                 return Err(format!(
-                    "page {page} row {index} key ({id}, {revision}) != expected ({expected_id}, {expected_revision})"
+                    "page {page} row {index} key ({id}, {path_group}) != expected ({expected_id}, {expected_path_group})"
                 ));
             }
             if item["label"].as_str() != Some(id)
                 || item["method"].as_str() != Some("passive_tcp")
                 || item["family"].as_str() != Some("ipv4")
-                || item["path"].as_str() != Some("wan")
                 || item["source"].as_str() != Some("passive_tcp")
             {
                 return Err(format!("page {page} row {index} metadata mismatch: {item}"));
             }
-            let expected_minutes = if expected_revision == "1" {
-                FANOUT_REVISION_MINUTES - 1
+            let expected_minutes = if expected_path_group == "1" {
+                FANOUT_PATH_MINUTES - 1
             } else {
-                FANOUT_REVISION_MINUTES
+                FANOUT_PATH_MINUTES
             };
             let expected_attempts = expected_minutes * FANOUT_OBS_ATTEMPTS;
             let expected_count = expected_minutes * FANOUT_OBS_ATTEMPTS;
@@ -607,10 +599,10 @@ fn run_fanout_stress(report: &mut Map<String, Value>) -> Result<(), String> {
                     "page {page} row {index} retransmission_pct mismatch: {item}"
                 ));
             }
-            let key = (id.to_owned(), revision.to_owned());
+            let key = (id.to_owned(), path_group.to_owned());
             if !seen.insert(key) {
                 return Err(format!(
-                    "duplicate key across pages: {id} revision {revision}"
+                    "duplicate key across pages: {id} path_group {path_group}"
                 ));
             }
             page_attempts += attempts;
@@ -710,26 +702,26 @@ fn run_fanout_stress(report: &mut Map<String, Value>) -> Result<(), String> {
         .ok_or_else(|| format!("applications items missing: {applications}"))?;
     if app_items.len() != 4 || applications["has_more"].as_bool() != Some(false) {
         return Err(format!(
-            "applications expected 4 revision rows: {applications}"
+            "applications expected 4 path_group rows: {applications}"
         ));
     }
     let mut app_attempts = 0_u64;
     for (index, item) in app_items.iter().enumerate() {
-        let expected_revision = (index + 1).to_string();
+        let expected_path_group = (index + 1).to_string();
         if item["id"].as_str() != Some("unattributed")
-            || item["config_revision"].as_str() != Some(expected_revision.as_str())
+            || item["path"].as_str() != Some(expected_path_group.as_str())
         {
             return Err(format!("application row {index} metadata mismatch: {item}"));
         }
         let expected = if index == 0 {
-            (FANOUT_REVISION_MINUTES - 1) * FANOUT_CLIENTS as u64 * FANOUT_OBS_ATTEMPTS
+            (FANOUT_PATH_MINUTES - 1) * FANOUT_CLIENTS as u64 * FANOUT_OBS_ATTEMPTS
         } else {
-            FANOUT_REVISION_MINUTES * FANOUT_CLIENTS as u64 * FANOUT_OBS_ATTEMPTS
+            FANOUT_PATH_MINUTES * FANOUT_CLIENTS as u64 * FANOUT_OBS_ATTEMPTS
         };
         let attempts = item["attempts"].as_u64().unwrap_or(u64::MAX);
         if attempts != expected {
             return Err(format!(
-                "application revision {} attempts {attempts} != expected {expected}",
+                "application path_group {} attempts {attempts} != expected {expected}",
                 index + 1
             ));
         }
@@ -782,7 +774,7 @@ fn run_fanout_stress(report: &mut Map<String, Value>) -> Result<(), String> {
             "unique_source_keys": seen.len(),
             "attempts_total": total_attempts,
             "sample_count_total": total_sample_count,
-            "boundary_first_bucket_excluded": "minute at BASE excluded by non-aligned from_ms; revision 1 has 359 minutes per client",
+            "boundary_first_bucket_excluded": "minute at BASE excluded by non-aligned from_ms; path_group 1 has 359 minutes per client",
             "basic_clients_hidden": true,
             "basic_applications_rejected": true,
             "application_rows": app_items.len(),
@@ -1063,13 +1055,12 @@ fn paginated_clients_are_deduplicated_and_filters_apply_to_every_page() {
     let mut observations = Vec::new();
     let mut expected = BTreeSet::new();
     for client in ["client-a", "client-b", "client-c"] {
-        for revision in [1_u64, 2] {
+        for route in ["wan", "wan2"] {
             expected.insert((
                 client.to_owned(),
                 "passive_tcp".to_owned(),
                 "ipv4".to_owned(),
-                "wan".to_owned(),
-                revision.to_string(),
+                route.to_owned(),
             ));
             for at in [BASE + SECOND, BASE + MINUTE + SECOND] {
                 observations.push(tcp_obs_custom(
@@ -1078,8 +1069,7 @@ fn paginated_clients_are_deduplicated_and_filters_apply_to_every_page() {
                     "",
                     "",
                     "ipv4",
-                    "wan",
-                    revision,
+                    route,
                     true,
                     1,
                     10,
@@ -1095,7 +1085,6 @@ fn paginated_clients_are_deduplicated_and_filters_apply_to_every_page() {
             "grant-1",
             "ipv4",
             "wan",
-            1,
             attempt_metrics(1),
         ));
         observations.push(tcp_obs_custom(
@@ -1105,7 +1094,6 @@ fn paginated_clients_are_deduplicated_and_filters_apply_to_every_page() {
             "",
             "ipv6",
             "lan",
-            1,
             true,
             1,
             10,
@@ -1117,14 +1105,12 @@ fn paginated_clients_are_deduplicated_and_filters_apply_to_every_page() {
         "passive_dns".to_owned(),
         "ipv4".to_owned(),
         "wan".to_owned(),
-        "1".to_owned(),
     ));
     expected.insert((
         "client-a".to_owned(),
         "passive_tcp".to_owned(),
         "ipv6".to_owned(),
         "lan".to_owned(),
-        "1".to_owned(),
     ));
     let allowed = vec![true; observations.len()];
     store
@@ -1213,25 +1199,24 @@ fn paginated_clients_are_deduplicated_and_filters_apply_to_every_page() {
                 "passive_tcp".to_owned(),
                 "ipv6".to_owned(),
                 "lan".to_owned(),
-                "1".to_owned(),
             )
         );
     }
 
-    let revision_expected: Vec<ClientKey> = expected
+    let route_expected: Vec<ClientKey> = expected
         .iter()
-        .filter(|key| key.4 == "1")
+        .filter(|key| key.3 == "wan")
         .cloned()
         .collect();
-    let mut revision_seen = Vec::new();
+    let mut route_seen = Vec::new();
     for (page, expected_rows, expected_has_more) in
-        [(1_u64, 3_usize, true), (2_u64, 2_usize, false)]
+        [(1_u64, 3_usize, true), (2_u64, 1_usize, false)]
     {
         let filtered = store
             .query(
                 GATEWAY,
                 "clients",
-                &page_filters(3, page, &[("config_revision", "1")]),
+                &page_filters(3, page, &[("path", "wan")]),
                 true,
             )
             .unwrap();
@@ -1240,10 +1225,10 @@ fn paginated_clients_are_deduplicated_and_filters_apply_to_every_page() {
         assert_eq!(items.len(), expected_rows);
         for item in items {
             assert_eq!(item["attempts"], json!(2));
-            revision_seen.push(item_key(item));
+            route_seen.push(item_key(item));
         }
     }
-    assert_eq!(revision_seen, revision_expected);
+    assert_eq!(route_seen, route_expected);
 
     let client_b = store
         .query(
@@ -1268,14 +1253,12 @@ fn paginated_clients_are_deduplicated_and_filters_apply_to_every_page() {
                 "passive_tcp".to_owned(),
                 "ipv4".to_owned(),
                 "wan".to_owned(),
-                "1".to_owned(),
             ),
             (
                 "client-b".to_owned(),
                 "passive_tcp".to_owned(),
                 "ipv4".to_owned(),
-                "wan".to_owned(),
-                "2".to_owned(),
+                "wan2".to_owned(),
             ),
         ]
     );
@@ -1290,7 +1273,7 @@ fn paginated_clients_are_deduplicated_and_filters_apply_to_every_page() {
                 &[
                     ("client_id", "client-a"),
                     ("method", "passive_tcp"),
-                    ("config_revision", "2"),
+                    ("path", "wan2"),
                 ],
             ),
             true,
@@ -1305,8 +1288,7 @@ fn paginated_clients_are_deduplicated_and_filters_apply_to_every_page() {
             "client-a".to_owned(),
             "passive_tcp".to_owned(),
             "ipv4".to_owned(),
-            "wan".to_owned(),
-            "2".to_owned(),
+            "wan2".to_owned(),
         )
     );
     assert_eq!(items[0]["attempts"], json!(2));
@@ -1320,15 +1302,7 @@ fn entity_pages_merge_sources_without_counting_basic_and_deep_twice() {
     let observations = vec![
         tcp_obs(at, "client-a", "", "", false, attempt_metrics(2)),
         tcp_obs(at, "client-a", "", "grant-1", true, attempt_metrics(2)),
-        dns_obs(
-            at,
-            "client-a",
-            "grant-1",
-            "ipv6",
-            "lan",
-            2,
-            attempt_metrics(3),
-        ),
+        dns_obs(at, "client-a", "grant-1", "ipv6", "lan", attempt_metrics(3)),
         tcp_obs(at, "client-b", "", "grant-1", true, attempt_metrics(4)),
     ];
     store
@@ -1503,7 +1477,6 @@ fn clients_and_applications_apply_pro_and_filter_boundaries() {
     assert_eq!(items[0]["method"], json!("passive_tcp"));
     assert_eq!(items[0]["family"], json!("ipv4"));
     assert_eq!(items[0]["path"], json!("wan"));
-    assert_eq!(items[0]["config_revision"], json!("1"));
     assert_eq!(items[0]["attempts"], json!(2));
     assert_close(&items[0]["retransmission_pct"], 10.0);
     assert_eq!(items[1]["id"], json!("unattributed"));

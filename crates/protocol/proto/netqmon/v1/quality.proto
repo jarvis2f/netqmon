@@ -22,7 +22,7 @@ message QualityObservation {
   string family = 3;
   string client_id = 4;
   string quality_flow_id = 5;
-  uint64 config_revision = 6;
+  reserved 6;
   string grant_id = 7;
   QualityMetrics metrics = 8;
   oneof detail {
@@ -140,14 +140,12 @@ message QualitySettings {
   repeated QualityTarget targets = 9;
 }
 message QualityConfigSnapshot {
-  string config_epoch = 1;
-  uint64 revision = 2;
+  reserved 1, 2;
   string hash = 3;
   QualitySettings desired = 4;
 }
 message QualityConfigAck {
-  string config_epoch = 1;
-  uint64 revision = 2;
+  reserved 1, 2;
   string hash = 3;
   string status = 4;
   repeated string reasons = 5;
@@ -158,7 +156,7 @@ message QualityFeatureGrant {
   uint64 generation = 2;
   uint64 ttl_ms = 3;
   repeated string allowed_features = 4;
-  uint64 revision = 5;
+  reserved 5;
 }
 message QualityConfigSyncRequest {
   string gateway_id = 1;

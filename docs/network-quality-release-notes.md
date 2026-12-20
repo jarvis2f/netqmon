@@ -1,8 +1,8 @@
 # Network Quality — Unreleased Candidate Release Notes / 网络质量 — 未发布候选说明
 
-> **Status / 状态:** Target **v1.2.2-beta.3** — **unreleased beta candidate**. This note covers the candidate only; the beta build has not been released yet. Real-device data-plane validation, 24-hour real-Agent validation, and performance and network-environment validation do not block this beta. After the beta build is published, users validate it on their own networks. Those validations remain unverified and are not claimed as passed. Existing known limitations and formal-release verification requirements still apply. Do not treat it as production-ready.
+> **Status / 状态:** Target **v1.2.2-beta.5** — **unreleased beta candidate**. This note covers the candidate only; the beta build has not been released yet. Real-device data-plane validation, 24-hour real-Agent validation, and performance and network-environment validation do not block this beta. After the beta build is published, users validate it on their own networks. Those validations remain unverified and are not claimed as passed. Existing known limitations and formal-release verification requirements still apply. Do not treat it as production-ready.
 >
-> **目标版本 v1.2.2-beta.3 — 未发布 beta 候选。** 本说明仅描述候选范围；beta 构建尚未发布。真实设备数据面验证、24 小时真实 Agent 验证以及性能和网络环境验证不再阻断本次 beta。beta 构建发布后，由使用者在自己的网络上自行验收。上述验证仍未完成，不表述为已通过。现有已知限制与正式版验证要求继续适用。请勿视为生产就绪。
+> **目标版本 v1.2.2-beta.5 — 未发布 beta 候选。** 本说明仅描述候选范围；beta 构建尚未发布。真实设备数据面验证、24 小时真实 Agent 验证以及性能和网络环境验证不再阻断本次 beta。beta 构建发布后，由使用者在自己的网络上自行验收。上述验证仍未完成，不表述为已通过。现有已知限制与正式版验证要求继续适用。请勿视为生产就绪。
 >
 > User guide / 使用指南: [简体中文](network-quality.zh-CN.md) · [English operations and protocol reference](network-quality.md)
 
@@ -10,7 +10,7 @@
 
 ### Beta status
 
-- The target version is v1.2.2-beta.3 and has not been released yet; these notes describe a beta candidate, not a formal release.
+- The target version is v1.2.2-beta.5 and has not been released yet; these notes describe a beta candidate, not a formal release.
 - After the beta build is published, users validate it on their own networks. Real-device data-plane validation, 24-hour real-Agent validation, and performance and network-environment validation do not block this beta.
 - Those validations have not passed and are not claimed as passed. They remain required before formal release, and the known limitations below continue to apply.
 
@@ -29,8 +29,9 @@
 
 ### Upgrade and compatibility
 
-- Additive and independent: no traffic, policy or ClickHouse migration is required. The quality database uses schema version 1 with 4096-byte (4 KiB) pages; there is no migration between quality schema versions yet.
-- Older Collectors return `404`/`405` for quality routes; the newer Agent backs off quality for 900 seconds and continues telemetry/policy. Older Agents ignore quality endpoints and send no quality data. Desired snapshots expire after 24 hours, after which local defaults apply.
+- Upgrade the Agent and Collector together. Keep the old Beta quality database and sidecars offline, start with a fresh quality database and reconfigure probes.
+- Independent: no traffic, policy or ClickHouse migration is required. The quality database uses schema version 2 with 4096-byte (4 KiB) pages; there is no migration between quality schema versions yet.
+- Roll back the Agent, Collector and quality database together. There is no conversion of Beta data.
 - The stock `docker-compose.yml` forwards only listed variables; add `NETQMON_QUALITY_DB_PATH` to the `controller` service `environment:` list if overriding the default. Back up before upgrading or changing data, and validate the candidate in an isolated environment.
 
 ### Backup and restore
@@ -44,7 +45,7 @@ docker compose exec controller mkdir -p /data/backup
 docker compose exec controller netqmon-collector quality-backup /data/quality.sqlite3 /data/backup/quality.sqlite3
 ```
 
-`SOURCE` is opened read-only and must be a schema-1 quality database with 4 KiB pages. The command writes a temporary file, verifies `PRAGMA quick_check` is `ok`, fsyncs and publishes no-clobber with mode `0600`. Never copy a live `quality.sqlite3` while the Collector is writing. Offline backup with the Collector stopped (`docker compose stop controller`) uses SQLite's backup API:
+`SOURCE` is opened read-only and must be a schema-2 quality database with 4 KiB pages. The command writes a temporary file, verifies `PRAGMA quick_check` is `ok`, fsyncs and publishes no-clobber with mode `0600`. Never copy a live `quality.sqlite3` while the Collector is writing. Offline backup with the Collector stopped (`docker compose stop controller`) uses SQLite's backup API:
 
 ```sh
 sqlite3 /path/to/quality.sqlite3 ".backup '/path/to/backup/quality.sqlite3'"
@@ -63,7 +64,7 @@ uci commit netqmon
 /etc/init.d/netqmon restart
 ```
 
-Local tightening (`remote_config_enabled=false`, `active_enabled=false`, `deep_enabled=false`, `congestion_enabled=false`) also stops the affected work; traffic and policy keep running. On the Collector, stop it, move `quality.sqlite3` plus `-wal`/`-shm` aside or point `NETQMON_QUALITY_DB_PATH` elsewhere to remove stored quality history, then restart. There is no control-plane, traffic or ClickHouse migration to undo. Older Collector/Agent compatibility follows the upgrade notes above; no quality schema downgrade migration exists.
+Local tightening (`remote_config_enabled=false`, `active_enabled=false`, `deep_enabled=false`, `congestion_enabled=false`) also stops the affected work; traffic and policy keep running. On the Collector, stop it, move `quality.sqlite3` plus `-wal`/`-shm` aside or point `NETQMON_QUALITY_DB_PATH` elsewhere to remove stored quality history, then restart. There is no control-plane, traffic or ClickHouse migration to undo.
 
 ### Known limitations
 
@@ -79,7 +80,7 @@ Local tightening (`remote_config_enabled=false`, `active_enabled=false`, `deep_e
 
 ### Beta 状态
 
-- 目标版本为 v1.2.2-beta.3，目前尚未发布；本说明仅描述 beta 候选内容，并非正式版发布说明。
+- 目标版本为 v1.2.2-beta.5，目前尚未发布；本说明仅描述 beta 候选内容，并非正式版发布说明。
 - beta 构建发布后，由使用者在自己的网络上自行验收。真实设备数据面验证、24 小时真实 Agent 验证以及性能和网络环境验证不再阻断本次 beta。
 - 上述验证尚未通过，也不表述为已通过；它们仍是正式版发布前必须完成的验证要求，下方已知限制继续适用。
 
@@ -98,8 +99,9 @@ Local tightening (`remote_config_enabled=false`, `active_enabled=false`, `deep_e
 
 ### 升级与兼容性
 
-- 增量且独立：无需迁移流量、策略或 ClickHouse 状态。质量数据库使用 schema 版本 1 与 4096 字节（4 KiB）页；目前尚无质量 schema 版本间迁移。
-- 旧 Collector 对质量路由返回 `404`/`405`；新 Agent 对质量退避 900 秒并继续遥测/策略。旧 Agent 忽略质量端点且不发送质量数据。期望快照在 24 小时后过期，之后应用本地默认值。
+- 同时更新 Agent 和 Collector。离线保留旧 Beta 质量库及边车文件，使用新质量库启动并重新设置探测。
+- 独立存储：无需迁移流量、策略或 ClickHouse 状态。质量数据库使用 schema 版本 2 与 4096 字节（4 KiB）页；目前尚无质量 schema 版本间迁移。
+- 回退时同步恢复 Agent、Collector 和对应的质量库。旧 Beta 数据不做转换。
 - 仓库自带的 `docker-compose.yml` 只透传列出的变量；如需覆盖默认路径，请把 `NETQMON_QUALITY_DB_PATH` 加入 `controller` 服务的 `environment:` 列表。升级或更改数据前请先备份，并在隔离环境中验证候选版本。
 
 ### 备份与恢复
@@ -113,7 +115,7 @@ docker compose exec controller mkdir -p /data/backup
 docker compose exec controller netqmon-collector quality-backup /data/quality.sqlite3 /data/backup/quality.sqlite3
 ```
 
-`SOURCE` 以只读方式打开，必须是 schema 版本 1 且页大小 4 KiB 的质量数据库。命令写入临时文件、校验 `PRAGMA quick_check` 为 `ok`、fsync，并以不覆盖方式发布、权限 `0600`。切勿在 Collector 写入时直接复制正在使用的 `quality.sqlite3`。停止 Collector（`docker compose stop controller`）后的离线备份使用 SQLite 备份 API：
+`SOURCE` 以只读方式打开，必须是 schema 版本 2 且页大小 4 KiB 的质量数据库。命令写入临时文件、校验 `PRAGMA quick_check` 为 `ok`、fsync，并以不覆盖方式发布、权限 `0600`。切勿在 Collector 写入时直接复制正在使用的 `quality.sqlite3`。停止 Collector（`docker compose stop controller`）后的离线备份使用 SQLite 备份 API：
 
 ```sh
 sqlite3 /path/to/quality.sqlite3 ".backup '/path/to/backup/quality.sqlite3'"
@@ -132,7 +134,7 @@ uci commit netqmon
 /etc/init.d/netqmon restart
 ```
 
-收紧本地设置（`remote_config_enabled=false`、`active_enabled=false`、`deep_enabled=false`、`congestion_enabled=false`）也会停止受影响的工作；流量与策略继续运行。在 Collector 上如需移除已存质量历史：停止 Collector，将 `quality.sqlite3` 及 `-wal`/`-shm` 移到别处，或把 `NETQMON_QUALITY_DB_PATH` 指向其他位置，然后重启。没有控制面、流量或 ClickHouse 迁移需要撤销。旧 Collector/Agent 兼容性同上述升级说明；目前不存在质量 schema 降级迁移。
+收紧本地设置（`remote_config_enabled=false`、`active_enabled=false`、`deep_enabled=false`、`congestion_enabled=false`）也会停止受影响的工作；流量与策略继续运行。在 Collector 上如需移除已存质量历史：停止 Collector，将 `quality.sqlite3` 及 `-wal`/`-shm` 移到别处，或把 `NETQMON_QUALITY_DB_PATH` 指向其他位置，然后重启。没有控制面、流量或 ClickHouse 迁移需要撤销。
 
 ### 已知局限
 

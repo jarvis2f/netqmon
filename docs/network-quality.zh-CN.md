@@ -24,7 +24,7 @@
 主动探测会从网关发送真实网络流量，**默认关闭**，并且每网关都需要显式配置，且每个启用的目标都必须明确确认：
 
 - 目标的 `enabled` 必须与 `confirmed = true` 成对出现；协议拒绝已启用但未确认的目标。UI 在每次修改目标时都会重置确认状态，并在所有启用目标都确认前拒绝保存主动设置。
-- 选择预设只会添加目标草稿。预设不构成同意，也不会启动探测；只有在操作者确认目标、保存期望修订并且网关 ACK 该生效配置后才会运行。
+- 选择预设只会添加目标草稿。预设不构成同意，也不会启动探测；只有在操作者确认目标、保存期望设置并且网关 ACK 该生效配置后才会运行。
 - **本地 TOML/UCI 细节：** 本地目标若省略 `confirmed`，默认等于 `enabled`；需要保持禁用时请显式设置 `confirmed = false`。
 - 仅探测已确认的目标。本地限制与策略仍可否决：`enabled`、`passive_enabled`、`active_enabled`、本地 `locked_fields`、`allowed_methods`、`allowed_wans`、`allowlist`、`denylist`、`allow_external_targets`、目标数量与超时。
 - 每种探测发送的内容：
@@ -45,32 +45,34 @@ Agent 从 `agent.toml` 的 `[network_quality]`、`NETQMON_QUALITY_*` 环境变�
 
 被动 TCP 握手完成期限仅属本地配置：`handshake_timeout_seconds`（3–30 秒，默认 10），可写为 TOML 的 `[network_quality]` 字段、`NETQMON_QUALITY_HANDSHAKE_TIMEOUT_SECONDS` 或 OpenWrt 的 `quality_handshake_timeout_seconds`。越界值会使本地配置校验失败；未设置时继承 10 秒默认值。它不是 Controller 期望设置、本地锁定字段或同步 `QualitySettings` 载荷的一部分。
 
-每个网关在 Collector 的 `quality.sqlite3` 中保存期望修订（初始为 `enabled=true`、`passive_enabled=true`，其余关闭）。Agent 向 `/v1/agent/quality/config/sync` POST 其能力、锁定字段和上一次 ACK/生效状态，并接收期望快照。质量会话使用随机 128 位流 ID，并绑定到完整网关凭证：任何凭证变更（令牌轮换或更换网关）都会结束当前会话、生成新的随机流 ID 并重新执行配置同步。
+每个网关在 Collector 的 `quality.sqlite3` 中保存期望设置（初始为 `enabled=true`、`passive_enabled=true`，其余关闭）。Agent 向 `/v1/agent/quality/config/sync` POST 其能力、锁定字段和上一次 ACK/生效状态，并接收期望快照。质量会话使用随机 128 位流 ID，并绑定到完整网关凭证：任何凭证变更（令牌轮换或更换网关）都会结束当前会话、生成新的随机流 ID 并重新执行配置同步。
 
-1. **期望（Desired）** 是操作者在 Controller 表达的意图。保存发生变化后的期望设置会递增修订并写入审计行（保留最近 128 个修订）。响应本身不会激活更改。
+1. **期望（Desired）** 是操作者在 Controller 表达的意图。响应本身不会激活更改。
 2. **生效（Effective）** 在 Agent 上计算，为本地配置、本地锁、目标/方法/地址策略、能力过滤以及 Pro 功能所需的有效 Pro 授权（仅 Pro 功能）的交集。本地显式设置（或在 `locked_fields` 中声明）的字段优先于期望值；`remote_config_enabled = false` 拒绝远端更改（`local_disabled`）。目标列表截断到 `min(max_targets, max_probe_streams)`。生效标志按以下规则屏蔽：`passive_enabled` 与 `active_enabled` 需要 `enabled`；Pro 深度、重传与拥塞标志还需要各自本地与目标前置条件以及 Pro。
-3. **ACK** 报告 `applied`、`partial`（`local_limit`、`license_expired`、`passive_unavailable` 等）、`rejected`、`local_disabled` 或 `pending`，并携带生效设置与配置 epoch/摘要/修订。配置同步在拒绝、无效响应或可重试错误时使用带抖动的指数退避，从 30 秒基数开始、上限 900 秒；HTTP 429/503 遵循正向 `Retry-After`（上限 900 秒），404/405 等待 900 秒。Collector 仅在 ACK 的 epoch、修订和摘要与最新期望一致且最后接收时间在 120 秒内时，才认为配置状态当前；状态为 `local_disabled` 的 ACK 也会提供当前生效设置。
+3. **ACK** 报告 `applied`、`partial`（`local_limit`、`license_expired`、`passive_unavailable` 等）、`rejected`、`local_disabled` 或 `pending`，并携带生效设置与期望设置摘要。配置同步在拒绝、无效响应或可重试错误时使用带抖动的指数退避，从 30 秒基数开始、上限 900 秒；HTTP 429/503 遵循正向 `Retry-After`（上限 900 秒），404/405 等待 900 秒。Collector 仅在 ACK 的 摘要与最新期望一致且最后接收时间在 120 秒内时，才认为配置状态当前；状态为 `local_disabled` 的 ACK 也会提供当前生效设置。
 
-UI 与 API 区分期望状态和最近一次 Agent 确认的生效状态，并显示 `ack_status`、`reasons`，以及状态 `pending`、`stale`（>120 秒）、`offline`、`disabled`、`partial`、`degraded`、`no_data`、`healthy` 或 `unavailable`。本地锁定或冲突 ACK 会禁用编辑并给出明确提示。设置更改使用修订前置条件做乐观并发保护。
+UI 与 API 区分期望状态和最近一次 Agent 确认的生效状态，并显示 `ack_status`、`reasons`，以及状态 `pending`、`stale`（>120 秒）、`offline`、`disabled`、`partial`、`degraded`、`no_data`、`healthy` 或 `unavailable`。本地锁定或冲突 ACK 会禁用编辑并给出明确提示。控制台保存时会比对编辑前的设置，避免覆盖他人的修改。
 
-**配置修订切换。** 生效配置修订变化时，Agent 重置被动观测状态（窗口、排队事件、覆盖率缺口与进行中的 TCP/DNS 跟踪）并轮换内核事件代次，切换后会出现短暂的新覆盖窗口。
+**配置变更。** 生效配置变化时，Agent 重置被动观测状态（窗口、排队事件、覆盖率缺口与进行中的 TCP/DNS 跟踪）并轮换内核事件代次，切换后会出现短暂的新覆盖窗口。
 
 ## 控制台使用与公开接口边界
 
-控制台位于 `/network-quality` 路由，标签页包括概览、连通性、客户端、应用、拥塞与事件；可查看状态、期望/生效差异、ACK、原因、存储与诊断信息，时间范围最多 90 天。设置侧栏中主动目标必须勾选确认；修改任意目标会取消确认。若修订冲突，需要先重新加载最新设置。客户端/应用明细及拥塞、事件页在无 Pro 时锁定或受限；客户端基础摘要与接口健康仍可查看。列表支持 `limit`/`page` 分页，事件使用不透明 `next_cursor` 游标。
+控制台位于 `/network-quality` 路由，标签页包括概览、连通性、客户端、应用、拥塞与事件；可查看状态、期望/生效差异、ACK、原因、存储与诊断信息，时间范围最多 90 天。设置侧栏中主动目标必须勾选确认；修改任意目标会取消确认。若设置冲突，需要先重新加载最新设置。客户端/应用明细及拥塞、事件页在无 Pro 时锁定或受限；客户端基础摘要与接口健康仍可查看。列表支持 `limit`/`page` 分页，事件使用不透明 `next_cursor` 游标。
+
+替换主机或端口时，控制台为新端点分配独立的目标 ID。探测目标按 ID 分页，每个目标只显示一行。摘要和趋势使用时段内最近一次观测的方式、地址族和路径，设置变化不会拆分同源样本。被动观测或 WAN 存在多个来源时，可切换来源查看。接口健康按接口名汇总，队列数据在详情中查看。
 
 所有 Agent 侧质量 protobuf 路由都在需网关鉴权的公开摄入监听器上（`NETQMON_COLLECTOR_PUBLIC_ADDR`，默认 `8090`），要求网关 bearer token，请求中的 `gateway_id` 必须匹配凭证：
 
 - `POST /v1/ingest/quality`：`QualityBatch` protobuf（`application/x-protobuf`，可选 `Content-Encoding: zstd` 或 `identity`）。线上请求体上限 128 KiB，解码后上限 512 KiB，每批最多 512 条观测。身份为 `gateway_id + stream_id + sequence`；`stream_id` 为每会话随机 128 位十六进制字符串，`sequence` 从 1 单调递增。提交成功返回 protobuf `QualityAck` 与 `x-netqmon-quality-ack: 1`；相同摘要/序号的精确重试幂等；相同序号不同摘要返回 `409 quality_sequence_conflict`；高水位及以下且无保留回执的序号会被确认但不应用；高水位以上的序号缺口会被接受。响应还可能为 `400 invalid_quality_request`、`401/403`、`413`、`415`、`422`、`429`（服务级每秒 10 批的摄入限流）、`503 quality_unavailable` 或带 `Retry-After: 30` 的 `503 storage_pressure`。流量与策略端点独立，不受质量压力阻塞。
-- `POST /v1/agent/quality/config/sync`：`QualityConfigSyncRequest` protobuf（上限 32 KiB）；响应包含期望 `QualityConfigSnapshot`（epoch、修订、SHA-256 摘要、desired）。状态码包括 `400`、`403`、`413`、`415`、`422`、`503 quality_unavailable`。
+- `POST /v1/agent/quality/config/sync`：`QualityConfigSyncRequest` protobuf（上限 32 KiB）；响应包含期望 `QualityConfigSnapshot`（SHA-256 摘要、desired）。状态码包括 `400`、`403`、`413`、`415`、`422`、`503 quality_unavailable`。
 
-浏览器在 UI 监听器（`3000`）使用会话 Cookie 鉴权，并对变更执行同源校验。`/api/quality/*` 由同源接口转发到仅回环的 `/internal/quality/*`，并携带会话 bearer token。资源包括 `GET /api/quality/status`、`overview`、`series`、`congestion`、`targets`、`clients`、`clients/{id}`、`interfaces`、`applications`、`applications/{id}`、`events`、`events/{id}`、`config`，以及 `PUT /api/quality/config`。`PUT` 必须携带当前十进制修订的 `If-Match` 或 `X-Expected-Quality-Revision`（缺失返回 `412 expected_revision_required`）；请求体为 `QualitySettings` JSON，未知字段拒绝；无 Pro 时启用深度/拥塞/重传字段返回 `403`；未注册网关返回 `409 not_enrolled`；修订过期返回 `409 revision_conflict`。无 Pro 时 Pro 专属资源返回 `403`，基础结果也会过滤掉深度维度。质量存储缺失时除 `status` 返回 `unavailable` 对象（原因 `storage_unavailable`）外均返回 `503 quality_unavailable`。
+浏览器在 UI 监听器（`3000`）使用会话 Cookie 鉴权，并对变更执行同源校验。`/api/quality/*` 由同源接口转发到仅回环的 `/internal/quality/*`，并携带会话 bearer token。资源包括 `GET /api/quality/status`、`overview`、`series`、`congestion`、`targets`、`clients`、`clients/{id}`、`interfaces`、`applications`、`applications/{id}`、`events`、`events/{id}`、`config`，以及 `PUT /api/quality/config`。请求体为 `QualitySettings` JSON，可附带编辑前的设置 `previous`，未知字段拒绝；无 Pro 时启用深度/拥塞/重传字段返回 `403`；未注册网关返回 `409 not_enrolled`；原设置与当前值不一致时返回 `409 settings_changed`。无 Pro 时 Pro 专属资源返回 `403`，基础结果也会过滤掉深度维度。质量存储缺失时除 `status` 返回 `unavailable` 对象（原因 `storage_unavailable`）外均返回 `503 quality_unavailable`。
 
-查询过滤参数包括 `gateway_id`、`from_ms`、`to_ms`、`method`、`target_id`、`config_revision`、`interface_id`、`direction`、`path`、`family`、`client_id`、`limit`、`page`、`points`，值最长 256 字符，未知过滤返回 `400 invalid_quality_request`。默认最近 24 小时、`limit=100`、`page=1`、`points=720`；要求 `from_ms < to_ms`、范围最多 90 天、`to_ms` 最多超前 5 分钟、`limit` 1–100、`page` 1–10000、`points` 1–720。成功读取返回 `{"schema_version":1,"data":...,"truncated":false}`；缺失或未测量指标为 `null` 而非 0；混合来源分组会抑制同源延迟统计与百分位；`latency_p50_ms`/`p95`/`p99` 是直方图上界估计，仅在单一来源且样本数分别至少 10/20/100 时非空；`loss_pct` 仅用于 ICMP。Pro 专属资源仅在有效 Pro 授权下可用，否则返回 `403`，无 Pro 时 UI 会锁定对应标签与明细视图。查询读取限制为 6 个并发槽位，HTTP 超时 5 秒，查询内进度预算 2 秒。状态响应中的 `storage_bytes` 与 `physical_bytes` 都表示主数据库 + WAL + SHM 合并字节数，`wal_bytes` 为 WAL 边车大小，`retained_days` 为跨基础维度（Pro 时含深度桶）最旧保留桶的天数；当前流健康 `dropped_windows`/`last_report_ms` 来自最新已提交批次，非零丢弃会添加 `queue_drop` 原因。完整字段与错误码见英文 [Network quality operations](network-quality.md)。
+查询过滤参数包括 `gateway_id`、`from_ms`、`to_ms`、`method`、`target_id`、`interface_id`、`direction`、`path`、`family`、`client_id`、`application_id`、`id`、`cursor`、`state`、`kind`、`group_by`、`measurements`、`limit`、`page`、`points`，值最长 256 字符，未知过滤返回 `400 invalid_quality_request`。默认最近 24 小时、`limit=100`、`page=1`、`points=720`；要求 `from_ms < to_ms`、范围最多 90 天、`to_ms` 最多超前 5 分钟、`limit` 1–100、`page` 1–10000、`points` 1–720。成功读取返回 `{"schema_version":1,"data":...,"truncated":false}`；缺失或未测量指标为 `null` 而非 0；混合来源分组会抑制同源延迟统计与百分位；`latency_p50_ms`/`p95`/`p99` 是直方图上界估计，仅在单一来源且样本数分别至少 10/20/100 时非空；`loss_pct` 仅用于 ICMP。Pro 专属资源仅在有效 Pro 授权下可用，否则返回 `403`，无 Pro 时 UI 会锁定对应标签与明细视图。查询读取限制为 6 个并发槽位，HTTP 超时 5 秒，查询内进度预算 2 秒。状态响应中的 `storage_bytes` 与 `physical_bytes` 都表示主数据库 + WAL + SHM 合并字节数，`wal_bytes` 为 WAL 边车大小，`retained_days` 为跨基础维度（Pro 时含深度桶）最旧保留桶的天数；当前流健康 `dropped_windows`/`last_report_ms` 来自最新已提交批次，非零丢弃会添加 `queue_drop` 原因。完整字段与错误码见英文 [Network quality operations](network-quality.md)。
 
 ## 存储、保留期与压力
 
-- **独立文件。** 本地与 ClickHouse 部署都使用同一个独立 SQLite 存储 `NETQMON_QUALITY_DB_PATH`，默认 `<NETQMON_COLLECTOR_DATABASE_PATH 所在目录>/quality.sqlite3`（标准容器中为 `/data/quality.sqlite3`），绝不是 `netqmon.db` 或流量数据目录内文件。它以 `auto_vacuum=INCREMENTAL`、WAL、`synchronous=NORMAL`、4096 字节页、5 秒 busy timeout、2 MiB journal 上限、512 页自动 checkpoint、2 MiB 缓存与 `max_page_count=61440`（约 240 MiB）打开，只创建自己的 schema 版本 1。现有文件必须为 schema 版本 1 且页大小 4096 字节；不兼容文件会在更改权限或 journal 模式前被拒绝，其他无关文件被拒绝；文件以 `0600` 创建，拒绝符号链接/硬链接目标。
+- **独立文件。** 本地与 ClickHouse 部署都使用同一个独立 SQLite 存储 `NETQMON_QUALITY_DB_PATH`，默认 `<NETQMON_COLLECTOR_DATABASE_PATH 所在目录>/quality.sqlite3`（标准容器中为 `/data/quality.sqlite3`），绝不是 `netqmon.db` 或流量数据目录内文件。它以 `auto_vacuum=INCREMENTAL`、WAL、`synchronous=NORMAL`、4096 字节页、5 秒 busy timeout、2 MiB journal 上限、512 页自动 checkpoint、2 MiB 缓存与 `max_page_count=61440`（约 240 MiB）打开，只创建自己的 schema 版本 2。现有文件必须为 schema 版本 2 且页大小 4096 字节；不兼容文件会在更改权限或 journal 模式前被拒绝，其他无关文件被拒绝；文件以 `0600` 创建，拒绝符号链接/硬链接目标。
 - **单写入者与读者。** 所有摄入、配置、拥塞与维护写入，以及 `status`/`config` 读取，都通过质量服务存储互斥锁串行化。其他 API 读取在释放写锁后打开独立只读连接（`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NOFOLLOW`、`PRAGMA query_only=ON`、512 KiB 缓存、250 ms busy timeout），最多 6 个查询槽位并发并带 2 秒进度处理。内存存储没有独立读者，回退到串行存储。并发摄入与控制槽位各有上限 2；饱和或读者失败返回 `503 quality_unavailable`。存储维护任务每 30 秒运行一次。本地流量与策略存储独立且不受影响。
 - **保留层级。** 桶宽与保留期：
   - 目标、网关与接口摘要：10 秒保留 1 天，1 分钟保留 7 天，15 分钟保留 30 天，1 小时保留 90 天；
@@ -99,7 +101,7 @@ UI 与 API 区分期望状态和最近一次 Agent 确认的生效状态，并�
 
 - `GET /api/quality/status` 显示 `status`、`reason_codes`、`pro`、`last_seen_ms`、`storage_bytes`、`physical_bytes`、`wal_bytes`、`retained_days`、`sampling_level`、`dropped_windows`、`last_report_ms`。`dropped_windows` 与 `queue_drop` 来自当前流最新已提交健康批次（流变化后在新批次到来前为 null/缺失）；`last_report_ms` 是该批次的接收时间而非 ACK 时间。不可用的诊断字段为 null（例如旧 Agent 或被动质量不可用时的 `sampling_level`），而不是 0。常见状态含义：
   - `no_data`：尚无 ACK/上报，检查网关注册与连通性；
-  - `pending` 配置：Agent 尚未 ACK 当前 epoch/修订/摘要；
+  - `pending` 配置：Agent 尚未 ACK 当前设置摘要；
   - `offline`/`stale`：最近 ACK 超过 120 秒；
   - `disabled`：生效配置关闭了监测；
   - `partial`：存在 ACK/健康原因（例如 `local_limit`、`license_expired`、`passive_unavailable`、`queue_drop`）；
@@ -110,11 +112,11 @@ UI 与 API 区分期望状态和最近一次 Agent 确认的生效状态，并�
 - 传输错误：`409 quality_sequence_conflict` 表示同一流同一序号以不同载荷摘要到达；Agent 以相同批次重试是幂等的。摄入重试对可重试失败按每批 1 秒到 900 秒的带抖动指数退避，且限制在 30 分钟队列年龄内。HTTP 429（摄入限流，每秒 10 批）与 503 遵循正向 `Retry-After`（上限 900 秒）；摄入 400/409/413/415/422 对该批次是终态（丢弃并计数，不重放）；404/405 等待 900 秒。HTTP 401/403 会暂停质量请求直到凭证刷新。`503 storage_pressure` 表示命中质量存储守卫或磁盘写满路径；请释放空间/放宽保留并重试。`503 quality_unavailable` 也覆盖读者打开/查询失败及查询/摄入/控制槽位耗尽。流量路径的 `503 CapacityExhausted` 语义不同。
 - Collector 日志信号（用 `RUST_LOG=info` 或指定模块过滤）：`network quality unavailable`、`quality transaction failed`、`quality query failed`、`quality read failed`、`quality maintenance failed`。
 - 旧 Collector 兼容性：质量端点返回 `404`/`405` 时，Agent 将其视为旧 Collector 并在重试前等待 900 秒；遥测与策略路径不受影响。质量数据库无法打开时，Collector 记录告警，质量读取/摄入降级，而流量与策略继续运行。
-- UI 设置错误：`local` 表示生效设置在网关本地锁定；`conflict` 表示期望修订已变化，重试前先重新加载；`denied` 表示权限/Pro 许可或同源校验失败；`rangeError` 表示范围超过 90 天或自定义边界无效；`confirmRequired` 表示已启用目标缺少确认。
+- UI 设置错误：`local` 表示生效设置在网关本地锁定；`conflict` 表示期望设置已变化，重试前先重新加载；`denied` 表示权限/Pro 许可或同源校验失败；`rangeError` 表示范围超过 90 天或自定义边界无效；`confirmRequired` 表示已启用目标缺少确认。
 
 ## 升级、备份、恢复与回退
 
-**升级与兼容。** 网络质量是独立、增量式功能，没有流量、策略或 ClickHouse 状态需要迁移。质量 schema 当前为版本 1 且要求 4096 字节页；目前尚无质量 schema 版本间迁移，未来 schema 破坏需要显式迁移/降级文档。旧 Collector 对质量路由返回 404/405；新 Agent 会对质量退避 900 秒并继续遥测/策略。旧 Agent 忽略可选质量端点且不发送质量数据。期望快照在 24 小时后过期，之后应用本地默认值。
+**升级。** Agent 与 Collector 需要一起更新。质量协议和质量库格式均为 2，不导入旧 Beta 的设置和样本。停止 Collector 后保留旧质量库及其 WAL、SHM 文件，指定新的 `NETQMON_QUALITY_DB_PATH`，启动后重新设置探测。流量、策略和 ClickHouse 数据无需迁移。
 
 仓库自带的 `docker-compose.yml` 只透传其中列出的变量；如需覆盖 `/data` 下的默认质量数据库路径，请在 `controller` 服务 `environment` 中加入 `NETQMON_QUALITY_DB_PATH`。
 
@@ -127,7 +129,7 @@ docker compose exec controller mkdir -p /data/backup
 docker compose exec controller netqmon-collector quality-backup /data/quality.sqlite3 /data/backup/quality.sqlite3
 ```
 
-`SOURCE` 以只读方式打开，必须是 schema 版本 1 且页大小 4096 字节的质量数据库；`DESTINATION` 必须不存在且父目录必须存在。命令在目标目录写入临时文件，校验 `PRAGMA quick_check` 为 `ok`，执行 fsync，以不覆盖方式发布并保持权限 `0600`。源库无效、父目录缺失或目标已存在都会失败且不替换任何内容。**切勿在 Collector 写入时直接复制正在使用的 `quality.sqlite3` 文件。**
+`SOURCE` 以只读方式打开，必须是 schema 版本 2 且页大小 4096 字节的质量数据库；`DESTINATION` 必须不存在且父目录必须存在。命令在目标目录写入临时文件，校验 `PRAGMA quick_check` 为 `ok`，执行 fsync，以不覆盖方式发布并保持权限 `0600`。源库无效、父目录缺失或目标已存在都会失败且不替换任何内容。**切勿在 Collector 写入时直接复制正在使用的 `quality.sqlite3` 文件。**
 
 **离线备份（停止 Collector）。** 停止 Collector（例如 `docker compose stop controller`）使所有写入者关闭；在具有 SQLite 的主机/工具上使用备份 API，例如：
 
@@ -174,7 +176,7 @@ docker compose start controller
    docker compose start controller
    ```
 
-3. 降级兼容：旧 Collector 对质量路由返回 404/405，新 Agent 对质量退避 900 秒并继续遥测/策略；旧 Agent 忽略可选质量端点且不发送质量数据。期望快照在 24 小时后过期，之后应用本地默认值。当前尚无质量 schema 版本间迁移。
+3. 回退时一并恢复匹配的 Agent、Collector 和原质量库。
 
 ## 已知局限与验证边界
 

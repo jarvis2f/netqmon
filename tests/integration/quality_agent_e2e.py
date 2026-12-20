@@ -72,7 +72,7 @@ DNS_PORT = 53
 TARGET_TCP = "e2e-tcp"
 TARGET_DNS = "e2e-dns"
 TARGET_ICMP = "e2e-icmp"
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 QUALITY_MIME = "application/x-protobuf"
 MAX_BODY = 1024 * 1024
 CLICKHOUSE_URL_ENV = "NETQMON_TEST_CLICKHOUSE_URL"
@@ -1329,7 +1329,7 @@ class InternalApi:
     def config(self) -> dict:
         return self.quality("config")
 
-    def put_config(self, desired: dict, revision: int) -> dict:
+    def put_config(self, desired: dict) -> dict:
         body = json.dumps(desired).encode()
         status, _, data = self.request(
             "PUT",
@@ -1337,8 +1337,6 @@ class InternalApi:
             body=body,
             headers={
                 "Content-Type": "application/json",
-                "If-Match": str(revision),
-                "X-Expected-Quality-Revision": str(revision),
             },
             timeout=8.0,
         )
@@ -1422,7 +1420,6 @@ def quality_db_snapshot(path: Path) -> dict:
             "quality_bucket",
             "quality_config_desired",
             "quality_config_ack",
-            "quality_config_audit",
             "quality_flow_links",
             "quality_attribution_pending",
             "quality_agent_health",
@@ -1475,14 +1472,12 @@ def quality_db_snapshot(path: Path) -> dict:
         desired_rows = []
         if "quality_config_desired" in existing:
             for row in conn.execute(
-                "SELECT gateway, epoch, revision, length(settings) AS settings_len "
+                "SELECT gateway, length(settings) AS settings_len "
                 "FROM quality_config_desired ORDER BY gateway"
             ):
                 desired_rows.append(
                     {
                         "gateway": row["gateway"],
-                        "epoch": row["epoch"],
-                        "revision": int(row["revision"]),
                         "settings_len": int(row["settings_len"]),
                     }
                 )
@@ -1517,10 +1512,10 @@ def quality_db_snapshot(path: Path) -> dict:
         buckets = []
         for row in conn.execute(
             "SELECT gateway_id, dimension, deep, width_ms, at_ms, id, method, "
-            "family, path, config_revision, stats, latest_observed_at, ingested_at "
+            "family, path, stats, latest_observed_at, ingested_at "
             "FROM quality_bucket "
             "ORDER BY gateway_id, dimension, deep, width_ms, at_ms, id, method, "
-            "family, path, config_revision"
+            "family, path"
         ):
             try:
                 stats = json.loads(row["stats"])
@@ -1537,7 +1532,6 @@ def quality_db_snapshot(path: Path) -> dict:
                     "method": row["method"],
                     "family": row["family"],
                     "path": row["path"],
-                    "config_revision": row["config_revision"],
                     "stats": stats,
                     "latest_observed_at": int(row["latest_observed_at"]),
                     "ingested_at": int(row["ingested_at"]),
@@ -2271,18 +2265,11 @@ class QualityAgentE2E:
             raise StageError("expected exactly one successful Agent enrollment request")
 
         self.stage = "target-config-sync"
-        initial = self.api.config()
-        initial_revision = int(initial["revision"])
-        if initial_revision != 0:
-            raise StageError(f"expected initial config revision 0, got {initial_revision}")
         desired = desired_settings()
-        result = self.api.put_config(desired, initial_revision)
-        revision = int(result["revision"])
-        if revision != initial_revision + 1:
-            raise StageError(
-                f"config PUT did not advance revision to {initial_revision + 1}: {revision}"
-            )
-        self.note("active target revision saved; starting Agent with persisted credentials")
+        result = self.api.put_config(desired)
+        if result["desired"] != desired:
+            raise StageError("target settings did not persist")
+        self.note("active target saved; starting Agent with persisted credentials")
 
         self.start_agent("active")
         if self.current_gateway_id() != self.gateway_id:
@@ -2319,7 +2306,7 @@ class QualityAgentE2E:
         def config_applied() -> dict | None:
             config = self.api.config()
             if (
-                int(config.get("revision", -1)) == revision
+                config.get("desired") == desired
                 and config.get("ack_status") == "applied"
                 and not config.get("reasons")
             ):
@@ -2466,10 +2453,7 @@ class QualityAgentE2E:
     def verify_api_and_db(self) -> None:
         assert self.api is not None and self.workdir is not None
         assert self.collector is not None
-        revision = 1
         config = self.api.config()
-        if int(config.get("revision", -1)) != revision:
-            raise StageError(f"config revision mismatch: {config.get('revision')}")
         if config.get("ack_status") != "applied":
             raise StageError(f"config ack_status is {config.get('ack_status')!r}, expected applied")
         if config.get("reasons"):
@@ -2540,8 +2524,6 @@ class QualityAgentE2E:
                 raise StageError(f"quality targets API missing {target_id}")
             if item.get("method") != method:
                 raise StageError(f"target {target_id} method mismatch")
-            if item.get("config_revision") != str(revision):
-                raise StageError(f"target {target_id} revision mismatch")
             successes = item.get("successes")
             results = item.get("results") or {}
             if not successes or int(successes) < 1 or int(results.get("success", 0)) < 1:
@@ -2636,7 +2618,7 @@ class QualityAgentE2E:
         snapshot = self.quality_snapshot()
         if snapshot["quick_check"] != "ok":
             raise StageError(f"quality DB quick_check failed: {snapshot['quick_check']}")
-        if snapshot["schema_versions"] != [1]:
+        if snapshot["schema_versions"] != [2]:
             raise StageError(f"unexpected quality schema versions: {snapshot['schema_versions']}")
         required_tables = (
             "quality_streams",
@@ -2644,7 +2626,6 @@ class QualityAgentE2E:
             "quality_bucket",
             "quality_config_desired",
             "quality_config_ack",
-            "quality_config_audit",
         )
         missing = [t for t in required_tables if not snapshot["tables"].get(t)]
         if missing:
@@ -2652,8 +2633,8 @@ class QualityAgentE2E:
         desired_rows = [
             row for row in snapshot["desired"] if row["gateway"] == self.gateway_id
         ]
-        if not desired_rows or desired_rows[0]["revision"] != revision:
-            raise StageError("quality DB desired revision mismatch")
+        if not desired_rows or not desired_rows[0]["settings_len"]:
+            raise StageError("quality DB desired settings missing")
         if not snapshot["streams"] or not snapshot["receipts"]:
             raise StageError("quality DB has no stream/receipt dedup state")
         if any(
@@ -2820,8 +2801,6 @@ class QualityAgentE2E:
         ]
         if not pre_restart_receipts:
             raise StageError("captured real batch has no persisted receipt before replay")
-        config_before = self.api.config()
-        config_epoch = config_before.get("config_epoch")
 
         stopped = self.collector.stop(self.args.shutdown_timeout)
         if stopped.get("forced"):
@@ -2829,11 +2808,7 @@ class QualityAgentE2E:
         self.stage = "collector-restart"
         self.collector.start(self.args.startup_timeout)
         config_after = self.api.config()
-        if (
-            config_after.get("config_epoch") != config_epoch
-            or int(config_after.get("revision", -1)) != 1
-            or config_after.get("desired") != desired_settings()
-        ):
+        if config_after.get("desired") != desired_settings():
             raise StageError("quality desired config did not survive Collector restart")
         after_collector = self.quality_snapshot()
         before_fp = dedup_fingerprint(after_restart_agent)

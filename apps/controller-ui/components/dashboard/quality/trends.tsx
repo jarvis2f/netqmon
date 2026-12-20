@@ -189,7 +189,7 @@ export function SummaryCards({
                         <dt className="text-[11px] text-foreground-muted">
                           {t(key)}
                         </dt>
-                        <dd className="mt-1 font-mono text-sm font-semibold tabular-nums text-foreground">
+                        <dd className="mt-1 text-sm font-semibold tabular-nums text-foreground">
                           {reading(key, value)}
                         </dd>
                         <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-border/60">
@@ -215,7 +215,7 @@ export function SummaryCards({
                     <span>{t("probePhases")}</span>
                   </span>
                   {overview.phase_ms?.total != null && (
-                    <span className="font-mono text-[11px] tabular-nums text-foreground-muted">
+                    <span className="text-[11px] tabular-nums text-foreground-muted">
                       {reading("latency_ms", overview.phase_ms.total)}
                     </span>
                   )}
@@ -257,7 +257,7 @@ export function SummaryCards({
                           )}
                           <span className="truncate">{t(`phase_${key}`)}</span>
                         </dt>
-                        <dd className="mt-1 font-mono text-xs font-semibold tabular-nums text-foreground">
+                        <dd className="mt-1 text-xs font-semibold tabular-nums text-foreground">
                           {reading("latency_ms", overview.phase_ms?.[key])}
                         </dd>
                       </div>
@@ -332,7 +332,7 @@ export function Trends({
           />
           {t(congested ? "congestion" : "trend")}
         </h2>
-        <span className="font-mono text-xs tabular-nums text-foreground-muted">
+        <span className="text-xs tabular-nums text-foreground-muted">
           {formatTimestamp(selected?.at_ms, "tooltip")}
         </span>
       </div>
@@ -342,7 +342,7 @@ export function Trends({
           const box = e.currentTarget.getBoundingClientRect();
           setCursor((1000 * (e.clientX - box.left)) / box.width);
         }}
-        className="space-y-3"
+        className="space-y-4"
       >
         {keys.map((key) => {
           const values = points.flatMap((p) =>
@@ -352,7 +352,7 @@ export function Trends({
           const strip = key === "loss_pct" || key === "availability_pct";
           let path = "";
           let last: number | undefined;
-          for (const point of points) {
+          for (const [index, point] of points.entries()) {
             const value = point[key];
             if (value == null) {
               last = undefined;
@@ -360,6 +360,14 @@ export function Trends({
             }
             const connected = last !== undefined && point.at_ms - last <= step;
             path += `${connected ? "L" : "M"}${x(point.at_ms)},${98 - (value * 96) / max} `;
+            const next = points[index + 1];
+            if (
+              !connected &&
+              (next?.[key] == null || next.at_ms - point.at_ms > step)
+            ) {
+              // An isolated sample needs a visible stroke without bridging a gap.
+              path += `h${x(point.at_ms) > 996 ? -4 : 4} `;
+            }
             last = point.at_ms;
           }
           return (
@@ -372,7 +380,7 @@ export function Trends({
                       : key,
                   )}
                 </span>
-                <span className="font-mono">
+                <span className="font-medium tabular-nums">
                   {reading(key, selected?.[key])}
                 </span>
               </div>
@@ -398,7 +406,7 @@ export function Trends({
                     className={
                       strip
                         ? "h-3 w-full rounded bg-surface-subtle"
-                        : "h-32 w-full text-accent"
+                        : "h-28 w-full text-accent"
                     }
                   >
                     {strip ? (
@@ -436,7 +444,7 @@ export function Trends({
                             x2="1000"
                             y1={y}
                             y2={y}
-                            className="stroke-border"
+                            className="stroke-border/70"
                             vectorEffect="non-scaling-stroke"
                             strokeDasharray="3 4"
                           />
@@ -445,24 +453,11 @@ export function Trends({
                           d={path}
                           fill="none"
                           stroke="currentColor"
-                          strokeWidth="2"
+                          strokeWidth="1.75"
+                          strokeLinejoin="round"
+                          strokeLinecap="round"
                           vectorEffect="non-scaling-stroke"
                         />
-                        {points.map((p, i) =>
-                          p[key] != null &&
-                          (points[i - 1]?.[key] == null ||
-                            p.at_ms - points[i - 1].at_ms > step) &&
-                          (points[i + 1]?.[key] == null ||
-                            points[i + 1].at_ms - p.at_ms > step) ? (
-                            <circle
-                              key={p.at_ms}
-                              cx={x(p.at_ms)}
-                              cy={98 - (p[key] * 96) / max}
-                              r="3"
-                              fill="currentColor"
-                            />
-                          ) : null,
-                        )}
                       </>
                     )}
                     {selected && cursor !== null && (
@@ -471,12 +466,13 @@ export function Trends({
                         x2={x(selected.at_ms)}
                         y2="100"
                         vectorEffect="non-scaling-stroke"
-                        className="stroke-foreground"
+                        className="stroke-foreground-muted"
+                        strokeDasharray="4 3"
                       />
                     )}
                   </svg>
                   {!strip && (
-                    <span className="absolute top-0 left-0 bg-surface/80 text-[10px] text-foreground-muted">
+                    <span className="absolute top-1 left-0 rounded bg-surface/90 px-1 text-[11px] tabular-nums text-foreground-muted">
                       {reading(key, max)}
                     </span>
                   )}
@@ -486,7 +482,7 @@ export function Trends({
           );
         })}
       </div>
-      <div className="flex justify-between text-[10px] text-foreground-muted">
+      <div className="flex justify-between text-[11px] text-foreground-muted">
         <span>{formatTimestamp(start, "date")}</span>
         <span>{formatTimestamp(end, "date")}</span>
       </div>

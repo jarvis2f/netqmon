@@ -1335,7 +1335,7 @@ fn permission_mode_switches_rotate_generation_and_clear_queued_state() {
 }
 
 #[test]
-fn apply_mode_new_revision_resets_state_and_generation() {
+fn apply_mode_settings_changed_resets_state_and_generation() {
     let _guard = lock_test_state();
     set_mode(true, false, false);
     let (baseline_generation, baseline_deadline) = {

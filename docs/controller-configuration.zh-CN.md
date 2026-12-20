@@ -215,12 +215,12 @@ netqmon-migrate --from /data/netqmon.db --to /data/netqmon-1.2.db
 | 组成部分 | 当前行为 |
 | :--- | :--- |
 | 质量数据库 | `NETQMON_QUALITY_DB_PATH`，默认 `<NETQMON_COLLECTOR_DATABASE_PATH 所在目录>/quality.sqlite3`（例如 `/data/quality.sqlite3`）。`local` 与 `clickhouse` 后端均使用；绝不与 `netqmon.db` 或流量存储共用。写入以及 `status`/`config` 读取通过质量服务串行化；其他读取使用独立只读连接（最多 6 个并发查询槽位）。 |
-| 模式与保留期 | 独立 schema 版本 1。目标/网关/接口基础桶保留层级为 10 秒/1 分钟/15 分钟/1 小时，最长 90 天；客户端/应用明细最长 30 天。摄入回执 1 天。 |
+| 模式与保留期 | 独立 schema 版本 2。目标/网关/接口基础桶保留层级为 10 秒/1 分钟/15 分钟/1 小时，最长 90 天；客户端/应用明细最长 30 天。摄入回执 1 天。 |
 | 压力行为 | 主数据库 + WAL + SHM 合并计算：192 MiB 维护水位（每轮最多 500 行、20 ms，缩短明细保留年龄，增量 vacuum，`PASSIVE`）；232 MiB 明细截止（带短 busy timeout 的 `RESTART`，被固定读者阻塞时跳过；状态 `degraded`/`storage_pressure`）；248 MiB 非健康写入拒绝守卫（HTTP `503 storage_pressure`，`Retry-After: 30`）；252 MiB 控制写入上限（仅健康批次可在 252 MiB 以下绕过 248 MiB 守卫；配置同步/PUT 共享此保留空间）；约 240 MiB SQLite 页上限与 256 MiB 设计上限。流量与策略路径保持独立。 |
 | 鉴权与同步 | Agent 路由位于 `8090`：`POST /v1/ingest/quality` 与 `POST /v1/agent/quality/config/sync`（Agent bearer token，`application/x-protobuf`）。UI 路由位于 `3000`：`/api/quality/*`；内部 `/internal/quality/*` 仅在 `8091` 回环监听。 |
 | 能力与凭证 | 配置同步声明基础探测能力（`tcp`、`dns`、`https`、`netlink`；仅在对应 ICMP 探测套接字可打开时加入 `icmp_v4`/`icmp_v6`；仅在被动质量可用时加入 `passive_tcp`、`passive_dns`）并报告生效设置与 ACK 状态。任何网关凭证变更都会结束当前质量会话、生成新的随机流 ID 并重新执行配置同步。 |
-| 备份 | `netqmon-collector quality-backup SOURCE DESTINATION` 在 Collector 运行时创建一致性在线 SQLite 备份。`SOURCE` 以只读方式打开并禁止跟随符号链接，且必须是质量 schema 版本 1；`DESTINATION` 必须不存在且父目录必须存在。命令写入临时文件、校验 `PRAGMA quick_check`、fsync，并以不覆盖方式发布、权限 `0600`。不提供 HTTP 备份端点；在线/离线（停止 Collector）、恢复与回退步骤见 [网络质量使用指南](network-quality.zh-CN.md)。 |
-| 本地优先级 | 每网关的期望修订会同步到 Agent；本地 `[network_quality]`/UCI/`NETQMON_QUALITY_*`、`locked_fields`、目标策略与 `remote_config_enabled=false` 可限制或否决期望值。Agent 报告期望与生效状态及 ACK；Controller 保存成功本身不表示已生效。当 ACK 为 `local_disabled` 时远端期望被忽略。 |
+| 备份 | `netqmon-collector quality-backup SOURCE DESTINATION` 在 Collector 运行时创建一致性在线 SQLite 备份。`SOURCE` 以只读方式打开并禁止跟随符号链接，且必须是质量 schema 版本 2；`DESTINATION` 必须不存在且父目录必须存在。命令写入临时文件、校验 `PRAGMA quick_check`、fsync，并以不覆盖方式发布、权限 `0600`。不提供 HTTP 备份端点；在线/离线（停止 Collector）、恢复与回退步骤见 [网络质量使用指南](network-quality.zh-CN.md)。 |
+| 本地优先级 | 每网关的期望设置会同步到 Agent；本地 `[network_quality]`/UCI/`NETQMON_QUALITY_*`、`locked_fields`、目标策略与 `remote_config_enabled=false` 可限制或否决期望值。Agent 报告期望与生效状态及 ACK；Controller 保存成功本身不表示已生效。当 ACK 为 `local_disabled` 时远端期望被忽略。 |
 | 默认值与同意 | 受支持的 Linux Agent 在质量启用时默认开启基础被动观测。主动探测与深度/重传/拥塞默认关闭；主动目标（包括 `.invalid` 预设）必须确认；Pro 特性需要有效的 Pro 授权。 |
 
 仓库自带的 `docker-compose.yml` 只透传其中列出的变量；如需覆盖 `/data` 下的默认质量数据库路径，请在 `controller` 服务的 `environment:` 列表中补充 `NETQMON_QUALITY_DB_PATH`。

@@ -30,7 +30,7 @@ fn batch(sequence: u64, observations: Vec<QualityObservation>) -> QualityBatch {
         gateway_id: GATEWAY.to_owned(),
         stream_id: STREAM.to_owned(),
         sequence,
-        quality_protocol_version: 1,
+        quality_protocol_version: netqmon_protocol::quality::VERSION,
         observations,
         ..Default::default()
     }
@@ -85,7 +85,6 @@ fn active_observation(
         observed_at_ms: at_ms,
         path: "wan".to_owned(),
         family: "ipv4".to_owned(),
-        config_revision: 1,
         metrics: Some(metrics),
         detail: Some(Detail::Active(ActiveProbeWindow {
             target_id: target_id.to_owned(),
@@ -108,7 +107,6 @@ fn coverage_observation(
         observed_at_ms: at_ms,
         path: path.to_owned(),
         family: family.to_owned(),
-        config_revision: 1,
         metrics: Some(metrics),
         detail: Some(Detail::Coverage(QualityCoverage {
             reasons: vec![reason.to_owned()],
@@ -118,19 +116,100 @@ fn coverage_observation(
 }
 
 #[test]
+fn target_pages_select_one_recent_source_per_id_before_pagination() {
+    let old = active_observation(BASE, "a", "icmp", histogram_metrics(&[8], 1000, 1000));
+    let mut recent = active_observation(
+        BASE + SECOND,
+        "a",
+        "icmp",
+        histogram_metrics(&[3], 2000, 2000),
+    );
+    recent.path = "wan2".into();
+    let other = active_observation(BASE, "b", "icmp", histogram_metrics(&[1], 3000, 3000));
+    let (_dir, store) = store_with("target-pages", vec![recent, old, other], BASE + 2 * SECOND);
+    let query = |args: &[(&str, &str)]| {
+        store
+            .query(GATEWAY, "targets", &filters(args), false)
+            .unwrap()
+    };
+    assert_eq!(query(&[])["items"].as_array().unwrap().len(), 3);
+    let first = query(&[("group_by", "latest"), ("limit", "1")]);
+    assert_eq!(first["items"][0]["path"], "wan2");
+    assert_eq!(first["items"][0]["attempts"], 3);
+    assert_eq!(first["items"][0]["source_status"], "single");
+    assert_eq!(first["has_more"], true);
+    let next = query(&[("group_by", "latest"), ("limit", "1"), ("page", "2")]);
+    assert_eq!(next["items"][0]["id"], "b");
+    assert_eq!(next["has_more"], false);
+}
+
+#[test]
+fn latest_target_tracks_route_changes_within_a_bucket_and_pins_empty_paths() {
+    let earlier = active_observation(BASE, "a", "icmp", histogram_metrics(&[8], 1000, 1000));
+    let mut later = earlier.clone();
+    later.observed_at_ms += SECOND;
+    later.path.clear();
+    later.metrics = Some(QualityMetrics {
+        latency_sum_us: 6000,
+        ..histogram_metrics(&[3], 2000, 2000)
+    });
+    let (_dir, store) = store_with("target-routes", vec![later, earlier], BASE + 2 * SECOND);
+    let page = store
+        .query(
+            GATEWAY,
+            "targets",
+            &filters(&[("group_by", "latest")]),
+            false,
+        )
+        .unwrap();
+    assert_eq!(page["items"][0]["path"], "");
+    let scope = filters(&[("target_id", "a"), ("measurements", "active"), ("path", "")]);
+    let overview = store.query(GATEWAY, "overview", &scope, false).unwrap();
+    assert_eq!(overview["attempts"], 3);
+    assert_eq!(overview["source_status"], "single");
+    let series = store.query(GATEWAY, "series", &scope, false).unwrap();
+    assert_eq!(series["points"][0]["latency_ms"], 2.0);
+}
+
+#[test]
+fn mixed_passive_sources_can_be_selected_for_both_summary_and_series() {
+    let tcp = QualityObservation {
+        observed_at_ms: BASE,
+        path: "if-2".into(),
+        family: "ipv4".into(),
+        metrics: Some(histogram_metrics(&[3], 1_000, 1_000)),
+        detail: Some(Detail::Tcp(TcpQualityWindow::default())),
+        ..Default::default()
+    };
+    let mut ipv6 = tcp.clone();
+    ipv6.family = "ipv6".into();
+    let (_dir, store) = store_with("family", vec![tcp, ipv6], BASE + SECOND);
+    let mut args = filters(&[("measurements", "passive"), ("method", "passive_tcp")]);
+    let mixed = store.query(GATEWAY, "overview", &args, false).unwrap();
+    assert_eq!(mixed["source_status"], "mixed");
+    assert_eq!(mixed["source_options"].as_array().unwrap().len(), 2);
+    let source = &mixed["source_options"][1];
+    for key in ["method", "family", "path", "id"] {
+        args.insert(key.into(), source[key].as_str().unwrap().into());
+    }
+    let overview = store.query(GATEWAY, "overview", &args, false).unwrap();
+    assert_eq!(overview["attempts"], 3);
+    let series = store.query(GATEWAY, "series", &args, false).unwrap();
+    assert_eq!(series["points"][0]["latency_ms"], 1.0);
+}
+
+#[test]
 fn dashboard_scopes_keep_active_passive_and_wan_separate() {
     let at = BASE + SECOND;
     let mut tcp = QualityObservation {
         observed_at_ms: at,
         path: "wan".into(),
         family: "ipv4".into(),
-        config_revision: 1,
         metrics: Some(histogram_metrics(&[10], 1_000, 1_000)),
         detail: Some(Detail::Tcp(TcpQualityWindow::default())),
         ..Default::default()
     };
     let first = tcp.clone();
-    tcp.config_revision = 2;
     tcp.observed_at_ms += SECOND;
     let (_dir, store) = store_with(
         "dashboard-scopes",
@@ -412,7 +491,6 @@ fn coverage_counts_status_and_results_are_reported() {
         observed_at_ms: BASE + SECOND,
         path: "wan".to_owned(),
         family: "ipv4".to_owned(),
-        config_revision: 1,
         metrics: Some(QualityMetrics {
             attempts: 2,
             successes: 2,
@@ -824,7 +902,7 @@ fn quality_buckets_read_legacy_full_json_and_write_compact_defaults() {
             .connection()
             .prepare(
                 "SELECT dimension,deep,width_ms,at_ms,id,method,family,path,
-                 config_revision,stats FROM quality_bucket",
+                 stats FROM quality_bucket",
             )
             .unwrap();
         stmt.query_map([], |row| {
@@ -838,7 +916,6 @@ fn quality_buckets_read_legacy_full_json_and_write_compact_defaults() {
                 row.get::<_, String>(6)?,
                 row.get::<_, String>(7)?,
                 row.get::<_, String>(8)?,
-                row.get::<_, String>(9)?,
             ))
         })
         .unwrap()
@@ -883,9 +960,7 @@ fn quality_buckets_read_legacy_full_json_and_write_compact_defaults() {
         "backlog_bytes",
         "qlen",
     ];
-    for (dimension, deep, width_ms, at_ms, id, method, family, path, config_revision, compact) in
-        rows
-    {
+    for (dimension, deep, width_ms, at_ms, id, method, family, path, compact) in rows {
         let compact_value: Value = serde_json::from_str(&compact).unwrap();
         let compact_object = compact_value.as_object().unwrap();
         for omitted in ["phases", "histogram", "timeouts", "jitter_sum_us", "rx_sum"] {
@@ -944,8 +1019,7 @@ fn quality_buckets_read_legacy_full_json_and_write_compact_defaults() {
             .execute(
                 "UPDATE quality_bucket SET stats=?1 WHERE gateway_id=?2
                  AND dimension=?3 AND deep=?4 AND width_ms=?5 AND at_ms=?6
-                 AND id=?7 AND method=?8 AND family=?9 AND path=?10
-                 AND config_revision=?11",
+                 AND id=?7 AND method=?8 AND family=?9 AND path=?10",
                 rusqlite::params![
                     full.to_string(),
                     GATEWAY,
@@ -957,7 +1031,6 @@ fn quality_buckets_read_legacy_full_json_and_write_compact_defaults() {
                     method,
                     family,
                     path,
-                    config_revision,
                 ],
             )
             .unwrap();

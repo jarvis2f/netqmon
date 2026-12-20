@@ -158,7 +158,6 @@ fn active_obs(at_ms: u64, target_id: String, attempts: u64) -> QualityObservatio
         observed_at_ms: at_ms,
         path: "wan".to_owned(),
         family: "ipv4".to_owned(),
-        config_revision: 1,
         metrics: Some(active_metrics(attempts)),
         detail: Some(Detail::Active(ActiveProbeWindow {
             target_id,
@@ -175,7 +174,6 @@ fn interface_obs(at_ms: u64, ifindex: u32, attempts: u64) -> QualityObservation 
         observed_at_ms: at_ms,
         path: "wan".to_owned(),
         family: "ipv4".to_owned(),
-        config_revision: 1,
         metrics: Some(active_metrics(attempts)),
         detail: Some(Detail::Interface(InterfaceWindow {
             ifindex,
@@ -546,7 +544,7 @@ fn ingest_batch(
         gateway_id: gateway.id.to_owned(),
         stream_id: STREAM_ID.to_owned(),
         sequence,
-        quality_protocol_version: 1,
+        quality_protocol_version: netqmon_protocol::quality::VERSION,
         observations,
         ..Default::default()
     };

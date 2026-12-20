@@ -36,7 +36,7 @@ fn ingest(store: &mut QualityStore, sequence: u64, observations: Vec<QualityObse
         gateway_id: GATEWAY.to_owned(),
         stream_id: STREAM.to_owned(),
         sequence,
-        quality_protocol_version: 1,
+        quality_protocol_version: netqmon_protocol::quality::VERSION,
         observations,
         ..Default::default()
     };
@@ -50,7 +50,6 @@ fn active_obs(at_ms: u64, family: &str, attempts: u64) -> QualityObservation {
         observed_at_ms: at_ms,
         path: "wan".to_owned(),
         family: family.to_owned(),
-        config_revision: 1,
         metrics: Some(QualityMetrics {
             attempts,
             successes: attempts,
@@ -77,7 +76,6 @@ fn interface_obs(at_ms: u64, window: InterfaceWindow) -> QualityObservation {
         observed_at_ms: at_ms,
         path: "wan".to_owned(),
         family: String::new(),
-        config_revision: 1,
         metrics: Some(QualityMetrics {
             observed: 1,
             eligible: 1,

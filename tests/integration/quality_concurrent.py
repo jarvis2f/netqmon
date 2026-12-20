@@ -630,7 +630,6 @@ _PRIVACY_LOG_FIELDS = (
     "gateway_id",
     "stream_id",
     "boot_id",
-    "config_epoch",
     "client_id",
     "device_id",
     "client_ip",
@@ -1262,7 +1261,6 @@ def run_quality_ingest_worker(
     interval_s: float,
     start_mono: float,
     gateway: upgrade.UpgradeGateway,
-    revision: int,
     timeout: float,
     recorder: soak.LatencyRecorder,
     errors: list[str],
@@ -1276,7 +1274,6 @@ def run_quality_ingest_worker(
         now = unix_ms()
         observations = upgrade.build_quality_observations(
             tick,
-            revision,
             interface_rx=1_000_000 + (tick % 97) * 10_000,
             interface_tx=200_000 + (tick % 53) * 5_000,
             now_ms=now,
@@ -1306,7 +1303,7 @@ def run_quality_ingest_worker(
             and ack.get("gateway_id") == gateway.gateway_id
             and ack.get("stream_id") == gateway.stream_id
             and ack.get("sequence") == expected_sequence
-            and ack.get("quality_protocol_version") == VERSION
+            and ack.get("quality_protocol_version") == soak.QUALITY_VERSION
             and ack.get("license_filtered") == 0
         )
         state["status_counts"][str(status)] += 1
@@ -1328,7 +1325,6 @@ def run_quality_config_sync_worker(
     interval_s: float,
     start_mono: float,
     gateway: upgrade.UpgradeGateway,
-    expected_revision: int,
     timeout: float,
     errors: list[str],
     state: dict,
@@ -1351,20 +1347,14 @@ def run_quality_config_sync_worker(
                 )
             continue
         snapshot = response.get("snapshot") or {}
-        grant = response.get("grant")
         ok = (
             ack.get("status") == "applied"
-            and snapshot.get("revision") == expected_revision
-            and snapshot.get("config_epoch") == ack.get("config_epoch")
             and snapshot.get("hash") == ack.get("hash")
-            and (grant is None or grant.get("revision") == expected_revision)
         )
         if not ok:
             if len(errors) < 20:
                 errors.append(
-                    f"quality config sync {tick + 1} unexpected response: "
-                    f"revision={snapshot.get('revision')!r} "
-                    f"expected_revision={expected_revision} grant={grant!r}"
+                    f"quality config sync {tick + 1} did not confirm the applied settings"
                 )
             continue
         state["success"] += 1
@@ -1696,7 +1686,6 @@ class ConcurrentRoundRunner:
         self.agent_token: str | None = None
         self.boot_id = f"qc-boot-{soak.random_hex(8)}"
         self.quality_gateway: upgrade.UpgradeGateway | None = None
-        self.quality_revision = 0
         self.failures: list[str] = []
         self.events: list[dict] = []
         self.started_at = time.time()
@@ -1784,8 +1773,7 @@ class ConcurrentRoundRunner:
         desired = soak.normalize_settings(snapshot["desired"])
         self.verify(
             "quality_default_config",
-            snapshot["revision"] == 0
-            and desired.get("enabled") is True
+            desired.get("enabled") is True
             and desired.get("passive_enabled") is True
             and desired.get("active_enabled") is False,
             f"unexpected candidate initial quality config: {first!r}",
@@ -1793,20 +1781,17 @@ class ConcurrentRoundRunner:
         second = self.quality_gateway.config_sync(
             self.quality_gateway.ack_applied(), timeout=self.args.http_timeout
         )
-        self.quality_revision = int(second["snapshot"]["revision"])
         config = self.api.config()
         self.records["quality_config"] = {
-            "revision": config.get("revision"),
             "ack_status": config.get("ack_status"),
             "reasons": config.get("reasons"),
-            "epoch_present": bool(config.get("config_epoch")),
             "passive_enabled": (config.get("desired") or {}).get("passive_enabled"),
             "active_enabled": (config.get("desired") or {}).get("active_enabled"),
         }
         self.verify(
             "quality_config_applied",
             config.get("ack_status") == "applied"
-            and int(config.get("revision", -1)) == self.quality_revision,
+            and config.get("desired") == second["snapshot"]["desired"],
             f"candidate quality config not applied: {config!r}",
         )
         status = self.api.quality("status")
@@ -1971,7 +1956,6 @@ class ConcurrentRoundRunner:
                     QUALITY_INGEST_INTERVAL_S,
                     stage_start_mono,
                     self.quality_gateway,
-                    self.quality_revision,
                     self.args.http_timeout,
                     quality_recorder,
                     quality_errors,
@@ -1999,7 +1983,6 @@ class ConcurrentRoundRunner:
                     QUALITY_CONFIG_SYNC_INTERVAL_S,
                     stage_start_mono,
                     self.quality_gateway,
-                    self.quality_revision,
                     self.args.http_timeout,
                     quality_config_errors,
                     quality_config_state,
@@ -2876,21 +2859,19 @@ def self_test() -> int:
     assert plan["quality_config_sync"]["requests"] == 1
 
     class FakeConfigGateway:
-        def __init__(self, *, revision: int = 0, fail: bool = False) -> None:
+        def __init__(self, *, mismatch: bool = False, fail: bool = False) -> None:
             self.ack = {
-                "config_epoch": "synthetic-epoch",
-                "revision": revision,
                 "hash": "synthetic-hash",
                 "status": "applied",
                 "reasons": [],
                 "effective": {"enabled": True, "passive_enabled": True},
             }
             self.snapshot = {
-                "config_epoch": "synthetic-epoch",
-                "revision": revision,
                 "hash": "synthetic-hash",
                 "desired": {"enabled": True, "passive_enabled": True},
             }
+            if mismatch:
+                self.snapshot["hash"] = "changed"
             self.fail = fail
             self.received: list[tuple[dict, float]] = []
 
@@ -2904,7 +2885,7 @@ def self_test() -> int:
             return {
                 "gateway_id": "synthetic-gateway",
                 "stream_id": "0123456789abcdef0123456789abcdef",
-                "quality_protocol_version": VERSION,
+                "quality_protocol_version": soak.QUALITY_VERSION,
                 "snapshot": dict(self.snapshot),
                 "grant": None,
             }
@@ -2913,7 +2894,7 @@ def self_test() -> int:
     sync_state = {"attempts": 0, "success": 0, "last_success_unix_ms": None}
     sync_errors: list[str] = []
     run_quality_config_sync_worker(
-        3, 0.0, time.monotonic(), good_gateway, 0, 2.5, sync_errors, sync_state
+        3, 0.0, time.monotonic(), good_gateway, 2.5, sync_errors, sync_state
     )
     assert sync_state["attempts"] == 3 and sync_state["success"] == 3
     assert not sync_errors and sync_state["last_success_unix_ms"] is not None
@@ -2927,20 +2908,19 @@ def self_test() -> int:
     failed_state = {"attempts": 0, "success": 0, "last_success_unix_ms": None}
     failed_errors: list[str] = []
     run_quality_config_sync_worker(
-        2, 0.0, time.monotonic(), failed_gateway, 0, 1.0, failed_errors, failed_state
+        2, 0.0, time.monotonic(), failed_gateway, 1.0, failed_errors, failed_state
     )
     assert failed_state["attempts"] == 2 and failed_state["success"] == 0
     assert len(failed_errors) == 2
 
-    wrong_revision_gateway = FakeConfigGateway(revision=1)
+    mismatch_gateway = FakeConfigGateway(mismatch=True)
     wrong_state = {"attempts": 0, "success": 0, "last_success_unix_ms": None}
     wrong_errors: list[str] = []
     run_quality_config_sync_worker(
         1,
         0.0,
         time.monotonic(),
-        wrong_revision_gateway,
-        0,
+        mismatch_gateway,
         1.0,
         wrong_errors,
         wrong_state,

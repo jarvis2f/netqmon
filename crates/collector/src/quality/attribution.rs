@@ -123,14 +123,14 @@ type Key = (String, Vec<u8>);
 struct Cache {
     entries: HashMap<Key, Evidence>,
     expiry: VecDeque<(u64, Key)>,
-    revision: u64,
+    evidence_order: u64,
 }
 
 #[derive(Default)]
 struct Evidence {
     client: Option<String>,
     application: Option<String>,
-    revision: u64,
+    evidence_order: u64,
 }
 
 fn merge(current: &mut Option<String>, incoming: Option<String>) -> bool {
@@ -199,8 +199,8 @@ impl Cache {
                 if !changed_client && !changed_app {
                     return Ok(());
                 }
-                self.revision = (now * 1_000_000).max(self.revision + 1);
-                evidence.revision = self.revision;
+                self.evidence_order = (now * 1_000_000).max(self.evidence_order + 1);
+                evidence.evidence_order = self.evidence_order;
                 let (gateway, key) = id;
                 let links = {
                     let mut stmt = db.prepare_cached(
@@ -232,7 +232,7 @@ impl Cache {
                 let Some(key) = key else { return Ok(()) };
                 if key.is_empty() {
                     Evidence {
-                        revision: u64::MAX,
+                        evidence_order: u64::MAX,
                         client: Some(UNKNOWN.into()),
                         application: Some(UNKNOWN.into()),
                     }
@@ -261,7 +261,7 @@ impl Evidence {
                 gateway,
                 stream,
                 flow,
-                self.revision,
+                self.evidence_order,
                 self.client.as_deref(),
                 self.application.as_deref(),
                 now,

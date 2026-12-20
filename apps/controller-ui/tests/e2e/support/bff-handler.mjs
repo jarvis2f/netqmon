@@ -461,17 +461,11 @@ export function createBffApiHandler({
         const expectedVersion = firstHeader(
           req.headers["x-expected-policy-version"],
         );
-        const expectedQualityRevision = firstHeader(
-          req.headers["x-expected-quality-revision"],
-        );
-        if ((policyPath || qualityPath) && expectedRevision) {
+        if (policyPath && expectedRevision) {
           headers["if-match"] = expectedRevision;
         }
         if (policyPath && expectedVersion) {
           headers["x-expected-policy-version"] = expectedVersion;
-        }
-        if (qualityPath && expectedQualityRevision) {
-          headers["x-expected-quality-revision"] = expectedQualityRevision;
         }
         if (method !== "DELETE") {
           headers["content-type"] = "application/json";

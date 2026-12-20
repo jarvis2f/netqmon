@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Error, Result, params};
@@ -15,7 +15,6 @@ struct Source {
     method: String,
     family: String,
     path: String,
-    revision: String,
 }
 
 #[derive(Default)]
@@ -200,6 +199,8 @@ impl QualityStore {
         let from = number("from_ms", to.saturating_sub(HOUR))?;
         let detailed = matches!(dimension, "client" | "application");
         let by_id = list && detailed && filter("group_by") == "id";
+        let latest_target = resource == "targets" && filter("group_by") == "latest";
+        let mut selected_targets = HashMap::<String, (u64, Source)>::new();
         let by_path = resource == "interfaces" && filter("group_by") == "path";
         let width = LEVELS
             .into_iter()
@@ -220,11 +221,12 @@ impl QualityStore {
         let mut points = BTreeMap::<u64, Group>::new();
         let mut items = BTreeMap::<Source, Group>::new();
         let mut overview = Group::default();
+        let mut source_options = BTreeSet::new();
         const FILTER: &str = "gateway_id=?1 AND dimension=?2 AND deep IN (0,?3)
  AND width_ms=span_width AND at_ms>=span_start AND at_ms<span_end
  AND (?7='' OR id=?7) AND (?8='' OR method=?8) AND (?9='' OR family=?9)
- AND (?10='' OR path=?10) AND (?11='' OR config_revision=?11)";
-        const KEYS: &str = "id,method,family,path,config_revision";
+ AND (?10 IS NULL OR path=?10)";
+        const KEYS: &str = "id,method,family,path";
         let rollup = if list && (detailed || by_path) && width == MINUTE {
             15 * MINUTE
         } else if list && (detailed || by_path) && width == 15 * MINUTE {
@@ -235,18 +237,18 @@ impl QualityStore {
         let left = from.div_ceil(rollup).saturating_mul(rollup);
         let right = to / rollup * rollup;
         let spans = if rollup > width && left < right {
-            "VALUES (?4,?5,?14), (?15,?14,?16), (?4,?16,?6)"
+            "VALUES (?4,?5,?13), (?14,?13,?15), (?4,?15,?6)"
         } else {
             "VALUES (?4,?5,?6)"
         };
         let mut sql = format!(
             "WITH spans(span_width,span_start,span_end) AS ({spans})
-             SELECT at_ms,{KEYS},deep,stats FROM spans CROSS JOIN quality_bucket WHERE {FILTER}"
+             SELECT at_ms,{KEYS},deep,stats,latest_observed_at FROM spans CROSS JOIN quality_bucket WHERE {FILTER}"
         );
         let limit = number("limit", 50)?.clamp(1, 100);
         let offset = (number("page", 1)?.clamp(1, 10000) - 1) * limit;
         if list {
-            let page_key = if by_id {
+            let page_key = if by_id || latest_target {
                 "id"
             } else if by_path {
                 "CASE WHEN path='' THEN id ELSE '' END,path"
@@ -256,7 +258,7 @@ impl QualityStore {
             sql.push_str(&format!(
                 " AND ({page_key}) IN (
                 SELECT DISTINCT {page_key} FROM spans CROSS JOIN quality_bucket WHERE {FILTER}
-                ORDER BY {page_key} LIMIT ?12 OFFSET ?13)"
+                ORDER BY {page_key} LIMIT ?11 OFFSET ?12)"
             ));
         }
         let mut stmt = self.db.prepare_cached(&sql)?;
@@ -303,8 +305,8 @@ impl QualityStore {
                 } else {
                     filter("family")
                 },
-                filter("path"),
-                filter("config_revision"),
+                f.get("path").filter(|path| !path.is_empty()
+                    || (kind == "target" && !id.is_empty() && measurements == "active")),
                 limit + 1,
                 offset,
                 left,
@@ -313,7 +315,7 @@ impl QualityStore {
             ];
             let mut rows = stmt.query(&bindings[..parameter_count])?;
             while let Some(row) = rows.next()? {
-                let deep: bool = row.get(6)?;
+                let deep: bool = row.get(5)?;
                 let supplemental = kind == "gateway"
                     && (measurements == "active" || found_target || dimension == "target");
                 let availability = kind == "gateway" && row.get_ref(2)?.as_str()? == "availability";
@@ -334,15 +336,39 @@ impl QualityStore {
                     method: row.get(2)?,
                     family: row.get(3)?,
                     path: row.get(4)?,
-                    revision: if matches!(measurements, "passive" | "wan") {
-                        String::new()
-                    } else {
-                        row.get(5)?
-                    },
                 };
                 if kind == "interface" && extension {
                     if let Some((end, _)) = source.id.match_indices('-').nth(1) {
                         source.id.truncate(end);
+                    }
+                }
+                if matches!(measurements, "passive" | "wan") && !list {
+                    // Empty paths are distinct from named interfaces. Match the
+                    // normalized ID so TCP directions stay together while DNS
+                    // observations on the router and in transit stay separate.
+                    if f.contains_key("id")
+                        && (source.id != filter("id")
+                            || source.path != filter("path")
+                            || source.family != filter("family"))
+                    {
+                        continue;
+                    }
+                    if resource == "overview"
+                        && source.method != "coverage"
+                        && source_options.len() < 50
+                    {
+                        source_options.insert(source.clone());
+                    }
+                }
+                if latest_target {
+                    // Keep all buckets of the winning source, even if the route
+                    // switched away and back.
+                    let at = row.get::<_, u64>(7)?;
+                    if selected_targets
+                        .get(&source.id)
+                        .is_none_or(|(time, key)| (at, &source) > (*time, key))
+                    {
+                        selected_targets.insert(source.id.clone(), (at, source.clone()));
                     }
                 }
                 if by_path {
@@ -358,15 +384,15 @@ impl QualityStore {
                     };
                     let group = items.entry(path.clone()).or_default();
                     // Link rate samples and interval deltas are safe to combine
-                    // across revisions and after a counter reset. Queue stats
+                    // after a counter reset. Queue stats
                     // stay in the source-specific detail list.
                     if source.id.ends_with("--0-0") {
-                        let stats = decode(row.get_ref(7)?.as_str()?)?;
+                        let stats = decode(row.get_ref(6)?.as_str()?)?;
                         group.interfaces.add(&path, &stats)?;
                     }
                     continue;
                 }
-                let mut stats: Stats = decode(row.get_ref(7)?.as_str()?)?;
+                let mut stats: Stats = decode(row.get_ref(6)?.as_str()?)?;
                 if kind == "interface" && extension {
                     stats.results.clear();
                 }
@@ -413,6 +439,9 @@ impl QualityStore {
             }
         }
         if list {
+            if latest_target {
+                items.retain(|source, _| selected_targets[&source.id].1 == *source);
+            }
             if by_id {
                 let mut entities = BTreeMap::<Source, Group>::new();
                 for (source, group) in items {
@@ -429,13 +458,9 @@ impl QualityStore {
                     } else {
                         &group.deep
                     };
-                    let mut comparable = source;
-                    if matches!(comparable.method.as_str(), "passive_tcp" | "passive_dns") {
-                        comparable.revision.clear();
-                    }
-                    entity.basic.add(&comparable, &primary.stats)?;
+                    entity.basic.add(&source, &primary.stats)?;
                     if group.deep.first.is_some() {
-                        entity.deep.add(&comparable, &group.deep.stats)?;
+                        entity.deep.add(&source, &group.deep.stats)?;
                     }
                 }
                 items = entities;
@@ -462,7 +487,6 @@ impl QualityStore {
                     value["family"] = json!(source.family);
                     value["path"] = json!(source.path);
                     value["method"] = json!(source.method);
-                    value["config_revision"] = json!(source.revision);
                     value
                 })
                 .collect::<Vec<_>>();
@@ -482,7 +506,13 @@ impl QualityStore {
             response["points"] = Value::Array(points);
             Ok(response)
         } else {
-            Ok(overview.value(f, dimension == "interface"))
+            let mut value = overview.value(f, dimension == "interface");
+            if value["source_status"] == "mixed" && !source_options.is_empty() {
+                value["source_options"] = Value::Array(source_options.into_iter().map(|source|
+                    json!({"id":source.id,"method":source.method,"family":source.family,"path":source.path})
+                ).collect());
+            }
+            Ok(value)
         }
     }
 }

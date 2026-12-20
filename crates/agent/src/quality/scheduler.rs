@@ -65,7 +65,7 @@ struct Scheduler<'a> {
     due: RefCell<BTreeMap<String, (QualityTarget, Instant)>>,
 }
 impl Scheduler<'_> {
-    async fn stream(&self, slot: usize, t: &QualityTarget, revision: u64) {
+    async fn stream(&self, slot: usize, t: &QualityTarget) {
         let stagger = Instant::now() + Duration::from_millis(slot as u64 * 125);
         let due = self
             .due
@@ -171,7 +171,6 @@ impl Scheduler<'_> {
                 observed_at_ms: at,
                 path,
                 family: t.family.clone(),
-                config_revision: revision,
                 metrics: Some(m),
                 detail: Some(Detail::Active(w)),
                 ..Default::default()
@@ -188,7 +187,7 @@ impl Scheduler<'_> {
         loop {
             let rows = {
                 let latest = current.borrow();
-                if latest.settings != applied.settings || latest.revision != applied.revision {
+                if latest.settings != applied.settings {
                     return;
                 }
                 drain(&latest)
@@ -204,10 +203,7 @@ impl Scheduler<'_> {
                 }
                 self.queue.push(&o);
             }
-            match sampler
-                .sample(self.local.allowed_wans.as_deref(), applied.revision)
-                .await
-            {
+            match sampler.sample(self.local.allowed_wans.as_deref()).await {
                 Ok(rows) => {
                     if self.route_generation.get() != sampler.route_generation()
                         && !self.paths.borrow().is_empty()
@@ -217,7 +213,6 @@ impl Scheduler<'_> {
                             self.queue.push(&QualityObservation {
                                 observed_at_ms: now(),
                                 path: name.clone(),
-                                config_revision: applied.revision,
                                 detail: Some(Detail::Coverage(QualityCoverage {
                                     reasons: vec!["route_change".into()],
                                 })),
@@ -238,7 +233,6 @@ impl Scheduler<'_> {
                     self.route_generation.set(sampler.route_generation());
                     self.queue.push(&QualityObservation {
                         observed_at_ms: now(),
-                        config_revision: applied.revision,
                         detail: Some(Detail::Coverage(QualityCoverage {
                             reasons: vec!["netlink_unavailable".into()],
                         })),
@@ -273,13 +267,11 @@ pub(super) async fn run(
     };
     let mut sampler = Sampler::default();
     let current = rx.clone();
-    let mut revision = None;
+    let mut previous = None;
     loop {
         let applied = rx.borrow_and_update().clone();
         let s = &applied.settings;
-        let changed = revision
-            .replace(applied.revision)
-            .is_some_and(|old| old != applied.revision);
+        let changed = previous.replace(s.clone()).is_some_and(|old| old != *s);
         if changed || !s.enabled {
             sampler.invalidate();
             scheduler.paths.borrow_mut().clear();
@@ -300,11 +292,11 @@ pub(super) async fn run(
             .iter()
             .filter(|t| t.enabled && s.active_enabled)
             .enumerate()
-            .map(|(slot, t)| scheduler.stream(slot, t, applied.revision));
+            .map(|(slot, t)| scheduler.stream(slot, t));
         tokio::select! {
             biased;
-            result = rx.wait_for(|next| next.revision != applied.revision || next.settings != *s) => if result.is_err() { return; },
-            () = scheduler.availability.run(&s.targets, applied.revision, queue), if s.active_enabled => {},
+            result = rx.wait_for(|next| next.settings != *s) => if result.is_err() { return; },
+            () = scheduler.availability.run(&s.targets, queue), if s.active_enabled => {},
             () = status::report(s, queue) => {},
             () = scheduler.collect(&applied, &current, &mut sampler), if s.enabled => {},
             _ = join_all(streams), if s.active_enabled && s.targets.iter().any(|t| t.enabled) => {},
@@ -378,7 +370,7 @@ mod tests {
             enabled: true,
             confirmed: true,
         };
-        let stream = scheduler.stream(0, &target, 7);
+        let stream = scheduler.stream(0, &target);
         assert!(
             tokio::time::timeout(Duration::from_millis(150), stream)
                 .await
@@ -390,7 +382,6 @@ mod tests {
         let observation = &pending[0];
         assert_eq!(observation.path, "wan");
         assert_eq!(observation.family, "ipv4");
-        assert_eq!(observation.config_revision, 7);
         let metrics = observation.metrics.as_ref().unwrap();
         assert_eq!(metrics.eligible, 1);
         assert_eq!(metrics.attempts, 0);
@@ -438,7 +429,7 @@ mod tests {
             enabled: true,
             confirmed: true,
         };
-        let stream = scheduler.stream(0, &target, 11);
+        let stream = scheduler.stream(0, &target);
         assert!(
             tokio::time::timeout(Duration::from_millis(150), stream)
                 .await
@@ -449,7 +440,6 @@ mod tests {
         let observation = &pending[0];
         assert_eq!(observation.path, "wan");
         assert_eq!(observation.family, "ipv4");
-        assert_eq!(observation.config_revision, 11);
         let metrics = observation.metrics.as_ref().unwrap();
         assert_eq!(metrics.eligible, 1);
         assert_eq!(metrics.attempts, 0);
@@ -470,7 +460,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grant_rotation_same_revision_and_settings_keeps_in_flight_probe() {
+    async fn grant_rotation_unchanged_settings_keeps_in_flight_probe() {
         use super::run;
         use crate::quality::runtime::Applied;
         use hickory_proto::{
@@ -529,7 +519,6 @@ mod tests {
         };
         let applied = Applied {
             settings: settings.clone(),
-            revision: 7,
             grant_id: "grant-1".to_owned(),
         };
         let (tx, rx) = watch::channel(applied.clone());
@@ -547,7 +536,6 @@ mod tests {
             };
             tx.send_replace(rotated.clone());
             assert!(*tx.borrow() == rotated);
-            assert_eq!(tx.borrow().revision, applied.revision);
             assert!(tx.borrow().settings == applied.settings);
 
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -572,7 +560,6 @@ mod tests {
                 .collect();
             assert_eq!(active.len(), 1);
             let observation = active.first().unwrap();
-            assert_eq!(observation.config_revision, 7);
             assert_eq!(observation.family, "ipv4");
             let metrics = observation.metrics.as_ref().expect("probe metrics");
             assert_eq!(metrics.attempts, 1);
@@ -598,7 +585,7 @@ mod tests {
             );
         };
         tokio::select! {
-            () = &mut scheduler => panic!("scheduler exited after same-revision grant rotation"),
+            () = &mut scheduler => panic!("scheduler exited after grant rotation"),
             () = scenario => {}
         }
         tokio::time::timeout(Duration::from_secs(1), server_task)

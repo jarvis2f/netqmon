@@ -47,6 +47,7 @@ import urllib.parse
 from pathlib import Path
 
 VERSION = 1
+QUALITY_VERSION = 2
 MIME = "application/x-protobuf"
 CONFIG_LIMIT = 32768
 WIRE_LIMIT = 128 * 1024
@@ -575,7 +576,6 @@ def encode_observation(obs: dict) -> bytes:
         _f_str(3, obs.get("family", "")),
         _f_str(4, obs.get("client_id", "")),
         _f_str(5, obs.get("quality_flow_id", "")),
-        _f_uint(6, obs.get("config_revision", 0)),
         _f_str(7, obs.get("grant_id", "")),
     ]
     if obs.get("metrics") is not None:
@@ -634,7 +634,7 @@ def encode_quality_batch(
         _f_str(2, boot_id),
         _f_str(3, stream_id),
         _f_uint(4, sequence),
-        _f_uint(5, VERSION),
+        _f_uint(5, QUALITY_VERSION),
         _f_uint(6, sent_at_unix_ms),
         b"".join(_f_msg(7, encode_observation(o)) for o in observations),
     ]
@@ -680,8 +680,6 @@ def decode_quality_ack(data: bytes) -> dict:
 
 def encode_config_ack(ack: dict) -> bytes:
     parts = [
-        _f_str(1, ack.get("config_epoch", "")),
-        _f_uint(2, ack.get("revision", 0)),
         _f_str(3, ack.get("hash", "")),
         _f_str(4, ack.get("status", "")),
         b"".join(_f_str(5, reason) for reason in ack.get("reasons", [])),
@@ -702,7 +700,7 @@ def encode_config_sync_request(
         [
             _f_str(1, gateway_id),
             _f_str(2, stream_id),
-            _f_uint(3, VERSION),
+            _f_uint(3, QUALITY_VERSION),
             b"".join(_f_str(4, cap) for cap in capabilities),
             _f_msg(5, encode_config_ack(ack)),
             b"".join(_f_str(6, field) for field in locked_fields),
@@ -727,8 +725,6 @@ def decode_config_sync_response(data: bytes) -> dict:
         sm = _field_map(snapshot)
         desired = _first_msg(sm, 4)
         response["snapshot"] = {
-            "config_epoch": _first_str(sm, 1),
-            "revision": _first_int(sm, 2),
             "hash": _first_str(sm, 3),
             "desired": decode_settings(desired) if desired is not None else None,
         }
@@ -740,7 +736,6 @@ def decode_config_sync_response(data: bytes) -> dict:
             "generation": _first_int(gm, 2),
             "ttl_ms": _first_int(gm, 3),
             "allowed_features": _all_str(gm, 4),
-            "revision": _first_int(gm, 5),
         }
     return response
 
@@ -797,7 +792,6 @@ def decode_observation(data: bytes) -> dict:
         "family": _first_str(m, 3),
         "client_id": _first_str(m, 4),
         "quality_flow_id": _first_str(m, 5),
-        "config_revision": _first_int(m, 6),
         "grant_id": _first_str(m, 7),
         "metrics": metrics,
         "detail": detail,
@@ -1262,7 +1256,7 @@ class InternalApi:
     def config(self) -> dict:
         return self.quality("config")
 
-    def put_config(self, desired: dict, revision: int) -> dict:
+    def put_config(self, desired: dict) -> dict:
         body = json.dumps(desired).encode()
         status, _, data, _ = self.request(
             "PUT",
@@ -1270,8 +1264,6 @@ class InternalApi:
             body=body,
             headers={
                 "Content-Type": "application/json",
-                "If-Match": str(revision),
-                "X-Expected-Quality-Revision": str(revision),
             },
             timeout=8.0,
         )
@@ -1386,7 +1378,6 @@ def seed_retention_rows(quality_db: Path) -> dict:
                 "passive_tcp",
                 "ipv4",
                 "wan",
-                "999",
                 stats,
                 old_at,
                 old_at,
@@ -1401,7 +1392,6 @@ def seed_retention_rows(quality_db: Path) -> dict:
                 "passive_tcp",
                 "ipv4",
                 "wan",
-                "999",
                 stats,
                 old_at,
                 old_at,
@@ -1416,7 +1406,6 @@ def seed_retention_rows(quality_db: Path) -> dict:
                 "passive_tcp",
                 "ipv4",
                 "wan",
-                "999",
                 stats,
                 now_ms,
                 now_ms,
@@ -1431,14 +1420,13 @@ def seed_retention_rows(quality_db: Path) -> dict:
                 "passive_tcp",
                 "ipv4",
                 "wan",
-                "999",
                 stats,
                 now_ms,
                 now_ms,
             ),
         ]
         conn.executemany(
-            "INSERT OR REPLACE INTO quality_bucket VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO quality_bucket VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             bucket_rows,
         )
         old_ingested = now_ms - 2 * 86400000
@@ -1577,7 +1565,6 @@ def inspect_quality_db(quality_db: Path, gateway_id: str) -> dict:
             "quality_bucket",
             "quality_config_desired",
             "quality_config_ack",
-            "quality_config_audit",
             "quality_flow_links",
             "quality_attribution_pending",
         ]
@@ -1610,7 +1597,7 @@ def inspect_quality_db(quality_db: Path, gateway_id: str) -> dict:
         ):
             dimensions[dimension] = int(count)
         desired = conn.execute(
-            "SELECT epoch,revision FROM quality_config_desired WHERE gateway=?",
+            "SELECT length(settings) FROM quality_config_desired WHERE gateway=?",
             (gateway_id,),
         ).fetchone()
         ack = conn.execute(
@@ -1628,7 +1615,7 @@ def inspect_quality_db(quality_db: Path, gateway_id: str) -> dict:
             "streams": streams,
             "bucket_dimensions": dimensions,
             "config_desired": (
-                {"epoch": desired[0], "revision": int(desired[1])} if desired else None
+                {"settings_bytes": desired[0]} if desired else None
             ),
             "config_ack_seen_ms": int(ack[0]) if ack else None,
         }
@@ -1685,7 +1672,6 @@ class SyntheticAgent:
         self.local_base = default_settings()
         self.local_locks: set[str] = set()
         self.applied = self._effective_config()
-        self.applied_revision = 0
         self.applied_grant_id = ""
         self.config_ack_pending = False
         self.config_backoff = 0.0
@@ -1758,7 +1744,6 @@ class SyntheticAgent:
 
     def build_ack(self) -> dict:
         self.applied = self._effective_config()
-        self.applied_revision = self.snapshot["revision"] if self.snapshot else 0
         self.applied_grant_id = (self.grant or {}).get("grant_id", "")
         desired = self.snapshot["desired"] if self.snapshot else None
         reasons: list[str] = []
@@ -1777,8 +1762,6 @@ class SyntheticAgent:
                 reasons.append("local_limit")
             status = "partial"
         return {
-            "config_epoch": self.snapshot["config_epoch"] if self.snapshot else "",
-            "revision": self.applied_revision,
             "hash": self.snapshot["hash"] if self.snapshot else "",
             "status": status,
             "reasons": reasons,
@@ -1836,16 +1819,13 @@ class SyntheticAgent:
             if (
                 response["gateway_id"] != self.gateway_id
                 or response["stream_id"] != self.stream["stream_id"]
-                or response["quality_protocol_version"] != VERSION
+                or response["quality_protocol_version"] != QUALITY_VERSION
             ):
                 self.failures.append(f"config sync response identity mismatch: {response!r}")
                 return False
             snapshot = response["snapshot"]
             if snapshot is None or snapshot["desired"] is None:
                 self.failures.append("config sync response missing snapshot.desired")
-                return False
-            if not snapshot["config_epoch"]:
-                self.failures.append("config sync response missing config_epoch")
                 return False
             computed = settings_hash(snapshot["desired"])
             if computed != snapshot["hash"]:
@@ -1856,17 +1836,11 @@ class SyntheticAgent:
             previous = self.snapshot
             changed = (
                 previous is None
-                or previous["config_epoch"] != snapshot["config_epoch"]
-                or previous["revision"] != snapshot["revision"]
                 or previous["hash"] != snapshot["hash"]
             )
-            if previous is not None and previous["config_epoch"] == snapshot["config_epoch"]:
-                if snapshot["revision"] < previous["revision"]:
-                    self.failures.append("config snapshot revision moved backwards")
-                    return False
             grant = response["grant"]
             if grant is not None:
-                if grant["revision"] != snapshot["revision"] or grant["ttl_ms"] > 300000:
+                if grant["ttl_ms"] > 300000:
                     self.failures.append(f"config sync response carried invalid grant: {grant!r}")
                     return False
             self.snapshot = snapshot
@@ -1880,7 +1854,6 @@ class SyntheticAgent:
                     {
                         "elapsed_s": round(elapsed, 3),
                         "event": "config_snapshot_received",
-                        "revision": snapshot["revision"],
                         "desired_hash": snapshot["hash"],
                     }
                 )
@@ -1933,7 +1906,6 @@ class SyntheticAgent:
 
     def generate_tick_observations(self, now_ms: int, tick_index: int) -> list[dict]:
         settings = self.applied
-        revision = self.applied_revision
         grant_id = self.applied_grant_id
         observations: list[dict] = []
         clients = self.args.clients
@@ -1951,7 +1923,6 @@ class SyntheticAgent:
                     "family": family,
                     "client_id": client_id,
                     "quality_flow_id": "",
-                    "config_revision": revision,
                     "grant_id": grant_id,
                     "metrics": tcp_metrics,
                     "detail": "tcp",
@@ -1972,7 +1943,6 @@ class SyntheticAgent:
                     "family": family,
                     "client_id": client_id,
                     "quality_flow_id": "",
-                    "config_revision": revision,
                     "grant_id": grant_id,
                     "metrics": self._latency_metrics(dns_latency),
                     "detail": "dns",
@@ -1989,7 +1959,6 @@ class SyntheticAgent:
                 "family": "",
                 "client_id": "",
                 "quality_flow_id": "",
-                "config_revision": revision,
                 "grant_id": grant_id,
                 "metrics": {"observed": 1, "eligible": 1},
                 "detail": "interface",
@@ -2016,7 +1985,6 @@ class SyntheticAgent:
                 "family": "",
                 "client_id": "",
                 "quality_flow_id": "",
-                "config_revision": revision,
                 "grant_id": grant_id,
                 "metrics": {"observed": 1, "eligible": 1},
                 "detail": "coverage",
@@ -2037,7 +2005,6 @@ class SyntheticAgent:
                         "family": target["family"],
                         "client_id": "",
                         "quality_flow_id": "",
-                        "config_revision": revision,
                         "grant_id": grant_id,
                         "metrics": metrics,
                         "detail": "active",
@@ -2152,7 +2119,7 @@ class SyntheticAgent:
                 ack["gateway_id"] != self.gateway_id
                 or ack["stream_id"] != self.stream["stream_id"]
                 or ack["sequence"] != batch.sequence
-                or ack["quality_protocol_version"] != VERSION
+                or ack["quality_protocol_version"] != QUALITY_VERSION
             ):
                 self.failures.append(f"quality ack mismatch for sequence {batch.sequence}: {ack!r}")
                 return False
@@ -2504,11 +2471,10 @@ class SoakRunner:
             raise RuntimeError("initial config sync ACK failed: " + "; ".join(self.failures))
         config = self.api.config()
         self.api_checks["initial_config"] = {
-            "revision": config["revision"],
             "ack_status": config["ack_status"],
             "reasons": config["reasons"],
         }
-        if config["ack_status"] != "applied" or config["revision"] != 0:
+        if config["ack_status"] != "applied":
             self.failures.append(f"initial config was not applied: {config!r}")
         status_data = self.api.quality("status")
         self.status_checks.append({"elapsed_s": round(self.elapsed(), 3), **status_data})
@@ -2536,7 +2502,6 @@ class SoakRunner:
             "family": "ipv4",
             "client_id": "",
             "quality_flow_id": "",
-            "config_revision": agent.applied_revision,
             "grant_id": agent.applied_grant_id,
             "metrics": {"observed": 1, "eligible": 1},
             "detail": "interface",
@@ -2744,7 +2709,6 @@ class SoakRunner:
     def apply_config_stage(self, stage: int, elapsed: float) -> None:
         assert self.agent is not None and self.api is not None
         current = self.api.config()
-        revision = int(current["revision"])
         desired = normalize_settings(current["desired"])
         effective_before = normalize_settings(
             current["effective"] if current.get("effective") is not None else desired
@@ -2812,17 +2776,12 @@ class SoakRunner:
         else:
             raise RuntimeError(f"unsupported config update stage {stage}")
         started_ms = unix_ms()
-        result = self.api.put_config(desired, revision)
-        new_revision = int(result["revision"])
-        if new_revision != revision + 1:
-            self.failures.append(
-                f"config update {label} expected revision {revision + 1}, got {new_revision}"
-            )
+        result = self.api.put_config(desired)
+        if normalize_settings(result["desired"]) != normalize_settings(desired):
+            self.failures.append(f"config update {label} did not persist desired settings")
         wait = {
             "stage": stage,
             "label": label,
-            "revision_before": revision,
-            "revision": new_revision,
             "expected_status": expected_status,
             "expected_effective": expected_effective,
             "expected_reasons": reasons_expected,
@@ -2836,7 +2795,6 @@ class SoakRunner:
             "config_update_requested",
             stage=stage,
             label=label,
-            revision=new_revision,
         )
         self.agent.next_config_elapsed = elapsed
 
@@ -2852,16 +2810,15 @@ class SoakRunner:
             data = {
                 "stage": wait["stage"],
                 "label": wait["label"],
-                "revision": int(config["revision"]),
                 "ack_status": config["ack_status"],
                 "reasons": config["reasons"],
                 "effective": normalize_settings(config.get("effective")),
                 "elapsed_s": round(elapsed, 3),
             }
-            if data["revision"] != wait["revision"]:
+            if normalize_settings(config["desired"]) != normalize_settings(wait["desired"]):
                 if elapsed >= wait["deadline_elapsed"]:
                     self.failures.append(
-                        f"config update {wait['label']} revision not visible before timeout: {data!r}"
+                        f"config update {wait['label']} settings not visible before timeout: {data!r}"
                     )
                     self.pending_config_waits.remove(wait)
                 continue
@@ -2876,7 +2833,6 @@ class SoakRunner:
                     "config_update_acked",
                     stage=wait["stage"],
                     label=wait["label"],
-                    revision=wait["revision"],
                     status=data["ack_status"],
                 )
                 self.pending_config_waits.remove(wait)
@@ -2898,7 +2854,6 @@ class SoakRunner:
         agent.snapshot = None
         agent.grant = None
         agent.applied = agent._effective_config()
-        agent.applied_revision = 0
         agent.applied_grant_id = ""
         agent.config_ack_pending = False
         agent.next_config_elapsed = elapsed
@@ -2923,19 +2878,17 @@ class SoakRunner:
         self.collector.start("scheduled_restart", elapsed)
         restart_seconds = time.monotonic() - started
         config_after = self.api.config()
-        ok = int(config_after["revision"]) == int(before["revision"]) and normalize_settings(
+        ok = normalize_settings(
             config_after["desired"]
         ) == normalize_settings(before["desired"])
         if not ok:
             self.failures.append(
-                f"config revision/desired did not survive collector restart: before={before!r} after={config_after!r}"
+                f"desired config did not survive collector restart: before={before!r} after={config_after!r}"
             )
         record = {
             "elapsed_s": round(elapsed, 3),
             "restart_seconds": round(restart_seconds, 3),
             "graceful_stop": stop.get("graceful"),
-            "revision_before": int(before["revision"]),
-            "revision_after": int(config_after["revision"]),
             "desired_persisted": ok,
             "stream_sequence_before": self.agent.stream["sequence"],
             "pending_batches_before": len(self.agent.pending),
@@ -3306,13 +3259,8 @@ class SoakRunner:
             self.failures.append("final interfaces list is empty (interface observations missing)")
         expected_ack = "partial" if len(self.timeline["config_updates"]) >= 3 else "applied"
         if config is not None:
-            revision = config.get("revision")
             ack_status = config.get("ack_status")
             reasons = config.get("reasons") or []
-            if revision != len(self.timeline["config_updates"]):
-                self.failures.append(
-                    f"final config revision {revision} != {len(self.timeline['config_updates'])}"
-                )
             if ack_status != expected_ack:
                 self.failures.append(
                     f"final config ack_status {ack_status!r} != expected {expected_ack!r}"
@@ -3638,7 +3586,7 @@ def human_report(report: dict) -> str:
         )
     for cfg in w.get("config_checks", []):
         lines.append(
-            f"  config {cfg.get('label')} rev={cfg.get('revision')} status={cfg.get('ack_status')} "
+            f"  config {cfg.get('label')} status={cfg.get('ack_status')} "
             f"reasons={cfg.get('reasons')} ack={cfg.get('latency_ms')}ms passed={cfg.get('passed')}"
         )
     lines.append(f"  streams: {len(w.get('streams', []))}")
@@ -3734,7 +3682,6 @@ def self_test() -> int:
         "path": "wan",
         "family": "ipv4",
         "client_id": "client-1",
-        "config_revision": 3,
         "grant_id": "",
         "metrics": SyntheticAgent._latency_metrics(12_500),
         "detail": "tcp",
@@ -3752,7 +3699,7 @@ def self_test() -> int:
     decoded = decode_quality_batch(batch)
     assert decoded["gateway_id"] == "gateway-a"
     assert decoded["sequence"] == 7
-    assert decoded["quality_protocol_version"] == 1
+    assert decoded["quality_protocol_version"] == QUALITY_VERSION
     assert len(decoded["observations"]) == 1
     decoded_obs = decoded["observations"][0]
     assert decoded_obs["metrics"]["latency_sum_us"] == 12_500
@@ -3765,23 +3712,21 @@ def self_test() -> int:
                 _f_str(1, "gateway-a"),
                 _f_str(2, "0123456789abcdef0123456789abcdef"),
                 _f_uint(3, 7),
-                _f_uint(4, 1),
+                _f_uint(4, QUALITY_VERSION),
             ]
         )
     )
-    assert ack["sequence"] == 7 and ack["quality_protocol_version"] == 1
+    assert ack["sequence"] == 7 and ack["quality_protocol_version"] == QUALITY_VERSION
     response = decode_config_sync_response(
         b"".join(
             [
                 _f_str(1, "gateway-a"),
                 _f_str(2, "0123456789abcdef0123456789abcdef"),
-                _f_uint(3, 1),
+                _f_uint(3, QUALITY_VERSION),
                 _f_msg(
                     4,
                     b"".join(
                         [
-                            _f_str(1, "epoch-1"),
-                            _f_uint(2, 4),
                             _f_str(3, settings_hash(settings)),
                             _f_msg(4, encoded_settings),
                         ]
@@ -3791,7 +3736,6 @@ def self_test() -> int:
         )
     )
     assert response["snapshot"]["desired"] == normalize_settings(settings)
-    assert response["snapshot"]["revision"] == 4
     assert response["grant"] is None
     assert parse_duration("24h") == 86400.0
     assert parse_duration("30m") == 1800.0

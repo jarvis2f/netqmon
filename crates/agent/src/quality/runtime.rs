@@ -17,7 +17,6 @@ use tokio::sync::watch;
 #[derive(Default, PartialEq, Clone)]
 pub struct Applied {
     pub settings: QualitySettings,
-    pub revision: u64,
     pub grant_id: String,
 }
 
@@ -25,7 +24,6 @@ pub use crate::quality_passive::set_mode;
 #[must_use]
 pub fn drain(applied: &Applied) -> Vec<QualityObservation> {
     crate::quality_passive::wire::observations(
-        applied.revision,
         &applied.grant_id,
         applied.settings.deep_enabled,
         applied.settings.retransmission_enabled,
@@ -181,7 +179,6 @@ mod tests {
     #[test]
     fn passive_boundary_defaults_and_disabled_worker() {
         let applied = Applied::default();
-        assert_eq!(applied.revision, 0);
         assert!(applied.grant_id.is_empty());
         assert!(drain(&applied).is_empty());
         set_mode(true, true, true);

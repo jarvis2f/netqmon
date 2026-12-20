@@ -39,7 +39,6 @@ export type Desired = Record<(typeof switches)[number], boolean> & {
   targets: Target[];
 };
 export interface Config {
-  revision: number;
   desired: Desired;
   effective: Desired | null;
   ack_status: string;
@@ -74,10 +73,20 @@ export const percentiles = [
   "latency_p95_ms",
   "latency_p99_ms",
 ] as const;
+type ObservationSource = {
+  id: string;
+  method: string;
+  family: string;
+  path: string;
+};
+export function observationKey(source: ObservationSource) {
+  return JSON.stringify([source.method, source.family, source.path, source.id]);
+}
 export type Summary = Record<Metric, number | null> &
   Partial<Record<(typeof percentiles)[number], number | null>> & {
     phase_ms?: Partial<Record<(typeof phases)[number], number | null>> | null;
     sample_count?: number;
+    source_options?: ObservationSource[];
     source_status?: "empty" | "mixed" | "single";
   };
 export type Point = Summary & { at_ms: number } & Partial<
@@ -97,7 +106,6 @@ export type Row = Summary & {
   drops: number | null;
   backlog_bytes: number | null;
   qlen?: number | null;
-  config_revision?: string;
   results?: Record<string, number>;
 };
 
@@ -148,7 +156,10 @@ export interface Scope {
   application_id?: string;
 }
 export class QualityError extends Error {
-  constructor(public status: number) {
+  constructor(
+    public status: number,
+    public code?: string,
+  ) {
     super(String(status));
   }
 }
@@ -161,7 +172,10 @@ export async function qualityRequest<T>(
     cache: "no-store",
     ...init,
   });
-  if (!response.ok) throw new QualityError(response.status);
+  if (!response.ok) {
+    const failure = await response.json().catch(() => null);
+    throw new QualityError(response.status, failure?.code ?? failure?.error);
+  }
   const payload: ApiEnvelope<T> = await response.json();
   if (
     payload.error ||
@@ -173,7 +187,11 @@ export async function qualityRequest<T>(
 }
 
 const minutes = { "15m": 15, "1h": 60, "24h": 1440, "7d": 10080, "30d": 43200 };
-export async function loadQuality(scope: Scope, signal: AbortSignal) {
+export async function loadQuality(
+  scope: Scope,
+  signal: AbortSignal,
+  preferredSource = "",
+) {
   const { tab, range, from, to, measurements, ...filters } = scope;
   const end = range === "custom" ? Date.parse(to ?? "") : Date.now();
   const start =
@@ -230,17 +248,55 @@ export async function loadQuality(scope: Scope, signal: AbortSignal) {
   if (measurements) summaryQuery.set("measurements", measurements);
   if (list === "clients" || list === "applications")
     listQuery.set("group_by", "id");
+  // Choose a single observed source before requesting either chart or totals.
+  // Current settings may describe a different endpoint than historical data.
+  const active = show && measurements === "active";
+  const probes = new URLSearchParams(query);
+  probes.set("group_by", "latest");
+  if (tab !== "connectivity") probes.delete("page");
+  const targets = active
+    ? await get<{ items: Row[]; has_more?: boolean }>("targets", probes)
+    : null;
+  const focus = targets?.items.find(
+    (row) =>
+      (!scope.target_id || row.id === scope.target_id) &&
+      (!scope.method || row.method === scope.method),
+  );
+  if (focus) {
+    summaryQuery.set("target_id", focus.id);
+    summaryQuery.set("method", focus.method);
+    summaryQuery.set("family", focus.family);
+    summaryQuery.set("path", focus.path ?? "");
+  }
+  // A mixed passive or WAN window can span IP families, interfaces or DNS scopes.
+  // Resolve it once for the whole period so the chart never switches mid-line.
+  const initial =
+    summary && !active
+      ? await get<Summary | null>("overview", summaryQuery)
+      : null;
+  const sources = initial?.source_options ?? [];
+  const selectedSource =
+    sources.find((item) => observationKey(item) === preferredSource) ??
+    sources[0];
+  if (selectedSource) {
+    for (const field of ["method", "family", "path", "id"] as const)
+      summaryQuery.set(field, selectedSource[field]);
+  }
   const [overview, series, rows, interfaces, events] = await Promise.all([
-    summary ? get<Summary | null>("overview", summaryQuery) : null,
+    summary && (active || selectedSource)
+      ? get<Summary | null>("overview", summaryQuery)
+      : initial,
     summary || (show && tab === "congestion")
       ? get<{ points: Point[]; step_ms?: number }>(
           tab === "congestion" ? "congestion" : "series",
           summaryQuery,
         )
       : null,
-    loadRows
-      ? get<{ items: Row[]; has_more?: boolean }>(list, listQuery)
-      : null,
+    list === "targets"
+      ? targets
+      : loadRows
+        ? get<{ items: Row[]; has_more?: boolean }>(list, listQuery)
+        : null,
     tab === "overview" || (show && tab === "congestion")
       ? get<{ items: Row[]; has_more?: boolean }>("interfaces", interfaceQuery)
       : null,
@@ -250,6 +306,10 @@ export async function loadQuality(scope: Scope, signal: AbortSignal) {
   ]);
   return {
     status,
+    focus,
+    sources,
+    selectedSource,
+    observedTargets: targets?.items ?? [],
     config,
     locked,
     disabled,

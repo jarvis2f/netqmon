@@ -37,26 +37,12 @@ impl State {
         }
         let snap = r.snapshot.ok_or("missing_snapshot")?;
         let desired = snap.desired.as_ref().ok_or("missing_desired")?;
-        if !valid_id(&snap.config_epoch) || settings_hash(desired) != snap.hash {
+        if settings_hash(desired) != snap.hash {
             return Err("invalid_snapshot");
         }
         validate_settings(desired)?;
-        if let Some((prev, _)) = &self.snapshot {
-            if snap.config_epoch != prev.config_epoch {
-                return Err("epoch_changed");
-            }
-            if snap.revision < prev.revision
-                || snap.revision == prev.revision && snap.hash != prev.hash
-            {
-                return Err("revision_conflict");
-            }
-        }
         let grant = if let Some(g) = r.grant {
-            if g.revision != snap.revision
-                || g.generation < self.generation
-                || !valid_id(&g.grant_id)
-                || g.ttl_ms > 300_000
-            {
+            if g.generation < self.generation || !valid_id(&g.grant_id) || g.ttl_ms > 300_000 {
                 return Err("invalid_grant");
             }
             self.generation = g.generation;
@@ -131,7 +117,6 @@ impl State {
         };
         let applied = Applied {
             settings: settings.clone(),
-            revision: current.map_or(0, |s| s.revision),
             grant_id: grant.map_or_else(String::new, |g| g.grant_id.clone()),
         };
         if *tx.borrow() != applied {
@@ -144,9 +129,7 @@ impl State {
             ..Default::default()
         };
         if let Some((s, _)) = &self.snapshot {
-            ack.config_epoch.clone_from(&s.config_epoch);
             ack.hash.clone_from(&s.hash);
-            ack.revision = s.revision;
         }
         ack
     }
@@ -335,22 +318,19 @@ mod tests {
         }
     }
 
-    fn snapshot(epoch: &str, revision: u64, desired: &QualitySettings) -> QualityConfigSnapshot {
+    fn snapshot(desired: &QualitySettings) -> QualityConfigSnapshot {
         QualityConfigSnapshot {
-            config_epoch: epoch.to_owned(),
-            revision,
             hash: settings_hash(desired),
             desired: Some(desired.clone()),
         }
     }
 
-    fn grant(revision: u64, generation: u64, features: &[&str]) -> QualityFeatureGrant {
+    fn grant(generation: u64, features: &[&str]) -> QualityFeatureGrant {
         QualityFeatureGrant {
             grant_id: "grant-1".to_owned(),
             generation,
             ttl_ms: 60_000,
             allowed_features: features.iter().map(|value| (*value).to_owned()).collect(),
-            revision,
         }
     }
 
@@ -396,21 +376,15 @@ mod tests {
             "gw",
             "stream",
             VERSION,
-            Some(snapshot("epoch-1", 3, &desired)),
-            Some(grant(3, 5, &["deep"])),
+            Some(snapshot(&desired)),
+            Some(grant(5, &["deep"])),
         );
         assert_eq!(state.accept(response, &session, start), Ok(()));
         assert_eq!(state.generation, 5);
         assert!(state.snapshot.is_some());
         assert!(state.grant.is_some());
 
-        let response = sync_response(
-            "gw",
-            "stream",
-            VERSION,
-            Some(snapshot("epoch-1", 3, &desired)),
-            None,
-        );
+        let response = sync_response("gw", "stream", VERSION, Some(snapshot(&desired)), None);
         assert_eq!(state.accept(response, &session, start), Ok(()));
         assert!(state.grant.is_none());
         assert_eq!(state.generation, 5);
@@ -420,11 +394,11 @@ mod tests {
             "gw",
             "stream",
             VERSION,
-            Some(snapshot("epoch-1", 4, &next)),
-            Some(grant(4, 5, &["deep"])),
+            Some(snapshot(&next)),
+            Some(grant(5, &["deep"])),
         );
         assert_eq!(state.accept(response, &session, start), Ok(()));
-        assert_eq!(state.snapshot.as_ref().unwrap().0.revision, 4);
+        assert_eq!(state.snapshot.as_ref().unwrap().0.desired, Some(next));
     }
 
     #[test]
@@ -438,33 +412,15 @@ mod tests {
 
         let cases = [
             (
-                sync_response(
-                    "other",
-                    "stream",
-                    VERSION,
-                    Some(snapshot("epoch-1", 1, &desired)),
-                    None,
-                ),
+                sync_response("other", "stream", VERSION, Some(snapshot(&desired)), None),
                 "identity_mismatch",
             ),
             (
-                sync_response(
-                    "gw",
-                    "other",
-                    VERSION,
-                    Some(snapshot("epoch-1", 1, &desired)),
-                    None,
-                ),
+                sync_response("gw", "other", VERSION, Some(snapshot(&desired)), None),
                 "identity_mismatch",
             ),
             (
-                sync_response(
-                    "gw",
-                    "stream",
-                    VERSION + 1,
-                    Some(snapshot("epoch-1", 1, &desired)),
-                    None,
-                ),
+                sync_response("gw", "stream", VERSION + 1, Some(snapshot(&desired)), None),
                 "identity_mismatch",
             ),
             (
@@ -478,7 +434,7 @@ mod tests {
                     VERSION,
                     Some(QualityConfigSnapshot {
                         desired: None,
-                        ..snapshot("epoch-1", 1, &desired)
+                        ..snapshot(&desired)
                     }),
                     None,
                 ),
@@ -489,19 +445,9 @@ mod tests {
                     "gw",
                     "stream",
                     VERSION,
-                    Some(snapshot("bad/epoch", 1, &desired)),
-                    None,
-                ),
-                "invalid_snapshot",
-            ),
-            (
-                sync_response(
-                    "gw",
-                    "stream",
-                    VERSION,
                     Some(QualityConfigSnapshot {
                         hash: "not-the-hash".to_owned(),
-                        ..snapshot("epoch-1", 1, &desired)
+                        ..snapshot(&desired)
                     }),
                     None,
                 ),
@@ -520,55 +466,11 @@ mod tests {
             }],
             ..Default::default()
         };
-        let response = sync_response(
-            "gw",
-            "stream",
-            VERSION,
-            Some(snapshot("epoch-1", 1, &invalid)),
-            None,
-        );
+        let response = sync_response("gw", "stream", VERSION, Some(snapshot(&invalid)), None);
         assert_eq!(state.accept(response, &session, now), Err("invalid_target"));
 
-        let response = sync_response(
-            "gw",
-            "stream",
-            VERSION,
-            Some(snapshot("epoch-1", 5, &desired)),
-            None,
-        );
+        let response = sync_response("gw", "stream", VERSION, Some(snapshot(&desired)), None);
         assert_eq!(state.accept(response, &session, now), Ok(()));
-        let response = sync_response(
-            "gw",
-            "stream",
-            VERSION,
-            Some(snapshot("epoch-2", 5, &desired)),
-            None,
-        );
-        assert_eq!(state.accept(response, &session, now), Err("epoch_changed"));
-        let response = sync_response(
-            "gw",
-            "stream",
-            VERSION,
-            Some(snapshot("epoch-1", 4, &desired)),
-            None,
-        );
-        assert_eq!(
-            state.accept(response, &session, now),
-            Err("revision_conflict")
-        );
-        let mut changed = desired.clone();
-        changed.upload_bps = 5;
-        let response = sync_response(
-            "gw",
-            "stream",
-            VERSION,
-            Some(snapshot("epoch-1", 5, &changed)),
-            None,
-        );
-        assert_eq!(
-            state.accept(response, &session, now),
-            Err("revision_conflict")
-        );
     }
 
     #[test]
@@ -583,47 +485,37 @@ mod tests {
             "gw",
             "stream",
             VERSION,
-            Some(snapshot("epoch-1", 3, &desired)),
-            Some(grant(3, 5, &["deep"])),
+            Some(snapshot(&desired)),
+            Some(grant(5, &["deep"])),
         );
         assert_eq!(state.accept(response, &session, now), Ok(()));
 
-        let mut wrong_revision = grant(2, 5, &["deep"]);
+        let stale = grant(4, &["deep"]);
         let response = sync_response(
             "gw",
             "stream",
             VERSION,
-            Some(snapshot("epoch-1", 3, &desired)),
-            Some(wrong_revision.clone()),
+            Some(snapshot(&desired)),
+            Some(stale),
         );
         assert_eq!(state.accept(response, &session, now), Err("invalid_grant"));
-        wrong_revision.revision = 3;
-        wrong_revision.generation = 4;
-        let response = sync_response(
-            "gw",
-            "stream",
-            VERSION,
-            Some(snapshot("epoch-1", 3, &desired)),
-            Some(wrong_revision),
-        );
-        assert_eq!(state.accept(response, &session, now), Err("invalid_grant"));
-        let mut bad_id = grant(3, 5, &["deep"]);
+        let mut bad_id = grant(5, &["deep"]);
         bad_id.grant_id = "bad/id".to_owned();
         let response = sync_response(
             "gw",
             "stream",
             VERSION,
-            Some(snapshot("epoch-1", 3, &desired)),
+            Some(snapshot(&desired)),
             Some(bad_id),
         );
         assert_eq!(state.accept(response, &session, now), Err("invalid_grant"));
-        let mut long_ttl = grant(3, 5, &["deep"]);
+        let mut long_ttl = grant(5, &["deep"]);
         long_ttl.ttl_ms = 300_001;
         let response = sync_response(
             "gw",
             "stream",
             VERSION,
-            Some(snapshot("epoch-1", 3, &desired)),
+            Some(snapshot(&desired)),
             Some(long_ttl),
         );
         assert_eq!(state.accept(response, &session, now), Err("invalid_grant"));
@@ -634,54 +526,48 @@ mod tests {
             "gw",
             "stream",
             VERSION,
-            Some(snapshot("epoch-1", 4, &next)),
-            Some(grant(4, 4, &["deep"])),
+            Some(snapshot(&next)),
+            Some(grant(4, &["deep"])),
         );
         assert_eq!(state.accept(response, &session, now), Err("invalid_grant"));
-        assert_eq!(state.snapshot.as_ref().unwrap().0.revision, 3);
+        assert_eq!(
+            state.snapshot.as_ref().unwrap().0.desired.as_ref(),
+            Some(&desired)
+        );
         assert!(state.grant.is_some());
 
-        let response = sync_response(
-            "gw",
-            "stream",
-            VERSION,
-            Some(snapshot("epoch-1", 3, &desired)),
-            None,
-        );
+        let response = sync_response("gw", "stream", VERSION, Some(snapshot(&desired)), None);
         assert_eq!(state.accept(response, &session, now), Ok(()));
         assert!(state.grant.is_none());
         let response = sync_response(
             "gw",
             "stream",
             VERSION,
-            Some(snapshot("epoch-1", 3, &desired)),
-            Some(grant(3, 4, &["deep"])),
+            Some(snapshot(&desired)),
+            Some(grant(4, &["deep"])),
         );
         assert_eq!(state.accept(response, &session, now), Err("invalid_grant"));
         let response = sync_response(
             "gw",
             "stream",
             VERSION,
-            Some(snapshot("epoch-1", 3, &desired)),
-            Some(grant(3, 5, &["deep"])),
+            Some(snapshot(&desired)),
+            Some(grant(5, &["deep"])),
         );
         assert_eq!(state.accept(response, &session, now), Ok(()));
     }
 
     #[test]
-    fn apply_reports_pending_local_disabled_rejected_and_revision() {
+    fn apply_reports_pending_local_disabled_rejected() {
         let local = NetworkQualityLocalConfig::default();
         let (tx, rx) = watch::channel(Applied::default());
         let state = State::default();
         let ack = state.apply(&local, &tx);
         assert_eq!(ack.status, "pending");
         assert!(ack.reasons.is_empty());
-        assert_eq!(ack.revision, 0);
-        assert_eq!(ack.config_epoch, "");
         assert_eq!(ack.hash, "");
         assert_eq!(ack.effective, Some(local.effective_config(None, &[])));
         assert_eq!(rx.borrow().settings, local.effective_config(None, &[]));
-        assert_eq!(rx.borrow().revision, 0);
         assert!(rx.borrow().grant_id.is_empty());
 
         let mut state = State::default();
@@ -697,13 +583,7 @@ mod tests {
         let mut state = State::default();
         state
             .accept(
-                sync_response(
-                    "gw",
-                    "stream",
-                    VERSION,
-                    Some(snapshot("epoch-1", 7, &desired)),
-                    None,
-                ),
+                sync_response("gw", "stream", VERSION, Some(snapshot(&desired)), None),
                 &session,
                 Instant::now(),
             )
@@ -715,8 +595,6 @@ mod tests {
         let ack = state.apply(&local_disabled, &tx);
         assert_eq!(ack.status, "local_disabled");
         assert!(ack.reasons.is_empty());
-        assert_eq!(ack.config_epoch, "epoch-1");
-        assert_eq!(ack.revision, 7);
         assert_eq!(ack.hash, settings_hash(&desired));
         assert_eq!(
             ack.effective,
@@ -736,13 +614,7 @@ mod tests {
         let mut state = State::default();
         state
             .accept(
-                sync_response(
-                    "gw",
-                    "stream",
-                    VERSION,
-                    Some(snapshot("epoch-1", 1, &desired)),
-                    None,
-                ),
+                sync_response("gw", "stream", VERSION, Some(snapshot(&desired)), None),
                 &session,
                 Instant::now(),
             )
@@ -753,7 +625,6 @@ mod tests {
         let effective = ack.effective.unwrap();
         assert!(effective.passive_enabled);
         assert!(!effective.deep_enabled);
-        assert_eq!(applied_rx.borrow().revision, 1);
         assert_eq!(applied_rx.borrow().grant_id, "");
         assert!(!applied_rx.borrow().settings.deep_enabled);
 
@@ -764,8 +635,8 @@ mod tests {
                     "gw",
                     "stream",
                     VERSION,
-                    Some(snapshot("epoch-1", 2, &desired)),
-                    Some(grant(2, 1, &["deep"])),
+                    Some(snapshot(&desired)),
+                    Some(grant(1, &["deep"])),
                 ),
                 &session,
                 Instant::now(),
@@ -775,7 +646,6 @@ mod tests {
         assert_eq!(ack.status, "applied");
         assert!(ack.reasons.is_empty());
         assert_eq!(ack.effective, Some(desired));
-        assert_eq!(applied_rx.borrow().revision, 2);
         assert_eq!(applied_rx.borrow().grant_id, "grant-1");
         assert!(applied_rx.borrow().settings.deep_enabled);
 
@@ -783,13 +653,7 @@ mod tests {
         let mut state = State::default();
         state
             .accept(
-                sync_response(
-                    "gw",
-                    "stream",
-                    VERSION,
-                    Some(snapshot("epoch-1", 3, &desired)),
-                    None,
-                ),
+                sync_response("gw", "stream", VERSION, Some(snapshot(&desired)), None),
                 &session,
                 Instant::now(),
             )
@@ -809,8 +673,8 @@ mod tests {
                     "gw",
                     "stream",
                     VERSION,
-                    Some(snapshot("epoch-1", 4, &desired)),
-                    Some(grant(4, 1, &["deep"])),
+                    Some(snapshot(&desired)),
+                    Some(grant(1, &["deep"])),
                 ),
                 &session,
                 Instant::now(),
@@ -823,7 +687,6 @@ mod tests {
         assert!(effective.deep_enabled);
         assert!(!effective.retransmission_enabled);
         assert!(!effective.congestion_enabled);
-        assert_eq!(applied_rx.borrow().revision, 4);
         assert_eq!(applied_rx.borrow().grant_id, "grant-1");
 
         let mut state = State::default();
@@ -833,8 +696,8 @@ mod tests {
                     "gw",
                     "stream",
                     VERSION,
-                    Some(snapshot("epoch-1", 5, &desired)),
-                    Some(grant(5, 1, &["deep", "retransmission", "congestion"])),
+                    Some(snapshot(&desired)),
+                    Some(grant(1, &["deep", "retransmission", "congestion"])),
                 ),
                 &session,
                 Instant::now(),
@@ -857,13 +720,7 @@ mod tests {
         let mut state = State::default();
         state
             .accept(
-                sync_response(
-                    "gw",
-                    "stream",
-                    VERSION,
-                    Some(snapshot("epoch-1", 6, &desired)),
-                    None,
-                ),
+                sync_response("gw", "stream", VERSION, Some(snapshot(&desired)), None),
                 &session,
                 Instant::now(),
             )
@@ -895,8 +752,8 @@ mod tests {
                     "gw",
                     "stream",
                     VERSION,
-                    Some(snapshot("epoch-1", 3, &desired)),
-                    Some(grant(3, 1, &["deep", "retransmission", "congestion"])),
+                    Some(snapshot(&desired)),
+                    Some(grant(1, &["deep", "retransmission", "congestion"])),
                 ),
                 &session,
                 Instant::now(),
@@ -907,14 +764,11 @@ mod tests {
 
         assert_eq!(ack.status, "partial");
         assert_eq!(ack.reasons, vec!["retransmission_unavailable".to_owned()]);
-        assert_eq!(ack.config_epoch, "epoch-1");
-        assert_eq!(ack.revision, 3);
         assert_eq!(ack.hash, settings_hash(&desired));
         let mut expected = desired;
         expected.retransmission_enabled = false;
         assert_eq!(ack.effective, Some(expected.clone()));
         assert_eq!(applied_rx.borrow().settings, expected);
-        assert_eq!(applied_rx.borrow().revision, 3);
         assert_eq!(applied_rx.borrow().grant_id, "grant-1");
     }
 
@@ -930,7 +784,7 @@ mod tests {
         let start = Instant::now()
             .checked_sub(Duration::from_millis(10))
             .unwrap();
-        let mut short_grant = grant(1, 1, &["deep"]);
+        let mut short_grant = grant(1, &["deep"]);
         short_grant.ttl_ms = 5;
         state
             .accept(
@@ -938,7 +792,7 @@ mod tests {
                     "gw",
                     "stream",
                     VERSION,
-                    Some(snapshot("epoch-1", 1, &desired)),
+                    Some(snapshot(&desired)),
                     Some(short_grant),
                 ),
                 &session,
@@ -949,7 +803,6 @@ mod tests {
         assert_eq!(ack.status, "partial");
         assert_eq!(ack.reasons, vec!["license_expired".to_owned()]);
         assert!(!ack.effective.unwrap().deep_enabled);
-        assert_eq!(applied_rx.borrow().revision, 1);
         assert_eq!(applied_rx.borrow().grant_id, "");
 
         let mut state = State::default();
@@ -959,8 +812,8 @@ mod tests {
                     "gw",
                     "stream",
                     VERSION,
-                    Some(snapshot("epoch-1", 2, &desired)),
-                    Some(grant(2, 1, &["deep"])),
+                    Some(snapshot(&desired)),
+                    Some(grant(1, &["deep"])),
                 ),
                 &session,
                 Instant::now(),
@@ -970,11 +823,8 @@ mod tests {
             Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
         let ack = state.apply(&local, &apply_tx);
         assert_eq!(ack.status, "pending");
-        assert_eq!(ack.revision, 2);
-        assert_eq!(ack.config_epoch, "epoch-1");
         assert_eq!(ack.hash, settings_hash(&desired));
         assert_eq!(ack.effective, Some(local.effective_config(None, &[])));
-        assert_eq!(applied_rx.borrow().revision, 0);
         assert_eq!(applied_rx.borrow().grant_id, "");
         assert!(!applied_rx.borrow().settings.deep_enabled);
     }
@@ -989,8 +839,8 @@ mod tests {
 
         let snapshot_end = now + Duration::from_secs(100);
         let grant_end = now + Duration::from_secs(10);
-        state.snapshot = Some((snapshot("epoch-1", 1, &basic_desired()), snapshot_end));
-        state.grant = Some((grant(1, 1, &["deep"]), grant_end));
+        state.snapshot = Some((snapshot(&basic_desired()), snapshot_end));
+        state.grant = Some((grant(1, &["deep"]), grant_end));
         assert_eq!(state.expiry(), grant_end);
 
         state.grant.as_mut().unwrap().1 = now.checked_sub(Duration::from_secs(1)).unwrap();

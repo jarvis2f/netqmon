@@ -61,7 +61,6 @@ fn metrics(row: &PassiveWindow) -> QualityMetrics {
 }
 
 pub(crate) fn observations(
-    revision: u64,
     grant: &str,
     deep: bool,
     retransmission: bool,
@@ -72,7 +71,6 @@ pub(crate) fn observations(
     for row in super::drain() {
         let mut observation = QualityObservation {
             observed_at_ms: now.saturating_sub(mono.saturating_sub(row.end_ns) / 1_000_000),
-            config_revision: revision,
             metrics: Some(metrics(&row)),
             ..Default::default()
         };

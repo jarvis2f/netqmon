@@ -3,7 +3,7 @@ use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, State},
-    http::{HeaderMap, header},
+    http::HeaderMap,
     routing::get,
 };
 use netqmon_protocol::{quality as protocol, v1::QualitySettings};
@@ -55,18 +55,13 @@ fn config_value(db: &Connection, id: &str) -> rusqlite::Result<Value> {
         "pending"
     } else if unix_time_ms().saturating_sub(seen) > 120000 {
         "offline"
-    } else if ack.config_epoch != snap.config_epoch
-        || ack.revision != snap.revision
-        || ack.hash != snap.hash
-    {
+    } else if ack.hash != snap.hash {
         "pending"
     } else {
         &ack.status
     };
-    Ok(
-        json!({"revision":snap.revision,"config_epoch":snap.config_epoch,"desired":snap.desired,
-        "effective":ack.effective,"ack_status":status,"reasons":ack.reasons}),
-    )
+    Ok(json!({"desired":snap.desired,
+        "effective":ack.effective,"ack_status":status,"reasons":ack.reasons}))
 }
 
 async fn get_config(
@@ -185,7 +180,6 @@ fn query(
                 | "to_ms"
                 | "method"
                 | "target_id"
-                | "config_revision"
                 | "interface_id"
                 | "cursor"
                 | "direction"
@@ -206,7 +200,7 @@ fn query(
         || filters.get("group_by").is_some_and(|value| {
             !matches!(
                 (resource, value.as_str()),
-                ("clients" | "applications", "id") | ("interfaces", "path")
+                ("clients" | "applications", "id") | ("interfaces", "path") | ("targets", "latest")
             )
         })
         || filters.get("measurements").is_some_and(|value| {
@@ -403,7 +397,7 @@ fn query(
             )
         }
         "config" if id.is_empty() => Ok(
-            json!({"revision":0,"desired":protocol::defaults(),"effective":null,"ack_status":"offline","reasons":["not_enrolled"]}),
+            json!({"desired":protocol::defaults(),"effective":null,"ack_status":"offline","reasons":["not_enrolled"]}),
         ),
         "config" => config_value(db, &id),
         "events" => congestion::events(db, &id, &filters),
@@ -424,20 +418,10 @@ async fn put_config(
     Query(filters): Query<Filters>,
     body: Bytes,
 ) -> Response {
-    let Some(rev) = headers
-        .get(header::IF_MATCH)
-        .or_else(|| headers.get("x-expected-quality-revision"))
-        .and_then(|s| s.to_str().ok())
-        .and_then(|s| s.trim_matches('"').parse::<u64>().ok())
-    else {
-        return failure(
-            StatusCode::PRECONDITION_REQUIRED,
-            "expected_revision_required",
-        );
-    };
     let Ok(mut raw) = serde_json::from_slice::<Value>(&body) else {
         return invalid();
     };
+    let previous = raw.as_object_mut().and_then(|obj| obj.remove("previous"));
     if let Some(obj) = raw.as_object_mut() {
         for field in ["upload_bps", "download_bps"] {
             if obj.get(field) == Some(&Value::Null) {
@@ -472,38 +456,49 @@ async fn put_config(
         if id.is_empty() {
             return failure(StatusCode::CONFLICT, "not_enrolled");
         }
-        let Ok(mut slot) = state.quality.store.lock() else { return unavailable() };
-        let Some(store) = slot.as_mut() else { return unavailable() };
+        let Ok(mut slot) = state.quality.store.lock() else {
+            return unavailable();
+        };
+        let Some(store) = slot.as_mut() else {
+            return unavailable();
+        };
         if (settings.deep_enabled || settings.congestion_enabled || settings.retransmission_enabled)
-            && state.license.quality_access().is_none() {
+            && state.license.quality_access().is_none()
+        {
             return forbidden();
         }
         if !store.control_write_available().unwrap_or(false) {
             return pressure();
         }
-        let Ok(tx) = store.connection_mut().transaction() else { return unavailable() };
-        let Ok(current) = config::snapshot(&tx, &id) else { return unavailable() };
-        if current.revision != rev {
-            return failure(StatusCode::CONFLICT, "revision_conflict");
+        let Ok(tx) = store.connection_mut().transaction() else {
+            return unavailable();
+        };
+        let Ok(current) = config::snapshot(&tx, &id) else {
+            return unavailable();
+        };
+        if previous.is_some_and(|base| base != json!(current.desired)) {
+            return failure(StatusCode::CONFLICT, "settings_changed");
         }
         let hash = protocol::settings_hash(&settings);
         if hash != current.hash {
             let changed = tx.execute(
-                "UPDATE quality_config_desired SET settings=?1,revision=revision+1 WHERE gateway=?2 AND revision=?3",
-                params![settings.encode_to_vec(), id, rev],
+                "UPDATE quality_config_desired SET settings=?1 WHERE gateway=?2",
+                params![settings.encode_to_vec(), id],
             );
-            if !matches!(changed, Ok(1)) || congestion::cutover(&tx, &id).is_err() { return unavailable() }
-            if tx.execute("INSERT INTO quality_config_audit VALUES(?1,?2,?3,?4)",
-                params![id, rev+1, unix_time_ms(), hash]).is_err()
-                || tx.execute("DELETE FROM quality_config_audit WHERE gateway=?1 AND revision<=?2",
-                    params![id,(rev+1).saturating_sub(128)]).is_err() {
+            if !matches!(changed, Ok(1)) || congestion::cutover(&tx, &id).is_err() {
                 return unavailable();
             }
         }
-        if tx.commit().is_err() { return unavailable() }
-        if hash != current.hash && let Ok(mut grants) = state.quality.grants.lock() {
+        if tx.commit().is_err() {
+            return unavailable();
+        }
+        if hash != current.hash
+            && let Ok(mut grants) = state.quality.grants.lock()
+        {
             grants.clear();
         }
         config_value(store.connection(), &id).map_or_else(|_| unavailable(), ok)
-    }).await.unwrap_or_else(|_| unavailable())
+    })
+    .await
+    .unwrap_or_else(|_| unavailable())
 }
