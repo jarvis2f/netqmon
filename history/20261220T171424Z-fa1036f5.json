@@ -1,0 +1,267 @@
+{
+  "config": {
+    "cgroup_available": true,
+    "cgroup_path": "/sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service/app.slice/run-p3533-i13124.scope",
+    "classifier": "mock-classifierd",
+    "concurrency": 2,
+    "cpu_quota_percent": 200,
+    "dataset_age_hours": 38.0,
+    "devices": 200,
+    "flow_batch": 128,
+    "hot_session_max_bytes": 268435456,
+    "idle_query_interval_seconds": 0.2,
+    "idle_seconds": 120,
+    "limit_method": "systemd-run-user-scope+cpu",
+    "memory_limit_enforced": true,
+    "memory_limit_mb": 2048,
+    "sample_interval_seconds": 0.2,
+    "seed": 20261218,
+    "session_duration_ms": 1000,
+    "sessions": 200000,
+    "settle_seconds": 5,
+    "span_hours": 20.0,
+    "storage_backend": "local"
+  },
+  "dataset": {
+    "backlog": null,
+    "base_ts": 1797577842693,
+    "buckets": 900,
+    "cgroup_memory_bytes": null,
+    "dataset_age_hours": 38.0,
+    "dataset_bytes": 17198088,
+    "dataset_path": "/home/runner/work/netqmon/netqmon/bench/dataset.csv",
+    "dataset_sha256": "5d3a46b766bc9d7e961197dfe9ba3963ea96dbd81d48174dbd67152eb6f521a0",
+    "deltas": 200000,
+    "devices": 200,
+    "generation_seconds": 0.49200070099999493,
+    "generator_cpu_seconds": 0.5337139999999999,
+    "generator_peak_rss_bytes": 27852800,
+    "ingest_latency_ms": null,
+    "label": "non-official: macOS arm64, no cgroup limit",
+    "packets": 12899872,
+    "process_write_bytes": null,
+    "query_latency_ms": null,
+    "seed": 20261218,
+    "session_duration_ms": 1000,
+    "sessions": 200000,
+    "span_ms": 72000000,
+    "with_domains": true
+  },
+  "finished_at_utc": "2026-12-20T17:14:24.457493+00:00",
+  "git": {
+    "event_name": "push",
+    "ref_name": "main",
+    "sha": "fa1036f5e43cffba4ab99537eccbbc594ec62cb9"
+  },
+  "idle": {
+    "cpu_core_seconds": 7.709,
+    "cpu_pct_one_core": 6.44,
+    "duration_sec": 120.03,
+    "memory": {
+      "first_current_bytes": 951312384,
+      "last_anon_bytes": 451792896,
+      "last_current_bytes": 783077376,
+      "last_file_bytes": 112529408,
+      "max_anon_bytes": 766947328,
+      "max_current_bytes": 1158373376,
+      "max_file_bytes": 119263232
+    },
+    "queries": {
+      "/internal/applications?limit=50": {
+        "errors": 0,
+        "max": 26.97,
+        "n": 94,
+        "p50": 6.44,
+        "p95": 25.51,
+        "p99": 26.54
+      },
+      "/internal/clients?limit=50": {
+        "errors": 0,
+        "max": 56.37,
+        "n": 94,
+        "p50": 29.11,
+        "p95": 32.05,
+        "p99": 52.83
+      },
+      "/internal/flows?limit=20": {
+        "errors": 0,
+        "max": 15.68,
+        "n": 94,
+        "p50": 9.96,
+        "p95": 11.17,
+        "p99": 14.53
+      },
+      "/internal/insights": {
+        "errors": 0,
+        "max": 1147.47,
+        "n": 94,
+        "p50": 1.53,
+        "p95": 9.97,
+        "p99": 240.73
+      },
+      "/internal/overview?summary=true": {
+        "errors": 0,
+        "max": 8.62,
+        "n": 94,
+        "p50": 2.67,
+        "p95": 3.52,
+        "p99": 4.73
+      },
+      "/internal/traffic": {
+        "errors": 0,
+        "max": 7.16,
+        "n": 94,
+        "p50": 5.17,
+        "p95": 5.75,
+        "p99": 6.18
+      }
+    },
+    "query_summary": {
+      "errors": 0,
+      "max": 1147.47,
+      "n": 564,
+      "ok": 564,
+      "p50": 5.52,
+      "p95": 29.48,
+      "p99": 41.6,
+      "worst_p95": 32.05,
+      "worst_p95_path": "/internal/clients?limit=50"
+    }
+  },
+  "ingest": {
+    "ack_latency_ms": {
+      "p50": 87.42886299999999,
+      "p95": 283.966518,
+      "p99": 319.520014
+    },
+    "cpu_core_seconds": 78.681,
+    "cpu_pct_one_core": 82.61,
+    "deltas_sent": 200000,
+    "elapsed_sec": 94.885,
+    "errors": 0,
+    "expected_sessions": 200000,
+    "memory": {
+      "first_current_bytes": 22986752,
+      "last_anon_bytes": 595742720,
+      "last_current_bytes": 981303296,
+      "last_file_bytes": 107073536,
+      "max_anon_bytes": 1077100544,
+      "max_current_bytes": 1312710656,
+      "max_file_bytes": 107073536
+    },
+    "queries": {
+      "/internal/applications?limit=50": {
+        "errors": 0,
+        "max": 105.11,
+        "n": 343,
+        "p50": 29.88,
+        "p95": 77.89,
+        "p99": 91.55
+      },
+      "/internal/clients?limit=50": {
+        "errors": 0,
+        "max": 131.01,
+        "n": 343,
+        "p50": 29.58,
+        "p95": 80.2,
+        "p99": 95.62
+      },
+      "/internal/flows?limit=20": {
+        "errors": 0,
+        "max": 296.45,
+        "n": 343,
+        "p50": 13.16,
+        "p95": 63.43,
+        "p99": 77.04
+      },
+      "/internal/insights": {
+        "errors": 0,
+        "max": 309.14,
+        "n": 343,
+        "p50": 146.96,
+        "p95": 243.28,
+        "p99": 258.23
+      },
+      "/internal/overview?summary=true": {
+        "errors": 0,
+        "max": 2697.73,
+        "n": 342,
+        "p50": 14.62,
+        "p95": 62.9,
+        "p99": 74.14
+      },
+      "/internal/traffic": {
+        "errors": 0,
+        "max": 80.88,
+        "n": 342,
+        "p50": 1.74,
+        "p95": 64.8,
+        "p99": 75.6
+      }
+    },
+    "query_summary": {
+      "errors": 0,
+      "max": 2697.73,
+      "n": 2056,
+      "ok": 2056,
+      "p50": 23.2,
+      "p95": 193.84,
+      "p99": 242.92,
+      "worst_p95": 243.28,
+      "worst_p95_path": "/internal/insights"
+    },
+    "rejected_rows": 0,
+    "sessions_sent": 200000,
+    "status_counts": {
+      "204": 1564
+    },
+    "throughput_sessions_per_sec": 2107.824,
+    "wall_sec": 95.267
+  },
+  "maintenance": {
+    "dns_deleted_total": 200000,
+    "error_count": 0,
+    "maintenance_completed_count": 5,
+    "maintenance_max_ms": 2742,
+    "panic_count": 0,
+    "slow_telemetry_batch_count": 2,
+    "slow_telemetry_max_ms": 2924,
+    "warn_count": 5
+  },
+  "memory": {
+    "high_events": 0,
+    "max_events": 0,
+    "oom_kill_events": 0,
+    "peak_bytes": 1314807808,
+    "peak_sampled_current_bytes": 1312710656
+  },
+  "run": {
+    "id": "50654670860",
+    "number": "22",
+    "repository": "jarvis2f/netqmon",
+    "url": "https://github.com/jarvis2f/netqmon/actions/runs/50654670860"
+  },
+  "runner": {
+    "arch": "X64",
+    "cpu_count": 4,
+    "machine": "x86_64",
+    "name": "GitHub Actions 1000006744",
+    "os": "Linux",
+    "platform": "Linux-7.0.0-1024-azure-x86_64-with-glibc2.43"
+  },
+  "schema_version": 1,
+  "started_at_utc": "2026-12-20T17:10:42.693316+00:00",
+  "storage": {
+    "archive_files": {
+      "contrib": 19,
+      "sessions": 45,
+      "traffic": 22
+    },
+    "db_bytes": 74088448,
+    "db_wal_bytes": 0,
+    "total_bytes": 116189746,
+    "traffic_archive_bytes": 42101298
+  },
+  "tool": "scripts/benchmark/controller_perf.py",
+  "validation_errors": []
+}
