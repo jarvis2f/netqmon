@@ -625,6 +625,8 @@ const ALLOWED_QUERY_KEYS = new Set([
   "family",
   "application_id",
   "client_id",
+  "group_by",
+  "measurements",
   "limit",
   "page",
   "points",
@@ -638,9 +640,23 @@ function queryNumber(params, key, fallback) {
   return Number.isSafeInteger(value) ? value : null;
 }
 
-function validQualityQuery(params, now) {
+function validQualityQuery(params, now, resource) {
   for (const [key, value] of params.entries()) {
     if (!ALLOWED_QUERY_KEYS.has(key) || byteLength(value) > 256) return false;
+  }
+  if (
+    params.has("group_by") &&
+    params.get("group_by") !==
+      { clients: "id", applications: "id", interfaces: "path" }[resource]
+  ) {
+    return false;
+  }
+  if (
+    params.has("measurements") &&
+    (!["overview", "series", "congestion"].includes(resource) ||
+      !["active", "passive", "wan"].includes(params.get("measurements")))
+  ) {
+    return false;
   }
   const to = queryNumber(params, "to_ms", now);
   if (to === null) return false;
@@ -779,7 +795,7 @@ export function handleQualityInternal({
     empty(response, 404);
     return true;
   }
-  if (!validQualityQuery(params, now)) {
+  if (!validQualityQuery(params, now, resource)) {
     failure(response, 400, "invalid_quality_request");
     return true;
   }
@@ -842,7 +858,26 @@ export function handleQualityInternal({
   }
 
   if (path === "quality/interfaces") {
-    json(response, 200, envelope({ items: interfaceItems() }));
+    const requested = params.get("path");
+    const items = interfaceItems().filter(
+      (item) => !requested || item.path === requested,
+    );
+    const byPath = params.get("group_by") === "path";
+    const sources = items.flatMap((item) => [
+      { ...item, id: "3-7--0-0" },
+      {
+        ...item,
+        id: "3-7-fq_codel-1-2",
+        rx_bps: null,
+        tx_bps: null,
+        results: { qdisc_drops: 2 },
+      },
+    ]);
+    json(
+      response,
+      200,
+      envelope({ items: byPath ? items : sources, has_more: false }),
+    );
     return true;
   }
 

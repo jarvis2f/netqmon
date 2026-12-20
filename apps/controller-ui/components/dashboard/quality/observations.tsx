@@ -28,17 +28,18 @@ import {
 import { Link } from "@/lib/navigation";
 import type { ApplicationSummary, ClientSummary } from "@/lib/network-types";
 import {
-  aggregateInterfaceRows,
+  automaticTargetKind,
   formatTargetEndpoint,
   metrics,
   qualityRequest,
   QualityError,
+  type QualityData,
   type QualityEvent,
   type Row,
   type Target,
 } from "@/lib/quality";
 import { cn } from "@/lib/utils";
-import { reading } from "./trends";
+import { qualityMetricLabel, reading } from "./trends";
 
 const KIND_ICON = {
   clients: MonitorSmartphone,
@@ -123,6 +124,7 @@ export function Observations({
   kind,
   onSelect,
   targets,
+  targetRevision,
   clients,
   applications,
 }: {
@@ -130,6 +132,7 @@ export function Observations({
   kind: "clients" | "applications" | "interfaces" | "targets";
   onSelect?: (id: string) => void;
   targets?: Map<string, Target>;
+  targetRevision?: string;
   clients?: Map<string, ClientSummary>;
   applications?: Map<string, ApplicationSummary>;
 }) {
@@ -140,15 +143,10 @@ export function Observations({
   });
   const KindIcon = KIND_ICON[kind];
 
-  const normalizedRows = useMemo(
-    () => (kind === "interfaces" ? aggregateInterfaceRows(rows) : rows),
-    [kind, rows],
-  );
-
   const sortedRows = useMemo(() => {
-    if (!sort.columnId || !sort.direction) return normalizedRows;
+    if (!sort.columnId || !sort.direction) return rows;
     const dir = sort.direction === "asc" ? 1 : -1;
-    return [...normalizedRows].sort((a, b) => {
+    return [...rows].sort((a, b) => {
       const av = a[sort.columnId as keyof Row];
       const bv = b[sort.columnId as keyof Row];
       if (av == null && bv == null) return 0;
@@ -159,7 +157,7 @@ export function Observations({
       }
       return String(av).localeCompare(String(bv)) * dir;
     });
-  }, [normalizedRows, sort]);
+  }, [rows, sort]);
 
   const columns: ColumnDef<Row>[] = [
     {
@@ -168,55 +166,44 @@ export function Observations({
       cell: (row) => {
         if (kind === "interfaces") {
           const ifaceName = row.path || row.label || row.id;
-          const secondary =
-            row.qdiscs && row.qdiscs.length > 0
-              ? null
-              : row.path && row.label && row.label !== row.path
-                ? row.label
-                : null;
           return (
-            <div className="flex min-w-0 items-center gap-2.5">
-              <span className="flex size-7 shrink-0 items-center justify-center rounded-md border border-border bg-surface-subtle text-foreground-secondary">
-                <Network className="size-3.5" />
-              </span>
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5">
-                  <span className="truncate font-medium text-foreground">
-                    {ifaceName}
-                  </span>
-                  {row.qdiscs?.map((qdisc) => (
-                    <span
-                      key={qdisc}
-                      className="rounded border border-border bg-surface-subtle px-1.5 py-0.5 font-mono text-[10px] text-foreground-muted"
-                    >
-                      {qdisc}
-                    </span>
-                  ))}
-                </div>
-                {secondary && (
-                  <div className="truncate font-mono text-[10px] text-foreground-muted">
-                    {secondary}
-                  </div>
-                )}
-              </div>
-            </div>
+            <button
+              type="button"
+              className="flex min-w-0 cursor-pointer items-center gap-2.5 text-accent hover:underline"
+              onClick={() => onSelect?.(row.id)}
+            >
+              <Network className="size-4 shrink-0 text-foreground-muted" />
+              <span className="truncate font-medium">{ifaceName}</span>
+            </button>
           );
         }
 
         if (kind === "targets") {
           const meta = targets?.get(row.id);
+          const matchesRevision =
+            row.config_revision == null ||
+            row.config_revision === targetRevision;
+          const preset = meta && automaticTargetKind(meta.host);
           const displayName =
-            meta?.label ||
+            (preset && meta?.label === meta?.host ? t(preset) : meta?.label) ||
+            (preset ? t(preset) : null) ||
             (row.label && row.label !== row.id ? row.label : null) ||
             meta?.host ||
             row.id;
-          const endpoint = meta ? formatTargetEndpoint(meta) : null;
-          const schedule = meta
-            ? t("targetSchedule", {
-                interval: meta.interval_seconds,
-                timeout: meta.timeout_ms,
-              })
-            : null;
+          const endpoint = !matchesRevision
+            ? null
+            : preset
+              ? t("automaticTarget", { name: t(preset) })
+              : meta
+                ? formatTargetEndpoint(meta)
+                : null;
+          const schedule =
+            meta && matchesRevision
+              ? t("targetSchedule", {
+                  interval: meta.interval_seconds,
+                  timeout: meta.timeout_ms,
+                })
+              : null;
           return (
             <div className="flex min-w-0 items-center gap-2.5">
               <span className="flex size-7 shrink-0 items-center justify-center rounded-md border border-border bg-surface-subtle text-foreground-secondary">
@@ -240,6 +227,11 @@ export function Observations({
                 {(endpoint || schedule) && (
                   <div className="truncate font-mono text-[10px] text-foreground-muted">
                     {[endpoint, schedule].filter(Boolean).join(" · ")}
+                  </div>
+                )}
+                {row.config_revision && (
+                  <div className="text-[10px] text-foreground-muted">
+                    {t("targetRevision", { revision: row.config_revision })}
                   </div>
                 )}
               </div>
@@ -360,9 +352,7 @@ export function Observations({
         id: "method",
         header: t("method"),
         cell: (row) => {
-          const val = (
-            targets?.get(row.id)?.method || row.method
-          )?.toUpperCase();
+          const val = row.method?.toUpperCase();
           return val ? (
             <span className="inline-flex items-center rounded border border-border bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground-secondary">
               {val}
@@ -376,9 +366,7 @@ export function Observations({
         id: "family",
         header: t("family"),
         cell: (row) => {
-          const val = (
-            targets?.get(row.id)?.family || row.family
-          )?.toUpperCase();
+          const val = row.family?.toUpperCase();
           return val ? (
             <span className="font-mono text-[11px] text-foreground-secondary">
               {val}
@@ -392,7 +380,7 @@ export function Observations({
         id: "path",
         header: t("path"),
         cell: (row) => {
-          const path = targets?.get(row.id)?.path || row.path;
+          const path = row.path;
           return path ? (
             <span className="inline-flex items-center rounded border border-border bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] text-foreground-secondary">
               {path}
@@ -406,13 +394,7 @@ export function Observations({
   }
 
   if (kind === "interfaces") {
-    for (const key of [
-      "rx_bps",
-      "tx_bps",
-      "backlog_bytes",
-      "qlen",
-      "drops",
-    ] as const) {
+    for (const key of ["rx_bps", "tx_bps", "drops"] as const) {
       columns.push({
         id: key,
         header: t(key),
@@ -434,13 +416,33 @@ export function Observations({
     }
   } else {
     for (const key of [...metrics, "successes", "timeouts"] as const) {
+      if (
+        kind !== "targets" &&
+        (key === "loss_pct" || key === "jitter_ms" || key === "coverage_pct")
+      )
+        continue;
+      if (
+        kind === "targets" &&
+        key === "loss_pct" &&
+        !rows.some((row) => row.method === "icmp" || row.loss_pct != null)
+      )
+        continue;
       columns.push({
         id: key,
-        header: t(key),
+        header: t(
+          qualityMetricLabel(key, kind === "targets" ? "active" : "passive"),
+        ),
         align: "right",
         sortable: true,
         cell: (row) => (
-          <span className={metricTone(key, row[key])}>
+          <span
+            className={metricTone(key, row[key])}
+            title={
+              row[key] == null && row.source_status === "mixed"
+                ? t("mixedTrend")
+                : undefined
+            }
+          >
             {reading(key, row[key])}
           </span>
         ),
@@ -454,9 +456,9 @@ export function Observations({
         <div className="flex items-center gap-2">
           <KindIcon className="size-4 text-foreground-muted" />
           <h2 className="text-sm font-semibold text-foreground">{t(kind)}</h2>
-          {normalizedRows.length > 0 && (
+          {rows.length > 0 && (
             <span className="rounded-full border border-border bg-surface-subtle px-2 py-0.5 text-[11px] font-medium tabular-nums text-foreground-muted">
-              {t("rowsCount", { count: normalizedRows.length })}
+              {t("rowsCount", { count: rows.length })}
             </span>
           )}
         </div>
@@ -478,6 +480,170 @@ export function Observations({
         }
       />
     </section>
+  );
+}
+
+function InterfaceDetails({
+  row,
+  gateway,
+  from,
+  to,
+  onClose,
+}: {
+  row: Row;
+  gateway: string;
+  from: number;
+  to: number;
+  onClose: () => void;
+}) {
+  const t = useTranslations("quality");
+  const a = useTranslations("common.actions");
+  const [page, setPage] = useState(1);
+  const [retry, setRetry] = useState(0);
+  const [result, setResult] = useState<{
+    page: number;
+    retry: number;
+    data?: { items: Row[]; has_more: boolean };
+  }>();
+  const { id, path } = row;
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const query = new URLSearchParams({
+      gateway_id: gateway,
+      from_ms: String(from),
+      to_ms: String(to),
+      page: String(page),
+      limit: "50",
+      ...(path ? { path } : { interface_id: id }),
+    });
+    qualityRequest<{ items: Row[]; has_more: boolean }>("interfaces", query, {
+      signal,
+    }).then(
+      (data) => {
+        if (!signal.aborted) setResult({ page, retry, data });
+      },
+      () => {
+        if (!signal.aborted) setResult({ page, retry });
+      },
+    );
+    return () => controller.abort();
+  }, [from, gateway, id, page, path, retry, to]);
+  const current =
+    result?.page === page && result.retry === retry ? result : undefined;
+  const columns: ColumnDef<Row>[] = [
+    {
+      id: "kind",
+      header: t("interfaceSource"),
+      cell: (source) => {
+        const parts = /^\d+-(\d+)-(.*)-(\d+)-(\d+)$/.exec(source.id);
+        if (!parts) return source.id;
+        const [, generation, kind, handle, parent] = parts;
+        return (
+          <div>
+            {kind ? `${kind} · ${handle}/${parent}` : t("interfaceLink")}
+            <div className="text-foreground-muted">
+              {t("interfaceGeneration", {
+                generation,
+                revision: source.config_revision ?? "—",
+              })}
+            </div>
+          </div>
+        );
+      },
+    },
+    ...(["rx_bps", "tx_bps", "backlog_bytes", "qlen", "drops"] as const).map(
+      (key): ColumnDef<Row> => ({
+        id: key,
+        header: t(key),
+        align: "right",
+        cell: (source) => {
+          const value =
+            key === "drops"
+              ? (source.drops ?? source.results?.qdisc_drops)
+              : source[key];
+          if (value == null) return "—";
+          return key === "rx_bps" || key === "tx_bps"
+            ? formatBitrate(value)
+            : reading(key, value);
+        },
+      }),
+    ),
+  ];
+  return (
+    <SidePanel open onClose={onClose} title={row.label || row.id}>
+      {current && !current.data ? (
+        <div role="alert" className="space-y-2 text-sm">
+          <p>{t("loadError")}</p>
+          <button
+            className="text-accent hover:underline"
+            onClick={() => setRetry((n) => n + 1)}
+          >
+            {a("retry")}
+          </button>
+        </div>
+      ) : (
+        <DataTable
+          columns={columns}
+          data={current?.data?.items ?? []}
+          keyExtractor={(source) =>
+            [
+              source.id,
+              source.method,
+              source.family,
+              source.config_revision,
+            ].join("/")
+          }
+          loading={!current}
+          emptyState={
+            <p className="p-5 text-xs text-foreground-muted">{t("empty")}</p>
+          }
+          pagination={
+            page > 1 || current?.data?.has_more
+              ? {
+                  pageIndex: page - 1,
+                  pageSize: 50,
+                  hasPrevious: page > 1 && !!current,
+                  hasNext: current?.data?.has_more && page < 10000,
+                  onPreviousPage: () => setPage(page - 1),
+                  onNextPage: () => setPage(page + 1),
+                }
+              : undefined
+          }
+        />
+      )}
+    </SidePanel>
+  );
+}
+
+export function InterfaceHealth({
+  data,
+}: {
+  data: Pick<QualityData, "interfaces" | "status" | "start" | "end">;
+}) {
+  const [selection, select] = useState<{
+    row: Row;
+    from: number;
+    to: number;
+  }>();
+  return (
+    <>
+      <Observations
+        rows={data.interfaces}
+        kind="interfaces"
+        onSelect={(id) => {
+          const row = data.interfaces.find((item) => item.id === id);
+          if (row) select({ row, from: data.start, to: data.end });
+        }}
+      />
+      {selection && (
+        <InterfaceDetails
+          {...selection}
+          gateway={data.status.gateway_id}
+          onClose={() => select(undefined)}
+        />
+      )}
+    </>
   );
 }
 

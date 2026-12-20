@@ -640,6 +640,38 @@ fn run_fanout_stress(report: &mut Map<String, Value>) -> Result<(), String> {
         ));
     }
 
+    let mut grouped_filters = fanout_page_filters(1);
+    grouped_filters.insert("group_by".into(), "id".into());
+    let started = Instant::now();
+    let grouped = reader
+        .query(GATEWAY, "clients", &grouped_filters, true)
+        .map_err(|error| format!("grouped clients query failed: {error:?}"))?;
+    let grouped_items = grouped["items"]
+        .as_array()
+        .ok_or_else(|| "grouped clients items missing".to_owned())?;
+    let grouped_attempts = grouped_items
+        .iter()
+        .map(|item| item["attempts"].as_u64().unwrap_or_default())
+        .sum::<u64>();
+    if grouped_items.len() != FANOUT_CLIENTS
+        || grouped_attempts != expected_attempts
+        || grouped["has_more"] != false
+    {
+        return Err(format!(
+            "grouped clients rows={} attempts={grouped_attempts} has_more={}",
+            grouped_items.len(),
+            grouped["has_more"]
+        ));
+    }
+    report.insert(
+        "grouped_clients".to_owned(),
+        json!({
+            "rows": grouped_items.len(),
+            "attempts": grouped_attempts,
+            "latency_ms": started.elapsed().as_secs_f64() * 1_000.0,
+        }),
+    );
+
     let beyond = reader
         .query(GATEWAY, "clients", &fanout_page_filters(4), true)
         .map_err(|error| format!("beyond-last page query failed: {error:?}"))?;
@@ -1278,6 +1310,62 @@ fn paginated_clients_are_deduplicated_and_filters_apply_to_every_page() {
         )
     );
     assert_eq!(items[0]["attempts"], json!(2));
+}
+
+#[test]
+fn entity_pages_merge_sources_without_counting_basic_and_deep_twice() {
+    let (_dir, path) = temp_path("quality-entity-pages.sqlite3");
+    let mut store = QualityStore::open(&path).unwrap();
+    let at = BASE + SECOND;
+    let observations = vec![
+        tcp_obs(at, "client-a", "", "", false, attempt_metrics(2)),
+        tcp_obs(at, "client-a", "", "grant-1", true, attempt_metrics(2)),
+        dns_obs(
+            at,
+            "client-a",
+            "grant-1",
+            "ipv6",
+            "lan",
+            2,
+            attempt_metrics(3),
+        ),
+        tcp_obs(at, "client-b", "", "grant-1", true, attempt_metrics(4)),
+    ];
+    store
+        .ingest(&batch(1, observations), b"hash", &[true; 4], BASE + MINUTE)
+        .unwrap();
+    let mut window = filters(&[
+        ("from_ms", &BASE.to_string()),
+        ("to_ms", &(BASE + MINUTE).to_string()),
+        ("group_by", "id"),
+        ("limit", "1"),
+    ]);
+    let clients = store.query(GATEWAY, "clients", &window, true).unwrap();
+    assert_eq!(clients["items"].as_array().unwrap().len(), 1);
+    assert_eq!(clients["items"][0]["id"], "client-a");
+    assert_eq!(clients["items"][0]["attempts"], 5);
+    assert!(clients["items"][0]["latency_ms"].is_null());
+    assert_eq!(clients["has_more"], true);
+
+    let apps = store.query(GATEWAY, "applications", &window, true).unwrap();
+    assert_eq!(apps["items"].as_array().unwrap().len(), 1);
+    assert_eq!(apps["items"][0]["id"], "unattributed");
+    assert_eq!(apps["items"][0]["attempts"], 9);
+    assert_eq!(apps["has_more"], false);
+
+    window.insert("page".into(), "2".into());
+    let clients = store.query(GATEWAY, "clients", &window, true).unwrap();
+    assert_eq!(clients["items"][0]["id"], "client-b");
+    assert_eq!(clients["has_more"], false);
+
+    window.remove("page");
+    window.insert("method".into(), "passive_dns".into());
+    for resource in ["clients", "applications"] {
+        let filtered = store.query(GATEWAY, resource, &window, true).unwrap();
+        assert_eq!(filtered["items"][0]["method"], "passive_dns");
+        assert_eq!(filtered["items"][0]["attempts"], 3);
+        assert_eq!(filtered["has_more"], false);
+    }
 }
 
 #[test]

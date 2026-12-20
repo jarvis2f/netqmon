@@ -19,6 +19,7 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import {
+  automaticTargetKind,
   formatTargetEndpoint,
   methods,
   switches,
@@ -262,9 +263,8 @@ export function QualitySettings({
     (target) => target.enabled && target.confirmed,
   );
   const invalid =
-    (draft.active_enabled &&
-      (!confirmed ||
-        draft.targets.some((target) => target.enabled && !target.confirmed))) ||
+    draft.targets.some((target) => target.enabled && !target.confirmed) ||
+    (draft.active_enabled && !confirmed) ||
     (draft.congestion_enabled && (!draft.active_enabled || !confirmed));
   const update = (i: number, patch: Partial<Target>) =>
     setDraft({
@@ -275,6 +275,8 @@ export function QualitySettings({
     });
   function addTarget(host = "") {
     const target = newTarget(host);
+    const preset = automaticTargetKind(host);
+    if (preset) target.label = t(preset);
     setDraft({ ...draft, targets: [...draft.targets, target] });
     requestAnimationFrame(() => {
       document
@@ -461,6 +463,13 @@ export function QualitySettings({
             <p className="leading-relaxed text-foreground-muted">
               {t("consent")}
             </p>
+            {draft.targets.some((target) =>
+              automaticTargetKind(target.host),
+            ) && (
+              <p className="leading-relaxed text-foreground-muted">
+                {t("automaticPolicyHelp")}
+              </p>
+            )}
           </div>
           <div className="flex flex-wrap gap-2">
             {[
@@ -468,21 +477,22 @@ export function QualitySettings({
               "8.8.8.8",
               "upstream-gateway.invalid",
               "system-dns.invalid",
-            ].map((host) => (
-              <Button
-                key={host}
-                disabled={readOnly}
-                variant="outline"
-                size="sm"
-                onClick={() => addTarget(host)}
-              >
-                {host === "upstream-gateway.invalid"
-                  ? t("gatewayPreset")
-                  : host === "system-dns.invalid"
-                    ? t("dnsPreset")
+            ].map((host) => {
+              const preset = automaticTargetKind(host);
+              return (
+                <Button
+                  key={host}
+                  disabled={readOnly}
+                  variant="outline"
+                  size="sm"
+                  onClick={() => addTarget(host)}
+                >
+                  {preset
+                    ? t("addAutomaticPreset", { name: t(preset) })
                     : t("preset", { host })}
-              </Button>
-            ))}
+                </Button>
+              );
+            })}
           </div>
           <details className="rounded-lg border border-border p-3">
             <summary className="cursor-pointer font-medium">
@@ -493,194 +503,231 @@ export function QualitySettings({
             </summary>
             {config.effective?.targets?.length ? (
               <div className="mt-2.5 divide-y divide-border rounded-md border border-border bg-surface-subtle/40">
-                {config.effective.targets.map((target) => (
-                  <div
-                    key={target.id}
-                    className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <div className="truncate font-medium text-foreground">
-                        {target.label || target.host}
+                {config.effective.targets.map((target) => {
+                  const preset = automaticTargetKind(target.host);
+                  return (
+                    <div
+                      key={target.id}
+                      className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate font-medium text-foreground">
+                          {target.label && target.label !== target.host
+                            ? target.label
+                            : preset
+                              ? t(preset)
+                              : target.host}
+                        </div>
+                        <div className="truncate font-mono text-[11px] text-foreground-muted">
+                          {preset
+                            ? t("automaticTarget", { name: t(preset) })
+                            : formatTargetEndpoint(target)}{" "}
+                          · {target.path || t("defaultRoute")}
+                        </div>
                       </div>
-                      <div className="truncate font-mono text-[11px] text-foreground-muted">
-                        {formatTargetEndpoint(target)} ·{" "}
-                        {target.path || t("defaultRoute")}
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <span className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] text-foreground-secondary">
+                          {target.method.toUpperCase()}
+                        </span>
+                        <span className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] text-foreground-muted">
+                          {target.family.toUpperCase()}
+                        </span>
+                        <span
+                          className={
+                            target.enabled
+                              ? "rounded bg-success-soft px-1.5 py-0.5 text-[10px] text-success"
+                              : "rounded bg-surface-subtle px-1.5 py-0.5 text-[10px] text-foreground-muted"
+                          }
+                        >
+                          {t(target.enabled ? "on" : "off")}
+                        </span>
                       </div>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <span className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] text-foreground-secondary">
-                        {target.method.toUpperCase()}
-                      </span>
-                      <span className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] text-foreground-muted">
-                        {target.family.toUpperCase()}
-                      </span>
-                      <span
-                        className={
-                          target.enabled
-                            ? "rounded bg-success-soft px-1.5 py-0.5 text-[10px] text-success"
-                            : "rounded bg-surface-subtle px-1.5 py-0.5 text-[10px] text-foreground-muted"
-                        }
-                      >
-                        {t(target.enabled ? "on" : "off")}
-                      </span>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             ) : (
               <p className="mt-2 text-foreground-muted">—</p>
             )}
           </details>
-          {draft.targets.map((target, i) => (
-            <div
-              key={target.id}
-              id={`target-${target.id}`}
-              className="scroll-my-3 space-y-3 rounded-lg border border-border p-3"
-            >
-              <div className="-mx-3 -mt-3 flex rounded-t-lg items-center justify-between gap-2 border-b border-border bg-surface-subtle px-3 py-2">
-                <div className="flex min-w-0 items-center gap-2">
-                  <Switch
-                    aria-label={t("targetEnabled", {
-                      name: target.label || String(i + 1),
-                    })}
-                    disabled={readOnly}
-                    checked={target.enabled}
-                    onCheckedChange={(enabled) => update(i, { enabled })}
-                  />
-                  <Crosshair className="size-3.5 shrink-0 text-foreground-muted" />
-                  <span className="truncate font-medium">
-                    {target.label || t("targetNumber", { number: i + 1 })}
-                  </span>
-                  <SettingHelp
-                    field="targetEnabled"
-                    name={t("targetEnabled", {
-                      name: target.label || String(i + 1),
-                    })}
-                  />
-                </div>
-                <Button
-                  disabled={readOnly}
-                  variant="ghost"
-                  className="text-destructive"
-                  size="xs"
-                  onClick={() =>
-                    setDraft({
-                      ...draft,
-                      targets: draft.targets.filter((item) => item !== target),
-                    })
-                  }
-                >
-                  <Trash2 />
-                  {t("remove")}
-                </Button>
-              </div>
-              <div className="grid grid-cols-2 items-end gap-3">
-                {(["label", "host", "path"] as const).map((key) => (
-                  <div key={key} className="min-w-0">
-                    <FieldLabel field={key} id={target.id + "-" + key} />
-                    <Input
-                      id={target.id + "-" + key}
+          {draft.targets.map((target, i) => {
+            const preset = automaticTargetKind(target.host);
+            const label =
+              preset && target.label === target.host ? t(preset) : target.label;
+            return (
+              <div
+                key={target.id}
+                id={`target-${target.id}`}
+                className="scroll-my-3 space-y-3 rounded-lg border border-border p-3"
+              >
+                <div className="-mx-3 -mt-3 flex rounded-t-lg items-center justify-between gap-2 border-b border-border bg-surface-subtle px-3 py-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Switch
+                      aria-label={t("targetEnabled", {
+                        name: label || String(i + 1),
+                      })}
                       disabled={readOnly}
-                      required={key !== "path"}
-                      value={target[key] ?? ""}
-                      onChange={(e) =>
-                        update(i, {
-                          [key]: e.target.value || (key === "path" ? null : ""),
-                        })
-                      }
+                      checked={target.enabled}
+                      onCheckedChange={(enabled) => update(i, { enabled })}
+                    />
+                    <Crosshair className="size-3.5 shrink-0 text-foreground-muted" />
+                    <span className="truncate font-medium">
+                      {label || t("targetNumber", { number: i + 1 })}
+                    </span>
+                    <SettingHelp
+                      field="targetEnabled"
+                      name={t("targetEnabled", {
+                        name: label || String(i + 1),
+                      })}
                     />
                   </div>
-                ))}
-                {(["family", "method"] as const).map((key) => (
-                  <div key={key} className="min-w-0">
-                    <FieldLabel field={key} />
-                    <Select
-                      className="block w-full"
-                      disabled={readOnly}
-                      value={target[key]}
-                      onValueChange={(value) => {
-                        if (key === "family") {
-                          update(i, { family: value as Target["family"] });
-                          return;
-                        }
-                        const method = value as Target["method"];
-                        update(i, {
-                          method,
-                          port: ports[method],
-                          interval_seconds: method === "icmp" ? 5 : 30,
-                        });
-                      }}
-                    >
-                      <SelectTrigger
-                        className="w-full"
-                        aria-label={t(key)}
-                        onKeyDown={(event) => {
-                          if (
-                            event.key === "Escape" &&
-                            event.currentTarget.getAttribute(
-                              "aria-expanded",
-                            ) === "true"
-                          ) {
-                            event.preventDefault();
+                  <Button
+                    disabled={readOnly}
+                    variant="ghost"
+                    className="text-destructive"
+                    size="xs"
+                    onClick={() =>
+                      setDraft({
+                        ...draft,
+                        targets: draft.targets.filter(
+                          (item) => item !== target,
+                        ),
+                      })
+                    }
+                  >
+                    <Trash2 />
+                    {t("remove")}
+                  </Button>
+                </div>
+                <div className="grid grid-cols-2 items-end gap-3">
+                  {preset && (
+                    <div className="col-span-2 space-y-1 rounded-md bg-surface-subtle p-2">
+                      <p className="font-medium">
+                        {t("automaticTarget", { name: t(preset) })}
+                      </p>
+                      <p className="text-foreground-muted">
+                        {t(
+                          preset === "gatewayPreset"
+                            ? "automaticGatewayHelp"
+                            : "automaticDnsHelp",
+                        )}
+                      </p>
+                    </div>
+                  )}
+                  {(["label", "host", "path"] as const)
+                    .filter((key) => !preset || key !== "host")
+                    .map((key) => (
+                      <div key={key} className="min-w-0">
+                        <FieldLabel field={key} id={target.id + "-" + key} />
+                        <Input
+                          id={target.id + "-" + key}
+                          disabled={readOnly}
+                          required={key !== "path"}
+                          value={key === "label" ? label : (target[key] ?? "")}
+                          onChange={(e) =>
+                            update(i, {
+                              [key]:
+                                e.target.value || (key === "path" ? null : ""),
+                            })
                           }
+                        />
+                      </div>
+                    ))}
+                  {(["family", "method"] as const).map((key) => (
+                    <div key={key} className="min-w-0">
+                      <FieldLabel field={key} />
+                      <Select
+                        className="block w-full"
+                        disabled={readOnly || (key === "method" && !!preset)}
+                        value={target[key]}
+                        onValueChange={(value) => {
+                          if (key === "family") {
+                            update(i, { family: value as Target["family"] });
+                            return;
+                          }
+                          const method = value as Target["method"];
+                          update(i, {
+                            method,
+                            port: ports[method],
+                            interval_seconds: method === "icmp" ? 5 : 30,
+                          });
                         }}
                       >
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {(key === "method" ? methods : ["ipv4", "ipv6"]).map(
-                          (v) => (
-                            <SelectItem value={v} key={v}>
-                              {v.toUpperCase()}
-                            </SelectItem>
-                          ),
-                        )}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                ))}
-                {(["port", "interval_seconds", "timeout_ms"] as const).map(
-                  (key) => (
-                    <div key={key} className="min-w-0">
-                      <FieldLabel field={key} id={target.id + "-" + key} />
-                      <Input
-                        required
-                        id={target.id + "-" + key}
-                        disabled={
-                          readOnly ||
-                          (key === "port" && target.method === "icmp")
-                        }
-                        type="number"
-                        min={
-                          key === "interval_seconds" && target.method === "icmp"
-                            ? 2
-                            : limits[key].min
-                        }
-                        max={limits[key].max}
-                        value={target[key] || ""}
-                        onChange={(e) =>
-                          update(i, { [key]: Number(e.target.value) })
-                        }
-                      />
+                        <SelectTrigger
+                          className="w-full"
+                          aria-label={t(key)}
+                          onKeyDown={(event) => {
+                            if (
+                              event.key === "Escape" &&
+                              event.currentTarget.getAttribute(
+                                "aria-expanded",
+                              ) === "true"
+                            ) {
+                              event.preventDefault();
+                            }
+                          }}
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {(key === "method" ? methods : ["ipv4", "ipv6"]).map(
+                            (v) => (
+                              <SelectItem value={v} key={v}>
+                                {v.toUpperCase()}
+                              </SelectItem>
+                            ),
+                          )}
+                        </SelectContent>
+                      </Select>
                     </div>
-                  ),
-                )}
+                  ))}
+                  {(["port", "interval_seconds", "timeout_ms"] as const).map(
+                    (key) => (
+                      <div key={key} className="min-w-0">
+                        <FieldLabel field={key} id={target.id + "-" + key} />
+                        <Input
+                          required
+                          id={target.id + "-" + key}
+                          disabled={
+                            readOnly ||
+                            (key === "port" &&
+                              (target.method === "icmp" || !!preset))
+                          }
+                          type="number"
+                          min={
+                            key === "interval_seconds" &&
+                            target.method === "icmp"
+                              ? 2
+                              : limits[key].min
+                          }
+                          max={limits[key].max}
+                          value={target[key] || ""}
+                          onChange={(e) =>
+                            update(i, { [key]: Number(e.target.value) })
+                          }
+                        />
+                      </div>
+                    ),
+                  )}
+                </div>
+                <div className="flex items-center border-t border-border pt-2">
+                  <label className="flex items-center gap-2">
+                    <input
+                      disabled={readOnly}
+                      className="accent-accent"
+                      type="checkbox"
+                      checked={target.confirmed}
+                      onChange={(e) =>
+                        update(i, { confirmed: e.target.checked })
+                      }
+                    />
+                    {t("confirm")}
+                  </label>
+                  <SettingHelp field="confirm" />
+                </div>
               </div>
-              <div className="flex items-center border-t border-border pt-2">
-                <label className="flex items-center gap-2">
-                  <input
-                    disabled={readOnly}
-                    className="accent-accent"
-                    type="checkbox"
-                    checked={target.confirmed}
-                    onChange={(e) => update(i, { confirmed: e.target.checked })}
-                  />
-                  {t("confirm")}
-                </label>
-                <SettingHelp field="confirm" />
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </fieldset>
       </form>
     </SidePanel>

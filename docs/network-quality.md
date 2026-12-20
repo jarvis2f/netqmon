@@ -294,6 +294,15 @@ Available resources:
   mean milliseconds. Pro-only resources are available with an active Pro
   license and return `403` otherwise; the UI locks their tabs and detail views
   without Pro. Invalid or unknown routes return `404`.
+- Dashboard overview and trend requests use the same `measurements` scope.
+  `active` reads probe targets, `passive` reads observed TCP/DNS activity, and
+  `wan` reads the WAN availability evidence windows. Active and passive
+  success rates describe attempts. WAN availability describes reachable
+  windows among those with sufficient probe evidence. For passive and WAN
+  displays, a configuration revision alone does not split otherwise
+  comparable samples. Active probe revisions remain source-specific because
+  a target's address or probe parameters can change. The response marks
+  measurement groups as `single`, `mixed`, or `empty` via `source_status`.
 - `PUT /api/quality/config?gateway_id=...` requires `If-Match` or
   `X-Expected-Quality-Revision` with the current decimal revision; missing
   precondition returns `412 expected_revision_required`. Body is JSON
@@ -598,4 +607,14 @@ minute-resolution ranges combine complete interior rollups (15 minutes for
 minute detail, 1 hour for 15-minute detail) with the original fine resolution
 at both range edges; page-key selection, filters and `page`/`limit`/`has_more`
 pagination apply consistently across all disjoint spans, and the 2-second
-in-query progress budget is unchanged.
+in-query progress budget is unchanged. The dashboard requests `group_by=id`
+on client and application lists to return and paginate one row per ID after
+applying the filters. Each row combines the matching sources, with
+source-specific latency and availability shown only for a single source.
+Without `group_by=id`, the API returns one row per ID, method, address family,
+path and configuration revision.
+
+The dashboard requests `group_by=path` on interface lists and paginates by
+interface name. The summary averages link rate samples and sums valid link
+drop deltas across matching sampling generations and revisions. Queue metrics
+stay in the paginated detail view alongside the source-specific link rows.

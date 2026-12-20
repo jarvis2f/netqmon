@@ -60,6 +60,22 @@ impl Group {
             &self.coverage
         };
         let mut value = primary.stats.summary(!primary.mixed, primary.icmp);
+        let measurements = filters.get("measurements").map(String::as_str);
+        let displayed = if measurements == Some("wan") {
+            &self.availability
+        } else {
+            primary
+        };
+        value["source_status"] = json!(if displayed.first.is_none() {
+            "empty"
+        } else if displayed.mixed {
+            "mixed"
+        } else {
+            "single"
+        });
+        if measurements == Some("active") && primary.mixed {
+            value["loss_pct"] = Value::Null;
+        }
         if let Some(first) = primary.first.as_ref() {
             if !primary.mixed {
                 value["source"] = json!(first.method);
@@ -183,6 +199,8 @@ impl QualityStore {
         let to = number("to_ms", latest.saturating_add(1))?;
         let from = number("from_ms", to.saturating_sub(HOUR))?;
         let detailed = matches!(dimension, "client" | "application");
+        let by_id = list && detailed && filter("group_by") == "id";
+        let by_path = resource == "interfaces" && filter("group_by") == "path";
         let width = LEVELS
             .into_iter()
             .find(|&(width, base, detail)| {
@@ -207,9 +225,9 @@ impl QualityStore {
  AND (?7='' OR id=?7) AND (?8='' OR method=?8) AND (?9='' OR family=?9)
  AND (?10='' OR path=?10) AND (?11='' OR config_revision=?11)";
         const KEYS: &str = "id,method,family,path,config_revision";
-        let rollup = if list && detailed && width == MINUTE {
+        let rollup = if list && (detailed || by_path) && width == MINUTE {
             15 * MINUTE
-        } else if list && detailed && width == 15 * MINUTE {
+        } else if list && (detailed || by_path) && width == 15 * MINUTE {
             HOUR
         } else {
             width
@@ -228,22 +246,37 @@ impl QualityStore {
         let limit = number("limit", 50)?.clamp(1, 100);
         let offset = (number("page", 1)?.clamp(1, 10000) - 1) * limit;
         if list {
+            let page_key = if by_id {
+                "id"
+            } else if by_path {
+                "CASE WHEN path='' THEN id ELSE '' END,path"
+            } else {
+                KEYS
+            };
             sql.push_str(&format!(
-                " AND ({KEYS}) IN (
-                SELECT DISTINCT {KEYS} FROM spans CROSS JOIN quality_bucket WHERE {FILTER}
-                ORDER BY {KEYS} LIMIT ?12 OFFSET ?13)"
+                " AND ({page_key}) IN (
+                SELECT DISTINCT {page_key} FROM spans CROSS JOIN quality_bucket WHERE {FILTER}
+                ORDER BY {page_key} LIMIT ?12 OFFSET ?13)"
             ));
         }
         let mut stmt = self.db.prepare_cached(&sql)?;
         let parameter_count = stmt.parameter_count();
         let mut found_target = false;
+        let measurements = filter("measurements");
         let scoped = !dimension.is_empty() || !filter("method").is_empty();
         for kind in ["target", "gateway", "client", "application", "interface"] {
             let extension = resource == "series"
                 && (dimension.is_empty() || dimension == "target")
-                && matches!(kind, "interface" | "gateway");
+                && match measurements {
+                    "passive" | "wan" => false,
+                    _ => matches!(kind, "interface" | "gateway"),
+                };
             let selected = if dimension.is_empty() {
-                matches!(kind, "target" | "gateway")
+                match measurements {
+                    "active" => kind == "target",
+                    "passive" | "wan" => kind == "gateway",
+                    _ => matches!(kind, "target" | "gateway"),
+                }
             } else {
                 kind == dimension
             };
@@ -258,7 +291,9 @@ impl QualityStore {
                 from,
                 to,
                 if extension { "" } else { id },
-                if extension && (kind == "interface" || found_target) {
+                if measurements == "wan" {
+                    "availability"
+                } else if extension && (kind == "interface" || found_target) {
                     ""
                 } else {
                     filter("method")
@@ -279,9 +314,12 @@ impl QualityStore {
             let mut rows = stmt.query(&bindings[..parameter_count])?;
             while let Some(row) = rows.next()? {
                 let deep: bool = row.get(6)?;
-                let supplemental = kind == "gateway" && (found_target || dimension == "target");
+                let supplemental = kind == "gateway"
+                    && (measurements == "active" || found_target || dimension == "target");
                 let availability = kind == "gateway" && row.get_ref(2)?.as_str()? == "availability";
-                if (availability && scoped)
+                if (availability
+                    && (scoped || matches!(measurements, "active" | "passive"))
+                    && measurements != "wan")
                     || (supplemental && !availability && (!deep || resource != "series"))
                 {
                     continue;
@@ -296,12 +334,37 @@ impl QualityStore {
                     method: row.get(2)?,
                     family: row.get(3)?,
                     path: row.get(4)?,
-                    revision: row.get(5)?,
+                    revision: if matches!(measurements, "passive" | "wan") {
+                        String::new()
+                    } else {
+                        row.get(5)?
+                    },
                 };
                 if kind == "interface" && extension {
                     if let Some((end, _)) = source.id.match_indices('-').nth(1) {
                         source.id.truncate(end);
                     }
+                }
+                if by_path {
+                    let path = Source {
+                        id: if source.path.is_empty() {
+                            source.id.clone()
+                        } else {
+                            String::new()
+                        },
+                        path: source.path,
+                        method: source.method,
+                        ..Source::default()
+                    };
+                    let group = items.entry(path.clone()).or_default();
+                    // Link rate samples and interval deltas are safe to combine
+                    // across revisions and after a counter reset. Queue stats
+                    // stay in the source-specific detail list.
+                    if source.id.ends_with("--0-0") {
+                        let stats = decode(row.get_ref(7)?.as_str()?)?;
+                        group.interfaces.add(&path, &stats)?;
+                    }
+                    continue;
                 }
                 let mut stats: Stats = decode(row.get_ref(7)?.as_str()?)?;
                 if kind == "interface" && extension {
@@ -350,19 +413,56 @@ impl QualityStore {
             }
         }
         if list {
+            if by_id {
+                let mut entities = BTreeMap::<Source, Group>::new();
+                for (source, group) in items {
+                    let entity = entities
+                        .entry(Source {
+                            id: source.id.clone(),
+                            ..Source::default()
+                        })
+                        .or_default();
+                    // Basic and deep observations can carry the same measurements.
+                    // Select the primary stats per source before combining sources.
+                    let primary = if group.basic.first.is_some() {
+                        &group.basic
+                    } else {
+                        &group.deep
+                    };
+                    let mut comparable = source;
+                    if matches!(comparable.method.as_str(), "passive_tcp" | "passive_dns") {
+                        comparable.revision.clear();
+                    }
+                    entity.basic.add(&comparable, &primary.stats)?;
+                    if group.deep.first.is_some() {
+                        entity.deep.add(&comparable, &group.deep.stats)?;
+                    }
+                }
+                items = entities;
+            }
             let page_size = usize::try_from(limit).map_err(|_| Error::InvalidQuery)?;
             let has_more = items.len() > page_size;
             let items = items
                 .into_iter()
                 .take(page_size)
                 .map(|(key, group)| {
+                    let source = if by_id && !group.basic.mixed {
+                        group.basic.first.as_ref().unwrap_or(&key)
+                    } else {
+                        &key
+                    };
                     let mut value = group.value(f, dimension == "interface");
-                    value["id"] = json!(key.id);
-                    value["label"] = json!(key.id);
-                    value["family"] = json!(key.family);
-                    value["path"] = json!(key.path);
-                    value["method"] = json!(key.method);
-                    value["config_revision"] = json!(key.revision);
+                    let id = if by_path && !key.path.is_empty() {
+                        &key.path
+                    } else {
+                        &key.id
+                    };
+                    value["id"] = json!(id);
+                    value["label"] = json!(id);
+                    value["family"] = json!(source.family);
+                    value["path"] = json!(source.path);
+                    value["method"] = json!(source.method);
+                    value["config_revision"] = json!(source.revision);
                     value
                 })
                 .collect::<Vec<_>>();

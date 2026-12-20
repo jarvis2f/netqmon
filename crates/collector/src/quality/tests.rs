@@ -1935,7 +1935,7 @@ async fn quality_queries_enforce_scope_validation_and_pro_boundaries() {
 
     let (status, clients) = get_internal(
         &internal,
-        &format!("/internal/quality/clients/client-1?{query}"),
+        &format!("/internal/quality/clients/client-1?{query}&group_by=id"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -1992,6 +1992,10 @@ async fn quality_queries_enforce_scope_validation_and_pro_boundaries() {
         format!("/internal/quality/clients?{query}&limit=0"),
         format!("/internal/quality/clients?{query}&limit=101"),
         format!("/internal/quality/clients?{query}&page=0"),
+        format!("/internal/quality/clients?{query}&group_by=method"),
+        format!("/internal/quality/targets?{query}&group_by=id"),
+        format!("/internal/quality/targets?{query}&measurements=active"),
+        format!("/internal/quality/overview?{query}&measurements=unknown"),
         format!("/internal/quality/series?{query}&points=721"),
         format!(
             "/internal/quality/overview?{query}&method={}",

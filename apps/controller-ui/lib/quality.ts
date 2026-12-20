@@ -10,6 +10,7 @@ export const tabs = [
   "events",
 ] as const;
 export type Tab = (typeof tabs)[number];
+export type Measurements = "active" | "passive" | "wan";
 export const methods = ["icmp", "tcp", "dns", "https"] as const;
 export interface Target {
   id: string;
@@ -77,6 +78,7 @@ export type Summary = Record<Metric, number | null> &
   Partial<Record<(typeof percentiles)[number], number | null>> & {
     phase_ms?: Partial<Record<(typeof phases)[number], number | null>> | null;
     sample_count?: number;
+    source_status?: "empty" | "mixed" | "single";
   };
 export type Point = Summary & { at_ms: number } & Partial<
     Record<
@@ -95,120 +97,9 @@ export type Row = Summary & {
   drops: number | null;
   backlog_bytes: number | null;
   qlen?: number | null;
-  qdiscs?: string[];
+  config_revision?: string;
+  results?: Record<string, number>;
 };
-
-const INTERFACE_ENTITY_RE = /^(\d+)-(\d+)-([^-]*)-(\d+)-(\d+)$/;
-
-/**
- * Merges raw agent interface rows (which split link counters and qdisc counters
- * and increment generation on restarts, e.g. `13-1--0-0` + `13-1-noqueue-0-4294967295`)
- * into a single coherent row per interface. Non-composite IDs are kept as-is.
- */
-export function aggregateInterfaceRows(rows: Row[]): Row[] {
-  const result: Row[] = [];
-  const groups = new Map<
-    string,
-    {
-      base: Row;
-      rxSum: number;
-      rxCount: number;
-      txSum: number;
-      txCount: number;
-      drops: number | null;
-      backlog: number | null;
-      qlen: number | null;
-      latestGen: number;
-      qdiscsByGen: Map<number, Set<string>>;
-    }
-  >();
-
-  for (const row of rows) {
-    const match = INTERFACE_ENTITY_RE.exec(row.id);
-    if (!match) {
-      result.push(row);
-      continue;
-    }
-    const [, ifindex, genStr, qdiscKind] = match;
-    const gen = Number(genStr);
-    const name = row.path || `if-${ifindex}`;
-    const key = row.path ? `path:${row.path}` : `ifindex:${ifindex}`;
-    let group = groups.get(key);
-    if (!group) {
-      group = {
-        base: {
-          ...row,
-          id: name,
-          label: name,
-          path: row.path || name,
-        },
-        rxSum: 0,
-        rxCount: 0,
-        txSum: 0,
-        txCount: 0,
-        drops: null,
-        backlog: null,
-        qlen: null,
-        latestGen: gen,
-        qdiscsByGen: new Map(),
-      };
-      groups.set(key, group);
-    }
-    if (gen > group.latestGen) group.latestGen = gen;
-    if (qdiscKind) {
-      let set = group.qdiscsByGen.get(gen);
-      if (!set) {
-        set = new Set();
-        group.qdiscsByGen.set(gen, set);
-      }
-      set.add(qdiscKind);
-    }
-    if (row.rx_bps != null) {
-      group.rxSum += row.rx_bps;
-      group.rxCount += 1;
-    }
-    if (row.tx_bps != null) {
-      group.txSum += row.tx_bps;
-      group.txCount += 1;
-    }
-    if (row.drops != null) {
-      group.drops = (group.drops ?? 0) + row.drops;
-    }
-    if (row.backlog_bytes != null) {
-      group.backlog =
-        group.backlog == null
-          ? row.backlog_bytes
-          : Math.max(group.backlog, row.backlog_bytes);
-    }
-    if (row.qlen != null) {
-      group.qlen =
-        group.qlen == null ? row.qlen : Math.max(group.qlen, row.qlen);
-    }
-  }
-
-  for (const group of groups.values()) {
-    const latestQdiscs = group.qdiscsByGen.get(group.latestGen);
-    const allQdiscs = new Set<string>();
-    if (latestQdiscs && latestQdiscs.size > 0) {
-      for (const q of latestQdiscs) allQdiscs.add(q);
-    } else {
-      for (const set of group.qdiscsByGen.values()) {
-        for (const q of set) allQdiscs.add(q);
-      }
-    }
-    result.push({
-      ...group.base,
-      rx_bps: group.rxCount > 0 ? group.rxSum / group.rxCount : null,
-      tx_bps: group.txCount > 0 ? group.txSum / group.txCount : null,
-      drops: group.drops,
-      backlog_bytes: group.backlog,
-      qlen: group.qlen,
-      qdiscs: Array.from(allQdiscs),
-    });
-  }
-
-  return result;
-}
 
 export function buildTargetMap(config?: Config | null): Map<string, Target> {
   const map = new Map<string, Target>();
@@ -227,6 +118,10 @@ export function formatTargetEndpoint(target: Target): string {
     ? `[${target.host}]:${target.port}`
     : `${target.host}:${target.port}`;
 }
+export function automaticTargetKind(host: string) {
+  if (host === "upstream-gateway.invalid") return "gatewayPreset";
+  if (host === "system-dns.invalid") return "dnsPreset";
+}
 export interface QualityEvent {
   id: string;
   kind: string;
@@ -240,6 +135,7 @@ export interface QualityEvent {
   updated_at_ms?: number;
 }
 export interface Scope {
+  measurements?: Measurements;
   page?: number;
   cursor?: string;
   tab: Tab;
@@ -278,7 +174,7 @@ export async function qualityRequest<T>(
 
 const minutes = { "15m": 15, "1h": 60, "24h": 1440, "7d": 10080, "30d": 43200 };
 export async function loadQuality(scope: Scope, signal: AbortSignal) {
-  const { tab, range, from, to, ...filters } = scope;
+  const { tab, range, from, to, measurements, ...filters } = scope;
   const end = range === "custom" ? Date.parse(to ?? "") : Date.now();
   const start =
     range === "custom" ? Date.parse(from ?? "") : end - minutes[range] * 60000;
@@ -328,14 +224,23 @@ export async function loadQuality(scope: Scope, signal: AbortSignal) {
   const interfaceQuery = new URLSearchParams(query);
   interfaceQuery.delete("method");
   interfaceQuery.delete("target_id");
+  interfaceQuery.set("group_by", "path");
+  const listQuery = new URLSearchParams(query);
+  const summaryQuery = new URLSearchParams(query);
+  if (measurements) summaryQuery.set("measurements", measurements);
+  if (list === "clients" || list === "applications")
+    listQuery.set("group_by", "id");
   const [overview, series, rows, interfaces, events] = await Promise.all([
-    summary ? get<Summary | null>("overview") : null,
+    summary ? get<Summary | null>("overview", summaryQuery) : null,
     summary || (show && tab === "congestion")
       ? get<{ points: Point[]; step_ms?: number }>(
           tab === "congestion" ? "congestion" : "series",
+          summaryQuery,
         )
       : null,
-    loadRows ? get<{ items: Row[]; has_more?: boolean }>(list) : null,
+    loadRows
+      ? get<{ items: Row[]; has_more?: boolean }>(list, listQuery)
+      : null,
     tab === "overview" || (show && tab === "congestion")
       ? get<{ items: Row[]; has_more?: boolean }>("interfaces", interfaceQuery)
       : null,

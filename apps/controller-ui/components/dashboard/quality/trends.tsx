@@ -17,6 +17,8 @@ import {
   metrics,
   phases,
   percentiles,
+  type Measurements,
+  type Metric,
   type Point,
   type QualityData,
 } from "@/lib/quality";
@@ -54,9 +56,42 @@ const PHASE_SEGMENTS = [
   { key: "ttfb", bar: "bg-emerald-500/85", dot: "bg-emerald-500" },
 ] as const;
 
-export function SummaryCards({ overview }: Pick<QualityData, "overview">) {
+export function qualityMetricLabel(key: Metric, measurements: Measurements) {
+  if (key !== "availability_pct") return key;
+  return measurements === "wan" ? "wanAvailability" : "measurementSuccess";
+}
+
+export function SummaryCards({
+  overview,
+  measurements,
+  method,
+}: Pick<QualityData, "overview"> & {
+  measurements: Measurements;
+  method?: string;
+}) {
   const t = useTranslations("quality");
   if (!overview) return null;
+  if (
+    overview.source_status === "empty" ||
+    (measurements === "wan" &&
+      overview.availability_pct == null &&
+      overview.source_status !== "mixed")
+  ) {
+    return (
+      <Card className="gap-2 p-4">
+        <h2 className="text-sm font-semibold">{t("measurementSummary")}</h2>
+        <p className="text-sm text-foreground-muted">
+          {t(
+            measurements === "active"
+              ? "emptyActiveSummary"
+              : measurements === "wan"
+                ? "emptyWanSummary"
+                : "empty",
+          )}
+        </p>
+      </Card>
+    );
+  }
   const activePercentiles = percentiles.filter((key) => overview[key] != null);
   const activePhases = phases.filter((key) => overview.phase_ms?.[key] != null);
   const maxPercentile = Math.max(
@@ -73,13 +108,41 @@ export function SummaryCards({ overview }: Pick<QualityData, "overview">) {
     0.01,
   );
   const hasBoth = activePercentiles.length > 0 && activePhases.length > 0;
+  const visibleMetrics = metrics.filter((key) => {
+    if (measurements === "wan") return key === "availability_pct";
+    if (overview.source_status === "mixed" && overview[key] == null)
+      return false;
+    if (key === "loss_pct")
+      return (
+        measurements === "active" &&
+        (method === "icmp" || overview.loss_pct != null)
+      );
+    if (key === "jitter_ms" && measurements === "passive") return false;
+    if (key === "coverage_pct" && measurements === "passive")
+      return overview.coverage_pct != null;
+    return true;
+  });
   return (
     <>
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 2xl:grid-cols-6">
-        {metrics.map((key) => (
+      <div>
+        <h2 className="text-sm font-semibold">{t("measurementSummary")}</h2>
+        {overview.source_status === "mixed" && (
+          <p className="mt-1 text-xs text-foreground-muted">
+            {t(
+              measurements === "active"
+                ? "mixedActiveSummary"
+                : measurements === "wan"
+                  ? "mixedTrend"
+                  : "mixedPassiveSummary",
+            )}
+          </p>
+        )}
+      </div>
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(9rem,1fr))] gap-3">
+        {visibleMetrics.map((key) => (
           <MetricCard
             key={key}
-            label={t(key)}
+            label={t(qualityMetricLabel(key, measurements))}
             icon={METRIC_ICONS[key]}
             value={reading(key, overview[key])}
             subtext={
@@ -221,9 +284,13 @@ const congestion = [
 export function Trends({
   data,
   congested = false,
+  measurements = "active",
+  method,
 }: {
   data: QualityData;
   congested?: boolean;
+  measurements?: Measurements;
+  method?: string;
 }) {
   const t = useTranslations("quality");
   const [cursor, setCursor] = useState<number | null>(null);
@@ -246,7 +313,14 @@ export function Trends({
           key !== "retransmission_pct" ||
           data.config.effective?.retransmission_enabled,
       )
-    : connectivity;
+    : connectivity.filter((key) => {
+        if (measurements === "wan") return key === "availability_pct";
+        if (key !== "loss_pct") return true;
+        return (
+          measurements === "active" &&
+          (method === "icmp" || points.some((point) => point.loss_pct != null))
+        );
+      });
   const TrendIcon = congested ? Gauge : Activity;
   return (
     <Card className="gap-3 p-4">
@@ -291,20 +365,34 @@ export function Trends({
           return (
             <div key={key}>
               <div className="mb-1 flex items-baseline justify-between gap-2 text-xs">
-                <span className="font-medium">{t(key)}</span>
+                <span className="font-medium">
+                  {t(
+                    key === "availability_pct"
+                      ? qualityMetricLabel(key, measurements)
+                      : key,
+                  )}
+                </span>
                 <span className="font-mono">
                   {reading(key, selected?.[key])}
                 </span>
               </div>
               {!values.length ? (
                 <div className="rounded bg-surface-subtle py-3 text-center text-xs text-foreground-muted">
-                  {t("empty")}
+                  {t(
+                    points.some((point) => point.source_status === "mixed")
+                      ? "mixedTrend"
+                      : "empty",
+                  )}
                 </div>
               ) : (
                 <div className="relative">
                   <svg
                     role="img"
-                    aria-label={t(key)}
+                    aria-label={t(
+                      key === "availability_pct"
+                        ? qualityMetricLabel(key, measurements)
+                        : key,
+                    )}
                     viewBox="0 0 1000 100"
                     preserveAspectRatio="none"
                     className={
@@ -403,7 +491,15 @@ export function Trends({
         <span>{formatTimestamp(end, "date")}</span>
       </div>
       <p className="text-xs text-foreground-muted">
-        {t(congested ? "missing" : "legend")}
+        {t(
+          congested
+            ? "missing"
+            : measurements === "wan"
+              ? "wanTrendHint"
+              : measurements === "passive"
+                ? "passiveTrendHint"
+                : "legend",
+        )}
       </p>
     </Card>
   );

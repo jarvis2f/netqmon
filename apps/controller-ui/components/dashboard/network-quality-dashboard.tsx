@@ -63,7 +63,7 @@ import {
   type Tab,
   type Target,
 } from "@/lib/quality";
-import { Events, Observations } from "./quality/observations";
+import { Events, InterfaceHealth, Observations } from "./quality/observations";
 import { QualitySettings } from "./quality/settings";
 import { SummaryCards, Trends } from "./quality/trends";
 
@@ -407,6 +407,8 @@ function Results({
   );
   if (!data) return problem || <SkeletonBox className="h-56" />;
   const { status, locked, disabled, rows } = data;
+  const measurements = scope.measurements ?? "passive";
+  const method = scope.method || targets?.get(scope.target_id ?? "")?.method;
   return (
     <>
       {problem}
@@ -434,14 +436,25 @@ function Results({
       )}
       {data.overview && (
         <>
-          <SummaryCards overview={data.overview} />
-          {!locked && !disabled && <Trends data={data} />}
+          <SummaryCards
+            overview={data.overview}
+            measurements={measurements}
+            method={method}
+          />
+          {!locked && !disabled && (
+            <Trends data={data} measurements={measurements} method={method} />
+          )}
         </>
       )}
       {tab === "connectivity" && (
         <Observations
           kind="targets"
           targets={targets}
+          targetRevision={
+            data.config.ack_status === "applied"
+              ? String(data.config.revision)
+              : undefined
+          }
           rows={rows.filter(
             (row) =>
               (!scope.target_id || row.id === scope.target_id) &&
@@ -450,9 +463,7 @@ function Results({
           onSelect={selectTarget}
         />
       )}
-      {tab === "overview" && (
-        <Observations rows={data.interfaces} kind="interfaces" />
-      )}
+      {tab === "overview" && <InterfaceHealth data={data} />}
       {tab === "clients" && !status.pro && !detail && (
         <p className="text-xs text-foreground-muted">{t("basic")}</p>
       )}
@@ -478,7 +489,7 @@ function Results({
           {tab === "congestion" && (
             <>
               <Trends data={data} congested />
-              <Observations rows={data.interfaces} kind="interfaces" />
+              <InterfaceHealth data={data} />
             </>
           )}
         </>
@@ -502,6 +513,7 @@ export function QualityDetail({
 }) {
   const scope: Scope = {
     tab: clientId ? "clients" : "applications",
+    measurements: "passive",
     range,
     from,
     to,
@@ -535,16 +547,34 @@ export function NetworkQualityDashboard() {
   const [settings, open] = useState(false);
   const [target, selectTarget] = useState("");
   const [method, selectMethod] = useState("");
-  const [source, selectSource] = useState("");
+  const [source, selectSource] = useState("passive_tcp");
+  const [listSource, selectListSource] = useState("");
+  const observationList = tab === "clients" || tab === "applications";
+  const selectMethodFilter = observationList
+    ? selectListSource
+    : tab === "overview"
+      ? selectSource
+      : selectMethod;
   const scope: Scope = {
     tab,
     range,
     ...custom,
-    ...(tab === "overview" ? { method: source } : {}),
+    ...(tab === "overview"
+      ? {
+          measurements:
+            source === "wan"
+              ? "wan"
+              : source.startsWith("passive_")
+                ? "passive"
+                : "active",
+          method: source === "wan" || source === "active" ? "" : source,
+        }
+      : {}),
     ...(tab === "connectivity" || tab === "congestion"
-      ? { target_id: target }
+      ? { target_id: target, measurements: "active" }
       : {}),
     ...(tab === "connectivity" ? { method } : {}),
+    ...(observationList ? { method: listSource } : {}),
   };
   const key = JSON.stringify(scope);
   const history = pagination.key === key ? pagination.history : [];
@@ -563,6 +593,32 @@ export function NetworkQualityDashboard() {
     () => buildTargetMap(gateway?.config),
     [gateway?.config],
   );
+  const chooseTarget = (id: string) => {
+    selectTarget(id);
+    if (
+      tab === "connectivity" &&
+      id &&
+      method &&
+      targetMap.get(id)?.method !== method
+    )
+      selectMethod("");
+  };
+  const chooseMethod = (value: string) => {
+    selectMethodFilter(value);
+    if (
+      tab === "connectivity" &&
+      value &&
+      target &&
+      targetMap.get(target)?.method !== value
+    )
+      selectTarget("");
+  };
+  const showPassiveMethods =
+    tab === "clients" ||
+    (tab === "applications" &&
+      gateway?.status.pro &&
+      gateway.config.effective?.enabled &&
+      gateway.config.effective.deep_enabled);
   const targetOptions = new Map(
     [
       ...(target ? [{ id: target, label: target }] : []),
@@ -642,7 +698,7 @@ export function NetworkQualityDashboard() {
               <Select
                 className="min-w-0 max-w-full"
                 value={target}
-                onValueChange={selectTarget}
+                onValueChange={chooseTarget}
               >
                 <SelectTrigger
                   aria-label={t("targets")}
@@ -662,34 +718,55 @@ export function NetworkQualityDashboard() {
                 </SelectContent>
               </Select>
             )}
-            {showFilters && tab !== "congestion" && (
+            {((showFilters && tab !== "congestion") || showPassiveMethods) && (
               <Select
-                value={tab === "overview" ? source : method}
-                onValueChange={tab === "overview" ? selectSource : selectMethod}
+                value={
+                  tab === "overview"
+                    ? source
+                    : observationList
+                      ? listSource
+                      : method
+                }
+                onValueChange={chooseMethod}
               >
                 <SelectTrigger
-                  aria-label={t("method")}
+                  aria-label={t(
+                    tab === "overview" ? "measurementSource" : "method",
+                  )}
                   className="h-8 min-w-32 text-xs"
                 >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="">{t("allMethods")}</SelectItem>
-                  {tab === "overview" && (
-                    <SelectItem value="passive_tcp">
-                      {t("passive_tcp")}
+                  {tab !== "overview" && (
+                    <SelectItem value="">
+                      {t(observationList ? "allPassiveMethods" : "allMethods")}
                     </SelectItem>
                   )}
+                  {(tab === "overview" || observationList) &&
+                    (["passive_tcp", "passive_dns"] as const).map((m) => (
+                      <SelectItem key={m} value={m}>
+                        {t(m)}
+                      </SelectItem>
+                    ))}
                   {tab === "overview" && (
-                    <SelectItem value="passive_dns">
-                      {t("passive_dns")}
-                    </SelectItem>
+                    <>
+                      <SelectItem value="active">
+                        {t("activeProbeSummary")}
+                      </SelectItem>
+                      <SelectItem value="wan">
+                        {t("wanAvailability")}
+                      </SelectItem>
+                    </>
                   )}
-                  {methods.map((m) => (
-                    <SelectItem key={m} value={m}>
-                      {m.toUpperCase()}
-                    </SelectItem>
-                  ))}
+                  {!observationList &&
+                    methods.map((m) => (
+                      <SelectItem key={m} value={m}>
+                        {tab === "overview"
+                          ? t("activeMethod", { method: m.toUpperCase() })
+                          : m.toUpperCase()}
+                      </SelectItem>
+                    ))}
                 </SelectContent>
               </Select>
             )}
@@ -709,7 +786,7 @@ export function NetworkQualityDashboard() {
       <Results
         state={state}
         scope={scope}
-        selectTarget={selectTarget}
+        selectTarget={chooseTarget}
         targets={targetMap}
         clients={clients}
         applications={applications}
