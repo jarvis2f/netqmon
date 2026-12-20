@@ -141,7 +141,6 @@ fn authorized(state: &CollectorState, batch: &QualityBatch, now: u64) -> Vec<boo
                         && g.stream == batch.stream_id
                         && Some(g.credential) == credential
                         && g.license_generation == generation
-                        && g.token.revision == o.config_revision
                         && g.token.grant_id == o.grant_id
                         && now >= g.issued
                         && now < g.until

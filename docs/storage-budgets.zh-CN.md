@@ -124,7 +124,7 @@ docker stats --no-stream netqmon-controller
 - **248 MiB 非健康写入守卫**（或主文件预计增长达到 236 MiB）：新的非健康质量观测被拒绝并返回 `503 storage_pressure`，带 `Retry-After: 30`。仅健康批次（`observations` 为空且带健康状态）可在 252 MiB 以下绕过该守卫；配置同步与 UI 配置保存也要求存储低于 252 MiB，否则返回 `storage_pressure`。
 - **约 240 MiB 主文件页上限**（`max_page_count=61440`）与 256 MiB 设计上限。SQLite 磁盘写满错误映射为同样的 `storage_pressure` 响应。
 
-质量存储压力只会影响质量功能，不会拒绝流量遥测或策略下发；流量与策略存储独立于质量存储。在线备份使用 `netqmon-collector quality-backup SOURCE DESTINATION`（只读 schema 版本 1 源库、校验 `quick_check`、不覆盖已存在目标、权限 `0600`；不提供 HTTP 备份端点）；离线备份、恢复与回退步骤见 [网络质量使用指南](network-quality.zh-CN.md)。英文阈值、保留期与 API 行为见 [Network quality operations](network-quality.md#storage-retention-and-pressure)。
+质量存储压力只会影响质量功能，不会拒绝流量遥测或策略下发；流量与策略存储独立于质量存储。在线备份使用 `netqmon-collector quality-backup SOURCE DESTINATION`（只读 schema 版本 2 源库、校验 `quick_check`、不覆盖已存在目标、权限 `0600`；不提供 HTTP 备份端点）；离线备份、恢复与回退步骤见 [网络质量使用指南](network-quality.zh-CN.md)。英文阈值、保留期与 API 行为见 [Network quality operations](network-quality.md#storage-retention-and-pressure)。
 
 ## 另见
 

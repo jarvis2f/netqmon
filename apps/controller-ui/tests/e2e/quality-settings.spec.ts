@@ -271,9 +271,11 @@ for (const viewport of [
 
       if (gatesStatus) {
         await expect(
-          main.getByText(
-            tab.key === "connectivity" ? "Upstream Gateway" : "Office Laptop",
-          ),
+          main
+            .getByRole("table")
+            .getByText(
+              tab.key === "connectivity" ? "Upstream Gateway" : "Office Laptop",
+            ),
         ).toBeVisible();
         expect(
           await statusCardState(),

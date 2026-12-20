@@ -7,7 +7,7 @@ import {
   CircleHelp,
   Clock,
   Gauge,
-  GitCommitHorizontal,
+  CheckCircle2,
   Globe2,
   HardDrive,
   LayoutDashboard,
@@ -16,6 +16,7 @@ import {
   Router,
   Settings2,
 } from "lucide-react";
+import { PaginationButtons } from "@/components/data/data-table";
 import { AppLayout } from "@/components/app-shell/app-layout";
 import { useGatewayStatus } from "@/components/app-shell/gateway-status-provider";
 import { useAuthUser } from "@/components/auth-guard";
@@ -55,6 +56,7 @@ import type {
 import {
   buildTargetMap,
   loadQuality,
+  observationKey,
   methods,
   QualityError,
   tabs,
@@ -104,7 +106,8 @@ function qualityBadgeStatus(status: string): EntityStatus {
 
 function useQuality(scope: Scope) {
   const [attempt, retry] = useState(0);
-  const key = JSON.stringify(scope);
+  const [preferredSource, chooseSource] = useState("");
+  const key = JSON.stringify({ scope, preferredSource });
   const [result, setResult] = useState<{
     key: string;
     data?: QualityData;
@@ -121,7 +124,11 @@ function useQuality(scope: Scope) {
       active = controller;
       const { signal } = controller;
       try {
-        const data = await loadQuality(JSON.parse(key), signal);
+        const data = await loadQuality(
+          JSON.parse(key).scope,
+          signal,
+          preferredSource,
+        );
         if (!signal.aborted) setResult({ key, data });
       } catch (error) {
         if (!signal.aborted) {
@@ -153,7 +160,7 @@ function useQuality(scope: Scope) {
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [key, attempt]);
+  }, [key, attempt, preferredSource]);
   return {
     ...(result?.key === key ? result : {}),
     // Gateway metadata is shared across tabs. Keep observations scoped to the current request.
@@ -161,6 +168,7 @@ function useQuality(scope: Scope) {
       status: result.data.status,
       config: result.data.config,
     },
+    chooseSource,
     reload: () => retry((n) => n + 1),
   };
 }
@@ -272,11 +280,10 @@ function GatewaySummary({
 }) {
   const t = useTranslations("quality");
   const { gatewayName } = useGatewayStatus();
-  const displayName = gatewayName || status.gateway_id;
-  const showGatewayId =
-    Boolean(gatewayName) &&
-    Boolean(status.gateway_id) &&
-    gatewayName !== status.gateway_id;
+  const displayName =
+    gatewayName && gatewayName !== status.gateway_id
+      ? gatewayName
+      : t("gatewayName");
   const statusLabel =
     /^[a-z_]+$/.test(status.status) && t.has(`statusLabels.${status.status}`)
       ? t(`statusLabels.${status.status}`)
@@ -297,11 +304,6 @@ function GatewaySummary({
                 status={qualityBadgeStatus(status.status)}
                 label={statusLabel}
               />
-              {showGatewayId && (
-                <span className="rounded border border-border bg-surface-subtle px-1.5 py-0.5 font-mono text-[10px] text-foreground-muted">
-                  {status.gateway_id}
-                </span>
-              )}
             </div>
             <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-foreground-muted">
               <span className="inline-flex items-center gap-1">
@@ -315,14 +317,8 @@ function GatewaySummary({
                 {formatBytes(status.physical_bytes ?? status.storage_bytes)}
               </span>
               <span className="inline-flex items-center gap-1">
-                <GitCommitHorizontal
-                  className="size-3 shrink-0"
-                  aria-hidden="true"
-                />
-                {t("revision", {
-                  revision: config.revision,
-                  ack: config.ack_status,
-                })}
+                <CheckCircle2 className="size-3 shrink-0" aria-hidden="true" />
+                {t("gatewayAck", { ack: config.ack_status })}
               </span>
             </div>
           </div>
@@ -342,9 +338,6 @@ function GatewaySummary({
         data-quality-diagnostics=""
         className="border-t border-border pt-2.5 text-xs text-foreground-muted"
       >
-        <div className="mb-2 text-[11px] font-medium text-foreground-muted">
-          {t("diagnostics")}
-        </div>
         <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
           {(
             [
@@ -372,7 +365,7 @@ function GatewaySummary({
                 <dt>{t(label)}</dt>
                 <DiagnosticHelp field={label} />
               </div>
-              <dd className="mt-1 font-mono font-medium tabular-nums text-foreground">
+              <dd className="mt-1 font-medium tabular-nums text-foreground">
                 {value}
               </dd>
             </div>
@@ -408,7 +401,11 @@ function Results({
   if (!data) return problem || <SkeletonBox className="h-56" />;
   const { status, locked, disabled, rows } = data;
   const measurements = scope.measurements ?? "passive";
-  const method = scope.method || targets?.get(scope.target_id ?? "")?.method;
+  const method =
+    data.focus?.method ||
+    data.selectedSource?.method ||
+    scope.method ||
+    targets?.get(scope.target_id ?? "")?.method;
   return (
     <>
       {problem}
@@ -421,6 +418,72 @@ function Results({
           <p className="break-words">
             {t("reasons")} · {status.reason_codes.join(" · ")}
           </p>
+        </div>
+      )}
+      {!detail &&
+        (tab === "clients" ||
+          tab === "applications" ||
+          tab === "congestion") && (
+          <p className="text-xs leading-relaxed text-foreground-secondary">
+            {t(`intro.${tab}`)}
+          </p>
+        )}
+      {data.selectedSource && (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-foreground-muted">
+          <span>{t("observedPath")}</span>
+          <Select
+            value={observationKey(data.selectedSource)}
+            onValueChange={state.chooseSource}
+          >
+            <SelectTrigger
+              className="h-8 max-w-full text-xs"
+              aria-label={t("observedPath")}
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {data.sources.map((item) => (
+                <SelectItem
+                  key={observationKey(item)}
+                  value={observationKey(item)}
+                >
+                  {[
+                    item.method === "availability"
+                      ? t("wanAvailability")
+                      : item.method === "passive_dns"
+                        ? t("passive_dns")
+                        : t("passive_tcp"),
+                    item.family.toUpperCase(),
+                    item.path || t("defaultRoute"),
+                    item.id === "forwarded_dns" ||
+                    item.id === "client_to_router"
+                      ? t(item.id)
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      )}
+      {data.focus && (
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-foreground-muted">
+          <span>{t("chartTarget")}</span>
+          <strong className="font-medium text-foreground">
+            {targets?.get(data.focus.id)?.label ||
+              data.focus.label ||
+              data.focus.id}
+          </strong>
+          <span>
+            {[
+              data.focus.method.toUpperCase(),
+              data.focus.family.toUpperCase(),
+              data.focus.path || t("defaultRoute"),
+            ].join(" · ")}
+          </span>
+          <span>{t("latestSource")}</span>
         </div>
       )}
       {(locked || disabled) && (
@@ -450,11 +513,6 @@ function Results({
         <Observations
           kind="targets"
           targets={targets}
-          targetRevision={
-            data.config.ack_status === "applied"
-              ? String(data.config.revision)
-              : undefined
-          }
           rows={rows.filter(
             (row) =>
               (!scope.target_id || row.id === scope.target_id) &&
@@ -535,7 +593,7 @@ export function QualityDetail({
 export function NetworkQualityDashboard() {
   const username = useAuthUser();
   const t = useTranslations("quality");
-  const pager = useTranslations("common.pagination");
+
   const [params, setParams] = useSearchParams();
   const [pagination, setPagination] = useState<{
     key: string;
@@ -555,6 +613,8 @@ export function NetworkQualityDashboard() {
     : tab === "overview"
       ? selectSource
       : selectMethod;
+  const activeOverview =
+    tab === "overview" && !source.startsWith("passive_") && source !== "wan";
   const scope: Scope = {
     tab,
     range,
@@ -570,7 +630,8 @@ export function NetworkQualityDashboard() {
           method: source === "wan" || source === "active" ? "" : source,
         }
       : {}),
-    ...(tab === "connectivity" || tab === "congestion"
+
+    ...(activeOverview || tab === "connectivity" || tab === "congestion"
       ? { target_id: target, measurements: "active" }
       : {}),
     ...(tab === "connectivity" ? { method } : {}),
@@ -596,6 +657,13 @@ export function NetworkQualityDashboard() {
   const chooseTarget = (id: string) => {
     selectTarget(id);
     if (
+      tab === "overview" &&
+      id &&
+      source !== "active" &&
+      targetMap.get(id)?.method !== source
+    )
+      selectSource("active");
+    if (
       tab === "connectivity" &&
       id &&
       method &&
@@ -606,7 +674,8 @@ export function NetworkQualityDashboard() {
   const chooseMethod = (value: string) => {
     selectMethodFilter(value);
     if (
-      tab === "connectivity" &&
+      (tab === "connectivity" ||
+        (tab === "overview" && methods.some((m) => m === value))) &&
       value &&
       target &&
       targetMap.get(target)?.method !== value
@@ -622,7 +691,7 @@ export function NetworkQualityDashboard() {
   const targetOptions = new Map(
     [
       ...(target ? [{ id: target, label: target }] : []),
-      ...(tab === "connectivity" ? (data?.rows ?? []) : []),
+      ...(data?.observedTargets ?? []),
       ...(gateway?.config.desired.targets ?? []),
       ...(gateway?.config.effective?.targets ?? []),
     ].map((row) => {
@@ -630,6 +699,9 @@ export function NetworkQualityDashboard() {
       const label = meta?.label || row.label || row.id;
       return [row.id, label] as const;
     }),
+  );
+  const targetPlaceholder = t(
+    tab === "connectivity" ? "allTargets" : "autoTarget",
   );
   const showFilters =
     tab === "overview" ||
@@ -694,30 +766,31 @@ export function NetworkQualityDashboard() {
                 })}
               </TabsList>
             </Tabs>
-            {showFilters && tab !== "overview" && (
-              <Select
-                className="min-w-0 max-w-full"
-                value={target}
-                onValueChange={chooseTarget}
-              >
-                <SelectTrigger
-                  aria-label={t("targets")}
-                  className="h-8 w-48 max-w-full text-xs"
+            {showFilters &&
+              (tab !== "overview" || scope.measurements === "active") && (
+                <Select
+                  className="min-w-0 max-w-full"
+                  value={target}
+                  onValueChange={chooseTarget}
                 >
-                  <SelectValue>
-                    {targetOptions.get(target) ?? t("allTargets")}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent className="max-w-80">
-                  <SelectItem value="">{t("allTargets")}</SelectItem>
-                  {Array.from(targetOptions, ([id, label]) => (
-                    <SelectItem key={id} value={id}>
-                      {label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            )}
+                  <SelectTrigger
+                    aria-label={t("targets")}
+                    className="h-8 w-48 max-w-full text-xs"
+                  >
+                    <SelectValue>
+                      {targetOptions.get(target) ?? targetPlaceholder}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent className="max-w-80">
+                    <SelectItem value="">{targetPlaceholder}</SelectItem>
+                    {Array.from(targetOptions, ([id, label]) => (
+                      <SelectItem key={id} value={id}>
+                        {label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
             {((showFilters && tab !== "congestion") || showPassiveMethods) && (
               <Select
                 value={
@@ -792,31 +865,21 @@ export function NetworkQualityDashboard() {
         applications={applications}
       />
       {(page > 1 || data?.hasMore) && (
-        <div className="flex items-center justify-end gap-3 text-xs">
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={page === 1}
-            onClick={() =>
+        <div className="flex items-center justify-end gap-3 text-xs text-foreground-muted">
+          <span aria-live="polite">{page}</span>
+          <PaginationButtons
+            hasPrevious={page > 1}
+            hasNext={!!data?.hasMore && page < 10000}
+            onPreviousPage={() =>
               setPagination({ key, history: history.slice(0, -1) })
             }
-          >
-            {pager("previous")}
-          </Button>
-          <span aria-live="polite">{page}</span>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={!data?.hasMore || page >= 10000}
-            onClick={() =>
+            onNextPage={() =>
               setPagination({
                 key,
                 history: [...history, data?.nextCursor ?? ""],
               })
             }
-          >
-            {pager("next")}
-          </Button>
+          />
         </div>
       )}
       {settings && gateway && (
@@ -824,6 +887,19 @@ export function NetworkQualityDashboard() {
           key={gateway.status.gateway_id}
           data={gateway}
           onClose={() => open(false)}
+          onSaved={(targets) => {
+            setPagination({ key: "", history: [] });
+            if (!target) return;
+            const saved = targets.get(target);
+            selectTarget(saved?.id ?? "");
+            if (saved && method && method !== saved.method) selectMethod("");
+            if (
+              saved &&
+              methods.some((m) => m === source) &&
+              source !== saved.method
+            )
+              selectSource("active");
+          }}
           reload={reload}
         />
       )}

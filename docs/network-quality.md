@@ -66,8 +66,7 @@ confirmation of every enabled target:
   unconfirmed target. The UI resets confirmation whenever a target is edited
   and refuses to save active settings until every enabled target is confirmed.
 - Selecting a preset only adds a target draft. Presets are not consent and do
-  not start probes until the operator confirms the target, saves a desired
-  revision and the gateway ACKs that effective configuration.
+  not start probes until the operator confirms the target, saves the settings and the gateway ACKs that effective configuration.
 - Only confirmed destinations are probed. Local limits and policy can still
   veto them: `enabled`, `passive_enabled`, `active_enabled`, local
   `locked_fields`, `allowed_methods`, `allowed_wans`, `allowlist`,
@@ -137,7 +136,7 @@ configuration validation; an unset TOML/UCI option or environment variable
 inherits the 10-second default. It is not part of Controller desired settings,
 local lock fields, or the synced `QualitySettings` payload.
 
-Per gateway, the Collector stores a desired revision (initially
+Per gateway, the Collector stores desired settings (initially
 `enabled=true`, `passive_enabled=true`, everything else off) in
 `quality.sqlite3`. The Agent POSTs its capabilities, locked fields and
 last ACK/effective state to `/v1/agent/quality/config/sync` and receives the
@@ -146,9 +145,8 @@ bound to the full gateway credential: any credential change (token rotation
 or gateway change) ends the current session, starts a new random stream ID
 and reruns config sync.
 
-1. **Desired** is operator intent from the Controller. Saving a changed
-   desired settings hash increments the revision and writes an audit row
-   (last 128 revisions kept). The response never activates a change.
+1. **Desired** is operator intent from the Controller. Saving settings does
+   not activate them until the gateway applies them.
 2. **Effective** is computed on the Agent as the intersection of local
    configuration, local locks, target/method/address policy, capability
    filters and, for Pro features, an active Pro license. Local fields set
@@ -161,12 +159,12 @@ and reruns config sync.
    prerequisites and Pro.
 3. **ACK** reports `applied`, `partial` (`local_limit`, `license_expired`,
    `passive_unavailable`, etc.), `rejected`, `local_disabled` or `pending`,
-   with the effective settings and config epoch/hash/revision. Config sync
+   with the effective settings and the desired settings digest. Config sync
    retries with a jittered exponential delay starting from a 30 s base and
    capped at 900 s on rejection, invalid response or retryable error; HTTP
    429/503 honors a positive `Retry-After` capped at 900 s, and 404/405 waits
    900 s. The Collector considers an ACK current for config status only while
-   its epoch, revision and hash match the latest desired revision and it was
+   its hash matches the desired settings and it was
    seen within 120 seconds; an ACK with status `local_disabled` also supplies
    current effective settings.
 
@@ -174,11 +172,9 @@ The UI and API distinguish desired from last Agent-confirmed effective state
 and show `ack_status`, `reasons`, and status `pending`, `stale` (>120 s),
 `offline`, `disabled`, `partial`, `degraded`, `no_data`, `healthy` or
 `unavailable`. Local locks or a conflicting ACK disable editing with an
-explicit message. Settings changes are optimistic-concurrency protected by a
-revision precondition.
+explicit message. The dashboard submits the original settings with each edit to detect concurrent changes.
 
-**Configuration revision switching.** When the effective configuration
-revision changes, the Agent resets passive observation state (windows, queued
+**Configuration changes.** When effective settings change, the Agent resets passive observation state (windows, queued
 events, coverage gaps and in-flight TCP/DNS tracking) and rotates its kernel
 event generation; a brief new coverage window follows the switch.
 
@@ -200,7 +196,7 @@ the gateway bearer token; the request `gateway_id` must match the credential.
   Agent quality session; `sequence` starts at 1 and increases monotonically
   (zero and values above `i64::MAX` are rejected). `boot_id` is carried for
   context but is **not** part of quality stream identity. Protocol version is
-  `1`. Observation and send timestamps must stay within the accepted past
+  `2`. Observation and send timestamps must stay within the accepted past
   24-hour/future 5-minute window.
 - Health: `QualityHealth` carries `dropped_windows`, `reasons` and an optional
   `sampling_level` (0–6) from the Agent passive reader when passive quality is
@@ -231,9 +227,9 @@ the gateway bearer token; the request `gateway_id` must match the credential.
 
 - Request: `QualityConfigSyncRequest` protobuf (limit 32 KiB): gateway ID,
   32-hex stream ID, protocol version, capabilities, optional `QualityConfigAck`
-  (`config_epoch`, `revision`, `hash`, `status`, `reasons`, `effective`) and
+  (`hash`, `status`, `reasons`, `effective`) and
   `locked_fields`. Response: `QualityConfigSyncResponse` with the desired
-  `QualityConfigSnapshot` (`config_epoch`, `revision`, SHA-256 protobuf hash as
+  `QualityConfigSnapshot` (SHA-256 protobuf hash as
   lowercase hex, `desired`).
 - The Collector creates the default desired snapshot on first sync, stores the
   last ACK with its receive time, validates status/reasons/effective settings.
@@ -262,11 +258,12 @@ Available resources:
 | `GET /api/quality/events` | Congestion event list | Yes |
 | `GET /api/quality/events/{id}` | Single congestion event detail (`404 quality_event_not_found` when absent) | Yes |
 | `GET /api/quality/config` | Desired/effective config, ACK status, reasons | No |
-| `PUT /api/quality/config` | Save a new desired revision | Pro switches require Pro |
+| `PUT /api/quality/config` | Save desired settings | Pro switches require Pro |
 
 - Query filters: `gateway_id`, `from_ms`, `to_ms`, `method`, `target_id`,
-  `config_revision`, `interface_id`, `direction`, `path`, `family`, `client_id`,
-  `limit`, `page`, `points`; values are limited to 256 characters and unknown
+  `interface_id`, `direction`, `path`, `family`, `client_id`,
+  `application_id`, `id`, `cursor`, `state`, `kind`,
+  `group_by`, `measurements`, `limit`, `page`, `points`; values are limited to 256 characters and unknown
   filters are rejected with `400 invalid_quality_request`. Defaults are last
   24 hours, `limit=100`, `page=1`, `points=720`. Required bounds:
   `from_ms < to_ms`, range at most 90 days, `to_ms` at most 5 minutes in the
@@ -278,8 +275,8 @@ Available resources:
   missing buckets are omitted rather than zero-filled. The UI uses `step_ms`
   to break trend lines when adjacent points exceed the stride and to mark
   isolated points (falling back to the full range only if an older server omits
-  `step_ms`). Selecting a target on the Congestion tab sends `target_id` only
-  to `series`; `interfaces` requests omit `target_id`.
+  `step_ms`). The Congestion tab scopes the target lookup and trend to the selected
+  target. Interface health remains gateway-wide.
 - Successful reads return JSON envelopes `{"schema_version":1,"data":...,
   "truncated":false}`. Lists return `{"items":[...]}`, series return
   `{"points":[...],"step_ms":...}`, overview returns summary fields; missing
@@ -298,20 +295,21 @@ Available resources:
   `active` reads probe targets, `passive` reads observed TCP/DNS activity, and
   `wan` reads the WAN availability evidence windows. Active and passive
   success rates describe attempts. WAN availability describes reachable
-  windows among those with sufficient probe evidence. For passive and WAN
-  displays, a configuration revision alone does not split otherwise
-  comparable samples. Active probe revisions remain source-specific because
-  a target's address or probe parameters can change. The response marks
+  windows among those with sufficient probe evidence. Comparable samples share a bucket regardless of settings changes. The response marks
   measurement groups as `single`, `mixed`, or `empty` via `source_status`.
-- `PUT /api/quality/config?gateway_id=...` requires `If-Match` or
-  `X-Expected-Quality-Revision` with the current decimal revision; missing
-  precondition returns `412 expected_revision_required`. Body is JSON
-  `QualitySettings` (unknown fields rejected; null `upload_bps`,
+  Mixed passive and WAN overviews include up to 50 distinct `source_options`.
+  The dashboard selects one option and sends its `method`, `family`, `path`
+  and normalized `id` together for both overview and series. Empty IDs and
+  paths are significant in this selection. Changing the observation path
+  refreshes both views. Unfiltered responses retain mixed-source suppression.
+- `PUT /api/quality/config?gateway_id=...` accepts JSON
+  `QualitySettings` with an optional `previous` object containing the original
+  desired settings (unknown fields rejected; null `upload_bps`,
   `download_bps` and target `path` are normalized to 0/empty). Invalid
   settings return `422` with the validation reason. Deep, congestion or
   retransmission changes without Pro return `403`.
-  Unenrolled gateway returns `409 not_enrolled`; stale revision returns
-  `409 revision_conflict`. The mutation is same-origin protected and the
+  Unenrolled gateway returns `409 not_enrolled`; a mismatch with `previous` returns
+  `409 settings_changed`. The mutation is same-origin protected and the
   response reports the updated desired config and ACK state.
 - Without Pro, Pro-only resources return `403`; the underlying query also
   filters deep dimensions out of basic results. A missing quality store returns
@@ -349,8 +347,7 @@ Available resources:
   `auto_vacuum=INCREMENTAL`, WAL, `synchronous=NORMAL`, 4096-byte pages,
   5-second busy timeout, 2 MiB journal limit, 512-page autocheckpoint,
   2 MiB cache and `max_page_count=61440` (~240 MiB), and creates only its own
-  schema version 1. The on-disk format requires
-  schema version 1 with 4096-byte (4 KiB) SQLite pages; an existing quality
+  schema version 2 with 4096-byte (4 KiB) SQLite pages; an existing quality
   database with another page size is rejected before its permissions or
   journal mode are changed. Existing unrelated files are rejected; files are
   created mode `0600` and symlink/hardlink targets are rejected.
@@ -404,7 +401,7 @@ Available resources:
 - **Online backup.** `netqmon-collector quality-backup SOURCE DESTINATION`
   performs a consistent online backup while the Collector runs. It opens
   `SOURCE` read-only with `NOFOLLOW`, requires a quality database at schema
-  version 1 with 4096-byte (4 KiB) pages, writes a temporary file in
+  version 2 with 4096-byte (4 KiB) pages, writes a temporary file in
   `DESTINATION`'s directory through the SQLite backup API, verifies `PRAGMA
   quick_check` is `ok`, fsyncs and publishes no-clobber with mode `0600`. An
   existing destination, missing parent directory, symlink, unrelated database,
@@ -482,7 +479,7 @@ Available resources:
   `sampling_level` for older Agents or unavailable passive quality), not zero.
   Common meanings:
   - `no_data`: no ACK/report yet — check gateway enrollment and connectivity;
-  - `pending` config: Agent has not ACKed the current epoch/revision/hash yet;
+  - `pending` config: Agent has not ACKed the desired settings yet;
   - `offline`/`stale`: last ACK older than 120 s;
   - `disabled`: effective config disables monitoring;
   - `partial`: ACK/health reasons exist (for example `local_limit`,
@@ -519,7 +516,7 @@ Available resources:
   Collector logs a warning and quality reads/ingest degrade while traffic and
   policy still run.
 - UI settings errors: `local` means effective settings are locked on the
-  gateway; `conflict` means the desired revision changed — reload before
+  gateway; `conflict` means the desired settings changed — reload before
   retrying; `denied` means permission/Pro license or same-origin validation
   failed; `rangeError` means a range over 90 days or invalid custom bounds;
   `confirmRequired` means an enabled target lacks confirmation.
@@ -536,7 +533,7 @@ docker compose exec controller netqmon-collector quality-backup /data/quality.sq
 ```
 
 `SOURCE` is opened read-only and must be a quality database at schema version
-1 with 4096-byte (4 KiB) pages; `DESTINATION` must not exist and its parent
+2 with 4096-byte (4 KiB) pages; `DESTINATION` must not exist and its parent
 directory must exist. The command writes a temporary file in that directory,
 verifies `PRAGMA quick_check` is `ok`, fsyncs, publishes without clobbering
 and leaves mode `0600`. An invalid source, missing parent or existing
@@ -563,7 +560,7 @@ from the old database so SQLite cannot replay them against the restored file,
 preserve mode `0600`, run `PRAGMA quick_check` on the restored file, then
 start the Collector. Quality history returns to the backup point; the Agent
 resynchronizes desired/effective config and resumes from a new quality stream.
-If the file is not a quality database, its migration version is not 1 or its
+If the file is not a quality database, its migration version is not 2 or its
 SQLite page size is not 4096 bytes, the Collector refuses it and logs
 `network quality unavailable`; traffic and policy continue. Verify
 `/api/quality/status` and the Collector log after startup.
@@ -581,13 +578,11 @@ SQLite page size is not 4096 bytes, the Collector refuses it and logs
    stored quality history. There is no control-plane/traffic/ClickHouse
    migration to undo. Restart the Collector; quality APIs report no data or
    unavailable rather than affecting traffic/policy.
-3. Downgrade compatibility: older Collectors return 404/405 for quality
-   routes; the newer Agent backs off quality for 900 s and continues
-   telemetry/policy. Older Agents ignore the optional quality endpoints and
-   send no quality data. Desired snapshots expire after 24 hours, after which
-   local defaults apply. No migration between quality schema versions exists
-   yet; a future schema break requires explicit migration/downgrade
-   documentation.
+3. Upgrade the Agent and Collector together. The quality protocol and SQLite
+   format both require 2. Stop the Collector and preserve the old quality database
+   and sidecars before selecting a fresh `NETQMON_QUALITY_DB_PATH`. Reconfigure
+   probes after startup. There is no import of older Beta settings or samples.
+   For rollback, restore the matching binaries and their original quality database.
 
 ## Pagination
 
@@ -612,9 +607,19 @@ on client and application lists to return and paginate one row per ID after
 applying the filters. Each row combines the matching sources, with
 source-specific latency and availability shown only for a single source.
 Without `group_by=id`, the API returns one row per ID, method, address family,
-path and configuration revision.
+and path.
+
+Use a new target ID when replacing a host or port so historical samples stay with their endpoint.
+For active probes, `targets?group_by=latest` paginates distinct target IDs
+after filtering. Each row includes all in-range buckets for the source with
+the latest observation time for that ID. Ties prefer method, family and path in descending lexical order.
+The dashboard uses the selected target or the first matching row on the
+page for active summaries and trends. It pins the target ID,
+method, family and path together. With a target ID, an explicit
+empty `path=` matches the default route only. Omitting the path allows any
+route. Ungrouped target reads still expose all historical sources.
 
 The dashboard requests `group_by=path` on interface lists and paginates by
 interface name. The summary averages link rate samples and sums valid link
-drop deltas across matching sampling generations and revisions. Queue metrics
+drop deltas across matching sampling generations. Queue metrics
 stay in the paginated detail view alongside the source-specific link rows.

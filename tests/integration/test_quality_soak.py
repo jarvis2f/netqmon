@@ -50,7 +50,6 @@ class QualitySoakCodecTests(unittest.TestCase):
             "path": "wan",
             "family": "ipv4",
             "client_id": "client-1",
-            "config_revision": 4,
             "grant_id": "",
         }
         metrics = soak.SyntheticAgent._latency_metrics(12_500)
@@ -119,7 +118,7 @@ class QualitySoakCodecTests(unittest.TestCase):
         self.assertEqual(decoded["boot_id"], "boot-a")
         self.assertEqual(decoded["stream_id"], "0123456789abcdef0123456789abcdef")
         self.assertEqual(decoded["sequence"], 9)
-        self.assertEqual(decoded["quality_protocol_version"], 1)
+        self.assertEqual(decoded["quality_protocol_version"], soak.QUALITY_VERSION)
         self.assertEqual(decoded["health"], {"dropped_windows": 2, "reasons": ["pressure"]})
         self.assertEqual(len(decoded["observations"]), 5)
         first = decoded["observations"][0]
@@ -138,8 +137,6 @@ class QualitySoakCodecTests(unittest.TestCase):
         settings = soak.default_settings()
         snapshot = b"".join(
             [
-                soak._f_str(1, "epoch-1"),
-                soak._f_uint(2, 7),
                 soak._f_str(3, soak.settings_hash(settings)),
                 soak._f_msg(4, soak.encode_settings(settings)),
             ]
@@ -150,22 +147,20 @@ class QualitySoakCodecTests(unittest.TestCase):
                 soak._f_uint(2, 3),
                 soak._f_uint(3, 300000),
                 soak._f_str(4, "deep"),
-                soak._f_uint(5, 7),
             ]
         )
         body = b"".join(
             [
                 soak._f_str(1, "gateway-a"),
                 soak._f_str(2, "0123456789abcdef0123456789abcdef"),
-                soak._f_uint(3, 1),
+                soak._f_uint(3, soak.QUALITY_VERSION),
                 soak._f_msg(4, snapshot),
                 soak._f_msg(5, grant),
             ]
         )
         decoded = soak.decode_config_sync_response(body)
         self.assertEqual(decoded["gateway_id"], "gateway-a")
-        self.assertEqual(decoded["quality_protocol_version"], 1)
-        self.assertEqual(decoded["snapshot"]["revision"], 7)
+        self.assertEqual(decoded["quality_protocol_version"], soak.QUALITY_VERSION)
         self.assertEqual(decoded["snapshot"]["desired"], soak.normalize_settings(settings))
         self.assertEqual(soak.settings_hash(decoded["snapshot"]["desired"]), decoded["snapshot"]["hash"])
         self.assertEqual(decoded["grant"]["allowed_features"], ["deep"])
@@ -181,7 +176,7 @@ class QualitySoakCodecTests(unittest.TestCase):
                     soak._f_str(1, "gateway-a"),
                     soak._f_str(2, "0123456789abcdef0123456789abcdef"),
                     soak._f_uint(3, 42),
-                    soak._f_uint(4, 1),
+                    soak._f_uint(4, soak.QUALITY_VERSION),
                     soak._f_uint(5, 2),
                 ]
             )
@@ -192,7 +187,7 @@ class QualitySoakCodecTests(unittest.TestCase):
                 "gateway_id": "gateway-a",
                 "stream_id": "0123456789abcdef0123456789abcdef",
                 "sequence": 42,
-                "quality_protocol_version": 1,
+                "quality_protocol_version": soak.QUALITY_VERSION,
                 "license_filtered": 2,
             },
         )
@@ -297,7 +292,6 @@ class _FakeFinalApi:
     def config(self) -> dict:
         self.calls.append("config")
         return {
-            "revision": 3,
             "ack_status": "partial",
             "reasons": ["local_limit"],
             "desired": {},
@@ -349,7 +343,7 @@ def _create_final_quality_db(path: pathlib.Path, gateway_id: str) -> None:
                 at_ms INTEGER, id TEXT, stats BLOB
             );
             CREATE TABLE quality_config_desired (
-                gateway TEXT, epoch TEXT, revision INTEGER
+                gateway TEXT, settings BLOB
             );
             CREATE TABLE quality_config_ack (gateway TEXT, seen INTEGER);
             """
@@ -360,7 +354,7 @@ def _create_final_quality_db(path: pathlib.Path, gateway_id: str) -> None:
                 (gateway_id, dimension, f"seed-{dimension}", b"{}"),
             )
         conn.execute(
-            "INSERT INTO quality_config_desired VALUES (?, 'epoch-1', 3)",
+            "INSERT INTO quality_config_desired VALUES (?, X'01')",
             (gateway_id,),
         )
         conn.execute(

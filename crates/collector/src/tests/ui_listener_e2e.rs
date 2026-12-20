@@ -777,7 +777,6 @@ fn quality_put_request(
     uri: &str,
     cookie: &str,
     origin: Option<&str>,
-    revision_header: Option<(&str, &str)>,
     body: &Value,
 ) -> Request<Body> {
     let mut request = Request::builder()
@@ -788,9 +787,6 @@ fn quality_put_request(
         .header(header::CONTENT_TYPE, "application/json");
     if let Some(origin) = origin {
         request = request.header(header::ORIGIN, origin);
-    }
-    if let Some((name, value)) = revision_header {
-        request = request.header(name, value);
     }
     request.body(Body::from(body.to_string())).unwrap()
 }
@@ -859,13 +855,7 @@ async fn quality_api_requires_ui_session_and_rejects_cross_origin_mutations() {
     for origin in [None, Some("http://evil.test")] {
         let response = app
             .clone()
-            .oneshot(quality_put_request(
-                &config_uri,
-                &cookie,
-                origin,
-                Some((header::IF_MATCH.as_str(), "0")),
-                &settings,
-            ))
+            .oneshot(quality_put_request(&config_uri, &cookie, origin, &settings))
             .await
             .unwrap();
         assert_json(
@@ -878,7 +868,6 @@ async fn quality_api_requires_ui_session_and_rejects_cross_origin_mutations() {
     let config = get(&app, &config_uri, Some(&cookie)).await;
     assert_eq!(config.status(), StatusCode::OK);
     let config = parse_json(config).await;
-    assert_eq!(config["data"]["revision"], 0);
     assert_eq!(
         config["data"]["desired"],
         json!(quality_protocol::defaults())
@@ -886,7 +875,7 @@ async fn quality_api_requires_ui_session_and_rejects_cross_origin_mutations() {
 }
 
 #[tokio::test]
-async fn quality_config_put_forwards_if_match_and_reports_revision_conflicts() {
+async fn quality_config_put_checks_previous_settings() {
     let dist = tempdir().unwrap();
     let state = test_state();
     let gateway_id = enroll_quality_gateway(&state).await;
@@ -898,38 +887,18 @@ async fn quality_config_put_forwards_if_match_and_reports_revision_conflicts() {
     let initial = get(&app, &config_uri, Some(&cookie)).await;
     assert_eq!(initial.status(), StatusCode::OK);
     let initial = parse_json(initial).await;
-    assert_eq!(initial["data"]["revision"], 0);
     assert_eq!(
         initial["data"]["desired"],
         json!(quality_protocol::defaults())
     );
 
     let settings = active_quality_settings(1_000, 2_000);
-    let missing = app
-        .clone()
-        .oneshot(quality_put_request(
-            &config_uri,
-            &cookie,
-            Some(ORIGIN),
-            None,
-            &settings,
-        ))
-        .await
-        .unwrap();
-    assert_json(
-        missing,
-        StatusCode::PRECONDITION_REQUIRED,
-        json!({"error": "expected_revision_required", "code": "expected_revision_required"}),
-    )
-    .await;
-
     let updated = app
         .clone()
         .oneshot(quality_put_request(
             &config_uri,
             &cookie,
             Some(ORIGIN),
-            Some((header::IF_MATCH.as_str(), "0")),
             &settings,
         ))
         .await
@@ -938,48 +907,31 @@ async fn quality_config_put_forwards_if_match_and_reports_revision_conflicts() {
     assert_eq!(updated.headers()[header::CONTENT_TYPE], "application/json");
     let updated = parse_json(updated).await;
     assert_eq!(updated["schema_version"], 1);
-    assert_eq!(updated["data"]["revision"], 1);
     assert_eq!(updated["data"]["desired"], settings);
 
     let next = active_quality_settings(3_000, 4_000);
+    let mut stale_settings = next.clone();
+    stale_settings["previous"] = initial["data"]["desired"].clone();
     let stale = app
         .clone()
         .oneshot(quality_put_request(
             &config_uri,
             &cookie,
             Some(ORIGIN),
-            Some((header::IF_MATCH.as_str(), "0")),
-            &next,
+            &stale_settings,
         ))
         .await
         .unwrap();
     assert_json(
         stale,
         StatusCode::CONFLICT,
-        json!({"error": "revision_conflict", "code": "revision_conflict"}),
+        json!({"error": "settings_changed", "code": "settings_changed"}),
     )
     .await;
     let unchanged = get(&app, &config_uri, Some(&cookie)).await;
     assert_eq!(unchanged.status(), StatusCode::OK);
     let unchanged = parse_json(unchanged).await;
-    assert_eq!(unchanged["data"]["revision"], 1);
     assert_eq!(unchanged["data"]["desired"], settings);
-
-    let expected_revision = app
-        .clone()
-        .oneshot(quality_put_request(
-            &config_uri,
-            &cookie,
-            Some(ORIGIN),
-            Some(("x-expected-quality-revision", "1")),
-            &next,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(expected_revision.status(), StatusCode::OK);
-    let expected_revision = parse_json(expected_revision).await;
-    assert_eq!(expected_revision["data"]["revision"], 2);
-    assert_eq!(expected_revision["data"]["desired"], next);
 }
 
 #[tokio::test]
@@ -1043,7 +995,6 @@ async fn quality_api_enforces_pro_boundaries_and_protocol_application_ids() {
                 &config_uri,
                 &cookie,
                 Some(ORIGIN),
-                Some((header::IF_MATCH.as_str(), "0")),
                 &settings,
             ))
             .await
@@ -1058,7 +1009,6 @@ async fn quality_api_enforces_pro_boundaries_and_protocol_application_ids() {
     let config = get(&app, &config_uri, Some(&cookie)).await;
     assert_eq!(config.status(), StatusCode::OK);
     let config = parse_json(config).await;
-    assert_eq!(config["data"]["revision"], 0);
     assert_eq!(
         config["data"]["desired"],
         json!(quality_protocol::defaults())

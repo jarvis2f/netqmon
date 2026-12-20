@@ -50,7 +50,7 @@ impl Availability {
         }
     }
 
-    pub async fn run(&self, targets: &[QualityTarget], revision: u64, queue: &Queue) {
+    pub async fn run(&self, targets: &[QualityTarget], queue: &Queue) {
         loop {
             let start = now();
             let index = start / 10_000;
@@ -79,7 +79,6 @@ impl Availability {
                     observed_at_ms: (index + 1) * 10_000 - 1,
                     path,
                     family,
-                    config_revision: revision,
                     metrics: Some(QualityMetrics {
                         eligible: 1,
                         observed: known,
@@ -256,7 +255,7 @@ mod tests {
         let availability = Availability::default();
         let queue = Queue::new(1_048_576);
         let remaining = 10_000 - (now() % 10_000);
-        let run = availability.run(&targets, 9, &queue);
+        let run = availability.run(&targets, &queue);
         let driver = async {
             tokio::time::sleep(Duration::from_millis(80)).await;
             let at = now();
@@ -285,7 +284,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {path}/{family}"))
         };
         let available = find("wan", "ipv4");
-        assert_eq!(available.config_revision, 9);
         assert_eq!(available.observed_at_ms % 10_000, 9_999);
         let metrics = available.metrics.as_ref().unwrap();
         assert_eq!(metrics.eligible, 1);

@@ -115,7 +115,7 @@ Each quality stream has an independent random 128-bit `quality_stream_id`
 increasing monotonically; it does **not** use `boot_id` (the batch still
 carries `boot_id` as context) and is independent of `TelemetryBatch.gateway_id
 + boot_id + sequence` and sample numbering. Batches carry stream, sequence,
-send time, protocol version 1, observations and health; body/decoded limits
+send time, protocol version 2, observations and health; body/decoded limits
 are 128 KiB / 512 KiB and at most 512 observations. The HTTP ACK is returned
 only after the sequence admission, payload hash and accepted observations are
 committed in one `quality.sqlite3` transaction.
@@ -162,7 +162,7 @@ read-only connections (read-only flags with `NOFOLLOW`, `PRAGMA query_only=ON`,
 512 KiB cache, 250 ms busy timeout) after releasing the writer lock, bounded to
 six concurrent query slots; `status`/`config` and in-memory stores keep the
 serialized connection. Queries use short progress bounds (2-second progress
-handler, 5-second HTTP timeout). Schema version is 1
+handler, 5-second HTTP timeout). Schema version is 2
 (`migrations/quality/001.sql`); files are mode 0600 and symlink/hardlink
 targets and unrelated existing databases are rejected.
 
@@ -196,7 +196,7 @@ current-stream health batch.
 `QualityStore::backup_existing(source, destination)` plus the Collector CLI
 `netqmon-collector quality-backup SOURCE DESTINATION` perform a consistent
 online backup: the source opens read-only with `NOFOLLOW` and must have schema
-version 1; the SQLite backup API writes a temporary file in the destination
+version 2; the SQLite backup API writes a temporary file in the destination
 directory, then `PRAGMA quick_check` is verified, the file is fsynced and
 published no-clobber with mode 0600. An existing destination, missing parent,
 symlink, unrelated database or non-v1 source fails without replacing anything.
@@ -305,21 +305,14 @@ returned by queries.
 Collector records desired snapshot and ACK; local hard limits/locks/UCI,
 disk/memory guards and unsupported platform flags cap or veto desired values.
 Desired is intent; effective is the intersection in force on the Agent. Local
-changes produce a new effective report/ACK; identical revisions are
-idempotent; ACK ordering tolerates retries and stale snapshots.
+changes produce a new effective report/ACK; identical settings are idempotent.
 
 **Implemented.**
-- Collector tables `quality_config_desired`, `quality_config_ack` and
-  `quality_config_audit` (last 128 revisions) track epoch (random UUID),
-  revision, settings protobuf and SHA-256 lower-case hex digest. First sync
-  creates defaults `enabled=true`, `passive_enabled=true` at revision 0.
-  `PUT /internal/quality/config` (and `/api/quality/config`) requires
-  `If-Match` or `X-Expected-Quality-Revision`, validates settings (including
-  Pro-only settings), bumps revision only when the digest changes, and
-  rejects stale revisions with `409 revision_conflict`. An ACK is
-  current for Collector config status only while epoch/revision/hash match
-  and it is younger than 120 seconds; otherwise status shows `pending` or
-  `offline`.
+- Collector tables `quality_config_desired` and `quality_config_ack` store the
+  desired settings and last gateway response. Defaults enable quality and passive observation.
+  `PUT /internal/quality/config` and `/api/quality/config` validate settings and Pro access.
+  If supplied, `previous` must match the saved settings or the request returns
+  `409 settings_changed`. ACKs must match the settings digest and be at most 120 seconds old.
 - Agent local config (`[network_quality]`, `NETQMON_QUALITY_*`, UCI
   `quality_*`) supports explicit fields, `locked_fields` and
   `remote_config_enabled` (false -> `local_disabled`), limits
@@ -336,8 +329,7 @@ idempotent; ACK ordering tolerates retries and stale snapshots.
   effective flags remain locally disabled or limited. The Collector accepts a
   current `local_disabled` ACK as effective config alongside
   `applied`/`partial`.
-- Agent config sync keeps the highest snapshot revision/epoch for 24 hours to
-  reject rollback; validates digest and epoch consistency; sends status
+- Agent config sync validates the settings digest, caches desired settings for 24 hours and reports
   `applied`, `partial` (reasons `local_limit`, `passive_unavailable`),
   `rejected`, `local_disabled` or `pending`.
   Config sync uses a jittered exponential delay starting from a 30 s base and
@@ -361,8 +353,8 @@ idempotent; ACK ordering tolerates retries and stale snapshots.
 ### Presets require explicit confirmation
 
 **Design and status.** Presets are suggestions, not consent. Selecting a
-preset creates a desired revision only; it is not active until the Agent ACKs
-that revision with confirmation recorded for active and Pro features. The
+preset updates desired settings; it is not active until the Agent ACKs
+those settings with confirmation recorded for active and Pro features. The
 Collector never displays a sent preset as enabled before the gateway ACK;
 basic passive remains the only default-on behavior.
 
@@ -692,13 +684,13 @@ policy enforcement.
   `QualityHealth` per gateway/stream (including optional `sampling_level`);
   status exposes it only for the current ACK stream and adds reason
   `queue_drop` when `dropped_windows > 0`.
-- `quality_bucket(gateway_id, dimension, width_ms, at_ms, id, method, family,
-  path, config_revision, stats, latest_observed_at, ingested_at)` — additive
+- `quality_bucket(gateway_id, dimension, deep, width_ms, at_ms, id, method, family,
+  path, stats, latest_observed_at, ingested_at)` — additive
   rollup buckets for target/interface/gateway/client/application dimensions
   (including detail-level rollups); `quality_windows_10s` and `quality_targets`
   views.
-- `quality_config_desired`, `quality_config_ack`, `quality_config_audit` —
-  desired/effective/ACK and pruned configuration audit.
+- `quality_config_desired`, `quality_config_ack` —
+  desired/effective/ACK.
 
 Config sync wire (`QualityConfigSyncRequest` / `QualityConfigSyncResponse`):
 
@@ -709,10 +701,10 @@ Content-Type: application/x-protobuf
 Content-Encoding: optional
 
 Request: gateway_id, stream_id, quality_protocol_version,
-         capabilities[], ack {config_epoch, revision, hash, status, reasons[],
+         capabilities[], ack {hash, status, reasons[],
          effective QualitySettings}, locked_fields[]
 Response: gateway_id, stream_id, quality_protocol_version,
-          snapshot {config_epoch, revision, hash, desired QualitySettings}
+          snapshot {hash, desired QualitySettings}
 ```
 
 `QualitySettings`: `enabled`, `passive_enabled`, `active_enabled`,
@@ -738,7 +730,7 @@ Pro depth settings are available only with an active Pro license.
   continues from durable admission and retention bookkeeping; SQLite WAL
   recovery is used as provided. Online backup is available through
   `QualityStore::backup_existing` and `netqmon-collector quality-backup
-  SOURCE DESTINATION` (read-only `NOFOLLOW` schema-1 source, SQLite backup API
+  SOURCE DESTINATION` (read-only `NOFOLLOW` schema-2 source, SQLite backup API
   to a temp file, `PRAGMA quick_check`, fsync, no-clobber mode-0600 publish);
   there is no HTTP backup endpoint. Online backup plus the offline (Collector
   stopped) backup/restore procedure are documented in the operations guide,

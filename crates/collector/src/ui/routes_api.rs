@@ -171,10 +171,9 @@ async fn dispatch(
             headers.insert(header::ACCEPT_LANGUAGE, value.clone());
         }
     } else {
-        if protected {
+        if policy {
             for name in [
                 header::IF_MATCH,
-                header::HeaderName::from_static("x-expected-quality-revision"),
                 header::HeaderName::from_static("x-expected-policy-version"),
             ] {
                 if let Some(value) = incoming.headers.get(&name) {

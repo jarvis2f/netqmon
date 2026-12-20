@@ -37,10 +37,6 @@ function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
-function headerValue(value) {
-  return Array.isArray(value) ? value[0] : value;
-}
-
 function byteLength(value) {
   return Buffer.byteLength(value, "utf8");
 }
@@ -171,8 +167,6 @@ function defaultDesired(pro = false) {
 export function createQualityState({ pro = false } = {}) {
   const desired = defaultDesired(pro);
   return {
-    config_epoch: "00000000-0000-4000-8000-000000000001",
-    revision: pro ? 1 : 0,
     desired,
     effective: clone(desired),
   };
@@ -180,23 +174,6 @@ export function createQualityState({ pro = false } = {}) {
 
 function isPro(state) {
   return state.license?.edition === "pro" && state.license?.activated === true;
-}
-
-function parseRevisionHeader(value) {
-  const raw = headerValue(value);
-  if (typeof raw !== "string") return null;
-  const normalized = raw.replace(/^"+|"+$/g, "");
-  return /^\d+$/.test(normalized) ? normalized : null;
-}
-
-function expectedRevision(request) {
-  const ifMatch = headerValue(request.headers["if-match"]);
-  const selected =
-    ifMatch !== undefined
-      ? ifMatch
-      : headerValue(request.headers["x-expected-quality-revision"]);
-  if (selected === undefined) return null;
-  return parseRevisionHeader(selected);
 }
 
 const BOOLEAN_FIELDS = [
@@ -420,7 +397,6 @@ function targetItems() {
       method: "icmp",
       family: "ipv4",
       path: "wan",
-      config_revision: "0",
       ...overviewMetrics(2),
     },
     {
@@ -429,7 +405,6 @@ function targetItems() {
       method: "https",
       family: "ipv4",
       path: "wan",
-      config_revision: "0",
       ...overviewMetrics(4),
     },
   ];
@@ -443,7 +418,6 @@ function clientItems() {
       method: "passive",
       family: "ipv4",
       path: "",
-      config_revision: "0",
       ...overviewMetrics(3),
     },
     {
@@ -452,7 +426,6 @@ function clientItems() {
       method: "passive",
       family: "ipv4",
       path: "",
-      config_revision: "0",
       ...overviewMetrics(5),
     },
   ];
@@ -466,7 +439,6 @@ function applicationItems() {
       method: "passive",
       family: "ipv4",
       path: "/",
-      config_revision: "0",
       ...overviewMetrics(1),
     },
     {
@@ -475,7 +447,6 @@ function applicationItems() {
       method: "passive",
       family: "ipv4",
       path: "/",
-      config_revision: "0",
       ...overviewMetrics(2),
     },
     {
@@ -484,7 +455,6 @@ function applicationItems() {
       method: "passive",
       family: "ipv4",
       path: "/",
-      config_revision: "0",
       ...overviewMetrics(4),
     },
     {
@@ -493,7 +463,6 @@ function applicationItems() {
       method: "passive",
       family: "ipv4",
       path: "/",
-      config_revision: "0",
       ...overviewMetrics(6),
     },
   ];
@@ -507,7 +476,6 @@ function interfaceItems() {
       method: "passive",
       family: "ipv4",
       path: "br-lan",
-      config_revision: "0",
       ...interfaceMetrics(2),
     },
     {
@@ -516,7 +484,6 @@ function interfaceItems() {
       method: "passive",
       family: "ipv4",
       path: "wan",
-      config_revision: "0",
       ...interfaceMetrics(4),
     },
   ];
@@ -573,26 +540,11 @@ function eventItems(now) {
 function configPayload(state, scenario) {
   const offline = scenario === "offline";
   return {
-    revision: state.quality.revision,
-    config_epoch: state.quality.config_epoch,
     desired: clone(state.quality.desired),
     effective: clone(state.quality.effective),
     ack_status: offline ? "offline" : "applied",
     reasons: offline ? ["gateway_offline"] : [],
   };
-}
-
-function checkPrecondition(request, response, state) {
-  const revision = expectedRevision(request);
-  if (revision === null) {
-    failure(response, 412, "expected_revision_required");
-    return true;
-  }
-  if (revision !== String(state.quality.revision)) {
-    failure(response, 409, "revision_conflict");
-    return true;
-  }
-  return false;
 }
 
 function proRequired(response) {
@@ -614,7 +566,6 @@ const ALLOWED_QUERY_KEYS = new Set([
   "to_ms",
   "method",
   "target_id",
-  "config_revision",
   "interface_id",
   "cursor",
   "direction",
@@ -647,7 +598,12 @@ function validQualityQuery(params, now, resource) {
   if (
     params.has("group_by") &&
     params.get("group_by") !==
-      { clients: "id", applications: "id", interfaces: "path" }[resource]
+      {
+        clients: "id",
+        applications: "id",
+        interfaces: "path",
+        targets: "latest",
+      }[resource]
   ) {
     return false;
   }
@@ -712,9 +668,6 @@ export function handleQualityInternal({
   }
 
   if (path === "quality/config" && request.method === "PUT") {
-    if (checkPrecondition(request, response, state)) {
-      return true;
-    }
     textBody(request)
       .then((raw) => {
         let parsed;
@@ -723,6 +676,16 @@ export function handleQualityInternal({
         } catch {
           failure(response, 400, "invalid_quality_request");
           return;
+        }
+        if (parsed && Object.hasOwn(parsed, "previous")) {
+          if (
+            JSON.stringify(parsed.previous) !==
+            JSON.stringify(state.quality.desired)
+          ) {
+            failure(response, 409, "settings_changed");
+            return;
+          }
+          delete parsed.previous;
         }
         const desired = normalizeDesired(parsed);
         if (!desired) {
@@ -744,7 +707,6 @@ export function handleQualityInternal({
           return;
         }
         if (JSON.stringify(desired) !== JSON.stringify(state.quality.desired)) {
-          state.quality.revision += 1;
           state.quality.desired = desired;
           state.quality.effective = clone(desired);
         }

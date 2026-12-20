@@ -2,7 +2,7 @@ use crate::{ContentEncoding, DecodeError, EncodeError, EncodedTelemetryBatch, co
 use prost::Message;
 use sha2::{Digest, Sha256};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const CONFIG_LIMIT: usize = 32768;
 pub const WIRE_LIMIT: usize = 128 * 1024;
 pub const DECODED_LIMIT: usize = 512 * 1024;

@@ -9,11 +9,17 @@ import {
   ChevronRight,
 } from "lucide-react";
 import { useTranslations } from "use-intl";
+import {
+  Tooltip,
+  TooltipTrigger,
+  TooltipContent,
+} from "@/components/ui/tooltip";
 import { cn, hasSelectedText } from "@/lib/utils";
 
 export interface ColumnDef<T> {
   id: string;
   header: string | React.ReactNode;
+  tooltip?: string;
   accessorKey?: keyof T;
   cell?: (row: T, index: number) => React.ReactNode;
   align?: "left" | "right" | "center";
@@ -137,6 +143,40 @@ export function DataTable<T>({
                       ? "text-center justify-center"
                       : "text-left justify-start";
 
+                const label = (
+                  <span
+                    className={
+                      col.tooltip
+                        ? "underline decoration-dotted decoration-foreground-muted/50 underline-offset-4"
+                        : undefined
+                    }
+                  >
+                    {col.header}
+                  </span>
+                );
+                const header = col.sortable ? (
+                  <button
+                    type="button"
+                    onClick={() => handleHeaderClick(col)}
+                    className={cn(
+                      "group flex h-9 w-full items-center gap-1.5 px-3.5 outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring cursor-pointer",
+                      alignClass,
+                    )}
+                  >
+                    {label}
+                    {getSortIcon(col)}
+                  </button>
+                ) : (
+                  <div
+                    tabIndex={col.tooltip ? 0 : undefined}
+                    className={cn(
+                      "flex h-9 items-center gap-1.5 px-3.5",
+                      alignClass,
+                    )}
+                  >
+                    {label}
+                  </div>
+                );
                 return (
                   <th
                     key={col.id}
@@ -155,27 +195,15 @@ export function DataTable<T>({
                           : undefined
                     }
                   >
-                    {col.sortable ? (
-                      <button
-                        type="button"
-                        onClick={() => handleHeaderClick(col)}
-                        className={cn(
-                          "group flex h-9 w-full items-center gap-1.5 px-3.5 outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring cursor-pointer",
-                          alignClass,
-                        )}
-                      >
-                        <span>{col.header}</span>
-                        {getSortIcon(col)}
-                      </button>
+                    {col.tooltip ? (
+                      <Tooltip>
+                        <TooltipTrigger>{header}</TooltipTrigger>
+                        <TooltipContent className="max-w-64 text-xs leading-relaxed font-normal normal-case tracking-normal">
+                          {col.tooltip}
+                        </TooltipContent>
+                      </Tooltip>
                     ) : (
-                      <div
-                        className={cn(
-                          "flex h-9 items-center gap-1.5 px-3.5",
-                          alignClass,
-                        )}
-                      >
-                        <span>{col.header}</span>
-                      </div>
+                      header
                     )}
                   </th>
                 );
@@ -287,29 +315,41 @@ export function DataTable<T>({
               t("showingCount", { count: data.length })}
           </div>
 
-          <div className="flex items-center gap-2">
-            <button
-              onClick={pagination.onPreviousPage}
-              disabled={!pagination.hasPrevious}
-              className="flex h-7 items-center gap-1 rounded border border-border bg-surface px-2 text-xs font-medium text-foreground hover:bg-surface-hover disabled:opacity-40 disabled:pointer-events-none transition-colors cursor-pointer"
-              aria-label={t("previous")}
-            >
-              <ChevronLeft className="size-3.5" />
-              <span>{t("previous")}</span>
-            </button>
-
-            <button
-              onClick={pagination.onNextPage}
-              disabled={!pagination.hasNext}
-              className="flex h-7 items-center gap-1 rounded border border-border bg-surface px-2 text-xs font-medium text-foreground hover:bg-surface-hover disabled:opacity-40 disabled:pointer-events-none transition-colors cursor-pointer"
-              aria-label={t("next")}
-            >
-              <span>{t("next")}</span>
-              <ChevronRight className="size-3.5" />
-            </button>
-          </div>
+          <PaginationButtons {...pagination} />
         </div>
       )}
+    </div>
+  );
+}
+
+export function PaginationButtons(
+  pagination: Pick<
+    NonNullable<DataTableProps<unknown>["pagination"]>,
+    "hasPrevious" | "hasNext" | "onPreviousPage" | "onNextPage"
+  >,
+) {
+  const t = useTranslations("common.pagination");
+  return (
+    <div className="flex items-center gap-2">
+      <button
+        onClick={pagination.onPreviousPage}
+        disabled={!pagination.hasPrevious}
+        className="flex h-7 items-center gap-1 rounded border border-border bg-surface px-2 text-xs font-medium text-foreground hover:bg-surface-hover disabled:opacity-40 disabled:pointer-events-none transition-colors cursor-pointer"
+        aria-label={t("previous")}
+      >
+        <ChevronLeft className="size-3.5" />
+        <span>{t("previous")}</span>
+      </button>
+
+      <button
+        onClick={pagination.onNextPage}
+        disabled={!pagination.hasNext}
+        className="flex h-7 items-center gap-1 rounded border border-border bg-surface px-2 text-xs font-medium text-foreground hover:bg-surface-hover disabled:opacity-40 disabled:pointer-events-none transition-colors cursor-pointer"
+        aria-label={t("next")}
+      >
+        <span>{t("next")}</span>
+        <ChevronRight className="size-3.5" />
+      </button>
     </div>
   );
 }

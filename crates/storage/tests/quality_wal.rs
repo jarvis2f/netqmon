@@ -94,7 +94,7 @@ fn batch(sequence: u64, observations: Vec<QualityObservation>) -> QualityBatch {
         gateway_id: GATEWAY.to_owned(),
         stream_id: STREAM.to_owned(),
         sequence,
-        quality_protocol_version: 1,
+        quality_protocol_version: netqmon_protocol::quality::VERSION,
         observations,
         ..Default::default()
     }
@@ -119,7 +119,6 @@ fn active_obs(target_id: &str, at_ms: u64, attempts: u64) -> QualityObservation 
         observed_at_ms: at_ms,
         path: "wan".to_owned(),
         family: "ipv4".to_owned(),
-        config_revision: 1,
         metrics: Some(attempt_metrics(attempts)),
         detail: Some(Detail::Active(ActiveProbeWindow {
             target_id: target_id.to_owned(),
@@ -219,7 +218,10 @@ fn pinned_reader_pressure_health_replay_maintenance_and_recovery() {
                 assert_eq!(ack.gateway_id, GATEWAY);
                 assert_eq!(ack.stream_id, STREAM);
                 assert_eq!(ack.sequence, sequence);
-                assert_eq!(ack.quality_protocol_version, 1);
+                assert_eq!(
+                    ack.quality_protocol_version,
+                    netqmon_protocol::quality::VERSION
+                );
                 assert_eq!(ack.license_filtered, 0);
                 let sizes =
                     assert_within_cap(&store, &path, &format!("after committed batch {sequence}"));
@@ -288,7 +290,7 @@ fn pinned_reader_pressure_health_replay_maintenance_and_recovery() {
             "SELECT json_extract(stats,'$.attempts') FROM quality_bucket
              WHERE gateway_id=? AND dimension='target' AND deep=0 AND width_ms=10000
              AND at_ms=? AND id=? AND method='icmp' AND family='ipv4'
-             AND path='wan' AND config_revision='1'",
+             AND path='wan'",
             params![GATEWAY, BASE, targets[0]],
             |row| row.get(0),
         )
@@ -323,7 +325,7 @@ fn pinned_reader_pressure_health_replay_maintenance_and_recovery() {
         gateway_id: GATEWAY.to_owned(),
         stream_id: STREAM.to_owned(),
         sequence: health_sequence,
-        quality_protocol_version: 1,
+        quality_protocol_version: netqmon_protocol::quality::VERSION,
         observations: Vec::new(),
         health: Some(QualityHealth {
             dropped_windows: 7,
@@ -346,7 +348,10 @@ fn pinned_reader_pressure_health_replay_maintenance_and_recovery() {
     assert_eq!(health_ack.gateway_id, GATEWAY);
     assert_eq!(health_ack.stream_id, STREAM);
     assert_eq!(health_ack.sequence, health_sequence);
-    assert_eq!(health_ack.quality_protocol_version, 1);
+    assert_eq!(
+        health_ack.quality_protocol_version,
+        netqmon_protocol::quality::VERSION
+    );
     assert_eq!(health_ack.license_filtered, 0);
     assert_within_cap(&store, &path, "after health-only commit");
     let health_receipt: (Vec<u8>, i64) = store

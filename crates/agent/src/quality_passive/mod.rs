@@ -125,10 +125,10 @@ pub fn set_mode(basic: bool, deep: bool, retransmission: bool) {
     apply_mode(basic, deep, retransmission, false);
 }
 
-pub(crate) fn apply_mode(basic: bool, deep: bool, retransmission: bool, new_revision: bool) {
+pub(crate) fn apply_mode(basic: bool, deep: bool, retransmission: bool, settings_changed: bool) {
     let mode = (basic, basic && deep, basic && deep && retransmission);
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if new_revision || state.mode != mode {
+    if settings_changed || state.mode != mode {
         *state = State {
             mode,
             generation: state.generation.wrapping_add(1).max(1),

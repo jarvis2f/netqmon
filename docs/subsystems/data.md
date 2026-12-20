@@ -37,7 +37,7 @@ to the traffic/control-plane stores:
 - **Storage:** `crates/storage/src/quality` owns `quality.sqlite3` (default
   sibling of the control-plane DB, overridable by `NETQMON_QUALITY_DB_PATH`),
   used for both local and ClickHouse backends. It uses WAL,
-  `auto_vacuum=INCREMENTAL`, schema version 1, bounded additive buckets,
+  `auto_vacuum=INCREMENTAL`, schema version 2, bounded additive buckets,
   configuration state and maintenance metadata. All writes and
   `status`/`config` reads go through the quality service mutex; other read
   queries use independent read-only connections (up to six concurrent query
@@ -48,7 +48,7 @@ to the traffic/control-plane stores:
   below 252 MiB, config sync/PUT also require the reserve, and a pinned reader
   blocking `RESTART` skips that maintenance pass. Online backup is the
   `netqmon-collector quality-backup SOURCE DESTINATION` CLI (read-only
-  schema-1 source, temp file, `PRAGMA quick_check`, no-clobber publish, no
+  schema-2 source, temp file, `PRAGMA quick_check`, no-clobber publish, no
   HTTP endpoint); online and offline backup/restore procedures are in the
   operations guide.
 - **Deep analysis:** Pro deep analysis runs on the local Collector; the Agent
@@ -107,8 +107,8 @@ to the traffic/control-plane stores:
   commits allowed facts with the stream receipt before ACK, returns idempotent
   ACK for same-digest retries and conflicts for different-digest sequences,
   and never shares traffic dedup, policy sync or the control-plane database.
-  Config desired revisions are not effective state until an Agent ACK matches
-  epoch/revision/hash; local locks and consent confirmation win. Series
+  Config desired settings are not effective state until an Agent ACK matches
+  the settings digest; local locks and consent confirmation win. Series
   queries cap output at 720 points by striding aligned buckets. Quality
   pressure returns `503 storage_pressure` without affecting traffic/policy;
   missing metrics are `null`.

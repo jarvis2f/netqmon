@@ -66,7 +66,6 @@ fn sample_batch() -> QualityBatch {
             family: "ipv4".to_owned(),
             client_id: "client-1".to_owned(),
             quality_flow_id: "quality-flow-1".to_owned(),
-            config_revision: 3,
             grant_id: "grant-1".to_owned(),
             metrics: Some(QualityMetrics {
                 attempts: 4,
@@ -115,7 +114,7 @@ fn gateway_only_batch(gateway_id_len: usize) -> QualityBatch {
 
 #[test]
 fn constants_match_contract() {
-    assert_eq!(VERSION, 1);
+    assert_eq!(VERSION, 2);
     assert_eq!(CONFIG_LIMIT, 32 * 1024);
     assert_eq!(WIRE_LIMIT, 128 * 1024);
     assert_eq!(DECODED_LIMIT, 512 * 1024);

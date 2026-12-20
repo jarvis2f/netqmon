@@ -201,16 +201,16 @@ def quality_db_snapshot(quality_db: Path) -> dict:
         if "quality_bucket" in existing:
             for row in conn.execute(
                 "SELECT gateway_id, dimension, deep, width_ms, at_ms, id, method, "
-                "family, path, config_revision, stats, latest_observed_at, ingested_at "
+                "family, path, stats, latest_observed_at, ingested_at "
                 "FROM quality_bucket ORDER BY gateway_id, dimension, deep, width_ms, "
-                "at_ms, id, method, family, path, config_revision"
+                "at_ms, id, method, family, path"
             ).fetchall():
                 values = list(row)
                 bucket_rows.append(values)
                 dimension = str(row[1])
                 bucket_dimensions[dimension] = bucket_dimensions.get(dimension, 0) + 1
                 try:
-                    stats = json.loads(row[10])
+                    stats = json.loads(row[9])
                 except (json.JSONDecodeError, TypeError):
                     stats = {}
                 if isinstance(stats, dict):
@@ -229,15 +229,13 @@ def quality_db_snapshot(quality_db: Path) -> dict:
         desired = []
         if "quality_config_desired" in existing:
             for row in conn.execute(
-                "SELECT gateway, epoch, revision, settings FROM quality_config_desired "
+                "SELECT gateway, settings FROM quality_config_desired "
                 "ORDER BY gateway"
             ).fetchall():
-                raw_settings = bytes(row[3])
+                raw_settings = bytes(row[1])
                 desired.append(
                     {
                         "gateway": row[0],
-                        "epoch": row[1],
-                        "revision": int(row[2]),
                         "settings_hex": raw_settings.hex(),
                         "settings": soak.decode_settings(raw_settings),
                     }
@@ -253,20 +251,6 @@ def quality_db_snapshot(quality_db: Path) -> dict:
                         "stream": row[1],
                         "ack_hex": bytes(row[2]).hex(),
                         "seen": int(row[3]),
-                    }
-                )
-        audit = []
-        if "quality_config_audit" in existing:
-            for row in conn.execute(
-                "SELECT gateway, revision, changed, hash FROM quality_config_audit "
-                "ORDER BY gateway, revision"
-            ).fetchall():
-                audit.append(
-                    {
-                        "gateway": row[0],
-                        "revision": int(row[1]),
-                        "changed": int(row[2]),
-                        "hash": row[3],
                     }
                 )
         health = []
@@ -301,7 +285,6 @@ def quality_db_snapshot(quality_db: Path) -> dict:
             "buckets": buckets,
             "desired": desired,
             "ack": ack,
-            "audit": audit,
             "health": health,
             "grant_generation": grants,
         }
@@ -321,7 +304,6 @@ def build_config_update(defaults: dict) -> dict:
 
 def build_quality_observations(
     tick: int,
-    config_revision: int,
     *,
     interface_rx: int = 1_000_000,
     interface_tx: int = 200_000,
@@ -334,7 +316,6 @@ def build_quality_observations(
         "family": "ipv4",
         "client_id": "upgrade-client-0000",
         "quality_flow_id": "",
-        "config_revision": config_revision,
         "grant_id": "",
     }
     tcp_latency = 900 + ((tick * 7919) % 9000)
@@ -441,8 +422,6 @@ class UpgradeGateway:
 
     def ack_pending(self) -> dict:
         return {
-            "config_epoch": "",
-            "revision": 0,
             "hash": "",
             "status": "pending",
             "reasons": [],
@@ -452,8 +431,6 @@ class UpgradeGateway:
         if self.snapshot is None:
             raise RuntimeError("cannot build an applied ACK before receiving a snapshot")
         return {
-            "config_epoch": self.snapshot["config_epoch"],
-            "revision": self.snapshot["revision"],
             "hash": self.snapshot["hash"],
             "status": "applied",
             "reasons": [],
@@ -488,19 +465,14 @@ class UpgradeGateway:
         if (
             response["gateway_id"] != self.gateway_id
             or response["stream_id"] != self.stream_id
-            or response["quality_protocol_version"] != VERSION
+            or response["quality_protocol_version"] != soak.QUALITY_VERSION
         ):
             raise RuntimeError(f"quality config sync identity mismatch: {response!r}")
         snapshot = response["snapshot"]
         if snapshot is None or snapshot["desired"] is None:
             raise RuntimeError("quality config sync response missing snapshot desired")
-        if not snapshot["config_epoch"]:
-            raise RuntimeError("quality config sync response missing config epoch")
         if soak.settings_hash(snapshot["desired"]) != snapshot["hash"]:
             raise RuntimeError("quality config sync snapshot hash mismatch")
-        if self.snapshot is not None and self.snapshot["config_epoch"] == snapshot["config_epoch"]:
-            if snapshot["revision"] < self.snapshot["revision"]:
-                raise RuntimeError("quality config snapshot revision moved backwards")
         self.snapshot = snapshot
         self.grant = response["grant"]
         return response
@@ -585,9 +557,7 @@ class UpgradeRunner:
         self.gateway_id: str | None = None
         self.gateway_token: str | None = None
         self.gateway: UpgradeGateway | None = None
-        self.config_epoch: str | None = None
         self.config_hash: str | None = None
-        self.config_revision = 1
         self.expected_config: dict | None = None
         self.batches: list[dict] = []
         self.pre_rollback_snapshot: dict | None = None
@@ -756,7 +726,7 @@ class UpgradeRunner:
             and self.gateway is not None
             and ack["stream_id"] == self.gateway.stream_id
             and ack["sequence"] == expected_sequence
-            and ack["quality_protocol_version"] == VERSION
+            and ack["quality_protocol_version"] == soak.QUALITY_VERSION
             and ack["license_filtered"] == 0
         )
         return result.get("status") == 200 and headers_ok and ack_ok
@@ -784,7 +754,6 @@ class UpgradeRunner:
         assert self.gateway is not None and self.expected_config is not None
         observations = build_quality_observations(
             tick,
-            self.config_revision,
             interface_rx=1_000_000,
             interface_tx=200_000,
         )
@@ -873,8 +842,6 @@ class UpgradeRunner:
             probe_stream,
             UPGRADE_CAPABILITIES,
             {
-                "config_epoch": "",
-                "revision": 0,
                 "hash": "",
                 "status": "pending",
             },
@@ -886,7 +853,7 @@ class UpgradeRunner:
             probe_stream,
             1,
             soak.unix_ms(),
-            build_quality_observations(0, 0),
+            build_quality_observations(0),
             health={"dropped_windows": 0, "reasons": []},
         )
         gateway_headers = {
@@ -995,15 +962,6 @@ class UpgradeRunner:
             and initial_desired.get("congestion_enabled") is False,
             f"default quality config mismatch: {initial_config!r}",
         )
-        self.verify(
-            "initial_config_revision_zero",
-            int(initial_config.get("revision", -1)) == 0,
-            f"initial config revision is not 0: {initial_config!r}",
-        )
-        config_epoch = initial_config.get("config_epoch")
-        if not isinstance(config_epoch, str) or not config_epoch:
-            raise RuntimeError(f"candidate config response missing config_epoch: {initial_config!r}")
-
         pro_put_desired = soak.normalize_settings({**default_expected, "deep_enabled": True})
         pro_put_status, _, pro_put_data, _ = self.api.request(
             "PUT",
@@ -1011,8 +969,6 @@ class UpgradeRunner:
             body=json.dumps(pro_put_desired).encode(),
             headers={
                 "Content-Type": "application/json",
-                "If-Match": "0",
-                "X-Expected-Quality-Revision": "0",
             },
             timeout=self.args.http_timeout,
         )
@@ -1024,8 +980,7 @@ class UpgradeRunner:
         after_reject = self.api.config()
         self.verify(
             "config_unchanged_after_pro_reject",
-            int(after_reject.get("revision", -1)) == 0
-            and soak.normalize_settings(after_reject.get("desired")) == default_expected
+            soak.normalize_settings(after_reject.get("desired")) == default_expected
             and soak.normalize_settings(after_reject.get("desired")).get("active_enabled") is False,
             f"config changed after rejected Pro PUT: {after_reject!r}",
         )
@@ -1041,8 +996,6 @@ class UpgradeRunner:
         self.verify(
             "default_config_sync_active_off",
             first_snapshot is not None
-            and first_snapshot["revision"] == 0
-            and first_snapshot["config_epoch"] == config_epoch
             and soak.normalize_settings(first_snapshot["desired"]) == default_expected
             and first_snapshot["desired"].get("active_enabled") is False,
             f"initial config sync snapshot mismatch: {first_sync!r}",
@@ -1058,8 +1011,6 @@ class UpgradeRunner:
         self.verify(
             "initial_config_ack_applied",
             second_sync["snapshot"] is not None
-            and second_sync["snapshot"]["config_epoch"] == config_epoch
-            and second_sync["snapshot"]["revision"] == 0
             and soak.normalize_settings(second_sync["snapshot"]["desired"]) == default_expected
             and second_sync["grant"] is None,
             f"initial ACK sync mismatch: {second_sync!r}",
@@ -1068,8 +1019,6 @@ class UpgradeRunner:
         self.verify(
             "initial_config_effective_default",
             config_applied.get("ack_status") == "applied"
-            and int(config_applied.get("revision", -1)) == 0
-            and config_applied.get("config_epoch") == config_epoch
             and soak.normalize_settings(config_applied.get("desired")) == default_expected
             and soak.normalize_settings(config_applied.get("effective")) == default_expected,
             f"initial config was not applied: {config_applied!r}",
@@ -1084,13 +1033,12 @@ class UpgradeRunner:
 
         updated_config = build_config_update(default_expected)
         self.expected_config = updated_config
-        put_result = self.api.put_config(updated_config, 0)
+        put_result = self.api.put_config(updated_config)
         self.verify(
-            "config_update_revision_advances",
-            int(put_result.get("revision", -1)) == 1
-            and soak.normalize_settings(put_result.get("desired")) == updated_config
+            "config_update_persists_settings",
+            soak.normalize_settings(put_result.get("desired")) == updated_config
             and soak.normalize_settings(put_result.get("desired")).get("active_enabled") is False,
-            f"quality config PUT did not advance to revision 1: {put_result!r}",
+            f"quality config PUT did not persist settings: {put_result!r}",
         )
         updated_sync = self.gateway.config_sync(
             self.gateway.ack_applied(), timeout=self.args.http_timeout
@@ -1099,8 +1047,6 @@ class UpgradeRunner:
         self.verify(
             "updated_config_sync_received",
             updated_snapshot is not None
-            and updated_snapshot["revision"] == 1
-            and updated_snapshot["config_epoch"] == config_epoch
             and updated_snapshot["hash"] == soak.settings_hash(updated_config)
             and soak.normalize_settings(updated_snapshot["desired"]) == updated_config
             and updated_snapshot["desired"].get("active_enabled") is False
@@ -1113,25 +1059,19 @@ class UpgradeRunner:
         self.verify(
             "updated_config_ack_ok",
             ack_sync["snapshot"] is not None
-            and ack_sync["snapshot"]["revision"] == 1
-            and ack_sync["snapshot"]["config_epoch"] == config_epoch
             and ack_sync["snapshot"]["hash"] == soak.settings_hash(updated_config)
             and ack_sync["grant"] is None,
             f"updated config ACK sync mismatch: {ack_sync!r}",
         )
-        config_rev1 = self.api.config()
+        applied_config = self.api.config()
         self.verify(
             "updated_config_applied",
-            config_rev1.get("ack_status") == "applied"
-            and int(config_rev1.get("revision", -1)) == 1
-            and config_rev1.get("config_epoch") == config_epoch
-            and soak.normalize_settings(config_rev1.get("desired")) == updated_config
-            and soak.normalize_settings(config_rev1.get("effective")) == updated_config,
-            f"updated config was not applied: {config_rev1!r}",
+            applied_config.get("ack_status") == "applied"
+            and soak.normalize_settings(applied_config.get("desired")) == updated_config
+            and soak.normalize_settings(applied_config.get("effective")) == updated_config,
+            f"updated config was not applied: {applied_config!r}",
         )
-        self.config_epoch = config_epoch
         self.config_hash = soak.settings_hash(updated_config)
-        self.config_revision = 1
 
         self.batches = [
             self.send_gateway_batch(1),
@@ -1149,7 +1089,7 @@ class UpgradeRunner:
         self.verify(
             "quality_sqlite_integrity",
             snapshot["quick_check"] == "ok"
-            and snapshot["schema_versions"] == [1]
+            and snapshot["schema_versions"] == [2]
             and snapshot["journal_mode"] == "wal"
             and snapshot["auto_vacuum"] == 2
             and snapshot["page_size"] == 4096,
@@ -1166,8 +1106,6 @@ class UpgradeRunner:
             "quality_config_persisted",
             len(desired_rows) == 1
             and desired_rows[0]["gateway"] == self.gateway_id
-            and desired_rows[0]["epoch"] == self.config_epoch
-            and desired_rows[0]["revision"] == 1
             and desired_rows[0]["settings"] == updated_config
             and desired_rows[0]["settings"].get("active_enabled") is False
             and len(ack_rows) == 1
@@ -1328,9 +1266,7 @@ class UpgradeRunner:
         effective_before = soak.normalize_settings(config_before.get("effective"))
         self.verify(
             "quality_config_restored",
-            int(config_before.get("revision", -1)) == 1
-            and config_before.get("config_epoch") == self.config_epoch
-            and config_before.get("ack_status") in ("applied", "offline")
+            config_before.get("ack_status") in ("applied", "offline")
             and desired_before == self.expected_config
             and effective_before == self.expected_config
             and desired_before.get("active_enabled") is False,
@@ -1344,8 +1280,6 @@ class UpgradeRunner:
         self.verify(
             "quality_config_sync_restored",
             snapshot is not None
-            and snapshot["revision"] == 1
-            and snapshot["config_epoch"] == self.config_epoch
             and snapshot["hash"] == self.config_hash
             and snapshot["hash"] == soak.settings_hash(self.expected_config)
             and soak.normalize_settings(snapshot["desired"]) == self.expected_config
@@ -1357,8 +1291,6 @@ class UpgradeRunner:
         self.verify(
             "quality_config_applied_after_reupgrade",
             config_after.get("ack_status") == "applied"
-            and int(config_after.get("revision", -1)) == 1
-            and config_after.get("config_epoch") == self.config_epoch
             and soak.normalize_settings(config_after.get("desired")) == self.expected_config
             and soak.normalize_settings(config_after.get("effective")) == self.expected_config,
             f"config not applied after re-upgrade sync: {config_after!r}",
@@ -1479,7 +1411,7 @@ class UpgradeRunner:
         self.verify(
             "final_quality_sqlite_integrity",
             final_snapshot["quick_check"] == "ok"
-            and final_snapshot["schema_versions"] == [1]
+            and final_snapshot["schema_versions"] == [2]
             and final_snapshot["journal_mode"] == "wal"
             and final_snapshot["auto_vacuum"] == 2
             and final_snapshot["page_size"] == 4096,
@@ -1496,7 +1428,6 @@ class UpgradeRunner:
             and final_streams[0]["highwater"] == 3
             and len(final_snapshot["receipts"]) == 3
             and len(final_snapshot["desired"]) == 1
-            and final_snapshot["desired"][0]["revision"] == 1
             and final_snapshot["desired"][0]["settings"] == self.expected_config
             and final_snapshot["desired"][0]["settings"].get("active_enabled") is False,
             f"final quality state incomplete: streams={final_snapshot['streams']!r} "
@@ -1566,8 +1497,6 @@ class UpgradeRunner:
             },
             "phases": self.phases,
             "quality_config": {
-                "epoch": self.config_epoch,
-                "revision": self.config_revision if self.expected_config is not None else None,
                 "hash": self.config_hash,
                 "active_enabled": (
                     self.expected_config.get("active_enabled")
@@ -1626,7 +1555,6 @@ def human_report(report: dict) -> str:
         [
             "",
             "Recovered quality state",
-            f"  config: epoch={config.get('epoch')} revision={config.get('revision')} "
             f"active_enabled={config.get('active_enabled')} hash={config.get('hash')}",
             f"  batches: {report.get('quality_batches')}",
             f"  dedup: {report.get('dedup')}",
@@ -1705,7 +1633,7 @@ def self_test() -> int:
         else:
             raise AssertionError("quality_db_snapshot must reject a missing database")
 
-    observations = build_quality_observations(1, 0, now_ms=1_700_000_000_000)
+    observations = build_quality_observations(1, now_ms=1_700_000_000_000)
     assert len(observations) == 4
     assert [item["detail"] for item in observations] == [
         "tcp",
@@ -1734,8 +1662,6 @@ def self_test() -> int:
         "0123456789abcdef0123456789abcdef",
         UPGRADE_CAPABILITIES,
         {
-            "config_epoch": "epoch-1",
-            "revision": 1,
             "hash": soak.settings_hash(updated),
             "status": "applied",
             "reasons": [],

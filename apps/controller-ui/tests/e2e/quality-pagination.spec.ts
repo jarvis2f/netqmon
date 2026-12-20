@@ -43,7 +43,6 @@ function clientRow(id: string, label: string, seed: number) {
     method: "passive",
     family: "ipv4",
     path: "",
-    config_revision: 1,
     attempts,
     successes,
     timeouts,
@@ -152,7 +151,6 @@ async function enableProQuality(page: Page, request: APIRequestContext) {
   await loginAndReset(page, request);
   await activatePro(page);
   const config = await fetchConfig(page);
-  const revision = config.data.revision as number;
   const desired = config.data.desired as Record<string, unknown>;
   const existingTargets = (desired.targets as Record<string, unknown>[]).filter(
     (target) => target.id !== PRO_QUALITY_TARGET.id,
@@ -169,9 +167,7 @@ async function enableProQuality(page: Page, request: APIRequestContext) {
       PRO_QUALITY_TARGET,
     ],
   };
-  const configured = await putConfig(page, proConfig, {
-    "if-match": String(revision),
-  });
+  const configured = await putConfig(page, proConfig);
   expect(configured.status()).toBe(200);
 }
 

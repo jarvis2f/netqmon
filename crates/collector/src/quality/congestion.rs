@@ -59,7 +59,6 @@ pub(super) fn record(db: &Connection, batch: &QualityBatch, allowed: &[bool]) ->
     if !enabled(&settings) {
         return Ok(());
     }
-    let revision = super::config::snapshot(db, &batch.gateway_id)?.revision;
     let mut insert = db.prepare_cached(
         "INSERT OR IGNORE INTO congestion_input
         (gateway,stream,seq,ordinal,bucket,path,family,target,latency,samples,tx,rx,drops,
@@ -68,12 +67,7 @@ pub(super) fn record(db: &Connection, batch: &QualityBatch, allowed: &[bool]) ->
     let seq = batch.sequence.to_string();
     let mut changed = false;
     for (i, (o, ok)) in batch.observations.iter().zip(allowed).enumerate() {
-        if !ok
-            || o.config_revision != revision
-            || o.path.is_empty()
-            || o.path.len() > 128
-            || o.family.len() > 16
-        {
+        if !ok || o.path.is_empty() || o.path.len() > 128 || o.family.len() > 16 {
             continue;
         }
         let bucket = (o.observed_at_ms / 10_000).cast_signed() * STEP;
@@ -496,7 +490,7 @@ fn tick(state: &CollectorState) -> Result<()> {
     let Some(access) = state.license.quality_access() else {
         return Ok(());
     };
-    let Some((settings, revision, work)) = with_db(state, |db| {
+    let Some((settings, work)) = with_db(state, |db| {
         if !reset_baseline(db, &gateway)? {
             return Ok(None);
         }
@@ -504,9 +498,8 @@ fn tick(state: &CollectorState) -> Result<()> {
         if !enabled(&settings) {
             return Ok(None);
         }
-        let revision = super::config::snapshot(db, &gateway)?.revision;
         let work = prepare(db, &gateway, &settings, now)?;
-        Ok(Some((settings, revision, work)))
+        Ok(Some((settings, work)))
     })?
     else {
         return Ok(());
@@ -544,9 +537,7 @@ fn tick(state: &CollectorState) -> Result<()> {
         return Ok(());
     }
     with_db(state, |db| {
-        if super::config::snapshot(db, &gateway)?.revision != revision
-            || super::effective_config(db, &gateway)? != settings
-        {
+        if super::effective_config(db, &gateway)? != settings {
             return Ok(());
         }
         let reason = match response {

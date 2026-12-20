@@ -181,11 +181,8 @@ class ScenarioSelectionTests(unittest.TestCase):
                 with self.subTest(scenario=scenario):
                     desired = qr.settings_for_scenario(scenario)
                     effective = effective_for(scenario, desired)
-                    revision = 7
                     runner.api = FakeApi(
                         {
-                            "revision": revision,
-                            "config_epoch": "epoch-test",
                             "desired": desired,
                             "effective": effective,
                             "ack_status": "applied",
@@ -194,7 +191,6 @@ class ScenarioSelectionTests(unittest.TestCase):
                     )
                     config = runner.wait_quality_config_applied(
                         scenario,
-                        revision,
                         desired,
                         {"paths": {}},
                         1_000,
@@ -207,8 +203,6 @@ class ScenarioSelectionTests(unittest.TestCase):
             broken["enabled"] = False
             runner.api = FakeApi(
                 {
-                    "revision": 7,
-                    "config_epoch": "epoch-test",
                     "desired": desired,
                     "effective": broken,
                     "ack_status": "applied",
@@ -217,7 +211,7 @@ class ScenarioSelectionTests(unittest.TestCase):
             )
             with self.assertRaises(qr.qe2e.StageError) as context:
                 runner.wait_quality_config_applied(
-                    scenario, 7, desired, {"paths": {}}, 1_000
+                    scenario, desired, {"paths": {}}, 1_000
                 )
             self.assertIn("effective field enabled", str(context.exception))
 

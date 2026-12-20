@@ -124,11 +124,10 @@ fn delta(prev: &Link, next: &Link, w: &mut InterfaceWindow) -> bool {
     w.errors = Some(errors);
     true
 }
-fn observation(name: &str, w: InterfaceWindow, revision: u64) -> QualityObservation {
+fn observation(name: &str, w: InterfaceWindow) -> QualityObservation {
     QualityObservation {
         observed_at_ms: now(),
         path: name.into(),
-        config_revision: revision,
         metrics: Some(QualityMetrics {
             observed: 1,
             eligible: 1,
@@ -154,7 +153,6 @@ impl Sampler {
     pub(super) async fn sample(
         &mut self,
         allowed: Option<&[String]>,
-        revision: u64,
     ) -> Result<Vec<QualityObservation>> {
         let mut routes = HashSet::new();
         let mut defaults = Vec::new();
@@ -252,7 +250,7 @@ impl Sampler {
                 link.generation = self.generation;
             }
             w.generation = link.generation;
-            output.push(observation(&link.name, w, revision));
+            output.push(observation(&link.name, w));
             links.insert(index, link);
         })
         .await?;
@@ -333,7 +331,7 @@ impl Sampler {
                 ..Default::default()
             };
             queues.insert(key, current);
-            observations.push(observation(&link.name, w, revision));
+            observations.push(observation(&link.name, w));
         })
         .await;
         if result.is_ok() {
@@ -451,16 +449,15 @@ mod tests {
     }
 
     #[test]
-    fn observation_embeds_interface_window_and_revision() {
+    fn observation_embeds_interface_window() {
         let window = InterfaceWindow {
             ifindex: 3,
             generation: 4,
             rx_bps: Some(100),
             ..Default::default()
         };
-        let observation = observation("eth0", window.clone(), 5);
+        let observation = observation("eth0", window.clone());
         assert_eq!(observation.path, "eth0");
-        assert_eq!(observation.config_revision, 5);
         let metrics = observation.metrics.as_ref().unwrap();
         assert_eq!(metrics.observed, 1);
         assert_eq!(metrics.eligible, 1);
