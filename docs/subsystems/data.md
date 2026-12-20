@@ -59,13 +59,13 @@ to the traffic/control-plane stores:
   `events` use independent read-only readers; 5 s HTTP timeout, 2 s query
   progress bound). Resources: `status`, `overview`, `series`, `targets`,
   `clients[/{id}]`, `applications[/{id}]`, `interfaces`, `events`, `config`
-  GET/PUT with revision precondition. `applications`/`events` and deep
-  filters require Pro; basic results drop deep dimensions; checks return JSON
-  envelopes with `null` for missing metrics. Series `points` defaults to 720
-  (range 1–720) and returns `step_ms` with sparse populated buckets; bucket
-  timestamps are merged on a stride aligned to the first bucket boundary
-  at/after `from_ms` and a multiple of the bucket width, so at most `points`
-  output points are returned and gaps stay absent. Overview percentiles are
+  GET/PUT; settings PUT accepts optional `previous` for conflict detection.
+  `applications`/`events` and deep filters require Pro; basic results drop deep
+  dimensions; checks return JSON envelopes with `null` for missing metrics.
+  Series `points` defaults to 720 (range 1–720) and returns `step_ms` with
+  sparse populated buckets; bucket timestamps are merged on a stride aligned
+  to the first bucket boundary at/after `from_ms` and a multiple of the bucket
+  width, so at most `points` output points are returned and gaps stay absent. Overview percentiles are
   histogram upper bounds requiring single-source groups and at least 10/20/100
   samples; `phase_ms` averages recorded active-probe stages; `loss_pct` is
   ICMP-only and mixed sources suppress same-source fields. Status returns

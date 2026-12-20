@@ -9,8 +9,8 @@ and rollback. Design notes are in
 
 > **Status.** The quality protocol, storage, agent observation and probe paths,
 > collector endpoints, local UI and deep-analysis integration are present in
-> this source tree, but validation is incomplete and the feature is not
-> production-ready or fully released. Isolated Linux validation covers the
+> this source tree, but validation is incomplete and the feature is released as
+> a beta, not production-ready. Isolated Linux validation covers the
 > real Agent/Collector path in local and ClickHouse traffic modes (including
 > active TCP/DNS/ICMP probes, restart and idempotent batch replay). On one
 > documented isolated Linux workload (15 minutes × 3 rounds medians), the
@@ -25,7 +25,7 @@ and rollback. Design notes are in
 > congestion-engine load, multi-platform capability evidence, online
 > backup/restore failure modes, telemetry ACK latency under concurrent quality
 > load and full performance acceptance remain outstanding. Do not treat this
-> feature as production-ready or fully released.
+> feature as production-ready.
 
 ## Capabilities, tiers and degradation
 

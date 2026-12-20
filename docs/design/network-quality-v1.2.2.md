@@ -1,11 +1,10 @@
 # Network Quality — Design and Implementation Status
 
-**Status: implemented in this source tree for validation; not released or
-production-ready.** The target **v1.2.2-beta.5** is an unreleased beta
-candidate; this document describes the candidate sources and evidence, not a
-formal release. Real-device data-plane validation, 24-hour real-Agent
-validation, and performance and network-environment validation do not block
-this beta; after the beta build is published, users validate it on their own
+**Status: implemented in this source tree; v1.2.2-beta.5 has been released as a
+beta candidate and is not production-ready.** This document describes the beta
+sources and evidence, not a formal release. Real-device data-plane validation,
+24-hour real-Agent validation, and performance and network-environment
+validation do not block this beta; beta users validate it on their own
 networks. Those items remain unverified and are not claimed as passed; existing
 known limitations and the formal-release verification requirements below still
 apply. Protocol messages, storage, Collector ingest/config
@@ -539,7 +538,7 @@ thresholds were not changed. Pooled p95/p99 and peak RSS were: ingest
 and the baseline's HTTP 500s limit confidence in the comparison; this is not a
 clean overall pass. Telemetry ACK latency under concurrent quality load and
 full performance acceptance remain outstanding. These items do not block the
-unreleased v1.2.2-beta.5 beta, but **default-on expansion and formal release
+v1.2.2-beta.5 beta, but **default-on expansion and formal release
 still require the remaining validation below.**
 
 ### Platform degradation that protects traffic and policy
@@ -893,7 +892,7 @@ Useful source and synthetic checks recorded in this revision:
   browser E2E does not cover live Rust handlers or a live Collector/Agent.
 
 Required before formal release, validation completion or default-on expansion
-(not required for the unreleased v1.2.2-beta.5 beta; beta users validate on
+(not required for the v1.2.2-beta.5 beta; beta users validate on
 their own networks, and these items remain unverified and are not claimed as
 passed):
 
