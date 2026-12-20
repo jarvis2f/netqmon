@@ -538,6 +538,12 @@ impl ClassifierHandle {
         self.request(ClassifierClient::identity)
     }
 
+    pub(crate) fn quality_client(
+        &self,
+    ) -> Result<ClassifierClient, netqmon_classifier_client::ClassifierClientError> {
+        ClassifierClient::new(self.client.config().clone())
+    }
+
     pub fn apply_entitlement(
         &self,
         entitlement: EntitlementLease,

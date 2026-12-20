@@ -5,7 +5,7 @@ use std::io::{self, Cursor, Read};
 
 use prost::Message;
 
-use crate::v1::{FlowSampleBatch, TelemetryBatch};
+use crate::v1::{FlowDelta, FlowSampleBatch, TelemetryBatch};
 
 const ZSTD_LEVEL: i32 = 3;
 const MAX_DECODED_BATCH_BYTES: u64 = 16 * 1024 * 1024;
@@ -52,6 +52,74 @@ pub struct EncodedTelemetryBatch {
     pub encoding: ContentEncoding,
 }
 
+/// Flow fields encoded incrementally, without retaining all per-flow heap
+/// allocations while waiting for a report interval or a transport retry.
+#[derive(Default)]
+pub struct TelemetryFlows {
+    fields: Vec<u8>,
+    scratch: Vec<FlowDelta>,
+    count: u64,
+    bytes: u64,
+    packets: u64,
+}
+
+impl TelemetryFlows {
+    pub fn push(&mut self, flow: FlowDelta) {
+        self.count += 1;
+        self.bytes = self
+            .bytes
+            .saturating_add(flow.upload_bytes)
+            .saturating_add(flow.download_bytes);
+        self.packets = self.packets.saturating_add(flow.packets);
+        // Only repeated flow fields are present. Protobuf concatenation
+        // preserves their order, and the generated codec owns the field tags.
+        let mut frame = TelemetryBatch {
+            flows: std::mem::take(&mut self.scratch),
+            ..Default::default()
+        };
+        frame.flows.push(flow);
+        frame.encode_raw(&mut self.fields);
+        frame.flows.clear();
+        self.scratch = frame.flows;
+    }
+
+    #[must_use]
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    #[must_use]
+    pub fn packets(&self) -> u64 {
+        self.packets
+    }
+
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        self.fields.len()
+    }
+
+    /// Append the accumulated flows to the current sender envelope. Credentials,
+    /// sequence numbers and probe results remain under sender ownership.
+    ///
+    /// # Errors
+    /// Returns an error if compression fails.
+    pub fn encode(
+        &self,
+        envelope: &TelemetryBatch,
+        threshold: usize,
+    ) -> Result<EncodedTelemetryBatch, EncodeError> {
+        let mut protobuf = Vec::with_capacity(envelope.encoded_len() + self.fields.len());
+        envelope.encode_raw(&mut protobuf);
+        protobuf.extend_from_slice(&self.fields);
+        encode_payload(protobuf, threshold)
+    }
+}
+
 /// Encodes a protobuf batch and applies zstd at or above the supplied threshold.
 ///
 /// # Errors
@@ -75,11 +143,17 @@ pub fn encode_flow_sample_batch(
     encode_message(batch, compression_threshold_bytes)
 }
 
-fn encode_message(
+pub(crate) fn encode_message(
     batch: &impl Message,
     compression_threshold_bytes: usize,
 ) -> Result<EncodedTelemetryBatch, EncodeError> {
-    let protobuf = batch.encode_to_vec();
+    encode_payload(batch.encode_to_vec(), compression_threshold_bytes)
+}
+
+fn encode_payload(
+    protobuf: Vec<u8>,
+    compression_threshold_bytes: usize,
+) -> Result<EncodedTelemetryBatch, EncodeError> {
     if protobuf.len() < compression_threshold_bytes {
         return Ok(EncodedTelemetryBatch {
             body: protobuf,
@@ -131,9 +205,17 @@ fn decode_message<M: Message + Default>(
     payload: &[u8],
     encoding: ContentEncoding,
 ) -> Result<M, DecodeError> {
+    decode_limited(payload, encoding, MAX_DECODED_BATCH_BYTES)
+}
+
+pub(crate) fn decode_limited<M: Message + Default>(
+    payload: &[u8],
+    encoding: ContentEncoding,
+    limit: u64,
+) -> Result<M, DecodeError> {
     let protobuf = match encoding {
         ContentEncoding::Identity => {
-            if payload.len() as u64 > MAX_DECODED_BATCH_BYTES {
+            if payload.len() as u64 > limit {
                 return Err(DecodeError::TooLarge);
             }
             payload.to_vec()
@@ -143,10 +225,10 @@ fn decode_message<M: Message + Default>(
                 .map_err(DecodeError::Decompression)?;
             let mut protobuf = Vec::new();
             decoder
-                .take(MAX_DECODED_BATCH_BYTES + 1)
+                .take(limit + 1)
                 .read_to_end(&mut protobuf)
                 .map_err(DecodeError::Decompression)?;
-            if protobuf.len() as u64 > MAX_DECODED_BATCH_BYTES {
+            if protobuf.len() as u64 > limit {
                 return Err(DecodeError::TooLarge);
             }
             protobuf

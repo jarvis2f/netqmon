@@ -1,6 +1,6 @@
 # NetQmon Agent 命令与配置参考
 
-非特权 Incus/LXC 容器的配置与验证步骤见 [BPF token 容器部署指南](bpf-token-containers.md)。
+非特权 Incus/LXC 容器的配置与验证步骤见 [BPF token 容器部署指南](bpf-token-containers.md)。网络质量（未发布候选）的配置、主动确认与使用边界见 [网络质量使用指南](network-quality.zh-CN.md)。
 
 `netqmon-agent` 是安装在 OpenWrt 路由器或 Linux 网关上的轻量级网络遥测采集代理。它利用 Linux 内核的 **TC eBPF** 数据面挂载点，无感知地捕获进出流量的元数据、DNS 解析事件、流生命周期与报文样本，并高效批量推送至 NetQmon Controller。
 
@@ -83,6 +83,10 @@ netqmon-agent doctor
 * **TC Filter Attach**：网卡 Traffic Control 挂载能力检测（TCX 或经典 Netlink TC 模式）。
 * **Resource Limits**：`RLIMIT_MEMLOCK` 内存锁定上限配置。
 * **Network & Conntrack**：网卡在线状态、IPv4/IPv6 地址分配、连接跟踪表状态。
+* **网络质量**：报告质量探测能力、本地生效的探测目标与运行期状态：
+  * `quality methods=icmp,tcp,dns,https icmp_v4_permission=... icmp_v6_permission=... queue_max_bytes=...`
+  * `/var/run/netqmon-quality.status` 新鲜时读取 `quality runtime ...`，否则输出 `quality queue_drops=unknown (offline)`
+  * `quality local enabled=... active=...` 以及每个本地生效目标的 `quality target=...` 行。本地生效目标排除未确认、已禁用或被本地策略拒绝的目标。详见 [网络质量使用指南](network-quality.zh-CN.md)。
 
 ---
 
@@ -173,7 +177,50 @@ backend = "auto"              # TC 挂载后端: "auto", "tcx", "netlink"
 tc_priority = 49152           # 经典 TC Filter 优先级
 tc_handle = 1313946881        # 经典 TC Filter 句柄 (0x4e514d01)
 tcx_order = "last"            # TCX 挂载顺序: "first", "last"（默认 "last"）
+
+# 本地网络质量默认值与硬限制。远端 Controller 设置只能覆盖未在本地锁定的字段；
+# 详见 docs/network-quality.zh-CN.md。
+[network_quality]
+enabled = true                     # false 会跳过质量工作线程与被动 BPF 阶段
+passive_enabled = true             # 基础被动观测，默认开启
+active_enabled = false             # 主动探测在存在已确认目标前保持关闭
+deep_enabled = false               # Pro 深度明细；需要有效的 Pro 授权
+retransmission_enabled = false     # 需要深度明细、Pro 且流卸载已关闭
+congestion_enabled = false         # 需要已确认的主动目标与有效的 Pro 授权
+remote_config_enabled = true       # false 拒绝 Controller 下发的期望值
+allow_external_targets = true      # false 将探测限制在已允许/私有目标
+dns_tcp_fallback = false           # 截断的 DNS 探测响应改用 TCP 重试
+max_concurrent_probes = 4          # 1..=4
+max_targets = 8                    # 1..=8
+max_probe_streams = 16             # 1..=32；与 max_targets 共同限制可接受目标数
+queue_max_bytes = 1048576          # 4096..=1048576，默认 1 MiB
+timeout_ms = 2000                  # 200..=10000，默认探测超时
+handshake_timeout_seconds = 10     # 3..=30，被动 TCP 握手完成期限，默认 10 秒
+interface_interval_seconds = 5     # 5..=60，netlink 接口采样间隔
+# source_address = "192.168.1.2"   # 可选，本地探测源 IP
+# allowed_wans = ["wan1"]          # 可选，允许的出口设备名；目标 path 必须匹配
+# allowed_methods = ["icmp", "tcp", "dns", "https"]
+# allowlist = ["203.0.113.10"]     # 设置后为严格 allowlist；解析出的私有地址需要它
+# denylist = []
+# locked_fields = ["active_enabled", "upload_bps"]
+upload_bps = 0
+download_bps = 0
+
+[[network_quality.targets]]
+id = "probe-https"
+label = "Example HTTPS"
+host = "example.com"
+family = "ipv4"
+method = "https"                   # icmp | tcp | dns | https
+port = 443
+path = ""                          # 可选，出口设备
+interval_seconds = 30              # icmp >=2，其他 >=10，<=86400
+timeout_ms = 2000                  # 200..=10000
+enabled = false                    # 仅当 active_enabled 开启且 enabled && confirmed 时运行
+confirmed = false                  # 显式确认；在 UI 中修改目标会重置为未确认
 ```
+
+TOML/UCI 目标条目可用 `methods = ["icmp", "tcp"]` 分组（以及可选的 `<method>_interval_seconds` 字段）。每个方法会生成独立目标 ID（分组时为 `<id>-<method>`）。本地目标若省略 `confirmed`，默认等于 `enabled`；需要保持禁用时请显式写入 `confirmed = false`。`upstream-gateway.invalid`（ICMP）与 `system-dns.invalid`（DNS 端口 53）是动态预设而非真实 DNS 名称；它们仍需确认，解析出的地址仍受本地 allowlist/私有地址策略约束。
 
 ---
 
@@ -198,6 +245,41 @@ tcx_order = "last"            # TCX 挂载顺序: "first", "last"（默认 "last
 | `NETQMON_LOG_LEVEL` | `log_level` | `info` |
 | `NETQMON_SOCKET_PATH` | *(诊断套接字)* | `/var/run/netqmon-agent.sock` |
 
+### 网络质量环境变量
+
+`[network_quality]` 下每个选项也可通过 `NETQMON_QUALITY_<大写名称>` 设置（OpenWrt procd/LuCI 映射为 `quality_<name>`）。布尔值接受 `true`/`false` 或 `1`/`0`；列表使用 JSON 数组；`NETQMON_QUALITY_TARGETS` 是目标对象 JSON 数组（与 TOML/UCI 目标结构相同，支持可选的 `methods` 分组）。`NETQMON_QUALITY_SOURCE_ADDRESS` 接受 IP 地址。
+
+| 环境变量 | 范围 / 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `NETQMON_QUALITY_ENABLED` | 布尔；默认开启 | `false` 时跳过启动质量工作线程并最小化/禁用被动质量 Map；流量与策略不受影响。 |
+| `NETQMON_QUALITY_PASSIVE_ENABLED` | 布尔；默认开启 | 基础被动观测；生效值受 `enabled` 限制。 |
+| `NETQMON_QUALITY_ACTIVE_ENABLED` | 布尔；默认关闭 | 主动探测；仅 `enabled && confirmed` 的目标运行。基础能力，无需 Pro。 |
+| `NETQMON_QUALITY_DEEP_ENABLED` | 布尔；默认关闭 | Pro 深度明细；需要被动观测与有效的 Pro 授权。 |
+| `NETQMON_QUALITY_RETRANSMISSION_ENABLED` | 布尔；默认关闭 | Pro；需要深度明细、有效的 Pro 授权，并确认软件/硬件流卸载已关闭。 |
+| `NETQMON_QUALITY_CONGESTION_ENABLED` | 布尔；默认关闭 | Pro；需要 `active_enabled`、已启用且已确认的目标以及有效的 Pro 授权。 |
+| `NETQMON_QUALITY_REMOTE_CONFIG_ENABLED` | 布尔；默认开启 | `false` 拒绝 Controller 期望设置并报告 `local_disabled`。 |
+| `NETQMON_QUALITY_ALLOW_EXTERNAL_TARGETS` | 布尔；默认开启 | `false` 阻止公网探测目标（私有目标仍需要本地策略许可）。 |
+| `NETQMON_QUALITY_DNS_TCP_FALLBACK` | 布尔；默认关闭 | 截断的 DNS 探测响应改用 TCP 重试。 |
+| `NETQMON_QUALITY_UPLOAD_BPS`, `NETQMON_QUALITY_DOWNLOAD_BPS` | u64；默认 0 | 用于计算链路利用率百分比的链路容量。 |
+| `NETQMON_QUALITY_MAX_CONCURRENT_PROBES` | 1–4；默认 4 | 并发主动探测数。 |
+| `NETQMON_QUALITY_MAX_TARGETS` | 1–8；默认 8 | 最大目标数。 |
+| `NETQMON_QUALITY_MAX_PROBE_STREAMS` | 1–32；默认 16 | 最大探测流数；目标数同时受 `min(max_targets, max_probe_streams)` 限制。 |
+| `NETQMON_QUALITY_QUEUE_MAX_BYTES` | 4096–1048576；默认 1048576 | 质量上报队列；超过 30 分钟或超出上限的条目会被丢弃并计数。 |
+| `NETQMON_QUALITY_TIMEOUT_MS` | 200–10000；默认 2000 | 默认目标超时；单目标生效超时会截断到此上限。 |
+| `NETQMON_QUALITY_HANDSHAKE_TIMEOUT_SECONDS` | 3–30；默认 10 | 本地被动 TCP 握手完成期限（秒）；越界值在配置加载时拒绝。仅本地配置，不是 Controller 期望字段。 |
+| `NETQMON_QUALITY_INTERFACE_INTERVAL_SECONDS` | 5–60；默认 5 | 只读 netlink 接口/qdisc 采样间隔；输出链路计数/速率增量及每个 qdisc 的 backlog/qlen 仪表和丢包/requeue/overlimit 增量。 |
+| `NETQMON_QUALITY_SOURCE_ADDRESS` | IP 地址 | 主动探测使用的本地源 IP。 |
+| `NETQMON_QUALITY_TARGETS` | JSON 数组 | 本地目标；总计 <=8；启用目标必须已确认并满足方法/WAN/地址策略。 |
+| `NETQMON_QUALITY_ALLOWED_WANS` | JSON 数组；<=8 个名称 | 允许的出口设备名；设置后目标 `path` 必须非空且属于其中。 |
+| `NETQMON_QUALITY_ALLOWED_METHODS` | JSON 数组 | `icmp`、`tcp`、`dns`、`https` 的子集；未允许的方法会被强制禁用。 |
+| `NETQMON_QUALITY_ALLOWLIST` | IP 的 JSON 数组 | 设置后为解析出的探测地址的严格 allowlist（含私有/回环地址）。 |
+| `NETQMON_QUALITY_DENYLIST` | IP 的 JSON 数组 | 始终拒绝的解析探测地址。 |
+| `NETQMON_QUALITY_LOCKED_FIELDS` | JSON 数组 | `enabled`、`passive_enabled`、`active_enabled`、`deep_enabled`、`retransmission_enabled`、`congestion_enabled`、`upload_bps`、`download_bps`、`targets` 的子集；Controller 期望设置无法覆盖这些字段。 |
+
+主动探测会发送真实流量，且必须显式选择开启：见 [网络质量使用指南](network-quality.zh-CN.md)。本地限制/锁定优先于 Controller 设置。
+
+配置同步声明基础探测能力（`tcp`、`dns`、`https`、`netlink`；仅在对应 ICMP 探测套接字可打开时加入 `icmp_v4`/`icmp_v6`；仅在被动质量可用时加入 `passive_tcp`/`passive_dns`）并报告生效设置与 ACK 状态。被动质量不可用时，生效的 `passive_enabled`、`deep_enabled`、`retransmission_enabled` 会被屏蔽为 false，ACK 原因包含 `passive_unavailable`；流卸载未确认关闭时重传也保持关闭。任何网关凭证变更都会结束当前质量会话、生成新的随机流 ID 并重新执行配置同步。
+
 ---
 
 ## 5. OpenWrt UCI 配置集成
@@ -215,3 +297,12 @@ uci set netqmon.main.controller_url=http://192.168.1.100:8090
 uci commit netqmon
 /etc/init.d/netqmon restart
 ```
+
+### 网络质量 UCI 选项
+
+`procd` 服务与 LuCI 高级设置页会把 `/etc/config/netqmon` 中的 `main.quality_<name>` 选项映射为 `NETQMON_QUALITY_<NAME>` 环境变量（例如 `quality_enabled`、`quality_remote_config_enabled`、`quality_passive_enabled`、`quality_active_enabled`、`quality_deep_enabled`、`quality_retransmission_enabled`、`quality_congestion_enabled`、`quality_allow_external_targets`、`quality_dns_tcp_fallback`、`quality_upload_bps`、`quality_download_bps`、`quality_max_concurrent_probes`、`quality_max_targets`、`quality_max_probe_streams`、`quality_queue_max_bytes`、`quality_timeout_ms`、`quality_handshake_timeout_seconds`、`quality_interface_interval_seconds`、`quality_source_address`、`quality_targets`、`quality_allowed_wans`、`quality_allowed_methods`、`quality_allowlist`、`quality_denylist`、`quality_locked_fields`）。未设置的选项继承 Agent 默认值；LuCI 表单也提供“继承”选项。特别是 `quality_handshake_timeout_seconds` 接受 3–30 秒，缺省为 10 秒；只有 UCI 中实际存在的选项才会导出到 Agent 环境。
+
+- `quality_remote_config_enabled='0'` 阻止 Controller 期望质量设置修改本地值；Agent 报告 `local_disabled`。
+- `quality_targets` 是 JSON 目标数组；本地启用某个目标即视为允许向它发送网络请求。主动探测仍需逐目标显式 `confirmed` 状态与 `quality_active_enabled='1'` 才会运行。
+- Controller UI 中的预设——包括 `upstream-gateway.invalid` 与 `system-dns.invalid`——需要显式确认并遵守本地地址策略（见 [网络质量使用指南](network-quality.zh-CN.md)）。在 OpenWrt 上，`ip-full`/`tc-full` 与内核权限决定 ICMP/TCP/DNS/HTTPS 探测和出口绑定能否运行；`netqmon-agent doctor` 会报告 ICMP 权限与本地生效的质量目标。
+- 本地运行期诊断位于 `/var/run/netqmon-quality.status`（权限 `0600`，每 15 秒刷新），包含累计 `queue_drops` 与生效目标行；Collector 通过 `dropped_windows`/`last_report_ms` 暴露当前流已提交的健康状态（原因 `queue_drop`）。

@@ -187,6 +187,7 @@ struct tcp_header_prefix {
     __be32 acknowledgment;
     __u8 data_offset_reserved;
     __u8 flags;
+    __be16 window;
 } __attribute__((packed));
 
 /* Addresses and ports are stored in network byte order; ifindex is host order. */

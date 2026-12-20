@@ -395,19 +395,26 @@ static NETQMON_BPF_SUBPROGRAM int NETQMON_SAMPLE_BODY(struct __sk_buff *skb,
     return 0;
 }
 
-#ifdef NETQMON_BPF_NO_SUBPROGRAMS
+#include "netqmon_quality.h"
+int netqmon_quality_ingress(struct __sk_buff *skb);
+int netqmon_quality_egress(struct __sk_buff *skb);
 /* MIPS32 JITs cannot compile BPF-to-BPF calls. Tail calls keep policy,
  * observation, sampling and QoS verification independent without disabling
  * any packet features. This scratch value is private to the current CPU. */
 enum packet_stage {
+#ifdef NETQMON_BPF_NO_SUBPROGRAMS
     STAGE_SAMPLE_INGRESS,
     STAGE_SAMPLE_EGRESS,
     STAGE_OBSERVE_INGRESS,
     STAGE_OBSERVE_EGRESS,
     STAGE_FINISH_INGRESS,
     STAGE_FINISH_EGRESS,
+#endif
+    STAGE_QUALITY_INGRESS,
+    STAGE_QUALITY_EGRESS,
     STAGE_COUNT,
 };
+#ifdef NETQMON_BPF_NO_SUBPROGRAMS
 int netqmon_observe_ingress(struct __sk_buff *skb);
 int netqmon_observe_egress(struct __sk_buff *skb);
 int netqmon_finish_ingress(struct __sk_buff *skb);
@@ -426,6 +433,9 @@ struct {
     __type(key, __u32);
     __type(value, struct packet_stage_context);
 } packet_context SEC(".maps");
+#else
+#define packet_stages quality_stages
+#endif
 struct {
     __uint(type, BPF_MAP_TYPE_PROG_ARRAY);
     __uint(max_entries, STAGE_COUNT);
@@ -433,14 +443,36 @@ struct {
     __type(key, __u32);
     __array(values, int (void *));
 } packet_stages SEC(".maps") = {
-    .values = {[STAGE_SAMPLE_INGRESS] = (void *)&netqmon_sample_ingress,
+    .values = {[STAGE_QUALITY_INGRESS] = (void *)&netqmon_quality_ingress,
+               [STAGE_QUALITY_EGRESS] = (void *)&netqmon_quality_egress,
+#ifdef NETQMON_BPF_NO_SUBPROGRAMS
+               [STAGE_SAMPLE_INGRESS] = (void *)&netqmon_sample_ingress,
                [STAGE_SAMPLE_EGRESS] = (void *)&netqmon_sample_egress,
                [STAGE_OBSERVE_INGRESS] = (void *)&netqmon_observe_ingress,
                [STAGE_OBSERVE_EGRESS] = (void *)&netqmon_observe_egress,
                [STAGE_FINISH_INGRESS] = (void *)&netqmon_finish_ingress,
-               [STAGE_FINISH_EGRESS] = (void *)&netqmon_finish_egress},
+               [STAGE_FINISH_EGRESS] = (void *)&netqmon_finish_egress,
+#endif
+              },
 };
 static void (*bpf_tail_call)(void *ctx, void *map, __u32 index) = (void *)12;
+static __always_inline void quality_reset(void)
+{
+    if (quality_basic_enabled) {
+        __u32 zero = 0;
+        struct quality_packet *p = bpf_map_lookup_elem(&quality_packet, &zero);
+        if (p)
+            p->transport = 0;
+    }
+}
+
+static __always_inline void quality_dispatch(struct __sk_buff *skb, int action, __u32 stage)
+{
+    if (quality_basic_enabled && action == TC_ACT_OK)
+        bpf_tail_call(skb, &packet_stages, stage);
+}
+
+#ifdef NETQMON_BPF_NO_SUBPROGRAMS
 static __always_inline int maybe_capture_sample(struct __sk_buff *skb,
     struct flow_key *key, __u32 network_offset, __u32 original_length)
 {
@@ -740,12 +772,12 @@ NETQMON_BPF_SUBPROGRAM static void maybe_capture_http_discovery(
     __u8 method[4];
     __u32 capture_length;
 
-    if ((void *)(tcp + 1) > (void *)(long)skb->data_end)
+    if ((__u8 *)tcp + 14 > (__u8 *)(long)skb->data_end)
         return;
     if (netqmon_ntohs(tcp->destination) != HTTP_PORT)
         return;
     data_offset = ((__u32)tcp->data_offset_reserved) >> 2;
-    if (data_offset < sizeof(struct tcp_header_prefix))
+    if (data_offset < 14)
         return;
     if (ctx->transport_available <= data_offset)
         return;
@@ -819,7 +851,7 @@ static __always_inline __u8 read_tcp_flags(__u8 *cursor, void *data_end)
 {
     struct tcp_header_prefix *tcp = (void *)cursor;
 
-    if ((void *)(tcp + 1) > data_end)
+    if (cursor + 14 > (__u8 *)data_end)
         return 0;
     return tcp->flags;
 }
@@ -918,6 +950,9 @@ static __always_inline int parse_ipv4(struct __sk_buff *skb, __u8 *cursor,
         return TC_ACT_OK;
 
     __u64 flow_packets = record_flow(&key, packet_length, tcp_flags);
+    if (!(fragment_offset & 0x3fff) && netqmon_ntohs(ipv4->total_length) >= ihl)
+        quality_prepare(&key, network_offset + ihl,
+                        netqmon_ntohs(ipv4->total_length) - ihl, ipv4->dscp_ecn & 3);
     if (sample_enabled &&
         flow_packets <= sample_max_packets_per_direction &&
         (fragment_offset & IPV4_FRAGMENT_OFFSET_MASK) == 0 &&
@@ -1025,6 +1060,11 @@ static __always_inline int parse_ipv6(struct __sk_buff *skb, __u8 *cursor,
             __u64 flow_packets = record_flow(
                 &key, packet_length,
                 next_header == IPPROTO_TCP ? read_tcp_flags(cursor, data_end) : 0);
+            __u32 ip_end = network_offset + sizeof(*ipv6) + netqmon_ntohs(ipv6->payload_length);
+            /* Extension chains can contain fragments. Keep them out of quality
+             * without adding parser states to the call-free verifier path. */
+            quality_prepare(&key, ipv6->next_header == next_header ? transport_offset : 0,
+                            ip_end - transport_offset, (ipv6->flow_label[0] >> 4) & 3);
             if (sample_enabled &&
                 flow_packets <= sample_max_packets_per_direction)
                 maybe_capture_sample(
@@ -1180,6 +1220,7 @@ static __always_inline int finish_ingress(struct __sk_buff *skb, int action)
 SEC("tc")
 int netqmon_ingress(struct __sk_buff *skb)
 {
+    quality_reset();
 #ifdef NETQMON_QOS_PATH_PROBE
     qos_path_observe(skb, NETQMON_HOOK_INGRESS);
 #endif
@@ -1195,6 +1236,7 @@ int netqmon_ingress(struct __sk_buff *skb)
 #else
     int action = parse_packet(skb, data, data_end, skb->ifindex, skb->len,
                               NETQMON_HOOK_INGRESS, 0);
+    quality_dispatch(skb, action, STAGE_QUALITY_INGRESS);
     return finish_ingress(skb, action);
 #endif
 }
@@ -1225,6 +1267,7 @@ int netqmon_egress(struct __sk_buff *skb)
      * flags. Do not record flags again here. This FlowKey differs by hook,
      * ifindex and possibly NAT, so a second entry would not carry the
      * accounted direction's lifecycle evidence and would double count. */
+    quality_reset();
     int policy_only = !should_account_egress(skb);
     if (policy_only) {
         if (!flow_policy_state.enabled)
@@ -1253,6 +1296,9 @@ int netqmon_egress(struct __sk_buff *skb)
 #else
     int action = parse_packet(skb, data, data_end, skb->ifindex, skb->len,
                               NETQMON_HOOK_EGRESS, policy_only);
+#ifndef NETQMON_QOS_PRIORITY
+    quality_dispatch(skb, action, STAGE_QUALITY_EGRESS);
+#endif
 #endif
     return action;
 }
@@ -1265,6 +1311,7 @@ int netqmon_egress(struct __sk_buff *skb)
 #ifdef NETQMON_BPF_NO_SUBPROGRAMS
     return tail_call_or_drop(skb, action, STAGE_FINISH_EGRESS);
 #else
+    quality_dispatch(skb, action, STAGE_QUALITY_EGRESS);
     return qos_priority_finish_egress(skb, action);
 #endif
 }
@@ -1276,6 +1323,7 @@ int netqmon_observe_ingress(struct __sk_buff *skb)
 {
     int action = parse_packet(skb, (void *)(long)skb->data, (void *)(long)skb->data_end,
                              skb->ifindex, skb->len, NETQMON_HOOK_INGRESS, NETQMON_PARSE_OBSERVE);
+    quality_dispatch(skb, action, STAGE_QUALITY_INGRESS);
     return tail_call_or_drop(skb, action, STAGE_FINISH_INGRESS);
 }
 
@@ -1284,6 +1332,7 @@ int netqmon_observe_egress(struct __sk_buff *skb)
 {
     int action = parse_packet(skb, (void *)(long)skb->data, (void *)(long)skb->data_end,
                              skb->ifindex, skb->len, NETQMON_HOOK_EGRESS, NETQMON_PARSE_OBSERVE);
+    quality_dispatch(skb, action, STAGE_QUALITY_EGRESS);
 #ifdef NETQMON_QOS_PRIORITY
     return tail_call_or_drop(skb, action, STAGE_FINISH_EGRESS);
 #else
@@ -1298,6 +1347,7 @@ int netqmon_sample_ingress(struct __sk_buff *skb)
     struct packet_stage_context *ctx = bpf_map_lookup_elem(&packet_context, &zero);
     if (ctx)
         capture_sample_body(skb, &ctx->key, ctx->network_offset, ctx->original_length);
+    quality_dispatch(skb, TC_ACT_OK, STAGE_QUALITY_INGRESS);
     return tail_call_or_drop(skb, TC_ACT_OK, STAGE_FINISH_INGRESS);
 }
 
@@ -1308,6 +1358,7 @@ int netqmon_sample_egress(struct __sk_buff *skb)
     struct packet_stage_context *ctx = bpf_map_lookup_elem(&packet_context, &zero);
     if (ctx)
         capture_sample_body(skb, &ctx->key, ctx->network_offset, ctx->original_length);
+    quality_dispatch(skb, TC_ACT_OK, STAGE_QUALITY_EGRESS);
 #ifdef NETQMON_QOS_PRIORITY
     return tail_call_or_drop(skb, TC_ACT_OK, STAGE_FINISH_EGRESS);
 #else
@@ -1331,6 +1382,32 @@ int netqmon_finish_egress(struct __sk_buff *skb)
 #endif
 }
 #endif
+
+SEC("tc")
+int netqmon_quality_ingress(struct __sk_buff *skb)
+{
+    quality_emit(skb);
+#ifdef NETQMON_BPF_NO_SUBPROGRAMS
+    return tail_call_or_drop(skb, TC_ACT_OK, STAGE_FINISH_INGRESS);
+#else
+    return finish_ingress(skb, TC_ACT_OK);
+#endif
+}
+
+SEC("tc")
+int netqmon_quality_egress(struct __sk_buff *skb)
+{
+    quality_emit(skb);
+#ifdef NETQMON_QOS_PRIORITY
+#ifdef NETQMON_BPF_NO_SUBPROGRAMS
+    return tail_call_or_drop(skb, TC_ACT_OK, STAGE_FINISH_EGRESS);
+#else
+    return qos_priority_finish_egress(skb, TC_ACT_OK);
+#endif
+#else
+    return TC_ACT_OK;
+#endif
+}
 
 SEC("tc")
 int netqmon_attach_probe(struct __sk_buff *skb)

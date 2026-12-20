@@ -2,7 +2,7 @@
 
 ## Scope
 
-The dataplane is the Linux TC/eBPF path used by `netqmon-agent` for flow telemetry, DNS/discovery/sample events, optional policy verdicts, and opt-in client-total QoS. OpenWrt supplies the native procd/UCI packaging and TC dependencies.
+The dataplane is the Linux TC/eBPF path used by `netqmon-agent` for flow telemetry, DNS/discovery/sample events, optional policy verdicts, opt-in client-total QoS, and optional passive network-quality observation. OpenWrt supplies the native procd/UCI packaging and TC dependencies.
 
 ## Attachment and lifecycle
 
@@ -22,6 +22,42 @@ QoS client priority is compiled and packaged separately and disabled by default.
 
 The read-only path probe is intentionally constrained to isolated test netns, explicit netlink, test interface names, `/tmp` output, and no pre-existing bridge egress filters (`crates/agent/src/linux/qos_path_probe.rs`). It is evidence tooling, not a capability advertisement.
 
+## Network quality path
+
+Network quality uses isolated TC stages and dedicated maps in the existing
+flow program (`bpf/include/netqmon_quality.h`, `quality_dispatch` in
+`bpf/flow.bpf.c`) so it does not replace hooks, change policy verdicts or reuse
+traffic flow lifetime identity. `quality_prepare` captures a bounded packet
+metadata record; the quality stages observe TCP handshake/flags (including SYN
+retries and resets) and DNS transaction/question hash/rcode evidence, storing
+records in a bounded ring buffer and bounded quality maps. No payload is
+retained and traffic flow map layout/lifecycle remains unchanged.
+
+The Linux Agent loads passive quality with the normal dataplane when
+`enabled` is not false. If BPF load with quality maps/program fails, it logs
+`Retrying BPF load without passive quality` and loads the normal dataplane
+without quality instead of leaving a partial dataplane; reader/tick failure
+disables only passive quality, clears its control map and marks passive
+availability false. Passive availability is advertised only after the quality
+dataplane loads. Config sync advertises basic probe capabilities (`tcp`, `dns`,
+`https`, `netlink`; per-family `icmp_v4`/`icmp_v6` only when that ICMP probe
+socket can be opened; `passive_tcp`, `passive_dns` only while passive quality
+is available); when passive quality is unavailable, effective passive and
+deep quality flags are off and the ACK reports `passive_unavailable`. The
+reader resolves identities through existing topology/conntrack and adapts
+sampling down under CPU/memory pressure, ring loss or backlog (`event_drop`
+coverage/reports), while active probes remain in user space (separate from TC)
+and are off unless configured and confirmed. Interface health uses bounded
+read-only netlink route/link/qdisc sampling on the configured interval,
+reporting link counter/rate deltas (bytes, packets, drops, errors) and
+per-qdisc `backlog_bytes`/`qlen` gauges with non-regressing
+`qdisc_drops`/`requeues`/`overlimits` deltas keyed by link generation and queue
+key; resets start a new generation and omit interval deltas, series do not add
+queue counters into link totals, and failures emit `netlink_unavailable`
+coverage without modifying qdiscs. Platform capability matrix, Linux verifier
+and target-router validation remain outstanding; see
+[network-quality.md](../network-quality.md).
+
 ## OpenWrt contract
 
 `packaging/openwrt/netqmon/Makefile` selects architecture-specific static binaries and declares `kmod-sched-core`, `kmod-sched-bpf`, `kmod-sched`, `kmod-ifb`, `ip-full`, `tc-full`, nftables JSON, ELF, and zlib. The procd script maps UCI into environment variables and only selects the priority executable when versions/package metadata match. The support matrix records Linux >=5.8 for ringbuf, Linux >=6.6 for TCX (otherwise netlink), and MIPS ABI tiers.
@@ -33,6 +69,7 @@ The read-only path probe is intentionally constrained to isolated test netns, ex
 - BPF map/program ABI and classid ranges are validated before use.
 - QoS remains opt-in and stale/malformed assignments do not shape or block traffic.
 - Existing qdisc topology is not reconstructed or destroyed.
+- Quality passive stages retain no payloads, do not alter verdicts/accounting and fall back to the normal dataplane when unsupported; active probes are user-space opt-in only.
 
 Primary checks: `cargo test -p netqmon-agent`; `tests/integration/bpf_context.py`; `tests/integration/test_multi_interface_extended.sh`; `tests/integration/ifb_egress_compat.sh`; `tests/integration/openwrt_luci_packaging.sh`; `tests/release/test_openwrt_*.py`.
 

@@ -17,7 +17,7 @@ use super::routes_releases::{self, ReleaseCache};
 use super::session::SessionPayload;
 use crate::CollectorState;
 
-const RESOURCES: [&str; 15] = [
+const RESOURCES: [&str; 16] = [
     "overview",
     "traffic",
     "clients",
@@ -33,6 +33,7 @@ const RESOURCES: [&str; 15] = [
     "icons",
     "rules",
     "policies",
+    "quality",
 ];
 
 pub(super) fn router(collector: CollectorState, secret: Arc<str>, internal: Router) -> Router {
@@ -84,7 +85,9 @@ fn validated_path(path: &str) -> Option<(String, bool)> {
         if segment == "." || segment == ".." {
             return None;
         }
-        let id = if resource == "applications" && index == 0 {
+        let id = if (resource == "applications" && index == 0)
+            || (index == 1 && internal_path == "/internal/quality/applications")
+        {
             segment.strip_prefix("protocol:").unwrap_or(&segment)
         } else {
             &segment
@@ -135,7 +138,8 @@ async fn dispatch(
         }
         _ => return api_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
     };
-    if policy && method != Method::GET && !same_origin(request.headers(), request.uri()) {
+    let protected = policy || path.starts_with("/internal/quality/");
+    if protected && method != Method::GET && !same_origin(request.headers(), request.uri()) {
         return api_error(StatusCode::FORBIDDEN, "invalid origin");
     }
     if let Some(query) = request.uri().query() {
@@ -155,7 +159,7 @@ async fn dispatch(
     *forwarded.uri_mut() = uri;
     *forwarded.method_mut() = method.clone();
     let headers = forwarded.headers_mut();
-    if policy {
+    if protected {
         let Ok(mut bearer) = HeaderValue::from_str(&format!("Bearer {}", session.token)) else {
             return unauthorized();
         };
@@ -167,9 +171,10 @@ async fn dispatch(
             headers.insert(header::ACCEPT_LANGUAGE, value.clone());
         }
     } else {
-        if policy {
+        if protected {
             for name in [
                 header::IF_MATCH,
+                header::HeaderName::from_static("x-expected-quality-revision"),
                 header::HeaderName::from_static("x-expected-policy-version"),
             ] {
                 if let Some(value) = incoming.headers.get(&name) {

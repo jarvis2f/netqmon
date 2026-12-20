@@ -1,0 +1,565 @@
+import { CircleHelp, Plus, Trash2 } from "lucide-react";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
+import { useEffect, useId, useState } from "react";
+import { useTranslations } from "use-intl";
+import { SidePanel } from "@/components/overlays/side-panel";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+import {
+  methods,
+  switches,
+  QualityError,
+  qualityRequest,
+  type QualityData,
+  type Target,
+} from "@/lib/quality";
+
+type HelpKey =
+  | (typeof switches)[number]
+  | "desired"
+  | "upload_bps"
+  | "download_bps"
+  | "targetEnabled"
+  | "confirm"
+  | Exclude<keyof Target, "enabled" | "confirmed" | "id">;
+
+function SettingHelp({ field, name }: { field: HelpKey; name?: string }) {
+  const t = useTranslations("quality");
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  const text = t(`help.${field}`);
+  useEffect(() => {
+    if (!open) return;
+    const dismiss = () => setOpen(false);
+    function onEscape(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        dismiss();
+      }
+    }
+    document.addEventListener("keydown", onEscape, true);
+    window.addEventListener("scroll", dismiss, true);
+    return () => {
+      document.removeEventListener("keydown", onEscape, true);
+      window.removeEventListener("scroll", dismiss, true);
+    };
+  }, [open]);
+  return (
+    <Tooltip open={open} onOpenChange={setOpen}>
+      <TooltipTrigger>
+        <button
+          type="button"
+          aria-describedby={id}
+          onClick={(event) => {
+            event.currentTarget.focus({ preventScroll: true });
+            setOpen(true);
+          }}
+          className="inline-flex size-6 shrink-0 items-center justify-center rounded text-foreground-muted hover:bg-surface-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent"
+        >
+          <CircleHelp className="size-3.5" />
+          <span className="sr-only">
+            {t("about", { name: name ?? t(field) })}
+          </span>
+        </button>
+      </TooltipTrigger>
+      <span hidden id={id}>
+        {text}
+      </span>
+      <TooltipContent
+        align="end"
+        className="max-w-[min(17rem,calc(100vw-1rem))] px-3 py-2 text-xs font-normal leading-relaxed"
+      >
+        {text}
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
+function FieldLabel({
+  field,
+  id,
+}: {
+  field: Exclude<HelpKey, "targetEnabled">;
+  id?: string;
+}) {
+  const t = useTranslations("quality");
+  return (
+    <div className="flex items-center gap-0.5 font-medium">
+      {id ? <label htmlFor={id}>{t(field)}</label> : <span>{t(field)}</span>}
+      <SettingHelp field={field} />
+    </div>
+  );
+}
+
+const limits = {
+  port: { min: 1, max: 65535 },
+  interval_seconds: { min: 10, max: 86400 },
+  timeout_ms: { min: 200, max: 10000 },
+};
+const ports = { icmp: 0, tcp: 443, dns: 53, https: 443 };
+function newTarget(host = ""): Target {
+  return {
+    id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
+      n.toString(16).padStart(2, "0"),
+    ).join(""),
+    label: host,
+    host,
+    family: "ipv4",
+    method: host === "system-dns.invalid" ? "dns" : "icmp",
+    port: host === "system-dns.invalid" ? 53 : 0,
+    path: null,
+    interval_seconds: host === "system-dns.invalid" ? 30 : 5,
+    timeout_ms: 2000,
+    enabled: true,
+    confirmed: false,
+  };
+}
+export function QualitySettings({
+  data,
+  onClose,
+  reload,
+}: {
+  data: Pick<QualityData, "status" | "config">;
+  onClose: () => void;
+  reload: () => void;
+}) {
+  const t = useTranslations("quality");
+  const a = useTranslations("common.actions");
+  const [base, setBase] = useState(data.config);
+  const [draft, setDraft] = useState(base.desired);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const { config, status } = data;
+  const locked = [
+    ...config.reasons,
+    ...status.reason_codes,
+    config.ack_status,
+  ].some((code) => /local.*lock|lock.*local|local_override/i.test(code));
+  const conflict = error === "conflict" || base.revision !== config.revision;
+  const readOnly = locked || saving || conflict;
+  const confirmed = draft.targets.some(
+    (target) => target.enabled && target.confirmed,
+  );
+  const invalid =
+    (draft.active_enabled &&
+      (!confirmed ||
+        draft.targets.some((target) => target.enabled && !target.confirmed))) ||
+    (draft.congestion_enabled && (!draft.active_enabled || !confirmed));
+  const update = (i: number, patch: Partial<Target>) =>
+    setDraft({
+      ...draft,
+      targets: draft.targets.map((item, index) =>
+        index === i ? { ...item, confirmed: false, ...patch } : item,
+      ),
+    });
+  function addTarget(host = "") {
+    const target = newTarget(host);
+    setDraft({ ...draft, targets: [...draft.targets, target] });
+    requestAnimationFrame(() => {
+      document
+        .getElementById(`target-${target.id}`)
+        ?.scrollIntoView({ block: "nearest" });
+    });
+  }
+  const query = new URLSearchParams({ gateway_id: status.gateway_id });
+  async function save() {
+    setSaving(true);
+    setError("");
+    try {
+      await qualityRequest("config", query, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          "If-Match": String(base.revision),
+        },
+        body: JSON.stringify(draft),
+      });
+      reload();
+      onClose();
+    } catch (err) {
+      setError(
+        err instanceof QualityError && err.status === 409
+          ? "conflict"
+          : err instanceof QualityError && err.status === 403
+            ? "denied"
+            : "saveError",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+  async function reset() {
+    setSaving(true);
+    try {
+      const fresh = await qualityRequest<typeof config>("config", query, {});
+      setBase(fresh);
+      setDraft(fresh.desired);
+      setError("");
+      reload();
+    } catch {
+      setError("loadError");
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <SidePanel
+      open
+      width="lg"
+      onClose={() => {
+        if (!saving) onClose();
+      }}
+      title={t("settings")}
+      subtitle={t("revision", {
+        revision: config.revision,
+        ack: config.ack_status,
+      })}
+      footerActions={
+        <div className="w-full space-y-2">
+          {(locked || conflict || error || invalid) && (
+            <p role="alert" className="text-xs text-warning">
+              {t(
+                locked
+                  ? "local"
+                  : conflict
+                    ? "conflict"
+                    : error || "confirmRequired",
+              )}
+            </p>
+          )}
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" disabled={saving} onClick={onClose}>
+              {a("cancel")}
+            </Button>
+            {conflict ? (
+              <Button disabled={saving} onClick={reset}>
+                {t("reload")}
+              </Button>
+            ) : (
+              <Button
+                type="submit"
+                form="quality-settings"
+                disabled={saving || locked || invalid}
+              >
+                {a("saveChanges")}
+              </Button>
+            )}
+          </div>
+        </div>
+      }
+    >
+      <form
+        id="quality-settings"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!saving && !locked && !conflict && !invalid) void save();
+        }}
+      >
+        <fieldset className="min-w-0 space-y-5 text-xs">
+          {config.reasons.length > 0 && (
+            <p className="break-words text-warning">
+              {config.reasons.join(" · ")}
+            </p>
+          )}
+          <section className="overflow-hidden rounded-lg border border-border">
+            <div className="grid grid-cols-[minmax(0,1fr)_4.5rem_4.5rem] items-center bg-surface-subtle px-3 py-2 text-center text-[11px] text-foreground-muted">
+              <h3 className="text-left text-xs font-semibold text-foreground">
+                {t("monitoringOptions")}
+              </h3>
+              <div className="flex justify-center">
+                <FieldLabel field="desired" />
+              </div>
+              <span>{t("effective")}</span>
+            </div>
+            {switches.map((key) => {
+              const pro =
+                [
+                  "deep_enabled",
+                  "retransmission_enabled",
+                  "congestion_enabled",
+                ].includes(key) && !status.pro;
+              const effective = config.effective?.[key];
+              return (
+                <div
+                  key={key}
+                  className="grid grid-cols-[minmax(0,1fr)_4.5rem_4.5rem] items-center border-t border-border px-3 py-2"
+                >
+                  <div className="flex flex-wrap items-center gap-x-1">
+                    <FieldLabel field={key} />
+                    {pro && (
+                      <span className="rounded bg-surface-subtle px-1.5 py-0.5 text-[10px] font-medium text-foreground-muted">
+                        · Pro
+                      </span>
+                    )}
+                  </div>
+                  <Switch
+                    className="justify-self-center"
+                    aria-label={t(key)}
+                    checked={draft[key]}
+                    disabled={readOnly || pro}
+                    onCheckedChange={(checked) =>
+                      setDraft({ ...draft, [key]: checked })
+                    }
+                  />
+                  <span
+                    className={
+                      effective
+                        ? "justify-self-center rounded bg-success-soft px-2 py-0.5 text-success"
+                        : "justify-self-center text-foreground-muted"
+                    }
+                  >
+                    {effective == null ? "—" : t(effective ? "on" : "off")}
+                  </span>
+                </div>
+              );
+            })}
+          </section>
+          <section className="space-y-2">
+            <h3 className="text-sm font-semibold">{t("capacity")}</h3>
+            <div className="grid grid-cols-2 items-end gap-3">
+              {(["upload_bps", "download_bps"] as const).map((key) => (
+                <div
+                  key={key}
+                  className="flex min-w-0 flex-col justify-end gap-1"
+                >
+                  <FieldLabel field={key} id={key} />
+                  <Input
+                    id={key}
+                    type="number"
+                    min={0}
+                    disabled={readOnly || !status.pro}
+                    value={draft[key] ?? ""}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        [key]: e.target.value ? Number(e.target.value) : null,
+                      })
+                    }
+                  />
+                  <p className="text-[11px] text-foreground-muted">
+                    {t("effective")} ·{" "}
+                    {config.effective?.[key]?.toLocaleString() ?? "—"}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </section>
+          <div className="space-y-1 border-t border-border pt-4">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold">{t("targets")}</h3>
+              <Button size="sm" disabled={readOnly} onClick={() => addTarget()}>
+                <Plus />
+                {t("add")}
+              </Button>
+            </div>
+            <p className="leading-relaxed text-foreground-muted">
+              {t("consent")}
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {[
+              "1.1.1.1",
+              "8.8.8.8",
+              "upstream-gateway.invalid",
+              "system-dns.invalid",
+            ].map((host) => (
+              <Button
+                key={host}
+                disabled={readOnly}
+                variant="outline"
+                size="sm"
+                onClick={() => addTarget(host)}
+              >
+                {host === "upstream-gateway.invalid"
+                  ? t("gatewayPreset")
+                  : host === "system-dns.invalid"
+                    ? t("dnsPreset")
+                    : t("preset", { host })}
+              </Button>
+            ))}
+          </div>
+          <details className="rounded-lg border border-border p-3">
+            <summary className="cursor-pointer font-medium">
+              {t("effective")} · {t("targets")}
+            </summary>
+            {config.effective?.targets?.length ? (
+              config.effective.targets.map((target) => (
+                <div
+                  key={target.id}
+                  className="mt-2 break-all text-foreground-secondary"
+                >
+                  {target.label} · {target.host} · {target.method.toUpperCase()}{" "}
+                  {target.port || ""} · {target.family.toUpperCase()} ·{" "}
+                  {target.path || "—"} · {t(target.enabled ? "on" : "off")}
+                </div>
+              ))
+            ) : (
+              <p className="mt-2 text-foreground-muted">—</p>
+            )}
+          </details>
+          {draft.targets.map((target, i) => (
+            <div
+              key={target.id}
+              id={`target-${target.id}`}
+              className="scroll-my-3 space-y-3 rounded-lg border border-border p-3"
+            >
+              <div className="-mx-3 -mt-3 flex rounded-t-lg items-center justify-between gap-2 border-b border-border bg-surface-subtle px-3 py-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <Switch
+                    aria-label={t("targetEnabled", {
+                      name: target.label || String(i + 1),
+                    })}
+                    disabled={readOnly}
+                    checked={target.enabled}
+                    onCheckedChange={(enabled) => update(i, { enabled })}
+                  />
+                  <span className="truncate font-medium">
+                    {target.label || t("targetNumber", { number: i + 1 })}
+                  </span>
+                  <SettingHelp
+                    field="targetEnabled"
+                    name={t("targetEnabled", {
+                      name: target.label || String(i + 1),
+                    })}
+                  />
+                </div>
+                <Button
+                  disabled={readOnly}
+                  variant="ghost"
+                  className="text-destructive"
+                  size="xs"
+                  onClick={() =>
+                    setDraft({
+                      ...draft,
+                      targets: draft.targets.filter((item) => item !== target),
+                    })
+                  }
+                >
+                  <Trash2 />
+                  {t("remove")}
+                </Button>
+              </div>
+              <div className="grid grid-cols-2 items-end gap-3">
+                {(["label", "host", "path"] as const).map((key) => (
+                  <div key={key} className="min-w-0">
+                    <FieldLabel field={key} id={target.id + "-" + key} />
+                    <Input
+                      id={target.id + "-" + key}
+                      disabled={readOnly}
+                      required={key !== "path"}
+                      value={target[key] ?? ""}
+                      onChange={(e) =>
+                        update(i, {
+                          [key]: e.target.value || (key === "path" ? null : ""),
+                        })
+                      }
+                    />
+                  </div>
+                ))}
+                {(["family", "method"] as const).map((key) => (
+                  <div key={key} className="min-w-0">
+                    <FieldLabel field={key} />
+                    <Select
+                      className="block w-full"
+                      disabled={readOnly}
+                      value={target[key]}
+                      onValueChange={(value) => {
+                        if (key === "family") {
+                          update(i, { family: value as Target["family"] });
+                          return;
+                        }
+                        const method = value as Target["method"];
+                        update(i, {
+                          method,
+                          port: ports[method],
+                          interval_seconds: method === "icmp" ? 5 : 30,
+                        });
+                      }}
+                    >
+                      <SelectTrigger
+                        className="w-full"
+                        aria-label={t(key)}
+                        onKeyDown={(event) => {
+                          if (
+                            event.key === "Escape" &&
+                            event.currentTarget.getAttribute(
+                              "aria-expanded",
+                            ) === "true"
+                          ) {
+                            event.preventDefault();
+                          }
+                        }}
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {(key === "method" ? methods : ["ipv4", "ipv6"]).map(
+                          (v) => (
+                            <SelectItem value={v} key={v}>
+                              {v.toUpperCase()}
+                            </SelectItem>
+                          ),
+                        )}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                ))}
+                {(["port", "interval_seconds", "timeout_ms"] as const).map(
+                  (key) => (
+                    <div key={key} className="min-w-0">
+                      <FieldLabel field={key} id={target.id + "-" + key} />
+                      <Input
+                        required
+                        id={target.id + "-" + key}
+                        disabled={
+                          readOnly ||
+                          (key === "port" && target.method === "icmp")
+                        }
+                        type="number"
+                        min={
+                          key === "interval_seconds" && target.method === "icmp"
+                            ? 2
+                            : limits[key].min
+                        }
+                        max={limits[key].max}
+                        value={target[key] || ""}
+                        onChange={(e) =>
+                          update(i, { [key]: Number(e.target.value) })
+                        }
+                      />
+                    </div>
+                  ),
+                )}
+              </div>
+              <div className="flex items-center border-t border-border pt-2">
+                <label className="flex items-center gap-2">
+                  <input
+                    disabled={readOnly}
+                    className="accent-accent"
+                    type="checkbox"
+                    checked={target.confirmed}
+                    onChange={(e) => update(i, { confirmed: e.target.checked })}
+                  />
+                  {t("confirm")}
+                </label>
+                <SettingHelp field="confirm" />
+              </div>
+            </div>
+          ))}
+        </fieldset>
+      </form>
+    </SidePanel>
+  );
+}

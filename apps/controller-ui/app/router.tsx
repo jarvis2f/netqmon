@@ -47,8 +47,10 @@ const CLIENT_DETAIL_TABS = new Set([
   "ports",
   "flows",
   "behaviors",
+  "quality",
 ]);
 const APPLICATION_DETAIL_TABS = new Set([
+  "quality",
   "overview",
   "clients",
   "domains",
@@ -220,6 +222,7 @@ function ClientDetailRoute() {
           | "ports"
           | "flows"
           | "behaviors"
+          | "quality"
       }
     />
   );
@@ -265,7 +268,13 @@ function ApplicationDetailRoute() {
       initialFrom={initialFrom}
       initialTo={initialTo}
       initialTab={
-        tab as "overview" | "clients" | "domains" | "destinations" | "flows"
+        tab as
+          | "quality"
+          | "overview"
+          | "clients"
+          | "domains"
+          | "destinations"
+          | "flows"
       }
     />
   );
@@ -429,6 +438,14 @@ export const router = createBrowserRouter([
           {
             path: "/flows",
             element: <FlowsRoute />,
+          },
+          {
+            path: "/network-quality",
+            lazy: async () => ({
+              Component: (
+                await import("@/components/dashboard/network-quality-dashboard")
+              ).NetworkQualityDashboard,
+            }),
           },
           {
             path: "/insights",

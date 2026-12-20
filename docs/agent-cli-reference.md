@@ -60,6 +60,10 @@ netqmon-agent doctor
 * **TC Filter Attach**: Tests attachment modes on network devices (TCX or Netlink TC fallback).
 * **Resource Limits**: Checks `RLIMIT_MEMLOCK` memory lock limits required for BPF map allocations.
 * **Network & Conntrack**: Validates device operational status, IP addressing, and connection tracking tables.
+* **Network quality**: Reports quality probe capabilities, local effective quality targets and runtime status:
+  * `quality methods=icmp,tcp,dns,https icmp_v4_permission=... icmp_v6_permission=... queue_max_bytes=...`
+  * `quality runtime ...` from `/var/run/netqmon-quality.status` when fresh, otherwise `quality queue_drops=unknown (offline)`
+  * `quality local enabled=... active=...` plus one `quality target=...` line per effective target. Local effective targets exclude unconfirmed, disabled or locally disallowed targets. See [Network quality operations](network-quality.md).
 
 ---
 
@@ -253,7 +257,50 @@ backend = "auto"              # TC attachment backend: "auto", "tcx", or "netlin
 tc_priority = 49152           # Classic TC filter priority
 tc_handle = 1313946881        # Classic TC filter handle (0x4e514d01)
 tcx_order = "last"            # TCX link ordering: "first" or "last" (default: "last")
+
+# Local network quality defaults and hard limits. Remote Controller settings
+# only override fields not locked locally; see docs/network-quality.md.
+[network_quality]
+enabled = true                     # false disables the quality worker and passive BPF stages
+passive_enabled = true             # basic passive observation default-on
+active_enabled = false             # active probes off until confirmed targets exist
+deep_enabled = false               # Pro deep detail; requires an active Pro license
+retransmission_enabled = false     # requires deep detail, Pro and offload disabled
+congestion_enabled = false         # requires active target and an active Pro license
+remote_config_enabled = true       # false rejects controller desired values
+allow_external_targets = true      # false restricts probes to allowed/private targets
+dns_tcp_fallback = false           # retry truncated DNS probe responses over TCP
+max_concurrent_probes = 4          # 1..=4
+max_targets = 8                    # 1..=8
+max_probe_streams = 16             # 1..=32; also caps accepted target count with max_targets
+queue_max_bytes = 1048576          # 4096..=1048576, 1 MiB default
+timeout_ms = 2000                  # 200..=10000 default probe timeout
+handshake_timeout_seconds = 10     # 3..=30 passive TCP handshake completion deadline, default 10
+interface_interval_seconds = 5     # 5..=60 netlink interface sampling interval
+# source_address = "192.168.1.2"   # optional local probe source IP
+# allowed_wans = ["wan1"]          # optional egress device names; target path must match
+# allowed_methods = ["icmp", "tcp", "dns", "https"]
+# allowlist = ["203.0.113.10"]     # strict allowlist when set; resolved private addresses need it
+# denylist = []
+# locked_fields = ["active_enabled", "upload_bps"]
+upload_bps = 0
+download_bps = 0
+
+[[network_quality.targets]]
+id = "probe-https"
+label = "Example HTTPS"
+host = "example.com"
+family = "ipv4"
+method = "https"                   # icmp | tcp | dns | https
+port = 443
+path = ""                          # optional egress device
+interval_seconds = 30              # >=2 for icmp, >=10 otherwise, <=86400
+timeout_ms = 2000                  # 200..=10000
+enabled = false                    # only enabled && confirmed targets run when active_enabled
+confirmed = false                  # explicit consent; modifying UI target resets this
 ```
+
+TOML/UCI target entries may group methods with `methods = ["icmp", "tcp"]` (and optional `<method>_interval_seconds` fields). Each method becomes a distinct target id (`<id>-<method>` for a group). If `confirmed` is omitted for a local target, it defaults to `enabled`; set an explicit `confirmed = false` when you want to keep a target disabled. `upstream-gateway.invalid` (ICMP) and `system-dns.invalid` (DNS port 53) are dynamic presets, not real DNS names; they still require confirmation and their resolved addresses remain subject to local allowlist/private-address policy.
 
 ---
 
@@ -278,6 +325,41 @@ Every configuration option can be overridden via environment variables:
 | `NETQMON_LOG_LEVEL` | `log_level` | `info` |
 | `NETQMON_SOCKET_PATH` | *(Diagnostics socket)* | `/var/run/netqmon-agent.sock` |
 
+### Network quality environment variables
+
+Every option under `[network_quality]` can also be set through `NETQMON_QUALITY_<UPPERCASE_NAME>` (the OpenWrt procd/LuCI mapping is `quality_<name>`). Boolean values accept `true`/`false` or `1`/`0`; JSON arrays are used for lists and `NETQMON_QUALITY_TARGETS` is a JSON array of target objects (the same shape as the TOML/UCI targets, including optional `methods` grouping). `NETQMON_QUALITY_SOURCE_ADDRESS` takes an IP address.
+
+| Environment Variable | Range / default | Notes |
+| :--- | :--- | :--- |
+| `NETQMON_QUALITY_ENABLED` | bool; default on | `false` skips spawning the quality worker and minimizes/disables passive quality maps; traffic/policy remain. |
+| `NETQMON_QUALITY_PASSIVE_ENABLED` | bool; default on | Basic passive observation; effective value is masked by `enabled`. |
+| `NETQMON_QUALITY_ACTIVE_ENABLED` | bool; default off | Active probes; only `enabled && confirmed` targets run. Basic tier (no Pro required). |
+| `NETQMON_QUALITY_DEEP_ENABLED` | bool; default off | Pro deep detail; requires passive observation and an active Pro license. |
+| `NETQMON_QUALITY_RETRANSMISSION_ENABLED` | bool; default off | Pro; requires deep detail, an active Pro license and software/hardware flow offload confirmed disabled. |
+| `NETQMON_QUALITY_CONGESTION_ENABLED` | bool; default off | Pro; requires `active_enabled`, an enabled confirmed target and an active Pro license. |
+| `NETQMON_QUALITY_REMOTE_CONFIG_ENABLED` | bool; default on | `false` rejects Controller desired settings and reports `local_disabled`. |
+| `NETQMON_QUALITY_ALLOW_EXTERNAL_TARGETS` | bool; default on | `false` blocks public probe targets (private targets still require local policy permission). |
+| `NETQMON_QUALITY_DNS_TCP_FALLBACK` | bool; default off | Retry truncated DNS probe responses over TCP. |
+| `NETQMON_QUALITY_UPLOAD_BPS`, `NETQMON_QUALITY_DOWNLOAD_BPS` | u64; default 0 | Link capacity used for utilization percentages. |
+| `NETQMON_QUALITY_MAX_CONCURRENT_PROBES` | 1–4; default 4 | Concurrent active probes. |
+| `NETQMON_QUALITY_MAX_TARGETS` | 1–8; default 8 | Maximum targets. |
+| `NETQMON_QUALITY_MAX_PROBE_STREAMS` | 1–32; default 16 | Maximum probe streams; target count is also capped by `min(max_targets, max_probe_streams)`. |
+| `NETQMON_QUALITY_QUEUE_MAX_BYTES` | 4096–1048576; default 1048576 | Quality report queue; entries older than 30 minutes or over limit are dropped/counted. |
+| `NETQMON_QUALITY_TIMEOUT_MS` | 200–10000; default 2000 | Default target timeout; effective per-target timeouts are clamped to this cap. |
+| `NETQMON_QUALITY_HANDSHAKE_TIMEOUT_SECONDS` | 3–30; default 10 | Local passive TCP handshake completion deadline in seconds; out-of-range values are rejected at configuration load. Local only, not a Controller desired field. |
+| `NETQMON_QUALITY_INTERFACE_INTERVAL_SECONDS` | 5–60; default 5 | Read-only netlink interface/qdisc sampling interval; emits link counter/rate deltas and per-qdisc backlog/qlen gauges plus drop/requeue/overlimit deltas. |
+| `NETQMON_QUALITY_SOURCE_ADDRESS` | IP address | Local source IP for active probes. |
+| `NETQMON_QUALITY_TARGETS` | JSON array | Local targets; <=8 total; enabled targets must be confirmed and satisfy method/WAN/address policy. |
+| `NETQMON_QUALITY_ALLOWED_WANS` | JSON array; <=8 names | Allowed egress device names; when set, target `path` must be non-empty and one of them. |
+| `NETQMON_QUALITY_ALLOWED_METHODS` | JSON array | Subset of `icmp`, `tcp`, `dns`, `https`; disallowed methods are forced disabled. |
+| `NETQMON_QUALITY_ALLOWLIST` | JSON array of IPs | When set, strict allowlist of resolved probe addresses (including private/loopback addresses). |
+| `NETQMON_QUALITY_DENYLIST` | JSON array of IPs | Always denied resolved probe addresses. |
+| `NETQMON_QUALITY_LOCKED_FIELDS` | JSON array | Subset of `enabled`, `passive_enabled`, `active_enabled`, `deep_enabled`, `retransmission_enabled`, `congestion_enabled`, `upload_bps`, `download_bps`, `targets` that Controller desired settings cannot override. |
+
+Active probes send real traffic and are explicit opt-in: see [Active probing: consent and privacy](network-quality.md#active-probing-consent-and-privacy). Local limits/locks win over Controller settings; see [Configuration and precedence](network-quality.md#configuration-and-precedence).
+
+Config sync advertises basic probe capabilities (`tcp`, `dns`, `https`, `netlink`; `icmp_v4`/`icmp_v6` only when that ICMP probe socket can be opened; `passive_tcp`/`passive_dns` only while passive quality is available) and reports effective settings and ACK state. If passive quality is unavailable, effective `passive_enabled`, `deep_enabled` and `retransmission_enabled` are masked off with ACK reason `passive_unavailable`; retransmission also stays off when offloading is not confirmed disabled. Any gateway credential change ends the current quality session, generates a new random stream ID and reruns config sync.
+
 ---
 
 ## 5. OpenWrt UCI Integration
@@ -297,3 +379,12 @@ uci commit netqmon
 # Restart agent service
 /etc/init.d/netqmon restart
 ```
+
+### Network quality UCI options
+
+The procd service and LuCI Advanced page map `main.quality_<name>` options in `/etc/config/netqmon` to `NETQMON_QUALITY_<NAME>` environment variables for the Agent (for example `quality_enabled`, `quality_remote_config_enabled`, `quality_passive_enabled`, `quality_active_enabled`, `quality_deep_enabled`, `quality_retransmission_enabled`, `quality_congestion_enabled`, `quality_allow_external_targets`, `quality_dns_tcp_fallback`, `quality_upload_bps`, `quality_download_bps`, `quality_max_concurrent_probes`, `quality_max_targets`, `quality_max_probe_streams`, `quality_queue_max_bytes`, `quality_timeout_ms`, `quality_handshake_timeout_seconds`, `quality_interface_interval_seconds`, `quality_source_address`, `quality_targets`, `quality_allowed_wans`, `quality_allowed_methods`, `quality_allowlist`, `quality_denylist`, `quality_locked_fields`). Leaving an option unset inherits the Agent default; the LuCI form also shows an Inherit choice. In particular, `quality_handshake_timeout_seconds` accepts 3–30 seconds, defaults to 10 seconds when absent, and only options present in UCI are exported to the Agent environment.
+
+- `quality_remote_config_enabled='0'` prevents Controller desired quality settings from changing local values; the Agent reports `local_disabled`.
+- `quality_targets` is a JSON array of targets; a locally enabled target authorizes network requests to it. Active probes still require explicit per-target `confirmed` state and `quality_active_enabled='1'` to run.
+- Presets in the Controller UI, including `upstream-gateway.invalid` and `system-dns.invalid`, require explicit confirmation and local address policy (see [Network quality operations](network-quality.md#active-probing-consent-and-privacy)). On OpenWrt, `ip-full`/`tc-full` and kernel permissions determine whether ICMP/TCP/DNS/HTTPS probes and egress binding can run; `netqmon-agent doctor` reports ICMP permissions and effective quality targets.
+- Local runtime diagnostics are in `/var/run/netqmon-quality.status` (mode `0600`, refreshed every 15 seconds) with cumulative `queue_drops` and effective target lines; the Collector exposes committed current-stream health as `dropped_windows`/`last_report_ms` (reason `queue_drop`).

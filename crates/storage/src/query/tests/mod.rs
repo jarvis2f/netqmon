@@ -361,5 +361,6 @@ fn seed_mixed_four_tier_dataset() -> (TempDir, TrafficEngine, i64, i64) {
     (dir, backend, hot_from, minute)
 }
 
+mod pin_snapshot;
 mod routing_and_hot;
 mod rust_engine;

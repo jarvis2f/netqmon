@@ -552,7 +552,7 @@ impl QueryEngine {
             QueryError::InvalidPlan("query timeout exceeds monotonic clock range".into())
         })?;
         let (dir, state, hot) = backend.query_state()?;
-        let snapshot = manifest::pin_for_query(dir)?;
+        let snapshot = pin_query_snapshot(dir, deadline)?;
         let mut sources = Sources::plan(
             plan,
             state,
@@ -1008,6 +1008,26 @@ fn add_budget(
         .checked_add(value)
         .filter(|&sum| sum <= limit)
         .ok_or(QueryError::ScanBudget(resource))
+}
+
+fn pin_query_snapshot(dir: &Path, deadline: Instant) -> Result<Option<QuerySnapshot>, QueryError> {
+    let contention_deadline = Instant::now() + Duration::from_millis(50);
+    loop {
+        check_deadline(deadline)?;
+        match manifest::pin_for_query(dir) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let remaining = contention_deadline
+                    .min(deadline)
+                    .saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    check_deadline(deadline)?;
+                    return Err(QueryError::Busy);
+                }
+                thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
+            result => return Ok(result?),
+        }
+    }
 }
 
 fn check_deadline_io(deadline: Instant) -> io::Result<()> {

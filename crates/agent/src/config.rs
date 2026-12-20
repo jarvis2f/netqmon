@@ -109,6 +109,7 @@ pub enum PoliciesAction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentConfig {
+    pub network_quality: crate::quality::config::NetworkQualityLocalConfig,
     pub interface: String,
     pub interfaces: Vec<String>,
     pub controller_url: String,
@@ -228,6 +229,7 @@ impl std::str::FromStr for LogLevel {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
+            network_quality: Default::default(),
             interface: DEFAULT_INTERFACE.into(),
             interfaces: vec![DEFAULT_INTERFACE.into()],
             controller_url: DEFAULT_CONTROLLER_URL.into(),
@@ -271,6 +273,7 @@ impl Default for AgentConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PartialConfig {
+    network_quality: Option<crate::quality::config::NetworkQualityLocalConfig>,
     sample: Option<PartialSampleConfig>,
     bpf: Option<PartialBpfConfig>,
     topology: Option<PartialTopologyConfig>,
@@ -348,7 +351,9 @@ impl AgentConfig {
         let env_interfaces = env_string(&get_env, "NETQMON_INTERFACES")?
             .map(|value| split_interfaces(&value))
             .transpose()?;
+        config.network_quality.apply_env(&get_env)?;
         config.apply(PartialConfig {
+            network_quality: None,
             sample: None,
             bpf: None,
             topology: None,
@@ -421,6 +426,9 @@ impl AgentConfig {
     }
 
     fn apply(&mut self, partial: PartialConfig) {
+        if let Some(q) = partial.network_quality {
+            self.network_quality = q;
+        }
         if let Some(bpf) = partial.bpf {
             if let Some(value) = bpf.backend {
                 self.attach_backend = value;
@@ -539,6 +547,7 @@ impl AgentConfig {
     }
 
     fn validate(&self) -> Result<()> {
+        self.network_quality.validate()?;
         for (interface, capacity) in &self.policy_interface_capacity_bps {
             if interface.is_empty()
                 || interface.len() > 15
@@ -735,7 +744,10 @@ fn read_toml(path: &Path) -> Result<PartialConfig> {
         .with_context(|| format!("failed to parse config file {}", path.display()))
 }
 
-fn env_string(get_env: &impl Fn(&str) -> Option<OsString>, name: &str) -> Result<Option<String>> {
+pub(crate) fn env_string(
+    get_env: &impl Fn(&str) -> Option<OsString>,
+    name: &str,
+) -> Result<Option<String>> {
     get_env(name)
         .map(|value| {
             value
@@ -745,7 +757,10 @@ fn env_string(get_env: &impl Fn(&str) -> Option<OsString>, name: &str) -> Result
         .transpose()
 }
 
-fn env_number<T>(get_env: &impl Fn(&str) -> Option<OsString>, name: &str) -> Result<Option<T>>
+pub(crate) fn env_number<T>(
+    get_env: &impl Fn(&str) -> Option<OsString>,
+    name: &str,
+) -> Result<Option<T>>
 where
     T: std::str::FromStr,
     T::Err: std::error::Error + Send + Sync + 'static,
@@ -759,7 +774,10 @@ where
         .transpose()
 }
 
-fn env_bool(get_env: &impl Fn(&str) -> Option<OsString>, name: &str) -> Result<Option<bool>> {
+pub(crate) fn env_bool(
+    get_env: &impl Fn(&str) -> Option<OsString>,
+    name: &str,
+) -> Result<Option<bool>> {
     env_string(get_env, name)?
         .map(|value| match value.trim().to_ascii_lowercase().as_str() {
             "true" | "1" => Ok(true),

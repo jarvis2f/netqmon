@@ -7,11 +7,23 @@ pub(crate) fn public_router(state: CollectorState) -> Router {
     // the ingest routes carry no request deadline; the agent's upload timeout
     // bounds the client side instead.
     let ingest = Router::new()
+        .route(
+            "/v1/ingest/quality",
+            post(quality::ingest).layer(RequestBodyLimitLayer::new(
+                netqmon_protocol::quality::WIRE_LIMIT,
+            )),
+        )
         .route("/v1/ingest/telemetry", post(telemetry))
         .route("/v1/ingest/samples", post(samples));
     #[cfg(test)]
     let ingest = ingest.route("/test/ingest-slow", post(slow_ingest_test_handler));
     let control = Router::new()
+        .route(
+            "/v1/agent/quality/config/sync",
+            post(quality::sync).layer(RequestBodyLimitLayer::new(
+                netqmon_protocol::quality::CONFIG_LIMIT,
+            )),
+        )
         .route("/health", get(health))
         .route("/v1/ingest/health", get(health))
         .route("/v1/ingest/enroll", post(enroll))

@@ -115,9 +115,22 @@ docker stats --no-stream netqmon-controller
 
 如果批次仍被拒绝，先看 `storage_error` 指明的资源名，并在重新确认磁盘与内存余量后只调整对应的预算。回退时恢复原值并重建容器即可。
 
+## 网络质量存储预算
+
+网络质量不与上述流量预算共用。它使用独立的单写入者 `quality.sqlite3`（`NETQMON_QUALITY_DB_PATH`，默认位于 `NETQMON_COLLECTOR_DATABASE_PATH` 所在目录），在 `local` 与 `clickhouse` 后端部署中相同；主数据库加 `-wal`、`-shm` 的全局设计上限为 256 MiB。当前实现采用以下水位与保护：
+
+- **192 MiB 维护水位**：执行有界淘汰（每轮最多 500 行、20 ms，客户端/应用明细桶保留期缩短为四分之一），随后执行 `PRAGMA incremental_vacuum(256)` 与 `PRAGMA wal_checkpoint(PASSIVE)`。
+- **232 MiB 明细截止**：停止新的客户端/应用明细投影与更正（基础摘要在安全范围内继续；基础桶保留期减半，明细保持四分之一），尝试带短 busy timeout 的 `RESTART` checkpoint；若被固定读者阻塞则跳过本次重写，之后在仍高于 232 MiB 时删除、vacuum/`PASSIVE` 并尝试 `TRUNCATE`。状态变为 `degraded` 并带原因 `storage_pressure`。
+- **248 MiB 非健康写入守卫**（或主文件预计增长达到 236 MiB）：新的非健康质量观测被拒绝并返回 `503 storage_pressure`，带 `Retry-After: 30`。仅健康批次（`observations` 为空且带健康状态）可在 252 MiB 以下绕过该守卫；配置同步与 UI 配置保存也要求存储低于 252 MiB，否则返回 `storage_pressure`。
+- **约 240 MiB 主文件页上限**（`max_page_count=61440`）与 256 MiB 设计上限。SQLite 磁盘写满错误映射为同样的 `storage_pressure` 响应。
+
+质量存储压力只会影响质量功能，不会拒绝流量遥测或策略下发；流量与策略存储独立于质量存储。在线备份使用 `netqmon-collector quality-backup SOURCE DESTINATION`（只读 schema 版本 1 源库、校验 `quick_check`、不覆盖已存在目标、权限 `0600`；不提供 HTTP 备份端点）；离线备份、恢复与回退步骤见 [网络质量使用指南](network-quality.zh-CN.md)。英文阈值、保留期与 API 行为见 [Network quality operations](network-quality.md#storage-retention-and-pressure)。
+
 ## 另见
 
 - [Controller 配置与端口说明](controller-configuration.zh-CN.md)：完整的环境变量与端口参考。
 - [架构说明](architecture.md)：Collector 与本地存储的边界。
+- [网络质量使用指南](network-quality.zh-CN.md)：网络质量配置、确认、API 边界、备份/恢复与回退。
+- [网络质量未发布候选说明](network-quality-release-notes.md)：默认行为、权限、升级、备份、回退与已知局限摘要。
 
 实现位置：`crates/storage/src/engine/mod.rs`（`budget_limits`、`disk_write_reservation`、`capacity_exhausted`）和 `crates/collector/src/http_ingest.rs`（HTTP 503 映射）。

@@ -1,5 +1,6 @@
 import http from "node:http";
 import { createDemoState, handleDemoInternal } from "./mock-demo.mjs";
+import { createQualityState, handleQualityInternal } from "./mock-quality.mjs";
 
 const gatewayId = "openwrt-dev";
 const token = "netqmon-e2e-session-token";
@@ -805,6 +806,22 @@ function handleInternal(request, response, pathname, params, state) {
   const now = Date.now();
   const scenario = state.scenario;
   const path = pathname.replace(/^\/internal\/?/, "");
+
+  if (
+    handleQualityInternal({
+      request,
+      response,
+      path,
+      params,
+      state,
+      gatewayId,
+      scenario,
+      now,
+      token,
+    })
+  ) {
+    return true;
+  }
 
   if (state.demo) {
     const handled = handleDemoInternal({
@@ -2140,6 +2157,7 @@ export function createMockCollectorServer(options = {}) {
     retention: demoState ? demoState.retention : null,
     iconCache: demoState ? demoState.iconCache : null,
     reporting: demoState ? demoState.reporting : null,
+    quality: createQualityState(),
   };
   return http.createServer((request, response) => {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
@@ -2156,6 +2174,7 @@ export function createMockCollectorServer(options = {}) {
       state.policies = [];
       state.policyEvents = [];
       state.policyRevision = 0;
+      state.quality = createQualityState();
       state.license = {
         installation_id: "00000000-0000-0000-0000-000000000001",
         activated: false,

@@ -68,6 +68,7 @@ pub(crate) use settings::classifier_manager_status_from_path;
 use settings::*;
 pub(crate) fn router() -> Router<CollectorState> {
     let router = Router::new()
+        .merge(crate::quality::router())
         .route("/internal/overview", get(overview))
         .route("/internal/overview/status", get(overview_status))
         .route("/internal/traffic", get(traffic))

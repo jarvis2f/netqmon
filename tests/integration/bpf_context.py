@@ -75,6 +75,81 @@ def lookup_u64(path, key):
     return struct.unpack_from("=Q", bytes(int(byte, 16) for byte in value))[0]
 
 
+def patch_quality_rodata(obj, enabled):
+    """Set the quality enable flags in the object's .rodata initial image."""
+    data = bytearray(obj.read_bytes())
+    assert data[:4] == b"\x7fELF" and data[4:6] == bytes([2, 1]), obj
+    section_offset = struct.unpack_from("<Q", data, 40)[0]
+    section_size, section_count, string_index = struct.unpack_from("<HHH", data, 58)
+    sections = []
+    for index in range(section_count):
+        entry = struct.unpack_from(
+            "<IIQQQQIIQQ", data, section_offset + index * section_size)
+        sections.append({
+            "name_offset": entry[0],
+            "type": entry[1],
+            "offset": entry[4],
+            "size": entry[5],
+            "link": entry[6],
+            "entsize": entry[9],
+        })
+
+    def section_name(section):
+        table = sections[string_index]
+        start = table["offset"] + section["name_offset"]
+        return data[start:data.index(0, start)].decode()
+
+    rodata_index = next(
+        index for index, section in enumerate(sections)
+        if section_name(section) == ".rodata")
+    rodata = sections[rodata_index]
+    symtab = next(section for section in sections if section["type"] == 2)
+    strtab = sections[symtab["link"]]
+    targets = {
+        "quality_basic_enabled": int(enabled),
+        "quality_deep_enabled": int(enabled),
+    }
+    patched = set()
+    for offset in range(symtab["offset"],
+                        symtab["offset"] + symtab["size"],
+                        symtab["entsize"] or 24):
+        name_offset, _, _, section, value, size = struct.unpack_from(
+            "<IBBHQQ", data, offset)
+        if section != rodata_index:
+            continue
+        start = strtab["offset"] + name_offset
+        name = data[start:data.index(0, start)].decode()
+        if name in targets:
+            assert size >= 1 and value < rodata["size"], (obj, name, value, size)
+            data[rodata["offset"] + value] = targets[name]
+            patched.add(name)
+    assert patched == set(targets), (obj, sorted(patched))
+    obj.write_bytes(data)
+
+
+def configure_quality_control(pins):
+    maps = pins / "maps"
+    assert (maps / "quality_control").exists(), pins
+    update(maps / "quality_control", struct.pack("=I", 0),
+           struct.pack("=IIIII", 1, 0x1234, 0, 15, 0))
+
+
+def ipv4_packet(protocol, transport):
+    source = ipaddress.IPv4Address("203.0.113.50").packed
+    destination = ipaddress.IPv4Address("198.51.100.53").packed
+    header = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(transport), 0, 0,
+                         64, protocol, 0, source, destination)
+    return header + transport
+
+
+def quality_probe_packets():
+    dns_payload = (struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0)
+                   + bytes([0]) + struct.pack("!HH", 1, 1))
+    udp = struct.pack("!HHHH", 53000, 53, 8 + len(dns_payload), 0) + dns_payload
+    tcp = struct.pack("!HHIIBBHHH", 53001, 443, 1000, 0, 0x50, 0x02, 65535, 0, 0)
+    return (("dns", ipv4_packet(17, udp)), ("tcp-syn", ipv4_packet(6, tcp)))
+
+
 def verdict(kind, tag=0):
     return (struct.pack("=QQ", time.monotonic_ns() + 60_000_000_000, 1)
             + bytes(32) + CLIENT_MAC + bytes(2) + struct.pack("=IB3x", tag, kind))
@@ -297,6 +372,46 @@ def check_client_priority_packets(pins, work):
         "01", "00", "00", "00")
 
 
+def check_missing_quality_stage(pins, work, quality_enabled):
+    maps = pins / "maps"
+    stages = maps / "packet_stages"
+    keys = (6, 7)
+    if not stages.exists():
+        stages = maps / "quality_stages"
+        keys = (0, 1)
+    assert stages.exists(), sorted(path.name for path in maps.iterdir())
+    update(maps / "l3_ifindexes", struct.pack("=I", 1), bytes([1]))
+    context = work / "quality-ctx"
+    context.write_bytes(bytes(192))
+    packets = quality_probe_packets()
+    baseline = {}
+    for name, raw in packets:
+        packet = work / f"quality-{name}"
+        packet.write_bytes(raw)
+        for program in ("netqmon_ingress", "netqmon_egress"):
+            output = work / f"quality-{name}-{program}-out"
+            result = json.loads(bpf(
+                "-j", "prog", "run", "pinned", pins / "progs" / program,
+                "data_in", packet, "data_out", output, "ctx_in", context))
+            assert result["retval"] == 0, (quality_enabled, name, program, result)
+            assert output.read_bytes() == raw, (name, program, "packet bytes changed")
+            baseline[(name, program)] = result["retval"]
+    for key in keys:
+        bpf("map", "delete", "pinned", stages, "key", "hex",
+            *struct.pack("=I", key).hex(" ").split())
+    for name, raw in packets:
+        packet = work / f"quality-{name}"
+        for program in ("netqmon_ingress", "netqmon_egress"):
+            output = work / f"quality-{name}-{program}-out"
+            result = json.loads(bpf(
+                "-j", "prog", "run", "pinned", pins / "progs" / program,
+                "data_in", packet, "data_out", output, "ctx_in", context))
+            assert result["retval"] == baseline[(name, program)], (
+                quality_enabled, name, program, result)
+            assert output.read_bytes() == raw, (
+                quality_enabled, name, program, "missing quality stage changed packet bytes")
+
+
 def check_missing_continuation(pins, work):
     maps = pins / "maps"
     bpf("map", "delete", "pinned", maps / "packet_stages", "key", "hex", "04", "00", "00", "00")
@@ -336,25 +451,34 @@ def main():
             run(*clang, *(f"-D{define}=1" for define in defines), "-c", ROOT / "bpf/flow.bpf.c",
                 "-o", obj)
             check_subprogram_calls(obj, expected=not mips32)
-            with tempfile.TemporaryDirectory(prefix="nqm-ctx-", dir="/sys/fs/bpf") as pin_dir:
-                pins = Path(pin_dir)
-                (pins / "maps").mkdir()
-                try:
-                    bpf("prog", "loadall", obj, pins / "progs", "type", "classifier",
-                        "pinmaps", pins / "maps")
-                    check_policy(pins, work)
-                    if "NETQMON_QOS_PRIORITY" in defines:
-                        check_client_priority_packets(pins, work)
-                    check_raw_ip(pins, work)
-                    check_ipv6_extensions(pins, work)
-                    if (pins / "maps" / "packet_stages").exists():
-                        check_missing_continuation(pins, work)
-                finally:
-                    # bpffs files must be unlinked before removing their directories.
-                    shutil.rmtree(pins / "progs", ignore_errors=True)
-                    shutil.rmtree(pins / "maps", ignore_errors=True)
-            print(f"{name}: context-independent loading, policy, RAW IP, and IPv6 checks passed",
-                  flush=True)
+            quality_obj = work / "flow-quality.bpf.o"
+            quality_obj.write_bytes(obj.read_bytes())
+            patch_quality_rodata(quality_obj, True)
+            for quality_enabled in (False, True):
+                object_file = quality_obj if quality_enabled else obj
+                with tempfile.TemporaryDirectory(prefix="nqm-ctx-", dir="/sys/fs/bpf") as pin_dir:
+                    pins = Path(pin_dir)
+                    (pins / "maps").mkdir()
+                    try:
+                        bpf("prog", "loadall", object_file, pins / "progs", "type", "classifier",
+                            "pinmaps", pins / "maps")
+                        if quality_enabled:
+                            configure_quality_control(pins)
+                        check_policy(pins, work)
+                        if "NETQMON_QOS_PRIORITY" in defines:
+                            check_client_priority_packets(pins, work)
+                        check_raw_ip(pins, work)
+                        check_ipv6_extensions(pins, work)
+                        check_missing_quality_stage(pins, work, quality_enabled)
+                        if (pins / "maps" / "packet_stages").exists():
+                            check_missing_continuation(pins, work)
+                    finally:
+                        # bpffs files must be unlinked before removing their directories.
+                        shutil.rmtree(pins / "progs", ignore_errors=True)
+                        shutil.rmtree(pins / "maps", ignore_errors=True)
+                mode = "enabled" if quality_enabled else "disabled"
+                print(f"{name} quality {mode}: context-independent loading, policy, RAW IP, "
+                      "IPv6, and quality-stage checks passed", flush=True)
 
 
 if __name__ == "__main__":

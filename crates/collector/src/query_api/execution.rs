@@ -37,6 +37,10 @@ enum QueryLane {
 
 fn lane_for_path(path: &str) -> QueryLane {
     match path {
+        "/internal/quality/status" | "/internal/quality/overview" | "/internal/quality/config" => {
+            QueryLane::Status
+        }
+        p if p.starts_with("/internal/quality/") => QueryLane::Analysis,
         "/internal/insights" | "/internal/settings/diagnostics" => QueryLane::Analysis,
         "/internal/overview" | "/internal/overview/status" | "/internal/settings/license" => {
             QueryLane::Status

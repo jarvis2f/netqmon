@@ -1,0 +1,2708 @@
+{
+  "clock": {
+    "expiry_rule": "now - last_mono > flow_timeout_ms (strict)",
+    "monotonic_injected": true,
+    "monotonic_unit": "ms",
+    "uses_real_time": false,
+    "wall_clock_injected": true
+  },
+  "description": "Synthetic, deterministic network-quality golden fixtures with an independent oracle.",
+  "deterministic": true,
+  "scenarios": [
+    {
+      "config": {
+        "dns_timeout_ms": 2000,
+        "end_mono_ms": 500,
+        "flow_timeout_ms": 5000
+      },
+      "description": "Three flows with handshake and data-ACK RTTs of exactly 10, 50 and 100 ms.",
+      "events": [
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "192.0.2.10",
+            "client_port": 40010,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.10",
+            "server_port": 443
+          },
+          "id": "a1",
+          "mono_ms": 0,
+          "payload_len": 0,
+          "seq": 1,
+          "type": "tcp",
+          "wall_ms": 1700000000000
+        },
+        {
+          "ack": 2,
+          "direction": "s2c",
+          "flags": ["SYN", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.10",
+            "client_port": 40010,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.10",
+            "server_port": 443
+          },
+          "id": "a2",
+          "mono_ms": 10,
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1700000000010
+        },
+        {
+          "ack": 2,
+          "direction": "c2s",
+          "flags": ["ACK"],
+          "flow": {
+            "client_ip": "192.0.2.10",
+            "client_port": 40010,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.10",
+            "server_port": 443
+          },
+          "id": "a3",
+          "mono_ms": 11,
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1700000000011
+        },
+        {
+          "ack": 2,
+          "direction": "c2s",
+          "flags": ["PSH", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.10",
+            "client_port": 40010,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.10",
+            "server_port": 443
+          },
+          "id": "a4",
+          "mono_ms": 20,
+          "payload_len": 100,
+          "seq": 1000,
+          "type": "tcp",
+          "wall_ms": 1700000000020
+        },
+        {
+          "ack": 1100,
+          "direction": "s2c",
+          "flags": ["ACK"],
+          "flow": {
+            "client_ip": "192.0.2.10",
+            "client_port": 40010,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.10",
+            "server_port": 443
+          },
+          "id": "a5",
+          "mono_ms": 30,
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1700000000030,
+          "window": 65535
+        },
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "192.0.2.10",
+            "client_port": 40020,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.10",
+            "server_port": 443
+          },
+          "id": "b1",
+          "mono_ms": 100,
+          "payload_len": 0,
+          "seq": 10,
+          "type": "tcp",
+          "wall_ms": 1700000000100
+        },
+        {
+          "ack": 11,
+          "direction": "s2c",
+          "flags": ["SYN", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.10",
+            "client_port": 40020,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.10",
+            "server_port": 443
+          },
+          "id": "b2",
+          "mono_ms": 150,
+          "payload_len": 0,
+          "seq": 11,
+          "type": "tcp",
+          "wall_ms": 1700000000150
+        },
+        {
+          "ack": 11,
+          "direction": "c2s",
+          "flags": ["PSH", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.10",
+            "client_port": 40020,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.10",
+            "server_port": 443
+          },
+          "id": "b3",
+          "mono_ms": 160,
+          "payload_len": 100,
+          "seq": 2000,
+          "type": "tcp",
+          "wall_ms": 1700000000160
+        },
+        {
+          "ack": 2100,
+          "direction": "s2c",
+          "flags": ["ACK"],
+          "flow": {
+            "client_ip": "192.0.2.10",
+            "client_port": 40020,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.10",
+            "server_port": 443
+          },
+          "id": "b4",
+          "mono_ms": 210,
+          "payload_len": 0,
+          "seq": 11,
+          "type": "tcp",
+          "wall_ms": 1700000000210,
+          "window": 65535
+        },
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "192.0.2.10",
+            "client_port": 40030,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.10",
+            "server_port": 443
+          },
+          "id": "c1",
+          "mono_ms": 250,
+          "payload_len": 0,
+          "seq": 20,
+          "type": "tcp",
+          "wall_ms": 1700000000250
+        },
+        {
+          "ack": 21,
+          "direction": "s2c",
+          "flags": ["SYN", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.10",
+            "client_port": 40030,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.10",
+            "server_port": 443
+          },
+          "id": "c2",
+          "mono_ms": 350,
+          "payload_len": 0,
+          "seq": 21,
+          "type": "tcp",
+          "wall_ms": 1700000000350
+        },
+        {
+          "ack": 21,
+          "direction": "c2s",
+          "flags": ["PSH", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.10",
+            "client_port": 40030,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.10",
+            "server_port": 443
+          },
+          "id": "c3",
+          "mono_ms": 360,
+          "payload_len": 100,
+          "seq": 3000,
+          "type": "tcp",
+          "wall_ms": 1700000000360
+        },
+        {
+          "ack": 3100,
+          "direction": "s2c",
+          "flags": ["ACK"],
+          "flow": {
+            "client_ip": "192.0.2.10",
+            "client_port": 40030,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.10",
+            "server_port": 443
+          },
+          "id": "c4",
+          "mono_ms": 460,
+          "payload_len": 0,
+          "seq": 21,
+          "type": "tcp",
+          "wall_ms": 1700000000460,
+          "window": 65535
+        }
+      ],
+      "expected": {
+        "counters": {
+          "blocked_events": 0,
+          "blocked_flows": 0,
+          "closed_flows": 0,
+          "dns_client_only": 0,
+          "dns_unanswered": 0,
+          "duplicate_events": 0,
+          "expired_flows": 0,
+          "late_events": 0
+        },
+        "dns_samples": [],
+        "flows": [
+          {
+            "epoch": 1,
+            "key": {
+              "af": 4,
+              "client_ip": "192.0.2.10",
+              "client_port": 40010,
+              "protocol": "tcp",
+              "server_ip": "203.0.113.10",
+              "server_port": 443
+            },
+            "out_of_order_segments": 0,
+            "retransmissions": 0,
+            "retransmit_pct": 0.0,
+            "rtt_ms": 10.0,
+            "rtt_samples": 2,
+            "segment_observations": 1,
+            "syn_retries": 0,
+            "unique_segments": 1,
+            "zero_window_events": 0,
+            "zero_window_ms": 0
+          },
+          {
+            "epoch": 1,
+            "key": {
+              "af": 4,
+              "client_ip": "192.0.2.10",
+              "client_port": 40020,
+              "protocol": "tcp",
+              "server_ip": "203.0.113.10",
+              "server_port": 443
+            },
+            "out_of_order_segments": 0,
+            "retransmissions": 0,
+            "retransmit_pct": 0.0,
+            "rtt_ms": 50.0,
+            "rtt_samples": 2,
+            "segment_observations": 1,
+            "syn_retries": 0,
+            "unique_segments": 1,
+            "zero_window_events": 0,
+            "zero_window_ms": 0
+          },
+          {
+            "epoch": 1,
+            "key": {
+              "af": 4,
+              "client_ip": "192.0.2.10",
+              "client_port": 40030,
+              "protocol": "tcp",
+              "server_ip": "203.0.113.10",
+              "server_port": 443
+            },
+            "out_of_order_segments": 0,
+            "retransmissions": 0,
+            "retransmit_pct": 0.0,
+            "rtt_ms": 100.0,
+            "rtt_samples": 2,
+            "segment_observations": 1,
+            "syn_retries": 0,
+            "unique_segments": 1,
+            "zero_window_events": 0,
+            "zero_window_ms": 0
+          }
+        ],
+        "probes": []
+      },
+      "kind": "positive",
+      "name": "rtt_10_50_100ms",
+      "tolerance": {
+        "counts": "exact",
+        "dns_rtt_ms": 0.001,
+        "jitter_ms": 0.001,
+        "retransmit_pct": 0.001,
+        "rtt_ms": 0.001,
+        "timeout_pct": 0.001,
+        "zero_window_ms": 0.0
+      }
+    },
+    {
+      "config": {
+        "dns_timeout_ms": 2000,
+        "end_mono_ms": 700,
+        "flow_timeout_ms": 5000
+      },
+      "description": "TCP retransmit_pct of exactly 1% (99 unique + 1 retransmit) and 5% (95 unique + 5 retransmits) over 100 observed segments; represented with compact series descriptors.",
+      "events": [
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "192.0.2.20",
+            "client_port": 41000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.20",
+            "server_port": 443
+          },
+          "id": "l1-syn",
+          "mono_ms": 0,
+          "payload_len": 0,
+          "seq": 1,
+          "type": "tcp",
+          "wall_ms": 1700000000000
+        },
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "192.0.2.21",
+            "client_port": 41001,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.20",
+            "server_port": 443
+          },
+          "id": "l5-syn",
+          "mono_ms": 10,
+          "payload_len": 0,
+          "seq": 1,
+          "type": "tcp",
+          "wall_ms": 1700000000010
+        },
+        {
+          "ack": 2,
+          "direction": "s2c",
+          "flags": ["SYN", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.20",
+            "client_port": 41000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.20",
+            "server_port": 443
+          },
+          "id": "l1-synack",
+          "mono_ms": 20,
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1700000000020
+        },
+        {
+          "ack": 2,
+          "direction": "s2c",
+          "flags": ["SYN", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.21",
+            "client_port": 41001,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.20",
+            "server_port": 443
+          },
+          "id": "l5-synack",
+          "mono_ms": 50,
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1700000000050
+        },
+        {
+          "ack": 2,
+          "count": 99,
+          "direction": "c2s",
+          "flags": ["PSH", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.20",
+            "client_port": 41000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.20",
+            "server_port": 443
+          },
+          "id": "l1-u",
+          "interval_ms": 1,
+          "mono_ms": 100,
+          "payload_len": 100,
+          "seq_start": 1000,
+          "seq_step": 100,
+          "type": "tcp_series"
+        },
+        {
+          "ack": 2,
+          "direction": "c2s",
+          "flags": ["PSH", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.20",
+            "client_port": 41000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.20",
+            "server_port": 443
+          },
+          "id": "l1-r000",
+          "mono_ms": 300,
+          "payload_len": 100,
+          "seq": 1000,
+          "type": "tcp",
+          "wall_ms": 1700000000300
+        },
+        {
+          "ack": 2,
+          "count": 95,
+          "direction": "c2s",
+          "flags": ["PSH", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.21",
+            "client_port": 41001,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.20",
+            "server_port": 443
+          },
+          "id": "l5-u",
+          "interval_ms": 1,
+          "mono_ms": 400,
+          "payload_len": 100,
+          "seq_start": 5000,
+          "seq_step": 100,
+          "type": "tcp_series"
+        },
+        {
+          "ack": 2,
+          "count": 5,
+          "direction": "c2s",
+          "flags": ["PSH", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.21",
+            "client_port": 41001,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.20",
+            "server_port": 443
+          },
+          "id": "l5-r",
+          "interval_ms": 1,
+          "mono_ms": 600,
+          "payload_len": 100,
+          "seq_start": 5000,
+          "seq_step": 100,
+          "type": "tcp_series"
+        }
+      ],
+      "expected": {
+        "counters": {
+          "blocked_events": 0,
+          "blocked_flows": 0,
+          "closed_flows": 0,
+          "dns_client_only": 0,
+          "dns_unanswered": 0,
+          "duplicate_events": 0,
+          "expired_flows": 0,
+          "late_events": 0
+        },
+        "dns_samples": [],
+        "flows": [
+          {
+            "epoch": 1,
+            "key": {
+              "af": 4,
+              "client_ip": "192.0.2.20",
+              "client_port": 41000,
+              "protocol": "tcp",
+              "server_ip": "203.0.113.20",
+              "server_port": 443
+            },
+            "out_of_order_segments": 0,
+            "retransmissions": 1,
+            "retransmit_pct": 1.0,
+            "rtt_ms": 20.0,
+            "rtt_samples": 1,
+            "segment_observations": 100,
+            "syn_retries": 0,
+            "unique_segments": 99,
+            "zero_window_events": 0,
+            "zero_window_ms": 0
+          },
+          {
+            "epoch": 1,
+            "key": {
+              "af": 4,
+              "client_ip": "192.0.2.21",
+              "client_port": 41001,
+              "protocol": "tcp",
+              "server_ip": "203.0.113.20",
+              "server_port": 443
+            },
+            "out_of_order_segments": 0,
+            "retransmissions": 5,
+            "retransmit_pct": 5.0,
+            "rtt_ms": 40.0,
+            "rtt_samples": 1,
+            "segment_observations": 100,
+            "syn_retries": 0,
+            "unique_segments": 95,
+            "zero_window_events": 0,
+            "zero_window_ms": 0
+          }
+        ],
+        "probes": []
+      },
+      "kind": "positive",
+      "name": "loss_1pct_and_5pct",
+      "tolerance": {
+        "counts": "exact",
+        "dns_rtt_ms": 0.001,
+        "jitter_ms": 0.001,
+        "retransmit_pct": 0.001,
+        "rtt_ms": 0.001,
+        "timeout_pct": 0.001,
+        "zero_window_ms": 0.0
+      }
+    },
+    {
+      "config": {
+        "dns_timeout_ms": 2000,
+        "end_mono_ms": 300,
+        "flow_timeout_ms": 5000
+      },
+      "counterexample": "A naive arrival-order loss estimator reports nonzero loss for these five unique segments.",
+      "description": "Two reordered unique segments are recorded as out-of-order, never as retransmission or packet loss.",
+      "events": [
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "192.0.2.30",
+            "client_port": 42000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.30",
+            "server_port": 443
+          },
+          "id": "o1",
+          "mono_ms": 0,
+          "payload_len": 0,
+          "seq": 1,
+          "type": "tcp",
+          "wall_ms": 1700000000000
+        },
+        {
+          "ack": 2,
+          "direction": "s2c",
+          "flags": ["SYN", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.30",
+            "client_port": 42000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.30",
+            "server_port": 443
+          },
+          "id": "o2",
+          "mono_ms": 20,
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1700000000020
+        },
+        {
+          "ack": 2,
+          "direction": "c2s",
+          "flags": ["PSH", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.30",
+            "client_port": 42000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.30",
+            "server_port": 443
+          },
+          "id": "o3",
+          "mono_ms": 100,
+          "payload_len": 100,
+          "seq": 1000,
+          "type": "tcp",
+          "wall_ms": 1700000000100
+        },
+        {
+          "ack": 2,
+          "direction": "c2s",
+          "flags": ["PSH", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.30",
+            "client_port": 42000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.30",
+            "server_port": 443
+          },
+          "id": "o4",
+          "mono_ms": 101,
+          "payload_len": 100,
+          "seq": 1300,
+          "type": "tcp",
+          "wall_ms": 1700000000101
+        },
+        {
+          "ack": 2,
+          "direction": "c2s",
+          "flags": ["PSH", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.30",
+            "client_port": 42000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.30",
+            "server_port": 443
+          },
+          "id": "o5",
+          "mono_ms": 102,
+          "payload_len": 100,
+          "seq": 1200,
+          "type": "tcp",
+          "wall_ms": 1700000000102
+        },
+        {
+          "ack": 2,
+          "direction": "c2s",
+          "flags": ["PSH", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.30",
+            "client_port": 42000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.30",
+            "server_port": 443
+          },
+          "id": "o6",
+          "mono_ms": 103,
+          "payload_len": 100,
+          "seq": 1100,
+          "type": "tcp",
+          "wall_ms": 1700000000103
+        },
+        {
+          "ack": 2,
+          "direction": "c2s",
+          "flags": ["PSH", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.30",
+            "client_port": 42000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.30",
+            "server_port": 443
+          },
+          "id": "o7",
+          "mono_ms": 104,
+          "payload_len": 100,
+          "seq": 1400,
+          "type": "tcp",
+          "wall_ms": 1700000000104
+        }
+      ],
+      "expected": {
+        "counters": {
+          "blocked_events": 0,
+          "blocked_flows": 0,
+          "closed_flows": 0,
+          "dns_client_only": 0,
+          "dns_unanswered": 0,
+          "duplicate_events": 0,
+          "expired_flows": 0,
+          "late_events": 0
+        },
+        "dns_samples": [],
+        "flows": [
+          {
+            "epoch": 1,
+            "key": {
+              "af": 4,
+              "client_ip": "192.0.2.30",
+              "client_port": 42000,
+              "protocol": "tcp",
+              "server_ip": "203.0.113.30",
+              "server_port": 443
+            },
+            "out_of_order_segments": 2,
+            "retransmissions": 0,
+            "retransmit_pct": 0.0,
+            "rtt_ms": 20.0,
+            "rtt_samples": 1,
+            "segment_observations": 5,
+            "syn_retries": 0,
+            "unique_segments": 5,
+            "zero_window_events": 0,
+            "zero_window_ms": 0
+          }
+        ],
+        "probes": []
+      },
+      "kind": "negative_control",
+      "name": "out_of_order_not_loss",
+      "tolerance": {
+        "counts": "exact",
+        "dns_rtt_ms": 0.001,
+        "jitter_ms": 0.001,
+        "retransmit_pct": 0.001,
+        "rtt_ms": 0.001,
+        "timeout_pct": 0.001,
+        "zero_window_ms": 0.0
+      }
+    },
+    {
+      "config": {
+        "dns_timeout_ms": 2000,
+        "end_mono_ms": 200,
+        "flow_timeout_ms": 5000
+      },
+      "counterexample": "A retried SYN (10 ms after the retry SYN or 40 ms after the first SYN) is not a valid handshake RTT sample; counting it changes rtt_samples and skews rtt_ms.",
+      "description": "SYN retry keeps one flow, counts the retry, ignores duplicate event IDs, and excludes handshake latency from RTT samples; only the 10 ms data ACK contributes.",
+      "events": [
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "192.0.2.40",
+            "client_port": 43000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.40",
+            "server_port": 443
+          },
+          "id": "r1",
+          "mono_ms": 0,
+          "payload_len": 0,
+          "seq": 1,
+          "type": "tcp",
+          "wall_ms": 1700000000000
+        },
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "192.0.2.40",
+            "client_port": 43000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.40",
+            "server_port": 443
+          },
+          "id": "r2",
+          "mono_ms": 30,
+          "payload_len": 0,
+          "seq": 1,
+          "type": "tcp",
+          "wall_ms": 1700000000030
+        },
+        {
+          "ack": 2,
+          "direction": "s2c",
+          "flags": ["SYN", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.40",
+            "client_port": 43000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.40",
+            "server_port": 443
+          },
+          "id": "r3",
+          "mono_ms": 40,
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1700000000040
+        },
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "192.0.2.40",
+            "client_port": 43000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.40",
+            "server_port": 443
+          },
+          "id": "r1",
+          "mono_ms": 45,
+          "payload_len": 0,
+          "seq": 1,
+          "type": "tcp",
+          "wall_ms": 1700000000045
+        },
+        {
+          "ack": 2,
+          "direction": "s2c",
+          "flags": ["SYN", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.40",
+            "client_port": 43000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.40",
+            "server_port": 443
+          },
+          "id": "r3",
+          "mono_ms": 46,
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1700000000046
+        },
+        {
+          "ack": 2,
+          "direction": "c2s",
+          "flags": ["PSH", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.40",
+            "client_port": 43000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.40",
+            "server_port": 443
+          },
+          "id": "r4",
+          "mono_ms": 50,
+          "payload_len": 100,
+          "seq": 1000,
+          "type": "tcp",
+          "wall_ms": 1700000000050
+        },
+        {
+          "ack": 1100,
+          "direction": "s2c",
+          "flags": ["ACK"],
+          "flow": {
+            "client_ip": "192.0.2.40",
+            "client_port": 43000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.40",
+            "server_port": 443
+          },
+          "id": "r5",
+          "mono_ms": 60,
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1700000000060,
+          "window": 65535
+        },
+        {
+          "ack": 2,
+          "direction": "c2s",
+          "flags": ["PSH", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.40",
+            "client_port": 43000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.40",
+            "server_port": 443
+          },
+          "id": "r4",
+          "mono_ms": 61,
+          "payload_len": 100,
+          "seq": 1000,
+          "type": "tcp",
+          "wall_ms": 1700000000061
+        }
+      ],
+      "expected": {
+        "counters": {
+          "blocked_events": 0,
+          "blocked_flows": 0,
+          "closed_flows": 0,
+          "dns_client_only": 0,
+          "dns_unanswered": 0,
+          "duplicate_events": 3,
+          "expired_flows": 0,
+          "late_events": 0
+        },
+        "dns_samples": [],
+        "flows": [
+          {
+            "epoch": 1,
+            "key": {
+              "af": 4,
+              "client_ip": "192.0.2.40",
+              "client_port": 43000,
+              "protocol": "tcp",
+              "server_ip": "203.0.113.40",
+              "server_port": 443
+            },
+            "out_of_order_segments": 0,
+            "retransmissions": 0,
+            "retransmit_pct": 0.0,
+            "rtt_ms": 10.0,
+            "rtt_samples": 1,
+            "segment_observations": 1,
+            "syn_retries": 1,
+            "unique_segments": 1,
+            "zero_window_events": 0,
+            "zero_window_ms": 0
+          }
+        ],
+        "probes": []
+      },
+      "kind": "negative_control",
+      "name": "syn_retry_and_duplicate_events",
+      "tolerance": {
+        "counts": "exact",
+        "dns_rtt_ms": 0.001,
+        "jitter_ms": 0.001,
+        "retransmit_pct": 0.001,
+        "rtt_ms": 0.001,
+        "timeout_pct": 0.001,
+        "zero_window_ms": 0.0
+      }
+    },
+    {
+      "config": {
+        "dns_timeout_ms": 2000,
+        "end_mono_ms": 500,
+        "flow_timeout_ms": 5000
+      },
+      "description": "Two internal clients sharing one NAT public tuple stay distinct; IPv6 stays IPv6; IPv4-mapped IPv6 folds to IPv4.",
+      "events": [
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "192.0.2.2",
+            "client_port": 40000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.10",
+            "server_port": 443
+          },
+          "id": "na1",
+          "mono_ms": 0,
+          "nat": {
+            "client_ip": "198.51.100.1",
+            "client_port": 50000
+          },
+          "payload_len": 0,
+          "seq": 1,
+          "type": "tcp",
+          "wall_ms": 1700000000000
+        },
+        {
+          "ack": 2,
+          "direction": "s2c",
+          "flags": ["SYN", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.2",
+            "client_port": 40000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.10",
+            "server_port": 443
+          },
+          "id": "na2",
+          "mono_ms": 20,
+          "nat": {
+            "client_ip": "198.51.100.1",
+            "client_port": 50000
+          },
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1700000000020
+        },
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "192.0.2.3",
+            "client_port": 40000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.10",
+            "server_port": 443
+          },
+          "id": "nb1",
+          "mono_ms": 30,
+          "nat": {
+            "client_ip": "198.51.100.1",
+            "client_port": 50000
+          },
+          "payload_len": 0,
+          "seq": 1,
+          "type": "tcp",
+          "wall_ms": 1700000000030
+        },
+        {
+          "ack": 2,
+          "direction": "s2c",
+          "flags": ["SYN", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.3",
+            "client_port": 40000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.10",
+            "server_port": 443
+          },
+          "id": "nb2",
+          "mono_ms": 90,
+          "nat": {
+            "client_ip": "198.51.100.1",
+            "client_port": 50000
+          },
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1700000000090
+        },
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "2001:db8::2",
+            "client_port": 40000,
+            "protocol": "tcp",
+            "server_ip": "2001:db8::53",
+            "server_port": 443
+          },
+          "id": "v1",
+          "mono_ms": 100,
+          "payload_len": 0,
+          "seq": 1,
+          "type": "tcp",
+          "wall_ms": 1700000000100
+        },
+        {
+          "ack": 2,
+          "direction": "s2c",
+          "flags": ["SYN", "ACK"],
+          "flow": {
+            "client_ip": "2001:db8::2",
+            "client_port": 40000,
+            "protocol": "tcp",
+            "server_ip": "2001:db8::53",
+            "server_port": 443
+          },
+          "id": "v2",
+          "mono_ms": 130,
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1700000000130
+        },
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "::ffff:192.0.2.2",
+            "client_port": 40001,
+            "protocol": "tcp",
+            "server_ip": "::ffff:203.0.113.10",
+            "server_port": 443
+          },
+          "id": "m1",
+          "mono_ms": 200,
+          "payload_len": 0,
+          "seq": 1,
+          "type": "tcp",
+          "wall_ms": 1700000000200
+        },
+        {
+          "ack": 2,
+          "direction": "s2c",
+          "flags": ["SYN", "ACK"],
+          "flow": {
+            "client_ip": "::ffff:192.0.2.2",
+            "client_port": 40001,
+            "protocol": "tcp",
+            "server_ip": "::ffff:203.0.113.10",
+            "server_port": 443
+          },
+          "id": "m2",
+          "mono_ms": 240,
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1700000000240
+        }
+      ],
+      "expected": {
+        "counters": {
+          "blocked_events": 0,
+          "blocked_flows": 0,
+          "closed_flows": 0,
+          "dns_client_only": 0,
+          "dns_unanswered": 0,
+          "duplicate_events": 0,
+          "expired_flows": 0,
+          "late_events": 0
+        },
+        "dns_samples": [],
+        "flows": [
+          {
+            "epoch": 1,
+            "key": {
+              "af": 4,
+              "client_ip": "192.0.2.2",
+              "client_port": 40000,
+              "protocol": "tcp",
+              "server_ip": "203.0.113.10",
+              "server_port": 443
+            },
+            "out_of_order_segments": 0,
+            "retransmissions": 0,
+            "retransmit_pct": null,
+            "rtt_ms": 20.0,
+            "rtt_samples": 1,
+            "segment_observations": 0,
+            "syn_retries": 0,
+            "unique_segments": 0,
+            "zero_window_events": 0,
+            "zero_window_ms": 0
+          },
+          {
+            "epoch": 1,
+            "key": {
+              "af": 4,
+              "client_ip": "192.0.2.2",
+              "client_port": 40001,
+              "protocol": "tcp",
+              "server_ip": "203.0.113.10",
+              "server_port": 443
+            },
+            "out_of_order_segments": 0,
+            "retransmissions": 0,
+            "retransmit_pct": null,
+            "rtt_ms": 40.0,
+            "rtt_samples": 1,
+            "segment_observations": 0,
+            "syn_retries": 0,
+            "unique_segments": 0,
+            "zero_window_events": 0,
+            "zero_window_ms": 0
+          },
+          {
+            "epoch": 1,
+            "key": {
+              "af": 4,
+              "client_ip": "192.0.2.3",
+              "client_port": 40000,
+              "protocol": "tcp",
+              "server_ip": "203.0.113.10",
+              "server_port": 443
+            },
+            "out_of_order_segments": 0,
+            "retransmissions": 0,
+            "retransmit_pct": null,
+            "rtt_ms": 60.0,
+            "rtt_samples": 1,
+            "segment_observations": 0,
+            "syn_retries": 0,
+            "unique_segments": 0,
+            "zero_window_events": 0,
+            "zero_window_ms": 0
+          },
+          {
+            "epoch": 1,
+            "key": {
+              "af": 6,
+              "client_ip": "2001:db8::2",
+              "client_port": 40000,
+              "protocol": "tcp",
+              "server_ip": "2001:db8::53",
+              "server_port": 443
+            },
+            "out_of_order_segments": 0,
+            "retransmissions": 0,
+            "retransmit_pct": null,
+            "rtt_ms": 30.0,
+            "rtt_samples": 1,
+            "segment_observations": 0,
+            "syn_retries": 0,
+            "unique_segments": 0,
+            "zero_window_events": 0,
+            "zero_window_ms": 0
+          }
+        ],
+        "probes": []
+      },
+      "kind": "identity",
+      "name": "nat_and_ipv6_canonicalization",
+      "tolerance": {
+        "counts": "exact",
+        "dns_rtt_ms": 0.001,
+        "jitter_ms": 0.001,
+        "retransmit_pct": 0.001,
+        "rtt_ms": 0.001,
+        "timeout_pct": 0.001,
+        "zero_window_ms": 0.0
+      }
+    },
+    {
+      "config": {
+        "dns_timeout_ms": 2000,
+        "end_mono_ms": 500,
+        "flow_timeout_ms": 5000
+      },
+      "description": "A reused 5-tuple after RST produces a new lifetime with separate RTT and segment accounting.",
+      "events": [
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "192.0.2.50",
+            "client_port": 45000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.50",
+            "server_port": 443
+          },
+          "id": "t1",
+          "mono_ms": 0,
+          "payload_len": 0,
+          "seq": 100,
+          "type": "tcp",
+          "wall_ms": 1700000000000
+        },
+        {
+          "ack": 101,
+          "direction": "s2c",
+          "flags": ["SYN", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.50",
+            "client_port": 45000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.50",
+            "server_port": 443
+          },
+          "id": "t2",
+          "mono_ms": 10,
+          "payload_len": 0,
+          "seq": 102,
+          "type": "tcp",
+          "wall_ms": 1700000000010
+        },
+        {
+          "ack": 102,
+          "direction": "c2s",
+          "flags": ["PSH", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.50",
+            "client_port": 45000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.50",
+            "server_port": 443
+          },
+          "id": "t3",
+          "mono_ms": 20,
+          "payload_len": 100,
+          "seq": 1000,
+          "type": "tcp",
+          "wall_ms": 1700000000020
+        },
+        {
+          "direction": "s2c",
+          "flags": ["RST"],
+          "flow": {
+            "client_ip": "192.0.2.50",
+            "client_port": 45000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.50",
+            "server_port": 443
+          },
+          "id": "t4",
+          "mono_ms": 30,
+          "payload_len": 0,
+          "seq": 102,
+          "type": "tcp",
+          "wall_ms": 1700000000030
+        },
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "192.0.2.50",
+            "client_port": 45000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.50",
+            "server_port": 443
+          },
+          "id": "t5",
+          "mono_ms": 100,
+          "payload_len": 0,
+          "seq": 200,
+          "type": "tcp",
+          "wall_ms": 1700000000100
+        },
+        {
+          "ack": 201,
+          "direction": "s2c",
+          "flags": ["SYN", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.50",
+            "client_port": 45000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.50",
+            "server_port": 443
+          },
+          "id": "t6",
+          "mono_ms": 200,
+          "payload_len": 0,
+          "seq": 202,
+          "type": "tcp",
+          "wall_ms": 1700000000200
+        },
+        {
+          "ack": 202,
+          "direction": "c2s",
+          "flags": ["PSH", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.50",
+            "client_port": 45000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.50",
+            "server_port": 443
+          },
+          "id": "t7",
+          "mono_ms": 210,
+          "payload_len": 100,
+          "seq": 2000,
+          "type": "tcp",
+          "wall_ms": 1700000000210
+        },
+        {
+          "ack": 2100,
+          "direction": "s2c",
+          "flags": ["ACK"],
+          "flow": {
+            "client_ip": "192.0.2.50",
+            "client_port": 45000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.50",
+            "server_port": 443
+          },
+          "id": "t8",
+          "mono_ms": 310,
+          "payload_len": 0,
+          "seq": 202,
+          "type": "tcp",
+          "wall_ms": 1700000000310,
+          "window": 65535
+        }
+      ],
+      "expected": {
+        "counters": {
+          "blocked_events": 0,
+          "blocked_flows": 0,
+          "closed_flows": 1,
+          "dns_client_only": 0,
+          "dns_unanswered": 0,
+          "duplicate_events": 0,
+          "expired_flows": 0,
+          "late_events": 0
+        },
+        "dns_samples": [],
+        "flows": [
+          {
+            "epoch": 1,
+            "key": {
+              "af": 4,
+              "client_ip": "192.0.2.50",
+              "client_port": 45000,
+              "protocol": "tcp",
+              "server_ip": "203.0.113.50",
+              "server_port": 443
+            },
+            "out_of_order_segments": 0,
+            "retransmissions": 0,
+            "retransmit_pct": 0.0,
+            "rtt_ms": 10.0,
+            "rtt_samples": 1,
+            "segment_observations": 1,
+            "syn_retries": 0,
+            "unique_segments": 1,
+            "zero_window_events": 0,
+            "zero_window_ms": 0
+          },
+          {
+            "epoch": 2,
+            "key": {
+              "af": 4,
+              "client_ip": "192.0.2.50",
+              "client_port": 45000,
+              "protocol": "tcp",
+              "server_ip": "203.0.113.50",
+              "server_port": 443
+            },
+            "out_of_order_segments": 0,
+            "retransmissions": 0,
+            "retransmit_pct": 0.0,
+            "rtt_ms": 100.0,
+            "rtt_samples": 2,
+            "segment_observations": 1,
+            "syn_retries": 0,
+            "unique_segments": 1,
+            "zero_window_events": 0,
+            "zero_window_ms": 0
+          }
+        ],
+        "probes": []
+      },
+      "kind": "identity",
+      "name": "tuple_reuse_after_rst",
+      "tolerance": {
+        "counts": "exact",
+        "dns_rtt_ms": 0.001,
+        "jitter_ms": 0.001,
+        "retransmit_pct": 0.001,
+        "rtt_ms": 0.001,
+        "timeout_pct": 0.001,
+        "zero_window_ms": 0.0
+      }
+    },
+    {
+      "config": {
+        "dns_timeout_ms": 2000,
+        "end_mono_ms": 1500,
+        "flow_timeout_ms": 5000
+      },
+      "counterexample": "Treating the zero-window ACK as an RTT sample or loss changes both quality metrics.",
+      "description": "A zero-window ACK opens a 250 ms stall without becoming an RTT sample or packet loss.",
+      "events": [
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "192.0.2.60",
+            "client_port": 46000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.60",
+            "server_port": 443
+          },
+          "id": "z1",
+          "mono_ms": 0,
+          "payload_len": 0,
+          "seq": 1,
+          "type": "tcp",
+          "wall_ms": 1700000000000
+        },
+        {
+          "ack": 2,
+          "direction": "s2c",
+          "flags": ["SYN", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.60",
+            "client_port": 46000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.60",
+            "server_port": 443
+          },
+          "id": "z2",
+          "mono_ms": 50,
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1700000000050
+        },
+        {
+          "ack": 2,
+          "direction": "s2c",
+          "flags": ["ACK"],
+          "flow": {
+            "client_ip": "192.0.2.60",
+            "client_port": 46000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.60",
+            "server_port": 443
+          },
+          "id": "z3",
+          "mono_ms": 1000,
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1700000001000,
+          "window": 0
+        },
+        {
+          "ack": 2,
+          "direction": "s2c",
+          "flags": ["ACK"],
+          "flow": {
+            "client_ip": "192.0.2.60",
+            "client_port": 46000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.60",
+            "server_port": 443
+          },
+          "id": "z4",
+          "mono_ms": 1250,
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1700000001250,
+          "window": 65535
+        }
+      ],
+      "expected": {
+        "counters": {
+          "blocked_events": 0,
+          "blocked_flows": 0,
+          "closed_flows": 0,
+          "dns_client_only": 0,
+          "dns_unanswered": 0,
+          "duplicate_events": 0,
+          "expired_flows": 0,
+          "late_events": 0
+        },
+        "dns_samples": [],
+        "flows": [
+          {
+            "epoch": 1,
+            "key": {
+              "af": 4,
+              "client_ip": "192.0.2.60",
+              "client_port": 46000,
+              "protocol": "tcp",
+              "server_ip": "203.0.113.60",
+              "server_port": 443
+            },
+            "out_of_order_segments": 0,
+            "retransmissions": 0,
+            "retransmit_pct": null,
+            "rtt_ms": 50.0,
+            "rtt_samples": 1,
+            "segment_observations": 0,
+            "syn_retries": 0,
+            "unique_segments": 0,
+            "zero_window_events": 1,
+            "zero_window_ms": 250
+          }
+        ],
+        "probes": []
+      },
+      "kind": "mixed",
+      "name": "zero_window_stall",
+      "tolerance": {
+        "counts": "exact",
+        "dns_rtt_ms": 0.001,
+        "jitter_ms": 0.001,
+        "retransmit_pct": 0.001,
+        "rtt_ms": 0.001,
+        "timeout_pct": 0.001,
+        "zero_window_ms": 0.0
+      }
+    },
+    {
+      "config": {
+        "dns_timeout_ms": 2000,
+        "end_mono_ms": 100,
+        "flow_timeout_ms": 5000
+      },
+      "counterexample": "An implementation that ingests blocked packets would emit a spurious flow for 192.0.2.70.",
+      "description": "Policy-blocked observations are counted separately and never emit flow quality metrics.",
+      "events": [
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "192.0.2.70",
+            "client_port": 47000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.70",
+            "server_port": 443
+          },
+          "id": "p1",
+          "mono_ms": 0,
+          "payload_len": 0,
+          "policy_action": "block",
+          "seq": 1,
+          "type": "tcp",
+          "wall_ms": 1700000000000
+        },
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "192.0.2.71",
+            "client_port": 47001,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.70",
+            "server_port": 443
+          },
+          "id": "p4",
+          "mono_ms": 0,
+          "payload_len": 0,
+          "seq": 1,
+          "type": "tcp",
+          "wall_ms": 1700000000000
+        },
+        {
+          "ack": 2,
+          "direction": "s2c",
+          "flags": ["SYN", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.70",
+            "client_port": 47000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.70",
+            "server_port": 443
+          },
+          "id": "p2",
+          "mono_ms": 10,
+          "payload_len": 0,
+          "policy_action": "block",
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1700000000010
+        },
+        {
+          "ack": 2,
+          "direction": "c2s",
+          "flags": ["PSH", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.70",
+            "client_port": 47000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.70",
+            "server_port": 443
+          },
+          "id": "p3",
+          "mono_ms": 20,
+          "payload_len": 100,
+          "policy_action": "block",
+          "seq": 1000,
+          "type": "tcp",
+          "wall_ms": 1700000000020
+        },
+        {
+          "ack": 2,
+          "direction": "s2c",
+          "flags": ["SYN", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.71",
+            "client_port": 47001,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.70",
+            "server_port": 443
+          },
+          "id": "p5",
+          "mono_ms": 30,
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1700000000030
+        }
+      ],
+      "expected": {
+        "counters": {
+          "blocked_events": 3,
+          "blocked_flows": 1,
+          "closed_flows": 0,
+          "dns_client_only": 0,
+          "dns_unanswered": 0,
+          "duplicate_events": 0,
+          "expired_flows": 0,
+          "late_events": 0
+        },
+        "dns_samples": [],
+        "flows": [
+          {
+            "epoch": 1,
+            "key": {
+              "af": 4,
+              "client_ip": "192.0.2.71",
+              "client_port": 47001,
+              "protocol": "tcp",
+              "server_ip": "203.0.113.70",
+              "server_port": 443
+            },
+            "out_of_order_segments": 0,
+            "retransmissions": 0,
+            "retransmit_pct": null,
+            "rtt_ms": 30.0,
+            "rtt_samples": 1,
+            "segment_observations": 0,
+            "syn_retries": 0,
+            "unique_segments": 0,
+            "zero_window_events": 0,
+            "zero_window_ms": 0
+          }
+        ],
+        "probes": []
+      },
+      "kind": "negative_control",
+      "name": "policy_block_excluded",
+      "tolerance": {
+        "counts": "exact",
+        "dns_rtt_ms": 0.001,
+        "jitter_ms": 0.001,
+        "retransmit_pct": 0.001,
+        "rtt_ms": 0.001,
+        "timeout_pct": 0.001,
+        "zero_window_ms": 0.0
+      }
+    },
+    {
+      "config": {
+        "dns_timeout_ms": 2000,
+        "end_mono_ms": 5100,
+        "flow_timeout_ms": 5000
+      },
+      "counterexample": "Double-counting client and forward hops yields two samples or 32 ms instead of 30 ms upstream.",
+      "description": "Only dnsmasq-forwarded query/response pairs produce upstream DNS RTT; cached client-only and timed-out forwards do not.",
+      "events": [
+        {
+          "client_ip": "192.0.2.53",
+          "correlation_id": "d1c",
+          "hop": "client",
+          "id": "d1",
+          "mono_ms": 1000,
+          "phase": "query",
+          "qname": "api.example.invalid",
+          "txid": 4097,
+          "type": "dns",
+          "wall_ms": 1700000001000
+        },
+        {
+          "client_ip": "192.0.2.53",
+          "correlation_id": "d1c",
+          "hop": "forward",
+          "id": "d2",
+          "mono_ms": 1001,
+          "phase": "query",
+          "qname": "api.example.invalid",
+          "txid": 8193,
+          "type": "dns",
+          "wall_ms": 1700000001001
+        },
+        {
+          "client_ip": "192.0.2.53",
+          "correlation_id": "d1c",
+          "hop": "forward",
+          "id": "d3",
+          "mono_ms": 1031,
+          "phase": "response",
+          "qname": "api.example.invalid",
+          "rcode": 0,
+          "txid": 8193,
+          "type": "dns",
+          "wall_ms": 1700000001031
+        },
+        {
+          "client_ip": "192.0.2.53",
+          "correlation_id": "d1c",
+          "hop": "client",
+          "id": "d4",
+          "mono_ms": 1032,
+          "phase": "response",
+          "qname": "api.example.invalid",
+          "rcode": 0,
+          "txid": 4097,
+          "type": "dns",
+          "wall_ms": 1700000001032
+        },
+        {
+          "client_ip": "192.0.2.53",
+          "correlation_id": "d1c",
+          "hop": "forward",
+          "id": "d3",
+          "mono_ms": 1035,
+          "phase": "response",
+          "qname": "api.example.invalid",
+          "rcode": 0,
+          "txid": 8193,
+          "type": "dns",
+          "wall_ms": 1700000001035
+        },
+        {
+          "client_ip": "192.0.2.53",
+          "correlation_id": "c2",
+          "hop": "client",
+          "id": "d6",
+          "mono_ms": 2000,
+          "phase": "query",
+          "qname": "cache.example.invalid",
+          "txid": 4098,
+          "type": "dns",
+          "wall_ms": 1700000002000
+        },
+        {
+          "client_ip": "192.0.2.53",
+          "correlation_id": "c2",
+          "hop": "client",
+          "id": "d7",
+          "mono_ms": 2002,
+          "phase": "response",
+          "qname": "cache.example.invalid",
+          "rcode": 0,
+          "txid": 4098,
+          "type": "dns",
+          "wall_ms": 1700000002002
+        },
+        {
+          "client_ip": "192.0.2.53",
+          "correlation_id": "c3",
+          "hop": "forward",
+          "id": "d8",
+          "mono_ms": 3000,
+          "phase": "query",
+          "qname": "lost.example.invalid",
+          "txid": 8195,
+          "type": "dns",
+          "wall_ms": 1700000003000
+        },
+        {
+          "client_ip": "192.0.2.53",
+          "correlation_id": "c3",
+          "hop": "forward",
+          "id": "d9",
+          "mono_ms": 5001,
+          "phase": "response",
+          "qname": "lost.example.invalid",
+          "rcode": 2,
+          "txid": 8195,
+          "type": "dns",
+          "wall_ms": 1700000005001
+        }
+      ],
+      "expected": {
+        "counters": {
+          "blocked_events": 0,
+          "blocked_flows": 0,
+          "closed_flows": 0,
+          "dns_client_only": 1,
+          "dns_unanswered": 1,
+          "duplicate_events": 1,
+          "expired_flows": 0,
+          "late_events": 0
+        },
+        "dns_samples": [
+          {
+            "client_rtt_ms": 32.0,
+            "correlation_id": "d1c",
+            "qname": "api.example.invalid",
+            "rtt_ms": 30.0
+          }
+        ],
+        "flows": [],
+        "probes": []
+      },
+      "kind": "positive",
+      "name": "dnsmasq_forwarded_dns",
+      "tolerance": {
+        "counts": "exact",
+        "dns_rtt_ms": 0.001,
+        "jitter_ms": 0.001,
+        "retransmit_pct": 0.001,
+        "rtt_ms": 0.001,
+        "timeout_pct": 0.001,
+        "zero_window_ms": 0.0
+      }
+    },
+    {
+      "config": {
+        "dns_timeout_ms": 2000,
+        "end_mono_ms": 1800,
+        "flow_timeout_ms": 1000
+      },
+      "counterexample": "Using wall time would prematurely expire the jumped flow or keep the silently expired flows alive.",
+      "description": "Flow expiry uses monotonic time across large wall-clock jumps; a late non-SYN event after expiry is ignored.",
+      "events": [
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "192.0.2.80",
+            "client_port": 48000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.80",
+            "server_port": 443
+          },
+          "id": "w1",
+          "mono_ms": 0,
+          "payload_len": 0,
+          "seq": 1,
+          "type": "tcp",
+          "wall_ms": 1700000000000
+        },
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "192.0.2.81",
+            "client_port": 48001,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.80",
+            "server_port": 443
+          },
+          "id": "e1",
+          "mono_ms": 0,
+          "payload_len": 0,
+          "seq": 1,
+          "type": "tcp",
+          "wall_ms": 1700000000000
+        },
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "192.0.2.82",
+            "client_port": 48002,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.80",
+            "server_port": 443
+          },
+          "id": "i1",
+          "mono_ms": 0,
+          "payload_len": 0,
+          "seq": 1,
+          "type": "tcp",
+          "wall_ms": 1700000000000
+        },
+        {
+          "ack": 2,
+          "direction": "s2c",
+          "flags": ["SYN", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.81",
+            "client_port": 48001,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.80",
+            "server_port": 443
+          },
+          "id": "e2",
+          "mono_ms": 10,
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1700000000000
+        },
+        {
+          "ack": 2,
+          "direction": "s2c",
+          "flags": ["SYN", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.82",
+            "client_port": 48002,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.80",
+            "server_port": 443
+          },
+          "id": "i2",
+          "mono_ms": 20,
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1700000000020
+        },
+        {
+          "ack": 2,
+          "direction": "s2c",
+          "flags": ["SYN", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.80",
+            "client_port": 48000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.80",
+            "server_port": 443
+          },
+          "id": "w2",
+          "mono_ms": 50,
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1699996400000
+        },
+        {
+          "ack": 2,
+          "direction": "c2s",
+          "flags": ["PSH", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.80",
+            "client_port": 48000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.80",
+            "server_port": 443
+          },
+          "id": "w3",
+          "mono_ms": 100,
+          "payload_len": 100,
+          "seq": 1000,
+          "type": "tcp",
+          "wall_ms": 1700090000000
+        },
+        {
+          "ack": 1100,
+          "direction": "s2c",
+          "flags": ["ACK"],
+          "flow": {
+            "client_ip": "192.0.2.80",
+            "client_port": 48000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.80",
+            "server_port": 443
+          },
+          "id": "w4",
+          "mono_ms": 150,
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1699990000000,
+          "window": 65535
+        },
+        {
+          "ack": 2,
+          "direction": "s2c",
+          "flags": ["ACK"],
+          "flow": {
+            "client_ip": "192.0.2.80",
+            "client_port": 48000,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.80",
+            "server_port": 443
+          },
+          "id": "w5",
+          "mono_ms": 1000,
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1700500000000,
+          "window": 65535
+        },
+        {
+          "ack": 2,
+          "direction": "s2c",
+          "flags": ["ACK"],
+          "flow": {
+            "client_ip": "192.0.2.81",
+            "client_port": 48001,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.80",
+            "server_port": 443
+          },
+          "id": "e3",
+          "mono_ms": 1500,
+          "payload_len": 0,
+          "seq": 2,
+          "type": "tcp",
+          "wall_ms": 1699999999000,
+          "window": 65535
+        },
+        {
+          "direction": "c2s",
+          "flags": ["SYN"],
+          "flow": {
+            "client_ip": "192.0.2.81",
+            "client_port": 48001,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.80",
+            "server_port": 443
+          },
+          "id": "e4",
+          "mono_ms": 1600,
+          "payload_len": 0,
+          "seq": 500,
+          "type": "tcp",
+          "wall_ms": 1699992000000
+        },
+        {
+          "ack": 501,
+          "direction": "s2c",
+          "flags": ["SYN", "ACK"],
+          "flow": {
+            "client_ip": "192.0.2.81",
+            "client_port": 48001,
+            "protocol": "tcp",
+            "server_ip": "203.0.113.80",
+            "server_port": 443
+          },
+          "id": "e5",
+          "mono_ms": 1700,
+          "payload_len": 0,
+          "seq": 502,
+          "type": "tcp",
+          "wall_ms": 1700007000000
+        }
+      ],
+      "expected": {
+        "counters": {
+          "blocked_events": 0,
+          "blocked_flows": 0,
+          "closed_flows": 0,
+          "dns_client_only": 0,
+          "dns_unanswered": 0,
+          "duplicate_events": 0,
+          "expired_flows": 2,
+          "late_events": 1
+        },
+        "dns_samples": [],
+        "flows": [
+          {
+            "epoch": 1,
+            "key": {
+              "af": 4,
+              "client_ip": "192.0.2.80",
+              "client_port": 48000,
+              "protocol": "tcp",
+              "server_ip": "203.0.113.80",
+              "server_port": 443
+            },
+            "out_of_order_segments": 0,
+            "retransmissions": 0,
+            "retransmit_pct": 0.0,
+            "rtt_ms": 50.0,
+            "rtt_samples": 2,
+            "segment_observations": 1,
+            "syn_retries": 0,
+            "unique_segments": 1,
+            "zero_window_events": 0,
+            "zero_window_ms": 0
+          },
+          {
+            "epoch": 1,
+            "key": {
+              "af": 4,
+              "client_ip": "192.0.2.81",
+              "client_port": 48001,
+              "protocol": "tcp",
+              "server_ip": "203.0.113.80",
+              "server_port": 443
+            },
+            "out_of_order_segments": 0,
+            "retransmissions": 0,
+            "retransmit_pct": null,
+            "rtt_ms": 10.0,
+            "rtt_samples": 1,
+            "segment_observations": 0,
+            "syn_retries": 0,
+            "unique_segments": 0,
+            "zero_window_events": 0,
+            "zero_window_ms": 0
+          },
+          {
+            "epoch": 2,
+            "key": {
+              "af": 4,
+              "client_ip": "192.0.2.81",
+              "client_port": 48001,
+              "protocol": "tcp",
+              "server_ip": "203.0.113.80",
+              "server_port": 443
+            },
+            "out_of_order_segments": 0,
+            "retransmissions": 0,
+            "retransmit_pct": null,
+            "rtt_ms": 100.0,
+            "rtt_samples": 1,
+            "segment_observations": 0,
+            "syn_retries": 0,
+            "unique_segments": 0,
+            "zero_window_events": 0,
+            "zero_window_ms": 0
+          },
+          {
+            "epoch": 1,
+            "key": {
+              "af": 4,
+              "client_ip": "192.0.2.82",
+              "client_port": 48002,
+              "protocol": "tcp",
+              "server_ip": "203.0.113.80",
+              "server_port": 443
+            },
+            "out_of_order_segments": 0,
+            "retransmissions": 0,
+            "retransmit_pct": null,
+            "rtt_ms": 20.0,
+            "rtt_samples": 1,
+            "segment_observations": 0,
+            "syn_retries": 0,
+            "unique_segments": 0,
+            "zero_window_events": 0,
+            "zero_window_ms": 0
+          }
+        ],
+        "probes": []
+      },
+      "kind": "mixed",
+      "name": "expiry_and_wall_clock_jump",
+      "tolerance": {
+        "counts": "exact",
+        "dns_rtt_ms": 0.001,
+        "jitter_ms": 0.001,
+        "retransmit_pct": 0.001,
+        "rtt_ms": 0.001,
+        "timeout_pct": 0.001,
+        "zero_window_ms": 0.0
+      }
+    },
+    {
+      "config": {
+        "dns_timeout_ms": 2000,
+        "end_mono_ms": 5000,
+        "flow_timeout_ms": 5000
+      },
+      "description": "Independent active ICMP probes report exact 10, 50 and 100 ms mean RTT with zero jitter for constant replies.",
+      "events": [
+        {
+          "count": 3,
+          "default": {
+            "rtt_ms": 10.0,
+            "status": "success"
+          },
+          "id": "icmp-latency-0",
+          "interval_ms": 100,
+          "mono_ms": 0,
+          "protocol": "icmp",
+          "target": "203.0.113.91",
+          "type": "active_probe_series"
+        },
+        {
+          "count": 3,
+          "default": {
+            "rtt_ms": 50.0,
+            "status": "success"
+          },
+          "id": "icmp-latency-1",
+          "interval_ms": 100,
+          "mono_ms": 1000,
+          "protocol": "icmp",
+          "target": "203.0.113.92",
+          "type": "active_probe_series"
+        },
+        {
+          "count": 3,
+          "default": {
+            "rtt_ms": 100.0,
+            "status": "success"
+          },
+          "id": "icmp-latency-2",
+          "interval_ms": 100,
+          "mono_ms": 2000,
+          "protocol": "icmp",
+          "target": "203.0.113.93",
+          "type": "active_probe_series"
+        }
+      ],
+      "expected": {
+        "counters": {
+          "blocked_events": 0,
+          "blocked_flows": 0,
+          "closed_flows": 0,
+          "dns_client_only": 0,
+          "dns_unanswered": 0,
+          "duplicate_events": 0,
+          "expired_flows": 0,
+          "late_events": 0
+        },
+        "dns_samples": [],
+        "flows": [],
+        "probes": [
+          {
+            "attempts": 3,
+            "cancelled": 0,
+            "jitter_ms": 0.0,
+            "jitter_samples": 2,
+            "local_errors": 0,
+            "protocol": "icmp",
+            "rtt_ms": 10.0,
+            "rtt_samples": 3,
+            "successes": 3,
+            "target": "203.0.113.91",
+            "timeout_pct": 0.0,
+            "timeouts": 0,
+            "valid_sends": 3
+          },
+          {
+            "attempts": 3,
+            "cancelled": 0,
+            "jitter_ms": 0.0,
+            "jitter_samples": 2,
+            "local_errors": 0,
+            "protocol": "icmp",
+            "rtt_ms": 50.0,
+            "rtt_samples": 3,
+            "successes": 3,
+            "target": "203.0.113.92",
+            "timeout_pct": 0.0,
+            "timeouts": 0,
+            "valid_sends": 3
+          },
+          {
+            "attempts": 3,
+            "cancelled": 0,
+            "jitter_ms": 0.0,
+            "jitter_samples": 2,
+            "local_errors": 0,
+            "protocol": "icmp",
+            "rtt_ms": 100.0,
+            "rtt_samples": 3,
+            "successes": 3,
+            "target": "203.0.113.93",
+            "timeout_pct": 0.0,
+            "timeouts": 0,
+            "valid_sends": 3
+          }
+        ]
+      },
+      "kind": "positive",
+      "name": "active_icmp_10_50_100ms",
+      "tolerance": {
+        "counts": "exact",
+        "dns_rtt_ms": 0.001,
+        "jitter_ms": 0.001,
+        "retransmit_pct": 0.001,
+        "rtt_ms": 0.001,
+        "timeout_pct": 0.001,
+        "zero_window_ms": 0.0
+      }
+    },
+    {
+      "config": {
+        "dns_timeout_ms": 2000,
+        "end_mono_ms": 20000,
+        "flow_timeout_ms": 5000
+      },
+      "description": "Two active ICMP targets each make 100 valid sends with exactly 1% (1 timeout) and 5% (5 timeouts) timeout ratios.",
+      "events": [
+        {
+          "count": 100,
+          "default": {
+            "rtt_ms": 20.0,
+            "status": "success"
+          },
+          "id": "icmp-1pct",
+          "interval_ms": 100,
+          "mono_ms": 0,
+          "overrides": [
+            {
+              "seq": 50,
+              "status": "timeout"
+            }
+          ],
+          "protocol": "icmp",
+          "target": "203.0.113.94",
+          "type": "active_probe_series"
+        },
+        {
+          "count": 100,
+          "default": {
+            "rtt_ms": 40.0,
+            "status": "success"
+          },
+          "id": "icmp-5pct",
+          "interval_ms": 100,
+          "mono_ms": 0,
+          "overrides": [
+            {
+              "seq": 20,
+              "status": "timeout"
+            },
+            {
+              "seq": 40,
+              "status": "timeout"
+            },
+            {
+              "seq": 60,
+              "status": "timeout"
+            },
+            {
+              "seq": 80,
+              "status": "timeout"
+            },
+            {
+              "seq": 100,
+              "status": "timeout"
+            }
+          ],
+          "protocol": "icmp",
+          "target": "203.0.113.95",
+          "type": "active_probe_series"
+        }
+      ],
+      "expected": {
+        "counters": {
+          "blocked_events": 0,
+          "blocked_flows": 0,
+          "closed_flows": 0,
+          "dns_client_only": 0,
+          "dns_unanswered": 0,
+          "duplicate_events": 0,
+          "expired_flows": 0,
+          "late_events": 0
+        },
+        "dns_samples": [],
+        "flows": [],
+        "probes": [
+          {
+            "attempts": 100,
+            "cancelled": 0,
+            "jitter_ms": 0.0,
+            "jitter_samples": 97,
+            "local_errors": 0,
+            "protocol": "icmp",
+            "rtt_ms": 20.0,
+            "rtt_samples": 99,
+            "successes": 99,
+            "target": "203.0.113.94",
+            "timeout_pct": 1.0,
+            "timeouts": 1,
+            "valid_sends": 100
+          },
+          {
+            "attempts": 100,
+            "cancelled": 0,
+            "jitter_ms": 0.0,
+            "jitter_samples": 90,
+            "local_errors": 0,
+            "protocol": "icmp",
+            "rtt_ms": 40.0,
+            "rtt_samples": 95,
+            "successes": 95,
+            "target": "203.0.113.95",
+            "timeout_pct": 5.0,
+            "timeouts": 5,
+            "valid_sends": 100
+          }
+        ]
+      },
+      "kind": "positive",
+      "name": "active_icmp_timeout_1pct_and_5pct",
+      "tolerance": {
+        "counts": "exact",
+        "dns_rtt_ms": 0.001,
+        "jitter_ms": 0.001,
+        "retransmit_pct": 0.001,
+        "rtt_ms": 0.001,
+        "timeout_pct": 0.001,
+        "zero_window_ms": 0.0
+      }
+    },
+    {
+      "config": {
+        "dns_timeout_ms": 2000,
+        "end_mono_ms": 20000,
+        "flow_timeout_ms": 5000
+      },
+      "counterexample": "Counting local_error/cancelled in the denominator reports 1/102 (0.98%) instead of 1.0%; dividing by zero valid sends reports 0% instead of null.",
+      "description": "local_error and cancelled attempts count as attempts but are excluded from valid sends; with zero valid sends timeout_pct, rtt_ms and jitter_ms are null.",
+      "events": [
+        {
+          "count": 102,
+          "default": {
+            "rtt_ms": 15.0,
+            "status": "success"
+          },
+          "id": "icmp-errors-excluded",
+          "interval_ms": 100,
+          "mono_ms": 0,
+          "overrides": [
+            {
+              "seq": 100,
+              "status": "timeout"
+            },
+            {
+              "seq": 101,
+              "status": "local_error"
+            },
+            {
+              "seq": 102,
+              "status": "cancelled"
+            }
+          ],
+          "protocol": "icmp",
+          "target": "203.0.113.96",
+          "type": "active_probe_series"
+        },
+        {
+          "count": 4,
+          "default": {
+            "rtt_ms": 10.0,
+            "status": "success"
+          },
+          "id": "icmp-zero-denominator",
+          "interval_ms": 100,
+          "mono_ms": 0,
+          "overrides": [
+            {
+              "seq": 1,
+              "status": "local_error"
+            },
+            {
+              "seq": 2,
+              "status": "cancelled"
+            },
+            {
+              "seq": 3,
+              "status": "local_error"
+            },
+            {
+              "seq": 4,
+              "status": "cancelled"
+            }
+          ],
+          "protocol": "icmp",
+          "target": "203.0.113.97",
+          "type": "active_probe_series"
+        }
+      ],
+      "expected": {
+        "counters": {
+          "blocked_events": 0,
+          "blocked_flows": 0,
+          "closed_flows": 0,
+          "dns_client_only": 0,
+          "dns_unanswered": 0,
+          "duplicate_events": 0,
+          "expired_flows": 0,
+          "late_events": 0
+        },
+        "dns_samples": [],
+        "flows": [],
+        "probes": [
+          {
+            "attempts": 102,
+            "cancelled": 1,
+            "jitter_ms": 0.0,
+            "jitter_samples": 98,
+            "local_errors": 1,
+            "protocol": "icmp",
+            "rtt_ms": 15.0,
+            "rtt_samples": 99,
+            "successes": 99,
+            "target": "203.0.113.96",
+            "timeout_pct": 1.0,
+            "timeouts": 1,
+            "valid_sends": 100
+          },
+          {
+            "attempts": 4,
+            "cancelled": 2,
+            "jitter_ms": null,
+            "jitter_samples": 0,
+            "local_errors": 2,
+            "protocol": "icmp",
+            "rtt_ms": null,
+            "rtt_samples": 0,
+            "successes": 0,
+            "target": "203.0.113.97",
+            "timeout_pct": null,
+            "timeouts": 0,
+            "valid_sends": 0
+          }
+        ]
+      },
+      "kind": "negative_control",
+      "name": "active_icmp_errors_excluded_and_zero_denominator",
+      "tolerance": {
+        "counts": "exact",
+        "dns_rtt_ms": 0.001,
+        "jitter_ms": 0.001,
+        "retransmit_pct": 0.001,
+        "rtt_ms": 0.001,
+        "timeout_pct": 0.001,
+        "zero_window_ms": 0.0
+      }
+    },
+    {
+      "config": {
+        "dns_timeout_ms": 2000,
+        "end_mono_ms": 10000,
+        "flow_timeout_ms": 5000
+      },
+      "counterexample": "Computing jitter across the lost seq 4 compares seq 3 (16 ms) with seq 5 (30 ms), reporting 9.5 ms over 4 pairs instead of 8.0 ms over 3.",
+      "description": "Jitter averages absolute RTT differences only between consecutive successful adjacent sequence numbers; the timeout at seq 4 breaks the chain.",
+      "events": [
+        {
+          "count": 6,
+          "default": {
+            "rtt_ms": 10.0,
+            "status": "success"
+          },
+          "id": "icmp-jitter-gap",
+          "interval_ms": 1000,
+          "mono_ms": 0,
+          "overrides": [
+            {
+              "rtt_ms": 10.0,
+              "seq": 1,
+              "status": "success"
+            },
+            {
+              "rtt_ms": 20.0,
+              "seq": 2,
+              "status": "success"
+            },
+            {
+              "rtt_ms": 16.0,
+              "seq": 3,
+              "status": "success"
+            },
+            {
+              "seq": 4,
+              "status": "timeout"
+            },
+            {
+              "rtt_ms": 30.0,
+              "seq": 5,
+              "status": "success"
+            },
+            {
+              "rtt_ms": 40.0,
+              "seq": 6,
+              "status": "success"
+            }
+          ],
+          "protocol": "icmp",
+          "target": "203.0.113.98",
+          "type": "active_probe_series"
+        }
+      ],
+      "expected": {
+        "counters": {
+          "blocked_events": 0,
+          "blocked_flows": 0,
+          "closed_flows": 0,
+          "dns_client_only": 0,
+          "dns_unanswered": 0,
+          "duplicate_events": 0,
+          "expired_flows": 0,
+          "late_events": 0
+        },
+        "dns_samples": [],
+        "flows": [],
+        "probes": [
+          {
+            "attempts": 6,
+            "cancelled": 0,
+            "jitter_ms": 8.0,
+            "jitter_samples": 3,
+            "local_errors": 0,
+            "protocol": "icmp",
+            "rtt_ms": 23.2,
+            "rtt_samples": 5,
+            "successes": 5,
+            "target": "203.0.113.98",
+            "timeout_pct": 16.667,
+            "timeouts": 1,
+            "valid_sends": 6
+          }
+        ]
+      },
+      "kind": "negative_control",
+      "name": "active_icmp_jitter_gap",
+      "tolerance": {
+        "counts": "exact",
+        "dns_rtt_ms": 0.001,
+        "jitter_ms": 0.001,
+        "retransmit_pct": 0.001,
+        "rtt_ms": 0.001,
+        "timeout_pct": 0.001,
+        "zero_window_ms": 0.0
+      }
+    }
+  ],
+  "schema": "netqmon.quality.golden.v1",
+  "tolerance": {
+    "counts": "exact",
+    "dns_rtt_ms": 0.001,
+    "jitter_ms": 0.001,
+    "retransmit_pct": 0.001,
+    "rtt_ms": 0.001,
+    "timeout_pct": 0.001,
+    "zero_window_ms": 0.0
+  }
+}
