@@ -1,8 +1,8 @@
-# Network Quality — Unreleased Candidate Release Notes / 网络质量 — 未发布候选说明
+# Network Quality — Beta Release Notes / 网络质量 — Beta 发布说明
 
-> **Status / 状态:** Target **v1.2.2-beta.5** — **unreleased beta candidate**. This note covers the candidate only; the beta build has not been released yet. Real-device data-plane validation, 24-hour real-Agent validation, and performance and network-environment validation do not block this beta. After the beta build is published, users validate it on their own networks. Those validations remain unverified and are not claimed as passed. Existing known limitations and formal-release verification requirements still apply. Do not treat it as production-ready.
+> **Status / 状态:** **v1.2.2-beta.5** — **beta release**. This note covers the beta release; real-device data-plane validation, 24-hour real-Agent validation, and performance and network-environment validation do not block this beta. Users validate the beta on their own networks. Those validations remain unverified and are not claimed as passed. Existing known limitations and formal-release verification requirements still apply. Do not treat it as production-ready.
 >
-> **目标版本 v1.2.2-beta.5 — 未发布 beta 候选。** 本说明仅描述候选范围；beta 构建尚未发布。真实设备数据面验证、24 小时真实 Agent 验证以及性能和网络环境验证不再阻断本次 beta。beta 构建发布后，由使用者在自己的网络上自行验收。上述验证仍未完成，不表述为已通过。现有已知限制与正式版验证要求继续适用。请勿视为生产就绪。
+> **状态：v1.2.2-beta.5 — Beta 发布。** 本说明描述本次 Beta 发布；真实设备数据面验证、24 小时真实 Agent 验证以及性能和网络环境验证不再阻断本次 beta。由使用者在自己的网络上自行验收。上述验证仍未完成，不表述为已通过。现有已知限制与正式版验证要求继续适用。请勿视为生产就绪。
 >
 > User guide / 使用指南: [简体中文](network-quality.zh-CN.md) · [English operations and protocol reference](network-quality.md)
 
@@ -10,8 +10,8 @@
 
 ### Beta status
 
-- The target version is v1.2.2-beta.5 and has not been released yet; these notes describe a beta candidate, not a formal release.
-- After the beta build is published, users validate it on their own networks. Real-device data-plane validation, 24-hour real-Agent validation, and performance and network-environment validation do not block this beta.
+- v1.2.2-beta.5 has been released as a beta; these notes describe the beta, not a formal release.
+- Beta users validate it on their own networks. Real-device data-plane validation, 24-hour real-Agent validation, and performance and network-environment validation do not block this beta.
 - Those validations have not passed and are not claimed as passed. They remain required before formal release, and the known limitations below continue to apply.
 
 ### Default behavior and public boundary
@@ -32,7 +32,7 @@
 - Upgrade the Agent and Collector together. Keep the old Beta quality database and sidecars offline, start with a fresh quality database and reconfigure probes.
 - Independent: no traffic, policy or ClickHouse migration is required. The quality database uses schema version 2 with 4096-byte (4 KiB) pages; there is no migration between quality schema versions yet.
 - Roll back the Agent, Collector and quality database together. There is no conversion of Beta data.
-- The stock `docker-compose.yml` forwards only listed variables; add `NETQMON_QUALITY_DB_PATH` to the `controller` service `environment:` list if overriding the default. Back up before upgrading or changing data, and validate the candidate in an isolated environment.
+- The stock `docker-compose.yml` forwards only listed variables; add `NETQMON_QUALITY_DB_PATH` to the `controller` service `environment:` list if overriding the default. Back up before upgrading or changing data, and validate beta builds in an isolated environment.
 
 ### Backup and restore
 
@@ -68,7 +68,7 @@ Local tightening (`remote_config_enabled=false`, `active_enabled=false`, `deep_e
 
 ### Known limitations
 
-- Unreleased candidate; validation is incomplete and **no comprehensive hardware acceptance has been completed**. Supported Agent path is Linux; router eBPF/TC behavior, multi-platform capability evidence, peak throughput and real congestion-engine load remain unverified.
+- Beta release; validation is incomplete and **no comprehensive hardware acceptance has been completed**. Supported Agent path is Linux; router eBPF/TC behavior, multi-platform capability evidence, peak throughput and real congestion-engine load remain unverified.
 - Long-duration operation, Pro renewal, telemetry ACK latency under concurrent quality load and online backup/restore failure modes remain outstanding.
 - Retransmission and congestion events require Pro; retransmission requires both flow offloads confirmed disabled. Ambiguous sequence/RTT evidence is excluded rather than guessed.
 - Active probes depend on kernel/socket permissions; denied or failed probes report `local_error` and are excluded from attempts. `.invalid` presets need an unambiguous default route or matching `/etc/resolv.conf` nameserver; private/loopback targets still need allowlist or exact-target permission.
@@ -80,8 +80,8 @@ Local tightening (`remote_config_enabled=false`, `active_enabled=false`, `deep_e
 
 ### Beta 状态
 
-- 目标版本为 v1.2.2-beta.5，目前尚未发布；本说明仅描述 beta 候选内容，并非正式版发布说明。
-- beta 构建发布后，由使用者在自己的网络上自行验收。真实设备数据面验证、24 小时真实 Agent 验证以及性能和网络环境验证不再阻断本次 beta。
+- 版本 v1.2.2-beta.5 已作为 beta 发布；本说明描述本次 beta 内容，并非正式版发布说明。
+- 由使用者在自己的网络上自行验收。真实设备数据面验证、24 小时真实 Agent 验证以及性能和网络环境验证不再阻断本次 beta。
 - 上述验证尚未通过，也不表述为已通过；它们仍是正式版发布前必须完成的验证要求，下方已知限制继续适用。
 
 ### 默认行为与公开边界
@@ -138,7 +138,7 @@ uci commit netqmon
 
 ### 已知局限
 
-- 未发布候选；验证仍不完整，**尚未完成硬件全面验收**。受支持的 Agent 路径为 Linux；路由器 eBPF/TC 行为、多平台能力证据、峰值吞吐与真实拥塞引擎负载仍未验证。
+- Beta 版本；验证仍不完整，**尚未完成硬件全面验收**。受支持的 Agent 路径为 Linux；路由器 eBPF/TC 行为、多平台能力证据、峰值吞吐与真实拥塞引擎负载仍未验证。
 - 长时运行、Pro 续期、并发质量负载下的遥测 ACK 延迟以及在线备份/恢复失败模式仍未完成验证。
 - 重传与拥塞事件需要 Pro；重传要求两个流卸载均确认关闭。模糊的序号/RTT 证据会被排除而非猜测。
 - 主动探测依赖内核/套接字权限；被拒绝或失败的探测报告 `local_error` 且不计入尝试。`.invalid` 预设需要唯一明确默认路由或 `/etc/resolv.conf` 中匹配的 nameserver；私有/回环目标仍需 allowlist 或精确目标许可。
