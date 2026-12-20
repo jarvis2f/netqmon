@@ -1,8 +1,8 @@
 # Network Quality — Unreleased Candidate Release Notes / 网络质量 — 未发布候选说明
 
-> **Status / 状态:** Target **v1.2.2-beta.3** — **unreleased beta candidate**. This note covers the candidate only; the beta build has not been released yet. Real-device data-plane validation, 24-hour real-Agent validation, and performance and network-environment validation do not block this beta. After the beta build is published, users validate it on their own networks. Those validations remain unverified and are not claimed as passed. Existing known limitations and formal-release verification requirements still apply. Do not treat it as production-ready.
+> **Status / 状态:** Target **v1.2.2-beta.5** — **unreleased beta candidate**. This note covers the candidate only; the beta build has not been released yet. Real-device data-plane validation, 24-hour real-Agent validation, and performance and network-environment validation do not block this beta. After the beta build is published, users validate it on their own networks. Those validations remain unverified and are not claimed as passed. Existing known limitations and formal-release verification requirements still apply. Do not treat it as production-ready.
 >
-> **目标版本 v1.2.2-beta.3 — 未发布 beta 候选。** 本说明仅描述候选范围；beta 构建尚未发布。真实设备数据面验证、24 小时真实 Agent 验证以及性能和网络环境验证不再阻断本次 beta。beta 构建发布后，由使用者在自己的网络上自行验收。上述验证仍未完成，不表述为已通过。现有已知限制与正式版验证要求继续适用。请勿视为生产就绪。
+> **目标版本 v1.2.2-beta.5 — 未发布 beta 候选。** 本说明仅描述候选范围；beta 构建尚未发布。真实设备数据面验证、24 小时真实 Agent 验证以及性能和网络环境验证不再阻断本次 beta。beta 构建发布后，由使用者在自己的网络上自行验收。上述验证仍未完成，不表述为已通过。现有已知限制与正式版验证要求继续适用。请勿视为生产就绪。
 >
 > User guide / 使用指南: [简体中文](network-quality.zh-CN.md) · [English operations and protocol reference](network-quality.md)
 
@@ -10,7 +10,7 @@
 
 ### Beta status
 
-- The target version is v1.2.2-beta.3 and has not been released yet; these notes describe a beta candidate, not a formal release.
+- The target version is v1.2.2-beta.5 and has not been released yet; these notes describe a beta candidate, not a formal release.
 - After the beta build is published, users validate it on their own networks. Real-device data-plane validation, 24-hour real-Agent validation, and performance and network-environment validation do not block this beta.
 - Those validations have not passed and are not claimed as passed. They remain required before formal release, and the known limitations below continue to apply.
 
@@ -80,7 +80,7 @@ Local tightening (`remote_config_enabled=false`, `active_enabled=false`, `deep_e
 
 ### Beta 状态
 
-- 目标版本为 v1.2.2-beta.3，目前尚未发布；本说明仅描述 beta 候选内容，并非正式版发布说明。
+- 目标版本为 v1.2.2-beta.5，目前尚未发布；本说明仅描述 beta 候选内容，并非正式版发布说明。
 - beta 构建发布后，由使用者在自己的网络上自行验收。真实设备数据面验证、24 小时真实 Agent 验证以及性能和网络环境验证不再阻断本次 beta。
 - 上述验证尚未通过，也不表述为已通过；它们仍是正式版发布前必须完成的验证要求，下方已知限制继续适用。
 
