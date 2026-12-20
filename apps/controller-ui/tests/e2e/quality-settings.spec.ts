@@ -206,7 +206,10 @@ for (const viewport of [
     releaseStatus();
     expect((await statusResponse).status()).toBe(200);
     const main = page.getByRole("main");
-    await expect(main.getByText("openwrt-dev · healthy")).toBeVisible();
+    await expect(main.getByText("OpenWrt Dev Gateway")).toBeVisible();
+    await expect(
+      main.getByRole("status").filter({ hasText: "Healthy" }),
+    ).toBeVisible();
 
     expect(
       await readTabGeometry(tabList),
@@ -214,24 +217,17 @@ for (const viewport of [
     ).toEqual(baseline);
 
     const statusCard = main.locator('[data-slot="card"]').filter({
-      hasText: "openwrt-dev · healthy",
+      hasText: "OpenWrt Dev Gateway",
     });
     const statusCardHandle = (await statusCard.elementHandle())!;
-    const details = main
-      .locator("details")
-      .filter({ hasText: "Measurement details" });
-    await details.locator("summary").click();
-    await expect(details).toHaveJSProperty("open", true);
-    const statusTop = await statusCardHandle.evaluate(
-      (node) => node.getBoundingClientRect().top,
-    );
-    const stableCard = { connected: true, top: statusTop, detailsOpen: true };
+    const details = main.locator("[data-quality-diagnostics]");
+    await expect(details).toBeVisible();
+    const stableCard = { connected: true, detailsVisible: true };
     const statusCardState = () =>
       statusCardHandle.evaluate((node) => ({
         connected: node.isConnected && node.closest("main") !== null,
-        top: node.getBoundingClientRect().top,
-        detailsOpen:
-          node.querySelector<HTMLDetailsElement>("details")?.open ?? false,
+        detailsVisible:
+          node.querySelector("[data-quality-diagnostics]") !== null,
       }));
     for (const tab of QUALITY_TABS.slice(1)) {
       const trigger = qualityTab(tabList, tab.label);

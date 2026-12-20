@@ -12,6 +12,7 @@ import {
 import { createMockCollectorServer } from "../tests/e2e/support/mock-collector.mjs";
 
 const VALID_SCENARIOS = new Set(["live", "offline", "hfo"]);
+const VALID_EDITIONS = new Set(["pro", "community"]);
 
 function printHelp() {
   process.stdout
@@ -26,6 +27,9 @@ Options:
   --port, -p <port>        UI dev server port (default: NETQMON_UI_PORT / PORT / 5173)
   --host <address>         Bind address (default: NETQMON_UI_HOST / HOST / 127.0.0.1)
   --scenario <name>        Mock gateway scenario: live | offline | hfo (default: live)
+  --edition <name>         License edition: pro | community (default: NETQMON_MOCK_EDITION / pro)
+  --pro                    Run with an active Pro license and Pro quality features enabled
+  --community              Run with Community edition (unlicensed)
   --require-login          Require signing in via /login instead of auto-signing in as admin
   --open                   Open the UI automatically in the default browser
   --help, -h               Show this help message
@@ -33,10 +37,14 @@ Options:
 }
 
 function parseArgs(argv) {
+  const defaultEdition =
+    process.env.NETQMON_MOCK_EDITION ??
+    (process.env.NETQMON_MOCK_PRO === "0" ? "community" : "pro");
   const options = {
     host: process.env.NETQMON_UI_HOST ?? process.env.HOST ?? "127.0.0.1",
     port: Number(process.env.NETQMON_UI_PORT ?? process.env.PORT ?? "5173"),
     scenario: process.env.NETQMON_MOCK_SCENARIO ?? "live",
+    edition: defaultEdition,
     requireLogin: process.env.NETQMON_MOCK_AUTO_LOGIN === "0",
     open: false,
     help: false,
@@ -47,6 +55,22 @@ function parseArgs(argv) {
     if (arg === "--") continue;
     if (arg === "--help" || arg === "-h") {
       options.help = true;
+      continue;
+    }
+    if (arg === "--pro") {
+      options.edition = "pro";
+      continue;
+    }
+    if (arg === "--community") {
+      options.edition = "community";
+      continue;
+    }
+    if (arg === "--edition") {
+      options.edition = argv[++i] ?? options.edition;
+      continue;
+    }
+    if (arg.startsWith("--edition=")) {
+      options.edition = arg.slice("--edition=".length);
       continue;
     }
     if (arg === "--require-login") {
@@ -96,6 +120,11 @@ function parseArgs(argv) {
       `Invalid scenario "${options.scenario}". Expected one of: live, offline, hfo`,
     );
   }
+  if (!VALID_EDITIONS.has(options.edition)) {
+    throw new Error(
+      `Invalid edition "${options.edition}". Expected one of: pro, community`,
+    );
+  }
   return options;
 }
 
@@ -143,6 +172,7 @@ async function main() {
   const collectorServer = createMockCollectorServer({
     demo: true,
     scenario: options.scenario,
+    pro: options.edition === "pro",
   });
   const collectorPort = await listenOnEphemeralPort(collectorServer);
   const collectorBaseUrl = `http://127.0.0.1:${collectorPort}`;
@@ -175,6 +205,7 @@ async function main() {
       "",
       "NetQMon Controller UI (local mock mode — no agent or real data needed)",
       `  Scenario : ${options.scenario}`,
+      `  Edition  : ${options.edition}`,
       `  Auth     : ${
         options.requireLogin
           ? "login required (any username/password works)"

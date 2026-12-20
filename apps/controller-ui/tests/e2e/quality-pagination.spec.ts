@@ -381,10 +381,10 @@ test.describe("network quality pagination", () => {
     });
     const pageIndicator = main.locator('[aria-live="polite"]');
     const firstEvent = main.getByRole("button", {
-      name: /latency · elevated/i,
+      name: /latency.*elevated/i,
     });
     const secondEvent = main.getByRole("button", {
-      name: /packet_loss · recovered/i,
+      name: /packet_loss.*recovered/i,
     });
 
     await expect(firstEvent).toBeVisible();

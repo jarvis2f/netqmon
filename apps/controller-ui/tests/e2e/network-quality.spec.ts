@@ -961,7 +961,10 @@ test.describe("network quality page", () => {
     );
     await expect(page.getByText("404", { exact: true })).toHaveCount(0);
     await expect(
-      page.getByRole("main").getByText("openwrt-dev · healthy"),
+      page.getByRole("main").getByText("OpenWrt Dev Gateway"),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("main").getByRole("status").filter({ hasText: "Healthy" }),
     ).toBeVisible();
     await expect
       .poll(() => qualityRequests.includes("/api/quality/status"))
@@ -1065,8 +1068,8 @@ test.describe("network quality page", () => {
     ]) {
       await expect(dialog.getByRole("switch", { name: label })).toBeDisabled();
     }
-    for (const label of ["Upload capacity (bps)", "Download capacity (bps)"]) {
-      await expect(dialog.getByLabel(label)).toBeDisabled();
+    for (const label of ["Upload capacity", "Download capacity"]) {
+      await expect(dialog.getByLabel(label, { exact: true })).toBeDisabled();
     }
     const activeSwitch = dialog.getByRole("switch", { name: "Active checks" });
     await expect(activeSwitch).toBeEnabled();
@@ -1231,7 +1234,9 @@ test.describe("network quality page", () => {
     await expect(
       dialog.getByRole("switch", { name: "Active checks" }),
     ).toBeDisabled();
-    await expect(dialog.getByLabel("Upload capacity (bps)")).toBeDisabled();
+    await expect(
+      dialog.getByLabel("Upload capacity", { exact: true }),
+    ).toBeDisabled();
   });
 
   test("renders empty observations", async ({ page, request }) => {
@@ -1509,7 +1514,7 @@ test.describe("network quality page", () => {
     const main = page.getByRole("main");
     await expect(main.getByRole("heading", { name: "Events" })).toBeVisible();
     const eventButton = main.getByRole("button", {
-      name: /latency · open/i,
+      name: /latency.*open/i,
     });
     await expect(eventButton).toBeVisible();
     await expect(eventButton).toContainText("Confidence 87");
@@ -1536,11 +1541,11 @@ test.describe("network quality page", () => {
     const emptyEvents = page.waitForResponse(
       (res) => new URL(res.url()).pathname === "/api/quality/events",
     );
-    await page.getByRole("button", { name: "Refresh" }).click();
+    await page.getByRole("tab", { name: "7d" }).click();
     await emptyEvents;
     await expect(main.getByText("No observations in this range")).toBeVisible();
     await expect(
-      main.getByRole("button", { name: /latency · open/i }),
+      main.getByRole("button", { name: /latency.*open/i }),
     ).toHaveCount(0);
   });
 
@@ -1675,12 +1680,14 @@ test.describe("network quality page", () => {
 
     await page.goto("/network-quality");
     const main = page.getByRole("main");
-    await expect(main.getByText("openwrt-dev · healthy")).toBeVisible();
+    await expect(main.getByText("OpenWrt Dev Gateway")).toBeVisible();
+    await expect(
+      main.getByRole("status").filter({ hasText: "Healthy" }),
+    ).toBeVisible();
     await expect(main.getByText(/^Storage/)).toContainText("4.0 KB");
-    const details = main.locator("details").filter({
-      hasText: "Measurement details",
-    });
-    await details.locator("summary").click();
+    await expect(main.getByRole("button", { name: "Refresh" })).toHaveCount(0);
+    const details = main.locator("[data-quality-diagnostics]");
+    await expect(details).toBeVisible();
     const diagnostic = (label: string) =>
       details.locator("dl > div").filter({
         has: page.locator("dt", {
@@ -1710,11 +1717,8 @@ test.describe("network quality page", () => {
     const refreshed = page.waitForResponse(
       (res) => new URL(res.url()).pathname === "/api/quality/status",
     );
-    await page.getByRole("button", { name: "Refresh" }).click();
+    await page.getByRole("tab", { name: "7d" }).click();
     await refreshed;
-    if (!(await details.evaluate((element) => element.hasAttribute("open")))) {
-      await details.locator("summary").click();
-    }
     for (const label of [
       "Write-ahead log",
       "History (days)",
@@ -1754,7 +1758,7 @@ test.describe("network quality page", () => {
     await page.goto("/network-quality?tab=events");
     const main = page.getByRole("main");
     const eventButton = main.getByRole("button", {
-      name: /latency · open/i,
+      name: /latency.*open/i,
     });
     await expect(eventButton).toBeVisible();
     expect(detailRequests).toHaveLength(0);
@@ -1796,7 +1800,7 @@ test.describe("network quality page", () => {
     await page.goto("/network-quality?tab=events");
     const main = page.getByRole("main");
     const eventButton = main.getByRole("button", {
-      name: /latency · open/i,
+      name: /latency.*open/i,
     });
     await expect(eventButton).toBeVisible();
     await eventButton.click();
@@ -1855,10 +1859,8 @@ test.describe("network quality page", () => {
     ).toBe(true);
 
     const main = page.getByRole("main");
-    const details = main.locator("details").filter({
-      hasText: "Measurement details",
-    });
-    await details.locator("summary").click();
+    const details = main.locator("[data-quality-diagnostics]");
+    await expect(details).toBeVisible();
     await expect(details.locator("dt")).toHaveText([
       "Write-ahead log",
       "History (days)",
@@ -1886,7 +1888,10 @@ test.describe("network quality page", () => {
     await expect(
       main.getByRole("heading", { name: "Connectivity over time" }),
     ).toBeVisible();
-    await expect(main.getByText("openwrt-dev · healthy")).toBeVisible();
+    await expect(main.getByText("OpenWrt Dev Gateway")).toBeVisible();
+    await expect(
+      main.getByRole("status").filter({ hasText: "Healthy" }),
+    ).toBeVisible();
 
     await page.getByRole("button", { name: "Open navigation menu" }).click();
     const mobileNav = page.getByRole("dialog", { name: "Mobile navigation" });
@@ -1906,5 +1911,180 @@ test.describe("network quality page", () => {
         document.documentElement.clientWidth,
     );
     expect(hasHorizontalOverflow).toBe(false);
+  });
+
+  test("aggregates composite interface rows and enriches targets, clients and applications", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    await activatePro(page);
+
+    const before = await fetchConfig(page);
+    const revision = before.data.revision as number;
+    const desired = before.data.desired as Record<string, unknown>;
+    const updated = await putConfig(
+      page,
+      {
+        ...desired,
+        enabled: true,
+        passive_enabled: true,
+        active_enabled: true,
+        deep_enabled: true,
+        targets: [
+          {
+            id: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+            label: "Cloudflare DNS",
+            host: "1.1.1.1",
+            family: "ipv4",
+            method: "tcp",
+            port: 443,
+            path: "",
+            interval_seconds: 30,
+            timeout_ms: 2000,
+            enabled: true,
+            confirmed: true,
+          },
+        ],
+      },
+      { "if-match": String(revision) },
+    );
+    expect(updated.status()).toBe(200);
+
+    await page.route("**/api/quality/interfaces*", (route) =>
+      route.fulfill({
+        json: {
+          schema_version: 1,
+          data: {
+            items: [
+              {
+                id: "13-1--0-0",
+                label: "13-1--0-0",
+                method: "netlink",
+                family: "",
+                path: "br-lan",
+                rx_bps: 2_100_000,
+                tx_bps: 1_700_000,
+                drops: 1499,
+                backlog_bytes: null,
+                qlen: null,
+              },
+              {
+                id: "13-1-noqueue-0-4294967295",
+                label: "13-1-noqueue-0-4294967295",
+                method: "netlink",
+                family: "",
+                path: "br-lan",
+                rx_bps: null,
+                tx_bps: null,
+                drops: null,
+                backlog_bytes: 0,
+                qlen: 0,
+              },
+              {
+                id: "13-2--0-0",
+                label: "13-2--0-0",
+                method: "netlink",
+                family: "",
+                path: "br-lan",
+                rx_bps: 2_700_000,
+                tx_bps: 2_000_000,
+                drops: 358,
+                backlog_bytes: null,
+                qlen: null,
+              },
+              {
+                id: "13-2-noqueue-0-4294967295",
+                label: "13-2-noqueue-0-4294967295",
+                method: "netlink",
+                family: "",
+                path: "br-lan",
+                rx_bps: null,
+                tx_bps: null,
+                drops: null,
+                backlog_bytes: 0,
+                qlen: 0,
+              },
+            ],
+          },
+          truncated: false,
+        },
+      }),
+    );
+
+    await page.goto("/network-quality");
+    const main = page.getByRole("main");
+    await expect(main.getByText("OpenWrt Dev Gateway")).toBeVisible();
+
+    // 4 raw interface rows for br-lan collapse into 1 clean row with qdisc badge
+    const rows = main.locator("tbody tr");
+    await expect(rows).toHaveCount(1);
+    await expect(rows.first()).toContainText("br-lan");
+    await expect(rows.first()).toContainText("noqueue");
+    await expect(rows.first()).toContainText("1,857");
+    await expect(rows.first()).not.toContainText("4294967295");
+
+    // Connectivity tab shows target label, host:port and schedule instead of raw hex ID
+    await page.route("**/api/quality/targets*", (route) =>
+      route.fulfill({
+        json: {
+          schema_version: 1,
+          data: {
+            items: [
+              {
+                id: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+                label: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+                method: "tcp",
+                family: "ipv4",
+                path: "",
+                latency_ms: 14.2,
+                jitter_ms: 1.1,
+                loss_pct: 0,
+                availability_pct: 100,
+                coverage_pct: 100,
+                attempts: 100,
+                successes: 100,
+                timeouts: 0,
+              },
+            ],
+          },
+          truncated: false,
+        },
+      }),
+    );
+
+    await page.getByRole("tab", { name: /^Connectivity/ }).click();
+    const targetRow = main.locator("tbody tr").first();
+    await expect(targetRow).toContainText("Cloudflare DNS");
+    await expect(targetRow).toContainText("1.1.1.1:443");
+    await expect(targetRow).toContainText("Every 30s");
+    await expect(targetRow).not.toContainText(
+      "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    );
+
+    // Bandwidth unit selector in Monitoring settings converts Mbps/Gbps cleanly to bps
+    await main.getByRole("button", { name: "Monitoring settings" }).click();
+    const dialog = page.getByRole("dialog", { name: "Monitoring settings" });
+    await expect(dialog).toBeVisible();
+    const uploadInput = dialog.getByLabel("Upload capacity", { exact: true });
+    const downloadInput = dialog.getByLabel("Download capacity", {
+      exact: true,
+    });
+    await uploadInput.fill("50");
+    await downloadInput.fill("1.5");
+    await dialog
+      .getByRole("button", { name: "Download capacity unit", exact: true })
+      .click();
+    await page.getByRole("option", { name: "Gbps", exact: true }).click();
+    const putBandwidth = page.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname === "/api/quality/config" &&
+        res.request().method() === "PUT",
+    );
+    await dialog.getByRole("button", { name: "Save Changes" }).click();
+    expect((await putBandwidth).status()).toBe(200);
+    const savedBandwidth = await fetchConfig(page);
+    expect(savedBandwidth.data.desired.upload_bps).toBe(50_000_000);
+    expect(savedBandwidth.data.desired.download_bps).toBe(1_500_000_000);
   });
 });
