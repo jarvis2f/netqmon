@@ -16,6 +16,7 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 pub mod behavior;
 pub mod control_plane_import;
 pub mod insight_minutes;
+pub mod quality;
 
 mod aggregate;
 mod archive;

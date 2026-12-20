@@ -3,6 +3,37 @@
 "require form";
 
 var zh = {
+  "Network quality": "网络质量",
+  "Accept Controller quality settings": "接受控制器下发的质量设置",
+  "Passive observation": "被动观测",
+  "Active probes": "主动探测",
+  "Deep observation": "深度观测",
+  "Retransmission estimates": "重传估算",
+  "Congestion analysis": "拥塞分析",
+  "Allow public probe targets": "允许公网探测目标",
+  "Retry truncated DNS responses over TCP": "DNS 响应截断时通过 TCP 重试",
+  "Upload capacity (bit/s)": "上行容量（比特/秒）",
+  "Download capacity (bit/s)": "下行容量（比特/秒）",
+  "Concurrent probes (1–4)": "并发探测数（1–4）",
+  "Maximum targets (1–8)": "目标上限（1–8）",
+  "Maximum probe streams (1–32)": "探测流上限（1–32）",
+  "Quality queue limit (bytes)": "质量队列上限（字节）",
+  "Probe timeout (ms)": "探测超时（毫秒）",
+  "TCP handshake timeout (3–30 seconds)": "TCP 握手超时（3–30 秒）",
+  "Interface sampling interval (seconds)": "接口采样间隔（秒）",
+  "Probe source IP": "探测源 IP",
+  "Local targets (JSON array)": "本地目标（JSON 数组）",
+  "Allowed WAN interfaces (JSON array)": "允许的出口接口（JSON 数组）",
+  "Allowed methods (JSON array)": "允许的探测方法（JSON 数组）",
+  "Allowed IP addresses (JSON array)": "允许的 IP 地址（JSON 数组）",
+  "Denied IP addresses (JSON array)": "禁止的 IP 地址（JSON 数组）",
+  "Locked fields (JSON array)": "锁定字段（JSON 数组）",
+  Inherit: "继承设置",
+  Enabled: "启用",
+  Disabled: "禁用",
+  "Enabling a local target authorizes network requests to it.":
+    "启用本地目标即授权向该目标发送网络请求。",
+
   "NetQMon Agent": "NetQMon 代理",
   "Tune capture, batching, flow lifecycle, protocol probing, and counter sanity settings.":
     "调整采集、批处理、连接流生命周期、数据包采样和接口计数器校验设置。",
@@ -291,6 +322,61 @@ return view.extend({
     o.description = t(
       "Select the release channel used when checking for Agent updates.",
     );
+
+    [
+      ["quality_enabled", t("Network quality")],
+      [
+        "quality_remote_config_enabled",
+        t("Accept Controller quality settings"),
+      ],
+      ["quality_passive_enabled", t("Passive observation")],
+      ["quality_active_enabled", t("Active probes")],
+      ["quality_deep_enabled", t("Deep observation")],
+      ["quality_retransmission_enabled", t("Retransmission estimates")],
+      ["quality_congestion_enabled", t("Congestion analysis")],
+      ["quality_allow_external_targets", t("Allow public probe targets")],
+      ["quality_dns_tcp_fallback", t("Retry truncated DNS responses over TCP")],
+    ].forEach(function (field) {
+      var option = s.option(form.ListValue, field[0], field[1]);
+      option.value("", t("Inherit"));
+      option.value("1", t("Enabled"));
+      option.value("0", t("Disabled"));
+      option.rmempty = true;
+    });
+
+    [
+      ["quality_upload_bps", t("Upload capacity (bit/s)")],
+      ["quality_download_bps", t("Download capacity (bit/s)")],
+      ["quality_max_concurrent_probes", t("Concurrent probes (1–4)")],
+      ["quality_max_targets", t("Maximum targets (1–8)")],
+      ["quality_max_probe_streams", t("Maximum probe streams (1–32)")],
+      ["quality_queue_max_bytes", t("Quality queue limit (bytes)")],
+      ["quality_timeout_ms", t("Probe timeout (ms)")],
+      [
+        "quality_handshake_timeout_seconds",
+        t("TCP handshake timeout (3–30 seconds)"),
+      ],
+      [
+        "quality_interface_interval_seconds",
+        t("Interface sampling interval (seconds)"),
+      ],
+      ["quality_source_address", t("Probe source IP")],
+      ["quality_targets", t("Local targets (JSON array)")],
+      ["quality_allowed_wans", t("Allowed WAN interfaces (JSON array)")],
+      ["quality_allowed_methods", t("Allowed methods (JSON array)")],
+      ["quality_allowlist", t("Allowed IP addresses (JSON array)")],
+      ["quality_denylist", t("Denied IP addresses (JSON array)")],
+      ["quality_locked_fields", t("Locked fields (JSON array)")],
+    ].forEach(function (field) {
+      var option = s.option(form.Value, field[0], field[1]);
+      option.rmempty = true;
+      if (field[0] === "quality_handshake_timeout_seconds")
+        option.datatype = "range(3,30)";
+      if (field[0] === "quality_targets")
+        option.description = t(
+          "Enabling a local target authorizes network requests to it.",
+        );
+    });
 
     return m.render();
   },

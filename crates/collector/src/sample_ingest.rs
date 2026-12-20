@@ -396,6 +396,14 @@ pub(crate) fn commit_sample_result(
         &batch.flows[0],
         &attributions[0],
     )?;
+    if let Some(handoff) = &inner.quality_attribution {
+        handoff.traffic(
+            &cached.gateway,
+            &cached.boot,
+            &batch.flows[0],
+            &attributions[0],
+        );
+    }
     let contexts = inner
         .policy_flow_contexts
         .matching(cached, std::time::Instant::now())
@@ -431,4 +439,75 @@ pub(crate) fn commit_sample_result(
         "completed asynchronous flow sample classification"
     );
     Ok(contexts)
+}
+
+pub(crate) struct QualityAttributionHandoff {
+    pub(crate) enabled_until: std::sync::atomic::AtomicU64,
+    pub(crate) sender: tokio::sync::mpsc::Sender<QualityAttributionUpdate>,
+    pub(crate) dropped: std::sync::atomic::AtomicU64,
+}
+
+pub(crate) enum QualityAttributionUpdate {
+    Traffic {
+        gateway: String,
+        key: Vec<u8>,
+        client: Option<String>,
+        application: Option<String>,
+    },
+    Quality {
+        gateway: String,
+        stream: String,
+        flow: String,
+    },
+}
+
+impl QualityAttributionHandoff {
+    pub(crate) fn record_drop(&self) {
+        let dropped = self
+            .dropped
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
+        if dropped.is_power_of_two() {
+            tracing::warn!(dropped, "quality attribution handoff lost updates");
+        }
+    }
+
+    pub(crate) fn traffic(
+        &self,
+        gateway: &str,
+        boot: &str,
+        flow: &netqmon_protocol::v1::FlowDelta,
+        attribution: &FlowAttribution,
+    ) {
+        if self
+            .enabled_until
+            .load(std::sync::atomic::Ordering::Relaxed)
+            <= crate::unix_time_ms()
+            || gateway.len() > 128
+            || boot.is_empty()
+            || flow.first_seen_unix_ms == 0
+        {
+            return;
+        }
+        let Ok(slot) = self.sender.try_reserve() else {
+            self.record_drop();
+            return;
+        };
+        let (application, _) = query_api::effective_application_id(
+            &attribution.application_id,
+            &attribution.protocol_id,
+        );
+        let application = (application != "unknown" && application.len() <= 192)
+            .then(|| application.into_owned());
+        let client = (flow.client_mac.len() == 6 && flow.client_mac != [0; 6])
+            .then(|| query_api::format_mac(&flow.client_mac));
+        if client.is_some() || application.is_some() {
+            slot.send(QualityAttributionUpdate::Traffic {
+                gateway: gateway.to_owned(),
+                key: netqmon_protocol::quality::attribution_key(boot, flow),
+                client,
+                application,
+            });
+        }
+    }
 }

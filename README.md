@@ -43,6 +43,7 @@ A lightweight Agent runs on the gateway, leveraging TC eBPF for zero-overhead fl
 | **Traffic Policies**       | Application- and client-aware policy engine: blocking, upload/download bandwidth shaping (TC/eBPF), and schedules.   |
 | **Flows**                  | Explore IPv4/IPv6 flows with source, destination, protocol, ports, bytes, and classification context.                |
 | **Destinations**           | Understand where traffic goes with domain, country/region, ASN/ISP, and geographic views.                            |
+| **Network Quality**        | Local-only passive DNS/TCP/interface health, opt-in active probes, and Pro-gated deep congestion analysis.           |
 | **Realtime + history**     | Follow current activity and query historical ranges from the same interface.                                         |
 | **Simulation & Tracking**  | Dry-run policy evaluation against sample traffic before deployment, with real-time 4-stage synchronization tracking. |
 | **OpenWrt-native**         | TC eBPF data plane, native `procd` service, UCI configuration, emergency CLI controls, and optional LuCI app.        |
@@ -98,6 +99,17 @@ NetQmon includes a declarative traffic policy engine that bridges high-level app
   - **Zero-Disruption Fallback**: Non-disruptive rollbacks and capability checks ensure your router never hangs.
   - **Local Emergency Unlock**: If a misconfiguration occurs, run `netqmon-agent policies unlock` directly on the router CLI to instantly tear down active policy rules and qdiscs without needing Controller connectivity.
 
+## Network Quality
+
+Network quality is a separate, local-only observation stream that complements traffic accounting and policy enforcement. It does not change existing traffic or policy contracts, and quality failures never block forwarding or enforcement.
+
+**Current status:** the quality protocol, storage, agent observation/probes, collector APIs and controller UI are present in this source tree, but validation is incomplete. Linux eBPF/TC behavior on routers, resource budgets, multi-platform capability evidence and backup/restore failure paths still need verification; do not treat it as production-ready.
+
+- **Basic passive observation** is on by default for supported Linux agents when quality is enabled. It summarizes TCP handshake behavior (SYN retries, resets, incomplete handshakes), DNS latency/rcode, interface health and observation coverage without sending probe traffic.
+- **Active probes** (ICMP, TCP connect, DNS, HTTPS) are off until an operator enables and explicitly confirms each target per gateway. The Controller presets include dynamic `.invalid` placeholders for the default-route upstream gateway and the router's `/etc/resolv.conf` nameserver; like all presets they do not start traffic until confirmed, and resolved addresses remain subject to local allowlist/denylist limits. Probes are rate-limited, send no user data and keep no payloads. See [Network quality operations](docs/network-quality.md#active-probing-consent-and-privacy).
+- **Pro deep analysis** (client/application detail, retransmission estimates and congestion events) requires an active Pro license. If Pro is unavailable or disabled, quality falls back to the basic tier; the Agent never accesses the classifier. Deep analysis runs locally on the Collector.
+- **Local data and storage** use an independent `quality.sqlite3` on the Controller (local and ClickHouse deployments alike) with bounded retention and pressure behavior; writes serialize through one service while API reads use independent read-only connections. Consistent online backups use `netqmon-collector quality-backup SOURCE DESTINATION` (no HTTP endpoint). Quality observations and derived data are not uploaded to any cloud endpoint. See [Network quality operations](docs/network-quality.md) for configuration, API, troubleshooting, backup/restore and rollback, and the [design notes](docs/design/network-quality-v1.2.2.md).
+
 ## Quick start
 
 ### Controller
@@ -152,7 +164,7 @@ NetQmon Community and Pro use the same monitoring engine, policy framework, and 
 | **Community** | Community rule dataset suitable for common applications and services.                                                        |
 | **Pro**       | A larger, continuously maintained dataset delivered through NetQmon Cloud for broader application and organization coverage. |
 
-Pro extends recognition coverage; it does not unlock a different capture engine or a separate set of monitoring features.
+Pro extends recognition coverage and unlocks deep network-quality analysis. It does not unlock a different capture engine or replace the basic monitoring and policy features available in Community; Pro quality features and fallback behavior are described in [Network quality operations](docs/network-quality.md).
 
 More information is available at [netqmon.com](https://netqmon.com).
 
@@ -161,9 +173,11 @@ More information is available at [netqmon.com](https://netqmon.com).
 NetQmon is designed for traffic metadata and network observability, not content inspection. Protocol identification may use small, bounded samples from the
 beginning of a flow when needed. NetQmon does not decrypt TLS.
 
+Network quality is local-only: passive observations use header/flow-derived metadata and timing without retaining packet payloads; active probes are explicit per-target opt-in, rate-limited and send no user data; quality data, coverage and derived results are not uploaded to a cloud endpoint. Quality deep analysis runs locally on the Collector; the Agent does not invoke the classifier.
+
 The standard deployment keeps the Controller and traffic database on infrastructure you operate.
 
-See [agent sampling options](docs/agent-cli-reference.md) for the implementation details and probe limits.
+See [agent sampling options](docs/agent-cli-reference.md) and [network quality operations](docs/network-quality.md) for implementation details, probe limits, consent and privacy.
 
 ## Project layout
 

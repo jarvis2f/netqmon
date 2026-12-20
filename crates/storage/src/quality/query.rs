@@ -1,0 +1,388 @@
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
+
+use rusqlite::{Error, Result, params};
+use serde_json::{Value, json};
+
+use super::{
+    HOUR, LEVELS, MINUTE, QualityStore,
+    stats::{Stats, decode},
+};
+
+#[derive(Default, Ord, PartialOrd, Eq, PartialEq, Clone)]
+struct Source {
+    id: String,
+    method: String,
+    family: String,
+    path: String,
+    revision: String,
+}
+
+#[derive(Default)]
+struct Summary {
+    stats: Stats,
+    first: Option<Source>,
+    mixed: bool,
+    icmp: bool,
+}
+
+impl Summary {
+    fn add(&mut self, source: &Source, stats: &Stats) -> Result<()> {
+        if let Some(first) = &self.first {
+            self.mixed |= first != source;
+            self.icmp &= source.method == "icmp";
+        } else {
+            self.first = Some(source.clone());
+            self.icmp = source.method == "icmp";
+        }
+        self.stats.merge(stats, false)
+    }
+}
+
+#[derive(Default)]
+struct Group {
+    basic: Summary,
+    deep: Summary,
+    interfaces: Summary,
+    availability: Summary,
+    coverage: Summary,
+}
+
+impl Group {
+    fn value(&self, filters: &HashMap<String, String>, interface_only: bool) -> Value {
+        let primary = if self.basic.first.is_some() {
+            &self.basic
+        } else if interface_only {
+            &self.interfaces
+        } else if self.deep.first.is_some() {
+            &self.deep
+        } else {
+            &self.coverage
+        };
+        let mut value = primary.stats.summary(!primary.mixed, primary.icmp);
+        if let Some(first) = primary.first.as_ref() {
+            if !primary.mixed {
+                value["source"] = json!(first.method);
+            }
+            if first.method == "passive_tcp" {
+                value["syn_retries"] = json!(primary.stats.syn_retries);
+                value["resets"] = json!(primary.stats.resets);
+                value["incomplete"] = json!(primary.stats.incomplete);
+            }
+        }
+        if self.coverage.first.is_some() && !std::ptr::eq(primary, &self.coverage) {
+            value["capture"] = self.coverage.stats.summary(false, false);
+        }
+        if self.availability.first.is_some() {
+            let epochs = &self.availability;
+            value["availability_pct"] = json!((!epochs.mixed).then(|| super::stats::ratio(
+                epochs.stats.successes,
+                epochs.stats.attempts,
+                100.0
+            )));
+            value["availability_epochs"] = json!(epochs.stats.results);
+        }
+        if self.deep.first.is_some() && !self.deep.mixed {
+            let stats = &self.deep.stats;
+            value["zero_windows"] = json!(stats.zero_windows);
+            value["ecn_ce"] = json!(stats.ecn_ce);
+            value["ece"] = json!(stats.ece);
+            value["cwr"] = json!(stats.cwr);
+            value["client_latency_ms"] = json!(super::stats::ratio(
+                stats.client_latency_us,
+                stats.client_latency_count,
+                0.001
+            ));
+            value["retransmission_pct"] = json!(super::stats::ratio(
+                stats.retransmitted,
+                stats.segments,
+                100.0
+            ));
+        }
+        let interface = &self.interfaces;
+        if !interface.mixed
+            && interface.first.is_some()
+            && primary.first.as_ref().is_none_or(|p| {
+                !primary.mixed && interface.first.as_ref().is_some_and(|i| i.path == p.path)
+            })
+        {
+            let mut metrics = interface.stats.summary(false, false);
+            for k in ["rx_bps", "tx_bps", "drops", "backlog_bytes", "qlen"] {
+                value[k] = metrics[k].take();
+            }
+        }
+        let load = |rate: &str, capacity: &str| {
+            let capacity = filters.get(capacity)?.parse::<f64>().ok()?;
+            (capacity.is_finite() && capacity > 0.)
+                .then_some(value[rate].as_f64()? * 100. / capacity)
+        };
+        value["utilization_pct"] = json!(
+            load("rx_bps", "download_bps")
+                .into_iter()
+                .chain(load("tx_bps", "upload_bps"))
+                .max_by(f64::total_cmp)
+        );
+        value
+    }
+}
+
+impl QualityStore {
+    pub fn query(
+        &self,
+        gateway: &str,
+        resource: &str,
+        filters: &HashMap<String, String>,
+        pro: bool,
+    ) -> Result<Value> {
+        let start = Instant::now();
+        self.db
+            .progress_handler(2000, Some(move || start.elapsed() > Duration::from_secs(2)))?;
+        let result = self.read_windows(gateway, resource, filters, pro);
+        self.db.progress_handler(0, None::<fn() -> bool>)?;
+        result
+    }
+
+    fn read_windows(
+        &self,
+        gateway: &str,
+        resource: &str,
+        f: &HashMap<String, String>,
+        pro: bool,
+    ) -> Result<Value> {
+        let filter = |k: &str| f.get(k).map_or("", String::as_str);
+        let number = |k: &str, default: u64| {
+            f.get(k).map_or(Ok(default), |v| {
+                v.parse::<u64>().map_err(|_| Error::InvalidQuery)
+            })
+        };
+        let list = !matches!(resource, "overview" | "series");
+        let (dimension, id) = match resource {
+            "targets" => ("target", filter("target_id")),
+            "interfaces" => ("interface", filter("interface_id")),
+            "clients" => ("client", filter("client_id")),
+            "applications" => ("application", filter("application_id")),
+            "overview" | "series" if f.contains_key("application_id") => {
+                ("application", filter("application_id"))
+            }
+            "overview" | "series" if f.contains_key("client_id") => ("client", filter("client_id")),
+            "overview" | "series" if f.contains_key("target_id") => ("target", filter("target_id")),
+            "overview" | "series" if f.contains_key("interface_id") => {
+                ("interface", filter("interface_id"))
+            }
+            "overview" | "series" => ("", ""),
+            _ => return Err(Error::InvalidQuery),
+        };
+        if !pro && (dimension == "application" || f.contains_key("application_id")) {
+            return Err(Error::InvalidQuery);
+        }
+        let latest: u64 = self.db.query_row(
+            "SELECT coalesce(max(ingested_at),0) FROM quality_streams WHERE gateway_id=?",
+            [gateway],
+            |r| r.get(0),
+        )?;
+        let to = number("to_ms", latest.saturating_add(1))?;
+        let from = number("from_ms", to.saturating_sub(HOUR))?;
+        let detailed = matches!(dimension, "client" | "application");
+        let width = LEVELS
+            .into_iter()
+            .find(|&(width, base, detail)| {
+                let ttl = if detailed { detail } else { base };
+                ttl > 0
+                    && latest.saturating_sub(from) <= ttl
+                    && to.saturating_sub(from) / width <= 2400
+            })
+            .map_or(HOUR, |l| l.0);
+        let point_limit = number("points", 720)?.clamp(1, 720);
+        let stride = to
+            .saturating_sub(from)
+            .div_ceil(width)
+            .div_ceil(point_limit)
+            .max(1)
+            * width;
+        let mut points = BTreeMap::<u64, Group>::new();
+        let mut items = BTreeMap::<Source, Group>::new();
+        let mut overview = Group::default();
+        const FILTER: &str = "gateway_id=?1 AND dimension=?2 AND deep IN (0,?3)
+ AND width_ms=span_width AND at_ms>=span_start AND at_ms<span_end
+ AND (?7='' OR id=?7) AND (?8='' OR method=?8) AND (?9='' OR family=?9)
+ AND (?10='' OR path=?10) AND (?11='' OR config_revision=?11)";
+        const KEYS: &str = "id,method,family,path,config_revision";
+        let rollup = if list && detailed && width == MINUTE {
+            15 * MINUTE
+        } else if list && detailed && width == 15 * MINUTE {
+            HOUR
+        } else {
+            width
+        };
+        let left = from.div_ceil(rollup).saturating_mul(rollup);
+        let right = to / rollup * rollup;
+        let spans = if rollup > width && left < right {
+            "VALUES (?4,?5,?14), (?15,?14,?16), (?4,?16,?6)"
+        } else {
+            "VALUES (?4,?5,?6)"
+        };
+        let mut sql = format!(
+            "WITH spans(span_width,span_start,span_end) AS ({spans})
+             SELECT at_ms,{KEYS},deep,stats FROM spans CROSS JOIN quality_bucket WHERE {FILTER}"
+        );
+        let limit = number("limit", 50)?.clamp(1, 100);
+        let offset = (number("page", 1)?.clamp(1, 10000) - 1) * limit;
+        if list {
+            sql.push_str(&format!(
+                " AND ({KEYS}) IN (
+                SELECT DISTINCT {KEYS} FROM spans CROSS JOIN quality_bucket WHERE {FILTER}
+                ORDER BY {KEYS} LIMIT ?12 OFFSET ?13)"
+            ));
+        }
+        let mut stmt = self.db.prepare_cached(&sql)?;
+        let parameter_count = stmt.parameter_count();
+        let mut found_target = false;
+        let scoped = !dimension.is_empty() || !filter("method").is_empty();
+        for kind in ["target", "gateway", "client", "application", "interface"] {
+            let extension = resource == "series"
+                && (dimension.is_empty() || dimension == "target")
+                && matches!(kind, "interface" | "gateway");
+            let selected = if dimension.is_empty() {
+                matches!(kind, "target" | "gateway")
+            } else {
+                kind == dimension
+            };
+            if !extension && !selected {
+                continue;
+            }
+            let bindings = params![
+                gateway,
+                kind,
+                pro,
+                width,
+                from,
+                to,
+                if extension { "" } else { id },
+                if extension && (kind == "interface" || found_target) {
+                    ""
+                } else {
+                    filter("method")
+                },
+                if kind == "interface" {
+                    ""
+                } else {
+                    filter("family")
+                },
+                filter("path"),
+                filter("config_revision"),
+                limit + 1,
+                offset,
+                left,
+                rollup,
+                right
+            ];
+            let mut rows = stmt.query(&bindings[..parameter_count])?;
+            while let Some(row) = rows.next()? {
+                let deep: bool = row.get(6)?;
+                let supplemental = kind == "gateway" && (found_target || dimension == "target");
+                let availability = kind == "gateway" && row.get_ref(2)?.as_str()? == "availability";
+                if (availability && scoped)
+                    || (supplemental && !availability && (!deep || resource != "series"))
+                {
+                    continue;
+                }
+                found_target |= kind == "target";
+                let mut source = Source {
+                    id: if kind == "gateway" && row.get_ref(2)?.as_str()? == "passive_tcp" {
+                        String::new()
+                    } else {
+                        row.get(1)?
+                    },
+                    method: row.get(2)?,
+                    family: row.get(3)?,
+                    path: row.get(4)?,
+                    revision: row.get(5)?,
+                };
+                if kind == "interface" && extension {
+                    if let Some((end, _)) = source.id.match_indices('-').nth(1) {
+                        source.id.truncate(end);
+                    }
+                }
+                let mut stats: Stats = decode(row.get_ref(7)?.as_str()?)?;
+                if kind == "interface" && extension {
+                    stats.results.clear();
+                }
+                let group = match resource {
+                    "overview" => &mut overview,
+                    "series" => {
+                        let at: u64 = row.get(0)?;
+                        let origin = from.div_ceil(width) * width;
+                        let at = origin + at.saturating_sub(origin) / stride * stride;
+                        if (supplemental && !availability)
+                            || (kind == "interface" && extension && scoped)
+                        {
+                            let Some(group) = points.get_mut(&at) else {
+                                continue;
+                            };
+                            if group.basic.mixed
+                                || group
+                                    .basic
+                                    .first
+                                    .as_ref()
+                                    .is_none_or(|primary| primary.path != source.path)
+                            {
+                                continue;
+                            }
+                            group
+                        } else {
+                            points.entry(at).or_default()
+                        }
+                    }
+                    _ => items.entry(source.clone()).or_default(),
+                };
+                let summary = if kind == "gateway" && source.method == "coverage" {
+                    &mut group.coverage
+                } else if availability {
+                    &mut group.availability
+                } else if kind == "interface" {
+                    &mut group.interfaces
+                } else if deep {
+                    &mut group.deep
+                } else {
+                    &mut group.basic
+                };
+                summary.add(&source, &stats)?;
+            }
+        }
+        if list {
+            let page_size = usize::try_from(limit).map_err(|_| Error::InvalidQuery)?;
+            let has_more = items.len() > page_size;
+            let items = items
+                .into_iter()
+                .take(page_size)
+                .map(|(key, group)| {
+                    let mut value = group.value(f, dimension == "interface");
+                    value["id"] = json!(key.id);
+                    value["label"] = json!(key.id);
+                    value["family"] = json!(key.family);
+                    value["path"] = json!(key.path);
+                    value["method"] = json!(key.method);
+                    value["config_revision"] = json!(key.revision);
+                    value
+                })
+                .collect::<Vec<_>>();
+            let mut response = json!({"has_more":has_more});
+            response["items"] = Value::Array(items);
+            Ok(response)
+        } else if resource == "series" {
+            let points = points
+                .into_iter()
+                .map(|(at, group)| {
+                    let mut value = group.value(f, dimension == "interface");
+                    value["at_ms"] = json!(at);
+                    value
+                })
+                .collect::<Vec<_>>();
+            let mut response = json!({"step_ms":stride});
+            response["points"] = Value::Array(points);
+            Ok(response)
+        } else {
+            Ok(overview.value(f, dimension == "interface"))
+        }
+    }
+}

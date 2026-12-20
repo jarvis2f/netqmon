@@ -114,6 +114,10 @@ assert_contains "$RPC_PLUGIN" "config_list_foreach main interfaces"
 assert_contains "$RPC_PLUGIN" '"interfaces":\['
 assert_contains "$STATUS_JS" "formatInterfaces"
 assert_contains "$ACL_JSON" '"luci-rpc"'
+assert_contains "$INIT_SCRIPT" 'quality_option handshake_timeout_seconds HANDSHAKE_TIMEOUT_SECONDS'
+assert_contains "$RPC_PLUGIN" 'quality_option handshake_timeout_seconds HANDSHAKE_TIMEOUT_SECONDS'
+assert_contains "$ADVANCED_JS" 'quality_handshake_timeout_seconds'
+assert_contains "$ADVANCED_JS" 'range\(3,30\)'
 assert_contains "$UPDATE_HELPER" "validate_package_url"
 assert_contains "$UPDATE_HELPER" "sha256sum"
 assert_contains "$UPDATE_HELPER" "opkg install"
@@ -151,6 +155,7 @@ cat > "${work_dir}/mock-agent" <<'SH'
     printf 'NETQMON_SAMPLE_MAX_PACKETS_PER_DIRECTION=%s\n' "${NETQMON_SAMPLE_MAX_PACKETS_PER_DIRECTION:-}"
     printf 'NETQMON_SAMPLE_MAX_BYTES_PER_PACKET=%s\n' "${NETQMON_SAMPLE_MAX_BYTES_PER_PACKET:-}"
     printf 'NETQMON_SAMPLE_MAX_BYTES_PER_FLOW=%s\n' "${NETQMON_SAMPLE_MAX_BYTES_PER_FLOW:-}"
+    printf 'NETQMON_QUALITY_HANDSHAKE_TIMEOUT_SECONDS=%s\n' "${NETQMON_QUALITY_HANDSHAKE_TIMEOUT_SECONDS:-}"
 } > "$MOCK_ENV_FILE"
 cat "$MOCK_ENV_FILE"
 SH
@@ -176,6 +181,7 @@ doctor_multi_output="$(
                 sample_max_packets_per_direction) eval "$1=\"8\"" ;;
                 sample_max_bytes_per_packet) eval "$1=\"512\"" ;;
                 sample_max_bytes_per_flow) eval "$1=\"2048\"" ;;
+                quality_handshake_timeout_seconds) eval "$1=\"12\"" ;;
                 *) eval "$1=\"${4:-}\"" ;;
             esac
         }
@@ -200,6 +206,7 @@ assert_exact_line "${work_dir}/multi.env" 'NETQMON_SAMPLE_ENABLED=false'
 assert_exact_line "${work_dir}/multi.env" 'NETQMON_SAMPLE_MAX_PACKETS_PER_DIRECTION=8'
 assert_exact_line "${work_dir}/multi.env" 'NETQMON_SAMPLE_MAX_BYTES_PER_PACKET=512'
 assert_exact_line "${work_dir}/multi.env" 'NETQMON_SAMPLE_MAX_BYTES_PER_FLOW=2048'
+assert_exact_line "${work_dir}/multi.env" 'NETQMON_QUALITY_HANDSHAKE_TIMEOUT_SECONDS=12'
 
 doctor_legacy_output="$(
     MOCK_ENV_FILE="${work_dir}/legacy.env" sh -c '
@@ -223,6 +230,7 @@ assert_exact_line "${work_dir}/legacy.env" 'NETQMON_INTERFACE=eth2'
 assert_exact_line "${work_dir}/legacy.env" 'NETQMON_INTERFACES=eth2'
 assert_exact_line "${work_dir}/legacy.env" 'NETQMON_MAX_FLOWS=65536'
 assert_exact_line "${work_dir}/legacy.env" 'NETQMON_SAMPLE_ENABLED=true'
+assert_exact_line "${work_dir}/legacy.env" 'NETQMON_QUALITY_HANDSHAKE_TIMEOUT_SECONDS='
 
 doctor_nouci_output="$(
     MOCK_ENV_FILE="${work_dir}/nouci.env" sh -c '
@@ -242,5 +250,62 @@ assert_exact_line "${work_dir}/nouci.env" 'NETQMON_INTERFACE=br-lan'
 assert_exact_line "${work_dir}/nouci.env" 'NETQMON_INTERFACES=br-lan'
 assert_exact_line "${work_dir}/nouci.env" 'NETQMON_MAX_FLOWS=65536'
 assert_exact_line "${work_dir}/nouci.env" 'NETQMON_SAMPLE_ENABLED=true'
+assert_exact_line "${work_dir}/nouci.env" 'NETQMON_QUALITY_HANDSHAKE_TIMEOUT_SECONDS='
+
+assert_sparse_init_quality() {
+    local capture="$1"
+    local enabled="$2"
+    local handshake="$3"
+    : > "$capture"
+    CAPTURE="$capture" SPARSE_QUALITY_ENABLED="$enabled" SPARSE_HANDSHAKE_TIMEOUT="$handshake" sh -c '
+        . "$1"
+        config_load() { :; }
+        config_get_bool() {
+            local value="${4:-0}"
+            eval "$1=\"\$value\""
+        }
+        config_get() {
+            local name="$1" value="${4:-}"
+            case "$3" in
+                token) value="sparse-token" ;;
+                quality_enabled) value="${SPARSE_QUALITY_ENABLED:-}" ;;
+                quality_handshake_timeout_seconds) value="${SPARSE_HANDSHAKE_TIMEOUT:-}" ;;
+            esac
+            eval "$name=\"\$value\""
+        }
+        config_list_foreach() { :; }
+        logger() { :; }
+        procd_open_instance() { :; }
+        procd_close_instance() { :; }
+        procd_set_param() {
+            if [ "$1" = "env" ]; then
+                shift
+                for item in "$@"; do printf "%s\n" "$item" >> "$CAPTURE"; done
+            fi
+        }
+        procd_append_param() {
+            if [ "$1" = "env" ]; then printf "%s\n" "$2" >> "$CAPTURE"; fi
+        }
+        start_service
+    ' -- "$INIT_SCRIPT"
+}
+
+assert_sparse_init_quality "${work_dir}/sparse-quality-disabled.env" "1" ""
+assert_exact_line "${work_dir}/sparse-quality-disabled.env" 'NETQMON_QUALITY_ENABLED=1'
+if grep -Fq 'NETQMON_QUALITY_HANDSHAKE_TIMEOUT_SECONDS' "${work_dir}/sparse-quality-disabled.env"; then
+    fail "sparse UCI exported an unset handshake timeout: $(cat "${work_dir}/sparse-quality-disabled.env")"
+fi
+if grep -Eq 'NETQMON_QUALITY_[A-Z_]+=$' "${work_dir}/sparse-quality-disabled.env"; then
+    fail "sparse UCI exported an empty quality option: $(cat "${work_dir}/sparse-quality-disabled.env")"
+fi
+
+assert_sparse_init_quality "${work_dir}/sparse-handshake.env" "" "12"
+assert_exact_line "${work_dir}/sparse-handshake.env" 'NETQMON_QUALITY_HANDSHAKE_TIMEOUT_SECONDS=12'
+if grep -Fq 'NETQMON_QUALITY_ENABLED' "${work_dir}/sparse-handshake.env"; then
+    fail "sparse UCI exported an unset quality option: $(cat "${work_dir}/sparse-handshake.env")"
+fi
+if grep -Eq 'NETQMON_QUALITY_[A-Z_]+=$' "${work_dir}/sparse-handshake.env"; then
+    fail "sparse UCI exported an empty quality option: $(cat "${work_dir}/sparse-handshake.env")"
+fi
 
 echo "OpenWrt LuCI packaging checks passed."

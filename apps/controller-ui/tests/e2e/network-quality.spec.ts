@@ -1,0 +1,1910 @@
+import { expect, test, type Page } from "@playwright/test";
+import { login, setCollectorScenario } from "./support/session";
+
+const PLAYWRIGHT_HOST = process.env.PLAYWRIGHT_HOST ?? "127.0.0.1";
+const PLAYWRIGHT_PORT = process.env.PLAYWRIGHT_PORT ?? "3100";
+const API_BASE = `http://${PLAYWRIGHT_HOST}:${PLAYWRIGHT_PORT}`;
+const GATEWAY_ID = "openwrt-dev";
+const PRO_LICENSE_KEY = "valid-pro-license-key";
+
+const QUALITY_ENDPOINTS = [
+  "status",
+  "overview",
+  "series",
+  "congestion",
+  "targets",
+  "config",
+  "clients",
+  "applications",
+  "interfaces",
+  "events",
+] as const;
+
+const OVERVIEW_FIELDS = [
+  "attempts",
+  "successes",
+  "timeouts",
+  "latency_ms",
+  "jitter_ms",
+  "loss_pct",
+  "availability_pct",
+  "coverage_pct",
+] as const;
+
+const NEXT_TARGET = {
+  id: "quality-check",
+  label: "Quality Check",
+  host: "198.51.100.10",
+  family: "ipv4",
+  method: "icmp",
+  port: 0,
+  path: "",
+  interval_seconds: 30,
+  timeout_ms: 1000,
+  enabled: true,
+  confirmed: true,
+};
+
+function expectOverviewMetrics(value: Record<string, unknown>) {
+  for (const field of OVERVIEW_FIELDS) {
+    expect(typeof value[field], `overview.${field}`).toBe("number");
+  }
+}
+
+function expectEnvelope(body: {
+  schema_version?: unknown;
+  data?: unknown;
+  truncated?: unknown;
+  pagination?: unknown;
+}) {
+  expect(body.schema_version).toBe(1);
+  expect(body).toHaveProperty("data");
+  expect(body.truncated).toBe(false);
+  expect(body).not.toHaveProperty("pagination");
+}
+
+function expectRowItem(rawItem: unknown, label: string) {
+  const item = rawItem as Record<string, unknown>;
+  expect(typeof item.id, `${label}.id`).toBe("string");
+  expect(typeof item.label, `${label}.label`).toBe("string");
+  expect(typeof item.method, `${label}.method`).toBe("string");
+  expect(typeof item.family, `${label}.family`).toBe("string");
+  expect(typeof item.path, `${label}.path`).toBe("string");
+  expect(typeof item.config_revision, `${label}.config_revision`).toBe(
+    "string",
+  );
+  expectOverviewMetrics(item);
+}
+
+function expectRowList(data: unknown, label: string) {
+  expect(data).toBeTruthy();
+  const items = (data as { items?: unknown[] }).items;
+  expect(Array.isArray(items)).toBe(true);
+  expect((items ?? []).length).toBeGreaterThan(0);
+  for (const rawItem of items ?? []) {
+    expectRowItem(rawItem, label);
+  }
+}
+
+function expectEventList(data: unknown) {
+  expect(data).toBeTruthy();
+  const items = (data as { items?: unknown[] }).items;
+  expect(Array.isArray(items)).toBe(true);
+  expect((items ?? []).length).toBeGreaterThan(0);
+  for (const rawItem of items ?? []) {
+    const item = rawItem as Record<string, unknown>;
+    expect(typeof item.id).toBe("string");
+    expect(typeof item.kind).toBe("string");
+    expect(["open", "closed", "uncertain"]).toContain(item.state);
+    expect(Number.isInteger(item.confidence)).toBe(true);
+    expect(item.confidence as number).toBeGreaterThanOrEqual(0);
+    expect(item.confidence as number).toBeLessThanOrEqual(100);
+    expect(typeof item.started_at_ms).toBe("number");
+    expect(typeof item.updated_at_ms).toBe("number");
+    expect(
+      item.ended_at_ms === null || typeof item.ended_at_ms === "number",
+    ).toBe(true);
+    expect(typeof item.contributor_scope).toBe("string");
+    expect(typeof item.path).toBe("string");
+    expect(typeof item.family).toBe("string");
+    expect(typeof item.direction).toBe("string");
+    expect(item).toHaveProperty("evidence");
+    expect(item).toHaveProperty("contributors");
+  }
+}
+
+function expectQualityFailure(
+  body: { error?: unknown; code?: unknown },
+  code: string,
+) {
+  expect(body).toEqual({ error: code, code });
+}
+
+async function loginAndReset(
+  page: Page,
+  request: Parameters<typeof setCollectorScenario>[0],
+) {
+  await setCollectorScenario(request, "live");
+  await login(page);
+}
+
+async function activatePro(page: Page) {
+  const response = await page
+    .context()
+    .request.post(`${API_BASE}/api/settings/license/activate`, {
+      headers: {
+        origin: API_BASE,
+        "content-type": "application/json",
+      },
+      data: { license_key: PRO_LICENSE_KEY },
+    });
+  expect(response.status()).toBe(200);
+}
+
+async function fetchConfig(page: Page) {
+  const response = await page
+    .context()
+    .request.get(`${API_BASE}/api/quality/config`);
+  expect(response.status()).toBe(200);
+  return response.json();
+}
+
+async function putConfig(
+  page: Page,
+  desired: Record<string, unknown>,
+  headers: Record<string, string> = {},
+) {
+  return page.context().request.put(`${API_BASE}/api/quality/config`, {
+    headers: {
+      origin: API_BASE,
+      "content-type": "application/json",
+      ...headers,
+    },
+    data: desired,
+  });
+}
+
+async function configureProMonitoring(page: Page) {
+  const config = await fetchConfig(page);
+  const revision = config.data.revision as number;
+  const desired = config.data.desired as Record<string, unknown>;
+  const configured = await putConfig(
+    page,
+    {
+      ...desired,
+      active_enabled: true,
+      deep_enabled: true,
+      congestion_enabled: true,
+      targets: [NEXT_TARGET],
+    },
+    { "if-match": String(revision) },
+  );
+  expect(configured.status()).toBe(200);
+}
+
+test.beforeEach(async ({ request }) => {
+  await setCollectorScenario(request, "live");
+});
+
+test.describe("network quality API", () => {
+  test("rejects unauthenticated requests", async ({ request }) => {
+    for (const endpoint of QUALITY_ENDPOINTS) {
+      const response = await request.get(`${API_BASE}/api/quality/${endpoint}`);
+      expect(response.status(), endpoint).toBe(401);
+      expect(await response.json()).toEqual({ error: "unauthorized" });
+    }
+
+    const applicationDetail = await request.get(
+      `${API_BASE}/api/quality/applications/protocol:https`,
+    );
+    expect(applicationDetail.status()).toBe(401);
+    expect(await applicationDetail.json()).toEqual({ error: "unauthorized" });
+
+    const eventDetail = await request.get(
+      `${API_BASE}/api/quality/events/quality-event-1`,
+    );
+    expect(eventDetail.status()).toBe(401);
+    expect(await eventDetail.json()).toEqual({ error: "unauthorized" });
+
+    const mutation = await request.put(`${API_BASE}/api/quality/config`, {
+      headers: {
+        origin: API_BASE,
+        "content-type": "application/json",
+        "if-match": "0",
+      },
+      data: {},
+    });
+    expect(mutation.status()).toBe(401);
+    expect(await mutation.json()).toEqual({ error: "unauthorized" });
+  });
+
+  test("requires Pro for application quality, events and application_id filters", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+
+    const status = await (
+      await page.context().request.get(`${API_BASE}/api/quality/status`)
+    ).json();
+    expect(status.data.pro).toBe(false);
+    expect(status.data.attribution_pending).toBeNull();
+    expect(status.data.rule_lag_ms).toBeNull();
+
+    for (const path of [
+      "applications",
+      "applications/protocol:https",
+      "events",
+      "events/quality-event-1",
+      "congestion",
+    ]) {
+      const response = await page
+        .context()
+        .request.get(`${API_BASE}/api/quality/${path}`);
+      expect(response.status(), path).toBe(403);
+      expectQualityFailure(await response.json(), "quality_pro_required");
+    }
+
+    for (const endpoint of [
+      "overview",
+      "series",
+      "clients",
+      "interfaces",
+      "targets",
+    ]) {
+      const response = await page
+        .context()
+        .request.get(
+          `${API_BASE}/api/quality/${endpoint}?application_id=protocol:https`,
+        );
+      expect(response.status(), endpoint).toBe(403);
+      expectQualityFailure(await response.json(), "quality_pro_required");
+    }
+
+    const basic = await page
+      .context()
+      .request.get(`${API_BASE}/api/quality/targets`);
+    expect(basic.status()).toBe(200);
+
+    await activatePro(page);
+
+    const applicationsResponse = await page
+      .context()
+      .request.get(`${API_BASE}/api/quality/applications`);
+    expect(applicationsResponse.status()).toBe(200);
+    const applicationsBody = await applicationsResponse.json();
+    expectEnvelope(applicationsBody);
+    expectRowList(applicationsBody.data, "applications");
+    expect(
+      applicationsBody.data.items.some(
+        (item: { id: string }) => item.id === "protocol:https",
+      ),
+    ).toBe(true);
+
+    const eventsResponse = await page
+      .context()
+      .request.get(`${API_BASE}/api/quality/events`);
+    expect(eventsResponse.status()).toBe(200);
+    const eventsBody = await eventsResponse.json();
+    expectEnvelope(eventsBody);
+    expectEventList(eventsBody.data);
+
+    const detailResponse = await page
+      .context()
+      .request.get(`${API_BASE}/api/quality/applications/protocol:https`);
+    expect(detailResponse.status()).toBe(200);
+    const detailBody = await detailResponse.json();
+    expectEnvelope(detailBody);
+    expect(detailBody.data.items).toHaveLength(1);
+    expect(detailBody.data.items[0].id).toBe("protocol:https");
+
+    const filteredResponse = await page
+      .context()
+      .request.get(
+        `${API_BASE}/api/quality/overview?application_id=protocol:https`,
+      );
+    expect(filteredResponse.status()).toBe(200);
+    const filteredBody = await filteredResponse.json();
+    expectEnvelope(filteredBody);
+    expectOverviewMetrics(filteredBody.data);
+  });
+
+  test("returns data envelopes and stable shapes for every quality endpoint", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    await activatePro(page);
+
+    const responses = new Map<string, unknown>();
+    for (const endpoint of QUALITY_ENDPOINTS) {
+      const response = await page
+        .context()
+        .request.get(`${API_BASE}/api/quality/${endpoint}`);
+      expect(response.status(), endpoint).toBe(200);
+      const body = await response.json();
+      expectEnvelope(body);
+      responses.set(endpoint, body.data);
+    }
+
+    const status = responses.get("status") as Record<string, unknown>;
+    expect(status.gateway_id).toBe(GATEWAY_ID);
+    expect(typeof status.status).toBe("string");
+    expect(typeof status.pro).toBe("boolean");
+    expect(status.pro).toBe(true);
+    expect(Array.isArray(status.reason_codes)).toBe(true);
+    for (const reason of status.reason_codes as unknown[]) {
+      expect(typeof reason).toBe("string");
+    }
+    expect(
+      status.last_seen_ms === null || typeof status.last_seen_ms === "number",
+    ).toBe(true);
+    expect(typeof status.storage_bytes).toBe("number");
+    expect(
+      status.dropped_windows === null ||
+        typeof status.dropped_windows === "number",
+    ).toBe(true);
+    expect(
+      status.last_report_ms === null ||
+        typeof status.last_report_ms === "number",
+    ).toBe(true);
+    expect(typeof status.attribution_drops).toBe("number");
+    expect(typeof status.physical_bytes).toBe("number");
+    expect(typeof status.wal_bytes).toBe("number");
+    expect(
+      status.retained_days === null || typeof status.retained_days === "number",
+    ).toBe(true);
+    expect(
+      status.sampling_level === null || Number.isInteger(status.sampling_level),
+    ).toBe(true);
+    expect(
+      status.attribution_pending === null ||
+        Number.isInteger(status.attribution_pending),
+    ).toBe(true);
+    expect(
+      status.rule_lag_ms === null || typeof status.rule_lag_ms === "number",
+    ).toBe(true);
+
+    const overview = responses.get("overview") as Record<
+      string,
+      unknown
+    > | null;
+    expect(overview).not.toBeNull();
+    expectOverviewMetrics(overview as Record<string, unknown>);
+    expect(typeof overview?.latency_p50_ms).toBe("number");
+    expect(typeof overview?.latency_p95_ms).toBe("number");
+    expect(typeof overview?.latency_p99_ms).toBe("number");
+    const phaseMs = overview?.phase_ms as Record<string, unknown>;
+    for (const phase of ["dns", "connect", "tls", "ttfb", "total"]) {
+      expect(typeof phaseMs?.[phase], `phase_ms.${phase}`).toBe("number");
+    }
+
+    const seriesShapes = new Map<string, unknown>();
+    for (const endpoint of ["series", "congestion"] as const) {
+      const series = responses.get(endpoint) as {
+        points?: unknown[];
+        step_ms?: unknown;
+      };
+      expect(typeof series.step_ms, endpoint).toBe("number");
+      expect(Array.isArray(series.points), endpoint).toBe(true);
+      expect((series.points ?? []).length, endpoint).toBeGreaterThan(0);
+      for (const rawPoint of series.points ?? []) {
+        const point = rawPoint as Record<string, unknown>;
+        expect(typeof point.at_ms).toBe("number");
+        expectOverviewMetrics(point);
+      }
+      seriesShapes.set(endpoint, series);
+    }
+    const series = seriesShapes.get("series") as {
+      points?: Record<string, unknown>[];
+      step_ms?: unknown;
+    };
+    const congestion = seriesShapes.get("congestion") as {
+      points?: Record<string, unknown>[];
+      step_ms?: unknown;
+    };
+    expect(Object.keys(congestion).sort()).toEqual(Object.keys(series).sort());
+    expect(Object.keys(congestion.points?.[0] ?? {}).sort()).toEqual(
+      Object.keys(series.points?.[0] ?? {}).sort(),
+    );
+
+    for (const listEndpoint of [
+      "targets",
+      "clients",
+      "applications",
+      "interfaces",
+    ] as const) {
+      expectRowList(responses.get(listEndpoint), listEndpoint);
+    }
+    expectEventList(responses.get("events"));
+
+    const config = responses.get("config") as {
+      revision?: unknown;
+      config_epoch?: unknown;
+      desired?: Record<string, unknown>;
+      effective?: Record<string, unknown>;
+      ack_status?: unknown;
+      reasons?: unknown;
+      targets?: unknown[];
+    };
+    expect(Number.isInteger(config.revision)).toBe(true);
+    expect(typeof config.config_epoch).toBe("string");
+    expect(typeof config.ack_status).toBe("string");
+    expect(Array.isArray(config.reasons)).toBe(true);
+    for (const reason of config.reasons as unknown[]) {
+      expect(typeof reason).toBe("string");
+    }
+    expect(config.effective).toBeTruthy();
+    const desired = config.desired as Record<string, unknown>;
+    expect(desired).toEqual({
+      enabled: true,
+      passive_enabled: true,
+      active_enabled: false,
+      deep_enabled: false,
+      retransmission_enabled: false,
+      congestion_enabled: false,
+      upload_bps: 0,
+      download_bps: 0,
+      targets: [],
+    });
+
+    const withGateway = await page
+      .context()
+      .request.get(`${API_BASE}/api/quality/status?gateway_id=${GATEWAY_ID}`);
+    expect(withGateway.status()).toBe(200);
+
+    const protocolApplication = await page
+      .context()
+      .request.get(`${API_BASE}/api/quality/applications/protocol:https`);
+    expect(protocolApplication.status()).toBe(200);
+    const protocolApplicationBody = await protocolApplication.json();
+    expectEnvelope(protocolApplicationBody);
+    expect(protocolApplicationBody.data.items).toHaveLength(1);
+    expect(protocolApplicationBody.data.items[0].id).toBe("protocol:https");
+
+    for (const uri of [
+      "/api/quality/clients/protocol%3Atls",
+      "/api/quality/applications/protocol%3Atls%2Fevil",
+      "/api/quality/applications/protocol%3A",
+    ]) {
+      const response = await page.context().request.get(`${API_BASE}${uri}`);
+      expect(response.status(), uri).toBe(404);
+      expect(await response.json()).toEqual({
+        error: "unknown API resource",
+      });
+    }
+
+    const wrongGateway = await page
+      .context()
+      .request.get(`${API_BASE}/api/quality/status?gateway_id=other-gateway`);
+    expect(wrongGateway.status()).toBe(403);
+    expect(await wrongGateway.text()).toBe("");
+  });
+
+  test("returns Pro event details by id, 404 for missing events and no cross-gateway leak", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    await activatePro(page);
+
+    const listResponse = await page
+      .context()
+      .request.get(`${API_BASE}/api/quality/events`);
+    expect(listResponse.status()).toBe(200);
+    const listBody = await listResponse.json();
+    expectEnvelope(listBody);
+    expectEventList(listBody.data);
+    const listed = listBody.data.items[0] as Record<string, unknown>;
+
+    const detailResponse = await page
+      .context()
+      .request.get(
+        `${API_BASE}/api/quality/events/${encodeURIComponent(String(listed.id))}?gateway_id=${GATEWAY_ID}`,
+      );
+    expect(detailResponse.status()).toBe(200);
+    const detailBody = await detailResponse.json();
+    expectEnvelope(detailBody);
+    expect(Array.isArray(detailBody.data)).toBe(false);
+    const detail = detailBody.data as Record<string, unknown>;
+    expect(detail).not.toHaveProperty("items");
+    expect(detail.id).toBe(listed.id);
+    expect(detail.kind).toBe(listed.kind);
+    expect(detail.state).toBe(listed.state);
+    expect(detail.evidence).toEqual(listed.evidence);
+    expect(detail.contributors).toEqual(listed.contributors);
+    expect(detail.contributor_scope).toBe("gateway_wide");
+    expect(typeof detail.updated_at_ms).toBe("number");
+
+    const missing = await page
+      .context()
+      .request.get(`${API_BASE}/api/quality/events/quality-event-missing`);
+    expect(missing.status()).toBe(404);
+    expectQualityFailure(await missing.json(), "quality_event_not_found");
+
+    const wrongGateway = await page
+      .context()
+      .request.get(
+        `${API_BASE}/api/quality/events/${encodeURIComponent(String(listed.id))}?gateway_id=other-gateway`,
+      );
+    expect(wrongGateway.status()).toBe(403);
+    expect(await wrongGateway.text()).toBe("");
+
+    const wrongGatewayMissing = await page
+      .context()
+      .request.get(
+        `${API_BASE}/api/quality/events/quality-event-missing?gateway_id=other-gateway`,
+      );
+    expect(wrongGatewayMissing.status()).toBe(403);
+    expect(await wrongGatewayMissing.text()).toBe("");
+  });
+
+  test("rejects invalid quality query parameters with invalid_quality_request", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    const now = Date.now();
+    for (const query of [
+      "unknown=1",
+      "from_ms=bad",
+      `from_ms=${now}&to_ms=${now}`,
+      `from_ms=${now - 90 * 86_400_000 - 1_000}&to_ms=${now}`,
+      `from_ms=${now - 60_000}&to_ms=${now + 400_000}`,
+      "limit=0",
+      "limit=101",
+      "page=0",
+      "points=721",
+      `method=${"m".repeat(257)}`,
+    ]) {
+      const response = await page
+        .context()
+        .request.get(`${API_BASE}/api/quality/overview?${query}`);
+      expect(response.status(), query).toBe(400);
+      expectQualityFailure(await response.json(), "invalid_quality_request");
+    }
+  });
+
+  test("returns a nullable overview and empty series while the gateway is offline", async ({
+    page,
+    request,
+  }) => {
+    await setCollectorScenario(request, "offline");
+    await login(page);
+
+    const statusResponse = await page
+      .context()
+      .request.get(`${API_BASE}/api/quality/status`);
+    const statusBody = await statusResponse.json();
+    expectEnvelope(statusBody);
+    expect(statusBody.data.status).toBe("stale");
+
+    const overviewResponse = await page
+      .context()
+      .request.get(`${API_BASE}/api/quality/overview`);
+    const overviewBody = await overviewResponse.json();
+    expectEnvelope(overviewBody);
+    expect(overviewBody.data).toBeNull();
+
+    const seriesResponse = await page
+      .context()
+      .request.get(`${API_BASE}/api/quality/series`);
+    const seriesBody = await seriesResponse.json();
+    expectEnvelope(seriesBody);
+    expect(seriesBody.data.points).toEqual([]);
+
+    const configResponse = await page
+      .context()
+      .request.get(`${API_BASE}/api/quality/config`);
+    const configBody = await configResponse.json();
+    expectEnvelope(configBody);
+    expect(configBody.data.ack_status).toBe("offline");
+    expect(configBody.data.reasons).toContain("gateway_offline");
+  });
+
+  test("rejects cross-origin quality config mutations", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+
+    const beforeResponse = await page
+      .context()
+      .request.get(`${API_BASE}/api/quality/config`);
+    const before = await beforeResponse.json();
+    const revision = before.data.revision as number;
+    const nextDesired = {
+      ...before.data.desired,
+      enabled: false,
+    };
+
+    for (const origin of [
+      "https://attacker.example",
+      `http://${PLAYWRIGHT_HOST}:9`,
+      null,
+    ]) {
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        "if-match": String(revision),
+      };
+      if (origin) headers.origin = origin;
+      const response = await page
+        .context()
+        .request.put(`${API_BASE}/api/quality/config`, {
+          headers,
+          data: nextDesired,
+        });
+      expect(response.status(), String(origin)).toBe(403);
+      expect((await response.json()).error).toBe("invalid origin");
+    }
+
+    const afterResponse = await page
+      .context()
+      .request.get(`${API_BASE}/api/quality/config`);
+    const after = await afterResponse.json();
+    expect(after.data.revision).toBe(revision);
+    expect(after.data.desired).toEqual(before.data.desired);
+  });
+
+  test("accepts a direct desired payload and forwards revision precondition headers", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+
+    const configResponse = await page
+      .context()
+      .request.get(`${API_BASE}/api/quality/config`);
+    const config = await configResponse.json();
+    expectEnvelope(config);
+    const revision = config.data.revision as number;
+    const desired = config.data.desired as Record<string, unknown>;
+
+    expect(desired.enabled).toBe(true);
+    expect(desired.passive_enabled).toBe(true);
+    expect(desired.active_enabled).toBe(false);
+    expect(desired.deep_enabled).toBe(false);
+    expect(desired.retransmission_enabled).toBe(false);
+    expect(desired.congestion_enabled).toBe(false);
+    expect(desired.upload_bps).toBe(0);
+    expect(desired.download_bps).toBe(0);
+
+    const nextDesired = {
+      ...desired,
+      active_enabled: true,
+      targets: [...(desired.targets as Record<string, unknown>[]), NEXT_TARGET],
+    };
+
+    const updatedResponse = await putConfig(page, nextDesired, {
+      "if-match": String(revision),
+    });
+    expect(updatedResponse.status()).toBe(200);
+    const updated = await updatedResponse.json();
+    expectEnvelope(updated);
+    expect(updated.data.revision).toBe(revision + 1);
+    expect(updated.data.desired).toEqual(nextDesired);
+    expect(updated.data.effective).toEqual(nextDesired);
+
+    const currentRevision = updated.data.revision as number;
+    const secondDesired = { ...nextDesired, passive_enabled: false };
+    const secondResponse = await putConfig(page, secondDesired, {
+      "if-match": String(currentRevision),
+      "x-expected-quality-revision": String(currentRevision),
+    });
+    expect(secondResponse.status()).toBe(200);
+    const second = await secondResponse.json();
+    expect(second.data.revision).toBe(currentRevision + 1);
+    expect(second.data.desired).toEqual(secondDesired);
+  });
+
+  test("returns 412 for missing or invalid revision preconditions and 409 for stale revisions without changing state", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+
+    const configResponse = await page
+      .context()
+      .request.get(`${API_BASE}/api/quality/config`);
+    const config = await configResponse.json();
+    const revision = config.data.revision as number;
+    const desired = config.data.desired as Record<string, unknown>;
+    const changedDesired = { ...desired, enabled: false };
+
+    const missingPrecondition = await putConfig(page, changedDesired);
+    expect(missingPrecondition.status()).toBe(412);
+    expectQualityFailure(
+      await missingPrecondition.json(),
+      "expected_revision_required",
+    );
+
+    const invalidIfMatch = await putConfig(page, changedDesired, {
+      "if-match": "not-a-revision",
+    });
+    expect(invalidIfMatch.status()).toBe(412);
+    expectQualityFailure(
+      await invalidIfMatch.json(),
+      "expected_revision_required",
+    );
+
+    const invalidExpected = await putConfig(page, changedDesired, {
+      "x-expected-quality-revision": "not-a-revision",
+    });
+    expect(invalidExpected.status()).toBe(412);
+    expectQualityFailure(
+      await invalidExpected.json(),
+      "expected_revision_required",
+    );
+
+    const invalidIfMatchWins = await putConfig(page, changedDesired, {
+      "if-match": "not-a-revision",
+      "x-expected-quality-revision": String(revision),
+    });
+    expect(invalidIfMatchWins.status()).toBe(412);
+    expectQualityFailure(
+      await invalidIfMatchWins.json(),
+      "expected_revision_required",
+    );
+
+    const staleIfMatch = await putConfig(page, changedDesired, {
+      "if-match": String(revision + 99),
+    });
+    expect(staleIfMatch.status()).toBe(409);
+    expectQualityFailure(await staleIfMatch.json(), "revision_conflict");
+
+    const staleExpected = await putConfig(page, changedDesired, {
+      "x-expected-quality-revision": String(revision + 99),
+    });
+    expect(staleExpected.status()).toBe(409);
+    expectQualityFailure(await staleExpected.json(), "revision_conflict");
+
+    const unchangedResponse = await page
+      .context()
+      .request.get(`${API_BASE}/api/quality/config`);
+    const unchanged = await unchangedResponse.json();
+    expect(unchanged.data.revision).toBe(revision);
+    expect(unchanged.data.desired).toEqual(desired);
+
+    const expectedOnly = await putConfig(page, changedDesired, {
+      "x-expected-quality-revision": String(revision),
+    });
+    expect(expectedOnly.status()).toBe(200);
+    const expectedOnlyBody = await expectedOnly.json();
+    expectEnvelope(expectedOnlyBody);
+    expect(expectedOnlyBody.data.revision).toBe(revision + 1);
+    expect(expectedOnlyBody.data.desired).toEqual(changedDesired);
+
+    const secondDesired = { ...changedDesired, passive_enabled: false };
+    const precedence = await putConfig(page, secondDesired, {
+      "if-match": String(revision + 1),
+      "x-expected-quality-revision": String(revision + 99),
+    });
+    expect(precedence.status()).toBe(200);
+    const precedenceBody = await precedence.json();
+    expect(precedenceBody.data.revision).toBe(revision + 2);
+    expect(precedenceBody.data.desired).toEqual(secondDesired);
+
+    const replay = await putConfig(page, desired, {
+      "if-match": String(revision),
+    });
+    expect(replay.status()).toBe(409);
+    expectQualityFailure(await replay.json(), "revision_conflict");
+
+    const quoted = await putConfig(page, secondDesired, {
+      "if-match": `"${revision + 2}"`,
+    });
+    expect(quoted.status()).toBe(200);
+    const quotedBody = await quoted.json();
+    expect(quotedBody.data.revision).toBe(revision + 2);
+    expect(quotedBody.data.desired).toEqual(secondDesired);
+  });
+
+  test("accepts capacity fields without Pro and returns protocol validation codes", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+
+    const config = await fetchConfig(page);
+    const revision = config.data.revision as number;
+    const desired = config.data.desired as Record<string, unknown>;
+    const capacity = {
+      ...desired,
+      upload_bps: 10_000_000,
+      download_bps: 20_000_000,
+    };
+    const capacityResponse = await putConfig(page, capacity, {
+      "if-match": String(revision),
+    });
+    expect(capacityResponse.status()).toBe(200);
+    const capacityBody = await capacityResponse.json();
+    expectEnvelope(capacityBody);
+    expect(capacityBody.data.revision).toBe(revision + 1);
+    expect(capacityBody.data.desired).toEqual(capacity);
+
+    const currentRevision = String(revision + 1);
+    const invalidCases = [
+      {
+        desired: { ...capacity, unknown_field: true },
+        status: 400,
+        code: "invalid_quality_request",
+      },
+      {
+        desired: {
+          ...capacity,
+          active_enabled: true,
+          targets: [{ ...NEXT_TARGET, confirmed: false }],
+        },
+        status: 422,
+        code: "invalid_target",
+      },
+      {
+        desired: {
+          ...capacity,
+          targets: Array.from({ length: 9 }, (_, index) => ({
+            ...NEXT_TARGET,
+            id: `target-${index}`,
+          })),
+        },
+        status: 422,
+        code: "target_limit",
+      },
+      {
+        desired: { ...capacity, congestion_enabled: true },
+        status: 422,
+        code: "active_targets_required",
+      },
+    ];
+    for (const testCase of invalidCases) {
+      const response = await putConfig(
+        page,
+        testCase.desired as Record<string, unknown>,
+        {
+          "if-match": currentRevision,
+        },
+      );
+      expect(response.status(), testCase.code).toBe(testCase.status);
+      expectQualityFailure(await response.json(), testCase.code);
+    }
+
+    const latest = await fetchConfig(page);
+    expect(latest.data.revision).toBe(revision + 1);
+    expect(latest.data.desired).toEqual(capacity);
+  });
+
+  test("rejects Pro field writes without a Pro license and unlocks them afterwards", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+
+    const statusBefore = await (
+      await page.context().request.get(`${API_BASE}/api/quality/status`)
+    ).json();
+    expect(statusBefore.data.pro).toBe(false);
+
+    const config = await fetchConfig(page);
+    const revision = config.data.revision as number;
+    const desired = config.data.desired as Record<string, unknown>;
+    const activeDesired = {
+      ...desired,
+      active_enabled: true,
+      targets: [...(desired.targets as Record<string, unknown>[]), NEXT_TARGET],
+    };
+
+    const proMutations = [
+      { deep_enabled: true },
+      { retransmission_enabled: true },
+      { congestion_enabled: true },
+    ];
+
+    for (const mutation of proMutations) {
+      const response = await putConfig(
+        page,
+        { ...activeDesired, ...mutation },
+        { "if-match": String(revision) },
+      );
+      expect(response.status(), JSON.stringify(mutation)).toBe(403);
+      expectQualityFailure(await response.json(), "quality_pro_required");
+    }
+
+    const unchanged = await fetchConfig(page);
+    expect(unchanged.data.revision).toBe(revision);
+    expect(unchanged.data.desired).toEqual(desired);
+
+    await activatePro(page);
+    const statusAfter = await (
+      await page.context().request.get(`${API_BASE}/api/quality/status`)
+    ).json();
+    expect(statusAfter.data.pro).toBe(true);
+
+    const unlockedDesired = {
+      ...activeDesired,
+      deep_enabled: true,
+      retransmission_enabled: true,
+      congestion_enabled: true,
+      upload_bps: 10_000_000,
+      download_bps: 20_000_000,
+    };
+    const unlocked = await putConfig(page, unlockedDesired, {
+      "if-match": String(revision),
+    });
+    expect(unlocked.status()).toBe(200);
+    const unlockedBody = await unlocked.json();
+    expect(unlockedBody.data.revision).toBe(revision + 1);
+    expect(unlockedBody.data.desired).toEqual(unlockedDesired);
+  });
+});
+
+test.describe("network quality page", () => {
+  test("loads the /network-quality route and requests the quality API", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+
+    const qualityRequests: string[] = [];
+    page.on("request", (req) => {
+      const pathname = new URL(req.url()).pathname;
+      if (pathname.startsWith("/api/quality/")) qualityRequests.push(pathname);
+    });
+    const firstQualityResponse = page.waitForResponse((res) =>
+      new URL(res.url()).pathname.startsWith("/api/quality/"),
+    );
+
+    await page.goto("/network-quality");
+    const response = await firstQualityResponse;
+    expect(response.status()).toBe(200);
+    await expect(page).toHaveURL(/\/network-quality$/);
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(
+      /Network Quality|网络质量|Quality|质量/i,
+    );
+    await expect(page.getByText("404", { exact: true })).toHaveCount(0);
+    await expect(
+      page.getByRole("main").getByText("openwrt-dev · healthy"),
+    ).toBeVisible();
+    await expect
+      .poll(() => qualityRequests.includes("/api/quality/status"))
+      .toBe(true);
+    await expect
+      .poll(() => qualityRequests.includes("/api/quality/config"))
+      .toBe(true);
+  });
+
+  test("renders the quality route in English and Simplified Chinese", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+
+    await page.goto("/network-quality");
+    const heading = page.getByRole("heading", { level: 1 });
+    await expect(page.locator("html")).toHaveAttribute("lang", "en");
+    await expect(heading).toHaveText(/Network Quality|Quality/i);
+
+    await page.getByRole("button", { name: "Switch language" }).first().click();
+    await page.getByRole("option", { name: "简体中文" }).click();
+    await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+    await expect(heading).toHaveText(/[\u4e00-\u9fff]/);
+
+    await page.reload();
+    await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+    await expect(heading).toHaveText(/[\u4e00-\u9fff]/);
+  });
+
+  test("shows Pro lock affordances on locked quality tabs and application quality", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+
+    const statusResponse = page.waitForResponse(
+      (res) => new URL(res.url()).pathname === "/api/quality/status",
+    );
+    await page.goto("/network-quality");
+    const statusBody = await (await statusResponse).json();
+    expect(statusBody.data.pro).toBe(false);
+
+    const main = page.getByRole("main");
+    await expect(main).toBeVisible();
+
+    for (const name of ["Applications", "Congestion", "Events"]) {
+      const tab = page.getByRole("tab", { name: new RegExp(`^${name}`) });
+      await expect(tab).toBeVisible();
+      await expect(tab.locator('[aria-label="Pro"]')).toBeVisible();
+    }
+
+    await page.getByRole("tab", { name: /^Applications/ }).click();
+    await expect(page).toHaveURL(/\/network-quality\?tab=applications$/);
+    await expect(
+      main.getByText(
+        "Pro is required for this view. Basic client summaries and interface health remain available.",
+      ),
+    ).toBeVisible();
+
+    const applicationStatus = page.waitForResponse(
+      (res) => new URL(res.url()).pathname === "/api/quality/status",
+    );
+    await page.goto("/applications/youtube?tab=quality");
+    await applicationStatus;
+    await expect(
+      main.getByText(
+        "Pro is required for this view. Basic client summaries and interface health remain available.",
+      ),
+    ).toBeVisible();
+    await expect(
+      main.getByRole("link", { name: "Network Quality" }),
+    ).toBeVisible();
+  });
+
+  test("edits monitoring settings while Pro-only fields stay locked", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+
+    const configResponse = page.waitForResponse(
+      (res) => new URL(res.url()).pathname === "/api/quality/config",
+    );
+    await page.goto("/network-quality");
+    await configResponse;
+
+    const main = page.getByRole("main");
+    const settings = main.getByRole("button", {
+      name: "Monitoring settings",
+    });
+    await expect(settings).toBeVisible();
+    await settings.click();
+    const dialog = page.getByRole("dialog", { name: "Monitoring settings" });
+    await expect(dialog).toBeVisible();
+
+    for (const label of [
+      "Client and application detail",
+      "Retransmissions",
+      "Congestion monitoring",
+    ]) {
+      await expect(dialog.getByRole("switch", { name: label })).toBeDisabled();
+    }
+    for (const label of ["Upload capacity (bps)", "Download capacity (bps)"]) {
+      await expect(dialog.getByLabel(label)).toBeDisabled();
+    }
+    const activeSwitch = dialog.getByRole("switch", { name: "Active checks" });
+    await expect(activeSwitch).toBeEnabled();
+    await expect(dialog.getByText("· Pro").first()).toBeVisible();
+
+    await activeSwitch.click();
+    await expect(dialog.getByRole("alert")).toHaveText(
+      "Confirm each enabled target before active monitoring. Congestion monitoring also needs an active target.",
+    );
+    const save = dialog.getByRole("button", { name: "Save Changes" });
+    await expect(save).toBeDisabled();
+
+    await dialog.getByRole("button", { name: "Add 1.1.1.1" }).click();
+    await expect(save).toBeDisabled();
+    const port = dialog.getByLabel("Port", { exact: true });
+    await expect(port).toBeDisabled();
+    await dialog.getByRole("button", { name: "Method", exact: true }).click();
+    await page.getByRole("option", { name: "DNS", exact: true }).click();
+    await expect(port).toBeEnabled();
+    await expect(port).toHaveValue("53");
+    await dialog.getByRole("button", { name: "Method", exact: true }).click();
+    await page.getByRole("option", { name: "TCP", exact: true }).click();
+    await expect(port).toHaveValue("443");
+    const family = dialog.getByRole("button", {
+      name: "Address family",
+      exact: true,
+    });
+    await family.click();
+    await page.getByRole("option", { name: "IPV6", exact: true }).click();
+    await expect(family).toContainText("IPV6");
+    await dialog
+      .getByRole("checkbox", { name: "I authorize checks to this target" })
+      .last()
+      .check();
+    await expect(dialog.getByRole("alert")).toHaveCount(0);
+    await expect(save).toBeEnabled();
+
+    const putResponse = page.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname === "/api/quality/config" &&
+        res.request().method() === "PUT",
+    );
+    await save.click();
+    expect((await putResponse).status()).toBe(200);
+    await expect(dialog).toHaveCount(0);
+    await expect(
+      page.getByRole("main").getByText(/Revision 1 · Gateway ACK applied/),
+    ).toBeVisible();
+
+    const saved = await fetchConfig(page);
+    expect(saved.data.revision).toBe(1);
+    expect(saved.data.desired.active_enabled).toBe(true);
+    const added = (
+      saved.data.desired.targets as Record<string, unknown>[]
+    ).find((target) => target.host === "1.1.1.1");
+    expect(added).toBeTruthy();
+    expect(added?.enabled).toBe(true);
+    expect(added?.confirmed).toBe(true);
+    expect(added?.path).toBe("");
+    expect(added?.family).toBe("ipv6");
+    expect(added?.method).toBe("tcp");
+    expect(added?.port).toBe(443);
+    expect(added?.interval_seconds).toBe(30);
+  });
+
+  test("reloads settings after a revision conflict", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+
+    const configResponse = page.waitForResponse(
+      (res) => new URL(res.url()).pathname === "/api/quality/config",
+    );
+    await page.goto("/network-quality");
+    await configResponse;
+
+    const before = await fetchConfig(page);
+    const revision = before.data.revision as number;
+    const external = await putConfig(
+      page,
+      { ...before.data.desired, passive_enabled: false },
+      { "if-match": String(revision) },
+    );
+    expect(external.status()).toBe(200);
+    expect((await external.json()).data.revision).toBe(revision + 1);
+
+    await page.getByRole("button", { name: "Monitoring settings" }).click();
+    const dialog = page.getByRole("dialog", { name: "Monitoring settings" });
+    await expect(dialog).toBeVisible();
+
+    const conflictResponse = page.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname === "/api/quality/config" &&
+        res.request().method() === "PUT",
+    );
+    await dialog.getByRole("button", { name: "Save Changes" }).click();
+    expect((await conflictResponse).status()).toBe(409);
+    await expect(dialog.getByRole("alert")).toHaveText(
+      "Settings have changed. Reload to discard your edits and review the latest revision.",
+    );
+
+    const reloadResponse = page.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname === "/api/quality/config" &&
+        res.request().method() === "GET",
+    );
+    await dialog.getByRole("button", { name: "Reload settings" }).click();
+    const reloaded = await (await reloadResponse).json();
+    expect(reloaded.data.revision).toBe(revision + 1);
+    expect(reloaded.data.desired.passive_enabled).toBe(false);
+    await expect(dialog.getByRole("alert")).toHaveCount(0);
+
+    const save = dialog.getByRole("button", { name: "Save Changes" });
+    await expect(save).toBeEnabled();
+    const retryResponse = page.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname === "/api/quality/config" &&
+        res.request().method() === "PUT",
+    );
+    await save.click();
+    expect((await retryResponse).status()).toBe(200);
+    await expect(dialog).toHaveCount(0);
+
+    const saved = await fetchConfig(page);
+    expect(saved.data.revision).toBe(revision + 1);
+    expect(saved.data.desired.passive_enabled).toBe(false);
+  });
+
+  test("disables settings when the gateway reports a local lock", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+
+    await page.route("**/api/quality/config*", async (route) => {
+      if (route.request().method() !== "GET") {
+        await route.continue();
+        return;
+      }
+      const response = await route.fetch();
+      const body = await response.json();
+      if (body?.data) {
+        body.data = {
+          ...body.data,
+          reasons: ["local_operator_lock"],
+        };
+      }
+      await route.fulfill({ response, json: body });
+    });
+
+    await page.goto("/network-quality");
+    await page.getByRole("button", { name: "Monitoring settings" }).click();
+    const dialog = page.getByRole("dialog", { name: "Monitoring settings" });
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole("alert")).toHaveText(
+      "Settings are locked on the gateway.",
+    );
+    await expect(
+      dialog.getByRole("button", { name: "Save Changes" }),
+    ).toBeDisabled();
+    await expect(
+      dialog.getByRole("switch", { name: "Active checks" }),
+    ).toBeDisabled();
+    await expect(dialog.getByLabel("Upload capacity (bps)")).toBeDisabled();
+  });
+
+  test("renders empty observations", async ({ page, request }) => {
+    await loginAndReset(page, request);
+    await page.route("**/api/quality/interfaces*", (route) =>
+      route.fulfill({
+        json: { schema_version: 1, data: { items: [] }, truncated: false },
+      }),
+    );
+
+    await page.goto("/network-quality");
+    const main = page.getByRole("main");
+    await expect(main).toBeVisible();
+    await expect(main.getByText("No observations in this range")).toBeVisible();
+  });
+
+  test("shows offline status and a nullable overview without a load error", async ({
+    page,
+    request,
+  }) => {
+    await setCollectorScenario(request, "offline");
+    await login(page);
+
+    const statusResponse = page.waitForResponse(
+      (res) => new URL(res.url()).pathname === "/api/quality/status",
+    );
+    await page.goto("/network-quality");
+    expect((await (await statusResponse).json()).data.status).toBe("stale");
+
+    const main = page.getByRole("main");
+    await expect(main).toBeVisible();
+    await expect(
+      main.getByText(/Observation limits · gateway_offline/),
+    ).toBeVisible();
+    await expect(
+      main.getByText(
+        "Could not refresh network quality data. Check the gateway and retry.",
+      ),
+    ).toHaveCount(0);
+    await expect(
+      main.getByRole("heading", { name: "Connectivity over time" }),
+    ).toHaveCount(0);
+  });
+
+  test("renders null metric gaps in trends without dropping the chart", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    const now = Date.now();
+    const metric = {
+      attempts: 12,
+      successes: 12,
+      timeouts: 0,
+      latency_ms: 20,
+      jitter_ms: 1.2,
+      loss_pct: 0,
+      availability_pct: 100,
+      coverage_pct: 100,
+    };
+    await page.route("**/api/quality/series*", (route) =>
+      route.fulfill({
+        json: {
+          schema_version: 1,
+          data: {
+            step_ms: 60_000,
+            points: [
+              { at_ms: now - 240_000, ...metric },
+              {
+                at_ms: now - 180_000,
+                ...metric,
+                latency_ms: null,
+                jitter_ms: null,
+              },
+              { at_ms: now - 120_000, ...metric, latency_ms: 24 },
+              {
+                at_ms: now - 60_000,
+                ...metric,
+                latency_ms: null,
+                jitter_ms: null,
+              },
+            ],
+          },
+          truncated: false,
+        },
+      }),
+    );
+
+    await page.goto("/network-quality");
+    const main = page.getByRole("main");
+    const trendHeading = main.getByRole("heading", {
+      name: "Connectivity over time",
+    });
+    await expect(trendHeading).toBeVisible();
+    const trendCard = trendHeading.locator("..").locator("..");
+    const latencyLabel = trendCard.getByText("Latency", { exact: true });
+    await expect(latencyLabel).toBeVisible();
+    await expect(
+      latencyLabel.locator("..").getByText("—", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.locator('main svg[role="img"][aria-label="Latency"] path'),
+    ).toHaveAttribute("d", /M[^M]*M/);
+  });
+
+  test("breaks trend lines at gaps wider than step_ms and marks isolated points", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    const now = Date.now();
+    const metric = {
+      attempts: 12,
+      successes: 12,
+      timeouts: 0,
+      latency_ms: 20,
+      jitter_ms: 1.2,
+      loss_pct: 0,
+      availability_pct: 100,
+      coverage_pct: 100,
+    };
+    const stepMs = 60_000;
+    await page.route("**/api/quality/series*", (route) =>
+      route.fulfill({
+        json: {
+          schema_version: 1,
+          data: {
+            step_ms: stepMs,
+            points: [
+              { at_ms: now - 600_000, ...metric, latency_ms: 20 },
+              { at_ms: now - 540_000, ...metric, latency_ms: 24 },
+              { at_ms: now - 300_000, ...metric, latency_ms: 40 },
+              { at_ms: now - 240_000, ...metric, latency_ms: 36 },
+              { at_ms: now - 60_000, ...metric, latency_ms: 10 },
+            ],
+          },
+          truncated: false,
+        },
+      }),
+    );
+
+    await page.goto("/network-quality");
+    const chart = page.locator('main svg[role="img"][aria-label="Latency"]');
+    await expect(chart).toBeVisible();
+    const path = chart.locator("path");
+    await expect(path).toHaveAttribute("d", /M[^M]*L[^M]*M/);
+    const d = await path.getAttribute("d");
+    expect(d?.match(/M/g)?.length).toBe(3);
+    expect(d?.match(/L/g)?.length).toBe(2);
+    await expect(chart.locator("circle")).toHaveCount(1);
+  });
+
+  test("renders latency percentiles and probe phases from the overview", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    const overview = {
+      attempts: 120,
+      successes: 117,
+      timeouts: 3,
+      latency_ms: 21.5,
+      jitter_ms: 2.4,
+      loss_pct: 2.5,
+      availability_pct: 97.5,
+      coverage_pct: 96,
+      latency_p50_ms: 18.25,
+      latency_p95_ms: 42.5,
+      latency_p99_ms: 88.75,
+      phase_ms: {
+        dns: 1.5,
+        connect: 4,
+        tls: 6.25,
+        ttfb: 9.5,
+        total: 21.75,
+      },
+    };
+    await page.route("**/api/quality/overview*", (route) =>
+      route.fulfill({
+        json: {
+          schema_version: 1,
+          data: overview,
+          truncated: false,
+        },
+      }),
+    );
+
+    await page.goto("/network-quality");
+    const main = page.getByRole("main");
+    await expect(
+      main.getByRole("heading", { name: "Connectivity over time" }),
+    ).toBeVisible();
+    const entries = [
+      ["Latency p50", "18.25 ms"],
+      ["Latency p95", "42.5 ms"],
+      ["Latency p99", "88.75 ms"],
+      ["DNS lookup", "1.5 ms"],
+      ["TCP connect", "4 ms"],
+      ["TLS handshake", "6.25 ms"],
+      ["Time to first byte", "9.5 ms"],
+      ["Total duration", "21.75 ms"],
+    ] as const;
+    for (const [label, value] of entries) {
+      const item = main.locator("dl > div").filter({
+        has: page.locator("dt", { hasText: new RegExp(`^${label}$`) }),
+      });
+      await expect(item.locator("dt"), label).toHaveText(label);
+      await expect(item.locator("dd"), label).toHaveText(value);
+    }
+  });
+
+  test("shows an explicit unavailable message when the quality store is unavailable", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    await page.route("**/api/quality/status*", (route) =>
+      route.fulfill({
+        json: {
+          schema_version: 1,
+          data: {
+            gateway_id: GATEWAY_ID,
+            status: "unavailable",
+            pro: false,
+            reason_codes: ["storage_unavailable"],
+            last_seen_ms: null,
+            storage_bytes: 0,
+          },
+          truncated: false,
+        },
+      }),
+    );
+
+    await page.goto("/network-quality");
+    const main = page.getByRole("main");
+    const alert = main.getByRole("alert");
+    await expect(alert).toBeVisible();
+    await expect(alert).toContainText(
+      "Network quality is temporarily unavailable. Check the collector and its quality database.",
+    );
+    await expect(
+      main.getByText(
+        "Could not refresh network quality data. Check the gateway and retry.",
+      ),
+    ).toHaveCount(0);
+    await expect(
+      main.getByRole("heading", { name: "Connectivity over time" }),
+    ).toHaveCount(0);
+    await expect(alert.getByRole("button", { name: "Retry" })).toBeVisible();
+  });
+
+  test("renders Pro quality events, event details and empty events", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    await activatePro(page);
+
+    const config = await fetchConfig(page);
+    const revision = config.data.revision as number;
+    const desired = config.data.desired as Record<string, unknown>;
+    const proConfig = {
+      ...desired,
+      active_enabled: true,
+      deep_enabled: true,
+      congestion_enabled: true,
+      targets: [NEXT_TARGET],
+    };
+    const configured = await putConfig(page, proConfig, {
+      "if-match": String(revision),
+    });
+    expect(configured.status()).toBe(200);
+
+    await page.goto("/network-quality?tab=events");
+    const main = page.getByRole("main");
+    await expect(main.getByRole("heading", { name: "Events" })).toBeVisible();
+    const eventButton = main.getByRole("button", {
+      name: /latency · open/i,
+    });
+    await expect(eventButton).toBeVisible();
+    await expect(eventButton).toContainText("Confidence 87");
+    await expect(eventButton).toContainText("Ongoing");
+
+    await eventButton.click();
+    const panel = page.getByRole("dialog");
+    await expect(panel.getByRole("heading", { name: "latency" })).toBeVisible();
+    await expect(panel.getByText("open", { exact: true })).toBeVisible();
+    await expect(panel.getByText("Confidence")).toBeVisible();
+    await expect(panel.getByText("Public HTTPS")).toBeVisible();
+    await panel.getByRole("button", { name: "Close property panel" }).click();
+    await expect(panel).toHaveCount(0);
+
+    await page.route("**/api/quality/events*", (route) =>
+      route.fulfill({
+        json: {
+          schema_version: 1,
+          data: { items: [], next_cursor: null, status: null },
+          truncated: false,
+        },
+      }),
+    );
+    const emptyEvents = page.waitForResponse(
+      (res) => new URL(res.url()).pathname === "/api/quality/events",
+    );
+    await page.getByRole("button", { name: "Refresh" }).click();
+    await emptyEvents;
+    await expect(main.getByText("No observations in this range")).toBeVisible();
+    await expect(
+      main.getByRole("button", { name: /latency · open/i }),
+    ).toHaveCount(0);
+  });
+
+  test("passes the congestion target filter only to congestion requests", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    await activatePro(page);
+
+    const config = await fetchConfig(page);
+    const revision = config.data.revision as number;
+    const desired = config.data.desired as Record<string, unknown>;
+    const configured = await putConfig(
+      page,
+      {
+        ...desired,
+        active_enabled: true,
+        congestion_enabled: true,
+        targets: [NEXT_TARGET],
+      },
+      { "if-match": String(revision) },
+    );
+    expect(configured.status()).toBe(200);
+
+    const qualityRequests: Array<{
+      resource: string;
+      targetId: string | null;
+    }> = [];
+    page.on("request", (req) => {
+      const url = new URL(req.url());
+      if (!url.pathname.startsWith("/api/quality/")) return;
+      qualityRequests.push({
+        resource: url.pathname.slice("/api/quality/".length),
+        targetId: url.searchParams.get("target_id"),
+      });
+    });
+
+    await page.goto("/network-quality?tab=congestion");
+    const targetSelect = page.getByRole("button", { name: "Targets" });
+    await expect(targetSelect).toBeVisible();
+    await expect
+      .poll(() =>
+        qualityRequests.some(
+          (entry) => entry.resource === "congestion" && entry.targetId === null,
+        ),
+      )
+      .toBe(true);
+    await expect
+      .poll(() =>
+        qualityRequests.some(
+          (entry) => entry.resource === "interfaces" && entry.targetId === null,
+        ),
+      )
+      .toBe(true);
+    qualityRequests.length = 0;
+
+    const congestionRequest = page.waitForRequest((req) => {
+      const url = new URL(req.url());
+      return (
+        url.pathname === "/api/quality/congestion" &&
+        url.searchParams.get("target_id") === "quality-check"
+      );
+    });
+    const interfacesRequest = page.waitForRequest((req) => {
+      const url = new URL(req.url());
+      return url.pathname === "/api/quality/interfaces";
+    });
+    await targetSelect.click();
+    await page
+      .getByRole("option", { name: NEXT_TARGET.label, exact: true })
+      .click();
+    await Promise.all([congestionRequest, interfacesRequest]);
+    await expect
+      .poll(() =>
+        qualityRequests.some((entry) => entry.resource === "interfaces"),
+      )
+      .toBe(true);
+
+    const congestion = qualityRequests.filter(
+      (entry) => entry.resource === "congestion",
+    );
+    const interfaces = qualityRequests.filter(
+      (entry) => entry.resource === "interfaces",
+    );
+    expect(congestion.length).toBeGreaterThan(0);
+    expect(interfaces.length).toBeGreaterThan(0);
+    expect(
+      congestion.every((entry) => entry.targetId === "quality-check"),
+    ).toBe(true);
+    expect(interfaces.every((entry) => entry.targetId === null)).toBe(true);
+    for (const entry of qualityRequests) {
+      if (entry.resource !== "congestion") {
+        expect(entry.targetId, entry.resource).toBeNull();
+      }
+    }
+  });
+
+  test("shows measurement details for zero and null status values", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    await activatePro(page);
+    const baseStatus = {
+      gateway_id: GATEWAY_ID,
+      status: "healthy",
+      pro: true,
+      reason_codes: [],
+      last_seen_ms: Date.now() - 1_500,
+      storage_bytes: 100,
+      physical_bytes: 4_096,
+      attribution_drops: 0,
+      dropped_windows: 0,
+      last_report_ms: Date.now() - 1_500,
+      wal_bytes: 0,
+      retained_days: 0,
+      sampling_level: 0,
+      attribution_pending: 0,
+      rule_lag_ms: 0,
+    };
+    let statusData: Record<string, unknown> = baseStatus;
+    await page.route("**/api/quality/status*", (route) =>
+      route.fulfill({
+        json: {
+          schema_version: 1,
+          data: statusData,
+          truncated: false,
+        },
+      }),
+    );
+
+    await page.goto("/network-quality");
+    const main = page.getByRole("main");
+    await expect(main.getByText("openwrt-dev · healthy")).toBeVisible();
+    await expect(main.getByText(/^Storage/)).toContainText("4.0 KB");
+    const details = main.locator("details").filter({
+      hasText: "Measurement details",
+    });
+    await details.locator("summary").click();
+    const diagnostic = (label: string) =>
+      details.locator("dl > div").filter({
+        has: page.locator("dt", {
+          hasText: new RegExp(
+            `^${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`,
+          ),
+        }),
+      });
+    for (const [label, value] of [
+      ["Write-ahead log", "0 B"],
+      ["History (days)", "0.00"],
+      ["Sampling level", "0"],
+      ["Pending attribution", "0"],
+      ["Rule lag (s)", "0"],
+    ] as const) {
+      await expect(diagnostic(label).locator("dd"), label).toHaveText(value);
+    }
+
+    statusData = {
+      ...baseStatus,
+      wal_bytes: null,
+      retained_days: null,
+      sampling_level: null,
+      attribution_pending: null,
+      rule_lag_ms: null,
+    };
+    const refreshed = page.waitForResponse(
+      (res) => new URL(res.url()).pathname === "/api/quality/status",
+    );
+    await page.getByRole("button", { name: "Refresh" }).click();
+    await refreshed;
+    if (!(await details.evaluate((element) => element.hasAttribute("open")))) {
+      await details.locator("summary").click();
+    }
+    for (const label of [
+      "Write-ahead log",
+      "History (days)",
+      "Sampling level",
+      "Pending attribution",
+      "Rule lag (s)",
+    ]) {
+      await expect(diagnostic(label).locator("dd"), label).toHaveText("—");
+    }
+  });
+
+  test("refreshes event details by ID within the gateway scope", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    await activatePro(page);
+    await configureProMonitoring(page);
+
+    const detailRequests: URL[] = [];
+    await page.route(/\/api\/quality\/events\/[^/?#]+/, async (route) => {
+      detailRequests.push(new URL(route.request().url()));
+      const response = await route.fetch();
+      const body = await response.json();
+      body.data = {
+        ...body.data,
+        evidence: {
+          latency_ms: 241.5,
+          baseline_ms: 21.7,
+          target_id: "public-https",
+        },
+        contributor_scope: "gateway_wide",
+      };
+      await route.fulfill({ response, json: body });
+    });
+
+    await page.goto("/network-quality?tab=events");
+    const main = page.getByRole("main");
+    const eventButton = main.getByRole("button", {
+      name: /latency · open/i,
+    });
+    await expect(eventButton).toBeVisible();
+    expect(detailRequests).toHaveLength(0);
+
+    const detailResponse = page.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname === "/api/quality/events/quality-event-1",
+    );
+    await eventButton.click();
+    await detailResponse;
+    const panel = page.getByRole("dialog");
+    await expect(panel).toBeVisible();
+    await expect(panel.getByText("241.5", { exact: true })).toBeVisible();
+    await expect(panel.getByText("88.4", { exact: true })).toHaveCount(0);
+    await expect(
+      panel.getByText(
+        "Contributors cover the entire gateway. Traffic volume alone does not establish the cause.",
+      ),
+    ).toBeVisible();
+    expect(detailRequests).toHaveLength(1);
+    expect(detailRequests[0].pathname).toBe(
+      "/api/quality/events/quality-event-1",
+    );
+    expect([...detailRequests[0].searchParams.keys()]).toEqual(["gateway_id"]);
+    expect(detailRequests[0].searchParams.get("gateway_id")).toBe(GATEWAY_ID);
+  });
+
+  test("shows denied for event details without revealing evidence", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    await activatePro(page);
+    await configureProMonitoring(page);
+    await page.route(/\/api\/quality\/events\/[^/?#]+/, (route) =>
+      route.fulfill({ status: 403, body: "" }),
+    );
+
+    await page.goto("/network-quality?tab=events");
+    const main = page.getByRole("main");
+    const eventButton = main.getByRole("button", {
+      name: /latency · open/i,
+    });
+    await expect(eventButton).toBeVisible();
+    await eventButton.click();
+    const panel = page.getByRole("dialog");
+    await expect(panel.getByRole("alert")).toHaveText(
+      "Access denied. Check your permissions and Pro entitlement.",
+    );
+    await expect(panel.getByText("Evidence", { exact: true })).toHaveCount(0);
+    await expect(panel.getByText("Contributors", { exact: true })).toHaveCount(
+      0,
+    );
+    await expect(panel.getByText("88.4", { exact: true })).toHaveCount(0);
+    await expect(panel.getByText("Public HTTPS", { exact: true })).toHaveCount(
+      0,
+    );
+  });
+
+  test("does not request Pro quality endpoints in Community edition", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    const qualityRequests: string[] = [];
+    page.on("request", (req) => {
+      const url = new URL(req.url());
+      if (url.pathname.startsWith("/api/quality/")) {
+        qualityRequests.push(url.pathname);
+      }
+    });
+
+    for (const tab of ["congestion", "events", "applications"]) {
+      await page.goto(`/network-quality?tab=${tab}`);
+      await expect(
+        page
+          .getByRole("main")
+          .getByText(
+            "Pro is required for this view. Basic client summaries and interface health remain available.",
+          ),
+      ).toBeVisible();
+    }
+
+    expect(
+      qualityRequests.filter(
+        (path) =>
+          path === "/api/quality/congestion" ||
+          path === "/api/quality/events" ||
+          path.startsWith("/api/quality/events/") ||
+          path === "/api/quality/applications",
+      ),
+    ).toEqual([]);
+    expect(
+      qualityRequests.every(
+        (path) =>
+          path === "/api/quality/status" || path === "/api/quality/config",
+      ),
+    ).toBe(true);
+
+    const main = page.getByRole("main");
+    const details = main.locator("details").filter({
+      hasText: "Measurement details",
+    });
+    await details.locator("summary").click();
+    await expect(details.locator("dt")).toHaveText([
+      "Write-ahead log",
+      "History (days)",
+      "Sampling level",
+    ]);
+    await expect(details.getByText("Pending attribution")).toHaveCount(0);
+    await expect(details.getByText("Rule lag (s)")).toHaveCount(0);
+  });
+
+  test("stays usable on mobile without horizontal page overflow", async ({
+    page,
+    request,
+  }) => {
+    await page.setViewportSize({ width: 375, height: 667 });
+    await loginAndReset(page, request);
+
+    const qualityResponse = page.waitForResponse((res) =>
+      new URL(res.url()).pathname.startsWith("/api/quality/"),
+    );
+    await page.goto("/network-quality");
+    await qualityResponse;
+    await expect(page.locator("header h1")).toHaveText("Network Quality");
+    const main = page.getByRole("main");
+    await expect(main).toBeVisible();
+    await expect(
+      main.getByRole("heading", { name: "Connectivity over time" }),
+    ).toBeVisible();
+    await expect(main.getByText("openwrt-dev · healthy")).toBeVisible();
+
+    await page.getByRole("button", { name: "Open navigation menu" }).click();
+    const mobileNav = page.getByRole("dialog", { name: "Mobile navigation" });
+    await expect(mobileNav).toBeVisible();
+    const activeLink = mobileNav.getByRole("link", { name: "Network Quality" });
+    await expect(activeLink).toBeVisible();
+    await expect(activeLink).toHaveClass(/text-accent/);
+    await mobileNav
+      .getByRole("button", { name: "Close navigation menu" })
+      .click();
+    await expect(mobileNav).toHaveCount(0);
+    await page.waitForTimeout(500);
+
+    const hasHorizontalOverflow = await page.evaluate(
+      () =>
+        document.documentElement.scrollWidth >
+        document.documentElement.clientWidth,
+    );
+    expect(hasHorizontalOverflow).toBe(false);
+  });
+});

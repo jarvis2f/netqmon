@@ -2,7 +2,7 @@
 
 ## Scope and evidence
 
-This is a source-level audit of the controller data path at commit `d85d088` (covering the journal/Parquet local storage engine, `c6b6c85` cold/hot storage, and `0f24aaf` memory bounds; DuckDB was removed before 1.2.0). It is not a deployment specification; behavior not visible in these crates is marked unknown.
+This is a source-level audit of the controller data path at commit `d85d088` (covering the journal/Parquet local storage engine, `c6b6c85` cold/hot storage, and `0f24aaf` memory bounds; DuckDB was removed before 1.2.0), with network-quality extensions (see [network-quality.md](../network-quality.md) and [design notes](../design/network-quality-v1.2.2.md)). It is not a deployment specification; behavior not visible in these crates is marked unknown.
 
 ## Runtime flow
 
@@ -18,6 +18,60 @@ an explicit alternative. Storage maintains hot session state, cold archive and
 columnar facts, plus bounded checkpoints/manifests. Dedup checkpoints are a
 separate concern from traffic retention and must be published at the same durable
 boundary as ingest.
+
+## Network quality path
+
+Network quality is an independent local path attached to the collector but not
+to the traffic/control-plane stores:
+
+- **Agent ingest:** Linux Agent passive observation (`quality_passive` and
+  isolated BPF stages in `bpf/flow.bpf.c`, `bpf/include/netqmon_quality.h`)
+  plus opt-in active probes report `QualityBatch` protobuf to
+  `POST /v1/ingest/quality` on the agent-authenticated ingest listener. The
+  stream identity is `gateway_id + quality_stream_id + sequence` with a random
+  128-bit stream ID and no `boot_id` in the key; the current store admits a
+  monotonic high-water mark with 1-day receipt digests and accepts sequence
+  gaps above the high-water mark. Config sync is
+  `POST /v1/agent/quality/config/sync`; capabilities and locked fields are
+  answered with a desired snapshot and recorded ACK.
+- **Storage:** `crates/storage/src/quality` owns `quality.sqlite3` (default
+  sibling of the control-plane DB, overridable by `NETQMON_QUALITY_DB_PATH`),
+  used for both local and ClickHouse backends. It uses WAL,
+  `auto_vacuum=INCREMENTAL`, schema version 1, bounded additive buckets,
+  configuration state and maintenance metadata. All writes and
+  `status`/`config` reads go through the quality service mutex; other read
+  queries use independent read-only connections (up to six concurrent query
+  slots, 2 s progress bound, 5 s HTTP timeout) after releasing the writer lock.
+  Maintenance runs every 30 s with 192/232/248 MiB pressure thresholds, a
+  252 MiB control-write limit and a global 256 MiB design cap: health-only
+  batches (empty observations with health) bypass the 248 MiB metric guard
+  below 252 MiB, config sync/PUT also require the reserve, and a pinned reader
+  blocking `RESTART` skips that maintenance pass. Online backup is the
+  `netqmon-collector quality-backup SOURCE DESTINATION` CLI (read-only
+  schema-1 source, temp file, `PRAGMA quick_check`, no-clobber publish, no
+  HTTP endpoint); online and offline backup/restore procedures are in the
+  operations guide.
+- **Deep analysis:** Pro deep analysis runs on the local Collector; the Agent
+  never calls the classifier, and payload samples stay memory-only.
+- **API:** session-authenticated UI routes `/api/quality/*` are forwarded to
+  the loopback `/internal/quality/*` router (up to six concurrent quality query
+  slots; `status`/`config` use the serialized store, other reads including
+  `events` use independent read-only readers; 5 s HTTP timeout, 2 s query
+  progress bound). Resources: `status`, `overview`, `series`, `targets`,
+  `clients[/{id}]`, `applications[/{id}]`, `interfaces`, `events`, `config`
+  GET/PUT with revision precondition. `applications`/`events` and deep
+  filters require Pro; basic results drop deep dimensions; checks return JSON
+  envelopes with `null` for missing metrics. Series `points` defaults to 720
+  (range 1–720) and returns `step_ms` with sparse populated buckets; bucket
+  timestamps are merged on a stride aligned to the first bucket boundary
+  at/after `from_ms` and a multiple of the bucket width, so at most `points`
+  output points are returned and gaps stay absent. Overview percentiles are
+  histogram upper bounds requiring single-source groups and at least 10/20/100
+  samples; `phase_ms` averages recorded active-probe stages; `loss_pct` is
+  ICMP-only and mixed sources suppress same-source fields. Status returns
+  `storage_bytes`, current-stream `dropped_windows`/`last_report_ms` (with
+  reason `queue_drop` when non-zero, not summed across retries or inherited
+  across streams).
 
 ## Contracts and invariants
 
@@ -49,6 +103,15 @@ boundary as ingest.
   1 MiB legacy); client timeouts and readiness failures are explicit errors.
   Manager verifies signed manifest, size and SHA-256 before atomic activation,
   and rolls back a failed upgrade.
+* Quality ingest is bounded (128 KiB wire, 512 KiB decoded, 512 observations),
+  commits allowed facts with the stream receipt before ACK, returns idempotent
+  ACK for same-digest retries and conflicts for different-digest sequences,
+  and never shares traffic dedup, policy sync or the control-plane database.
+  Config desired revisions are not effective state until an Agent ACK matches
+  epoch/revision/hash; local locks and consent confirmation win. Series
+  queries cap output at 720 points by striding aligned buckets. Quality
+  pressure returns `503 storage_pressure` without affecting traffic/policy;
+  missing metrics are `null`.
 
 ## Decisions and trade-offs
 
@@ -76,4 +139,5 @@ Relevant evidence is in `crates/storage/src/tests.rs`, `crates/storage/tests/*`,
 `crates/protocol/src/{codec,validation,sample}.rs`, collector integration tests,
 and classifier-manager unit tests. Run crate tests plus a restart/recovery test
 when changing durable formats; the latest retention test adjustment is
-`d85d088`.
+`d85d088`. Network quality validation remains incomplete; see
+[testing.md](../testing.md).

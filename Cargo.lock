@@ -1594,7 +1594,7 @@ dependencies = [
 
 [[package]]
 name = "netqmon-agent"
-version = "1.2.2-beta.2"
+version = "1.2.2-beta.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -1602,6 +1602,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hickory-proto",
  "http",
+ "httparse",
  "libbpf-cargo",
  "libbpf-rs",
  "netlink-packet-core",
@@ -1616,16 +1617,19 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "signal-hook",
+ "socket2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.30.0",
  "toml",
  "tracing",
+ "webpki-roots 1.0.9",
 ]
 
 [[package]]
 name = "netqmon-classifier-client"
-version = "1.2.2-beta.2"
+version = "1.2.2-beta.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -1635,7 +1639,7 @@ dependencies = [
 
 [[package]]
 name = "netqmon-classifier-manager"
-version = "1.2.2-beta.2"
+version = "1.2.2-beta.3"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -1655,7 +1659,7 @@ dependencies = [
 
 [[package]]
 name = "netqmon-collector"
-version = "1.2.2-beta.2"
+version = "1.2.2-beta.3"
 dependencies = [
  "argon2",
  "axum",
@@ -1663,9 +1667,11 @@ dependencies = [
  "cc",
  "chrono",
  "chrono-tz",
+ "ed25519-dalek",
  "form_urlencoded",
  "futures-util",
  "getrandom 0.3.4",
+ "hex",
  "hmac",
  "httpdate",
  "mimalloc",
@@ -1698,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "netqmon-geo"
-version = "1.2.2-beta.2"
+version = "1.2.2-beta.3"
 dependencies = [
  "maxminddb",
  "serde",
@@ -1707,7 +1713,7 @@ dependencies = [
 
 [[package]]
 name = "netqmon-protocol"
-version = "1.2.2-beta.2"
+version = "1.2.2-beta.3"
 dependencies = [
  "prost",
  "prost-build",
@@ -1721,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "netqmon-storage"
-version = "1.2.2-beta.2"
+version = "1.2.2-beta.3"
 dependencies = [
  "arrow-array",
  "fs2",

@@ -1,3 +1,4 @@
+mod quality;
 use std::{
     env,
     fmt::Write as _,
@@ -38,6 +39,8 @@ pub(crate) struct LicenseStatus {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signed_entitlement: Option<String>,
     installation_id: Uuid,
     installation_credential: Option<String>,
     last_success_at: Option<i64>,
@@ -60,6 +63,8 @@ struct CloudAllowedRule {
 
 #[derive(Clone, Debug, Deserialize)]
 struct CheckResponse {
+    #[serde(default)]
+    signed_entitlement: Option<String>,
     edition: String,
     license_status: String,
     lease_valid_until: DateTime<Utc>,
@@ -145,6 +150,7 @@ impl LicensePath {
 }
 
 pub(crate) struct LicenseCoordinator {
+    quality: tokio::sync::watch::Sender<quality::Access>,
     client: reqwest::Client,
     cloud_api_url: String,
     identity_path: Mutex<LicensePath>,
@@ -181,6 +187,7 @@ impl LicenseCoordinator {
         identity_path: LicensePath,
     ) -> Self {
         Self {
+            quality: tokio::sync::watch::channel(quality::Access::default()).0,
             client: reqwest::Client::new(),
             cloud_api_url,
             identity_path: Mutex::new(identity_path),
@@ -189,6 +196,39 @@ impl LicenseCoordinator {
             last_error: Mutex::new(None),
             operation: tokio::sync::Mutex::new(()),
         }
+    }
+
+    pub(crate) fn quality_access(&self) -> Option<(Uuid, u64, i64)> {
+        self.quality.borrow().current(now())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_quality_identity_for_test(
+        &self,
+        signed_entitlement: Option<String>,
+        installation_id: Uuid,
+        edition: &str,
+        license_status: &str,
+        lease_valid_until: Option<i64>,
+        keys: &str,
+    ) {
+        let current = now();
+        let identity = PersistedIdentity {
+            signed_entitlement,
+            installation_id,
+            installation_credential: Some("test-installation-credential".to_owned()),
+            last_success_at: Some(current),
+            edition: edition.to_owned(),
+            license_status: license_status.to_owned(),
+            lease_valid_until,
+        };
+        self.quality
+            .send_modify(|access| access.update_with_test_keys(Some(&identity), keys, current));
+    }
+
+    fn publish_quality(&self, identity: Option<&PersistedIdentity>) {
+        self.quality
+            .send_modify(|access| access.update(identity, now()));
     }
 
     pub(crate) fn ensure_identity(&self) -> Result<(), String> {
@@ -225,8 +265,13 @@ impl LicenseCoordinator {
                 }
             }
         };
+        let mut slot = self.identity.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_some() {
+            return Ok(());
+        }
+        self.publish_quality(Some(&identity));
+        *slot = Some(identity);
         drop(path_state);
-        *self.identity.lock().unwrap_or_else(PoisonError::into_inner) = Some(identity);
         Ok(())
     }
 
@@ -239,6 +284,7 @@ impl LicenseCoordinator {
             serde_json::from_slice(&fs::read(path).map_err(display)?).map_err(display)
         } else {
             let identity = PersistedIdentity {
+                signed_entitlement: None,
                 installation_id: Uuid::new_v4(),
                 installation_credential: None,
                 last_success_at: None,
@@ -320,6 +366,7 @@ impl LicenseCoordinator {
             return Err("Cloud returned an empty installation credential".into());
         }
         let mut identity = snapshot;
+        identity.signed_entitlement = None;
         identity.installation_credential = Some(activated.installation_credential);
         self.save_identity(identity)?;
         self.check_inner().await
@@ -412,14 +459,21 @@ impl LicenseCoordinator {
             cloud_api_url: self.cloud_api_url.clone(),
             installation_credential: Some(credential),
             sealed_rule_key: response.sealed_rule_key,
+            signed_entitlement: response.signed_entitlement.clone(),
         };
-        self.classifier.apply_entitlement(lease)?;
         let mut identity = snapshot;
+        identity.signed_entitlement =
+            if response.edition == "pro" && response.license_status == "active" {
+                response.signed_entitlement
+            } else {
+                None
+            };
         identity.last_success_at = Some(now());
         identity.edition = response.edition;
         identity.license_status = response.license_status;
         identity.lease_valid_until = Some(response.lease_valid_until.timestamp());
         self.save_identity(identity)?;
+        self.classifier.apply_entitlement(lease)?;
         let rule_error = if no_compatible_rule {
             Some(
                 "Pro license is active, but Cloud has no compatible Pro rule package for this installation."
@@ -442,7 +496,7 @@ impl LicenseCoordinator {
     ) -> Result<LicenseStatus, String> {
         if identity
             .last_success_at
-            .is_none_or(|value| now() - value > OFFLINE_GRACE_SECONDS)
+            .is_none_or(|value| now().saturating_sub(value) >= OFFLINE_GRACE_SECONDS)
         {
             self.apply_community("offline_grace_expired")?;
         }
@@ -458,17 +512,24 @@ impl LicenseCoordinator {
     }
 
     fn apply_community(&self, status: &str) -> Result<(), String> {
-        self.classifier
-            .apply_entitlement(EntitlementLease {
-                edition: "community".into(),
-                license_status: status.into(),
-                lease_valid_until: now(),
-                allowed_rule: None,
-                cloud_api_url: self.cloud_api_url.clone(),
-                installation_credential: None,
-                sealed_rule_key: None,
-            })
-            .map(|_| ())
+        self.publish_quality(None);
+        let mut identity = self.snapshot()?;
+        identity.signed_entitlement = None;
+        identity.edition = "community".into();
+        identity.license_status = status.into();
+        identity.lease_valid_until = Some(now());
+        let saved = self.save_identity(identity);
+        self.classifier.apply_entitlement(EntitlementLease {
+            signed_entitlement: None,
+            edition: "community".into(),
+            license_status: status.into(),
+            lease_valid_until: now(),
+            allowed_rule: None,
+            cloud_api_url: self.cloud_api_url.clone(),
+            installation_credential: None,
+            sealed_rule_key: None,
+        })?;
+        saved
     }
 
     fn snapshot(&self) -> Result<PersistedIdentity, String> {
@@ -480,7 +541,11 @@ impl LicenseCoordinator {
     }
 
     fn save_identity(&self, identity: PersistedIdentity) -> Result<(), String> {
-        self.persist(&identity)?;
+        if let Err(error) = self.persist(&identity) {
+            self.publish_quality(None);
+            return Err(error);
+        }
+        self.publish_quality(Some(&identity));
         *self.identity.lock().unwrap_or_else(PoisonError::into_inner) = Some(identity);
         Ok(())
     }
@@ -549,7 +614,7 @@ fn temporary_identity_path() -> PathBuf {
 
 pub(crate) fn spawn(coordinator: Arc<LicenseCoordinator>) {
     tokio::spawn(async move {
-        let mut wait = CHECK_INTERVAL;
+        let mut wait = Duration::ZERO;
         let mut failure_delay = Duration::from_secs(15);
         loop {
             tokio::time::sleep(wait).await;
@@ -949,6 +1014,7 @@ mod tests {
 
         let now_ts = now();
         let initial_identity = PersistedIdentity {
+            signed_entitlement: None,
             installation_id: Uuid::new_v4(),
             installation_credential: Some("test-cred".into()),
             last_success_at: Some(now_ts - 3600),
@@ -959,6 +1025,7 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&initial_identity).unwrap()).unwrap();
         classifier
             .apply_entitlement(EntitlementLease {
+                signed_entitlement: None,
                 edition: "pro".into(),
                 license_status: "active".into(),
                 lease_valid_until: now_ts + 86400,
@@ -1024,6 +1091,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("license.json");
         let initial_identity = PersistedIdentity {
+            signed_entitlement: None,
             installation_id: Uuid::new_v4(),
             installation_credential: Some("test-cred".into()),
             last_success_at: Some(now()),

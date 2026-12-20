@@ -551,6 +551,12 @@ fn effective_send_redirects(all: Option<bool>, interface: Option<bool>) -> Optio
     }
 }
 
+pub(crate) fn flow_offloading_disabled() -> bool {
+    fs::read_to_string(super::FIREWALL_CONFIG_PATH).is_ok_and(|contents| {
+        !contents.trim().is_empty() && parse_offloading(&contents) == (Some(false), Some(false))
+    })
+}
+
 fn parse_offloading(contents: &str) -> (Option<bool>, Option<bool>) {
     (
         openwrt_boolean_option_or_default(contents, "flow_offloading"),

@@ -38,6 +38,9 @@ mod policy;
 mod probe;
 #[cfg(any(target_os = "linux", test, target_family = "unix"))]
 mod public_ip;
+pub mod quality;
+#[cfg(any(target_os = "linux", test, target_family = "unix"))]
+pub(crate) mod quality_passive;
 #[cfg(any(target_os = "linux", test, target_family = "unix"))]
 mod sample;
 #[cfg(any(target_os = "linux", test, target_family = "unix"))]

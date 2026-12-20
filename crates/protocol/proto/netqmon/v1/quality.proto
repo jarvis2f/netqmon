@@ -1,0 +1,177 @@
+syntax = "proto3";
+package netqmon.v1;
+
+message QualityBatch {
+  string gateway_id = 1;
+  string boot_id = 2;
+  string stream_id = 3;
+  uint64 sequence = 4;
+  uint32 quality_protocol_version = 5;
+  uint64 sent_at_unix_ms = 6;
+  repeated QualityObservation observations = 7;
+  QualityHealth health = 8;
+}
+message QualityHealth {
+  uint64 dropped_windows = 1;
+  repeated string reasons = 2;
+  optional uint32 sampling_level = 3;
+}
+message QualityObservation {
+  uint64 observed_at_ms = 1;
+  string path = 2;
+  string family = 3;
+  string client_id = 4;
+  string quality_flow_id = 5;
+  uint64 config_revision = 6;
+  string grant_id = 7;
+  QualityMetrics metrics = 8;
+  oneof detail {
+    ActiveProbeWindow active = 10;
+    TcpQualityWindow tcp = 11;
+    DnsQualityWindow dns = 12;
+    InterfaceWindow interface = 13;
+    QualityCoverage coverage = 14;
+    AttributionRevision attribution = 15;
+  }
+}
+message QualityMetrics {
+  uint64 attempts = 1;
+  uint64 successes = 2;
+  uint64 timeouts = 3;
+  uint64 latency_sum_us = 4;
+  uint64 latency_count = 5;
+  uint64 latency_min_us = 6;
+  uint64 latency_max_us = 7;
+  uint32 histogram_schema = 8;
+  repeated uint64 histogram = 9;
+  uint64 jitter_sum_us = 10;
+  uint64 jitter_count = 11;
+  uint64 eligible = 12;
+  uint64 observed = 13;
+  uint64 excluded = 14;
+  uint64 dropped = 15;
+}
+message ActiveProbeWindow {
+  string target_id = 1;
+  string method = 2;
+  string outcome = 3;
+  optional uint64 dns_us = 4;
+  optional uint64 connect_us = 5;
+  optional uint64 tls_us = 6;
+  optional uint64 ttfb_us = 7;
+  optional uint64 total_us = 8;
+  optional uint32 status_code = 9;
+  string address = 10;
+}
+message TcpQualityWindow {
+  uint64 syn_retries = 1;
+  uint64 resets = 2;
+  uint64 zero_windows = 3;
+  uint64 ecn_ce = 4;
+  uint64 ece = 5;
+  uint64 cwr = 6;
+  uint64 retransmitted = 7;
+  uint64 segments = 8;
+  string direction = 9;
+  uint64 incomplete = 10;
+  uint64 client_latency_us = 11;
+  uint64 client_latency_count = 12;
+  bool deep = 13;
+}
+message DnsQualityWindow {
+  string scope = 1;
+  uint32 rcode = 2;
+}
+message InterfaceWindow {
+  uint32 ifindex = 1;
+  uint64 generation = 2;
+  optional uint64 rx_bps = 3;
+  optional uint64 tx_bps = 4;
+  optional uint64 drops = 5;
+  optional uint64 errors = 6;
+  optional uint64 backlog_bytes = 7;
+  optional uint64 qlen = 8;
+  optional uint64 qdisc_drops = 9;
+  string kind = 10;
+  uint32 handle = 11;
+  uint32 parent = 12;
+  optional uint64 rx_bytes = 13;
+  optional uint64 tx_bytes = 14;
+  optional uint64 rx_packets = 15;
+  optional uint64 tx_packets = 16;
+  optional uint64 requeues = 17;
+  optional uint64 overlimits = 18;
+}
+message QualityCoverage { repeated string reasons = 1; }
+message AttributionRevision {
+  uint64 first_seen_ns = 1;
+  bytes flow_key = 2;
+  uint64 generation = 3;
+}
+message QualityAck {
+  string gateway_id = 1;
+  string stream_id = 2;
+  uint64 sequence = 3;
+  uint32 quality_protocol_version = 4;
+  uint32 license_filtered = 5;
+}
+message QualityTarget {
+  string id = 1;
+  string label = 2;
+  string host = 3;
+  string family = 4;
+  string method = 5;
+  uint32 port = 6;
+  string path = 7;
+  uint32 interval_seconds = 8;
+  uint32 timeout_ms = 9;
+  bool enabled = 10;
+  bool confirmed = 11;
+}
+message QualitySettings {
+  bool enabled = 1;
+  bool passive_enabled = 2;
+  bool active_enabled = 3;
+  bool deep_enabled = 4;
+  bool retransmission_enabled = 5;
+  bool congestion_enabled = 6;
+  uint64 upload_bps = 7;
+  uint64 download_bps = 8;
+  repeated QualityTarget targets = 9;
+}
+message QualityConfigSnapshot {
+  string config_epoch = 1;
+  uint64 revision = 2;
+  string hash = 3;
+  QualitySettings desired = 4;
+}
+message QualityConfigAck {
+  string config_epoch = 1;
+  uint64 revision = 2;
+  string hash = 3;
+  string status = 4;
+  repeated string reasons = 5;
+  QualitySettings effective = 6;
+}
+message QualityFeatureGrant {
+  string grant_id = 1;
+  uint64 generation = 2;
+  uint64 ttl_ms = 3;
+  repeated string allowed_features = 4;
+  uint64 revision = 5;
+}
+message QualityConfigSyncRequest {
+  string gateway_id = 1;
+  string stream_id = 2;
+  uint32 quality_protocol_version = 3;
+  repeated string capabilities = 4;
+  QualityConfigAck ack = 5;
+  repeated string locked_fields = 6;
+}
+message QualityConfigSyncResponse {
+  string gateway_id = 1;
+  string stream_id = 2;
+  uint32 quality_protocol_version = 3;
+  QualityConfigSnapshot snapshot = 4;
+  QualityFeatureGrant grant = 5;
+}

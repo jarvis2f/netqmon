@@ -27,6 +27,7 @@ const RESOURCES = new Set([
   "icons",
   "rules",
   "policies",
+  "quality",
 ]);
 
 const DETERMINISTIC_RELEASES = [
@@ -153,6 +154,12 @@ function readBodyBuffer(req) {
 }
 
 function validatePath(segments) {
+  const protocolApplicationIndex =
+    segments[0] === "applications"
+      ? 1
+      : segments[0] === "quality" && segments[1] === "applications"
+        ? 2
+        : -1;
   return (
     segments.length > 0 &&
     RESOURCES.has(segments[0]) &&
@@ -161,8 +168,7 @@ function validatePath(segments) {
         part !== "." &&
         part !== ".." &&
         (/^[a-zA-Z0-9._-]+$/.test(part) ||
-          (segments[0] === "applications" &&
-            index === 1 &&
+          (index === protocolApplicationIndex &&
             /^protocol:[a-zA-Z0-9._-]+$/.test(part))),
     )
   );
@@ -431,11 +437,12 @@ export function createBffApiHandler({
     }
 
     const policyPath = segments[0] === "policies";
+    const qualityPath = segments[0] === "quality";
     if ((method === "PATCH" || method === "DELETE") && !policyPath) {
       sendJson(res, 405, { error: "method not allowed" });
       return;
     }
-    if (policyPath && method !== "GET" && !sameOrigin(req)) {
+    if ((policyPath || qualityPath) && method !== "GET" && !sameOrigin(req)) {
       sendJson(res, 403, { error: "invalid origin" });
       return;
     }
@@ -443,7 +450,7 @@ export function createBffApiHandler({
     try {
       const upstream = `internal/${segments.join("/")}${parsedUrl.search}`;
       const headers = {};
-      if (policyPath) {
+      if (policyPath || qualityPath) {
         headers.authorization = `Bearer ${session.token}`;
       }
       if (method === "GET") {
@@ -454,11 +461,17 @@ export function createBffApiHandler({
         const expectedVersion = firstHeader(
           req.headers["x-expected-policy-version"],
         );
-        if (policyPath && expectedRevision) {
+        const expectedQualityRevision = firstHeader(
+          req.headers["x-expected-quality-revision"],
+        );
+        if ((policyPath || qualityPath) && expectedRevision) {
           headers["if-match"] = expectedRevision;
         }
         if (policyPath && expectedVersion) {
           headers["x-expected-policy-version"] = expectedVersion;
+        }
+        if (qualityPath && expectedQualityRevision) {
+          headers["x-expected-quality-revision"] = expectedQualityRevision;
         }
         if (method !== "DELETE") {
           headers["content-type"] = "application/json";
@@ -479,6 +492,8 @@ export function createBffApiHandler({
       if (contentType) responseHeaders["content-type"] = contentType;
       const cacheControl = response.headers.get("cache-control");
       if (cacheControl) responseHeaders["cache-control"] = cacheControl;
+      const retryAfter = response.headers.get("retry-after");
+      if (retryAfter) responseHeaders["retry-after"] = retryAfter;
 
       if (response.status === 204) {
         res.writeHead(204, responseHeaders);

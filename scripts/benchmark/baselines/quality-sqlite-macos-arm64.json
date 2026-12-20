@@ -1,0 +1,96 @@
+{
+  "experiment": "quality_sqlite",
+  "revision": "b7be2722",
+  "platform": "macOS arm64",
+  "rustc": "1.98.0",
+  "profile": "dev",
+  "runs": [
+    {
+      "after_health": [54837248, 206465592, 425984],
+      "backup_reopened": true,
+      "events": [
+        {
+          "delete_us": 1823,
+          "files": [54837248, 149556032, 294912],
+          "passive": [0, 36322, 0],
+          "state": "evict",
+          "within_20ms": true
+        },
+        {
+          "files": [54837248, 190434672, 393216],
+          "restart": [1, 46222, 0],
+          "state": "basic_only"
+        },
+        {
+          "files": [54837248, 206461472, 425984],
+          "state": "stop_metrics"
+        }
+      ],
+      "file_order": ["main", "wal", "shm"],
+      "initial": [54837248, 0, 65536],
+      "logical_bytes": 54837248,
+      "recovered": [54833152, 0, 425984],
+      "rows": 205008,
+      "sqlite": "3.43.2",
+      "totals": [204508, 566464, 180748]
+    },
+    {
+      "after_health": [54837248, 206465592, 425984],
+      "backup_reopened": true,
+      "events": [
+        {
+          "delete_us": 2115,
+          "files": [54837248, 149556032, 294912],
+          "passive": [0, 36322, 0],
+          "state": "evict",
+          "within_20ms": true
+        },
+        {
+          "files": [54837248, 190434672, 393216],
+          "restart": [1, 46222, 0],
+          "state": "basic_only"
+        },
+        {
+          "files": [54837248, 206461472, 425984],
+          "state": "stop_metrics"
+        }
+      ],
+      "file_order": ["main", "wal", "shm"],
+      "initial": [54837248, 0, 65536],
+      "logical_bytes": 54837248,
+      "recovered": [54833152, 0, 425984],
+      "rows": 205008,
+      "sqlite": "3.43.2",
+      "totals": [204508, 566464, 180748]
+    },
+    {
+      "after_health": [54837248, 206465592, 425984],
+      "backup_reopened": true,
+      "events": [
+        {
+          "delete_us": 2024,
+          "files": [54837248, 149556032, 294912],
+          "passive": [0, 36322, 0],
+          "state": "evict",
+          "within_20ms": true
+        },
+        {
+          "files": [54837248, 190434672, 393216],
+          "restart": [1, 46222, 0],
+          "state": "basic_only"
+        },
+        {
+          "files": [54837248, 206461472, 425984],
+          "state": "stop_metrics"
+        }
+      ],
+      "file_order": ["main", "wal", "shm"],
+      "initial": [54837248, 0, 65536],
+      "logical_bytes": 54837248,
+      "recovered": [54833152, 0, 425984],
+      "rows": 205008,
+      "sqlite": "3.43.2",
+      "totals": [204508, 566464, 180748]
+    }
+  ]
+}

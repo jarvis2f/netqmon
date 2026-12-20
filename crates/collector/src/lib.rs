@@ -16,6 +16,7 @@ mod license;
 #[doc(hidden)]
 pub mod memprobe;
 mod policy;
+mod quality;
 mod query_api;
 mod realtime;
 mod recognition_diagnostics;
@@ -364,6 +365,7 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
         config.mac_dataset_source_url.clone(),
         MAC_DATASET_UPDATE_INTERVAL,
     );
+    quality::spawn(state.clone());
     license::spawn(Arc::clone(&state.license));
     cloud_reporting::spawn(state.clone());
     spawn_classifier_probe(classifier, Arc::clone(&state.license));
@@ -704,6 +706,12 @@ fn initialize_collector_state(
         state
     };
 
+    let mut state = state;
+    let quality_path = std::env::var_os("NETQMON_QUALITY_DB_PATH").map_or_else(
+        || config.database_path.with_file_name("quality.sqlite3"),
+        PathBuf::from,
+    );
+    state.quality = quality::QualityService::open(&quality_path);
     Ok(state)
 }
 
@@ -770,6 +778,7 @@ async fn bind_listeners(
 
 #[derive(Clone)]
 struct CollectorState {
+    quality: Arc<quality::QualityService>,
     enrollment_token_hash: [u8; 32],
     gateway_auth: Arc<RwLock<Option<GatewayCredential>>>,
     inner: Arc<Mutex<CollectorInner>>,
@@ -923,6 +932,7 @@ impl CollectorState {
             storage,
             traffic_store: None,
             behavior: None,
+            quality_attribution: None,
             classifier,
             geo_provider,
             geo_directory,
@@ -978,6 +988,7 @@ impl CollectorState {
             },
         ));
         Ok(Self {
+            quality: quality::QualityService::open(Path::new(":memory:")),
             enrollment_token_hash: hash_token(enrollment_token),
             gateway_auth,
             inner,
@@ -1952,6 +1963,7 @@ struct CollectorInner {
     storage: Storage,
     traffic_store: Option<Arc<Mutex<query_api::store::StoreQueries>>>,
     behavior: Option<behavior::Handoff>,
+    quality_attribution: Option<Arc<QualityAttributionHandoff>>,
     classifier: ClassifierHandle,
     geo_provider: Arc<dyn GeoProvider>,
     geo_directory: PathBuf,
@@ -2012,6 +2024,11 @@ impl CollectorInner {
             disposition
         };
         if disposition == PersistDisposition::Accepted {
+            if let Some(handoff) = &self.quality_attribution {
+                for (flow, attribution) in batch.flows.iter().zip(attributions) {
+                    handoff.traffic(&batch.gateway_id, &batch.boot_id, flow, attribution);
+                }
+            }
             self.record_public_address(batch, received_at);
         }
         Ok(disposition)

@@ -180,6 +180,9 @@
   html {
     @apply font-sans;
   }
+  html:has([data-quality-tabs]) {
+    scrollbar-gutter: stable;
+  }
   button:not(:disabled),
   [role="button"]:not([aria-disabled="true"]):not(:disabled),
   select:not(:disabled),

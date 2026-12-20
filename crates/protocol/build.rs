@@ -14,6 +14,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             "#[derive(serde::Serialize, serde::Deserialize)]",
         );
     }
-    config.compile_protos(&[schema], &["proto"])?;
+    let quality = "proto/netqmon/v1/quality.proto";
+    println!("cargo:rerun-if-changed={quality}");
+    for name in ["QualityTarget", "QualitySettings"] {
+        config.type_attribute(format!(".netqmon.v1.{name}"), "#[derive(serde::Serialize, serde::Deserialize)] #[serde(default, deny_unknown_fields)]");
+    }
+    config.compile_protos(&[schema, quality], &["proto"])?;
     Ok(())
 }

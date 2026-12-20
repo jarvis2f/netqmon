@@ -115,9 +115,14 @@ Expected results:
 
 If batches are still rejected, check which resource the `storage_error` names and adjust only that budget after rechecking disk and memory headroom. To roll back, restore the previous values and recreate the container.
 
+## Network quality storage budget
+
+Network quality does not share the traffic budgets above. It uses an independent single-writer `quality.sqlite3` store (`NETQMON_QUALITY_DB_PATH`, default sibling of `NETQMON_COLLECTOR_DATABASE_PATH`) for both `local` and `clickhouse` backends, with a global 256 MiB design cap over the main DB plus `-wal` and `-shm`. Current source uses a 192 MiB maintenance watermark (bounded eviction of detailed buckets with shortened age, incremental vacuum, `PASSIVE` checkpoint), a 232 MiB detail cutoff (`RESTART` with a short busy timeout, skipped if a pinned reader blocks it; `degraded`/`storage_pressure`), a 248 MiB non-health ingest reject guard (`503 storage_pressure` with `Retry-After: 30`), a 252 MiB control-write limit (health-only batches bypass the 248 MiB guard only below 252 MiB; config sync/PUT share that reserve), and a ~240 MiB SQLite page backstop. Quality pressure never rejects traffic telemetry or policy delivery. Take online backups with `netqmon-collector quality-backup SOURCE DESTINATION` (read-only schema-1 source, validated `quick_check`, no-clobber destination); offline backup with the Collector stopped and restore/rollback steps are in [Network quality operations](network-quality.md#storage-retention-and-pressure) and [backup/restore/rollback](network-quality.md#backup-restore-and-rollback).
+
 ## See also
 
 - [Controller Configuration](controller-configuration.md) for the full environment variable and port reference.
 - [Architecture](architecture.md) for the collector and local storage boundaries.
+- [Network quality operations](network-quality.md) for quality consent/privacy, API, pressure behavior, troubleshooting and recovery.
 
 Implementation: `crates/storage/src/engine/mod.rs` (`budget_limits`, `disk_write_reservation`, `capacity_exhausted`) and `crates/collector/src/http_ingest.rs` (HTTP 503 mapping).

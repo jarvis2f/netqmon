@@ -38,6 +38,10 @@ def impact(paths):
             rust.update(owners)
         elif path.startswith(("bpf/", "crates/libbpf-sys/")):
             rust.add("netqmon-agent")
+        elif path.startswith("migrations/quality/"):
+            rust.add("netqmon-collector")
+        elif path.startswith("scripts/benchmark/quality_sqlite/"):
+            areas.add("quality-sqlite")
         elif path.startswith("migrations/"):
             rust.update(["netqmon-collector", "netqmon-storage"])
         elif path.startswith(("apps/", "pnpm-", "package.json")):
@@ -65,6 +69,9 @@ def impact(paths):
 
 def evidence_needed(paths, packages, areas):
     evidence = set()
+    if any(p.startswith(("migrations/quality/", "crates/collector/src/quality/", "scripts/benchmark/quality_sqlite/"))
+           and not p.endswith(".md") for p in paths):
+        evidence.add("quality.sqlite3: DB + WAL + SHM budget, pinned readers, checkpoint and backup restore")
     if "netqmon-storage" in packages:
         evidence.add("Durability and performance: compatibility, oracle, reopen; real ClickHouse CI")
     if "netqmon-protocol" in packages:
@@ -92,6 +99,10 @@ def selection(mode, rust, areas):
     yield ["python3", "-m", "unittest", "discover", "-s", "tests/checks", "-v"], ""
     if mode == "quick":
         return
+    if mode == "full" or areas.intersection({"full", "quality-sqlite"}):
+        manifest = "scripts/benchmark/quality_sqlite/Cargo.toml"
+        yield ["cargo", "fmt", "--manifest-path", manifest, "--check"], ""
+        yield ["cargo", "run", "--locked", "--manifest-path", manifest], ""
     if mode == "full" or "full" in areas:
         yield ["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--all-features"], "linux"
         yield ["cargo", "test", "--locked", "--workspace"], "linux"

@@ -22,6 +22,59 @@ class ImpactTests(unittest.TestCase):
         self.assertIn("netqmon-storage", packages)
         self.assertIn("ui", areas)
 
+    def test_quality_migrations_select_collector_not_storage(self):
+        packages, areas = gate.impact(["migrations/quality/0001_initial.sql"])
+        self.assertEqual(packages, ["netqmon-collector"])
+        self.assertNotIn("netqmon-storage", packages)
+        self.assertEqual(areas, {"ui"})
+
+    def test_ordinary_migrations_keep_existing_scope(self):
+        for path in (
+            "migrations/sqlite/0001_initial.sql",
+            "migrations/clickhouse/0001_initial.sql",
+            "migrations/policy/0001_initial.sql",
+        ):
+            with self.subTest(path=path):
+                packages, areas = gate.impact([path])
+                self.assertEqual(packages, ["netqmon-collector", "netqmon-storage"])
+                self.assertEqual(areas, {"ui"})
+
+    def test_quality_changes_require_quality_sqlite_evidence(self):
+        for path in (
+            "crates/collector/src/quality/mod.rs",
+            "migrations/quality/0001_initial.sql",
+        ):
+            with self.subTest(path=path):
+                packages, areas = gate.impact([path])
+                evidence = gate.evidence_needed([path], packages, areas)
+                self.assertTrue(any("quality.sqlite3" in item for item in evidence), evidence)
+
+    def test_quality_sqlite_benchmark_selection(self):
+        expected = [
+            "cargo",
+            "run",
+            "--locked",
+            "--manifest-path",
+            "scripts/benchmark/quality_sqlite/Cargo.toml",
+        ]
+        for path in (
+            "scripts/benchmark/quality_sqlite/Cargo.toml",
+            "scripts/benchmark/quality_sqlite/src/main.rs",
+        ):
+            with self.subTest(path=path):
+                packages, areas = gate.impact([path])
+                self.assertEqual(areas, {"quality-sqlite"})
+                self.assertNotIn("full", areas)
+                commands = [command for command, _ in gate.selection("changed", packages, areas)]
+                self.assertTrue(
+                    any(command[: len(expected)] == expected for command in commands),
+                    commands,
+                )
+                self.assertFalse(
+                    any("--workspace" in " ".join(command) for command in commands),
+                    commands,
+                )
+
     def test_documentation_only(self):
         self.assertEqual(gate.impact(["crates/storage/AGENTS.md"]), ([], set()))
 

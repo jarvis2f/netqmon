@@ -18,6 +18,7 @@ import {
   Globe2,
   Network,
   Lightbulb,
+  HeartPulse,
   SlidersHorizontal,
   Settings,
   X,
@@ -43,6 +44,7 @@ export interface NavItem {
     | "clients"
     | "destinations"
     | "flows"
+    | "quality"
     | "insights"
     | "policies"
     | "settings";
@@ -58,6 +60,7 @@ const NAV_ITEMS: NavItem[] = [
   { key: "clients", href: "/clients", icon: MonitorSmartphone },
   { key: "destinations", href: "/destinations", icon: Globe2 },
   { key: "flows", href: "/flows", icon: Network },
+  { key: "quality", href: "/network-quality", icon: HeartPulse },
   { key: "insights", href: "/insights", icon: Lightbulb },
   { key: "policies", href: "/policies", icon: SlidersHorizontal },
   { key: "settings", href: "/settings", icon: Settings },
