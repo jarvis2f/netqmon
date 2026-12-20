@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use netqmon_protocol::v1::quality_observation::Detail;
 use netqmon_protocol::v1::{
     ActiveProbeWindow, DnsQualityWindow, QualityBatch, QualityCoverage, QualityMetrics,
-    QualityObservation,
+    QualityObservation, TcpQualityWindow,
 };
 use netqmon_storage::quality::QualityStore;
 use rusqlite::Error;
@@ -115,6 +115,64 @@ fn coverage_observation(
         })),
         ..Default::default()
     }
+}
+
+#[test]
+fn dashboard_scopes_keep_active_passive_and_wan_separate() {
+    let at = BASE + SECOND;
+    let mut tcp = QualityObservation {
+        observed_at_ms: at,
+        path: "wan".into(),
+        family: "ipv4".into(),
+        config_revision: 1,
+        metrics: Some(histogram_metrics(&[10], 1_000, 1_000)),
+        detail: Some(Detail::Tcp(TcpQualityWindow::default())),
+        ..Default::default()
+    };
+    let first = tcp.clone();
+    tcp.config_revision = 2;
+    tcp.observed_at_ms += SECOND;
+    let (_dir, store) = store_with(
+        "dashboard-scopes",
+        vec![
+            first,
+            tcp,
+            active_observation(at, "probe-a", "icmp", histogram_metrics(&[3], 1_000, 1_000)),
+            active_observation(at, "probe-b", "icmp", histogram_metrics(&[4], 1_000, 1_000)),
+            coverage_observation(
+                at,
+                "wan",
+                "ipv4",
+                "wan_available",
+                QualityMetrics {
+                    attempts: 1,
+                    successes: 1,
+                    ..Default::default()
+                },
+            ),
+        ],
+        BASE + 3 * SECOND,
+    );
+    let passive = filters(&[("measurements", "passive"), ("method", "passive_tcp")]);
+    let summary = store.query(GATEWAY, "overview", &passive, false).unwrap();
+    assert_eq!(summary["attempts"], 20);
+    assert_eq!(summary["latency_ms"], 1.0);
+    assert_eq!(summary["source_status"], "single");
+    let series = store.query(GATEWAY, "series", &passive, false).unwrap();
+    assert_eq!(series["points"][0]["attempts"], 20);
+    assert_eq!(series["points"][0]["availability_pct"], 100.0);
+    let active = filters(&[("measurements", "active")]);
+    let summary = store.query(GATEWAY, "overview", &active, false).unwrap();
+    assert_eq!(summary["attempts"], 7);
+    assert_eq!(summary["source_status"], "mixed");
+    assert!(summary["latency_ms"].is_null());
+    assert!(summary["loss_pct"].is_null());
+    assert!(summary["availability_pct"].is_null());
+    let wan = filters(&[("measurements", "wan")]);
+    let summary = store.query(GATEWAY, "overview", &wan, false).unwrap();
+    assert_eq!(summary["availability_pct"], 100.0);
+    assert!(summary["attempts"].is_null());
+    assert!(summary["latency_ms"].is_null());
 }
 
 fn histogram_metrics(counts: &[u64], min_us: u64, max_us: u64) -> QualityMetrics {

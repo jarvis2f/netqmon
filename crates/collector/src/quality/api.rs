@@ -196,11 +196,23 @@ fn query(
                 | "family"
                 | "application_id"
                 | "client_id"
+                | "group_by"
+                | "measurements"
                 | "limit"
                 | "page"
                 | "points"
         )
     }) || filters.values().any(|s| s.len() > 256)
+        || filters.get("group_by").is_some_and(|value| {
+            !matches!(
+                (resource, value.as_str()),
+                ("clients" | "applications", "id") | ("interfaces", "path")
+            )
+        })
+        || filters.get("measurements").is_some_and(|value| {
+            !matches!(resource, "overview" | "series")
+                || !matches!(value.as_str(), "active" | "passive" | "wan")
+        })
     {
         return invalid();
     }

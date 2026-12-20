@@ -252,6 +252,20 @@ fn series_combines_same_generation_link_and_queues() {
     assert_eq!(second["results"]["qdisc_drops"], json!(7));
     assert_eq!(second["results"]["requeues"], json!(1));
     assert_eq!(second["results"]["overlimits"], json!(2));
+
+    let mut grouped_filters = list_filters;
+    grouped_filters.insert("group_by".into(), "path".into());
+    grouped_filters.insert("limit".into(), "1".into());
+    let grouped = store
+        .query(GATEWAY, "interfaces", &grouped_filters, false)
+        .unwrap();
+    assert_eq!(grouped["has_more"], false);
+    let rows = grouped["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    let wan = item(rows, "wan");
+    assert_eq!(wan["rx_bps"], json!(50_000_000.0));
+    assert_eq!(wan["drops"], 5);
+    assert!(wan["results"].get("qdisc_drops").is_none());
 }
 
 #[test]
@@ -309,6 +323,18 @@ fn mixed_generations_stay_separate_in_lists_and_do_not_combine_in_series() {
     assert_eq!(next_queue["backlog_bytes"], json!(2_048));
     assert_eq!(next_queue["qlen"], json!(3));
     assert_eq!(next_queue["results"]["qdisc_drops"], json!(6));
+
+    let mut grouped_filters = list_filters;
+    grouped_filters.insert("group_by".into(), "path".into());
+    let grouped = store
+        .query(GATEWAY, "interfaces", &grouped_filters, false)
+        .unwrap();
+    let rows = grouped["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    let wan = item(rows, "wan");
+    assert_eq!(wan["rx_bps"], 35_000_000.0);
+    assert_eq!(wan["drops"], 6);
+    assert!(wan["results"].get("qdisc_drops").is_none());
 
     let series_filters = filters(&[
         ("from_ms", &BASE.to_string()),

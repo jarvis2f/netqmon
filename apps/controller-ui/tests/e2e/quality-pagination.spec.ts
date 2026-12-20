@@ -189,6 +189,7 @@ test.describe("network quality pagination", () => {
     const unexpectedPages: string[] = [];
     await page.route("**/api/quality/clients*", async (route) => {
       const url = new URL(route.request().url());
+      expect(url.searchParams.get("group_by")).toBe("id");
       const requestedPage = url.searchParams.get("page");
       requestedPages.push(requestedPage);
       if (requestedPage === null || requestedPage === "1") {
@@ -311,6 +312,32 @@ test.describe("network quality pagination", () => {
     await expect(next).toBeEnabled();
     expect(unexpectedPages).toEqual([]);
     expect(requestedPages.at(-1)).toBeNull();
+
+    await page.getByRole("button", { name: "Method", exact: true }).click();
+    const dnsRequest = page.waitForRequest((req) => {
+      const url = new URL(req.url());
+      return (
+        url.pathname === "/api/quality/clients" &&
+        url.searchParams.get("method") === "passive_dns"
+      );
+    });
+    await page.getByRole("option", { name: "DNS response (passive)" }).click();
+    expect(new URL((await dnsRequest).url()).searchParams.has("page")).toBe(
+      false,
+    );
+  });
+
+  test("requests grouped application rows", async ({ page, request }) => {
+    await enableProQuality(page, request);
+    const applicationsRequest = page.waitForRequest(
+      (req) => new URL(req.url()).pathname === "/api/quality/applications",
+    );
+    await page.goto("/network-quality?tab=applications");
+    const url = new URL((await applicationsRequest).url());
+    expect(url.searchParams.get("group_by")).toBe("id");
+    await expect(
+      page.getByRole("main").getByRole("heading", { name: "Applications" }),
+    ).toBeVisible();
   });
 
   test("navigates events with next_cursor, returns, resets on filter change and disables next", async ({

@@ -1040,6 +1040,142 @@ test.describe("network quality page", () => {
     ).toBeVisible();
   });
 
+  test("keeps the summary and trends on the same explicit measurement source", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    const requestsFor = (measurements: string) =>
+      Promise.all(
+        ["overview", "series"].map((resource) =>
+          page.waitForRequest((req) => {
+            const url = new URL(req.url());
+            return (
+              url.pathname === `/api/quality/${resource}` &&
+              url.searchParams.get("measurements") === measurements
+            );
+          }),
+        ),
+      );
+    const passive = requestsFor("passive");
+    await page.goto("/network-quality");
+    for (const req of await passive) {
+      expect(new URL(req.url()).searchParams.get("method")).toBe("passive_tcp");
+    }
+    await expect(
+      page.getByRole("img", { name: "Success rate", exact: true }),
+    ).toBeVisible();
+
+    const wan = requestsFor("wan");
+    await page.getByRole("button", { name: "Measurement source" }).click();
+    await page
+      .getByRole("option", { name: "WAN availability", exact: true })
+      .click();
+    await wan;
+    await expect(
+      page.getByRole("img", { name: "WAN availability", exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("img", { name: "Latency", exact: true }),
+    ).toHaveCount(0);
+
+    const active = requestsFor("active");
+    await page.getByRole("tab", { name: /^Connectivity/ }).click();
+    await active;
+    await expect(
+      page.getByRole("img", { name: "Latency", exact: true }),
+    ).toBeVisible();
+  });
+
+  test("shows one interface row and loads its link and queue details", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    const grouped = page.waitForRequest(
+      (req) => new URL(req.url()).pathname === "/api/quality/interfaces",
+    );
+    await page.goto("/network-quality");
+    expect(new URL((await grouped).url()).searchParams.get("group_by")).toBe(
+      "path",
+    );
+    const wan = page
+      .getByRole("main")
+      .getByRole("button", { name: "wan", exact: true });
+    await expect(wan).toHaveCount(1);
+    await wan.click();
+    const details = page.getByRole("dialog");
+    await expect(
+      details.getByRole("row", { name: /^Link Sample generation/ }),
+    ).toBeVisible();
+    await expect(
+      details.getByRole("row", { name: /^fq_codel · 1\/2 Sample generation/ }),
+    ).toBeVisible();
+    await expect(
+      details.getByText("Sample generation 7 · Config revision 0"),
+    ).toHaveCount(2);
+  });
+
+  test("saves automatic gateway and system DNS targets without an address entry", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    await page.goto("/network-quality");
+    await page
+      .getByRole("button", { name: "Monitoring settings", exact: true })
+      .click();
+    const dialog = page.getByRole("dialog");
+    await dialog
+      .getByRole("button", { name: "Add Upstream gateway (automatic)" })
+      .click();
+    await dialog
+      .getByRole("button", { name: "Add System DNS (automatic)" })
+      .click();
+    await expect(
+      dialog.getByText("Upstream gateway · Automatic address"),
+    ).toBeVisible();
+    await expect(
+      dialog.getByText("System DNS · Automatic address"),
+    ).toBeVisible();
+    await expect(dialog.getByLabel("Host or IP", { exact: true })).toHaveCount(
+      0,
+    );
+    await expect(
+      dialog.getByRole("button", { name: "Method", exact: true }).first(),
+    ).toBeDisabled();
+    await expect(dialog.getByLabel("Port", { exact: true }).last()).toHaveValue(
+      "53",
+    );
+    const save = dialog.getByRole("button", { name: "Save Changes" });
+    await expect(save).toBeDisabled();
+    await dialog
+      .getByRole("switch", { name: "Active checks", exact: true })
+      .click();
+    for (const confirmation of await dialog
+      .getByRole("checkbox", { name: "I authorize checks to this target" })
+      .all()) {
+      await confirmation.check();
+    }
+    await save.click();
+    await expect(dialog).toHaveCount(0);
+    const saved = await fetchConfig(page);
+    expect(saved.data.desired.active_enabled).toBe(true);
+    expect(saved.data.desired.targets).toEqual([
+      expect.objectContaining({
+        host: "upstream-gateway.invalid",
+        method: "icmp",
+        confirmed: true,
+      }),
+      expect.objectContaining({
+        host: "system-dns.invalid",
+        method: "dns",
+        port: 53,
+        confirmed: true,
+      }),
+    ]);
+  });
+
   test("edits monitoring settings while Pro-only fields stay locked", async ({
     page,
     request,
@@ -1951,76 +2087,39 @@ test.describe("network quality page", () => {
     );
     expect(updated.status()).toBe(200);
 
-    await page.route("**/api/quality/interfaces*", (route) =>
-      route.fulfill({
+    await page.route("**/api/quality/interfaces*", (route) => {
+      const query = new URL(route.request().url()).searchParams;
+      expect(query.get("group_by")).toBe("path");
+      return route.fulfill({
         json: {
           schema_version: 1,
           data: {
             items: [
               {
-                id: "13-1--0-0",
-                label: "13-1--0-0",
+                id: "br-lan",
+                label: "br-lan",
                 method: "netlink",
                 family: "",
                 path: "br-lan",
-                rx_bps: 2_100_000,
-                tx_bps: 1_700_000,
-                drops: 1499,
-                backlog_bytes: null,
-                qlen: null,
-              },
-              {
-                id: "13-1-noqueue-0-4294967295",
-                label: "13-1-noqueue-0-4294967295",
-                method: "netlink",
-                family: "",
-                path: "br-lan",
-                rx_bps: null,
-                tx_bps: null,
-                drops: null,
-                backlog_bytes: 0,
-                qlen: 0,
-              },
-              {
-                id: "13-2--0-0",
-                label: "13-2--0-0",
-                method: "netlink",
-                family: "",
-                path: "br-lan",
-                rx_bps: 2_700_000,
-                tx_bps: 2_000_000,
-                drops: 358,
-                backlog_bytes: null,
-                qlen: null,
-              },
-              {
-                id: "13-2-noqueue-0-4294967295",
-                label: "13-2-noqueue-0-4294967295",
-                method: "netlink",
-                family: "",
-                path: "br-lan",
-                rx_bps: null,
-                tx_bps: null,
-                drops: null,
-                backlog_bytes: 0,
-                qlen: 0,
+                rx_bps: 2_400_000,
+                tx_bps: 1_850_000,
+                drops: 1857,
               },
             ],
           },
           truncated: false,
         },
-      }),
-    );
+      });
+    });
 
     await page.goto("/network-quality");
     const main = page.getByRole("main");
     await expect(main.getByText("OpenWrt Dev Gateway")).toBeVisible();
 
-    // 4 raw interface rows for br-lan collapse into 1 clean row with qdisc badge
+    // The interface summary uses the collector’s grouped row.
     const rows = main.locator("tbody tr");
     await expect(rows).toHaveCount(1);
     await expect(rows.first()).toContainText("br-lan");
-    await expect(rows.first()).toContainText("noqueue");
     await expect(rows.first()).toContainText("1,857");
     await expect(rows.first()).not.toContainText("4294967295");
 
