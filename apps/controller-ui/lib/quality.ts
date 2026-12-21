@@ -74,6 +74,7 @@ export const percentiles = [
   "latency_p99_ms",
 ] as const;
 type ObservationSource = {
+  interface_name?: string;
   id: string;
   method: string;
   family: string;
@@ -189,13 +190,27 @@ export async function qualityRequest<T>(
   return payload.data;
 }
 
+export function targetPreferenceKey(user: string, gateway: string, tab: Tab) {
+  return "netqmon.quality.target:" + JSON.stringify([user, gateway, tab]);
+}
+
+export function readTargetPreference(key: string) {
+  try {
+    return localStorage.getItem(key) ?? "";
+  } catch {
+    return "";
+  }
+}
+
 const minutes = { "15m": 15, "1h": 60, "24h": 1440, "7d": 10080, "30d": 43200 };
 export async function loadQuality(
   scope: Scope,
   signal: AbortSignal,
   preferredSource = "",
+  defaultUser?: string,
 ) {
-  const { tab, range, from, to, measurements, ...filters } = scope;
+  const { tab, range, from, to, measurements: requested, ...filters } = scope;
+  let measurements = requested;
   const end = range === "custom" ? Date.parse(to ?? "") : Date.now();
   const start =
     range === "custom" ? Date.parse(from ?? "") : end - minutes[range] * 60000;
@@ -209,12 +224,28 @@ export async function loadQuality(
   const query = new URLSearchParams(gateway);
   query.set("from_ms", String(start));
   query.set("to_ms", String(end));
-  for (const [key, value] of Object.entries(filters))
-    if (value) query.set(key, String(value));
   const get = <T>(resource: string, params = query) =>
     qualityRequest<T>(resource, params, { signal });
   const config = await get<Config>("config", gateway);
   const { effective } = config;
+  // Resolve the preference against the current gateway before fetching metrics.
+  let defaultTarget = "";
+  if (
+    defaultUser !== undefined &&
+    (tab === "overview" || tab === "connectivity" || tab === "congestion")
+  ) {
+    const saved = readTargetPreference(
+      targetPreferenceKey(defaultUser, status.gateway_id, tab),
+    );
+    if (saved && buildTargetMap(config).has(saved)) {
+      defaultTarget = saved;
+      measurements = "active";
+      filters.target_id = saved;
+      filters.method = "";
+    }
+  }
+  for (const [key, value] of Object.entries(filters))
+    if (value) query.set(key, String(value));
   const deep = tab === "applications" || !!scope.client_id;
   const restricted = deep || tab === "congestion" || tab === "events";
   const locked = restricted && !status.pro;
@@ -262,8 +293,8 @@ export async function loadQuality(
     : null;
   const focus = targets?.items.find(
     (row) =>
-      (!scope.target_id || row.id === scope.target_id) &&
-      (!scope.method || row.method === scope.method),
+      (!filters.target_id || row.id === filters.target_id) &&
+      (!filters.method || row.method === filters.method),
   );
   if (focus) {
     summaryQuery.set("target_id", focus.id);
@@ -309,6 +340,7 @@ export async function loadQuality(
   ]);
   return {
     status,
+    defaultTarget,
     focus,
     sources,
     selectedSource,

@@ -445,6 +445,31 @@ fn settings_hash_is_sha256_of_protobuf() {
 }
 
 #[test]
+fn coverage_breakdown_preserves_legacy_reason_encoding() {
+    use netqmon_protocol::v1::QualityCoverage;
+    #[derive(Clone, PartialEq, Message)]
+    struct LegacyCoverage {
+        #[prost(string, repeated, tag = "1")]
+        reasons: Vec<String>,
+    }
+    let old = LegacyCoverage {
+        reasons: vec!["event_drop".into()],
+    };
+    let bytes = old.encode_to_vec();
+    let mut coverage = QualityCoverage::decode(bytes.as_slice()).unwrap();
+    assert_eq!(coverage.encode_to_vec(), bytes);
+    coverage.rate_drops = 8;
+    coverage.ring_drops = 1;
+    coverage.pending_drops = 2;
+    let extended = coverage.encode_to_vec();
+    assert_eq!(LegacyCoverage::decode(extended.as_slice()).unwrap(), old);
+    assert_eq!(
+        QualityCoverage::decode(extended.as_slice()).unwrap(),
+        coverage
+    );
+}
+
+#[test]
 fn quality_health_sampling_level_is_optional_and_roundtrips() {
     let legacy = QualityBatch {
         health: Some(QualityHealth {

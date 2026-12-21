@@ -940,9 +940,11 @@ fn ranges_handle_wraparound_out_of_order_and_retire_ambiguous_evidence() {
     assert_eq!(ranges.observe(2_000, 0x0000_0010, 16, 1, 1), Some(0));
     assert_eq!(ranges.observe(3_000, 0x0000_0000, 16, 1, 1), Some(0));
     assert_eq!(ranges.observe(4_000, 0xffff_ffe0, 16, 1, 1), Some(0));
-    assert_eq!(ranges.observe(4_000 + 999_999, 0xffff_fff8, 16, 1, 1), None);
+    // The youngest overlapping bytes arrived at 3,000 ns. The segment at
+    // 4,000 ns is disjoint and must not extend the ambiguity interval.
+    assert_eq!(ranges.observe(3_000 + 999_999, 0xffff_fff8, 16, 1, 1), None);
     assert_eq!(
-        ranges.observe(4_000 + 1_000_000, 0xffff_fff8, 16, 1, 1),
+        ranges.observe(3_000 + 1_000_000, 0xffff_fff8, 16, 1, 1),
         Some(16)
     );
     assert_eq!(Ranges::default().observe(1, origin, 0, 1, 1), None);
@@ -2278,4 +2280,110 @@ mod retransmission_integration {
         .expect("encode retransmission evaluation");
         fs::write(&output_path, encoded).expect("write retransmission evaluation");
     }
+}
+
+#[test]
+fn accepted_syn_data_handshake_should_not_time_out() {
+    let mut s = State::default();
+    let tuple = tcp_tuple(40_000);
+    let up = identity([1; 16], tuple, Some(lan_prefix()), Direction::Upload);
+    let down = identity([2; 16], tuple, Some(lan_prefix()), Direction::Download);
+    let c = client_key(6, 40_000, 443);
+    s.tcp(&tcp_event(c.clone(), SECOND, 2, 1000, 0, 12, 0), up.clone());
+    s.tcp(
+        &tcp_event(
+            server_key(6, 443, 40_000),
+            SECOND + MS,
+            18,
+            5000,
+            1013,
+            0,
+            0,
+        ),
+        down,
+    );
+    s.tcp(&tcp_event(c, SECOND + 2 * MS, 16, 1013, 5001, 0, 0), up);
+    s.expire(12 * SECOND);
+    assert_eq!(s.windows[&[1; 16]].timeouts, 0);
+    assert_eq!(s.windows[&[1; 16]].completed, 1);
+    assert_eq!(s.windows[&[1; 16]].synack_ns, None);
+}
+
+#[test]
+fn untracked_rst_preserves_window_capacity() {
+    let mut s = State::default();
+    for x in 0..super::MAX_ROWS {
+        let port = 40_000 + u16::try_from(x).unwrap();
+        s.tcp(
+            &tcp_event(client_key(6, port, 443), SECOND, 4, 1000, 0, 0, 0),
+            identity(
+                (x as u128).to_be_bytes(),
+                tcp_tuple(port),
+                Some(lan_prefix()),
+                Direction::Upload,
+            ),
+        );
+    }
+    assert!(s.tcp.is_empty());
+    let id = identity(
+        [255; 16],
+        tcp_tuple(50_000),
+        Some(lan_prefix()),
+        Direction::Upload,
+    );
+    s.record(&id, SECOND + MS, |r| r.completed += 1);
+    assert_eq!(s.totals.dropped, 0);
+    assert_eq!(s.windows[&[255; 16]].completed, 1);
+    assert!(s.totals.excluded > 0);
+}
+
+#[test]
+fn retransmit_after_unrelated_packet() {
+    let mut r = Ranges::default();
+    assert_eq!(r.observe(SECOND, 1000, 100, 1, 1), Some(0));
+    assert_eq!(r.observe(SECOND + 100 * MS, 1100, 100, 1, 1), Some(0));
+    assert_eq!(
+        r.observe(SECOND + 100 * MS + 500_000, 1000, 100, 1, 1),
+        Some(100)
+    );
+}
+
+#[test]
+fn recent_history_overflow_stays_conservative_until_eviction_ages_out() {
+    let mut ranges = Ranges::default();
+    for i in 0..17u32 {
+        assert_eq!(
+            ranges.observe(SECOND + u64::from(i), 100 * i, 100, 1, 1),
+            Some(0)
+        );
+    }
+    assert_eq!(ranges.observe(SECOND + MS - 1, 0, 100, 1, 1), None);
+    assert_eq!(ranges.observe(SECOND + MS, 0, 100, 1, 1), Some(100));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn passive_drop_sources_share_one_coverage_window() {
+    use netqmon_protocol::v1::quality_observation::Detail;
+    let _guard = lock_test_state();
+    let saved = {
+        let mut state = STATE.lock().unwrap();
+        let saved = std::mem::take(&mut *state);
+        state.totals.end_ns = SECOND;
+        state.totals.dropped = 5;
+        state.totals.coverage.rate_drops = 3;
+        state.totals.coverage.window_drops = 2;
+        saved
+    };
+    let rows = super::wire::observations("", false, false);
+    let next = super::drain();
+    *STATE.lock().unwrap() = saved;
+    assert!(next.is_empty());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].metrics.as_ref().unwrap().dropped, 5);
+    let Some(Detail::Coverage(c)) = &rows[0].detail else {
+        panic!("missing coverage")
+    };
+    assert_eq!(c.reasons, ["event_drop"]);
+    assert_eq!((c.rate_drops, c.window_drops), (3, 2));
 }

@@ -54,8 +54,12 @@ struct quality_challenge {
     __u8 pad;
 };
 struct quality_stats {
-    __u64 eligible, admitted, excluded, drops, next_ns;
+    __u64 eligible, admitted, excluded;
+    __u64 map_drops, rate_drops, contention_drops, ring_drops;
+    __u64 next_ns, next_unknown_rst_ns;
 };
+_Static_assert(sizeof(struct quality_stats) == 72, "quality stats ABI");
+_Static_assert(__builtin_offsetof(struct quality_stats, next_ns) == 56, "quality counter prefix");
 #define QUALITY_MAP(name, kind, count, key_t, value_t) \
 struct { __uint(type, kind); __uint(max_entries, count); \
          __type(key, key_t); __type(value, value_t); } name SEC(".maps")
@@ -162,7 +166,7 @@ static __always_inline int quality_tcp(struct quality_event *e, struct quality_c
                 .until = e->time_ns + 30000000000ULL,
             };
             if (bpf_map_update_elem(&quality_flows, &k, &init, 0)) {
-                __sync_fetch_and_add(&s->drops, 1);
+                __sync_fetch_and_add(&s->map_drops, 1);
                 return 0;
             }
             struct quality_challenge challenge = {
@@ -170,9 +174,16 @@ static __always_inline int quality_tcp(struct quality_event *e, struct quality_c
                 .family = k.ip_version,
             };
             __builtin_memcpy(challenge.server, k.destination_address, 16);
+            /* Fast Open servers may accept the SYN data or fall back to SYN-only. */
+            if (e->payload_bytes) {
+                challenge.acknowledgment += e->payload_bytes;
+                if (bpf_map_update_elem(&quality_syn, &challenge, &init, 0))
+                    __sync_fetch_and_add(&s->map_drops, 1);
+                challenge.acknowledgment -= e->payload_bytes;
+            }
             if (bpf_map_update_elem(&quality_syn, &challenge, &init, 0)) {
                 bpf_map_delete_elem(&quality_flows, &k);
-                __sync_fetch_and_add(&s->drops, 1);
+                __sync_fetch_and_add(&s->map_drops, 1);
                 return 0;
             }
             __sync_fetch_and_add(&s->admitted, 1);
@@ -191,9 +202,31 @@ static __always_inline int quality_tcp(struct quality_event *e, struct quality_c
             struct quality_track reply = *t;
             reply.pending = 0;
             if (bpf_map_update_elem(&quality_flows, &k, &reply, 0))
-                __sync_fetch_and_add(&s->drops, 1);
+                __sync_fetch_and_add(&s->map_drops, 1);
         }
-    } else if (!(e->flags & 4)) {
+    } else if (e->flags & 4) {
+        /* A refused connection can reply with RST+ACK before any SYN-ACK.
+         * Preserve that evidence across NAT. Bound unsolicited resets before
+         * they can consume the shared event budget or ring. */
+        if (!t && (e->flags & 16)) {
+            struct quality_challenge challenge = {
+                .acknowledgment = e->acknowledgment, .port = k.source_port,
+                .family = k.ip_version,
+            };
+            __builtin_memcpy(challenge.server, k.source_address, 16);
+            t = bpf_map_lookup_elem(&quality_syn, &challenge);
+            if (t && (t->generation != c->generation || t->until < e->time_ns))
+                t = 0;
+        }
+        if (!t) {
+            __u64 old = s->next_unknown_rst_ns;
+            if (old > e->time_ns || __sync_val_compare_and_swap(
+                    &s->next_unknown_rst_ns, old, e->time_ns + 100000000) != old) {
+                __sync_fetch_and_add(&s->excluded, 1);
+                return 0;
+            }
+        }
+    } else {
         if (!t)
             return 0;
         if ((e->flags & 16) && t->pending)
@@ -251,15 +284,20 @@ static __always_inline void quality_emit(struct __sk_buff *skb)
     }
     __u64 old = s->next_ns, base = e.time_ns > 255000000 ? e.time_ns - 255000000 : 0;
     __u64 next = (old > base ? old : base) + 1000000;
-    if (old > e.time_ns || __sync_val_compare_and_swap(&s->next_ns, old, next) != old)
-        goto drop;
+    if (old > e.time_ns) {
+        __sync_fetch_and_add(&s->rate_drops, 1);
+        return;
+    }
+    if (__sync_val_compare_and_swap(&s->next_ns, old, next) != old) {
+        __sync_fetch_and_add(&s->contention_drops, 1);
+        return;
+    }
     struct flow_value *v = bpf_map_lookup_elem(&flow_map, &e.key);
     if (v)
         e.first_seen_ns = v->first_seen_ns;
     struct quality_event *out = bpf_ringbuf_reserve(&quality_events, sizeof(e), 0);
     if (!out) {
-drop:
-        __sync_fetch_and_add(&s->drops, 1);
+        __sync_fetch_and_add(&s->ring_drops, 1);
         return;
     }
     *out = e;

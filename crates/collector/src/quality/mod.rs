@@ -29,6 +29,7 @@ use tokio::sync::Semaphore;
 const MIME: &str = "application/x-protobuf";
 
 pub(crate) struct QualityService {
+    pub(crate) database_path: Option<std::path::PathBuf>,
     store: Mutex<Option<QualityStore>>,
     grants: Mutex<std::collections::VecDeque<config::Grant>>,
     ingest: Arc<Semaphore>,
@@ -50,6 +51,11 @@ impl QualityService {
             .map_err(|e| tracing::warn!(%e,"network quality unavailable"))
             .ok();
         Arc::new(Self {
+            database_path: store
+                .as_ref()
+                .and_then(|db| db.connection().path())
+                .filter(|name| !name.is_empty() && *name != ":memory:")
+                .map(std::path::PathBuf::from),
             store: Mutex::new(store),
             grants: Mutex::default(),
             ingest: Arc::new(Semaphore::new(2)),

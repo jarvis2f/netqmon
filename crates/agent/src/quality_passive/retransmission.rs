@@ -1,8 +1,14 @@
+const GUARD_NS: u64 = 1_000_000;
+
 #[derive(Default)]
 pub(super) struct Ranges {
     origin: Option<u32>,
     spans: Vec<(i64, i64)>,
     last: Option<(u64, u32, u8)>,
+    // Only overlapping evidence within 1 ms is ambiguous. Bound history even
+    // for bursts, falling back to exclusion until evicted evidence ages out.
+    recent: std::collections::VecDeque<(u64, i64, i64)>,
+    ambiguous_until: u64,
     retired: bool,
 }
 
@@ -41,9 +47,25 @@ impl Ranges {
                 right = right.max(b);
             }
         }
-        if overlap > 0 && self.last.is_some_and(|v| time - v.0 < 1_000_000) {
+        while self
+            .recent
+            .front()
+            .is_some_and(|&(at, _, _)| time - at >= GUARD_NS)
+        {
+            self.recent.pop_front();
+        }
+        if overlap > 0
+            && (time < self.ambiguous_until
+                || self.recent.iter().any(|&(_, a, b)| a < end && start < b))
+        {
             return None;
         }
+        if self.recent.len() == 16
+            && let Some((at, _, _)) = self.recent.pop_front()
+        {
+            self.ambiguous_until = at.saturating_add(GUARD_NS);
+        }
+        self.recent.push_back((time, start, end));
         self.spans.retain(|&(a, b)| b < start || a > end);
         if self.spans.len() >= 16 {
             self.retired = true;

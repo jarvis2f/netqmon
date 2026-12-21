@@ -728,6 +728,10 @@ export interface RetentionPolicy {
 }
 
 export interface StorageUsageBreakdown {
+  control_plane_bytes?: number;
+  policy_bytes?: number | null;
+  quality_bytes?: number | null;
+  clickhouse_bytes?: number;
   sqlite_bytes: number;
   parquet_bytes: number;
   traffic_archive_bytes: number;

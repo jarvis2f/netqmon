@@ -7,7 +7,8 @@ pub(super) struct Connection {
     pub last: u64,
     pub deadline: u64,
     isn: u32,
-    response: Option<(u32, u64)>,
+    syn_bytes: u32,
+    response: Option<(u32, u32, u64)>,
     pub complete: bool,
     pub expired: bool,
     excluded: bool,
@@ -20,6 +21,11 @@ impl State {
         let side = usize::from(id.direction == Direction::Download);
         let mut tracked = self.tcp.remove(&key);
         if e.flags & 4 != 0 {
+            // Leave capacity for tracked connections and DNS under reset floods.
+            if tracked.is_none() && self.windows.len() >= super::MAX_ROWS / 8 {
+                self.totals.excluded += 1;
+                return;
+            }
             let phase = tracked.as_ref().map_or(2, |t| usize::from(t.complete));
             let owner = tracked.as_ref().map_or(&id, |t| &t.id);
             self.record(owner, e.time, |row| row.resets[side][phase] += 1);
@@ -41,6 +47,7 @@ impl State {
             } else {
                 if self.tcp.len() >= 2048 {
                     self.totals.dropped += 1;
+                    self.totals.coverage.tcp_drops += 1;
                     return;
                 }
                 let deep = self.mode.1
@@ -59,6 +66,7 @@ impl State {
                     last: e.time,
                     deadline: e.time + self.deadline,
                     isn: e.seq,
+                    syn_bytes: e.bytes,
                     response: None,
                     complete: false,
                     expired: false,
@@ -84,15 +92,20 @@ impl State {
             return;
         }
         if syn && ack {
-            if side != 1 || e.ack != t.isn.wrapping_add(1) || e.bytes != 0 || t.response.is_some() {
+            let first = t.isn.wrapping_add(1);
+            if side != 1
+                || (e.ack != first && e.ack != first.wrapping_add(t.syn_bytes))
+                || t.response.is_some()
+            {
                 t.excluded = true;
             } else {
-                t.response = Some((e.seq, e.time));
+                t.excluded |= e.bytes != 0;
+                t.response = Some((e.seq.wrapping_add(1).wrapping_add(e.bytes), e.ack, e.time));
             }
         } else if ack && !syn && !t.complete && side == 0 {
-            if let Some((server, time)) = t.response
-                && e.ack == server.wrapping_add(1)
-                && e.seq == t.isn.wrapping_add(1)
+            if let Some((server_next, client_next, time)) = t.response
+                && e.ack == server_next
+                && e.seq == client_next
             {
                 t.complete = true;
                 self.record(&t.id, e.time, |r| {

@@ -558,7 +558,9 @@ export function SettingsDashboard({ username }: { username: string }) {
           )
         : "—",
       subtext: diagnostics?.storage_usage
-        ? `SQLite ${formatBytes(diagnostics.storage_usage.sqlite_bytes)} · Parquet ${formatBytes(diagnostics.storage_usage.parquet_bytes)}`
+        ? diagnostics.storage_usage.clickhouse_bytes != null
+          ? `SQLite ${formatBytes(diagnostics.storage_usage.sqlite_bytes)} · ClickHouse ${formatBytes(diagnostics.storage_usage.clickhouse_bytes)}`
+          : `SQLite ${formatBytes(diagnostics.storage_usage.sqlite_bytes)} · Parquet ${formatBytes(diagnostics.storage_usage.parquet_bytes)}`
         : diagnostics?.db_backend
           ? diagnostics.db_backend.toUpperCase()
           : t("summary.database"),

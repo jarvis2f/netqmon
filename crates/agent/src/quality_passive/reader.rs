@@ -13,8 +13,8 @@ pub(crate) struct Reader<'a> {
     ct: SharedConntrack,
     snapshot: Option<Weak<ConntrackContext>>,
     generation: u32,
-    previous: [u64; 4],
-    lost: u64,
+    previous: [u64; 7],
+    lost: [u64; 4],
     next: u64,
     sweep: u64,
     level: usize,
@@ -46,6 +46,7 @@ impl<'a> Reader<'a> {
             let Some(e) = Event::decode(data) else {
                 state.coverage_gap = true;
                 state.totals.dropped += 1;
+                state.totals.coverage.decode_drops += 1;
                 return 0;
             };
             if !state.mode.0 || state.generation != e.generation {
@@ -56,6 +57,7 @@ impl<'a> Reader<'a> {
             } else {
                 state.coverage_gap = true;
                 state.totals.dropped += 1;
+                state.totals.coverage.pending_drops += 1;
             }
             0
         })?;
@@ -65,8 +67,8 @@ impl<'a> Reader<'a> {
             ct,
             snapshot: None,
             generation: 0,
-            previous: [0; 4],
-            lost: 0,
+            previous: [0; 7],
+            lost: [0; 4],
             next: 0,
             sweep: 0,
             level: 0,
@@ -130,8 +132,11 @@ impl<'a> Reader<'a> {
         let changed = self.generation != state.generation;
         let key = 0u32.to_ne_bytes();
         let values = stats.lookup(&key, MapFlags::ANY)?.unwrap_or_default();
-        if let Some(word) = values.get(24..32) {
-            let lost = u64::from_ne_bytes(word.try_into().unwrap());
+        // quality_stats starts with seven native u64 counters, then two clocks.
+        if let Some(words) = values.get(24..56) {
+            let lost = std::array::from_fn(|i| {
+                u64::from_ne_bytes(words[i * 8..i * 8 + 8].try_into().unwrap())
+            });
             if lost != self.lost || state.coverage_gap {
                 state.totals.excluded +=
                     (state.tcp.len() + state.dns.len() + state.pending.len()) as u64;
@@ -157,8 +162,8 @@ impl<'a> Reader<'a> {
         if !changed && now < self.next {
             return Ok(());
         }
-        let mut delta = [0; 4];
-        for (i, word) in values.chunks_exact(8).take(4).enumerate() {
+        let mut delta = [0; 7];
+        for (i, word) in values.chunks_exact(8).take(7).enumerate() {
             let value = u64::from_ne_bytes(word.try_into().unwrap());
             delta[i] = value.saturating_sub(self.previous[i]);
             self.previous[i] = value;
@@ -166,7 +171,7 @@ impl<'a> Reader<'a> {
         if changed {
             self.level = 0;
             self.quiet = 0;
-        } else if self.busy || delta[3] > 0 || pressure() {
+        } else if self.busy || delta[3..].iter().any(|&n| n > 0) || pressure() {
             self.level = (self.level + 1).min(if state.mode.1 { 6 } else { 3 });
             self.quiet = 0;
         } else {
@@ -185,7 +190,11 @@ impl<'a> Reader<'a> {
             totals.eligible += delta[0];
             totals.admitted += delta[1];
             totals.excluded += delta[2];
-            totals.dropped += delta[3];
+            totals.dropped += delta[3..].iter().sum::<u64>();
+            totals.coverage.map_drops += delta[3];
+            totals.coverage.rate_drops += delta[4];
+            totals.coverage.contention_drops += delta[5];
+            totals.coverage.ring_drops += delta[6];
         }
         let basic = if state.mode.1 {
             self.level.saturating_sub(3)

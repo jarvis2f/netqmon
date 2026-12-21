@@ -612,13 +612,16 @@ export function handleDemoInternal({
         db_backend: "local",
         db_size_bytes: 18_874_368,
         storage_usage: {
-          sqlite_bytes: 18_874_368,
+          control_plane_bytes: 18_874_368,
+          policy_bytes: 2_097_152,
+          quality_bytes: 8_388_608,
+          sqlite_bytes: 29_360_128,
           parquet_bytes: 46_137_344,
           traffic_archive_bytes: 29_360_128,
           session_archive_bytes: 12_582_912,
           contrib_archive_bytes: 4_194_304,
           journal_bytes: 6_291_456,
-          total_bytes: 71_303_168,
+          total_bytes: 81_788_928,
         },
         gateway: {
           id: gatewayId,

@@ -998,12 +998,59 @@ test.describe("network quality page", () => {
     await first;
     const selector = page.getByRole("button", { name: "Observation path" });
     await expect(selector).toContainText("IPV4");
+    await expect(selector).toContainText("Interface 2");
     const second = seriesFor("ipv6");
     await selector.click();
     await page.getByRole("option", { name: /IPV6/ }).click();
     await second;
     await expect(selector).toContainText("IPV6");
     await expect(page.getByText("29 ms", { exact: true })).toBeVisible();
+  });
+
+  test("labels both DNS scopes on one interface and filters by the original path", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    const sources = ["client_to_router", "forwarded_dns"].map((id) => ({
+      id,
+      method: "passive_dns",
+      family: "ipv4",
+      path: "if-2",
+      interface_name: "br-lan",
+    }));
+    await page.route("**/api/quality/overview*", (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      return route.fulfill({
+        json: {
+          schema_version: 1,
+          truncated: false,
+          data: params.has("id")
+            ? { source_status: "single" }
+            : { source_status: "mixed", source_options: sources },
+        },
+      });
+    });
+    await page.goto("/network-quality");
+    const selector = page.getByRole("button", { name: "Observation path" });
+    await expect(selector).toContainText(
+      "Queries to gateway · DNS response (passive) · IPV4 · br-lan",
+    );
+    await selector.click();
+    const selected = page.waitForRequest((req) => {
+      const url = new URL(req.url());
+      return (
+        url.pathname === "/api/quality/series" &&
+        url.searchParams.get("id") === "forwarded_dns"
+      );
+    });
+    await page
+      .getByRole("option", { name: /Forwarded queries .*br-lan/ })
+      .click();
+    expect(new URL((await selected).url()).searchParams.get("path")).toBe(
+      "if-2",
+    );
+    await expect(selector).toContainText("Forwarded queries");
   });
 
   test("shows one interface row and loads its link and queue details", async ({
@@ -1141,6 +1188,52 @@ test.describe("network quality page", () => {
     ).toBeVisible();
     await expect(page.getByText(/a unique default gateway/)).toHaveCount(0);
   });
+
+  for (const width of [390, 1280]) {
+    test(`saves distinct Google HTTPS and TCP presets after consent at ${width}px`, async ({
+      page,
+      request,
+    }) => {
+      await page.setViewportSize({ width, height: 844 });
+      await loginAndReset(page, request);
+      await page.goto("/network-quality");
+      await page
+        .getByRole("button", { name: "Monitoring settings", exact: true })
+        .click();
+      const dialog = page.getByRole("dialog");
+      await dialog
+        .getByRole("switch", { name: "Active checks", exact: true })
+        .click();
+      const save = dialog.getByRole("button", { name: "Save Changes" });
+      for (const method of ["HTTPS", "TCP"]) {
+        await dialog
+          .getByRole("button", { name: `Add Google ${method}`, exact: true })
+          .click();
+        const consent = dialog
+          .getByRole("checkbox", { name: "I authorize checks to this target" })
+          .last();
+        await expect(consent).not.toBeChecked();
+        await expect(save).toBeDisabled();
+        await consent.check();
+      }
+      await save.click();
+      await expect(dialog).toHaveCount(0);
+      const { targets } = (await fetchConfig(page)).data.desired;
+      expect(targets).toEqual(
+        ["https", "tcp"].map((method) =>
+          expect.objectContaining({
+            label: `Google ${method.toUpperCase()}`,
+            host: "www.google.com",
+            method,
+            port: 443,
+            interval_seconds: 30,
+            confirmed: true,
+          }),
+        ),
+      );
+      expect(targets[0].id).not.toBe(targets[1].id);
+    });
+  }
 
   test("saves automatic gateway and system DNS targets without an address entry", async ({
     page,
