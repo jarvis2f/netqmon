@@ -1,30 +1,30 @@
-## Controller replay performance — `7253aca1c502`
+## Controller replay performance — `26ab8bd46bfd`
 
-- Run: 2026-12-21T13:28:45.856287+00:00 ([workflow run](https://github.com/jarvis2f/netqmon/actions/runs/50810937356))
-- Runner: Linux x86_64, 4 vCPU, `GitHub Actions 1000006894`
+- Run: 2026-12-21T13:48:20.705818+00:00 ([workflow run](https://github.com/jarvis2f/netqmon/actions/runs/50814326605))
+- Runner: Linux x86_64, 4 vCPU, `GitHub Actions 1000006909`
 - Config: sessions=200000, devices=200, flow_batch=128, concurrency=2, idle=120s, memory_limit=2048MiB(enforced=True, method=systemd-run-user-scope+cpu), cpu_quota=200%, hot_session_max=268435456B, classifier=mock-classifierd
-- Previous: `cb41442e46e8` (2026-12-21T09:56:01.624616+00:00) ([run](https://github.com/jarvis2f/netqmon/actions/runs/50774505579))
+- Previous: `7253aca1c502` (2026-12-21T13:28:45.856287+00:00) ([run](https://github.com/jarvis2f/netqmon/actions/runs/50810937356))
 
 | Metric | Previous | Current | Change |
 |---|---:|---:|---:|
-| Throughput (sessions/s) | 2065.2 | 2037.0 | -1.4% (worse) |
-| Replay elapsed (s) | 96.8 | 98.2 | +1.4% (worse) |
-| ACK p95 (ms) | 288.4 | 289.3 | +0.3% (worse) |
-| Ingest CPU (% of one core) | 83.00 | 73.60 | -11.3% (better) |
-| Ingest CPU (core-seconds) | 80.56 | 72.46 | -10.1% (better) |
-| Idle CPU (% of one core) | 7.91 | 6.69 | -15.4% (better) |
-| Ingest query p95, worst endpoint (ms) | 250.2 | 242.3 | -3.2% (better) |
-| Ingest query max, worst endpoint (ms) | 2864.3 | 1962.8 | -31.5% (better) |
-| Idle query p95, worst endpoint (ms) | 41.2 | 29.4 | -28.5% (better) |
-| Memory peak (MiB) | 1257.9 | 1202.4 | -4.4% (better) |
-| Ingest memory sampled max current (MiB) | 1255.9 | 1200.5 | -4.4% (better) |
-| Ingest memory sampled max anon (MiB) | 1040.3 | 1002.8 | -3.6% (better) |
-| Idle memory last current (MiB) | 758.3 | 724.4 | -4.5% (better) |
-| Storage total (MiB) | 111.5 | 110.2 | -1.2% (better) |
-| Storage DB (MiB) | 71.4 | 70.0 | -1.9% (better) |
-| Storage traffic archive (MiB) | 40.1 | 40.1 | +0.0% (flat) |
-| Maintenance max pause (ms) | 2838.0 | 1965.0 | -30.8% (better) |
-| Slow telemetry batches (count) | 2 | 2 | 0.0% (flat) |
+| Throughput (sessions/s) | 2037.0 | 4167.4 | +104.6%, 2.05× (better) |
+| Replay elapsed (s) | 98.2 | 48.0 | -51.1%, 0.49× (better) |
+| ACK p95 (ms) | 289.3 | 227.2 | -21.5% (better) |
+| Ingest CPU (% of one core) | 73.60 | 101.18 | +37.5% (worse) |
+| Ingest CPU (core-seconds) | 72.46 | 48.68 | -32.8% (better) |
+| Idle CPU (% of one core) | 6.69 | 9.11 | +36.2% (worse) |
+| Ingest query p95, worst endpoint (ms) | 242.3 | 269.8 | +11.4% (worse) |
+| Ingest query max, worst endpoint (ms) | 1962.8 | 303.6 | -84.5%, 0.15× (better) |
+| Idle query p95, worst endpoint (ms) | 29.4 | 136.1 | +362.1%, 4.62× (worse) |
+| Memory peak (MiB) | 1202.4 | 1646.4 | +36.9% (worse) |
+| Ingest memory sampled max current (MiB) | 1200.5 | 1187.8 | -1.1% (better) |
+| Ingest memory sampled max anon (MiB) | 1002.8 | 953.0 | -5.0% (better) |
+| Idle memory last current (MiB) | 724.4 | 848.7 | +17.2% (worse) |
+| Storage total (MiB) | 110.2 | 109.8 | -0.4% (better) |
+| Storage DB (MiB) | 70.0 | 71.4 | +1.9% (worse) |
+| Storage traffic archive (MiB) | 40.1 | 38.4 | -4.4% (better) |
+| Maintenance max pause (ms) | 1965.0 | 4145.0 | +110.9%, 2.11× (worse) |
+| Slow telemetry batches (count) | 2 | 0 | -100.0%, 0.00× (better) |
 | Replay errors + rejected rows | 0 | 0 | 0.0% (flat) |
 | Query errors | 0 | 0 | 0.0% (flat) |
 
@@ -32,26 +32,26 @@
 
 | Endpoint | Prev p95 (ms) | Cur p95 (ms) | Δ p95 | Prev max (ms) | Cur max (ms) | Δ max |
 |---|---:|---:|---:|---:|---:|---:|
-| `/internal/applications?limit=50` | 82.4 | 75.1 | -8.9% (better) | 131.3 | 196.7 | +49.8% (worse) |
-| `/internal/clients?limit=50` | 84.7 | 119.3 | +41.0% (worse) | 393.4 | 431.6 | +9.7% (worse) |
-| `/internal/flows?limit=20` | 65.1 | 84.6 | +29.9% (worse) | 2864.3 | 479.4 | -83.3%, 0.17× (better) |
-| `/internal/insights` | 250.2 | 242.3 | -3.2% (better) | 378.6 | 382.9 | +1.1% (worse) |
-| `/internal/overview?summary=true` | 65.7 | 144.7 | +120.2%, 2.20× (worse) | 324.1 | 410.6 | +26.7% (worse) |
-| `/internal/traffic` | 67.8 | 70.2 | +3.6% (worse) | 169.3 | 1962.8 | +1059.4%, 11.59× (worse) |
+| `/internal/applications?limit=50` | 75.1 | 62.8 | -16.4% (better) | 196.7 | 121.3 | -38.3% (better) |
+| `/internal/clients?limit=50` | 119.3 | 54.1 | -54.7%, 0.45× (better) | 431.6 | 95.6 | -77.9%, 0.22× (better) |
+| `/internal/flows?limit=20` | 84.6 | 32.5 | -61.6%, 0.38× (better) | 479.4 | 57.8 | -87.9%, 0.12× (better) |
+| `/internal/insights` | 242.3 | 269.8 | +11.4% (worse) | 382.9 | 303.6 | -20.7% (better) |
+| `/internal/overview?summary=true` | 144.7 | 20.1 | -86.1%, 0.14× (better) | 410.6 | 40.4 | -90.2%, 0.10× (better) |
+| `/internal/traffic` | 70.2 | 46.2 | -34.2% (better) | 1962.8 | 88.2 | -95.5%, 0.04× (better) |
 
 ### Idle query latency
 
 | Endpoint | Prev p95 (ms) | Cur p95 (ms) | Δ p95 |
 |---|---:|---:|---:|
-| `/internal/applications?limit=50` | 26.6 | 29.4 | +10.4% (worse) |
-| `/internal/clients?limit=50` | 41.2 | 29.4 | -28.5% (better) |
-| `/internal/flows?limit=20` | 31.9 | 17.8 | -44.2% (better) |
-| `/internal/insights` | 27.6 | 19.6 | -29.0% (better) |
-| `/internal/overview?summary=true` | 4.1 | 3.8 | -6.1% (better) |
-| `/internal/traffic` | 6.6 | 6.0 | -9.1% (better) |
+| `/internal/applications?limit=50` | 29.4 | 26.5 | -9.6% (better) |
+| `/internal/clients?limit=50` | 29.4 | 24.8 | -15.7% (better) |
+| `/internal/flows?limit=20` | 17.8 | 19.9 | +11.8% (worse) |
+| `/internal/insights` | 19.6 | 136.1 | +595.1%, 6.95× (worse) |
+| `/internal/overview?summary=true` | 3.8 | 3.5 | -9.9% (better) |
+| `/internal/traffic` | 6.0 | 5.0 | -15.4% (better) |
 
 - Worst ingest p95 endpoint: `/internal/insights`
-- Archive files (sessions/contrib/traffic): 45/17/22
+- Archive files (sessions/contrib/traffic): 43/9/22
 - Memory events: max=0, high=0, oom_kill=0
 - Published history: [jarvis2f/netqmon@benchmark-results](https://github.com/jarvis2f/netqmon/blob/benchmark-results/latest.md)
 
