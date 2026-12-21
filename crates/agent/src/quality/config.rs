@@ -311,7 +311,13 @@ impl NetworkQualityLocalConfig {
                     .as_ref()
                     .is_none_or(|v| v.contains(&t.path) && !t.path.is_empty())
                 && t.host.parse().map_or_else(
-                    |_| self.allow_external_targets != Some(false) || self.allowlist.is_some(),
+                    |_| {
+                        matches!(
+                            t.host.as_str(),
+                            "upstream-gateway.invalid" | "system-dns.invalid"
+                        ) || self.allow_external_targets != Some(false)
+                            || self.allowlist.is_some()
+                    },
                     |ip| self.permits(ip, t),
                 );
         }
@@ -327,6 +333,19 @@ impl NetworkQualityLocalConfig {
     }
     #[must_use]
     pub fn permits(&self, ip: IpAddr, t: &QualityTarget) -> bool {
+        self.permits_address(ip, t, false)
+    }
+    // Only the probe executor resolves these names from local system state.
+    // WAN availability and ordinary hostname resolution use strict permits().
+    pub(super) fn permits_probe(&self, ip: IpAddr, t: &QualityTarget) -> bool {
+        let preset = match (t.host.as_str(), t.method.as_str(), t.port) {
+            ("upstream-gateway.invalid", "icmp", _) => !ip.is_loopback(),
+            ("system-dns.invalid", "dns", 53) => true,
+            _ => false,
+        };
+        self.permits_address(ip, t, preset)
+    }
+    fn permits_address(&self, ip: IpAddr, t: &QualityTarget, preset: bool) -> bool {
         if ip.is_ipv4() != (t.family == "ipv4")
             || self.denylist.contains(&ip)
             || ip.is_unspecified()
@@ -338,7 +357,7 @@ impl NetworkQualityLocalConfig {
         if self.allowlist.is_some() && !listed {
             return false;
         }
-        let private = match ip {
+        let (private, local_endpoint) = match ip {
             IpAddr::V4(v) => {
                 let [a, b, c, d] = v.octets();
                 if a == 0
@@ -350,12 +369,15 @@ impl NetworkQualityLocalConfig {
                 {
                     return false;
                 }
-                v.is_loopback()
-                    || v.is_private()
-                    || v.is_documentation()
-                    || (a == 100 && (64..128).contains(&b))
-                    || (a == 198 && (18..=19).contains(&b))
-                    || (a == 192 && b == 0 && c == 0)
+                let local =
+                    v.is_loopback() || v.is_private() || (a == 100 && (64..128).contains(&b));
+                (
+                    local
+                        || v.is_documentation()
+                        || (a == 198 && (18..=19).contains(&b))
+                        || (a == 192 && b == 0 && c == 0),
+                    local,
+                )
             }
             IpAddr::V6(v) => {
                 let seg = v.segments();
@@ -369,11 +391,15 @@ impl NetworkQualityLocalConfig {
                 {
                     return false;
                 }
-                !(0x2000..0x4000).contains(&seg[0]) || seg[..2] == [0x2001, 0xdb8]
+                (
+                    !(0x2000..0x4000).contains(&seg[0]) || seg[..2] == [0x2001, 0xdb8],
+                    v.is_unique_local() || v.is_loopback(),
+                )
             }
         };
         if private {
             listed
+                || (preset && local_endpoint)
                 || !ip.is_loopback()
                     && self.targets.as_ref().is_some_and(|v| {
                         v.iter()
@@ -414,6 +440,52 @@ mod tests {
             enabled: true,
             confirmed: true,
         }
+    }
+
+    #[test]
+    fn local_presets_do_not_grant_general_address_access() {
+        let mut local = NetworkQualityLocalConfig::default();
+        let gateway = target("gw", "upstream-gateway.invalid", "ipv4", "icmp");
+        let mut dns = target("resolver", "system-dns.invalid", "ipv4", "dns");
+        for addr in ["192.168.1.1", "100.64.0.1"] {
+            assert!(local.permits_probe(ip(addr), &gateway));
+            assert!(local.permits_probe(ip(addr), &dns));
+            assert!(!local.permits(ip(addr), &gateway));
+            assert!(!local.permits_probe(ip(addr), &target("gw", addr, "ipv4", "icmp")));
+            assert!(!local.permits_probe(ip(addr), &target("gw", "example.org", "ipv4", "icmp")));
+        }
+        assert!(local.permits_probe(ip("127.0.0.1"), &dns));
+        assert!(!local.permits_probe(ip("127.0.0.1"), &gateway));
+        for addr in [
+            "169.254.169.254",
+            "100.100.100.200",
+            "192.0.2.1",
+            "0.0.0.0",
+            "::1",
+        ] {
+            assert!(!local.permits_probe(ip(addr), &dns));
+        }
+        dns.port = 5353;
+        assert!(!local.permits_probe(ip("127.0.0.1"), &dns));
+        let dns6 = target("resolver", "system-dns.invalid", "ipv6", "dns");
+        assert!(local.permits_probe(ip("::1"), &dns6));
+        assert!(local.permits_probe(ip("fd00::1"), &dns6));
+        assert!(!local.permits_probe(ip("fd00:ec2::254"), &dns6));
+        local.allow_external_targets = Some(false);
+        let desired = QualitySettings {
+            targets: vec![gateway.clone(), dns6.clone()],
+            ..Default::default()
+        };
+        assert_eq!(
+            local.effective_config(Some(&desired), &[]).targets,
+            desired.targets
+        );
+        assert!(!local.permits_probe(ip("1.1.1.1"), &gateway));
+        local.allowlist = Some(vec![ip("192.168.1.1")]);
+        assert!(!local.permits_probe(ip("::1"), &dns6));
+        assert!(local.permits_probe(ip("192.168.1.1"), &gateway));
+        local.denylist.push(ip("192.168.1.1"));
+        assert!(!local.permits_probe(ip("192.168.1.1"), &gateway));
     }
 
     fn env_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {

@@ -258,7 +258,9 @@ basic; quality never fails traffic or policy.
   identity/state changes, zero intervals or counter regressions start a new
   generation (invalidating route paths) and omit interval deltas; any qdisc
   counter reset omits all three qdisc deltas for that queue while gauges
-  remain. Interface list rows keep queue handles distinct; series merge queues
+  remain. Interface details group link samples across counter resets and
+  distinguish queues by kind, handle and parent. The sampler omits `noqueue`.
+  Series merge queues
   per link generation and never add queue counters to link totals. Dump
   failures emit `netlink_unavailable` coverage and clear paths.
 - Adaptive sampling: `/proc/pressure/{cpu,memory}` `avg10 >= 10`, ring
@@ -368,8 +370,8 @@ status/reasons; Pro features still require an active Pro license and the
 Agent's effective ACK. The dynamic `.invalid` presets resolve only at probe
 time (default-route gateway for `upstream-gateway.invalid` with method ICMP;
 first matching nameserver from `/etc/resolv.conf` for `system-dns.invalid`
-with DNS port 53) and remain subject to local allowlist/private-address
-policy; details and consent text are in the
+with DNS port 53). These presets allow a private gateway or private/loopback
+resolver by default. Explicit address restrictions still apply. See the
 [operations guide](../network-quality.md#active-probing-consent-and-privacy).
 
 ### Pressure-adaptive downsampling with explicit report coverage

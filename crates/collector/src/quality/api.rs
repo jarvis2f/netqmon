@@ -200,7 +200,9 @@ fn query(
         || filters.get("group_by").is_some_and(|value| {
             !matches!(
                 (resource, value.as_str()),
-                ("clients" | "applications", "id") | ("interfaces", "path") | ("targets", "latest")
+                ("clients" | "applications", "id")
+                    | ("interfaces", "path" | "source")
+                    | ("targets", "latest")
             )
         })
         || filters.get("measurements").is_some_and(|value| {

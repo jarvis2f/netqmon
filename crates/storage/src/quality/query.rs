@@ -202,6 +202,7 @@ impl QualityStore {
         let latest_target = resource == "targets" && filter("group_by") == "latest";
         let mut selected_targets = HashMap::<String, (u64, Source)>::new();
         let by_path = resource == "interfaces" && filter("group_by") == "path";
+        let by_source = resource == "interfaces" && filter("group_by") == "source";
         let width = LEVELS
             .into_iter()
             .find(|&(width, base, detail)| {
@@ -226,10 +227,20 @@ impl QualityStore {
  AND width_ms=span_width AND at_ms>=span_start AND at_ms<span_end
  AND (?7='' OR id=?7) AND (?8='' OR method=?8) AND (?9='' OR family=?9)
  AND (?10 IS NULL OR path=?10)";
-        const KEYS: &str = "id,method,family,path";
-        let rollup = if list && (detailed || by_path) && width == MINUTE {
+        // Interface IDs are ifindex-generation-kind-handle-parent. Select the
+        // same logical keys for paging and aggregation, including historical
+        // samples from before a link reset. Never page the raw rows first.
+        let (keys, predicate) = if by_source {
+            (
+                "substr(ltrim(substr(id,instr(id,'-')+1),'0123456789'),2),method,family,path",
+                format!("{FILTER} AND id NOT GLOB '*-noqueue-*'"),
+            )
+        } else {
+            ("id,method,family,path", FILTER.to_owned())
+        };
+        let rollup = if list && (detailed || by_path || by_source) && width == MINUTE {
             15 * MINUTE
-        } else if list && (detailed || by_path) && width == 15 * MINUTE {
+        } else if list && (detailed || by_path || by_source) && width == 15 * MINUTE {
             HOUR
         } else {
             width
@@ -243,7 +254,7 @@ impl QualityStore {
         };
         let mut sql = format!(
             "WITH spans(span_width,span_start,span_end) AS ({spans})
-             SELECT at_ms,{KEYS},deep,stats,latest_observed_at FROM spans CROSS JOIN quality_bucket WHERE {FILTER}"
+             SELECT at_ms,{keys},deep,stats,latest_observed_at FROM spans CROSS JOIN quality_bucket WHERE {predicate}"
         );
         let limit = number("limit", 50)?.clamp(1, 100);
         let offset = (number("page", 1)?.clamp(1, 10000) - 1) * limit;
@@ -253,11 +264,11 @@ impl QualityStore {
             } else if by_path {
                 "CASE WHEN path='' THEN id ELSE '' END,path"
             } else {
-                KEYS
+                keys
             };
             sql.push_str(&format!(
                 " AND ({page_key}) IN (
-                SELECT DISTINCT {page_key} FROM spans CROSS JOIN quality_bucket WHERE {FILTER}
+                SELECT DISTINCT {page_key} FROM spans CROSS JOIN quality_bucket WHERE {predicate}
                 ORDER BY {page_key} LIMIT ?11 OFFSET ?12)"
             ));
         }
@@ -484,6 +495,23 @@ impl QualityStore {
                     };
                     value["id"] = json!(id);
                     value["label"] = json!(id);
+                    if by_source {
+                        let mut parts = id.rsplitn(3, '-');
+                        let parent = parts.next().and_then(|s| s.parse::<u32>().ok());
+                        let handle = parts.next().and_then(|s| s.parse::<u32>().ok());
+                        if let (Some(kind), Some(handle), Some(parent)) =
+                            (parts.next(), handle, parent)
+                        {
+                            if kind.is_empty() {
+                                value["id"] = json!("link");
+                                value["label"] = json!("link");
+                            } else {
+                                value["kind"] = json!(kind);
+                                value["handle"] = json!(handle);
+                                value["parent"] = json!(parent);
+                            }
+                        }
+                    }
                     value["family"] = json!(source.family);
                     value["path"] = json!(source.path);
                     value["method"] = json!(source.method);

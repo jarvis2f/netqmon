@@ -33,10 +33,12 @@
   - **DNS**：向配置的 DNS 服务器发送一次带随机事务 ID 的根 `NS` 递归查询，记录 RTT 与 rcode；当 `dns_tcp_fallback = true` 时，截断的 UDP 响应会改用 TCP 重试。
   - **HTTPS**：使用正常证书与主机名校验建立 TLS 连接，并发送带 `Host` 头的 `HEAD / HTTP/1.1` 请求；仅保留计时与解析出的状态码，不存储响应体。
 - 主动探测有限速且有界：ICMP 间隔至少 2 秒，其他方式至少 10 秒，最长 86400 秒；超时 200–10000 ms；最多 8 个目标；并发 1–4（默认 4）；令牌桶容量 4、速率每秒 8 个；队列上限（默认 1 MiB）与 30 分钟最大年龄。超额工作被跳过（`skipped_budget`）或被丢弃并计数。
-- `allowlist` 设置后是对解析 IP 地址的严格白名单；`denylist` 始终优先。未指定地址、组播、文档地址与特殊地址一律拒绝。回环地址需要显式 `allowlist` 条目；其他私有地址需要 `allowlist` 条目，或具有相同 ID 与 IP 的精确本地启用目标。公网目标要求 `allow_external_targets` 不为 false（默认允许）。主机名在探测时解析，所有解析地址都必须通过策略。目标 `path` 可选绑定出口设备，`source_address` 绑定源 IP。
+- `allowlist` 设置后是对解析 IP 地址的严格白名单；`denylist` 始终优先。未指定地址、组播、文档地址与特殊地址一律拒绝。对于自定义目标，回环地址需要显式 `allowlist` 条目；其他私有地址需要 `allowlist` 条目，或具有相同 ID 与 IP 的精确本地启用目标。公网目标要求 `allow_external_targets` 不为 false（默认允许）。主机名在探测时解析，所有解析地址都必须通过策略。目标 `path` 可选绑定出口设备，`source_address` 绑定源 IP。
 - **动态 `.invalid` 预设**是占位符而非真实 DNS 名称：
-  - `upstream-gateway.invalid` 仅接受 `icmp`。探测时调度器将其解析为所选地址族当前唯一明确的默认路由网关地址与出口路径；若不存在唯一默认路径，则报告 `local_error` 且不发送流量。解析出的网关地址仍受 `allowlist`/`denylist` 约束；需要时请将私有网关 IP 加入 `allowlist`。
-  - `system-dns.invalid` 仅接受端口 53 上的 `dns`。探测时读取 `/etc/resolv.conf` 中第一条匹配地址族的 `nameserver` 并查询该地址；缺少 nameserver 会产生 `local_error`；回环或私有 nameserver 必须被 `allowlist`（或精确本地目标）允许。
+  - `upstream-gateway.invalid` 仅接受 `icmp`。探测时调度器将其解析为所选地址族当前唯一明确的默认路由网关地址与出口路径；若不存在唯一默认路径，则报告 `local_error` 且不发送流量。自动获取的私网网关默认放行。
+  - `system-dns.invalid` 仅接受端口 53 上的 `dns`。探测时读取 `/etc/resolv.conf` 中第一条匹配地址族的 `nameserver` 并查询该地址；缺少 nameserver 会产生 `local_error`；自动获取的私网和回环 DNS 地址默认放行。
+  - 两个预设仍须确认，并遵守显式允许列表、拒绝列表、公网限制和特殊地址禁用规则。自定义 IP 和域名不享受预设放行。私网和回环探测结果不参与公网可用性判定。
+  - 自动目标仅显示本地错误时，请检查所选地址族、默认路由、系统 DNS 和网关本地策略。本地错误不计入探测次数或丢包率。OpenWrt 的 `quality_allowlist` 是严格允许列表，设置时要包含所有仍需探测的地址，包括已有的公网目标。
 - **隐私与本地数据。** 被动质量只使用流/头部派生的元数据、时间、计数、标志和 rcode，不保留报文载荷。主动探测不携带用户数据，也不向存储写入载荷。质量观测、派生数据与覆盖率都只留在本地 Collector；不存在质量上传或云端端点。既有有界报文样本匹配仍仅存在于内存，不记录日志、不持久化、不返回。质量查询与配置由本地部署的 Controller UI/API 提供；内部质量路由仅挂载于回环查询监听器，并要求 UI 转发的会话 bearer token。
 
 ## 配置与优先级
@@ -59,7 +61,7 @@ UI 与 API 区分期望状态和最近一次 Agent 确认的生效状态，并�
 
 控制台位于 `/network-quality` 路由，标签页包括概览、连通性、客户端、应用、拥塞与事件；可查看状态、期望/生效差异、ACK、原因、存储与诊断信息，时间范围最多 90 天。设置侧栏中主动目标必须勾选确认；修改任意目标会取消确认。若设置冲突，需要先重新加载最新设置。客户端/应用明细及拥塞、事件页在无 Pro 时锁定或受限；客户端基础摘要与接口健康仍可查看。列表支持 `limit`/`page` 分页，事件使用不透明 `next_cursor` 游标。
 
-替换主机或端口时，控制台为新端点分配独立的目标 ID。探测目标按 ID 分页，每个目标只显示一行。摘要和趋势使用时段内最近一次观测的方式、地址族和路径，设置变化不会拆分同源样本。被动观测或 WAN 存在多个来源时，可切换来源查看。接口健康按接口名汇总，队列数据在详情中查看。
+替换主机或端口时，控制台为新端点分配独立的目标 ID。探测目标按 ID 分页，每个目标只显示一行。摘要和趋势使用时段内最近一次观测的方式、地址族和路径，设置变化不会拆分同源样本。被动观测或 WAN 存在多个来源时，可切换来源查看。接口健康按接口名汇总。详情使用 `group_by=source` 和 `path`，先按链路及队列（类型、句柄、父队列）合并，再分页。链路速率取有效样本平均值，丢包累加有效增量，队列积压和排队包数显示峰值。详情隐藏历史 `noqueue` 记录，Agent 不再采集该占位队列。监测保持开启时，修改探测设置不会重置接口计数基线。
 
 所有 Agent 侧质量 protobuf 路由都在需网关鉴权的公开摄入监听器上（`NETQMON_COLLECTOR_PUBLIC_ADDR`，默认 `8090`），要求网关 bearer token，请求中的 `gateway_id` 必须匹配凭证：
 
@@ -93,7 +95,7 @@ UI 与 API 区分期望状态和最近一次 Agent 确认的生效状态，并�
 - 运行期状态文件为 `/var/run/netqmon-quality.status`（权限 `0600`，每 15 秒刷新；超过 35 秒视为过期忽略），包含 `queue_drops` 与生效目标行。队列溢出、年龄过期或投递失败会递增丢弃/健康计数；Agent 在已提交批次中以 `QualityHealth.dropped_windows` 上报累计值。检查 `quality_queue_bytes` 与队列上限。
 - 接口采样使用有界只读 netlink dump（250 ms 截止、4096 条消息；每轮最多 8 个链路与 128 个 qdisc 行）。链路观测携带 rx/tx 字节与包数、rx/tx 比特率及合计的 rx/tx 丢弃与错误；qdisc 观测报告 `backlog_bytes` 与 `qlen` 仪表及 `qdisc_drops`、`requeues`、`overlimits` 增量。链路身份/状态变化、零间隔或计数器回退会开启新代次并将区间增量置空；任一 qdisc 计数器重置会使该区间三个队列增量全部置空而仪表保留。队列句柄是独立列表行，而序列按链路代次合并且绝不把队列计数加入链路总量。dump 失败会发出 `netlink_unavailable` 覆盖原因。
 - 启动日志：`Retrying BPF load without passive quality` 表示普通数据面在无被动质量下运行；`Passive quality reader unavailable` 或 `Passive quality disabled` 表示仅被动质量关闭。流量与策略继续。
-- 无主动探测：确认目标已启用**且**已确认、期望 `active_enabled` 已开、Agent ACK 为 `applied`/`partial` 且生效 `active_enabled=true`、目标未被本地 `locked_fields`/`max_targets`/`max_probe_streams` 丢弃、方法属于 `allowed_methods`、`path` 属于 `allowed_wans`（设置时）、主机解析到允许地址（`allowlist` 设置时为严格白名单、`denylist` 优先、私有/回环地址需要显式许可），且公网主机不被 `allow_external_targets=false` 禁止。对 `upstream-gateway.invalid` 检查对应地址族是否存在唯一明确默认路由；对 `system-dns.invalid` 检查 `/etc/resolv.conf` 是否有匹配 nameserver 且被本地策略允许。`skipped_budget` 表示并发或令牌桶限制生效；`local_error` 表示探测在发送前失败。
+- 无主动探测：确认目标已启用**且**已确认、期望 `active_enabled` 已开、Agent ACK 为 `applied`/`partial` 且生效 `active_enabled=true`、目标未被本地 `locked_fields`/`max_targets`/`max_probe_streams` 丢弃、方法属于 `allowed_methods`、`path` 属于 `allowed_wans`（设置时）、主机解析到允许地址（`allowlist` 设置时为严格白名单、`denylist` 优先、自定义私有/回环地址需要显式许可），且公网主机不被 `allow_external_targets=false` 禁止。对 `upstream-gateway.invalid` 检查对应地址族是否存在唯一明确默认路由；对 `system-dns.invalid` 检查 `/etc/resolv.conf` 是否有匹配 nameserver 且被本地策略允许。`skipped_budget` 表示并发或令牌桶限制生效；`local_error` 表示探测在发送前失败。
 - 无被动数据：检查 Agent 是否为 Linux 且 BPF/TC 可用、`enabled` 未关闭、生效 `passive_enabled=true`（`passive_unavailable` ACK 原因表示被动质量未可用）并且存在真实匹配流量。`event_drop`、`wan_unknown`、`netlink_unavailable` 等覆盖原因可解释缺口。转发的 DNS 与客户端到路由器的 DNS 是不同范围（`forwarded_dns`、`client_to_router`）。
 - 深度/重传缺口：深度明细与重传需要 Pro；重传还要求软件和硬件流卸载均关闭（否则重传保持关闭，其他质量功能继续）。模糊的序号/RTT 证据会被排除而非猜测，并显示为排除/覆盖，而非零丢包。
 
@@ -181,7 +183,7 @@ docker compose start controller
 ## 已知局限与验证边界
 
 - **Beta 版本，尚未生产就绪。** 验证仍不完整，**不构成硬件全面验收**。路由器上的 Linux eBPF/TC 行为、多平台能力证据、峰值吞吐与真实拥塞引擎负载仍待验证。
-- Agent 侧仅支持 Linux；OpenWrt 上的实际探测还取决于内核权限与工具包（例如 ICMP 套接字权限不足时探测以 `local_error` 结束且不计入尝试）。`.invalid` 预设依赖唯一明确默认路由或 `/etc/resolv.conf` 中匹配的 nameserver，私有/回环目标还需 allowlist 或精确本地目标许可。
+- Agent 侧仅支持 Linux；OpenWrt 上的实际探测还取决于内核权限与工具包（例如 ICMP 套接字权限不足时探测以 `local_error` 结束且不计入尝试）。`.invalid` 预设依赖唯一明确默认路由或 `/etc/resolv.conf` 中匹配的 nameserver，自动获取的私网网关和私网或回环 DNS 默认放行。
 - 长时运行、Pro 续期、并发质量负载下的遥测 ACK 延迟以及在线备份/恢复失败模式仍未完成完整验证。
 - 重传估计与拥塞事件需要 Pro；重传还要求软件和硬件流卸载均确认关闭。模糊的序号/RTT 证据会被排除而非猜测。
 - 当前质量摄入接受高水位以上的序号缺口。服务级摄入限流为每秒 10 批。

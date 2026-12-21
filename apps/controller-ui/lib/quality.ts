@@ -101,6 +101,9 @@ export type Row = Summary & {
   method: string;
   family: string;
   path: string | null;
+  kind?: string;
+  handle?: number;
+  parent?: number;
   rx_bps: number | null;
   tx_bps: number | null;
   drops: number | null;

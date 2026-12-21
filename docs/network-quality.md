@@ -88,7 +88,7 @@ confirmation of every enabled target:
   work is skipped (`skipped_budget`) or dropped and counted.
 - `allowlist`, when set, is a strict allowlist of resolved IP addresses.
   `denylist` always wins. Unspecified, multicast, documentation and special
-  addresses are denied. Loopback addresses require an explicit `allowlist`
+  addresses are denied. For custom targets, loopback requires an `allowlist`
   entry; other private addresses require an `allowlist` entry or an exact
   enabled local target with the same id and IP. Public targets require
   `allow_external_targets` not false (the default allows them). A hostname is
@@ -100,14 +100,19 @@ confirmation of every enabled target:
     scheduler resolves it to the current unambiguous default-route gateway
     address and egress path for the selected address family. If no
     unambiguous default path exists, the probe reports `local_error` without
-    sending traffic. The resolved gateway address is still subject to
-    `allowlist`/`denylist`; add a private gateway IP to `allowlist` when
-    required.
+    sending traffic. A private gateway discovered this way is allowed by default.
   - `system-dns.invalid` accepts only method `dns` on port 53. At probe time
     it reads the first matching-family `nameserver` from `/etc/resolv.conf`
-    and queries that address. A missing nameserver yields `local_error`; a
-    loopback or private nameserver must be permitted by `allowlist` (or an
-    exact local target) to be probed.
+    and queries that address. A missing nameserver yields `local_error`.
+    Private and loopback resolvers are allowed by default.
+  - Both presets still require confirmation. Explicit allowlists, denylists,
+    public address restrictions and special-address exclusions still apply.
+    Custom IPs and hostnames get no such exception. Private and loopback
+    results do not contribute to public WAN availability.
+  - When an automatic probe reports only `local_error`, check the selected
+    family, default route, resolver and gateway policy. Local failures are
+    excluded from attempts and loss. OpenWrt's `quality_allowlist` is strict.
+    Include every intended destination, including existing public probes.
 - **Privacy and local-only data.** Passive quality uses flow/header-derived
   metadata, timing, counts, flags and rcode; it retains no packet payload.
   Active probes carry no user data and write no payloads to storage. Quality
@@ -448,7 +453,7 @@ Available resources:
   `locked_fields`/`max_targets`/`max_probe_streams`, method is in
   `allowed_methods`, `path` is in `allowed_wans` when set, host resolves to
   allowed addresses (`allowlist` strict when present, `denylist` wins,
-  private/loopback addresses need explicit permission), and
+  custom private/loopback addresses need explicit permission), and
   `allow_external_targets` is not false for public hosts. For
   `upstream-gateway.invalid`, check an unambiguous default route for the
   family; for `system-dns.invalid`, check `/etc/resolv.conf` has a matching
@@ -621,5 +626,10 @@ route. Ungrouped target reads still expose all historical sources.
 
 The dashboard requests `group_by=path` on interface lists and paginates by
 interface name. The summary averages link rate samples and sums valid link
-drop deltas across matching sampling generations. Queue metrics
-stay in the paginated detail view alongside the source-specific link rows.
+drop deltas across matching sampling generations. The detail request uses
+`group_by=source` with `path`. It groups samples before pagination into one
+link row and one row per queue kind, handle and parent on the interface.
+The queue rows report peak backlog and length and sum valid queue drop deltas.
+The sampler skips `noqueue` and the grouped query excludes historical
+`noqueue` rows. Changing probe settings preserves link counter baselines
+while monitoring stays enabled. Ungrouped queries retain raw source IDs.

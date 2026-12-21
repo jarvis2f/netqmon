@@ -280,7 +280,7 @@ interface_interval_seconds = 5     # 5..=60 netlink interface sampling interval
 # source_address = "192.168.1.2"   # optional local probe source IP
 # allowed_wans = ["wan1"]          # optional egress device names; target path must match
 # allowed_methods = ["icmp", "tcp", "dns", "https"]
-# allowlist = ["203.0.113.10"]     # strict allowlist when set; resolved private addresses need it
+# allowlist = ["203.0.113.10"]     # strict allowlist when set; applies to presets too
 # denylist = []
 # locked_fields = ["active_enabled", "upload_bps"]
 upload_bps = 0
@@ -300,7 +300,7 @@ enabled = false                    # only enabled && confirmed targets run when 
 confirmed = false                  # explicit consent; modifying UI target resets this
 ```
 
-TOML/UCI target entries may group methods with `methods = ["icmp", "tcp"]` (and optional `<method>_interval_seconds` fields). Each method becomes a distinct target id (`<id>-<method>` for a group). If `confirmed` is omitted for a local target, it defaults to `enabled`; set an explicit `confirmed = false` when you want to keep a target disabled. `upstream-gateway.invalid` (ICMP) and `system-dns.invalid` (DNS port 53) are dynamic presets, not real DNS names; they still require confirmation and their resolved addresses remain subject to local allowlist/private-address policy.
+TOML/UCI target entries may group methods with `methods = ["icmp", "tcp"]` (and optional `<method>_interval_seconds` fields). Each method becomes a distinct target id (`<id>-<method>` for a group). If `confirmed` is omitted for a local target, it defaults to `enabled`; set an explicit `confirmed = false` when you want to keep a target disabled. `upstream-gateway.invalid` (ICMP) and `system-dns.invalid` (DNS port 53) are dynamic presets, not real DNS names; confirm them in the Controller. The Agent allows a discovered private gateway and a private or loopback resolver by default. Explicit allowlists and denylists still apply. In LuCI, use **Advanced → Network quality** for switches, **Probe rules** for local restrictions and **Quality limits** for capacity, sampling and timeouts.
 
 ---
 
@@ -338,7 +338,7 @@ Every option under `[network_quality]` can also be set through `NETQMON_QUALITY_
 | `NETQMON_QUALITY_RETRANSMISSION_ENABLED` | bool; default off | Pro; requires deep detail, an active Pro license and software/hardware flow offload confirmed disabled. |
 | `NETQMON_QUALITY_CONGESTION_ENABLED` | bool; default off | Pro; requires `active_enabled`, an enabled confirmed target and an active Pro license. |
 | `NETQMON_QUALITY_REMOTE_CONFIG_ENABLED` | bool; default on | `false` rejects Controller desired settings and reports `local_disabled`. |
-| `NETQMON_QUALITY_ALLOW_EXTERNAL_TARGETS` | bool; default on | `false` blocks public probe targets (private targets still require local policy permission). |
+| `NETQMON_QUALITY_ALLOW_EXTERNAL_TARGETS` | bool; default on | `false` blocks public probe targets (custom private targets still require local permission). |
 | `NETQMON_QUALITY_DNS_TCP_FALLBACK` | bool; default off | Retry truncated DNS probe responses over TCP. |
 | `NETQMON_QUALITY_UPLOAD_BPS`, `NETQMON_QUALITY_DOWNLOAD_BPS` | u64; default 0 | Link capacity used for utilization percentages. |
 | `NETQMON_QUALITY_MAX_CONCURRENT_PROBES` | 1–4; default 4 | Concurrent active probes. |

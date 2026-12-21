@@ -1031,12 +1031,115 @@ test.describe("network quality page", () => {
     await wan.click();
     const details = page.getByRole("dialog");
     await expect(
-      details.getByRole("row", { name: /^Link Sample generation/ }),
+      details.getByRole("cell", { name: "Link", exact: true }),
     ).toBeVisible();
     await expect(
-      details.getByRole("row", { name: /^fq_codel · 1\/2 Sample generation/ }),
+      details.getByRole("row", { name: /^fq_codel · 1:/ }),
     ).toBeVisible();
-    await expect(details.getByText("Sample generation 7")).toHaveCount(2);
+    await expect(
+      details.getByText(/Sample generation|4294967295|noqueue/),
+    ).toHaveCount(0);
+  });
+
+  test("shows only link metrics when an interface has no real queues", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    await page.route("**/api/quality/interfaces*", async (route) => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.get("group_by") === "path") return route.continue();
+      expect(url.searchParams.get("group_by")).toBe("source");
+      expect(url.searchParams.get("path")).toBe("wan");
+      await route.fulfill({
+        json: {
+          schema_version: 1,
+          truncated: false,
+          data: {
+            items: [
+              {
+                id: "link",
+                path: "wan",
+                rx_bps: 2000000,
+                tx_bps: 1000000,
+                drops: 0,
+              },
+            ],
+            has_more: false,
+          },
+        },
+      });
+    });
+    await page.goto("/network-quality");
+    await page.getByRole("button", { name: "wan", exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(
+      dialog.getByRole("cell", { name: "Link", exact: true }),
+    ).toHaveCount(1);
+    await expect(
+      dialog.getByRole("columnheader", {
+        name: /Queue backlog|Queued packets/,
+      }),
+    ).toHaveCount(0);
+  });
+
+  test("explains local errors for automatic targets without reporting network loss", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    const targets = [
+      {
+        ...NEXT_TARGET,
+        id: "auto-gw",
+        label: "Upstream gateway",
+        host: "upstream-gateway.invalid",
+      },
+      {
+        ...NEXT_TARGET,
+        id: "auto-dns",
+        label: "System DNS",
+        host: "system-dns.invalid",
+        method: "dns",
+        port: 53,
+      },
+    ];
+    const before = await fetchConfig(page);
+    expect(
+      (
+        await putConfig(page, {
+          ...before.data.desired,
+          active_enabled: true,
+          targets,
+        })
+      ).status(),
+    ).toBe(200);
+    await page.route("**/api/quality/targets*", (route) =>
+      route.fulfill({
+        json: {
+          schema_version: 1,
+          truncated: false,
+          data: {
+            items: targets.map(({ id, method, family }) => ({
+              id,
+              method,
+              family,
+              path: "wan",
+              attempts: 0,
+              results: { local_error: 3 },
+            })),
+          },
+        },
+      }),
+    );
+    await page.goto("/network-quality?tab=connectivity");
+    await expect(page.getByText("3 local errors")).toHaveCount(2);
+    await expect(page.getByText(/a unique default gateway/)).toBeVisible();
+    await page.getByRole("button", { name: "System DNS", exact: true }).click();
+    await expect(
+      page.getByText(/a matching system DNS resolver/),
+    ).toBeVisible();
+    await expect(page.getByText(/a unique default gateway/)).toHaveCount(0);
   });
 
   test("saves automatic gateway and system DNS targets without an address entry", async ({

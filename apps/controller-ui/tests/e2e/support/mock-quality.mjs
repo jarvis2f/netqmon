@@ -597,6 +597,7 @@ function validQualityQuery(params, now, resource) {
   }
   if (
     params.has("group_by") &&
+    !(resource === "interfaces" && params.get("group_by") === "source") &&
     params.get("group_by") !==
       {
         clients: "id",
@@ -825,13 +826,21 @@ export function handleQualityInternal({
       (item) => !requested || item.path === requested,
     );
     const byPath = params.get("group_by") === "path";
+    const detail = params.get("group_by") === "source";
     const sources = items.flatMap((item) => [
-      { ...item, id: "3-7--0-0" },
       {
         ...item,
-        id: "3-7-fq_codel-1-2",
+        id: detail ? "link" : "3-7--0-0",
+        backlog_bytes: null,
+        qlen: null,
+      },
+      {
+        ...item,
+        id: detail ? "fq_codel-65536-4294967295" : "3-7-fq_codel-1-2",
+        ...(detail && { kind: "fq_codel", handle: 65536, parent: 4294967295 }),
         rx_bps: null,
         tx_bps: null,
+        drops: null,
         results: { qdisc_drops: 2 },
       },
     ]);

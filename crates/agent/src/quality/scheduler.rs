@@ -102,10 +102,8 @@ impl Scheduler<'_> {
                 .as_ref()
                 .map_or_else(|| t.path.clone(), |v| v.1.clone());
             let mut resolved = t.clone();
-            if t.host == "upstream-gateway.invalid"
-                && let Some((_, _, Some(ip), _)) = default
-            {
-                resolved.host = ip.to_string();
+            let gateway = default.and_then(|v| v.2);
+            if t.host == "upstream-gateway.invalid" && gateway.is_some() {
                 resolved.path.clone_from(&path);
             }
             let latency = if let Some(_slot) = self
@@ -114,7 +112,7 @@ impl Scheduler<'_> {
                 .ok()
                 .filter(|_| self.budget.borrow_mut().take())
             {
-                probe::run(self.local, &resolved, &mut w).await
+                probe::run(self.local, &resolved, gateway, &mut w).await
             } else {
                 w.outcome = "skipped_budget".into();
                 None
@@ -272,7 +270,9 @@ pub(super) async fn run(
         let applied = rx.borrow_and_update().clone();
         let s = &applied.settings;
         let changed = previous.replace(s.clone()).is_some_and(|old| old != *s);
-        if changed || !s.enabled {
+        // Probe settings do not break continuity of the kernel link counters.
+        // The sampler detects route, device and counter resets independently.
+        if !s.enabled {
             sampler.invalidate();
             scheduler.paths.borrow_mut().clear();
             scheduler.route_generation.set(sampler.route_generation());
@@ -338,6 +338,49 @@ mod tests {
             assert!(budget.take());
         }
         assert!(!budget.take());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Linux netlink access and a stable loopback interface"]
+    async fn interface_baseline_survives_probe_settings_change() {
+        let local = NetworkQualityLocalConfig {
+            allowed_wans: Some(vec!["lo".into()]),
+            interface_interval_seconds: Some(30),
+            ..Default::default()
+        };
+        let mut applied = super::Applied::default();
+        applied.settings.enabled = true;
+        let (tx, rx) = tokio::sync::watch::channel(applied.clone());
+        let queue = Queue::new(64 * 1024);
+        let check = async {
+            loop {
+                let mut generations = Vec::new();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let links = queue.pending().into_iter().filter_map(|o| match o.detail {
+                    Some(Detail::Interface(w)) if o.path == "lo" => Some(w),
+                    _ => None,
+                });
+                for w in links {
+                    assert_ne!(w.kind, "noqueue");
+                    if w.kind.is_empty() {
+                        generations.push((w.generation, w.rx_bps));
+                    }
+                }
+                if generations.len() == 1 && !applied.settings.active_enabled {
+                    applied.settings.active_enabled = true;
+                    tx.send(applied.clone()).unwrap();
+                }
+                if generations.len() >= 2 {
+                    assert_eq!(generations[0].0, generations[1].0);
+                    assert!(generations[1].1.is_some());
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            () = super::run(&local, rx, &queue) => panic!("scheduler stopped early"),
+            result = tokio::time::timeout(Duration::from_secs(3), check) => result.unwrap(),
+        }
     }
 
     #[tokio::test]
