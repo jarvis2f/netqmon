@@ -174,16 +174,21 @@ export function Observations({
           return (
             <button
               type="button"
-              className="flex min-w-0 cursor-pointer items-center gap-2.5 text-accent hover:underline"
+              className="group/iface flex min-w-0 cursor-pointer items-center gap-2.5 text-left text-accent"
               onClick={() => onSelect?.(row.id)}
             >
-              <span className="grid size-7 shrink-0 place-items-center rounded-md bg-accent-soft text-accent">
-                <Network className="size-4" />
+              <span
+                aria-hidden="true"
+                className="grid size-7 shrink-0 place-items-center rounded-md border border-accent/20 bg-accent-soft text-accent transition-colors group-hover/iface:border-accent/35"
+              >
+                <Network className="size-3.5" aria-hidden="true" />
               </span>
-              <span className="truncate font-medium">{ifaceName}</span>
+              <span className="truncate font-mono font-medium group-hover/iface:underline">
+                {ifaceName}
+              </span>
               <ChevronRight
-                className="size-3.5 text-foreground-muted"
-                aria-hidden
+                className="size-3.5 shrink-0 text-foreground-muted transition-transform group-hover/iface:translate-x-0.5"
+                aria-hidden="true"
               />
             </button>
           );
@@ -366,11 +371,11 @@ export function Observations({
         cell: (row) => {
           const val = row.method?.toUpperCase();
           return val ? (
-            <span className="inline-flex items-center rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] font-medium text-foreground-secondary">
+            <span className="inline-flex items-center rounded border border-border bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground-secondary">
               {val}
             </span>
           ) : (
-            "—"
+            <span className="text-foreground-muted">—</span>
           );
         },
       },
@@ -380,9 +385,11 @@ export function Observations({
         cell: (row) => {
           const val = row.family?.toUpperCase();
           return val ? (
-            <span className="text-[11px] text-foreground-secondary">{val}</span>
+            <span className="font-mono text-[11px] text-foreground-secondary">
+              {val}
+            </span>
           ) : (
-            "—"
+            <span className="text-foreground-muted">—</span>
           );
         },
       },
@@ -392,7 +399,7 @@ export function Observations({
         cell: (row) => {
           const path = row.path;
           return path ? (
-            <span className="inline-flex items-center rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] text-foreground-secondary">
+            <span className="inline-flex items-center rounded border border-border bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] text-foreground-secondary">
               {path}
             </span>
           ) : (
@@ -416,25 +423,31 @@ export function Observations({
             return <span className="text-foreground-muted">—</span>;
           if (key === "drops")
             return (
-              <span className={metricTone(key, value)}>
+              <span
+                className={cn("font-mono tabular-nums", metricTone(key, value))}
+              >
                 {reading(key, value)}
               </span>
             );
           return (
             <div className="ml-auto flex items-center justify-end gap-3">
               <span
-                aria-hidden
-                className="hidden h-1 w-20 overflow-hidden rounded-full bg-surface-subtle sm:block"
+                aria-hidden="true"
+                className="hidden h-1.5 w-20 overflow-hidden rounded-full bg-surface-subtle sm:block"
               >
                 <span
                   className={cn(
                     "block h-full rounded-full",
-                    key === "rx_bps" ? "bg-accent" : "bg-teal-500",
+                    key === "rx_bps"
+                      ? "bg-[var(--chart-download)]"
+                      : "bg-[var(--chart-upload)]",
                   )}
                   style={{ width: `${(100 * value) / peakRate}%` }}
                 />
               </span>
-              <span className="min-w-20">{formatBitrate(value)}</span>
+              <span className="min-w-20 font-mono tabular-nums">
+                {formatBitrate(value)}
+              </span>
             </div>
           );
         },
@@ -462,7 +475,13 @@ export function Observations({
         sortable: true,
         cell: (row) => (
           <span
-            className={metricTone(key, row[key])}
+            className={cn(
+              "font-mono tabular-nums",
+              metricTone(key, row[key]),
+              key === "timeouts" &&
+                (row[key] ?? 0) > 0 &&
+                "font-medium text-warning",
+            )}
             title={
               row[key] == null && row.source_status === "mixed"
                 ? t("mixedTrend")
@@ -478,12 +497,19 @@ export function Observations({
 
   return (
     <section className="min-w-0 space-y-2.5">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <KindIcon className="size-4 text-foreground-muted" />
-          <h2 className="text-sm font-semibold text-foreground">{t(kind)}</h2>
+          <span
+            className="flex size-6 shrink-0 items-center justify-center rounded-md border border-border bg-surface-subtle text-foreground-muted"
+            aria-hidden="true"
+          >
+            <KindIcon className="size-3.5" />
+          </span>
+          <h2 className="text-sm font-semibold tracking-tight text-foreground">
+            {t(kind)}
+          </h2>
           {rows.length > 0 && (
-            <span className="rounded-full border border-border bg-surface-subtle px-2 py-0.5 text-[11px] font-medium tabular-nums text-foreground-muted">
+            <span className="rounded-full border border-border bg-surface-subtle px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums text-foreground-muted">
               {t("rowsCount", { count: rows.length })}
             </span>
           )}
@@ -762,19 +788,26 @@ export function Events({
       ? t(`eventStates.${state}`)
       : state;
   return (
-    <Card className="gap-3 p-4">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <AlertTriangle className="size-4 text-foreground-muted" />
-          <h2 className="text-sm font-semibold">{t("events")}</h2>
-          {events.length > 0 && (
-            <span className="rounded-full border border-border bg-surface-subtle px-2 py-0.5 text-[11px] font-medium tabular-nums text-foreground-muted">
-              {t("rowsCount", { count: events.length })}
-            </span>
-          )}
+    <Card className="gap-4 p-4">
+      <div className="space-y-1 border-b border-border pb-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertTriangle
+              className="size-4 shrink-0 text-foreground-muted"
+              aria-hidden="true"
+            />
+            <h2 className="text-xs font-semibold tracking-tight text-foreground">
+              {t("events")}
+            </h2>
+            {events.length > 0 && (
+              <span className="rounded-full border border-border bg-surface-subtle px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums text-foreground-muted">
+                {t("rowsCount", { count: events.length })}
+              </span>
+            )}
+          </div>
         </div>
+        <p className="text-xs text-foreground-muted">{t("source")}</p>
       </div>
-      <p className="text-xs text-foreground-muted">{t("source")}</p>
       {!events.length ? (
         <EmptyState
           icon={AlertTriangle}
@@ -782,56 +815,70 @@ export function Events({
           className="min-h-36 py-8"
         />
       ) : (
-        <ol className="ml-1.5 border-l border-border">
-          {events.map((event) => (
-            <li key={event.id} className="relative pl-4">
-              <span className="absolute top-4 -left-1.5 size-2.5 rounded-full border-2 border-surface bg-accent" />
-              <button
-                type="button"
-                className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-md p-2.5 text-left text-xs transition-colors hover:bg-surface-hover"
-                onClick={() => {
-                  setDetail(null);
-                  setError(null);
-                  select(event.id);
-                }}
-              >
-                <span className="min-w-0 space-y-0.5">
-                  <span className="flex flex-wrap items-center gap-2">
-                    <span className="font-semibold text-foreground">
-                      {event.kind}
-                    </span>
-                    <span
-                      className={cn(
-                        "inline-flex h-[22px] items-center gap-1.5 rounded-[5px] border px-2 text-[11px] font-medium tracking-tight shrink-0 whitespace-nowrap",
-                        eventBadgeTone(event.state).badge,
-                      )}
-                    >
+        <ol className="ml-2 space-y-1.5 border-l border-border">
+          {events.map((event) => {
+            const tone = eventBadgeTone(event.state);
+            return (
+              <li key={event.id} className="relative pl-4">
+                <span
+                  className={cn(
+                    "absolute top-4 -left-[5px] size-2.5 rounded-full ring-4 ring-surface",
+                    tone.dot,
+                  )}
+                  aria-hidden="true"
+                />
+                <button
+                  type="button"
+                  className="group/event flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg border border-transparent px-3 py-2.5 text-left text-xs transition-colors hover:border-border hover:bg-surface-hover/70"
+                  onClick={() => {
+                    setDetail(null);
+                    setError(null);
+                    select(event.id);
+                  }}
+                >
+                  <span className="min-w-0 space-y-1">
+                    <span className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-foreground">
+                        {event.kind}
+                      </span>
                       <span
                         className={cn(
-                          "size-1.5 rounded-full shrink-0",
-                          eventBadgeTone(event.state).dot,
+                          "inline-flex h-[22px] items-center gap-1.5 rounded-[5px] border px-2 text-[11px] font-medium tracking-tight shrink-0 whitespace-nowrap",
+                          tone.badge,
                         )}
-                        aria-hidden="true"
-                      />
-                      <span>{eventStateLabel(event.state)}</span>
+                      >
+                        <span
+                          className={cn(
+                            "size-1.5 rounded-full shrink-0",
+                            tone.dot,
+                          )}
+                          aria-hidden="true"
+                        />
+                        <span>{eventStateLabel(event.state)}</span>
+                      </span>
+                    </span>
+                    <span className="block font-mono text-[11px] tabular-nums text-foreground-muted">
+                      {formatTimestamp(event.started_at_ms, "date")} –{" "}
+                      {event.state === "uncertain"
+                        ? t("uncertain")
+                        : event.ended_at_ms == null
+                          ? t("ongoing")
+                          : formatTimestamp(event.ended_at_ms, "date")}
                     </span>
                   </span>
-                  <span className="block text-foreground-muted">
-                    {formatTimestamp(event.started_at_ms, "date")} –{" "}
-                    {event.state === "uncertain"
-                      ? t("uncertain")
-                      : event.ended_at_ms == null
-                        ? t("ongoing")
-                        : formatTimestamp(event.ended_at_ms, "date")}
+                  <span className="flex shrink-0 items-center gap-2 text-foreground-secondary tabular-nums">
+                    <span className="rounded-md border border-border/80 bg-surface-subtle px-2 py-0.5 font-mono text-[11px] font-medium">
+                      {t("confidence")} {event.confidence ?? "—"}
+                    </span>
+                    <ChevronRight
+                      className="size-4 text-foreground-muted transition-transform group-hover/event:translate-x-0.5"
+                      aria-hidden="true"
+                    />
                   </span>
-                </span>
-                <span className="flex shrink-0 items-center gap-2 text-foreground-secondary tabular-nums">
-                  {t("confidence")} {event.confidence ?? "—"}
-                  <ChevronRight className="size-4 text-foreground-muted" />
-                </span>
-              </button>
-            </li>
-          ))}
+                </button>
+              </li>
+            );
+          })}
         </ol>
       )}
       {selected && (
@@ -841,34 +888,50 @@ export function Events({
           title={selected.kind}
           subtitle={eventStateLabel(selected.state)}
         >
-          <PropertyRow label={t("confidence")} value={selected.confidence} />
-          <PropertyRow
-            label={t("started")}
-            value={formatTimestamp(selected.started_at_ms, "tooltip")}
-          />
-          <PropertyRow
-            label={t("ended")}
-            value={
-              selected.state === "uncertain"
-                ? t("uncertain")
-                : selected.ended_at_ms == null
-                  ? t("ongoing")
-                  : formatTimestamp(selected.ended_at_ms, "tooltip")
-            }
-          />
-          {error && <p role="alert">{t(error)}</p>}
+          <div>
+            <PropertyRow
+              label={t("confidence")}
+              value={selected.confidence}
+              mono
+            />
+            <PropertyRow
+              label={t("started")}
+              value={formatTimestamp(selected.started_at_ms, "tooltip")}
+              mono
+            />
+            <PropertyRow
+              label={t("ended")}
+              value={
+                selected.state === "uncertain"
+                  ? t("uncertain")
+                  : selected.ended_at_ms == null
+                    ? t("ongoing")
+                    : formatTimestamp(selected.ended_at_ms, "tooltip")
+              }
+              mono
+            />
+          </div>
+          {error && (
+            <div className="rounded-md border border-danger/30 bg-danger-soft/40 p-3 text-xs text-danger">
+              <p role="alert">{t(error)}</p>
+            </div>
+          )}
           {!error &&
             detail &&
             (["evidence", "contributors"] as const).map((key) => (
-              <section key={key}>
-                <h3 className="mb-2 font-semibold">{t(key)}</h3>
+              <section key={key} className="space-y-2">
+                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-foreground-muted">
+                  {t(key)}
+                </h3>
                 {key === "contributors" &&
                   selected.contributor_scope === "gateway_wide" && (
-                    <p className="mb-2 text-xs text-foreground-muted">
+                    <p className="text-xs leading-relaxed text-foreground-muted">
                       {t("gatewayScope")}
                     </p>
                   )}
-                <Evidence value={selected[key]} />
+                <div className="rounded-lg border border-border bg-surface-subtle/40 p-3">
+                  <Evidence value={selected[key]} />
+                </div>
               </section>
             ))}
         </SidePanel>

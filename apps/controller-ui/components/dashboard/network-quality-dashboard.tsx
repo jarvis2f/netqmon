@@ -4,15 +4,18 @@ import { useTranslations } from "use-intl";
 import {
   AlertTriangle,
   Boxes,
+  CheckCircle2,
   CircleHelp,
   Clock,
+  Crosshair,
   Gauge,
-  CheckCircle2,
   Globe2,
   HardDrive,
+  Info,
   LayoutDashboard,
   LockKeyhole,
   MonitorSmartphone,
+  Route,
   Router,
   Settings2,
 } from "lucide-react";
@@ -290,15 +293,15 @@ function GatewaySummary({
       ? t(`statusLabels.${status.status}`)
       : status.status;
   return (
-    <Card size="sm" className="gap-3 px-4 py-3">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+    <Card size="sm" className="gap-0 overflow-hidden p-0">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
         <div className="flex min-w-0 flex-1 basis-56 items-center gap-3">
-          <div className="hidden size-9 shrink-0 items-center justify-center rounded-md border border-border bg-surface-subtle text-foreground-secondary sm:flex">
-            <Router className="size-4" />
+          <div className="hidden size-9 shrink-0 items-center justify-center rounded-lg border border-border bg-surface-subtle text-foreground-secondary sm:flex">
+            <Router className="size-4" aria-hidden="true" />
           </div>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <strong className="break-words text-sm font-semibold text-foreground">
+              <strong className="break-words text-sm font-semibold tracking-tight text-foreground">
                 {displayName}
               </strong>
               <StatusBadge
@@ -306,19 +309,38 @@ function GatewaySummary({
                 label={statusLabel}
               />
             </div>
-            <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-foreground-muted">
-              <span className="inline-flex items-center gap-1">
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-xs text-foreground-muted">
+              <span className="inline-flex items-center gap-1.5 tabular-nums">
                 <Clock className="size-3 shrink-0" aria-hidden="true" />
                 {t("lastSeen")}{" "}
-                {formatTimestamp(status.last_seen_ms, "relative")}
+                <span className="font-medium text-foreground-secondary">
+                  {formatTimestamp(status.last_seen_ms, "relative")}
+                </span>
               </span>
-              <span className="inline-flex items-center gap-1">
+              <span
+                className="hidden h-3 w-px bg-border sm:inline-block"
+                aria-hidden="true"
+              />
+              <span className="inline-flex items-center gap-1.5 tabular-nums">
                 <HardDrive className="size-3 shrink-0" aria-hidden="true" />
                 {t("storage")}{" "}
-                {formatBytes(status.physical_bytes ?? status.storage_bytes)}
+                <span className="font-mono font-medium text-foreground-secondary">
+                  {formatBytes(status.physical_bytes ?? status.storage_bytes)}
+                </span>
               </span>
-              <span className="inline-flex items-center gap-1">
-                <CheckCircle2 className="size-3 shrink-0" aria-hidden="true" />
+              <span
+                className="hidden h-3 w-px bg-border sm:inline-block"
+                aria-hidden="true"
+              />
+              <span className="inline-flex items-center gap-1.5">
+                <CheckCircle2
+                  className={
+                    config.ack_status === "applied"
+                      ? "size-3 shrink-0 text-success"
+                      : "size-3 shrink-0 text-warning"
+                  }
+                  aria-hidden="true"
+                />
                 {t("gatewayAck", { ack: config.ack_status })}
               </span>
             </div>
@@ -326,20 +348,21 @@ function GatewaySummary({
         </div>
         <div className="flex w-full items-center gap-2 sm:w-auto">
           <Button
+            size="sm"
             className="flex-1 sm:flex-none"
             variant="outline"
             onClick={onSettings}
           >
-            <Settings2 className="size-4" />
+            <Settings2 className="size-3.5" aria-hidden="true" />
             {t("settings")}
           </Button>
         </div>
       </div>
       <div
         data-quality-diagnostics=""
-        className="border-t border-border pt-2.5 text-xs text-foreground-muted"
+        className="border-t border-border bg-surface-subtle/40 px-4 py-3 text-xs"
       >
-        <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+        <dl className="grid grid-cols-2 gap-x-5 gap-y-3 sm:grid-cols-3 lg:grid-cols-5">
           {(
             [
               [
@@ -361,12 +384,14 @@ function GatewaySummary({
                 : []),
             ] as const
           ).map(([label, value]) => (
-            <div key={label}>
-              <div className="flex items-center gap-0.5">
-                <dt>{t(label)}</dt>
+            <div key={label} className="min-w-0">
+              <div className="flex items-center gap-1">
+                <dt className="truncate text-[10px] font-semibold uppercase tracking-wider text-foreground-muted">
+                  {t(label)}
+                </dt>
                 <DiagnosticHelp field={label} />
               </div>
-              <dd className="mt-1 font-medium tabular-nums text-foreground">
+              <dd className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-foreground">
                 {value}
               </dd>
             </div>
@@ -413,12 +438,12 @@ function Results({
     <>
       {problem}
       {status.reason_codes.length > 0 && (
-        <div className="flex items-start gap-2 rounded-md border border-warning/25 bg-warning-soft p-3 text-xs text-warning">
+        <div className="flex items-start gap-2.5 rounded-lg border border-warning/30 bg-warning-soft/80 px-3.5 py-2.5 text-xs text-warning">
           <AlertTriangle
             className="mt-0.5 size-3.5 shrink-0"
             aria-hidden="true"
           />
-          <p className="break-words">
+          <p className="break-words leading-relaxed">
             {t("reasons")} · {status.reason_codes.join(" · ")}
           </p>
         </div>
@@ -427,19 +452,28 @@ function Results({
         (tab === "clients" ||
           tab === "applications" ||
           tab === "congestion") && (
-          <p className="text-xs leading-relaxed text-foreground-secondary">
-            {t(`intro.${tab}`)}
-          </p>
+          <div className="flex items-start gap-2 rounded-lg border border-border bg-surface-subtle/60 px-3.5 py-2.5 text-xs leading-relaxed text-foreground-secondary">
+            <Info
+              className="mt-0.5 size-3.5 shrink-0 text-foreground-muted"
+              aria-hidden="true"
+            />
+            <p>{t(`intro.${tab}`)}</p>
+          </div>
         )}
       {data.selectedSource && (
-        <div className="flex flex-wrap items-center gap-2 text-xs text-foreground-muted">
-          <span>{t("observedPath")}</span>
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface px-3.5 py-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-foreground-muted">
+            <Route className="size-3.5 shrink-0" aria-hidden="true" />
+            <span className="font-medium text-foreground-secondary">
+              {t("observedPath")}
+            </span>
+          </div>
           <Select
             value={observationKey(data.selectedSource)}
             onValueChange={state.chooseSource}
           >
             <SelectTrigger
-              className="h-8 max-w-full text-xs"
+              className="h-7 max-w-full text-xs"
               aria-label={t("observedPath")}
             >
               <SelectValue />
@@ -472,43 +506,60 @@ function Results({
         </div>
       )}
       {data.focus && (
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-foreground-muted">
-          <span>{t("chartTarget")}</span>
-          <strong className="font-medium text-foreground">
-            {targets?.get(data.focus.id)?.label ||
-              data.focus.label ||
-              data.focus.id}
-          </strong>
-          <span>
-            {[
-              data.focus.method.toUpperCase(),
-              data.focus.family.toUpperCase(),
-              data.focus.path || t("defaultRoute"),
-            ].join(" · ")}
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface px-3.5 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 text-foreground-muted">
+              <Crosshair className="size-3.5 shrink-0" aria-hidden="true" />
+              <span>{t("chartTarget")}</span>
+            </span>
+            <strong className="font-semibold text-foreground">
+              {targets?.get(data.focus.id)?.label ||
+                data.focus.label ||
+                data.focus.id}
+            </strong>
+            <span className="inline-flex items-center rounded border border-border bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground-secondary">
+              {[
+                data.focus.method.toUpperCase(),
+                data.focus.family.toUpperCase(),
+                data.focus.path || t("defaultRoute"),
+              ].join(" · ")}
+            </span>
+          </div>
+          <span className="text-[11px] text-foreground-muted">
+            {t("latestSource")}
           </span>
-          <span>{t("latestSource")}</span>
         </div>
       )}
       {data.focus?.results?.local_error && !data.focus.attempts ? (
-        <p
-          role="status"
-          className="rounded-md bg-warning-soft p-3 text-xs leading-relaxed text-warning"
-        >
-          {t(
-            preset === "gatewayPreset"
-              ? "gatewayProbeError"
-              : preset === "dnsPreset"
-                ? "dnsProbeError"
-                : "localProbeError",
-          )}
-        </p>
+        <div className="flex items-start gap-2.5 rounded-lg border border-warning/30 bg-warning-soft/80 px-3.5 py-2.5 text-xs leading-relaxed text-warning">
+          <AlertTriangle
+            className="mt-0.5 size-3.5 shrink-0"
+            aria-hidden="true"
+          />
+          <p role="status">
+            {t(
+              preset === "gatewayPreset"
+                ? "gatewayProbeError"
+                : preset === "dnsPreset"
+                  ? "dnsProbeError"
+                  : "localProbeError",
+            )}
+          </p>
+        </div>
       ) : null}
       {(locked || disabled) && (
-        <Card className="flex-row items-center gap-3 p-4 text-sm">
-          <LockKeyhole className="size-4 shrink-0 text-foreground-muted" />
-          <span>{t(locked ? "locked" : "disabled")}</span>
+        <Card className="flex flex-col items-center justify-center gap-3 rounded-lg border-dashed bg-surface p-8 text-center">
+          <div className="flex size-10 items-center justify-center rounded-full border border-border bg-surface-subtle text-foreground-muted">
+            <LockKeyhole className="size-4.5" aria-hidden="true" />
+          </div>
+          <p className="max-w-md text-xs leading-relaxed text-foreground-secondary">
+            {t(locked ? "locked" : "disabled")}
+          </p>
           {detail && (
-            <Link href="/network-quality" className="text-accent">
+            <Link
+              href="/network-quality"
+              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-surface-subtle px-3 text-xs font-medium text-accent transition-colors hover:bg-surface-hover"
+            >
               {t("title")}
             </Link>
           )}
@@ -540,7 +591,10 @@ function Results({
       )}
       {tab === "overview" && <InterfaceHealth data={data} />}
       {tab === "clients" && !status.pro && !detail && (
-        <p className="text-xs text-foreground-muted">{t("basic")}</p>
+        <div className="flex items-center gap-2 rounded-lg border border-border/80 bg-surface-subtle/50 px-3.5 py-2 text-xs text-foreground-muted">
+          <LockKeyhole className="size-3.5 shrink-0" aria-hidden="true" />
+          <p>{t("basic")}</p>
+        </div>
       )}
       {!locked && !disabled && (
         <>
@@ -598,12 +652,18 @@ export function QualityDetail({
   const state = useQuality(scope);
   const t = useTranslations("quality");
   return (
-    <>
+    <div className="space-y-4">
       {clientId && (
-        <p className="text-xs text-foreground-muted">{t("clientScope")}</p>
+        <div className="flex items-start gap-2 rounded-lg border border-border bg-surface-subtle/60 px-3.5 py-2 text-xs text-foreground-secondary">
+          <Info
+            className="mt-0.5 size-3.5 shrink-0 text-foreground-muted"
+            aria-hidden="true"
+          />
+          <p>{t("clientScope")}</p>
+        </div>
       )}
       <Results scope={scope} state={state} />
-    </>
+    </div>
   );
 }
 
@@ -882,8 +942,13 @@ export function NetworkQualityDashboard() {
         applications={applications}
       />
       {(page > 1 || data?.hasMore) && (
-        <div className="flex items-center justify-end gap-3 text-xs text-foreground-muted">
-          <span aria-live="polite">{page}</span>
+        <div className="flex items-center justify-end gap-3 rounded-lg border border-border bg-surface px-4 py-2 text-xs text-foreground-muted">
+          <span
+            aria-live="polite"
+            className="font-mono font-medium tabular-nums text-foreground-secondary"
+          >
+            {page}
+          </span>
           <PaginationButtons
             hasPrevious={page > 1}
             hasNext={!!data?.hasMore && page < 10000}
