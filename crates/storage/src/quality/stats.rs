@@ -176,6 +176,11 @@ impl Stats {
                 s.results.insert(format!("rcode_{}", d.rcode), m.successes);
             }
             Some(Detail::Coverage(c)) => {
+                for (name, count) in c.drop_counts() {
+                    if count != 0 {
+                        s.results.insert(name.into(), count);
+                    }
+                }
                 for reason in &c.reasons {
                     if matches!(
                         reason.as_str(),

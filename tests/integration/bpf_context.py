@@ -396,6 +396,40 @@ def check_missing_quality_stage(pins, work, quality_enabled):
             assert result["retval"] == 0, (quality_enabled, name, program, result)
             assert output.read_bytes() == raw, (name, program, "packet bytes changed")
             baseline[(name, program)] = result["retval"]
+    if quality_enabled:
+        # The stats prefix is read by the Rust reader as seven native u64s.
+        info = json.loads(bpf("-j", "map", "show", "pinned", maps / "quality_stats"))
+        assert info["bytes_value"] == 72, info
+        # Freeze the unknown-RST limiter. This reset must be excluded before
+        # consuming the general event budget, without creating a loss gap.
+        stats = maps / "quality_stats"
+        key = bytes(4)
+        update(stats, key, struct.pack("=9Q", *([0] * 8), (1 << 64) - 1))
+        rst = work / "quality-unknown-rst"
+        rst.write_bytes(ipv4_packet(6, struct.pack("!HHIIBBHHH", 53003, 443, 0, 0,
+                                                   0x50, 4, 65535, 0, 0)))
+        result = json.loads(bpf("-j", "prog", "run", "pinned", pins / "progs" / "netqmon_ingress",
+                                "data_in", rst, "ctx_in", context))
+        assert result["retval"] == 0, result
+        value = json.loads(bpf("-j", "map", "lookup", "pinned", stats,
+                               "key", "hex", *key.hex(" ").split()))["value"]
+        if isinstance(value, dict):
+            assert value["excluded"] == 1 and value["next_ns"] == 0, value
+        else:
+            counters = struct.unpack("=9Q", bytes(int(byte, 16) for byte in value))
+            assert counters[2:8] == (1, 0, 0, 0, 0, 0), counters
+        # Fast Open needs both the accepted-data and SYN-only challenge keys.
+        packet = work / "quality-tfo"
+        tcp = struct.pack("!HHIIBBHHH", 53002, 443, 3000, 0, 0x50, 2, 65535, 0, 0)
+        packet.write_bytes(ipv4_packet(6, tcp + bytes(12)))
+        result = json.loads(bpf("-j", "prog", "run", "pinned", pins / "progs" / "netqmon_ingress",
+                                "data_in", packet, "ctx_in", context))
+        assert result["retval"] == 0, result
+        for ack in (3001, 3013):
+            challenge = (struct.pack("=I", ack) + ipaddress.IPv4Address("198.51.100.53").packed
+                         + bytes(12) + struct.pack("!HBB", 443, 4, 0))
+            bpf("map", "lookup", "pinned", maps / "quality_syn",
+                "key", "hex", *challenge.hex(" ").split())
     for key in keys:
         bpf("map", "delete", "pinned", stages, "key", "hex",
             *struct.pack("=I", key).hex(" ").split())

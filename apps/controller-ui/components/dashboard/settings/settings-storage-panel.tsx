@@ -246,6 +246,27 @@ export function SettingsStoragePanel({
   };
 
   const storageUsage = diagnostics?.storage_usage ?? null;
+  const clickhouse = storageUsage?.clickhouse_bytes;
+  const breakdown: [string, number | null | undefined][] = [];
+  if (storageUsage) {
+    if ("policy_bytes" in storageUsage) {
+      if (clickhouse == null)
+        breakdown.push([
+          t("storageUsage.controlPlane"),
+          storageUsage.control_plane_bytes,
+        ]);
+      breakdown.push(
+        [t("storageUsage.policy"), storageUsage.policy_bytes],
+        [t("storageUsage.quality"), storageUsage.quality_bytes],
+      );
+    }
+    if (clickhouse == null)
+      breakdown.push(
+        [t("storageUsage.trafficArchive"), storageUsage.traffic_archive_bytes],
+        [t("storageUsage.sessionArchive"), storageUsage.session_archive_bytes],
+        [t("storageUsage.contribArchive"), storageUsage.contrib_archive_bytes],
+      );
+  }
   const totalStorageBytes =
     storageUsage?.total_bytes ?? diagnostics?.db_size_bytes ?? 0;
 
@@ -280,7 +301,13 @@ export function SettingsStoragePanel({
             </div>
           ) : storageUsage ? (
             <>
-              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              <div
+                className={
+                  clickhouse == null
+                    ? "grid grid-cols-2 gap-2.5 sm:grid-cols-4"
+                    : "grid gap-2.5 sm:grid-cols-3"
+                }
+              >
                 <StatTile
                   label={t("storageUsage.total")}
                   value={formatBytes(storageUsage.total_bytes)}
@@ -290,44 +317,46 @@ export function SettingsStoragePanel({
                   value={formatBytes(storageUsage.sqlite_bytes)}
                   subtext={t("storageUsage.sqliteSubtext")}
                 />
-                <StatTile
-                  label={t("storageUsage.parquet")}
-                  value={formatBytes(storageUsage.parquet_bytes)}
-                  subtext={t("storageUsage.parquetSubtext")}
-                />
-                <StatTile
-                  label={t("storageUsage.journal")}
-                  value={formatBytes(storageUsage.journal_bytes)}
-                  subtext={t("storageUsage.journalSubtext")}
-                />
+                {clickhouse != null ? (
+                  <StatTile
+                    label="ClickHouse"
+                    value={formatBytes(clickhouse)}
+                  />
+                ) : (
+                  <>
+                    <StatTile
+                      label={t("storageUsage.parquet")}
+                      value={formatBytes(storageUsage.parquet_bytes)}
+                      subtext={t("storageUsage.parquetSubtext")}
+                    />
+                    <StatTile
+                      label={t("storageUsage.journal")}
+                      value={formatBytes(storageUsage.journal_bytes)}
+                      subtext={t("storageUsage.journalSubtext")}
+                    />
+                  </>
+                )}
               </div>
-
-              <div className="grid grid-cols-1 gap-2 rounded-lg border border-border/60 bg-surface-subtle/30 px-3.5 py-2.5 text-xs sm:grid-cols-3">
-                <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-start sm:gap-0.5">
-                  <span className="text-[11px] text-foreground-muted">
-                    {t("storageUsage.trafficArchive")}
-                  </span>
-                  <span className="font-mono font-medium text-foreground tabular-nums">
-                    {formatBytes(storageUsage.traffic_archive_bytes)}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-start sm:gap-0.5">
-                  <span className="text-[11px] text-foreground-muted">
-                    {t("storageUsage.sessionArchive")}
-                  </span>
-                  <span className="font-mono font-medium text-foreground tabular-nums">
-                    {formatBytes(storageUsage.session_archive_bytes)}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-start sm:gap-0.5">
-                  <span className="text-[11px] text-foreground-muted">
-                    {t("storageUsage.contribArchive")}
-                  </span>
-                  <span className="font-mono font-medium text-foreground tabular-nums">
-                    {formatBytes(storageUsage.contrib_archive_bytes)}
-                  </span>
-                </div>
-              </div>
+              <dl
+                className={cn(
+                  "grid grid-cols-1 gap-3 rounded-lg border border-border/60 bg-surface-subtle/30 px-3.5 py-2.5 text-xs",
+                  clickhouse == null ? "sm:grid-cols-3" : "sm:grid-cols-2",
+                )}
+              >
+                {breakdown.map(([label, bytes]) => (
+                  <div
+                    key={label}
+                    className="flex items-center justify-between gap-2 sm:flex-col sm:items-start sm:gap-0.5"
+                  >
+                    <dt className="text-[11px] text-foreground-muted">
+                      {label}
+                    </dt>
+                    <dd className="font-mono font-medium text-foreground tabular-nums">
+                      {bytes == null ? "—" : formatBytes(bytes)}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
             </>
           ) : diagnostics ? (
             <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
@@ -539,7 +568,13 @@ export function SettingsStoragePanel({
             </div>
           ) : (
             <>
-              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              <div
+                className={
+                  clickhouse == null
+                    ? "grid grid-cols-2 gap-2.5 sm:grid-cols-4"
+                    : "grid gap-2.5 sm:grid-cols-3"
+                }
+              >
                 <StatTile
                   label={t("iconCache.cachedRemoteIcons")}
                   value={(iconCache?.entry_count ?? 0).toLocaleString()}

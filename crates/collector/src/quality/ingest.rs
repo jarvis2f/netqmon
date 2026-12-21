@@ -93,7 +93,17 @@ fn valid(o: &QualityObservation, now: u64) -> bool {
         Some(Detail::Dns(d)) => d.rcode <= 4095 && d.scope.len() <= 32,
         Some(Detail::Interface(i)) => i.ifindex > 0 && i.kind.len() <= 64,
         Some(Detail::Coverage(c)) => {
-            c.reasons.len() <= 32 && c.reasons.iter().all(|s| protocol::valid_id(s))
+            let drops = c
+                .drop_counts()
+                .iter()
+                .map(|&(_, n)| u128::from(n))
+                .sum::<u128>();
+            c.reasons.len() <= 32
+                && c.reasons.iter().all(|s| protocol::valid_id(s))
+                && (drops == 0
+                    || o.metrics
+                        .as_ref()
+                        .is_some_and(|m| drops == u128::from(m.dropped)))
         }
         Some(Detail::Attribution(a)) => {
             !o.quality_flow_id.is_empty() && a.first_seen_ns > 0 && a.flow_key.len() == 32

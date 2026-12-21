@@ -396,6 +396,53 @@ async fn settings_rules_reload_endpoint() {
 }
 
 #[tokio::test]
+async fn settings_diagnostics_include_policy_and_quality_files_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    let policy = dir.join("custom-policy.sqlite");
+    let quality = dir.join("custom-quality.sqlite");
+    let mut state = query_state();
+    state.policy_service = std::sync::Arc::new(crate::PolicyService::open(&policy).unwrap());
+    state.quality = crate::quality::QualityService::open(&quality);
+    let router = internal_router(state);
+    let size = |path: &std::path::Path| {
+        ["", "-wal", "-shm"]
+            .iter()
+            .map(|suffix| {
+                std::fs::metadata(format!("{}{suffix}", path.display())).map_or(0, |m| m.len())
+            })
+            .sum::<u64>()
+    };
+    // Exercise both fresh scans and cached summaries.
+    for _ in 0..2 {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/settings/diagnostics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = parse_json(response).await;
+        let usage = &json["data"]["storage_usage"];
+        assert!(size(&policy) > 0 && size(&quality) > 0);
+        assert_eq!(usage["policy_bytes"], size(&policy));
+        assert_eq!(usage["quality_bytes"], size(&quality));
+        let total = usage["control_plane_bytes"].as_u64().unwrap() + size(&policy) + size(&quality);
+        assert_eq!(usage["sqlite_bytes"], total);
+        assert_eq!(
+            usage["total_bytes"],
+            total
+                + usage["parquet_bytes"].as_u64().unwrap()
+                + usage["journal_bytes"].as_u64().unwrap()
+        );
+    }
+}
+
+#[tokio::test]
 async fn settings_diagnostics_endpoint() {
     let state = query_state();
     let router = internal_router(state);

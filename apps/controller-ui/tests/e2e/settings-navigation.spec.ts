@@ -28,6 +28,15 @@ test.describe("Settings navigation & focused layout", () => {
     await expect(page.locator("#section-storage-usage")).toContainText(
       "32.0 MB",
     );
+    const usage = page.locator("#section-storage-usage");
+    await expect(usage).toContainText("47.5 MB");
+    await expect(usage).toContainText("11.5 MB");
+    await expect(
+      usage.getByText("Traffic policies (SQLite)").locator(".."),
+    ).toContainText("2.0 MB");
+    await expect(
+      usage.getByText("Network quality (SQLite)").locator(".."),
+    ).toContainText("8.0 MB");
     await expect(
       page.getByRole("heading", { name: "Data Retention" }),
     ).toBeVisible();
@@ -44,6 +53,44 @@ test.describe("Settings navigation & focused layout", () => {
 
     await page.getByRole("tab", { name: "General" }).click();
     await expect(page).toHaveURL(/\/settings$/);
+  });
+
+  test("shows local databases alongside ClickHouse on mobile", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.route("**/api/settings/diagnostics", async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      Object.assign(json.data, {
+        db_backend: "clickhouse",
+        db_size_bytes: 10485760,
+        storage_usage: {
+          clickhouse_bytes: 10485760,
+          sqlite_bytes: 2097152,
+          policy_bytes: 2097152,
+          quality_bytes: null,
+          total_bytes: 12582912,
+        },
+      });
+      await route.fulfill({ response, json });
+    });
+    await page.goto("/settings?tab=storage");
+    const usage = page.locator("#section-storage-usage");
+    await expect(usage).toContainText("ClickHouse");
+    await expect(usage).toContainText("12.0 MB");
+    await expect(usage).not.toContainText("Parquet");
+    await expect(
+      usage.getByText("Network quality (SQLite)").locator(".."),
+    ).toContainText("—");
+    await expect(
+      usage.getByText("Traffic policies (SQLite)").locator(".."),
+    ).toContainText("2.0 MB");
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+    ).toBe(true);
   });
 
   test("supports top summary shortcuts and legacy tab query aliases", async ({

@@ -1683,7 +1683,19 @@ async fn ingest_validation_rejects_invalid_protocol_fields_and_observations() {
     assert_batch_rejected(
         |batch, _| {
             batch.observations[0].detail = Some(Detail::Coverage(QualityCoverage {
+                rate_drops: u64::MAX,
+                pending_drops: 1,
+                ..Default::default()
+            }));
+        },
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_batch_rejected(
+        |batch, _| {
+            batch.observations[0].detail = Some(Detail::Coverage(QualityCoverage {
                 reasons: vec!["bad/reason".to_owned()],
+                ..Default::default()
             }));
         },
         StatusCode::BAD_REQUEST,

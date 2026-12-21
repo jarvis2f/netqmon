@@ -213,6 +213,7 @@ impl Scheduler<'_> {
                                 path: name.clone(),
                                 detail: Some(Detail::Coverage(QualityCoverage {
                                     reasons: vec!["route_change".into()],
+                                    ..Default::default()
                                 })),
                                 ..Default::default()
                             });
@@ -233,6 +234,7 @@ impl Scheduler<'_> {
                         observed_at_ms: now(),
                         detail: Some(Detail::Coverage(QualityCoverage {
                             reasons: vec!["netlink_unavailable".into()],
+                            ..Default::default()
                         })),
                         ..Default::default()
                     });

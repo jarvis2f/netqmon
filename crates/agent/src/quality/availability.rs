@@ -89,6 +89,7 @@ impl Availability {
                     }),
                     detail: Some(Detail::Coverage(QualityCoverage {
                         reasons: vec![reason.into()],
+                        ..Default::default()
                     })),
                     ..Default::default()
                 });

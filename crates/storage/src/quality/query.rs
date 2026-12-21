@@ -108,6 +108,10 @@ impl Group {
                 stats.client_latency_count,
                 0.001
             ));
+            if stats.segments > 0 {
+                value["sampled_payload_bytes"] = json!(stats.segments);
+                value["suspected_retransmitted_bytes"] = json!(stats.retransmitted);
+            }
             value["retransmission_pct"] = json!(super::stats::ratio(
                 stats.retransmitted,
                 stats.segments,
@@ -142,6 +146,44 @@ impl Group {
 }
 
 impl QualityStore {
+    // Passive source keys retain the original ifindex. Only attach a display
+    // name when this gateway used a single name in the requested buckets.
+    fn passive_names(
+        &self,
+        gateway: &str,
+        width: u64,
+        from: u64,
+        to: u64,
+        sources: &BTreeSet<Source>,
+    ) -> Result<HashMap<String, String>> {
+        let mut names = HashMap::new();
+        let paths: BTreeSet<_> = sources
+            .iter()
+            .filter(|s| {
+                matches!(s.method.as_str(), "passive_dns" | "passive_tcp")
+                    && s.path.starts_with("if-")
+            })
+            .map(|s| s.path.as_str())
+            .collect();
+        if paths.is_empty() {
+            return Ok(names);
+        }
+        let mut stmt = self.db.prepare_cached(
+            "SELECT 'if-' || substr(id,1,instr(id,'-')-1) AS iface, min(path)
+             FROM quality_bucket WHERE gateway_id=? AND dimension='interface' AND deep=0
+             AND width_ms=? AND at_ms>=? AND at_ms<? AND path<>'' AND method='netlink'
+             GROUP BY iface HAVING min(path)=max(path)",
+        )?;
+        let mut rows = stmt.query(params![gateway, width, from, to])?;
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            if paths.contains(path.as_str()) {
+                names.insert(path, row.get(1)?);
+            }
+        }
+        Ok(names)
+    }
+
     pub fn query(
         &self,
         gateway: &str,
@@ -536,9 +578,14 @@ impl QualityStore {
         } else {
             let mut value = overview.value(f, dimension == "interface");
             if value["source_status"] == "mixed" && !source_options.is_empty() {
-                value["source_options"] = Value::Array(source_options.into_iter().map(|source|
-                    json!({"id":source.id,"method":source.method,"family":source.family,"path":source.path})
-                ).collect());
+                let names = self.passive_names(gateway, width, from, to, &source_options)?;
+                value["source_options"] = Value::Array(source_options.into_iter().map(|source| {
+                    let mut option = json!({"id":source.id,"method":source.method,"family":source.family,"path":source.path});
+                    if let Some(name) = names.get(&source.path) {
+                        option["interface_name"] = json!(name);
+                    }
+                    option
+                }).collect());
             }
             Ok(value)
         }

@@ -18,6 +18,7 @@ import {
   Route,
   Router,
   Settings2,
+  Star,
 } from "lucide-react";
 import { PaginationButtons } from "@/components/data/data-table";
 import { AppLayout } from "@/components/app-shell/app-layout";
@@ -61,6 +62,8 @@ import {
   buildTargetMap,
   loadQuality,
   observationKey,
+  readTargetPreference,
+  targetPreferenceKey,
   methods,
   QualityError,
   tabs,
@@ -108,10 +111,10 @@ function qualityBadgeStatus(status: string): EntityStatus {
   }
 }
 
-function useQuality(scope: Scope) {
+function useQuality(scope: Scope, defaultUser?: string) {
   const [attempt, retry] = useState(0);
   const [preferredSource, chooseSource] = useState("");
-  const key = JSON.stringify({ scope, preferredSource });
+  const key = JSON.stringify({ scope, preferredSource, defaultUser });
   const [result, setResult] = useState<{
     key: string;
     data?: QualityData;
@@ -132,6 +135,7 @@ function useQuality(scope: Scope) {
           JSON.parse(key).scope,
           signal,
           preferredSource,
+          defaultUser,
         );
         if (!signal.aborted) setResult({ key, data });
       } catch (error) {
@@ -164,7 +168,7 @@ function useQuality(scope: Scope) {
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [key, attempt, preferredSource]);
+  }, [key, attempt, preferredSource, defaultUser]);
   return {
     ...(result?.key === key ? result : {}),
     // Gateway metadata is shared across tabs. Keep observations scoped to the current request.
@@ -479,28 +483,38 @@ function Results({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {data.sources.map((item) => (
-                <SelectItem
-                  key={observationKey(item)}
-                  value={observationKey(item)}
-                >
-                  {[
-                    item.method === "availability"
-                      ? t("wanAvailability")
-                      : item.method === "passive_dns"
-                        ? t("passive_dns")
-                        : t("passive_tcp"),
-                    item.family.toUpperCase(),
-                    item.path || t("defaultRoute"),
-                    item.id === "forwarded_dns" ||
-                    item.id === "client_to_router"
-                      ? t(item.id)
-                      : null,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </SelectItem>
-              ))}
+              {data.sources.map((item) => {
+                const dns = item.method === "passive_dns";
+                const scope =
+                  dns &&
+                  (item.id === "forwarded_dns" ||
+                    item.id === "client_to_router")
+                    ? t(item.id)
+                    : null;
+                const index =
+                  dns || item.method === "passive_tcp"
+                    ? /^if-([0-9]+)$/.exec(item.path)?.[1]
+                    : undefined;
+                const path = index
+                  ? item.interface_name || t("interfaceIndex", { index })
+                  : item.path || t("defaultRoute");
+                const method =
+                  item.method === "availability"
+                    ? t("wanAvailability")
+                    : dns
+                      ? t("passive_dns")
+                      : t("passive_tcp");
+                return (
+                  <SelectItem
+                    key={observationKey(item)}
+                    value={observationKey(item)}
+                  >
+                    {[scope, method, item.family.toUpperCase(), path]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </SelectItem>
+                );
+              })}
             </SelectContent>
           </Select>
         </div>
@@ -667,6 +681,58 @@ export function QualityDetail({
   );
 }
 
+function DefaultTargetButton({
+  storageKey,
+  target,
+  configured,
+  onChange,
+}: {
+  storageKey: string;
+  target: string;
+  configured: boolean;
+  onChange: () => void;
+}) {
+  const t = useTranslations("quality");
+  const [saved, setSaved] = useState(() => readTargetPreference(storageKey));
+  const [failed, setFailed] = useState(false);
+  const current = !!target && target === saved;
+  const clear = current || !target;
+  const label = t(clear && saved ? "clearDefaultTarget" : "setDefaultTarget");
+  return (
+    <>
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        className="h-8 text-xs"
+        disabled={clear ? !saved : !configured}
+        onClick={() => {
+          try {
+            if (clear) localStorage.removeItem(storageKey);
+            else localStorage.setItem(storageKey, target);
+            setSaved(clear ? "" : target);
+            setFailed(false);
+            onChange();
+          } catch {
+            setFailed(true);
+          }
+        }}
+      >
+        <Star
+          aria-hidden="true"
+          className={current ? "fill-current text-amber-500" : undefined}
+        />
+        {label}
+      </Button>
+      {failed && (
+        <span className="text-xs text-destructive" role="alert">
+          {t("defaultTargetError")}
+        </span>
+      )}
+    </>
+  );
+}
+
 export function NetworkQualityDashboard() {
   const username = useAuthUser();
   const t = useTranslations("quality");
@@ -680,9 +746,17 @@ export function NetworkQualityDashboard() {
   const [range, setRange] = useState<TimeRangeValue>("24h");
   const [custom, setCustom] = useState<CustomDateRange>();
   const [settings, open] = useState(false);
-  const [target, selectTarget] = useState("");
+  // Undefined requests the saved default. An empty string explicitly shows all.
+  const [manualTarget, selectTarget] = useState<string>();
+  const [previousTab, setPreviousTab] = useState(tab);
   const [method, selectMethod] = useState("");
-  const [source, selectSource] = useState("passive_tcp");
+  const [manualSource, selectSource] = useState("passive_tcp");
+  if (previousTab !== tab) {
+    setPreviousTab(tab);
+    selectTarget(undefined);
+    selectMethod("");
+    selectSource("passive_tcp");
+  }
   const [listSource, selectListSource] = useState("");
   const observationList = tab === "clients" || tab === "applications";
   const selectMethodFilter = observationList
@@ -691,41 +765,55 @@ export function NetworkQualityDashboard() {
       ? selectSource
       : selectMethod;
   const activeOverview =
-    tab === "overview" && !source.startsWith("passive_") && source !== "wan";
-  const scope: Scope = {
+    tab === "overview" &&
+    !manualSource.startsWith("passive_") &&
+    manualSource !== "wan";
+  const requestScope: Scope = {
     tab,
     range,
     ...custom,
     ...(tab === "overview"
       ? {
           measurements:
-            source === "wan"
+            manualSource === "wan"
               ? "wan"
-              : source.startsWith("passive_")
+              : manualSource.startsWith("passive_")
                 ? "passive"
                 : "active",
-          method: source === "wan" || source === "active" ? "" : source,
+          method:
+            manualSource === "wan" || manualSource === "active"
+              ? ""
+              : manualSource,
         }
       : {}),
 
     ...(activeOverview || tab === "connectivity" || tab === "congestion"
-      ? { target_id: target, measurements: "active" }
+      ? { target_id: manualTarget, measurements: "active" }
       : {}),
     ...(tab === "connectivity" ? { method } : {}),
     ...(observationList ? { method: listSource } : {}),
   };
-  const key = JSON.stringify(scope);
+  const key = JSON.stringify(requestScope);
   const history = pagination.key === key ? pagination.history : [];
   const page = history.length + 1;
-  const state = useQuality({
-    ...scope,
-    ...(tab === "events"
-      ? { cursor: history.at(-1) }
-      : page > 1
-        ? { page }
-        : {}),
-  });
+  const state = useQuality(
+    {
+      ...requestScope,
+      ...(tab === "events"
+        ? { cursor: history.at(-1) }
+        : page > 1
+          ? { page }
+          : {}),
+    },
+    manualTarget === undefined ? username : undefined,
+  );
   const { data, gateway, reload } = state;
+  const target = manualTarget ?? data?.defaultTarget ?? "";
+  const source =
+    data?.defaultTarget && tab === "overview" ? "active" : manualSource;
+  const scope: Scope = data?.defaultTarget
+    ? { ...requestScope, target_id: target, measurements: "active", method: "" }
+    : requestScope;
   const { clients, applications } = useQualityEntities(tab, range, custom);
   const targetMap = useMemo(
     () => buildTargetMap(gateway?.config),
@@ -733,6 +821,7 @@ export function NetworkQualityDashboard() {
   );
   const chooseTarget = (id: string) => {
     selectTarget(id);
+    if (tab === "overview" && source === "active") selectSource("active");
     if (
       tab === "overview" &&
       id &&
@@ -750,6 +839,7 @@ export function NetworkQualityDashboard() {
   };
   const chooseMethod = (value: string) => {
     selectMethodFilter(value);
+    if (manualTarget === undefined) selectTarget(target);
     if (
       (tab === "connectivity" ||
         (tab === "overview" && methods.some((m) => m === value))) &&
@@ -777,6 +867,8 @@ export function NetworkQualityDashboard() {
       return [row.id, label] as const;
     }),
   );
+  const preferenceKey =
+    gateway && targetPreferenceKey(username, gateway.status.gateway_id, tab);
   const targetPlaceholder = t(
     tab === "connectivity" ? "allTargets" : "autoTarget",
   );
@@ -845,28 +937,39 @@ export function NetworkQualityDashboard() {
             </Tabs>
             {showFilters &&
               (tab !== "overview" || scope.measurements === "active") && (
-                <Select
-                  className="min-w-0 max-w-full"
-                  value={target}
-                  onValueChange={chooseTarget}
-                >
-                  <SelectTrigger
-                    aria-label={t("targets")}
-                    className="h-8 w-48 max-w-full text-xs"
+                <>
+                  <Select
+                    className="min-w-0 max-w-full"
+                    value={target}
+                    onValueChange={chooseTarget}
                   >
-                    <SelectValue>
-                      {targetOptions.get(target) ?? targetPlaceholder}
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectContent className="max-w-80">
-                    <SelectItem value="">{targetPlaceholder}</SelectItem>
-                    {Array.from(targetOptions, ([id, label]) => (
-                      <SelectItem key={id} value={id}>
-                        {label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                    <SelectTrigger
+                      aria-label={t("targets")}
+                      className="h-8 w-48 max-w-full text-xs"
+                    >
+                      <SelectValue>
+                        {targetOptions.get(target) ?? targetPlaceholder}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent className="max-w-80">
+                      <SelectItem value="">{targetPlaceholder}</SelectItem>
+                      {Array.from(targetOptions, ([id, label]) => (
+                        <SelectItem key={id} value={id}>
+                          {label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  {preferenceKey && (
+                    <DefaultTargetButton
+                      key={preferenceKey}
+                      storageKey={preferenceKey}
+                      target={target}
+                      configured={targetMap.has(target)}
+                      onChange={() => chooseTarget(target)}
+                    />
+                  )}
+                </>
               )}
             {((showFilters && tab !== "congestion") || showPassiveMethods) && (
               <Select

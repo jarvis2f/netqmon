@@ -80,7 +80,10 @@ pub(crate) fn observations(
             } else {
                 Vec::new()
             };
-            observation.detail = Some(Detail::Coverage(QualityCoverage { reasons }));
+            observation.detail = Some(Detail::Coverage(QualityCoverage {
+                reasons,
+                ..row.coverage
+            }));
             result.push(observation);
             continue;
         };

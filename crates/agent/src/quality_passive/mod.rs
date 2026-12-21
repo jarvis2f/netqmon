@@ -50,6 +50,7 @@ pub struct PassiveWindow {
     pub admitted: u64,
     pub excluded: u64,
     pub dropped: u64,
+    pub coverage: netqmon_protocol::v1::QualityCoverage,
     pub retries: u64,
     pub late: u64,
     pub timeouts: u64,
@@ -156,6 +157,7 @@ impl State {
     fn record(&mut self, id: &Identity, time: u64, f: impl FnOnce(&mut PassiveWindow)) {
         if self.windows.len() >= MAX_ROWS && !self.windows.contains_key(&id.quality_flow_id) {
             self.totals.dropped += 1;
+            self.totals.coverage.window_drops += 1;
             return;
         }
         let row = self
@@ -179,6 +181,7 @@ impl State {
                 self.dns.insert(key, (id, e.time, false));
             } else {
                 self.totals.dropped += 1;
+                self.totals.coverage.dns_drops += 1;
             }
         } else if let Some((query, start, retry)) = self.dns.remove(&key) {
             let elapsed = e.time.checked_sub(start);

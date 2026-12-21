@@ -230,16 +230,26 @@ function targetId() {
     n.toString(16).padStart(2, "0"),
   ).join("");
 }
-function newTarget(host = ""): Target {
+type TargetPreset = Pick<Target, "host" | "method"> & { label?: string };
+const targetPresets: TargetPreset[] = [
+  { host: "1.1.1.1", method: "icmp" },
+  { host: "8.8.8.8", method: "icmp" },
+  { host: "www.google.com", method: "https", label: "Google HTTPS" },
+  { host: "www.google.com", method: "tcp", label: "Google TCP" },
+  { host: "upstream-gateway.invalid", method: "icmp" },
+  { host: "system-dns.invalid", method: "dns" },
+];
+
+function newTarget({ host, method, label }: TargetPreset): Target {
   return {
     id: targetId(),
-    label: host,
+    label: label ?? host,
     host,
     family: "ipv4",
-    method: host === "system-dns.invalid" ? "dns" : "icmp",
-    port: host === "system-dns.invalid" ? 53 : 0,
+    method,
+    port: ports[method],
     path: null,
-    interval_seconds: host === "system-dns.invalid" ? 30 : 5,
+    interval_seconds: method === "icmp" ? 5 : 30,
     timeout_ms: 2000,
     enabled: true,
     confirmed: false,
@@ -286,9 +296,9 @@ export function QualitySettings({
         index === i ? { ...item, confirmed: false, ...patch } : item,
       ),
     });
-  function addTarget(host = "") {
-    const target = newTarget(host);
-    const preset = automaticTargetKind(host);
+  function addTarget(input: TargetPreset = { host: "", method: "icmp" }) {
+    const target = newTarget(input);
+    const preset = automaticTargetKind(target.host);
     if (preset) target.label = t(preset);
     setDraft({ ...draft, targets: [...draft.targets, target] });
     requestAnimationFrame(() => {
@@ -511,24 +521,19 @@ export function QualitySettings({
             )}
           </div>
           <div className="flex flex-wrap gap-2">
-            {[
-              "1.1.1.1",
-              "8.8.8.8",
-              "upstream-gateway.invalid",
-              "system-dns.invalid",
-            ].map((host) => {
-              const preset = automaticTargetKind(host);
+            {targetPresets.map((input) => {
+              const preset = automaticTargetKind(input.host);
               return (
                 <Button
-                  key={host}
+                  key={`${input.method}-${input.host}`}
                   disabled={readOnly}
                   variant="outline"
                   size="sm"
-                  onClick={() => addTarget(host)}
+                  onClick={() => addTarget(input)}
                 >
                   {preset
                     ? t("addAutomaticPreset", { name: t(preset) })
-                    : t("preset", { host })}
+                    : t("preset", { host: input.label ?? input.host })}
                 </Button>
               );
             })}

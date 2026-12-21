@@ -11,6 +11,23 @@ pub const LATENCY_BOUNDS_US: [u64; 19] = [
     2000000, 4000000, 8000000, 16000000, 32000000,
 ];
 
+impl QualityCoverage {
+    #[must_use]
+    pub fn drop_counts(&self) -> [(&'static str, u64); 9] {
+        [
+            ("map_drops", self.map_drops),
+            ("rate_drops", self.rate_drops),
+            ("contention_drops", self.contention_drops),
+            ("ring_drops", self.ring_drops),
+            ("decode_drops", self.decode_drops),
+            ("pending_drops", self.pending_drops),
+            ("tcp_drops", self.tcp_drops),
+            ("dns_drops", self.dns_drops),
+            ("window_drops", self.window_drops),
+        ]
+    }
+}
+
 pub fn defaults() -> QualitySettings {
     QualitySettings {
         enabled: true,

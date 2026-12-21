@@ -110,6 +110,7 @@ fn coverage_observation(
         metrics: Some(metrics),
         detail: Some(Detail::Coverage(QualityCoverage {
             reasons: vec![reason.to_owned()],
+            ..Default::default()
         })),
         ..Default::default()
     }
@@ -196,6 +197,54 @@ fn mixed_passive_sources_can_be_selected_for_both_summary_and_series() {
     assert_eq!(overview["attempts"], 3);
     let series = store.query(GATEWAY, "series", &args, false).unwrap();
     assert_eq!(series["points"][0]["latency_ms"], 1.0);
+}
+
+#[test]
+fn passive_sources_resolve_only_unambiguous_interface_names_in_range() {
+    let dns = |scope: &str| QualityObservation {
+        observed_at_ms: BASE + MINUTE,
+        path: "if-2".into(),
+        family: "ipv4".into(),
+        metrics: Some(histogram_metrics(&[3], 1_000, 1_000)),
+        detail: Some(Detail::Dns(DnsQualityWindow {
+            scope: scope.into(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let link = |at, name: &str, index| QualityObservation {
+        observed_at_ms: at,
+        path: name.into(),
+        metrics: Some(QualityMetrics::default()),
+        detail: Some(Detail::Interface(netqmon_protocol::v1::InterfaceWindow {
+            ifindex: index,
+            generation: 1,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let (_dir, store) = store_with(
+        "passive-interface",
+        vec![
+            dns("client_to_router"),
+            dns("forwarded_dns"),
+            link(BASE, "old", 2),
+            link(BASE + MINUTE, "br-lan", 2),
+            link(BASE + MINUTE, "wan", 20),
+        ],
+        BASE + 2 * MINUTE,
+    );
+    let mut args = filters(&[("measurements", "passive"), ("method", "passive_dns")]);
+    let mixed = store.query(GATEWAY, "overview", &args, false).unwrap();
+    assert_eq!(mixed["source_options"].as_array().unwrap().len(), 2);
+    assert!(mixed["source_options"][0].get("interface_name").is_none());
+    args.insert("from_ms".into(), (BASE + MINUTE).to_string());
+    let recent = store.query(GATEWAY, "overview", &args, false).unwrap();
+    assert_eq!(recent["source_options"].as_array().unwrap().len(), 2);
+    for source in recent["source_options"].as_array().unwrap() {
+        assert_eq!(source["path"], "if-2");
+        assert_eq!(source["interface_name"], "br-lan");
+    }
 }
 
 #[test]
@@ -566,6 +615,34 @@ fn coverage_counts_status_and_results_are_reported() {
             "interface_reset": 1,
             "netlink_unavailable": 1
         })
+    );
+}
+
+#[test]
+fn coverage_rolls_up_drop_sources_without_double_counting_legacy_totals() {
+    let old = coverage_observation(
+        BASE + SECOND,
+        "wan",
+        "ipv4",
+        "event_drop",
+        coverage_metrics(0, 0, 0, 4, 0),
+    );
+    let mut new = coverage_observation(
+        BASE + 2 * SECOND,
+        "wan",
+        "ipv4",
+        "event_drop",
+        coverage_metrics(0, 0, 0, 5, 0),
+    );
+    if let Some(Detail::Coverage(c)) = new.detail.as_mut() {
+        c.ring_drops = 2;
+        c.window_drops = 3;
+    }
+    let overview = overview_for("drop-sources", vec![old, new], BASE + MINUTE);
+    assert_eq!(overview["drop_count"], 9);
+    assert_eq!(
+        overview["results"],
+        json!({"event_drop":2,"ring_drops":2,"window_drops":3})
     );
 }
 

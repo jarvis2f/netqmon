@@ -825,6 +825,9 @@ fn permission_filtering_and_pro_query_boundaries() {
     assert_eq!(pro["timeouts"], json!(1));
     assert_close(&pro["availability_pct"], 50.0);
     assert_close(&pro["retransmission_pct"], 10.0);
+    assert_eq!(pro["sampled_payload_bytes"], 100);
+    assert_eq!(pro["suspected_retransmitted_bytes"], 10);
+    assert!(basic.get("sampled_payload_bytes").is_none());
 
     assert!(matches!(
         store.query(GATEWAY, "applications", &f, false),
