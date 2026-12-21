@@ -224,12 +224,16 @@ impl Attempt<'_> {
             }
         }
     }
-    async fn execute(&mut self, w: &mut ActiveProbeWindow) -> io::Result<u64> {
+    async fn execute(
+        &mut self,
+        gateway: Option<IpAddr>,
+        w: &mut ActiveProbeWindow,
+    ) -> io::Result<u64> {
         let start = Instant::now();
         if self.target.host == "upstream-gateway.invalid" {
-            return Err(ErrorKind::AddrNotAvailable.into());
-        }
-        if self.target.host == "system-dns.invalid" {
+            self.addr
+                .set_ip(gateway.ok_or(ErrorKind::AddrNotAvailable)?);
+        } else if self.target.host == "system-dns.invalid" {
             let ipv4 = self.addr.is_ipv4();
             let ip = tokio::task::spawn_blocking(move || {
                 use std::io::Read;
@@ -268,7 +272,7 @@ impl Attempt<'_> {
             self.addr = addr;
             w.dns_us = Some(micros(start));
         }
-        if !self.local.permits(self.addr.ip(), self.target) {
+        if !self.local.permits_probe(self.addr.ip(), self.target) {
             return Err(ErrorKind::PermissionDenied.into());
         }
         w.address = self.addr.ip().to_string();
@@ -300,6 +304,7 @@ fn checksum(packet: &[u8]) -> u16 {
 pub(super) async fn run(
     local: &NetworkQualityLocalConfig,
     target: &QualityTarget,
+    gateway: Option<IpAddr>,
     w: &mut ActiveProbeWindow,
 ) -> Option<u64> {
     let unspecified = if target.family == "ipv4" {
@@ -320,7 +325,7 @@ pub(super) async fn run(
     let start = Instant::now();
     let result = tokio::time::timeout(
         Duration::from_millis(target.timeout_ms.into()),
-        a.execute(w),
+        a.execute(gateway, w),
     )
     .await;
     w.total_us = Some(micros(start));
@@ -414,7 +419,7 @@ mod tests {
         let local = NetworkQualityLocalConfig::default();
         let denied = target("10.0.0.1", "tcp", 443, 200);
         let mut w = ActiveProbeWindow::default();
-        assert!(run(&local, &denied, &mut w).await.is_none());
+        assert!(run(&local, &denied, None, &mut w).await.is_none());
         assert_eq!(w.outcome, "local_error");
         assert!(w.total_us.is_some());
         assert!(w.address.is_empty());
@@ -425,7 +430,7 @@ mod tests {
         };
         let unknown = target("1.1.1.1", "smtp", 443, 200);
         let mut w = ActiveProbeWindow::default();
-        assert!(run(&local, &unknown, &mut w).await.is_none());
+        assert!(run(&local, &unknown, None, &mut w).await.is_none());
         assert_eq!(w.outcome, "local_error");
         assert_eq!(w.address, "1.1.1.1");
         assert!(w.total_us.is_some());
@@ -439,7 +444,7 @@ mod tests {
         let local = loopback_local();
         let refused = target("127.0.0.1", "tcp", u32::from(port), 2000);
         let mut w = ActiveProbeWindow::default();
-        assert!(run(&local, &refused, &mut w).await.is_none());
+        assert!(run(&local, &refused, None, &mut w).await.is_none());
         assert_eq!(w.outcome, "refused");
         assert_eq!(w.address, "127.0.0.1");
         assert!(w.connect_us.is_none());
@@ -452,7 +457,7 @@ mod tests {
         });
         let accepted = target("127.0.0.1", "tcp", u32::from(port), 2000);
         let mut w = ActiveProbeWindow::default();
-        let latency = run(&local, &accepted, &mut w).await;
+        let latency = run(&local, &accepted, None, &mut w).await;
         assert!(latency.is_some());
         assert_eq!(w.outcome, "success");
         assert_eq!(w.address, "127.0.0.1");
@@ -483,7 +488,7 @@ mod tests {
         let local = loopback_local();
         let probe = target("127.0.0.1", "dns", u32::from(port), 2000);
         let mut w = ActiveProbeWindow::default();
-        let latency = run(&local, &probe, &mut w).await;
+        let latency = run(&local, &probe, None, &mut w).await;
         assert!(latency.is_some());
         assert_eq!(w.outcome, "success");
         assert_eq!(w.address, "127.0.0.1");

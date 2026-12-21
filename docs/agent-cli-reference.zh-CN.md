@@ -200,7 +200,7 @@ interface_interval_seconds = 5     # 5..=60，netlink 接口采样间隔
 # source_address = "192.168.1.2"   # 可选，本地探测源 IP
 # allowed_wans = ["wan1"]          # 可选，允许的出口设备名；目标 path 必须匹配
 # allowed_methods = ["icmp", "tcp", "dns", "https"]
-# allowlist = ["203.0.113.10"]     # 设置后为严格 allowlist；解析出的私有地址需要它
+# allowlist = ["203.0.113.10"]     # 设置后为严格 allowlist；预设也受限制
 # denylist = []
 # locked_fields = ["active_enabled", "upload_bps"]
 upload_bps = 0
@@ -220,7 +220,7 @@ enabled = false                    # 仅当 active_enabled 开启且 enabled && 
 confirmed = false                  # 显式确认；在 UI 中修改目标会重置为未确认
 ```
 
-TOML/UCI 目标条目可用 `methods = ["icmp", "tcp"]` 分组（以及可选的 `<method>_interval_seconds` 字段）。每个方法会生成独立目标 ID（分组时为 `<id>-<method>`）。本地目标若省略 `confirmed`，默认等于 `enabled`；需要保持禁用时请显式写入 `confirmed = false`。`upstream-gateway.invalid`（ICMP）与 `system-dns.invalid`（DNS 端口 53）是动态预设而非真实 DNS 名称；它们仍需确认，解析出的地址仍受本地 allowlist/私有地址策略约束。
+TOML/UCI 目标条目可用 `methods = ["icmp", "tcp"]` 分组（以及可选的 `<method>_interval_seconds` 字段）。每个方法会生成独立目标 ID（分组时为 `<id>-<method>`）。本地目标若省略 `confirmed`，默认等于 `enabled`；需要保持禁用时请显式写入 `confirmed = false`。`upstream-gateway.invalid`（ICMP）与 `system-dns.invalid`（DNS 端口 53）是动态预设而非真实 DNS 名称；确认后，Agent 默认放行自动获取的私网网关和私网或回环 DNS。显式允许列表和拒绝列表仍生效。在 LuCI 的“高级”页中，通过“网络质量”管理功能开关，“探测规则”设置本地限制，“质量参数”调整带宽、采样和超时。
 
 ---
 
@@ -258,7 +258,7 @@ TOML/UCI 目标条目可用 `methods = ["icmp", "tcp"]` 分组（以及可选的
 | `NETQMON_QUALITY_RETRANSMISSION_ENABLED` | 布尔；默认关闭 | Pro；需要深度明细、有效的 Pro 授权，并确认软件/硬件流卸载已关闭。 |
 | `NETQMON_QUALITY_CONGESTION_ENABLED` | 布尔；默认关闭 | Pro；需要 `active_enabled`、已启用且已确认的目标以及有效的 Pro 授权。 |
 | `NETQMON_QUALITY_REMOTE_CONFIG_ENABLED` | 布尔；默认开启 | `false` 拒绝 Controller 期望设置并报告 `local_disabled`。 |
-| `NETQMON_QUALITY_ALLOW_EXTERNAL_TARGETS` | 布尔；默认开启 | `false` 阻止公网探测目标（私有目标仍需要本地策略许可）。 |
+| `NETQMON_QUALITY_ALLOW_EXTERNAL_TARGETS` | 布尔；默认开启 | `false` 阻止公网探测目标（自定义私有目标仍需要本地策略许可）。 |
 | `NETQMON_QUALITY_DNS_TCP_FALLBACK` | 布尔；默认关闭 | 截断的 DNS 探测响应改用 TCP 重试。 |
 | `NETQMON_QUALITY_UPLOAD_BPS`, `NETQMON_QUALITY_DOWNLOAD_BPS` | u64；默认 0 | 用于计算链路利用率百分比的链路容量。 |
 | `NETQMON_QUALITY_MAX_CONCURRENT_PROBES` | 1–4；默认 4 | 并发主动探测数。 |

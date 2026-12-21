@@ -54,6 +54,7 @@ import type {
   ClientSummary,
 } from "@/lib/network-types";
 import {
+  automaticTargetKind,
   buildTargetMap,
   loadQuality,
   observationKey,
@@ -401,6 +402,8 @@ function Results({
   if (!data) return problem || <SkeletonBox className="h-56" />;
   const { status, locked, disabled, rows } = data;
   const measurements = scope.measurements ?? "passive";
+  const preset =
+    data.focus && automaticTargetKind(targets?.get(data.focus.id)?.host ?? "");
   const method =
     data.focus?.method ||
     data.selectedSource?.method ||
@@ -486,6 +489,20 @@ function Results({
           <span>{t("latestSource")}</span>
         </div>
       )}
+      {data.focus?.results?.local_error && !data.focus.attempts ? (
+        <p
+          role="status"
+          className="rounded-md bg-warning-soft p-3 text-xs leading-relaxed text-warning"
+        >
+          {t(
+            preset === "gatewayPreset"
+              ? "gatewayProbeError"
+              : preset === "dnsPreset"
+                ? "dnsProbeError"
+                : "localProbeError",
+          )}
+        </p>
+      ) : null}
       {(locked || disabled) && (
         <Card className="flex-row items-center gap-3 p-4 text-sm">
           <LockKeyhole className="size-4 shrink-0 text-foreground-muted" />

@@ -71,7 +71,7 @@ Local tightening (`remote_config_enabled=false`, `active_enabled=false`, `deep_e
 - Beta release; validation is incomplete and **no comprehensive hardware acceptance has been completed**. Supported Agent path is Linux; router eBPF/TC behavior, multi-platform capability evidence, peak throughput and real congestion-engine load remain unverified.
 - Long-duration operation, Pro renewal, telemetry ACK latency under concurrent quality load and online backup/restore failure modes remain outstanding.
 - Retransmission and congestion events require Pro; retransmission requires both flow offloads confirmed disabled. Ambiguous sequence/RTT evidence is excluded rather than guessed.
-- Active probes depend on kernel/socket permissions; denied or failed probes report `local_error` and are excluded from attempts. `.invalid` presets need an unambiguous default route or matching `/etc/resolv.conf` nameserver; private/loopback targets still need allowlist or exact-target permission.
+- Active probes depend on kernel/socket permissions; denied or failed probes report `local_error` and are excluded from attempts. `.invalid` presets need an unambiguous default route or matching `/etc/resolv.conf` nameserver; private gateways and private or loopback resolvers are allowed by default for these presets, subject to explicit address restrictions.
 - Ingest currently accepts sequence gaps above the high-water mark. Service-level ingest admission is limited to 10 batches/s.
 - Congestion contributors are gateway-wide (traffic projections do not distinguish WAN paths). Without Pro, Pro-only endpoints return `403`.
 - No HTTP backup endpoint and no migration between quality schema versions yet; storage pressure degrades quality only and does not increase traffic or policy storage headroom.
@@ -141,7 +141,7 @@ uci commit netqmon
 - Beta 版本；验证仍不完整，**尚未完成硬件全面验收**。受支持的 Agent 路径为 Linux；路由器 eBPF/TC 行为、多平台能力证据、峰值吞吐与真实拥塞引擎负载仍未验证。
 - 长时运行、Pro 续期、并发质量负载下的遥测 ACK 延迟以及在线备份/恢复失败模式仍未完成验证。
 - 重传与拥塞事件需要 Pro；重传要求两个流卸载均确认关闭。模糊的序号/RTT 证据会被排除而非猜测。
-- 主动探测依赖内核/套接字权限；被拒绝或失败的探测报告 `local_error` 且不计入尝试。`.invalid` 预设需要唯一明确默认路由或 `/etc/resolv.conf` 中匹配的 nameserver；私有/回环目标仍需 allowlist 或精确目标许可。
+- 主动探测依赖内核/套接字权限；被拒绝或失败的探测报告 `local_error` 且不计入尝试。`.invalid` 预设需要唯一明确默认路由或 `/etc/resolv.conf` 中匹配的 nameserver；这两个预设默认放行自动获取的私网网关和私网或回环 DNS，显式地址限制仍生效。
 - 当前摄入接受高水位以上的序号缺口。服务级摄入准入限流为每秒 10 批。
 - 拥塞贡献者为网关级（流量投影不区分 WAN 路径）。无 Pro 时 Pro 专属端点返回 `403`。
 - 不提供 HTTP 备份端点，目前也没有质量 schema 版本间迁移；存储压力只会降级质量功能，不会增加流量或策略存储余量。

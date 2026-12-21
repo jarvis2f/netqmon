@@ -3,15 +3,65 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 LUCI_DIR="${ROOT_DIR}/packaging/openwrt/luci-app-netqmon"
+export ADVANCED_JS="${LUCI_DIR}/root/www/luci-static/resources/view/netqmon/advanced.js"
 export GENERAL_JS="${LUCI_DIR}/root/www/luci-static/resources/view/netqmon/general.js"
 export STATUS_JS="${LUCI_DIR}/root/www/luci-static/resources/view/netqmon/status.js"
 RPCD_PLUGIN="${LUCI_DIR}/root/usr/libexec/rpcd/netqmon"
-INIT_SCRIPT="${ROOT_DIR}/packaging/openwrt/files/etc/init.d/netqmon"
+export INIT_SCRIPT="${ROOT_DIR}/packaging/openwrt/files/etc/init.d/netqmon"
 ACL_JSON="${LUCI_DIR}/root/usr/share/rpcd/acl.d/luci-app-netqmon.json"
 
 echo "=== 1. LuCI JavaScript Logic Node.js Unit Verification ==="
 node - << 'NODE_EOF'
 const fs = require('fs');
+
+const assert = require('node:assert/strict');
+const advanced = new Function('view', 'form', 'L', '_', fs.readFileSync(process.env.ADVANCED_JS, 'utf8'));
+const qualityKeys = Array.from(fs.readFileSync(process.env.INIT_SCRIPT, 'utf8')
+    .matchAll(/^ +quality_option (\w+) /gm), m => 'quality_' + m[1]);
+assert.ok(qualityKeys.length > 0);
+String.prototype.format = function(...args) {
+    return this.replace(/%d/g, () => args.shift());
+};
+for (const lang of ['en', 'zh-cn']) {
+    const tabs = new Map();
+    const fields = new Map();
+    const section = {
+        tab(id, title) {
+            assert.ok(!tabs.has(id));
+            tabs.set(id, title);
+        },
+        taboption(tab, type, key, title) {
+            assert.ok(tabs.has(tab), key);
+            assert.ok(!fields.has(key), key);
+            const option = { tab, type, title, choices: [], value(v) { this.choices.push(v); } };
+            fields.set(key, option);
+            return option;
+        }
+    };
+    const form = {
+        Map: class { section() { return section; } render() {} },
+        Value: 'value', ListValue: 'list', Flag: 'flag'
+    };
+    advanced({ extend: v => v }, form, { env: { lang } }, v => v).render();
+    assert.equal(tabs.size, 7);
+    assert.equal(tabs.get('targets'), lang === 'en' ? 'Probe rules' : '探测规则');
+    for (const key of qualityKeys) {
+        const option = fields.get(key);
+        assert.ok(option?.description, key);
+        assert.equal(/[一-龥]/.test(option.description), lang === 'zh-cn', key);
+        assert.equal(option.rmempty, true, key);
+        assert.equal(option.default, undefined, key);
+        if (option.type === 'list') assert.deepEqual(option.choices, ['', '1', '0']);
+        if (option.validate) {
+            assert.equal(option.validate('main', ''), true);
+            assert.equal(option.validate('main', option.placeholder), true);
+            for (const bad of ['[', '{}', '[null]']) assert.notEqual(option.validate('main', bad), true);
+        }
+    }
+    assert.equal(fields.get('quality_allowlist').tab, 'targets');
+    assert.equal(fields.get('quality_handshake_timeout_seconds').datatype, 'range(3,30)');
+}
+delete String.prototype.format;
 
 const generalContent = fs.readFileSync(process.env.GENERAL_JS, 'utf8');
 const statusContent = fs.readFileSync(process.env.STATUS_JS, 'utf8');

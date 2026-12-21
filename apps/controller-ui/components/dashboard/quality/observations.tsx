@@ -203,7 +203,7 @@ export function Observations({
           const endpoint = !matchesTarget
             ? null
             : preset
-              ? t("automaticTarget", { name: t(preset) })
+              ? t("automaticAddress")
               : meta
                 ? formatTargetEndpoint(meta)
                 : null;
@@ -228,6 +228,13 @@ export function Observations({
                   >
                     {displayName}
                   </button>
+                  {!!row.results?.local_error && (
+                    <span className="rounded bg-warning-soft px-1.5 py-0.5 text-xs text-warning">
+                      {t("localProbeErrors", {
+                        count: row.results.local_error,
+                      })}
+                    </span>
+                  )}
                   {meta && !meta.enabled && (
                     <span className="rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] text-foreground-muted">
                       {t("paused")}
@@ -510,6 +517,11 @@ export function Observations({
   );
 }
 
+function formatQueueId(value: number) {
+  const minor = value & 0xffff;
+  return (value >>> 16).toString(16) + ":" + (minor ? minor.toString(16) : "");
+}
+
 function InterfaceDetails({
   row,
   gateway,
@@ -542,6 +554,7 @@ function InterfaceDetails({
       to_ms: String(to),
       page: String(page),
       limit: "50",
+      group_by: "source",
       ...(path ? { path } : { interface_id: id }),
     });
     qualityRequest<{ items: Row[]; has_more: boolean }>("interfaces", query, {
@@ -558,24 +571,19 @@ function InterfaceDetails({
   }, [from, gateway, id, page, path, retry, to]);
   const current =
     result?.page === page && result.retry === retry ? result : undefined;
+  const hasQueues = current?.data?.items.some((source) => !!source.kind);
   const columns: ColumnDef<Row>[] = [
     {
       id: "kind",
       header: t("interfaceSource"),
       cell: (source) => {
-        const parts = /^\d+-(\d+)-(.*)-(\d+)-(\d+)$/.exec(source.id);
-        if (!parts) return source.id;
-        const [, generation, kind, handle, parent] = parts;
-        return (
-          <div>
-            {kind ? `${kind} · ${handle}/${parent}` : t("interfaceLink")}
-            <div className="text-foreground-muted">
-              {t("interfaceGeneration", {
-                generation,
-              })}
-            </div>
-          </div>
-        );
+        if (!source.kind) return t("interfaceLink");
+        const queue = source.handle ? formatQueueId(source.handle) : "";
+        const parent =
+          source.parent && source.parent !== 0xffffffff
+            ? t("queueParent", { id: formatQueueId(source.parent) })
+            : "";
+        return [source.kind, queue, parent].filter(Boolean).join(" · ");
       },
     },
     ...(["rx_bps", "tx_bps", "backlog_bytes", "qlen", "drops"] as const).map(
@@ -615,10 +623,16 @@ function InterfaceDetails({
         </div>
       ) : (
         <DataTable
-          columns={columns.map((column) => ({
-            ...column,
-            tooltip: t(`headers.${column.id}`),
-          }))}
+          columns={columns
+            .filter(
+              (column) =>
+                hasQueues ||
+                (column.id !== "backlog_bytes" && column.id !== "qlen"),
+            )
+            .map((column) => ({
+              ...column,
+              tooltip: t(`headers.${column.id}`),
+            }))}
           data={current?.data?.items ?? []}
           keyExtractor={(source) =>
             [source.id, source.method, source.family].join("/")

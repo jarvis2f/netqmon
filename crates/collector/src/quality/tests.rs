@@ -1887,6 +1887,12 @@ async fn quality_queries_enforce_scope_validation_and_pro_boundaries() {
         get_internal(&internal, &format!("/internal/quality/interfaces?{query}")).await;
     assert_eq!(status, StatusCode::OK);
     assert!(interfaces["data"]["items"].as_array().unwrap().is_empty());
+    let (status, _) = get_internal(
+        &internal,
+        &format!("/internal/quality/interfaces?{query}&group_by=source&path=wan"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 
     let response = internal
         .clone()

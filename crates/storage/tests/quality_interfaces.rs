@@ -414,3 +414,61 @@ fn generations_in_separate_points_keep_their_own_metrics() {
     assert_close(&second["utilization_pct"], 20.0);
     assert!(second["results"].get("qdisc_drops").is_none());
 }
+
+#[test]
+fn interface_detail_groups_before_paging_and_hides_noqueue() {
+    let (_dir, path) = temp_path("quality-source.sqlite3");
+    let mut store = QualityStore::open(&path).unwrap();
+    let mut rows = vec![];
+    for (generation, rate) in [(1, 10), (2, 20), (2, 30)] {
+        let at = BASE + (rows.len() as u64 + 1) * SECOND;
+        let mut noqueue = queue_window(3, generation, 0, u32::MAX, 0, 0, 99);
+        noqueue.kind = "noqueue".into();
+        rows.push(interface_obs(
+            at,
+            link_window(3, generation, rate, rate, 1, 0, 0, 0),
+        ));
+        rows.push(interface_obs(at, noqueue));
+        rows.push(interface_obs(
+            at,
+            queue_window(3, generation, 1, 2, rate, rate, 2),
+        ));
+        rows.push(interface_obs(
+            at,
+            queue_window(3, generation, 2, 2, rate, rate, 4),
+        ));
+    }
+    ingest(&mut store, 1, rows);
+    let page = |n: &str| {
+        store
+            .query(
+                GATEWAY,
+                "interfaces",
+                &filters(&[
+                    ("from_ms", &BASE.to_string()),
+                    ("to_ms", &(BASE + 20_000).to_string()),
+                    ("group_by", "source"),
+                    ("path", "wan"),
+                    ("limit", "1"),
+                    ("page", n),
+                ]),
+                false,
+            )
+            .unwrap()
+    };
+    let first = page("1");
+    assert_eq!(first["items"][0]["rx_bps"], 20.0);
+    assert_eq!(first["items"][0]["drops"], 3);
+    assert_eq!(first["has_more"], true);
+    let second = page("2");
+    let q = &second["items"][0];
+    assert_eq!(q["kind"], "fq_codel");
+    assert_eq!(q["handle"], 1);
+    assert_eq!(q["parent"], 2);
+    assert_eq!(q["backlog_bytes"], 30);
+    assert_eq!(q["results"]["qdisc_drops"], 6);
+    let last = page("3");
+    assert_eq!(last["items"][0]["handle"], 2);
+    assert_eq!(last["items"][0]["results"]["qdisc_drops"], 12);
+    assert_eq!(last["has_more"], false);
+}

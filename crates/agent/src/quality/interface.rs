@@ -302,6 +302,10 @@ impl Sampler {
                     _ => {}
                 }
             }
+            // noqueue has no software backlog or queue counters to report.
+            if kind == "noqueue" {
+                return;
+            }
             let Some(stats) = stats else { return };
             let key = (
                 link.generation,

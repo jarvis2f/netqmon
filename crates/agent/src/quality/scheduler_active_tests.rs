@@ -301,7 +301,7 @@ async fn icmp_probe_measures_10_50_100ms_round_trips() {
         responder.set_delay(Duration::from_millis(milliseconds));
         let probe_target = target("127.0.0.1", "icmp", 0, 1000);
         let mut window = ActiveProbeWindow::default();
-        let latency = probe::run(&local, &probe_target, &mut window)
+        let latency = probe::run(&local, &probe_target, None, &mut window)
             .await
             .expect("ICMP probe should succeed against local responder");
         let observed = responder.next_observed_us().await;
@@ -342,7 +342,7 @@ async fn dns_udp_probe_preserves_nonzero_rcode_and_reports_dns_stage() {
     let local = loopback_local();
     let probe_target = target("127.0.0.1", "dns", u32::from(port), 2000);
     let mut window = ActiveProbeWindow::default();
-    let latency = probe::run(&local, &probe_target, &mut window)
+    let latency = probe::run(&local, &probe_target, None, &mut window)
         .await
         .expect("UDP DNS probe should succeed");
     let observed = tokio::time::timeout(Duration::from_secs(2), handle)
@@ -391,7 +391,7 @@ async fn dns_truncated_udp_response_uses_tcp_fallback_when_enabled() {
     local.dns_tcp_fallback = Some(true);
     let probe_target = target("127.0.0.1", "dns", u32::from(port), 2000);
     let mut window = ActiveProbeWindow::default();
-    let latency = probe::run(&local, &probe_target, &mut window)
+    let latency = probe::run(&local, &probe_target, None, &mut window)
         .await
         .expect("UDP DNS probe with TCP fallback should succeed");
     assert_eq!(window.outcome, "success");
@@ -421,7 +421,7 @@ async fn dns_timeout_is_deterministic_and_has_no_latency_stage() {
     let probe_target = target("127.0.0.1", "dns", u32::from(address.port()), 200);
     let mut window = ActiveProbeWindow::default();
     let started = Instant::now();
-    let latency = probe::run(&local, &probe_target, &mut window).await;
+    let latency = probe::run(&local, &probe_target, None, &mut window).await;
     let elapsed = started.elapsed();
     assert!(latency.is_none());
     assert_eq!(window.outcome, "timeout");
@@ -467,7 +467,7 @@ async fn https_probe_rejects_synthetic_ca_and_records_only_connect_stage() {
     let local = loopback_local();
     let probe_target = target("127.0.0.1", "https", u32::from(port), 2000);
     let mut window = ActiveProbeWindow::default();
-    let latency = probe::run(&local, &probe_target, &mut window).await;
+    let latency = probe::run(&local, &probe_target, None, &mut window).await;
     assert!(latency.is_none());
     assert_eq!(window.outcome, "invalid_response");
     assert_eq!(window.address, "127.0.0.1");
