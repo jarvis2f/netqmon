@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useRouter } from "@/lib/navigation";
-import { Search } from "lucide-react";
+import { Search, X } from "lucide-react";
 import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
 import { DataTable, type ColumnDef } from "@/components/data/data-table";
@@ -62,6 +62,7 @@ export function ApplicationsDashboard({
   const t = useTranslations("applications");
   const tNav = useTranslations("navigation");
   const tStatus = useTranslations("common.status");
+  const tA11y = useTranslations("accessibility");
   const router = useRouter();
   const searchRef = useRef<HTMLInputElement>(null);
 
@@ -258,8 +259,7 @@ export function ApplicationsDashboard({
   const toolbar = (
     <div className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
       <div className="flex items-center justify-between gap-3">
-        <label className="relative block w-full max-w-sm">
-          <Search className="pointer-events-none absolute left-2.5 top-2 size-3.5 text-foreground-muted z-10" />
+        <div className="w-full max-w-sm">
           <Input
             ref={searchRef}
             type="search"
@@ -271,12 +271,31 @@ export function ApplicationsDashboard({
             }}
             placeholder={t("searchPlaceholder")}
             aria-label={t("searchAria")}
-            className="pl-8 pr-12"
+            leftIcon={<Search className="size-3.5" />}
+            rightIcon={
+              search ? (
+                <button
+                  type="button"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => {
+                    setSearch("");
+                    replaceQuery({ search: "" });
+                    searchRef.current?.focus();
+                  }}
+                  aria-label={tA11y("search.clear")}
+                  className="flex size-5 items-center justify-center rounded-sm text-foreground-muted transition-colors hover:bg-surface-hover hover:text-foreground"
+                >
+                  <X className="size-3.5" />
+                </button>
+              ) : (
+                <kbd className="pointer-events-none rounded border border-border bg-surface-subtle px-1.5 py-0.5 font-mono text-[10px] leading-none text-foreground-muted">
+                  /
+                </kbd>
+              )
+            }
+            classNames={{ rightIcon: "right-2" }}
           />
-          <kbd className="pointer-events-none absolute right-2 top-1.5 rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[10px] text-foreground-muted">
-            /
-          </kbd>
-        </label>
+        </div>
         <span className="shrink-0 text-[11px] text-foreground-muted">
           {t("applicationsCount", { count: filtered.length })}
         </span>

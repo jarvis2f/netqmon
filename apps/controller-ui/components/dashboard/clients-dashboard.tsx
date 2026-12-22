@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useRouter } from "@/lib/navigation";
 import { subscribeVisibleEventSource } from "@/lib/visible-event-source";
-import { Network, Search, Pencil } from "lucide-react";
+import { Network, Search, Pencil, X } from "lucide-react";
 import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
 import { useGatewayStatus } from "@/components/app-shell/gateway-status-provider";
@@ -104,6 +104,7 @@ export function ClientsDashboard({
   const t = useTranslations("clients");
   const tNav = useTranslations("navigation");
   const tStatus = useTranslations("common.status");
+  const tA11y = useTranslations("accessibility");
   const router = useRouter();
   const { gatewayPublicAddress } = useGatewayStatus();
   const searchRef = useRef<HTMLInputElement>(null);
@@ -403,8 +404,7 @@ export function ClientsDashboard({
 
   const toolbar = (
     <div className="flex min-w-max items-center justify-between gap-3">
-      <label className="relative block w-64 shrink-0 sm:w-80 lg:w-96">
-        <Search className="pointer-events-none absolute left-2.5 top-2 size-3.5 text-foreground-muted z-10" />
+      <div className="w-64 shrink-0 sm:w-80 lg:w-96">
         <Input
           ref={searchRef}
           type="search"
@@ -416,12 +416,31 @@ export function ClientsDashboard({
           }}
           placeholder={t("searchPlaceholder")}
           aria-label={t("searchAria")}
-          className="pl-8 pr-12"
+          leftIcon={<Search className="size-3.5" />}
+          rightIcon={
+            search ? (
+              <button
+                type="button"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  setSearch("");
+                  replaceQuery({ search: "" });
+                  searchRef.current?.focus();
+                }}
+                aria-label={tA11y("search.clear")}
+                className="flex size-5 items-center justify-center rounded-sm text-foreground-muted transition-colors hover:bg-surface-hover hover:text-foreground"
+              >
+                <X className="size-3.5" />
+              </button>
+            ) : (
+              <kbd className="pointer-events-none rounded border border-border bg-surface-subtle px-1.5 py-0.5 font-mono text-[10px] leading-none text-foreground-muted">
+                /
+              </kbd>
+            )
+          }
+          classNames={{ rightIcon: "right-2" }}
         />
-        <kbd className="pointer-events-none absolute right-2 top-1.5 rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[10px] text-foreground-muted">
-          /
-        </kbd>
-      </label>
+      </div>
       <div className="flex shrink-0 items-center gap-3">
         <Button
           variant="outline"
