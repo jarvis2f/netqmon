@@ -1263,6 +1263,129 @@ async fn config_reports_unenrolled_gateway_and_rejects_mutations() {
 }
 
 #[tokio::test]
+async fn unknown_targets_are_acknowledged_without_recording_or_replaying_samples() {
+    let (state, public, enrollment, internal) = enrolled_with_session().await;
+    let now = unix_time_ms();
+    let old = basic_batch(&enrollment.gateway_id, 1, now);
+    let send = |batch: &QualityBatch| {
+        public
+            .clone()
+            .oneshot(ingest_request(batch, Some(&enrollment.agent_token)))
+    };
+    // An Agent can drain its queue before the first sync after a database reset.
+    let ack = decode_ack(send(&old).await.unwrap()).await;
+    assert_eq!(ack.license_filtered, 0);
+    {
+        let guard = state.quality.store.lock().unwrap();
+        let db = guard.as_ref().unwrap().connection();
+        assert!(
+            !db.prepare("SELECT 1 FROM quality_bucket")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        assert!(
+            db.prepare("SELECT 1 FROM quality_agent_health")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+    }
+    let settings = active_settings(1_000, 2_000);
+    put_config(&internal, &settings).await;
+    assert_eq!(decode_ack(send(&old).await.unwrap()).await, ack);
+    let mut conflict = old.clone();
+    conflict.observations.clear();
+    assert_failure(
+        send(&conflict).await.unwrap(),
+        StatusCode::CONFLICT,
+        "quality_sequence_conflict",
+    )
+    .await;
+
+    let request = sync_request_with(
+        &enrollment,
+        STREAM_ID,
+        &[],
+        &[],
+        config_ack(&settings, "applied", &settings),
+    );
+    send_quality_sync(&public, &enrollment, &request).await;
+    let mut replacement = settings.clone();
+    replacement.targets[0].id = "target-2".into();
+    put_config(&internal, &replacement).await;
+    // The last effective ACK still names the deleted target.
+    let mut mixed = basic_batch(&enrollment.gateway_id, 2, now);
+    let mut current = active_observation(now);
+    let Some(Detail::Active(probe)) = &mut current.detail else {
+        unreachable!()
+    };
+    probe.target_id = "target-2".into();
+    mixed.observations.push(current);
+    mixed.observations.push(tcp_observation(
+        now,
+        "",
+        "client-1",
+        false,
+        0,
+        0,
+        Some(valid_metrics()),
+    ));
+    let ack = decode_ack(send(&mixed).await.unwrap()).await;
+    assert_eq!(ack.license_filtered, 0);
+    let (from, to) = window(now);
+    let (status, targets) = get_internal(
+        &internal,
+        &format!("/internal/quality/targets?from_ms={from}&to_ms={to}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = targets["data"]["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], "target-2");
+    assert_eq!(rows[0]["attempts"], 4);
+    let guard = state.quality.store.lock().unwrap();
+    let db = guard.as_ref().unwrap().connection();
+    assert!(
+        db.prepare("SELECT 1 FROM quality_bucket WHERE dimension='client' AND id='client-1'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn current_local_target_from_effective_settings_is_recorded() {
+    let (_state, public, enrollment, internal) = enrolled_with_session().await;
+    let settings = active_settings(1_000, 2_000);
+    let request = sync_request_with(
+        &enrollment,
+        STREAM_ID,
+        &[],
+        &["targets"],
+        config_ack(&protocol::defaults(), "local_disabled", &settings),
+    );
+    send_quality_sync(&public, &enrollment, &request).await;
+    let now = unix_time_ms();
+    let batch = basic_batch(&enrollment.gateway_id, 1, now);
+    decode_ack(
+        public
+            .oneshot(ingest_request(&batch, Some(&enrollment.agent_token)))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let (from, to) = window(now);
+    let (status, targets) = get_internal(
+        &internal,
+        &format!("/internal/quality/targets?from_ms={from}&to_ms={to}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(targets["data"]["items"][0]["id"], "target-1");
+}
+
+#[tokio::test]
 async fn target_measurements_stay_together_across_settings_changes() {
     let (_state, public, enrollment, internal) = enrolled_with_session().await;
     let now = unix_time_ms();
@@ -1293,6 +1416,7 @@ async fn target_measurements_stay_together_across_settings_changes() {
 #[tokio::test]
 async fn ingest_replay_and_conflicts_are_idempotent_by_sequence_and_digest() {
     let (_state, public, enrollment, internal) = enrolled_with_session().await;
+    put_config(&internal, &active_settings(1_000, 2_000)).await;
     let now = unix_time_ms();
     let (from, to) = window(now);
     let overview_uri = format!("/internal/quality/overview?from_ms={from}&to_ms={to}");
@@ -1717,6 +1841,7 @@ async fn ingest_validation_rejects_invalid_protocol_fields_and_observations() {
 #[tokio::test]
 async fn ingest_filters_pro_depth_and_forged_grants_without_signed_entitlement() {
     let (_state, public, enrollment, internal) = enrolled_with_session().await;
+    put_config(&internal, &active_settings(1_000, 2_000)).await;
     let now = unix_time_ms();
     let (from, to) = window(now);
     let mut batch = basic_batch(&enrollment.gateway_id, 1, now);
@@ -1805,6 +1930,7 @@ async fn ingest_filters_pro_depth_and_forged_grants_without_signed_entitlement()
 #[tokio::test]
 async fn quality_queries_enforce_scope_validation_and_pro_boundaries() {
     let (_state, public, enrollment, internal) = enrolled_with_session().await;
+    put_config(&internal, &active_settings(1_000, 2_000)).await;
     let now = unix_time_ms();
     let (from, to) = window(now);
     let mut batch = basic_batch(&enrollment.gateway_id, 1, now);
@@ -1829,6 +1955,8 @@ async fn quality_queries_enforce_scope_validation_and_pro_boundaries() {
             .unwrap(),
     )
     .await;
+    // Removing the target does not erase measurements accepted while it existed.
+    put_config(&internal, &protocol::defaults()).await;
     let synced = apply_default_sync(&public, &internal, &enrollment).await;
     assert!(synced.grant.is_none());
 
@@ -2198,6 +2326,7 @@ async fn status_reports_storage_wal_retention_attribution_and_rule_lag() {
 #[tokio::test]
 async fn congestion_and_event_detail_enforce_pro_scope_cursor_retention_and_gateway_isolation() {
     let (state, public, enrollment, internal) = enrolled_with_session().await;
+    put_config(&internal, &active_settings(1_000, 2_000)).await;
     let now = unix_time_ms();
     let now_sec = i64::try_from(now / 1000).unwrap();
     insert_congestion_event(
@@ -2964,7 +3093,8 @@ async fn pro_grant_is_withheld_when_generation_write_fails() {
 async fn pro_grant_mixed_batch_reports_license_filtered_and_commits_authorized_deep() {
     let (state, public, enrollment, internal) = enrolled_with_session().await;
     let _license = publish_pro_license(&state);
-    let desired = deep_settings();
+    let mut desired = deep_settings();
+    desired.targets.push(valid_target("target-1"));
     put_config(&internal, &desired).await;
     let snapshot = current_config(&internal).await;
     let request = sync_request_with(
@@ -3069,7 +3199,8 @@ async fn pro_grant_mixed_batch_reports_license_filtered_and_commits_authorized_d
 async fn revoking_pro_denies_history_and_same_batch_replay_does_not_resurrect() {
     let (state, public, enrollment, internal) = enrolled_with_session().await;
     let (_key, keys, installation_id) = publish_pro_license(&state);
-    let desired = deep_settings();
+    let mut desired = deep_settings();
+    desired.targets.push(valid_target("target-1"));
     put_config(&internal, &desired).await;
     let snapshot = current_config(&internal).await;
     let request = sync_request_with(

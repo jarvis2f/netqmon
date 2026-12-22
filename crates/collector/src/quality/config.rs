@@ -66,15 +66,23 @@ pub(super) fn effective_config(
     db: &Connection,
     gateway: &str,
 ) -> rusqlite::Result<QualitySettings> {
+    current_settings(db, gateway).map(|(_, effective)| effective)
+}
+
+pub(super) fn current_settings(
+    db: &Connection,
+    gateway: &str,
+) -> rusqlite::Result<(QualitySettings, QualitySettings)> {
     let current = snapshot(db, gateway)?;
-    Ok(ack(db, gateway)?
+    let effective = ack(db, gateway)?
         .filter(|(a, seen)| {
             a.hash == current.hash
                 && matches!(a.status.as_str(), "applied" | "partial" | "local_disabled")
                 && unix_time_ms().saturating_sub(*seen) < 120000
         })
         .and_then(|(a, _)| a.effective)
-        .unwrap_or_default())
+        .unwrap_or_default();
+    Ok((current.desired.unwrap_or_default(), effective))
 }
 
 pub(super) struct Grant {

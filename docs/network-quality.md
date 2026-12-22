@@ -93,6 +93,12 @@ credential.
   `reasons` and `sampling_level` (0–6; >6 is `400`). Errors: `400`, `401/403`,
   `413`, `415`, `422`, `429` (10 batches/s), `503 quality_unavailable`,
   `503 storage_pressure` (`Retry-After: 30`); traffic/policy unaffected.
+  The [Collector](../crates/collector/src/quality/ingest.rs) skips active samples
+  whose target ID is absent from both the gateway's desired settings and its
+  currently acknowledged effective settings. Other observations and health
+  reports in the batch still follow normal processing. The receipt covers the
+  original batch, so retrying after a target is added cannot restore skipped
+  samples. Previously stored measurements follow normal retention.
 - **`POST /v1/agent/quality/config/sync`.** 32 KiB protobuf; responses return
   the desired snapshot and SHA-256 hash, never cross gateways, and mirror
   ingest errors.

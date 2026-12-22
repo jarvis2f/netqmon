@@ -188,7 +188,7 @@ pub(crate) async fn ingest(
     };
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let batch = match protocol::decode_batch(&body, encoding) {
+        let mut batch = match protocol::decode_batch(&body, encoding) {
             Ok(b) => b,
             Err(DecodeError::TooLarge) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
             Err(_) => return invalid(),
@@ -224,8 +224,30 @@ pub(crate) async fn ingest(
         let Some(store) = guard.as_mut() else {
             return unavailable();
         };
+        // Keep the original digest for retries, but never project queued probes
+        // for targets removed since collection. The writer lock also covers PUT
+        // and sync, so this target set stays current through commit.
+        let settings = config::current_settings(store.connection(), &batch.gateway_id);
+        if settings.is_err()
+            && batch
+                .observations
+                .iter()
+                .any(|o| matches!(o.detail, Some(Detail::Active(_))))
+        {
+            return unavailable();
+        }
+        let (desired, config) = settings.unwrap_or_default();
+        batch.observations.retain(|observation| {
+            let Some(Detail::Active(probe)) = &observation.detail else {
+                return true;
+            };
+            desired
+                .targets
+                .iter()
+                .chain(&config.targets)
+                .any(|target| target.id == probe.target_id)
+        });
         let allowed = authorized(&state, &batch, unix_time_ms());
-        let config = effective_config(store.connection(), &batch.gateway_id).unwrap_or_default();
         let evaluate = state.license.quality_access().is_some()
             && config.enabled
             && config.active_enabled
