@@ -1632,6 +1632,131 @@ fn session_cow_reserves_cold_and_temp_output_before_publishing() {
 }
 
 #[test]
+fn shared_part_corrections_fit_one_batch_and_replay_once() {
+    let (dir, mut engine) = setup();
+    let mut initial = batch(1, BASE, 10);
+    let mut flow = initial.flows[0].clone();
+    flow.lifecycle = FlowLifecycle::Active as i32;
+    initial.flows = (0..64)
+        .map(|offset| {
+            let mut item = flow.clone();
+            item.client_port += offset;
+            item
+        })
+        .collect();
+    engine.append_batch(&initial, &[], BASE).unwrap();
+    let now = BASE + 120_000;
+    engine.maintain_traffic(now, POLICY).unwrap();
+    let before = engine.contrib_archive.pin_for_query().unwrap().unwrap();
+    assert_eq!(before.manifest.entries.len(), 1);
+
+    let mut late = batch(2, now, 10);
+    late.flows = initial.flows[..16].to_vec();
+    late.flows.push(flow);
+    for item in &mut late.flows {
+        item.last_seen_unix_ms = now;
+    }
+    let mut attrs = vec![attributed_app("video", 0.8, ""); 16];
+    attrs.push(attributed_app("music", 0.99, ""));
+    let (hot, cold, _) = engine.budget_limits().unwrap();
+    let through = engine.ingest.acknowledged_through();
+    engine.set_test_budgets(hot, cold, 1);
+    assert_eq!(
+        engine.append_batch(&late, &attrs, now).unwrap_err().kind(),
+        ErrorKind::StorageFull
+    );
+    assert_eq!(engine.ingest.acknowledged_through(), through);
+    engine.set_test_budgets(hot, cold, 128 * 1024);
+    assert_eq!(
+        engine.append_batch(&late, &attrs, now).unwrap(),
+        PersistDisposition::Accepted
+    );
+    let after = engine.contrib_archive.pin_for_query().unwrap().unwrap();
+    assert_eq!(after.generation(), before.generation() + 1);
+    assert_eq!(after.manifest.entries.len(), 2);
+    let delta = after
+        .manifest
+        .entries
+        .iter()
+        .find(|part| part.is_cow_delta)
+        .unwrap();
+    assert_eq!(delta.row_count, 16);
+    let check = |engine: &TrafficEngine| {
+        let facts = engine.query_window(ALL).unwrap();
+        assert_eq!(totals(&facts)[0], 810);
+        for (name, expected) in [("video", 300), ("music", 30)] {
+            let app = engine.ingest.dictionary_id(Application, name).unwrap();
+            assert_eq!(
+                facts
+                    .iter()
+                    .filter(|fact| fact.application_id.0 == app)
+                    .map(|fact| fact.upload_bytes)
+                    .sum::<u64>(),
+                expected
+            );
+        }
+    };
+    check(&engine);
+    drop((before, after, engine));
+    let mut reopened = TrafficEngine::open(dir.path()).unwrap();
+    assert_eq!(
+        reopened.append_batch(&late, &attrs, now).unwrap(),
+        PersistDisposition::Duplicate
+    );
+    check(&reopened);
+}
+
+#[test]
+fn failed_batch_correction_publishes_no_partial_generation_and_recovers_from_journal() {
+    let (dir, mut engine) = setup();
+    let mut initial = batch(1, BASE, 10);
+    initial.flows[0].lifecycle = FlowLifecycle::Active as i32;
+    let mut second = initial.flows[0].clone();
+    second.client_port += 1;
+    initial.flows.push(second);
+    engine.append_batch(&initial, &[], BASE).unwrap();
+    let now = BASE + 120_000;
+    engine.maintain_traffic(now, POLICY).unwrap();
+    let archive = &engine.contrib_archive;
+    let generation = archive.pin_for_query().unwrap().unwrap().generation();
+    let blocker = archive
+        .directory()
+        .join(format!("manifest-{}.json.tmp", generation + 1));
+    fs::create_dir(&blocker).unwrap();
+
+    let mut late = batch(2, now, 10);
+    late.flows = initial.flows;
+    let attrs = vec![attributed_app("video", 0.9, ""); 2];
+    assert!(engine.append_batch(&late, &attrs, now).is_err());
+    assert_eq!(
+        engine
+            .contrib_archive
+            .pin_for_query()
+            .unwrap()
+            .unwrap()
+            .generation(),
+        generation
+    );
+    // After journal acceptance a failed projection must stay unavailable
+    // until reopen replays the whole event.
+    assert!(engine.query_window(ALL).is_err());
+    drop(engine);
+    fs::remove_dir(blocker).unwrap();
+    let mut engine = TrafficEngine::open(dir.path()).unwrap();
+    assert_eq!(
+        engine.append_batch(&late, &attrs, now).unwrap(),
+        PersistDisposition::Duplicate
+    );
+    let facts = engine.query_window(ALL).unwrap();
+    assert_eq!(totals(&facts)[0], 40);
+    assert!(
+        facts
+            .iter()
+            .all(|fact| engine.resolve(Application, fact.application_id.0) == Some("video"))
+    );
+}
+
+#[test]
 fn contribution_cow_budget_skips_hash_range_false_positives() {
     let (_dir, mut engine) = setup();
     let mut input = batch(1, BASE, 10);
@@ -1662,10 +1787,7 @@ fn contribution_cow_budget_skips_hash_range_false_positives() {
     assert_eq!(output(vec![absent.clone(); 100]), 0);
     let one_write = output(vec![present.clone()]);
     assert!(one_write > 0);
-    assert_eq!(
-        output(vec![absent, present.clone(), present]),
-        2 * one_write
-    );
+    assert_eq!(output(vec![absent, present.clone(), present]), one_write);
 }
 
 #[test]

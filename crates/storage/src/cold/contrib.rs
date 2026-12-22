@@ -137,6 +137,58 @@ pub(crate) struct SessionColdBuckets {
     pub rows: Vec<ColdContribRow>,
 }
 
+/// One journal event publishes one generation. A later flow for the same
+/// session must see the preceding correction even before the CAS commit.
+pub(crate) struct ContribCorrections<'a> {
+    archive: &'a ContribArchive,
+    pending: BTreeMap<String, SessionColdBuckets>,
+}
+
+impl<'a> ContribCorrections<'a> {
+    pub(crate) fn new(archive: &'a ContribArchive) -> Self {
+        Self {
+            archive,
+            pending: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn load(&self, id: &str, from: i64) -> io::Result<Option<SessionColdBuckets>> {
+        if let Some(staged) = self.pending.get(id) {
+            return Ok(Some(staged.clone()));
+        }
+        self.archive.load_session_buckets(id, from)
+    }
+
+    pub(crate) fn stage(&mut self, id: String, buckets: SessionColdBuckets) {
+        self.pending.insert(id, buckets);
+    }
+
+    pub(crate) fn commit(self) -> io::Result<()> {
+        let Some(first) = self.pending.values().next() else {
+            return Ok(());
+        };
+        let generation = first.generation;
+        let state = first.state;
+        let mut updates = Vec::new();
+        for (id, buckets) in self.pending {
+            if buckets.generation != generation || buckets.state != state {
+                return Err(invalid_data(
+                    "inconsistent contribution snapshot during correction",
+                ));
+            }
+            if buckets.rows.iter().any(|row| row.session_id != id) {
+                return Err(invalid_data("contribution correction session mismatch"));
+            }
+            updates.extend(buckets.rows);
+        }
+        // Corrections only change dimensions and combine like rows. Every
+        // retained (gateway, hour, session) still has a replacement row.
+        self.archive
+            .cow_replace(Some(generation), &updates, &BTreeSet::new(), state)?;
+        Ok(())
+    }
+}
+
 pub(crate) struct ContribArchive {
     store: ColdManifestStore<ContribArchiveState>,
     cow_threshold: usize,
@@ -405,18 +457,19 @@ impl ContribArchive {
                     else {
                         return Err(invalid_data("expected contrib stats"));
                     };
-                    let mut index_verified = false;
+                    let mut index = None;
                     for id in &touched_ids {
                         let hash = xxh3_64(id.as_bytes());
                         if hash < min_session_hash || hash > max_session_hash {
                             continue;
                         }
-                        if !index_verified {
+                        let lookup = if let Some(lookup) = &mut index {
+                            lookup
+                        } else {
                             self.store.verify_index_cached(entry)?;
-                            index_verified = true;
-                        }
-                        let slices = lookup_in_cidx(&cidx_path, hash)?;
-                        if !slices.is_empty() {
+                            index.insert(CidxLookup::open(&cidx_path)?)
+                        };
+                        if !lookup.matches(hash)?.is_empty() {
                             part_hits.push(id.clone());
                         }
                     }
@@ -445,7 +498,13 @@ impl ContribArchive {
                 continue;
             }
 
-            if total_hit_rows <= self.cow_threshold {
+            // Keep sparse corrections proportional to the replacement rows.
+            // Admission reserves at most one additional old row per update.
+            if total_hit_rows <= self.cow_threshold
+                && part_updates
+                    .as_ref()
+                    .is_none_or(|rows| total_hit_rows <= rows.len())
+            {
                 hit_parts.sort_by_key(|(p, _)| p.seq);
                 let mut retained_rows = Vec::new();
                 for (part, _) in &hit_parts {
@@ -711,25 +770,6 @@ impl ContribArchive {
             state: snapshot.manifest.state,
             rows,
         }))
-    }
-
-    /// Atomically replaces all retained cold contributions for `session_id`
-    /// using CAS on `expected_generation`.
-    pub(crate) fn replace_session_buckets(
-        &self,
-        expected_generation: Option<u64>,
-        session_id: &str,
-        updated_rows: &[ColdContribRow],
-        new_state: ContribArchiveState,
-    ) -> io::Result<ColdManifest<ContribArchiveState>> {
-        if updated_rows.iter().any(|row| row.session_id != session_id) {
-            return Err(invalid_data(
-                "replace_session_buckets updated_rows must match target session_id",
-            ));
-        }
-        let mut remove_ids = BTreeSet::new();
-        remove_ids.insert(session_id.to_owned());
-        self.cow_replace(expected_generation, updated_rows, &remove_ids, new_state)
     }
 
     /// Pulls back all cold contributions for `session_id` (filtered by `retained_from_ms` and
@@ -1371,12 +1411,7 @@ impl CidxLookup {
         Ok(lo)
     }
 
-    pub(crate) fn contains(&mut self, target_hash: u64) -> io::Result<bool> {
-        let idx = self.lower_bound(target_hash)?;
-        Ok(idx < self.header.entry_count && self.read_entry(idx)?.0 == target_hash)
-    }
-
-    fn matches(&mut self, target_hash: u64) -> io::Result<Vec<(usize, usize, usize)>> {
+    pub(crate) fn matches(&mut self, target_hash: u64) -> io::Result<Vec<(usize, usize, usize)>> {
         let mut out = Vec::new();
         let mut idx = self.lower_bound(target_hash)?;
         while idx < self.header.entry_count {

@@ -442,7 +442,7 @@ impl Session {
         traffic: &mut TrafficProjection,
         insights: &mut InsightMinutes,
         archive: Option<&ArchiveRead<'_>>,
-        contrib_archive: Option<&ContribArchive>,
+        corrections: Option<&mut ContribCorrections<'_>>,
     ) -> io::Result<()> {
         // Legacy checkpoints may already have lost contribution detail.
         // Do not move a whole session if its rollups cannot follow.
@@ -518,11 +518,11 @@ impl Session {
             covered != self.traffic() || self.old_enough_for_cooling(observed_at_ms);
         if cold_rows_possible
             && cold_keys_may_change
-            && let Some(contrib_archive) = contrib_archive
+            && let Some(pending) = corrections.as_ref()
         {
             let session_id = self.session_id(ingest)?;
             let cold_from_ms = self.cold_contrib_from_ms(day_from);
-            if let Some(loaded) = contrib_archive.load_session_buckets(&session_id, cold_from_ms)? {
+            if let Some(loaded) = pending.load(&session_id, cold_from_ms)? {
                 for row in &loaded.rows {
                     covered[0] = covered[0].saturating_add(row.upload_bytes);
                     covered[1] = covered[1].saturating_add(row.download_bytes);
@@ -629,8 +629,7 @@ impl Session {
             }
         }
 
-        if let (Some(contrib_archive), Some((session_id, loaded))) = (contrib_archive, loaded_cold)
-        {
+        if let (Some(pending), Some((session_id, mut loaded))) = (corrections, loaded_cold) {
             let session_key_hash = xxh3_64(session_id.as_bytes());
             let mut replacement_rows = Vec::with_capacity(updated_cold_rows.len());
             for ((key, insight_tracked), (tally, version)) in updated_cold_rows {
@@ -653,12 +652,9 @@ impl Session {
                 through: ingest.acknowledged_through().or(loaded.state.through),
                 checkpoint: loaded.state.checkpoint.max(uncommitted_checkpoint),
             };
-            contrib_archive.replace_session_buckets(
-                Some(loaded.generation),
-                &session_id,
-                &replacement_rows,
-                new_state,
-            )?;
+            loaded.state = new_state;
+            loaded.rows = replacement_rows;
+            pending.stage(session_id, loaded);
         }
 
         self.attribution = merged_attribution;

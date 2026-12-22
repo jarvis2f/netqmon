@@ -22,6 +22,8 @@ half-open and deterministic. Retention is budgeted/batched and tombstone
 rotation is part of the current retention behavior. Changes affect durability,
 restart recovery, memory, and query parity.
 
+For late attribution, [stage corrections](../../../crates/storage/src/cold/contrib.rs) within a single journal event so subsequent flows see the latest revision. Publish one contribution generation per corrected event during ingest and replay. Budget matching index rows and affected partitions together. Sparse changes use existing delta parts and supersession markers. The [shared-part and failed-publication tests](../../../crates/storage/src/engine/tests/cold_contrib.rs) cover duplicate retries and recovery.
+
 **Validation.** Run `cargo test -p netqmon-storage`. Named evidence includes
 `seal_writes_parquet_readable_back_with_same_totals` (manifest tests), journal
 recovery tests in `src/ingest/tests.rs`, `rust_parquet_vs_in_memory_oracle_parity`
