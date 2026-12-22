@@ -17,6 +17,8 @@ At startup the [storage engine](../crates/storage/src/engine/mod.rs) takes the m
 
 Above the target, recent contributions can use spare session capacity during the one-minute cooling window. With automatic sizing, routine cooling runs during maintenance. Setting an explicit target also enables inline cooling probes at most once every 15 seconds while session capacity is available. When both limits bind and early archival can make room, the engine saves existing detail before checking the batch again. Late classifications can still update attribution. If session eviction is disabled without an explicit session budget, the contribution target becomes a hard limit. Ingest can still return 503 when it cannot safely persist the data. Detail already discarded in older checkpoints cannot be recovered.
 
+When late classifications change archived traffic, the [storage engine](../crates/storage/src/engine/mod.rs) estimates space from matching index rows, one manifest per batch and one output part per affected gateway and hour. The [archive writer](../crates/storage/src/cold/contrib.rs) writes a delta when the matched parts contain more rows than the replacements. The estimate allows for retained rows during dense rewrites, so it can exceed the bytes actually written.
+
 Early archival uses the existing checkpoint and Parquet formats. Older readers may skip cold contributions for recently started sessions and apply late classification to only part of their traffic. Before downgrading, back up the data, stop incoming writes on the newer version and let the last traffic event age past the cooling window.
 
 Notes:

@@ -1390,6 +1390,7 @@ impl Projection {
         baselines: &mut SessionBaselines<'_>,
     ) -> io::Result<()> {
         let received_at = u64::try_from(ts_ms).map_err(invalid)?;
+        let mut corrections = contrib_archive.map(ContribCorrections::new);
         match event {
             Event::Batch {
                 gateway,
@@ -1487,7 +1488,7 @@ impl Projection {
                         &mut self.traffic,
                         &mut self.insights,
                         archive,
-                        contrib_archive,
+                        corrections.as_mut(),
                     )?;
                     let previous_policy = session.fact.policy_flow;
                     let next_policy = policy_flow.or(previous_policy);
@@ -1637,7 +1638,7 @@ impl Projection {
                     &mut self.traffic,
                     &mut self.insights,
                     archive,
-                    contrib_archive,
+                    corrections.as_mut(),
                 )?;
                 session.recent_evidence_at_ms = session.recent_evidence_at_ms.max(Some(ts_ms));
                 session.fact.revision += 1;
@@ -1669,6 +1670,9 @@ impl Projection {
                     );
                 }
             }
+        }
+        if let Some(corrections) = corrections {
+            corrections.commit()?;
         }
         Ok(())
     }

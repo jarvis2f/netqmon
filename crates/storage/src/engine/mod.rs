@@ -24,7 +24,7 @@ use serde::{
 use crate::aggregate::{AggregateError, Correction, Counter, FactRef, HotAggregator};
 use crate::archive::{Archive, ArchiveState, TierLayout};
 pub use crate::archive::{RoutedTraffic, Tier, TrafficRetention};
-use crate::cold::contrib::{CidxLookup, ColdContribRow, ContribArchive};
+use crate::cold::contrib::{CidxLookup, ColdContribRow, ContribArchive, ContribCorrections};
 use crate::cold::manifest::{
     ArchiveKind, ColdDictRefs, ColdPartStats, ColdQuerySnapshot, ContribArchiveState,
     SessionArchiveState, serialized_size,
@@ -2784,13 +2784,15 @@ impl TrafficEngine {
         let Some(snapshot) = self.contrib_archive.pin_for_query()? else {
             return Ok(0);
         };
-        let mut candidates = BTreeMap::new();
+        let mut candidates = BTreeMap::<u64, BTreeSet<String>>::new();
         for id in std::iter::once(first_id).chain(session_ids) {
-            let (writes, _, _, _) = candidates
+            candidates
                 .entry(xxh3_64(id.as_bytes()))
-                .or_insert_with(|| (0u64, 0u64, 0u64, BTreeSet::new()));
-            *writes = writes.saturating_add(1);
+                .or_default()
+                .insert(id);
         }
+        let mut partitions = BTreeSet::new();
+        let mut rows = 0u64;
         let retained_from = retained_from.max(snapshot.manifest.state.retained_from_ms);
         for entry in &snapshot.manifest.entries {
             let ColdPartStats::Contrib {
@@ -2809,7 +2811,7 @@ impl TrafficEngine {
                 continue;
             }
             let mut matches = candidates
-                .range_mut(min_session_hash..=max_session_hash)
+                .range(min_session_hash..=max_session_hash)
                 .peekable();
             if matches.peek().is_none() {
                 continue;
@@ -2818,29 +2820,37 @@ impl TrafficEngine {
             store.verify_index_cached(entry)?;
             let path = store.directory().join(&entry.index_filename);
             let mut index = CidxLookup::open(&path)?;
-            for (&hash, (_, rows, previous_bytes, partitions)) in matches {
-                if index.contains(hash)? {
-                    *rows = rows.saturating_add(entry.row_count);
-                    *previous_bytes = previous_bytes
-                        .saturating_add(entry.size_bytes)
-                        .saturating_add(entry.index_size_bytes);
+            for (&hash, ids) in matches {
+                let slices = index.matches(hash)?;
+                if slices.is_empty()
+                    || ids.iter().all(|id| {
+                        crate::cold::contrib::is_superseded(
+                            &snapshot.manifest.superseded_sessions,
+                            entry.gateway_id,
+                            entry.hour_bucket_ms,
+                            id,
+                            entry.seq,
+                        )
+                    })
+                {
+                    continue;
+                }
+                for (_, _, count) in slices {
+                    rows = rows.saturating_add(count as u64);
                     partitions.insert((entry.gateway_id, entry.hour_bucket_ms));
                 }
             }
         }
-        Ok(candidates.into_values().fold(
-            0u64,
-            |output, (writes, rows, previous_bytes, partitions)| {
-                if partitions.is_empty() {
-                    return output;
-                }
-                let bytes = snapshot
-                    .manifest_bytes
-                    .saturating_add(cold_output_estimate(rows, partitions.len()))
-                    .saturating_add(previous_bytes.saturating_mul(2));
-                output.saturating_add(writes.saturating_mul(bytes))
-            },
-        ))
+        if partitions.is_empty() {
+            return Ok(0);
+        }
+        // One manifest and at most one part per affected gateway/hour.
+        // Sparse updates use deltas. A dense rewrite can additionally retain
+        // at most as many old rows as there are replacements (see cow_replace).
+        Ok(snapshot.manifest_bytes.saturating_add(cold_output_estimate(
+            rows.saturating_mul(2),
+            partitions.len(),
+        )))
     }
 
     fn checkpoint_disk_output(
