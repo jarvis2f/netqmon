@@ -151,6 +151,80 @@ export function formatIdentifier(identifier: string): string {
     .join(" ");
 }
 
+function formatRelativeTime(diffSec: number, loc: string): string | null {
+  const unitFormatters: Record<
+    string,
+    {
+      justNow: string;
+      seconds: (n: number) => string;
+      minutes: (n: number) => string;
+      hours: (n: number) => string;
+      days: (n: number) => string;
+    }
+  > = {
+    "zh-CN": {
+      justNow: "刚刚",
+      seconds: (n) => `${n} 秒前`,
+      minutes: (n) => `${n} 分钟前`,
+      hours: (n) => `${n} 小时前`,
+      days: (n) => `${n} 天前`,
+    },
+    ru: {
+      justNow: "только что",
+      seconds: (n) => `${n} с назад`,
+      minutes: (n) => `${n} мин назад`,
+      hours: (n) => `${n} ч назад`,
+      days: (n) => `${n} дн назад`,
+    },
+    fr: {
+      justNow: "à l'instant",
+      seconds: (n) => `il y a ${n} s`,
+      minutes: (n) => `il y a ${n} min`,
+      hours: (n) => `il y a ${n} h`,
+      days: (n) => `il y a ${n} j`,
+    },
+    de: {
+      justNow: "gerade eben",
+      seconds: (n) => `vor ${n} Sek.`,
+      minutes: (n) => `vor ${n} Min.`,
+      hours: (n) => `vor ${n} Std.`,
+      days: (n) => `vor ${n} Tg.`,
+    },
+    ja: {
+      justNow: "たった今",
+      seconds: (n) => `${n}秒前`,
+      minutes: (n) => `${n}分前`,
+      hours: (n) => `${n}時間前`,
+      days: (n) => `${n}日前`,
+    },
+    ko: {
+      justNow: "방금 전",
+      seconds: (n) => `${n}초 전`,
+      minutes: (n) => `${n}분 전`,
+      hours: (n) => `${n}시간 전`,
+      days: (n) => `${n}일 전`,
+    },
+  };
+
+  const fmt = unitFormatters[loc] ?? {
+    justNow: "just now",
+    seconds: (n: number) => `${n}s ago`,
+    minutes: (n: number) => `${n}m ago`,
+    hours: (n: number) => `${n}h ago`,
+    days: (n: number) => `${n}d ago`,
+  };
+
+  if (diffSec < 5) return fmt.justNow;
+  if (diffSec < 60) return fmt.seconds(diffSec);
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return fmt.minutes(diffMin);
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return fmt.hours(diffHours);
+  const diffDays = Math.floor(diffHours / 24);
+  if (diffDays < 30) return fmt.days(diffDays);
+  return null;
+}
+
 /**
  * Format timestamps into local display strings based on context
  */
@@ -178,19 +252,8 @@ export function formatTimestamp(
     const now = Date.now();
     const diffMs = now - date.getTime();
     const diffSec = Math.floor(diffMs / 1000);
-
-    if (diffSec < 5) return loc === "zh-CN" ? "刚刚" : "just now";
-    if (diffSec < 60)
-      return loc === "zh-CN" ? `${diffSec} 秒前` : `${diffSec}s ago`;
-    const diffMin = Math.floor(diffSec / 60);
-    if (diffMin < 60)
-      return loc === "zh-CN" ? `${diffMin} 分钟前` : `${diffMin}m ago`;
-    const diffHours = Math.floor(diffMin / 60);
-    if (diffHours < 24)
-      return loc === "zh-CN" ? `${diffHours} 小时前` : `${diffHours}h ago`;
-    const diffDays = Math.floor(diffHours / 24);
-    if (diffDays < 30)
-      return loc === "zh-CN" ? `${diffDays} 天前` : `${diffDays}d ago`;
+    const relative = formatRelativeTime(diffSec, loc);
+    if (relative !== null) return relative;
   }
 
   const pad = (n: number) => n.toString().padStart(2, "0");

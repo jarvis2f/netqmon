@@ -73,7 +73,73 @@ test.describe("i18n internationalization", () => {
     ).toBeVisible();
   });
 
-  test("auth page displays language switcher and renders in Chinese", async ({
+  test("switches language to Russian, French, German, Japanese, and Korean and persists via cookie", async ({
+    page,
+    context,
+  }) => {
+    const cases = [
+      {
+        code: "ru",
+        label: "Русский",
+        heading: "Обзор",
+        activeFlows: "Активные интернет-потоки",
+        switcherLabel: "Сменить язык",
+      },
+      {
+        code: "fr",
+        label: "Français",
+        heading: "Vue d'ensemble",
+        activeFlows: "Flux Internet actifs",
+        switcherLabel: "Changer de langue",
+      },
+      {
+        code: "de",
+        label: "Deutsch",
+        heading: "Übersicht",
+        activeFlows: "Aktive Internet-Flows",
+        switcherLabel: "Sprache wechseln",
+      },
+      {
+        code: "ja",
+        label: "日本語",
+        heading: "概要",
+        activeFlows: "アクティブインターネットフロー",
+        switcherLabel: "言語を切り替え",
+      },
+      {
+        code: "ko",
+        label: "한국어",
+        heading: "개요",
+        activeFlows: "활성 인터넷 플로우",
+        switcherLabel: "언어 전환",
+      },
+    ] as const;
+
+    let currentSwitcherLabel = "Switch language";
+
+    for (const item of cases) {
+      await page.getByRole("button", { name: currentSwitcherLabel }).click();
+      await page.getByRole("option", { name: item.label }).click();
+
+      await expect(page.locator("html")).toHaveAttribute("lang", item.code);
+      await expect(
+        page.getByRole("heading", { name: item.heading }),
+      ).toBeVisible();
+      await expect(page.getByText(item.activeFlows)).toBeVisible();
+
+      const cookies = await context.cookies();
+      const localeCookie = cookies.find((c) => c.name === "netqmon_locale");
+      expect(localeCookie?.value).toBe(item.code);
+
+      currentSwitcherLabel = item.switcherLabel;
+    }
+
+    await page.reload();
+    await expect(page.locator("html")).toHaveAttribute("lang", "ko");
+    await expect(page.getByRole("heading", { name: "개요" })).toBeVisible();
+  });
+
+  test("auth page displays language switcher and renders in Chinese and Japanese", async ({
     page,
   }) => {
     await page.context().clearCookies();
@@ -86,7 +152,8 @@ test.describe("i18n internationalization", () => {
     await expect(page.getByLabel("Username")).toBeVisible();
     await expect(page.getByLabel("Password", { exact: true })).toBeVisible();
 
-    await page.getByRole("button", { name: "简体中文" }).click();
+    await page.getByRole("button", { name: "Switch language" }).click();
+    await page.getByRole("option", { name: "简体中文" }).click();
 
     await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
     await expect(
@@ -94,5 +161,15 @@ test.describe("i18n internationalization", () => {
     ).toBeVisible();
     await expect(page.getByLabel("用户名")).toBeVisible();
     await expect(page.getByLabel("密码", { exact: true })).toBeVisible();
+
+    await page.getByRole("button", { name: "切换语言" }).click();
+    await page.getByRole("option", { name: "日本語" }).click();
+
+    await expect(page.locator("html")).toHaveAttribute("lang", "ja");
+    await expect(
+      page.getByRole("heading", { name: "コンソールにサインイン" }),
+    ).toBeVisible();
+    await expect(page.getByLabel("ユーザー名")).toBeVisible();
+    await expect(page.getByLabel("パスワード", { exact: true })).toBeVisible();
   });
 });
