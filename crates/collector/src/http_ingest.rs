@@ -161,8 +161,14 @@ pub(crate) async fn realtime_stream(
     )
 }
 
-pub(crate) async fn health() -> &'static str {
-    "ok"
+pub(crate) async fn health(State(state): State<CollectorState>) -> Response {
+    if state.traffic_engine_requires_reopen() {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "traffic storage engine requires reopening",
+        );
+    }
+    "ok".into_response()
 }
 
 #[cfg(test)]

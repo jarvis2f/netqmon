@@ -670,3 +670,46 @@ async fn dns_prune_round_reports_backlog_when_lock_times_out_and_drains_multi_ba
         }
     );
 }
+
+#[tokio::test]
+async fn health_endpoints_return_503_when_traffic_engine_requires_reopen() {
+    let (_dir, state, _gateway) = setup();
+    let public = http_ingest::public_router(state.clone());
+    let internal = http_ingest::internal_router(state.clone());
+
+    for (router, uri) in [
+        (&public, "/health"),
+        (&public, "/v1/ingest/health"),
+        (&internal, "/internal/health"),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "expected 200 on {uri}");
+    }
+
+    state
+        .traffic_reopen_required
+        .as_ref()
+        .expect("local traffic store exposes reopen handle")
+        .store(true, std::sync::atomic::Ordering::Release);
+
+    for (router, uri) in [
+        (&public, "/health"),
+        (&public, "/v1/ingest/health"),
+        (&internal, "/internal/health"),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "expected 503 on {uri} when traffic engine requires reopening"
+        );
+    }
+}

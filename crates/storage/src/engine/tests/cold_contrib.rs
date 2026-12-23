@@ -2547,3 +2547,85 @@ fn pressure_automatic_target_still_spills_at_session_limit() {
     assert!(engine.hot_sessions_bytes().unwrap() <= limit);
     assert_eq!(totals(&engine.query_window(ALL).unwrap()), [30, 15, 4, 2]);
 }
+
+#[test]
+fn checkpoint_disk_output_uses_archived_part_size_instead_of_row_count_inflation() {
+    let (_dir, mut engine) = setup();
+    // Seal 600 distinct minute-bucket rows into archived Parquet parts.
+    let mut seq = 1u64;
+    for minute in 0..10u64 {
+        let ts = BASE + minute * 60_000;
+        let mut input = batch(seq, ts, 10);
+        let template = input.flows.pop().unwrap();
+        let mut flows = Vec::with_capacity(60);
+        for index in 0..60u8 {
+            let mut flow = template.clone();
+            flow.client_port = 10_000 + u32::from(index);
+            flow.remote_ip = vec![198, 51, 100, index + 1];
+            flows.push(flow);
+        }
+        input.flows = flows;
+        engine.append_batch(&input, &[], ts).unwrap();
+        seq += 1;
+    }
+    // Archive minute parts into cold traffic archive (past the hot minute window).
+    let archive_at = BASE + 4 * 3_600_000;
+    engine.maintain_traffic(archive_at, POLICY).unwrap();
+    let snapshot = engine
+        .archive
+        .snapshot()
+        .unwrap()
+        .expect("archived traffic");
+    let parts = snapshot.entries_for_query().unwrap();
+    assert!(!parts.is_empty());
+    let total_rows: u64 = parts.iter().map(|part| part.row_count).sum();
+    let total_size_bytes: u64 = parts.iter().map(|part| part.size_bytes).sum();
+    assert!(
+        total_rows >= 600,
+        "expected >= 600 archived rows, got {total_rows}"
+    );
+    let row_inflated_bytes = total_rows * COLD_FIXED_ROW_BYTES;
+    assert!(
+        total_size_bytes < row_inflated_bytes / 4,
+        "compressed Parquet size ({total_size_bytes}) should be much smaller than row_count * 512 ({row_inflated_bytes})"
+    );
+
+    // Advance layout past minute retention so all archived minute parts must roll up to hour tier.
+    let rollup_at = BASE + (u64::from(POLICY.minute_days) + 1) * 86_400_000;
+    let next_layout = engine
+        .projection()
+        .unwrap()
+        .traffic
+        .layout
+        .advance(rollup_at, POLICY)
+        .unwrap();
+    let estimate = engine.checkpoint_disk_output(next_layout, None).unwrap();
+    assert!(
+        estimate < row_inflated_bytes,
+        "rollup estimate ({estimate}) must use archived part size_bytes ({total_size_bytes}) instead of row_count * 512 ({row_inflated_bytes})"
+    );
+
+    // Rollup must succeed even when temp_limit is tighter than the old row_count * 512 inflation.
+    let tight_temp_limit = estimate + 64 * 1024;
+    assert!(tight_temp_limit < row_inflated_bytes);
+    engine.set_test_budgets(
+        DEFAULT_HOT_CONTRIB_BUDGET,
+        DEFAULT_COLD_CONTRIB_BUDGET,
+        tight_temp_limit,
+    );
+    engine.maintain_traffic(rollup_at, POLICY).unwrap();
+    assert_eq!(totals(&engine.query_window(ALL).unwrap())[0], 600 * 10);
+}
+
+#[test]
+fn engine_marks_reopen_required_when_projection_is_missing() {
+    let (_dir, mut engine) = setup();
+    let handle = engine.reopen_required_handle();
+    assert!(!engine.requires_reopen());
+    assert!(!handle.load(Ordering::Acquire));
+
+    let _ = engine.projection.take();
+    assert!(engine.projection().is_err());
+    assert!(handle.load(Ordering::Acquire));
+    assert!(engine.requires_reopen());
+}
