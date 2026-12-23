@@ -16,10 +16,20 @@ import {
 } from "@/i18n/config";
 import enMessages from "@/i18n/messages/en.json";
 import zhCnMessages from "@/i18n/messages/zh-CN.json";
+import ruMessages from "@/i18n/messages/ru.json";
+import frMessages from "@/i18n/messages/fr.json";
+import deMessages from "@/i18n/messages/de.json";
+import jaMessages from "@/i18n/messages/ja.json";
+import koMessages from "@/i18n/messages/ko.json";
 
 const MESSAGES_BY_LOCALE = {
   en: enMessages,
   "zh-CN": zhCnMessages,
+  ru: ruMessages,
+  fr: frMessages,
+  de: deMessages,
+  ja: jaMessages,
+  ko: koMessages,
 } as const;
 
 interface LocaleContextValue {
@@ -64,6 +74,21 @@ function resolveInitialLocale(): AppLocale {
         normalized.includes("zh-hans")
       ) {
         return "zh-CN";
+      }
+      if (normalized.startsWith("ru")) {
+        return "ru";
+      }
+      if (normalized.startsWith("fr")) {
+        return "fr";
+      }
+      if (normalized.startsWith("de")) {
+        return "de";
+      }
+      if (normalized.startsWith("ja")) {
+        return "ja";
+      }
+      if (normalized.startsWith("ko")) {
+        return "ko";
       }
       if (normalized.startsWith("en")) {
         return "en";

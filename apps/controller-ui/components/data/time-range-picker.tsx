@@ -3,7 +3,18 @@
 import React from "react";
 import { Calendar } from "lucide-react";
 import { useLocale, useTranslations } from "use-intl";
-import { zhCN, enUS } from "date-fns/locale";
+import { zhCN, enUS, ru, fr, de, ja, ko } from "date-fns/locale";
+import type { Locale as DateFnsLocale } from "date-fns";
+
+const DATE_FNS_LOCALES: Record<string, DateFnsLocale> = {
+  en: enUS,
+  "zh-CN": zhCN,
+  ru,
+  fr,
+  de,
+  ja,
+  ko,
+};
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import {
@@ -39,7 +50,7 @@ export function TimeRangePicker({
   const tActions = useTranslations("common.actions");
   const tA11y = useTranslations("accessibility.customTimeRange");
   const localeCode = useLocale();
-  const dateFnsLocale = localeCode === "zh-CN" ? zhCN : enUS;
+  const dateFnsLocale = DATE_FNS_LOCALES[localeCode] ?? enUS;
 
   const defaultOptions: { value: TimeRangeValue; label: string }[] = [
     { value: "1h", label: t("range1h") },

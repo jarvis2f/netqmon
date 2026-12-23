@@ -60,33 +60,36 @@ export function LanguageSwitcher({
 
   if (variant === "auth") {
     return (
-      <div
-        className={cn(
-          "inline-flex items-center gap-1.5 text-xs text-zinc-400",
-          className,
-        )}
-      >
-        <Globe className="size-3.5 text-zinc-500" />
-        <div className="flex items-center gap-1">
-          {locales.map((loc, idx) => (
-            <React.Fragment key={loc}>
-              {idx > 0 && <span className="text-zinc-600">·</span>}
-              <button
-                type="button"
-                onClick={() => handleLocaleChange(loc)}
-                className={cn(
-                  "px-1 py-0.5 rounded transition-colors text-xs font-medium cursor-pointer",
-                  currentLocale === loc
-                    ? "text-sky-400 font-semibold"
-                    : "text-slate-400 hover:text-slate-200",
-                )}
-                aria-pressed={currentLocale === loc}
+      <div className={cn("relative inline-flex items-center", className)}>
+        <Select
+          value={currentLocale}
+          onValueChange={(val) => handleLocaleChange(val as AppLocale)}
+        >
+          <SelectTrigger
+            size="sm"
+            aria-label={t("switchLanguage")}
+            className="h-auto gap-1.5 border-0 bg-transparent px-1 py-0.5 text-xs font-medium text-slate-300 hover:bg-transparent hover:text-white focus-visible:ring-sky-400"
+          >
+            <Globe className="size-3.5 text-slate-400 shrink-0" />
+            <SelectValue className="text-slate-200">
+              {localeLabels[currentLocale]}
+            </SelectValue>
+          </SelectTrigger>
+          <SelectContent
+            align="end"
+            className="border-white/10 bg-slate-950/95 text-slate-200 backdrop-blur-xl"
+          >
+            {locales.map((loc) => (
+              <SelectItem
+                key={loc}
+                value={loc}
+                className="text-slate-200 hover:bg-white/10 focus:bg-white/10 focus:text-white"
               >
                 {localeLabels[loc]}
-              </button>
-            </React.Fragment>
-          ))}
-        </div>
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
       </div>
     );
   }
