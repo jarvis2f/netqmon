@@ -808,7 +808,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
     let mut next_sample_budget_gc = Instant::now() + SAMPLE_BUDGET_GC_INTERVAL;
     let mut sample_budget_gc = SampleBudgetGc::default();
     let mut deferred_sample_events = VecDeque::new();
-    let mut pending_flows = netqmon_protocol::TelemetryFlows::default();
+    let mut pending_flows = telemetry::PendingFlows::default();
     let mut ignored_flow_bytes = 0_u64;
     let mut ignored_flow_packets = 0_u64;
     let mut policy_flow_cache_full = 0_u64;
@@ -1656,7 +1656,12 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                 }),
                 ..TelemetryBatch::default()
             };
-            telemetry_queue.submit((batch, std::mem::take(&mut pending_flows)));
+            let mut flow_batches = pending_flows.take_batches().into_iter();
+            let first = flow_batches.next().unwrap_or_default();
+            telemetry_queue.submit((batch, first));
+            for flows in flow_batches {
+                telemetry_queue.submit((telemetry::flow_batch(sent_at), flows));
+            }
             next_batch = now + batch_interval;
         }
         let next_wakeup = next_poll.min(next_batch).min(next_interface_reconcile);

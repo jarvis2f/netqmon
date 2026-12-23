@@ -155,6 +155,8 @@ telemetry_retry_buffer_bytes = 8388608      # 重试队列最大内存（字节�
 telemetry_timeout_ms = 30000                # 单次上传的总超时（毫秒），超时后重发同一批次
                                             # 应大于 Collector 最慢的单批处理耗时；
                                             # 重试间隔按 1s、2s、4s… 递增，上限 30s
+                                            # 每批最多 5,000 条流；被 Collector 以 4xx 拒绝的批次
+                                            # 会被丢弃并计入 dropped 指标，不再阻塞队列
 
 # 流空闲超时判断
 tcp_idle_timeout_seconds = 120              # TCP 流无报文关闭超时
