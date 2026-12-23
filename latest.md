@@ -1,30 +1,30 @@
-## Controller replay performance — `7d4716863b65`
+## Controller replay performance — `5ba6a8c4c4cc`
 
-- Run: 2026-12-23T13:24:24.608764+00:00 ([workflow run](https://github.com/jarvis2f/netqmon/actions/runs/51342672462))
-- Runner: Linux x86_64, 4 vCPU, `GitHub Actions 1000007106`
+- Run: 2026-12-23T13:36:41.387448+00:00 ([workflow run](https://github.com/jarvis2f/netqmon/actions/runs/51345214435))
+- Runner: Linux x86_64, 4 vCPU, `GitHub Actions 1000007130`
 - Config: sessions=200000, devices=200, flow_batch=128, concurrency=2, idle=120s, memory_limit=2048MiB(enforced=True, method=systemd-run-user-scope+cpu), cpu_quota=200%, hot_session_max=268435456B, classifier=mock-classifierd
-- Previous: `0046ab0753a3` (2026-12-23T13:17:44.862278+00:00) ([run](https://github.com/jarvis2f/netqmon/actions/runs/51341251967))
+- Previous: `7d4716863b65` (2026-12-23T13:24:24.608764+00:00) ([run](https://github.com/jarvis2f/netqmon/actions/runs/51342672462))
 
 | Metric | Previous | Current | Change |
 |---|---:|---:|---:|
-| Throughput (sessions/s) | 2054.2 | 4164.5 | +102.7%, 2.03× (better) |
-| Replay elapsed (s) | 97.4 | 48.0 | -50.7%, 0.49× (better) |
-| ACK p95 (ms) | 296.2 | 241.0 | -18.6% (better) |
-| Ingest CPU (% of one core) | 84.13 | 101.24 | +20.3% (worse) |
-| Ingest CPU (core-seconds) | 82.00 | 48.92 | -40.3% (better) |
-| Idle CPU (% of one core) | 7.14 | 8.19 | +14.7% (worse) |
-| Ingest query p95, worst endpoint (ms) | 250.3 | 279.3 | +11.6% (worse) |
-| Ingest query max, worst endpoint (ms) | 2796.6 | 302.6 | -89.2%, 0.11× (better) |
-| Idle query p95, worst endpoint (ms) | 85.5 | 62.4 | -27.0% (better) |
-| Memory peak (MiB) | 1243.7 | 1622.5 | +30.5% (worse) |
-| Ingest memory sampled max current (MiB) | 1241.4 | 1202.7 | -3.1% (better) |
-| Ingest memory sampled max anon (MiB) | 1041.5 | 983.2 | -5.6% (better) |
-| Idle memory last current (MiB) | 743.6 | 856.5 | +15.2% (worse) |
-| Storage total (MiB) | 110.8 | 109.9 | -0.8% (better) |
-| Storage DB (MiB) | 70.7 | 71.5 | +1.2% (worse) |
-| Storage traffic archive (MiB) | 40.2 | 38.4 | -4.4% (better) |
-| Maintenance max pause (ms) | 2799.0 | 3853.0 | +37.7% (worse) |
-| Slow telemetry batches (count) | 2 | 0 | -100.0%, 0.00× (better) |
+| Throughput (sessions/s) | 4164.5 | 2605.1 | -37.4% (worse) |
+| Replay elapsed (s) | 48.0 | 76.8 | +59.9%, 1.60× (worse) |
+| ACK p95 (ms) | 241.0 | 240.0 | -0.4% (better) |
+| Ingest CPU (% of one core) | 101.24 | 88.76 | -12.3% (better) |
+| Ingest CPU (core-seconds) | 48.92 | 68.18 | +39.4% (worse) |
+| Idle CPU (% of one core) | 8.19 | 5.63 | -31.3% (better) |
+| Ingest query p95, worst endpoint (ms) | 279.3 | 217.2 | -22.2% (better) |
+| Ingest query max, worst endpoint (ms) | 302.6 | 2658.2 | +778.4%, 8.78× (worse) |
+| Idle query p95, worst endpoint (ms) | 62.4 | 42.6 | -31.8% (better) |
+| Memory peak (MiB) | 1622.5 | 1451.1 | -10.6% (better) |
+| Ingest memory sampled max current (MiB) | 1202.7 | 1449.1 | +20.5% (worse) |
+| Ingest memory sampled max anon (MiB) | 983.2 | 1201.9 | +22.2% (worse) |
+| Idle memory last current (MiB) | 856.5 | 763.1 | -10.9% (better) |
+| Storage total (MiB) | 109.9 | 111.6 | +1.6% (worse) |
+| Storage DB (MiB) | 71.5 | 71.5 | -0.1% (better) |
+| Storage traffic archive (MiB) | 38.4 | 40.1 | +4.6% (worse) |
+| Maintenance max pause (ms) | 3853.0 | 2754.0 | -28.5% (better) |
+| Slow telemetry batches (count) | 0 | 2 | — |
 | Replay errors + rejected rows | 0 | 0 | 0.0% (flat) |
 | Query errors | 0 | 0 | 0.0% (flat) |
 
@@ -32,26 +32,26 @@
 
 | Endpoint | Prev p95 (ms) | Cur p95 (ms) | Δ p95 | Prev max (ms) | Cur max (ms) | Δ max |
 |---|---:|---:|---:|---:|---:|---:|
-| `/internal/applications?limit=50` | 81.0 | 52.1 | -35.7% (better) | 112.8 | 88.7 | -21.4% (better) |
-| `/internal/clients?limit=50` | 88.5 | 59.8 | -32.4% (better) | 280.4 | 81.5 | -70.9%, 0.29× (better) |
-| `/internal/flows?limit=20` | 65.0 | 33.0 | -49.3% (better) | 149.9 | 62.8 | -58.1%, 0.42× (better) |
-| `/internal/insights` | 250.3 | 279.3 | +11.6% (worse) | 314.3 | 302.6 | -3.7% (better) |
-| `/internal/overview?summary=true` | 67.1 | 23.5 | -64.9%, 0.35× (better) | 196.9 | 50.9 | -74.1%, 0.26× (better) |
-| `/internal/traffic` | 71.7 | 47.1 | -34.2% (better) | 2796.6 | 67.6 | -97.6%, 0.02× (better) |
+| `/internal/applications?limit=50` | 52.1 | 58.9 | +13.2% (worse) | 88.7 | 139.0 | +56.7%, 1.57× (worse) |
+| `/internal/clients?limit=50` | 59.8 | 66.7 | +11.5% (worse) | 81.5 | 110.6 | +35.8% (worse) |
+| `/internal/flows?limit=20` | 33.0 | 53.4 | +62.1%, 1.62× (worse) | 62.8 | 123.6 | +96.8%, 1.97× (worse) |
+| `/internal/insights` | 279.3 | 217.2 | -22.2% (better) | 302.6 | 268.5 | -11.3% (better) |
+| `/internal/overview?summary=true` | 23.5 | 45.4 | +93.0%, 1.93× (worse) | 50.9 | 2658.2 | +5122.5%, 52.22× (worse) |
+| `/internal/traffic` | 47.1 | 45.4 | -3.6% (better) | 67.6 | 280.3 | +314.4%, 4.14× (worse) |
 
 ### Idle query latency
 
 | Endpoint | Prev p95 (ms) | Cur p95 (ms) | Δ p95 |
 |---|---:|---:|---:|
-| `/internal/applications?limit=50` | 26.9 | 25.1 | -6.7% (better) |
-| `/internal/clients?limit=50` | 32.2 | 25.2 | -21.7% (better) |
-| `/internal/flows?limit=20` | 14.8 | 12.7 | -14.3% (better) |
-| `/internal/insights` | 85.5 | 62.4 | -27.0% (better) |
-| `/internal/overview?summary=true` | 3.8 | 3.3 | -11.9% (better) |
-| `/internal/traffic` | 6.0 | 4.8 | -19.6% (better) |
+| `/internal/applications?limit=50` | 25.1 | 18.0 | -28.4% (better) |
+| `/internal/clients?limit=50` | 25.2 | 25.6 | +1.8% (worse) |
+| `/internal/flows?limit=20` | 12.7 | 17.6 | +39.1% (worse) |
+| `/internal/insights` | 62.4 | 42.6 | -31.8% (better) |
+| `/internal/overview?summary=true` | 3.3 | 3.7 | +10.5% (worse) |
+| `/internal/traffic` | 4.8 | 5.2 | +6.8% (worse) |
 
 - Worst ingest p95 endpoint: `/internal/insights`
-- Archive files (sessions/contrib/traffic): 43/9/22
+- Archive files (sessions/contrib/traffic): 45/17/22
 - Memory events: max=0, high=0, oom_kill=0
 - Published history: [jarvis2f/netqmon@benchmark-results](https://github.com/jarvis2f/netqmon/blob/benchmark-results/latest.md)
 
