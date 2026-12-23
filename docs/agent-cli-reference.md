@@ -235,6 +235,9 @@ telemetry_retry_buffer_bytes = 8388608      # Maximum memory for retry buffer (b
 telemetry_timeout_ms = 30000                # Total time for one upload before the batch is retried
                                             # Keep this above the Collector's slowest batch ingest;
                                             # retries back off 1s, 2s, 4s, ... up to 30s
+                                            # Batches carry at most 5,000 flows; a batch the
+                                            # Collector rejects with a 4xx is dropped and counted in
+                                            # the dropped metrics instead of blocking the queue
 
 # Idle connection timeouts
 tcp_idle_timeout_seconds = 120              # TCP connection idle timeout before emitting close event

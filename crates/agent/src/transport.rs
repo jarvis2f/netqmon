@@ -32,6 +32,9 @@ const MAX_SEND_RETRY_DELAY: Duration = Duration::from_secs(30);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_ENROLL_RETRY_DELAY: Duration = Duration::from_secs(30);
 const COMPRESSION_THRESHOLD_BYTES: usize = 1_024;
+/// Mirrors the Collector's per-batch probe result limit; excess results stay
+/// queued for the next batch instead of failing validation there.
+const MAX_PROBE_RESULTS_PER_BATCH: usize = 64;
 
 pub(super) struct TelemetryQueue {
     buffer: Option<Arc<TelemetryBuffer>>,
@@ -92,13 +95,17 @@ impl TransportStats {
     }
 
     fn record_dropped(&self, batch: &QueuedTelemetry) {
-        self.dropped_batches.fetch_add(1, Ordering::Relaxed);
-        self.dropped_flows
-            .fetch_add(batch.flows.count(), Ordering::Relaxed);
-        self.dropped_bytes.fetch_add(
+        self.record_dropped_parts(
+            batch.flows.count(),
             u64::try_from(batch.encoded_bytes).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
         );
+    }
+
+    fn record_dropped_parts(&self, flows: u64, encoded_bytes: u64) {
+        self.dropped_batches.fetch_add(1, Ordering::Relaxed);
+        self.dropped_flows.fetch_add(flows, Ordering::Relaxed);
+        self.dropped_bytes
+            .fetch_add(encoded_bytes, Ordering::Relaxed);
     }
 }
 
@@ -323,7 +330,7 @@ pub(crate) struct Credentials {
     pub(crate) agent_token: String,
 }
 
-#[allow(clippy::needless_pass_by_value)]
+#[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
 fn sender_loop(
     settings: SenderSettings,
     buffer: Arc<TelemetryBuffer>,
@@ -345,7 +352,9 @@ fn sender_loop(
             break;
         }
         let QueuedTelemetry {
-            mut batch, flows, ..
+            mut batch,
+            flows,
+            encoded_bytes,
         } = match buffer.pop_timeout(SHUTDOWN_POLL_INTERVAL) {
             PopBatch::Batch(batch) => batch,
             PopBatch::Closed => break,
@@ -355,7 +364,11 @@ fn sender_loop(
         sequence = sequence.saturating_add(1);
         batch.boot_id.clone_from(&settings.boot_id);
         batch.sequence = sequence;
-        batch.probe_results.append(&mut probe_results);
+        let probe_slots = MAX_PROBE_RESULTS_PER_BATCH.saturating_sub(batch.probe_results.len());
+        let probe_take = probe_results.len().min(probe_slots);
+        batch
+            .probe_results
+            .extend(probe_results.drain(..probe_take));
         let batch_flow_count = flows.count();
         let batch_byte_count = flows.bytes();
 
@@ -415,6 +428,20 @@ fn sender_loop(
                     credentials = None;
                     credentials_events.send_replace(None);
                     enroll_retry_delay = RETRY_DELAY;
+                }
+                Err(SendError::Rejected { status, detail }) => {
+                    if shutdown.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    eprintln!(
+                        "telemetry batch rejected by collector: HTTP {status} ({detail}); dropping {batch_flow_count} flows instead of retrying"
+                    );
+                    stats.record_dropped_parts(
+                        batch_flow_count,
+                        u64::try_from(encoded_bytes).unwrap_or(u64::MAX),
+                    );
+                    send_retry.reset();
+                    break;
                 }
                 Err(SendError::Other(error)) => {
                     if shutdown.load(Ordering::Relaxed) {
@@ -522,7 +549,28 @@ fn enroll(
 
 enum SendError {
     Unauthorized,
+    /// The Collector refused this batch permanently (a 4xx other than the
+    /// retryable or credential statuses). Resending the same payload cannot
+    /// succeed, so the sender drops it instead of blocking the queue behind it.
+    Rejected {
+        status: u16,
+        detail: String,
+    },
     Other(anyhow::Error),
+}
+
+fn response_detail(body: &[u8]) -> String {
+    const LIMIT: usize = 200;
+    let text = String::from_utf8_lossy(body);
+    let detail = text.trim();
+    if detail.is_empty() {
+        return "(no body)".to_owned();
+    }
+    let mut snippet: String = detail.chars().take(LIMIT).collect();
+    if detail.chars().count() > LIMIT {
+        snippet.push('…');
+    }
+    snippet
 }
 
 fn send_batch(
@@ -560,8 +608,18 @@ fn send_batch(
             .map(|response| response.probe_requests)
             .map_err(|error| SendError::Other(error.into())),
         401 | 403 => Err(SendError::Unauthorized),
+        408 | 429 => Err(SendError::Other(anyhow!(
+            "collector returned HTTP {}: {}",
+            response.status,
+            response_detail(&response.body)
+        ))),
+        status @ 400..=499 => Err(SendError::Rejected {
+            status,
+            detail: response_detail(&response.body),
+        }),
         status => Err(SendError::Other(anyhow!(
-            "collector returned HTTP {status}"
+            "collector returned HTTP {status}: {}",
+            response_detail(&response.body)
         ))),
     }
 }
@@ -821,6 +879,16 @@ mod tests {
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn response_detail_is_bounded_for_logs() {
+        assert_eq!(response_detail(b""), "(no body)");
+        assert_eq!(response_detail(b"  too many flows  \n"), "too many flows");
+        let long = "x".repeat(500);
+        let detail = response_detail(long.as_bytes());
+        assert_eq!(detail.chars().count(), 201);
+        assert!(detail.ends_with('…'));
     }
 
     #[test]
@@ -1200,6 +1268,137 @@ mod tests {
                 agent_token: "token-new".into(),
             })
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sender_loop_drops_a_permanently_rejected_batch_and_sends_the_next() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server_shutdown = Arc::clone(&shutdown);
+        let (captured_tx, captured_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut attempt = 0;
+            while attempt < 2
+                && std::time::Instant::now() < deadline
+                && !server_shutdown.load(Ordering::Relaxed)
+            {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let Ok((request_line, headers, body)) = read_http_request(&mut stream) else {
+                    break;
+                };
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                let _ = captured_tx.send((path, headers, body));
+                if attempt == 0 {
+                    write_http_response(
+                        &mut stream,
+                        "413 Payload Too Large",
+                        b"too many flows in telemetry batch",
+                    );
+                } else {
+                    write_http_response(&mut stream, "204 No Content", &[]);
+                }
+                attempt += 1;
+            }
+        });
+
+        let directory = tempdir().unwrap();
+        let credential_path = directory.path().join("credentials.toml");
+        save_credentials(
+            &credential_path,
+            &Credentials {
+                gateway_id: "gateway".into(),
+                agent_token: "token".into(),
+            },
+        )
+        .unwrap();
+
+        let stats = Arc::new(TransportStats::default());
+        let buffer = Arc::new(TelemetryBuffer::new(64 * 1024, Arc::clone(&stats)));
+        let dropped_flow = test_flow("dropped", 1, 1, 1);
+        let kept_flows = vec![test_flow("kept-1", 2, 3, 1), test_flow("kept-2", 4, 5, 1)];
+        for flows in [vec![dropped_flow.clone()], kept_flows.clone()] {
+            let batch = TelemetryBatch {
+                sent_at: 123,
+                agent_version: "test-version".into(),
+                protocol_version: PROTOCOL_VERSION,
+                ..TelemetryBatch::default()
+            };
+            let mut packed = TelemetryFlows::default();
+            for flow in flows {
+                packed.push(flow);
+            }
+            buffer.push((batch, packed));
+        }
+
+        let (credentials_tx, _credentials_rx) = watch::channel(None);
+        let settings = SenderSettings {
+            controller_url: format!("http://{address}"),
+            enrollment_token: String::new(),
+            credential_path,
+            boot_id: "boot-drop".into(),
+            gateway_name: "gateway-name".into(),
+            telemetry_timeout: Duration::from_secs(2),
+        };
+        let worker_buffer = Arc::clone(&buffer);
+        let worker_shutdown = Arc::clone(&shutdown);
+        let worker_stats = Arc::clone(&stats);
+        let worker = thread::spawn(move || {
+            sender_loop(
+                settings,
+                worker_buffer,
+                worker_shutdown,
+                worker_stats,
+                credentials_tx,
+            );
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while stats.sent_batches.load(Ordering::Relaxed) == 0
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        shutdown.store(true, Ordering::Relaxed);
+        buffer.close();
+        worker.join().unwrap();
+        server.join().unwrap();
+
+        let captured: Vec<_> = captured_rx.try_iter().collect();
+        assert_eq!(
+            captured.len(),
+            2,
+            "the rejected batch must be dropped, not retried"
+        );
+        let rejected = decode_telemetry_batch(&captured[0].2, ContentEncoding::Identity).unwrap();
+        assert_eq!(rejected.sequence, 1);
+        assert_eq!(rejected.flows, vec![dropped_flow]);
+        let accepted = decode_telemetry_batch(&captured[1].2, ContentEncoding::Identity).unwrap();
+        assert_eq!(accepted.sequence, 2);
+        assert_eq!(accepted.flows, kept_flows);
+
+        assert_eq!(stats.sent_batches.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.sent_flows.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.dropped_batches.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.dropped_flows.load(Ordering::Relaxed), 1);
+        assert!(stats.dropped_bytes.load(Ordering::Relaxed) > 0);
+        assert_eq!(stats.queue_depth.load(Ordering::Relaxed), 0);
     }
 
     #[cfg(target_os = "linux")]

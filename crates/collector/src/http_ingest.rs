@@ -276,38 +276,66 @@ pub(crate) async fn telemetry(
     let ingest_state = state.clone();
     let gateway_id = identity.gateway_id;
     let outcome = match tokio::task::spawn_blocking(move || {
+        // Batches refused before ingest leave no other trace, so the reason is
+        // logged here; otherwise an operator only sees the 4xx on the agent.
+        let reject = |status: StatusCode, message: &str, batch: Option<&TelemetryBatch>| {
+            tracing::warn!(
+                gateway_id = %gateway_id,
+                status = status.as_u16(),
+                reason = message,
+                encoded_bytes,
+                flows = batch.map_or(0, |batch| batch.flows.len()),
+                discovery_observations =
+                    batch.map_or(0, |batch| batch.device_discovery_observations.len()),
+                probe_results = batch.map_or(0, |batch| batch.probe_results.len()),
+                "telemetry batch rejected before ingest"
+            );
+            error(status, message)
+        };
         let batch = match decode_telemetry_batch(&body, encoding) {
             Ok(batch) => batch,
             Err(DecodeError::TooLarge) => {
-                return Err(error(
+                return Err(reject(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "decoded batch is too large",
+                    None,
                 ));
             }
-            Err(_) => return Err(error(StatusCode::BAD_REQUEST, "invalid telemetry batch")),
+            Err(_) => {
+                return Err(reject(
+                    StatusCode::BAD_REQUEST,
+                    "invalid telemetry batch",
+                    None,
+                ));
+            }
         };
         if let Err(metadata) = validate_batch_metadata(&batch) {
-            return Err(error(
+            let message = metadata.to_string();
+            return Err(reject(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                &metadata.to_string(),
+                &message,
+                Some(&batch),
             ));
         }
         if batch.gateway_id != gateway_id {
-            return Err(error(
+            return Err(reject(
                 StatusCode::FORBIDDEN,
                 "gateway_id does not match agent token",
+                Some(&batch),
             ));
         }
         if batch.flows.len() > MAX_FLOWS_PER_BATCH {
-            return Err(error(
+            return Err(reject(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "too many flows in telemetry batch",
+                Some(&batch),
             ));
         }
         if batch.device_discovery_observations.len() > MAX_DISCOVERY_OBSERVATIONS_PER_BATCH {
-            return Err(error(
+            return Err(reject(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "too many device discovery observations in telemetry batch",
+                Some(&batch),
             ));
         }
         if batch.probe_results.len() > MAX_PROBE_RESULTS_PER_BATCH
@@ -320,9 +348,10 @@ pub(crate) async fn telemetry(
                 )
             })
         {
-            return Err(error(
+            return Err(reject(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "invalid probe results",
+                Some(&batch),
             ));
         }
         let flow_count = batch.flows.len();

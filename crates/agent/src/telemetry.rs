@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -5,8 +6,9 @@ use netqmon_protocol::v1::{
     DeviceObservation as WireDeviceObservation, DhcpMetadata as WireDhcpMetadata,
     Direction as WireDirection, DnsObservation as WireDnsObservation,
     DnsRecordType as WireDnsRecordType, FlowDelta as WireFlowDelta, FlowLifecycle,
-    FlowScope as WireFlowScope, NatType as WireNatType, PathType as WirePathType,
+    FlowScope as WireFlowScope, NatType as WireNatType, PathType as WirePathType, TelemetryBatch,
 };
+use netqmon_protocol::{PROTOCOL_VERSION, TelemetryFlows};
 
 use crate::device::DeviceObservation;
 use crate::dns_observation::{DnsObservation, DnsRecordType};
@@ -170,6 +172,82 @@ fn wire_nat(nat: NatInfo) -> WireNatType {
     }
 }
 
+/// Maximum flow deltas carried by one telemetry batch.
+///
+/// The Collector rejects batches above its own 10,000-flow limit with HTTP
+/// 413, and the agent cannot know how many flows a poll will change. Splitting
+/// at half that limit leaves headroom for a burst and stops one oversized poll
+/// from wedging the sender behind a batch the Collector will never accept.
+pub(super) const MAX_FLOWS_PER_TELEMETRY_BATCH: usize = 5_000;
+
+/// Accumulates flow deltas into chunks that each stay under the per-batch flow
+/// limit, without retaining per-flow heap allocations.
+pub(crate) struct PendingFlows {
+    limit: usize,
+    pending: TelemetryFlows,
+    full: VecDeque<TelemetryFlows>,
+}
+
+impl Default for PendingFlows {
+    fn default() -> Self {
+        Self::with_limit(MAX_FLOWS_PER_TELEMETRY_BATCH)
+    }
+}
+
+impl PendingFlows {
+    fn with_limit(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            pending: TelemetryFlows::default(),
+            full: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, flow: WireFlowDelta) {
+        let count = usize::try_from(self.pending.count()).unwrap_or(usize::MAX);
+        if count >= self.limit {
+            self.full.push_back(std::mem::take(&mut self.pending));
+        }
+        self.pending.push(flow);
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.full.iter().fold(self.pending.bytes(), |total, chunk| {
+            total.saturating_add(chunk.bytes())
+        })
+    }
+
+    pub(crate) fn packets(&self) -> u64 {
+        self.full
+            .iter()
+            .fold(self.pending.packets(), |total, chunk| {
+                total.saturating_add(chunk.packets())
+            })
+    }
+
+    /// Drains the accumulated flows as batches in send order. Always yields at
+    /// least one (possibly empty) batch so heartbeat metadata keeps flowing.
+    pub(crate) fn take_batches(&mut self) -> Vec<TelemetryFlows> {
+        let mut batches: Vec<TelemetryFlows> = self.full.drain(..).collect();
+        let pending = std::mem::take(&mut self.pending);
+        if pending.count() > 0 || batches.is_empty() {
+            batches.push(pending);
+        }
+        batches
+    }
+}
+
+/// Envelope for a flow-only overflow batch. The first batch of a report cycle
+/// carries health, DNS and device observations; the rest carry flows only.
+pub(super) fn flow_batch(sent_at: u64) -> TelemetryBatch {
+    TelemetryBatch {
+        sent_at,
+        agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        ..TelemetryBatch::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
@@ -180,6 +258,55 @@ mod tests {
     use crate::normalization::FlowScope;
 
     use super::*;
+
+    #[test]
+    fn pending_flows_splits_at_the_batch_limit_and_preserves_totals() {
+        let mut pending = PendingFlows::with_limit(2);
+        for _ in 0..5 {
+            pending.push(WireFlowDelta {
+                upload_bytes: 10,
+                download_bytes: 20,
+                packets: 3,
+                ..WireFlowDelta::default()
+            });
+        }
+        assert_eq!(pending.bytes(), 150);
+        assert_eq!(pending.packets(), 15);
+
+        let batches = pending.take_batches();
+        let counts: Vec<u64> = batches.iter().map(TelemetryFlows::count).collect();
+        assert_eq!(counts, [2, 2, 1]);
+        assert_eq!(batches.iter().map(TelemetryFlows::bytes).sum::<u64>(), 150);
+        assert_eq!(batches.iter().map(TelemetryFlows::packets).sum::<u64>(), 15);
+
+        // The cycle has been drained; the next one starts with one empty batch.
+        let next = pending.take_batches();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].count(), 0);
+    }
+
+    #[test]
+    fn pending_flows_does_not_add_an_empty_tail_for_exact_multiples() {
+        let mut pending = PendingFlows::with_limit(2);
+        for _ in 0..4 {
+            pending.push(WireFlowDelta::default());
+        }
+        let batches = pending.take_batches();
+        let counts: Vec<u64> = batches.iter().map(TelemetryFlows::count).collect();
+        assert_eq!(counts, [2, 2]);
+    }
+
+    #[test]
+    fn flow_only_batch_carries_valid_metadata() {
+        let mut batch = flow_batch(1_700_000_000_000);
+        batch.gateway_id = "gateway".into();
+        batch.boot_id = "boot".into();
+        batch.sequence = 1;
+        netqmon_protocol::validate_batch_metadata(&batch).unwrap();
+        assert!(batch.dns_observations.is_empty());
+        assert!(batch.device_observations.is_empty());
+        assert!(batch.health.is_none());
+    }
 
     #[test]
     fn maps_download_delta_and_monotonic_timestamps() {
