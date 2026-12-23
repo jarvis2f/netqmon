@@ -25,6 +25,27 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+fn lookup_client(storage: &netqmon_storage::Storage, gateway: &str, mac: &[u8]) -> Option<String> {
+    let Some(db) = storage.sqlite_connection() else {
+        return Some(netqmon_storage::clickhouse::behavior_device_id(mac).to_string());
+    };
+    let id = (|| {
+        let mut stmt = db
+            .prepare_cached("SELECT id FROM devices WHERE gateway_id=? AND mac=?")
+            .ok()?;
+        stmt.query_row(params![gateway, mac], |row| row.get::<_, i64>(0))
+            .ok()
+            .map(|id| id.to_string())
+    })();
+    // `query_reader()` opens `BEGIN DEFERRED` for snapshot consistency. End
+    // that read transaction after each lookup so this long-lived worker does
+    // not pin a SQLite WAL snapshot and block WAL truncation.
+    if let Err(error) = db.execute_batch("COMMIT; BEGIN DEFERRED") {
+        tracing::warn!(%error, "quality attribution reader snapshot reset failed");
+    }
+    id
+}
+
 pub(super) fn spawn(state: CollectorState) {
     let (sender, mut receiver) = tokio::sync::mpsc::channel(2048);
     let quality = std::sync::Arc::downgrade(&state.quality);
@@ -45,20 +66,7 @@ pub(super) fn spawn(state: CollectorState) {
                     *client = client.as_deref().and_then(|mac| {
                         let mac = hex::decode(mac.replace(':', "")).ok()?;
                         let storage = reader.as_ref()?;
-                        if let Some(db) = storage.sqlite_connection() {
-                            let mut stmt = db
-                                .prepare_cached(
-                                    "SELECT id FROM devices WHERE gateway_id=? AND mac=?",
-                                )
-                                .ok()?;
-                            stmt.query_row(params![gateway.as_str(), mac], |row| {
-                                row.get::<_, i64>(0)
-                            })
-                            .ok()
-                            .map(|id| id.to_string())
-                        } else {
-                            Some(netqmon_storage::clickhouse::behavior_device_id(&mac).to_string())
-                        }
+                        lookup_client(storage, gateway, &mac)
                     });
                 }
                 let Some(service) = quality.upgrade() else {
@@ -269,5 +277,68 @@ impl Evidence {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netqmon_storage::{SqliteStorage, Storage};
+
+    #[test]
+    fn device_lookup_releases_wal_snapshot_and_sees_new_devices() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("attribution-wal.db");
+        let writer = SqliteStorage::open_control_plane(&path).unwrap();
+        writer
+            .connection()
+            .pragma_update(None, "wal_autocheckpoint", 0)
+            .unwrap();
+        writer
+            .connection()
+            .execute_batch(
+                "INSERT INTO sites(id, name, created_at) VALUES ('site', 'test', 0);
+                 INSERT INTO gateways(
+                     id, site_id, name, agent_token_hash, agent_version, status, last_seen, created_at
+                 ) VALUES ('gateway', 'site', 'router', zeroblob(32), 'test', 'online', 0, 0);",
+            )
+            .unwrap();
+        let query_source = Storage::sqlite(SqliteStorage::open_control_plane(&path).unwrap());
+        let reader = query_source.query_reader().unwrap().unwrap();
+        let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        assert_eq!(lookup_client(&reader, "gateway", &mac), None);
+
+        writer
+            .connection()
+            .execute(
+                "INSERT INTO devices(gateway_id, mac, first_seen, last_seen)
+                 VALUES (?1, ?2, 0, 0)",
+                params!["gateway", &mac[..]],
+            )
+            .unwrap();
+        let id: i64 = writer
+            .connection()
+            .query_row(
+                "SELECT id FROM devices WHERE gateway_id='gateway' AND mac=?1",
+                params![&mac[..]],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            lookup_client(&reader, "gateway", &mac),
+            Some(id.to_string()),
+            "a long-lived reader must refresh its snapshot between lookups"
+        );
+        let checkpoint = SqliteStorage::checkpoint_wal_if_larger_than(&path, 1)
+            .unwrap()
+            .expect("inserts must leave WAL frames");
+        assert_eq!(
+            checkpoint.busy, 0,
+            "idle attribution reader must not pin the WAL snapshot: {checkpoint:?}"
+        );
     }
 }
