@@ -345,6 +345,7 @@ function withVisualScope(spec: PolicySpecV1): PolicySpecV1 {
 export function PoliciesDashboard({ username }: { username: string }) {
   const t = useTranslations("policies") as unknown as PolicyTranslate;
   const common = useTranslations("common");
+  const tA11y = useTranslations("accessibility");
   const [gatewayOptions, setGatewayOptions] = useState<PolicyOption[]>([]);
   const [gatewayId, setGatewayId] = useState("");
   const [pageData, setPageData] = useState<PolicyPage | null>(null);
@@ -677,6 +678,23 @@ export function PoliciesDashboard({ username }: { username: string }) {
                 }}
                 placeholder={t("searchPlaceholder")}
                 leftIcon={<Search className="size-3.5" />}
+                rightIcon={
+                  query ? (
+                    <button
+                      type="button"
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => {
+                        setQuery("");
+                        setPage(1);
+                      }}
+                      aria-label={tA11y("search.clear")}
+                      className="flex size-5 items-center justify-center rounded-sm text-foreground-muted transition-colors hover:bg-surface-hover hover:text-foreground"
+                    >
+                      <X className="size-3.5" />
+                    </button>
+                  ) : undefined
+                }
+                classNames={{ rightIcon: "right-2" }}
               />
             </label>
             <Select
@@ -2501,6 +2519,7 @@ function OptionPicker({
   onChange: (values: string[]) => void;
 }) {
   const t = useTranslations("policies") as unknown as PolicyTranslate;
+  const tA11y = useTranslations("accessibility");
   const [query, setQuery] = useState("");
   const [items, setItems] = useState<PolicyOption[]>([]);
   const [total, setTotal] = useState(0);
@@ -2568,16 +2587,30 @@ function OptionPicker({
           {help[kind]}
         </p>
       </div>
-      <label className="relative block">
+      <label className="block">
         <span className="sr-only">
           {t("fields.searchOption", { name: labels[kind] })}
         </span>
-        <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-foreground-muted" />
         <Input
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           placeholder={t("fields.searchOptionPlaceholder")}
-          className="h-9 pl-2 text-xs"
+          leftIcon={<Search className="size-3.5" />}
+          rightIcon={
+            query ? (
+              <button
+                type="button"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => setQuery("")}
+                aria-label={tA11y("search.clear")}
+                className="flex size-5 items-center justify-center rounded-sm text-foreground-muted transition-colors hover:bg-surface-hover hover:text-foreground"
+              >
+                <X className="size-3.5" />
+              </button>
+            ) : undefined
+          }
+          className="h-9 text-xs"
+          classNames={{ rightIcon: "right-2" }}
         />
       </label>
       {selectedLabels.length > 0 && (

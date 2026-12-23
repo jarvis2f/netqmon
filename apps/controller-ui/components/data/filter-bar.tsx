@@ -78,29 +78,36 @@ export function FilterBar({
     <div className={cn("flex flex-col gap-2 w-full", className)}>
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex items-center gap-2 flex-1 min-w-[240px] max-w-lg">
-          <div className="relative flex-1">
-            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 size-3.5 text-foreground-muted pointer-events-none z-10" />
+          <div className="flex-1">
             <Input
               ref={searchInputRef}
               type="text"
               value={searchValue}
               onChange={(e) => onSearchChange?.(e.target.value)}
               placeholder={searchPlaceholder}
-              className="pl-8 pr-12"
+              leftIcon={<Search className="size-3.5" />}
+              rightIcon={
+                searchValue ? (
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      onSearchChange?.("");
+                      searchInputRef.current?.focus();
+                    }}
+                    className="flex size-5 items-center justify-center rounded-sm text-foreground-muted transition-colors hover:bg-surface-hover hover:text-foreground"
+                    aria-label={tA11y("search.clear")}
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                ) : (
+                  <kbd className="hidden sm:inline-block pointer-events-none rounded border border-border bg-surface-subtle px-1.5 py-0.5 font-mono text-[10px] leading-none text-foreground-muted">
+                    /
+                  </kbd>
+                )
+              }
+              classNames={{ rightIcon: "right-2" }}
             />
-            {searchValue ? (
-              <button
-                onClick={() => onSearchChange?.("")}
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-foreground-muted hover:text-foreground p-0.5 cursor-pointer"
-                aria-label={tA11y("search.clear")}
-              >
-                <X className="size-3.5" />
-              </button>
-            ) : (
-              <kbd className="hidden sm:inline-block absolute right-2 top-1/2 -translate-y-1/2 rounded border border-border bg-surface-subtle px-1.5 text-[10px] font-mono text-foreground-muted">
-                /
-              </kbd>
-            )}
           </div>
 
           {(filterOptions.length > 0 || customFilterContent) && (

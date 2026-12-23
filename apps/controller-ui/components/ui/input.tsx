@@ -139,6 +139,7 @@ const Input = React.forwardRef<HTMLInputElement, InputProps>(function Input(
           }}
           className={cn(
             "h-full w-full min-w-0 bg-transparent px-2.5 py-1 text-xs text-foreground placeholder:text-foreground-muted outline-none",
+            "[&::-webkit-search-cancel-button]:appearance-none [&::-webkit-search-decoration]:appearance-none",
             leftIcon && "pl-8",
             (rightSlot || success) && "pr-8",
             disabled && "cursor-not-allowed",
