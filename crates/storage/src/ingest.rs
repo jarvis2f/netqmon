@@ -486,6 +486,12 @@ pub(crate) enum PolicyFlowPrune {
 }
 
 impl DurabilityPipeline {
+    /// Returns true when the durability pipeline cannot accept further writes
+    /// without being reopened for recovery.
+    pub(crate) fn requires_reopen(&self) -> bool {
+        self.recovery_required || self.journal.is_io_failed() || self.batches.is_io_failed()
+    }
+
     /// Open a dedicated, durably linked directory with exclusive writer access.
     /// The initial sequence is fixed for the lifetime of this journal.
     pub fn open(dir: &Path, first_seq: u64) -> io::Result<Self> {

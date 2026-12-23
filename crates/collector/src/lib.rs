@@ -787,6 +787,7 @@ struct CollectorState {
     query_storage: Option<Arc<Mutex<Storage>>>,
     traffic_queries: Option<Arc<Mutex<query_api::store::StoreQueries>>>,
     session_storage_health: Option<Arc<RwLock<netqmon_storage::engine::SessionStorageHealth>>>,
+    traffic_reopen_required: Option<Arc<std::sync::atomic::AtomicBool>>,
     behavior_cache: behavior::BehaviorCacheHandle,
     query_classifier: ClassifierHandle,
     query_geo: Arc<RwLock<Arc<dyn GeoProvider>>>,
@@ -997,6 +998,7 @@ impl CollectorState {
             query_storage,
             traffic_queries: None,
             session_storage_health: None,
+            traffic_reopen_required: None,
             behavior_cache: behavior::BehaviorCacheHandle::default(),
             query_classifier,
             query_geo,
@@ -1030,11 +1032,19 @@ impl CollectorState {
         std::fs::File::open(parent)?.sync_all()?;
         let store_queries = query_api::store::StoreQueries::open(dir)?;
         let health_handle = store_queries.backend.session_storage_health_handle();
+        let reopen_required = store_queries.backend.reopen_required_handle();
         let traffic = Arc::new(Mutex::new(store_queries));
         self.lock().traffic_store = Some(Arc::clone(&traffic));
         self.traffic_queries = Some(traffic);
         self.session_storage_health = Some(health_handle);
+        self.traffic_reopen_required = Some(reopen_required);
         Ok(self)
+    }
+
+    pub(crate) fn traffic_engine_requires_reopen(&self) -> bool {
+        self.traffic_reopen_required
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
     }
 
     fn lock(&self) -> MutexGuard<'_, CollectorInner> {

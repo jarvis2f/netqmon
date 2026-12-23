@@ -11,7 +11,7 @@ use std::num::NonZeroUsize;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use netqmon_protocol::v1::{Direction, FlowDelta, FlowLifecycle, FlowScope, TelemetryBatch};
@@ -626,6 +626,7 @@ pub struct TrafficEngine {
     traffic_part_json_sizes: std::sync::Mutex<HashMap<String, u64>>,
     session_health: SessionStorageHealth,
     published_session_health: Arc<std::sync::RwLock<SessionStorageHealth>>,
+    reopen_required: Arc<AtomicBool>,
     session_detail_loss: Option<SessionDetailLossFile>,
     /// True only when a clean marker matching the in-memory summary is durable.
     detail_loss_persisted: bool,
@@ -1219,6 +1220,7 @@ impl TrafficEngine {
             published_session_health: Arc::new(std::sync::RwLock::new(
                 SessionStorageHealth::default(),
             )),
+            reopen_required: Arc::new(AtomicBool::new(false)),
             detail_loss_persisted,
             session_detail_loss,
             detail_loss_sealable: false,
@@ -2001,6 +2003,25 @@ impl TrafficEngine {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Return a lock-free readable handle indicating whether the engine entered
+    /// an unrecoverable state (missing projection or failed journal I/O) and
+    /// must be reopened before it can accept further writes.
+    #[must_use]
+    pub fn reopen_required_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.reopen_required)
+    }
+
+    /// Returns true when the engine must be reopened before accepting writes.
+    #[must_use]
+    pub fn requires_reopen(&self) -> bool {
+        if self.projection.is_none() || self.ingest.requires_reopen() {
+            self.reopen_required.store(true, Ordering::Release);
+            true
+        } else {
+            self.reopen_required.load(Ordering::Acquire)
+        }
+    }
+
     /// Return a lock-free readable handle to the latest published session
     /// storage health snapshot (e.g. for `/internal/overview/status`).
     #[must_use]
@@ -2227,9 +2248,10 @@ impl TrafficEngine {
     }
 
     fn projection(&self) -> io::Result<&Projection> {
-        self.projection
-            .as_ref()
-            .ok_or_else(|| io::Error::other("traffic engine requires reopening"))
+        self.projection.as_ref().ok_or_else(|| {
+            self.reopen_required.store(true, Ordering::Release);
+            io::Error::other("traffic engine requires reopening")
+        })
     }
 
     fn validate_batch(
@@ -2861,12 +2883,13 @@ impl TrafficEngine {
         let projection = self.projection()?;
         let mut output = 1024u64;
         let mut target_parts = BTreeSet::new();
-        let mut traffic_rows = 0u64;
+        let mut hot_traffic_rows = 0u64;
+        let mut archived_traffic_bytes = 0u64;
         for fact in projection.traffic.aggregate.facts(layout.archived()) {
             let fact = fact.map_err(aggregate_error)?;
             if let Some((tier, start)) = layout.bucket(fact.bucket_start_ms)? {
                 target_parts.insert((start, tier));
-                traffic_rows = traffic_rows.saturating_add(1);
+                hot_traffic_rows = hot_traffic_rows.saturating_add(1);
             }
         }
         if let Some(snapshot) = self.archive.snapshot()? {
@@ -2909,7 +2932,12 @@ impl TrafficEngine {
                         .max_bucket_ms
                         .min(layout.hot_minute_from().saturating_sub(1));
                     if time <= end {
-                        traffic_rows = traffic_rows.saturating_add(part.row_count);
+                        // Existing Parquet parts are already compressed on disk;
+                        // sizing rewritten/rolled-up archive input from on-disk
+                        // `size_bytes` avoids inflating rollup estimates by 10x-30x
+                        // when `part.row_count` is multiplied by `COLD_FIXED_ROW_BYTES`.
+                        archived_traffic_bytes =
+                            archived_traffic_bytes.saturating_add(part.size_bytes);
                     }
                     while time <= end {
                         let Some((tier, start)) = layout.bucket(time)? else {
@@ -2921,7 +2949,9 @@ impl TrafficEngine {
                 }
             }
         }
-        output = output.saturating_add(cold_output_estimate(traffic_rows, target_parts.len()));
+        output = output
+            .saturating_add(archived_traffic_bytes)
+            .saturating_add(cold_output_estimate(hot_traffic_rows, target_parts.len()));
 
         let existing_contrib = self.contrib_archive.pin_for_query()?;
         // Estimate without building (and then discarding) a second archive
@@ -2962,7 +2992,8 @@ impl TrafficEngine {
         if output > 268_435_456 {
             tracing::warn!(
                 output,
-                traffic_rows,
+                hot_traffic_rows,
+                archived_traffic_bytes,
                 target_parts = target_parts.len(),
                 contrib_rows,
                 "traffic checkpoint disk estimate is large"
@@ -3123,10 +3154,11 @@ impl TrafficEngine {
             fs2::available_space(self.ingest.directory())?,
             journal_write_bytes(record.payload.len()),
         )?;
-        let mut projection = self
-            .projection
-            .take()
-            .ok_or_else(|| io::Error::other("traffic engine requires reopening"))?;
+        let mut projection = self.projection.take().ok_or_else(|| {
+            self.reopen_required.store(true, Ordering::Release);
+            io::Error::other("traffic engine requires reopening")
+        })?;
+        let mut commit_guard = ReopenRequiredGuard::new(&self.reopen_required);
         let outcome = self
             .ingest
             .accept_batch(identity, &[record], &refs)
@@ -3152,6 +3184,7 @@ impl TrafficEngine {
         projection.refresh_app_classification(&self.ingest, self.session_archive.as_deref())?;
         drop(archive_read);
         self.projection = Some(projection);
+        commit_guard.disarm();
         let layout = self.projection()?.traffic.layout;
         let cool_before = Some(ts_ms.saturating_sub(CONTRIBUTION_COOLING_WINDOW_MS));
         let rotate = if self.ingest.needs_rotation() {
@@ -3170,6 +3203,7 @@ impl TrafficEngine {
             false
         };
         let mut projection = self.projection.take().expect("validated projection");
+        let mut rotate_guard = ReopenRequiredGuard::new(&self.reopen_required);
         if rotate {
             Self::publish_checkpoint(
                 &self.archive,
@@ -3189,6 +3223,7 @@ impl TrafficEngine {
             )?;
         }
         self.projection = Some(projection);
+        rotate_guard.disarm();
         if rotate {
             Self::reclaim(
                 &self.archive,
@@ -3198,6 +3233,32 @@ impl TrafficEngine {
             )?;
         }
         Ok(())
+    }
+}
+
+struct ReopenRequiredGuard {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl ReopenRequiredGuard {
+    fn new(flag: &Arc<AtomicBool>) -> Self {
+        Self {
+            flag: Arc::clone(flag),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReopenRequiredGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Release);
+        }
     }
 }
 

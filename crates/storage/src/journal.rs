@@ -274,6 +274,10 @@ impl JournalWriter {
         self.sealed_len
     }
 
+    pub(crate) fn is_io_failed(&self) -> bool {
+        self.io_failed
+    }
+
     fn check_write_status(&self) -> io::Result<()> {
         if self.io_failed {
             return Err(io::Error::other("journal I/O failed; reopen for recovery"));

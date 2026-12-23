@@ -277,6 +277,7 @@ impl TrafficEngine {
         let archived_set: HashSet<FlowSessionKey> = archived_candidates.iter().copied().collect();
         let hot_evict_enabled = self.hot_session_evict_enabled();
         let mut projection = self.projection.take().expect("validated projection");
+        let mut retention_guard = ReopenRequiredGuard::new(&self.reopen_required);
         let stale_cutoff = i64::try_from(now_ms.saturating_sub(projection.stale_open_grace_ms))
             .unwrap_or(i64::MAX);
         let doomed =
@@ -548,6 +549,10 @@ impl TrafficEngine {
             backup.restore(&mut projection);
         }
         self.projection = Some(projection);
+        retention_guard.disarm();
+        if self.ingest.requires_reopen() {
+            self.reopen_required.store(true, Ordering::Release);
+        }
         // The archive failure is reported after the eviction/health/degraded
         // stages have run, so backpressure and ceiling accounting are not lost.
         match (step_result, archive_failure) {

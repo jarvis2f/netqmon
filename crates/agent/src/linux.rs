@@ -808,7 +808,12 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
     let mut next_sample_budget_gc = Instant::now() + SAMPLE_BUDGET_GC_INTERVAL;
     let mut sample_budget_gc = SampleBudgetGc::default();
     let mut deferred_sample_events = VecDeque::new();
-    let mut pending_flows = telemetry::PendingFlows::default();
+    let batch_byte_limit =
+        telemetry::MAX_UNCOMPRESSED_BATCH_BYTES.min(config.telemetry_retry_buffer_bytes);
+    let mut pending_flows = telemetry::PendingFlows::with_limits(
+        telemetry::MAX_FLOWS_PER_TELEMETRY_BATCH,
+        batch_byte_limit,
+    );
     let mut ignored_flow_bytes = 0_u64;
     let mut ignored_flow_packets = 0_u64;
     let mut policy_flow_cache_full = 0_u64;
@@ -1656,11 +1661,10 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                 }),
                 ..TelemetryBatch::default()
             };
-            let mut flow_batches = pending_flows.take_batches().into_iter();
-            let first = flow_batches.next().unwrap_or_default();
-            telemetry_queue.submit((batch, first));
-            for flows in flow_batches {
-                telemetry_queue.submit((telemetry::flow_batch(sent_at), flows));
+            for queued in
+                telemetry::split_report_cycle(batch, pending_flows.take_batches(), batch_byte_limit)
+            {
+                telemetry_queue.submit(queued);
             }
             next_batch = now + batch_interval;
         }
