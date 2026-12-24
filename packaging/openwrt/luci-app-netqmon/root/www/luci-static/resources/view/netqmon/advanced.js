@@ -53,6 +53,14 @@ var zh = {
   "UDP idle timeout (seconds)": "UDP 空闲超时（秒）",
   "Idle timeout before completing UDP flows.":
     "UDP 连接流完成前的空闲超时时间。",
+  "Public IP discovery": "公网 IP 探测",
+  "Periodically discover the gateway WAN IP for Controller map geolocation. Runs hourly and bypasses system proxies.":
+    "每小时探测一次网关公网 IP，用于控制器地图定位（绕过系统代理）。关闭后不再探测和上报。",
+  "Public IP lookup URLs": "公网 IP 探测地址",
+  "Optional comma- or space-separated echo URLs tried in order. Leave empty to use built-in defaults. Plain http:// is only allowed for loopback or private hosts.":
+    "可选，逗号或空格分隔的多个探测 URL（按顺序尝试）。留空使用内置默认地址；仅回环或私网主机允许使用 http://。",
+  "Enter one or more absolute HTTP or HTTPS URLs separated by commas or spaces.":
+    "请输入一个或多个以逗号或空格分隔的绝对 HTTP 或 HTTPS URL。",
   "Packet sampling": "数据包采样",
   "Capture bounded raw network payload for memory-only Collector DPI. Payload is never persisted.":
     "捕获有限原始网络载荷，仅用于 Collector 内存中的 DPI，不持久化。",
@@ -206,6 +214,48 @@ return view.extend({
       30,
       1,
     );
+
+    o = s.taboption(
+      "flows",
+      form.Flag,
+      "public_address_enabled",
+      t("Public IP discovery"),
+    );
+    o.default = "1";
+    o.rmempty = false;
+    o.description = t(
+      "Periodically discover the gateway WAN IP for Controller map geolocation. Runs hourly and bypasses system proxies.",
+    );
+
+    o = s.taboption(
+      "flows",
+      form.Value,
+      "public_address_url",
+      t("Public IP lookup URLs"),
+    );
+    o.rmempty = true;
+    o.depends("public_address_enabled", "1");
+    o.placeholder = "https://api.ipify.org, https://ifconfig.me/ip";
+    o.description = t(
+      "Optional comma- or space-separated echo URLs tried in order. Leave empty to use built-in defaults. Plain http:// is only allowed for loopback or private hosts.",
+    );
+    o.validate = function (section, value) {
+      if (!value || !value.trim()) return true;
+      var urls = value
+        .trim()
+        .split(/[\s,]+/)
+        .filter(Boolean);
+      if (
+        urls.length &&
+        urls.every(function (url) {
+          return /^https?:\/\/[^/\s]+/.test(url);
+        })
+      )
+        return true;
+      return t(
+        "Enter one or more absolute HTTP or HTTPS URLs separated by commas or spaces.",
+      );
+    };
 
     o = s.taboption(
       "sampling",

@@ -243,7 +243,7 @@ TOML/UCI 目标条目可用 `methods = ["icmp", "tcp"]` 分组（以及可选的
 | `NETQMON_TELEMETRY_TIMEOUT_MS` | `telemetry_timeout_ms` | `30000` |
 | `NETQMON_MAX_FLOWS` | `max_flows` | `65536` |
 | `NETQMON_SAMPLE_ENABLED` | `sample_enabled` | `true` |
-| `NETQMON_PUBLIC_ADDRESS_URL` | *(环境变量专用)* | 逗号或空白分隔的多个公网地址探测端点，按顺序尝试，默认 `https://api.ipify.org, https://ifconfig.me/ip, https://icanhazip.com, https://checkip.amazonaws.com`。每小时探测一次，绕过系统代理且不跟随重定向；只有回环或私网主机允许 `http://`。用于上报网关公网地址以在地图上定位，留空即禁用 |
+| `NETQMON_PUBLIC_ADDRESS_URL` | *(环境变量；OpenWrt UCI `public_address_enabled` / `public_address_url`)* | 逗号或空白分隔的多个公网地址探测端点，按顺序尝试，默认 `https://api.ipify.org, https://ifconfig.me/ip, https://icanhazip.com, https://checkip.amazonaws.com`。每小时探测一次，绕过系统代理且不跟随重定向；只有回环或私网主机允许 `http://`。用于上报网关公网地址以在地图上定位，留空即禁用（在 OpenWrt UCI/LuCI 中可关闭 `public_address_enabled`） |
 | `NETQMON_LOG_LEVEL` | `log_level` | `info` |
 | `NETQMON_SOCKET_PATH` | *(诊断套接字)* | `/var/run/netqmon-agent.sock` |
 
