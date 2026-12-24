@@ -869,8 +869,9 @@ impl TrafficEngine {
         self.projection()?;
         let (_, cold_limit, temp_limit) = self.budget_limits()?;
         let mut reservation = self.disk_write_reservation(cold_limit, temp_limit)?;
+        let max_bytes = reservation.available_output_budget();
         self.archive
-            .compact_with(|bytes| reservation.reserve(bytes))
+            .compact_with(max_bytes, |bytes| reservation.reserve(bytes))
     }
 
     /// Merge bounded contribution-archive partitions. This archive is read

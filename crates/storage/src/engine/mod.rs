@@ -3273,6 +3273,23 @@ struct DiskWriteReservation {
 }
 
 impl DiskWriteReservation {
+    fn available_output_budget(&self) -> u64 {
+        let by_cold = self.cold_limit.saturating_sub(
+            self.cold
+                .saturating_add(self.temp)
+                .saturating_add(self.output),
+        );
+        let by_temp = self
+            .temp_limit
+            .saturating_sub(self.temp.saturating_add(self.output));
+        let by_fs = self.available.saturating_sub(
+            FILESYSTEM_HEADROOM_BYTES
+                .saturating_add(self.output)
+                .saturating_add(self.journal),
+        );
+        by_cold.min(by_temp).min(by_fs)
+    }
+
     fn reserve_journal(&mut self, bytes: u64) -> io::Result<()> {
         check_filesystem_available(self.available, self.output.saturating_add(bytes))?;
         self.journal = bytes;
