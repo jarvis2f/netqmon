@@ -133,6 +133,6 @@ docker stats --no-stream netqmon-controller
 - [Controller 配置与端口说明](controller-configuration.zh-CN.md)：完整的环境变量与端口参考。
 - [架构说明](architecture.md)：Collector 与本地存储的边界。
 - [网络质量使用指南](network-quality.zh-CN.md)：网络质量配置、确认、API 边界、备份/恢复与回退。
-- [网络质量未发布候选说明](network-quality-release-notes.md)：默认行为、权限、升级、备份、回退与已知局限摘要。
+- [网络质量架构说明](design/network-quality-v1.2.2.md)：边界、存储预算与核心不变量。
 
 实现位置：`crates/storage/src/engine/mod.rs`（`budget_limits`、`disk_write_reservation`、`capacity_exhausted`）和 `crates/collector/src/http_ingest.rs`（HTTP 503 映射）。

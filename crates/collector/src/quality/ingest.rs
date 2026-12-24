@@ -147,15 +147,15 @@ fn authorized(state: &CollectorState, batch: &QualityBatch, now: u64) -> Vec<boo
             grants.as_ref().is_some_and(|ledger| {
                 ledger.iter().any(|g| {
                     let has = |name: &str| g.token.allowed_features.iter().any(|s| s == name);
+                    let valid_until = g.until.saturating_add(config::GRANT_OBSERVATION_SKEW_MS);
                     g.gateway == batch.gateway_id
                         && g.stream == batch.stream_id
                         && Some(g.credential) == credential
                         && g.license_generation == generation
                         && g.token.grant_id == o.grant_id
-                        && now >= g.issued
-                        && now < g.until
-                        && o.observed_at_ms >= g.issued
-                        && o.observed_at_ms < g.until
+                        && now < valid_until
+                        && o.observed_at_ms >= g.valid_from
+                        && o.observed_at_ms < valid_until
                         && (!deep || has("deep"))
                         && (!retransmission || has("retransmission"))
                 })

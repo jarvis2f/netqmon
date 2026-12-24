@@ -2034,3 +2034,144 @@ fn backup_existing_rejects_invalid_sources() {
         assert!(!linked_destination.exists());
     }
 }
+
+#[test]
+fn pending_attribution_and_flow_links_evict_oldest_when_full() {
+    let (_dir, path) = temp_path("quality.sqlite3");
+    let mut store = QualityStore::open(&path).unwrap();
+    let now = BASE + 10 * MINUTE;
+
+    // Fill quality_attribution_pending right up to the 8 MiB budget and
+    // quality_flow_links right up to the 16,384 row cap with older entries.
+    {
+        let db = store.connection();
+        db.execute_batch("BEGIN").unwrap();
+        {
+            let mut stmt = db
+                .prepare(
+                    "INSERT INTO quality_attribution_pending
+                     (gateway_id,stream_id,quality_flow_id,sequence,ordinal,observed_at,evidence_order,client_id,application_id,contribution,size_bytes)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,'old-client','unattributed','{}',?8)",
+                )
+                .unwrap();
+            for i in 0..8_388u64 {
+                stmt.execute(params![
+                    GATEWAY,
+                    STREAM,
+                    format!("old-flow-{i:08x}"),
+                    1u64.to_be_bytes(),
+                    i as i64,
+                    BASE + i,
+                    0u64.to_be_bytes(),
+                    1_000i64,
+                ])
+                .unwrap();
+            }
+            let mut link_stmt = db
+                .prepare(
+                    "INSERT INTO quality_flow_links
+                     (gateway_id,stream_id,quality_flow_id,flow_key,first_seen_ns,generation,observed_at)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                )
+                .unwrap();
+            for i in 0..16_384u64 {
+                link_stmt
+                    .execute(params![
+                        GATEWAY,
+                        STREAM,
+                        format!("old-link-{i:08x}"),
+                        vec![1u8; 32],
+                        1u64.to_be_bytes(),
+                        1u64.to_be_bytes(),
+                        BASE + i,
+                    ])
+                    .unwrap();
+            }
+        }
+        db.execute_batch("COMMIT").unwrap();
+    }
+
+    let fresh_flow = "fresh-flow-000000000000000000001";
+    let deep_obs = QualityObservation {
+        observed_at_ms: now,
+        client_id: "192.168.2.50".into(),
+        family: "ipv4".into(),
+        path: "br-lan".into(),
+        quality_flow_id: fresh_flow.into(),
+        grant_id: "grant-1".into(),
+        metrics: Some(attempt_metrics(2)),
+        detail: Some(Detail::Tcp(TcpQualityWindow {
+            deep: true,
+            direction: "upload".into(),
+            segments: 10,
+            retransmitted: 1,
+            ..Default::default()
+        })),
+    };
+    let link_obs = QualityObservation {
+        observed_at_ms: now,
+        quality_flow_id: fresh_flow.into(),
+        grant_id: "grant-1".into(),
+        detail: Some(Detail::Attribution(AttributionRevision {
+            flow_key: vec![9u8; 32],
+            first_seen_ns: 42,
+            generation: 1,
+        })),
+        ..Default::default()
+    };
+    let batch = batch(GATEWAY, STREAM, 10, vec![deep_obs, link_obs]);
+    store
+        .ingest(&batch, &[7u8; 32], &[true, true], now)
+        .unwrap();
+
+    let (entries, bytes): (i64, i64) = store
+        .connection()
+        .query_row(
+            "SELECT entries, bytes FROM quality_pending_budget WHERE singleton=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(entries <= 16_384);
+    assert!(bytes <= 8_388_608);
+    assert!(count_rows(&store, "quality_flow_links") <= 16_384);
+
+    let fresh_pending: i64 = store
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM quality_attribution_pending WHERE quality_flow_id=?",
+            params![fresh_flow],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        fresh_pending, 1,
+        "fresh pending attribution row must be stored after evicting oldest entries"
+    );
+    let fresh_link: i64 = store
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM quality_flow_links WHERE quality_flow_id=?",
+            params![fresh_flow],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        fresh_link, 1,
+        "fresh flow link must be stored after evicting oldest links"
+    );
+
+    let corrected = store
+        .correct_attribution(
+            GATEWAY,
+            STREAM,
+            fresh_flow,
+            1,
+            Some("device-50"),
+            Some("app-fresh"),
+            now,
+            true,
+        )
+        .unwrap();
+    assert_eq!(corrected, 1);
+}

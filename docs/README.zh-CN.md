@@ -108,7 +108,7 @@ NetQmon 内置声明式流量策略引擎，将上层的应用识别能力与底
 - **基础被动观测** 在受支持的 Linux Agent 上默认开启（网络质量启用时）。它汇总 TCP 握手行为（SYN 重试、重置、未完成握手）、DNS 延迟/rcode、接口健康和观测覆盖率，不发送探测流量。
 - **主动探测**（ICMP、TCP 连接、DNS、HTTPS）默认关闭，必须按网关逐个启用并显式确认每个目标。控制台预设（包括上游网关与系统 DNS 的动态 `.invalid` 占位符）只添加草稿，确认并保存且网关回执生效前不会发起探测；解析出的地址仍受本地 allowlist/denylist 等策略约束。探测有限速、不携带用户数据，也不保存载荷。详见 [网络质量使用指南](network-quality.zh-CN.md)。
 - **Pro 深度分析**（客户端/应用明细、重传估计与拥塞事件）需要有效的 Pro 授权；Pro 不可用或未启用时回退到基础能力，绝不禁用流量或策略。深度分析在本地 Collector 上完成，Agent 从不访问分类器。
-- **本地数据与存储** 使用 Controller 上独立的 `quality.sqlite3`（`local` 与 `clickhouse` 后端均相同），具有有界保留期和压力策略；写入通过单一写入者串行化，API 读取使用独立只读连接。在线一致性备份使用 `netqmon-collector quality-backup SOURCE DESTINATION`（不提供 HTTP 备份端点）。质量观测与派生数据不会上传到任何云端端点。配置、API、故障排查、备份/恢复与回退见 [网络质量使用指南](network-quality.zh-CN.md) 与 [未发布候选说明](network-quality-release-notes.md)；英文协议与运维细节见 [Network quality operations](network-quality.md)。
+- **本地数据与存储** 使用 Controller 上独立的 `quality.sqlite3`（`local` 与 `clickhouse` 后端均相同），具有有界保留期和压力策略；写入通过单一写入者串行化，API 读取使用独立只读连接。在线一致性备份使用 `netqmon-collector quality-backup SOURCE DESTINATION`（不提供 HTTP 备份端点）。质量观测与派生数据不会上传到任何云端端点。配置、API、故障排查、备份/恢复与回退见 [网络质量使用指南](network-quality.zh-CN.md)；架构说明见 [design notes](design/network-quality-v1.2.2.md)；英文协议与运维细节见 [Network quality operations](network-quality.md)。
 
 ## 快速开始
 

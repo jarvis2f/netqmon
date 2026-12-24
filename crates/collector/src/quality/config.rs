@@ -85,11 +85,13 @@ pub(super) fn current_settings(
     Ok((current.desired.unwrap_or_default(), effective))
 }
 
+pub(super) const GRANT_OBSERVATION_SKEW_MS: u64 = 60_000;
+
 pub(super) struct Grant {
     pub gateway: String,
     pub stream: String,
     pub credential: [u8; 32],
-    pub issued: u64,
+    pub valid_from: u64,
     pub until: u64,
     pub license_generation: u64,
     pub token: QualityFeatureGrant,
@@ -167,7 +169,9 @@ fn grant(
     };
     let mut ledger = state.quality.grants.lock().ok()?;
     ledger.retain(|g| {
-        g.until > issued && g.license_generation == generation && g.credential == credential
+        g.until.saturating_add(GRANT_OBSERVATION_SKEW_MS) > issued
+            && g.license_generation == generation
+            && g.credential == credential
     });
     if let Some(existing) = ledger
         .iter()
@@ -184,6 +188,21 @@ fn grant(
             ..existing.token.clone()
         });
     }
+    let valid_from = ledger
+        .iter()
+        .rev()
+        .find(|g| {
+            g.gateway == req.gateway_id
+                && g.stream == req.stream_id
+                && g.until > issued
+                && token
+                    .allowed_features
+                    .iter()
+                    .all(|f| g.token.allowed_features.iter().any(|prev| prev == f))
+        })
+        .map_or(issued.saturating_sub(GRANT_OBSERVATION_SKEW_MS), |prev| {
+            prev.valid_from.max(issued.saturating_sub(300_000))
+        });
     token.generation = db
         .query_row(
             "INSERT INTO quality_grant_generation(gateway,generation) VALUES(?1,?2)
@@ -201,7 +220,7 @@ fn grant(
         gateway: req.gateway_id.clone(),
         stream: req.stream_id.clone(),
         credential,
-        issued,
+        valid_from,
         until: issued + ttl_ms,
         license_generation: generation,
         token: token.clone(),

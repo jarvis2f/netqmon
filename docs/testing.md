@@ -164,7 +164,7 @@ maintenance) passed every current-build round, including exact byte and packet
 totals, but the unmodified v1.2.1 baseline returned brief archive-lock HTTP
 500s, so the comparison as a whole did not pass. Measured latency, RSS, round
 counts and limits are under
-[Collector baseline](design/network-quality-v1.2.2.md#resource-budgets-agent-and-collector).
+[Collector baseline](design/network-quality-v1.2.2.md#6-resource-budgets-agent-and-collector).
 
 `quality_resources.py` compares a v1.2.1 baseline Agent, a quality-disabled
 current build, a default-passive current build, an active-enabled current build
@@ -175,11 +175,11 @@ application-level UDP loss; it uses the local backend and includes
 Agent RSS+BPF and CPU gates on the documented isolated Linux workload with no
 UDP loss, and static ELF growth across five OpenWrt architectures passed with
 maximum growth 991,968 bytes; measured medians and scope limits are in the
-[design document](design/network-quality-v1.2.2.md#resource-budgets-agent-and-collector).
+[design document](design/network-quality-v1.2.2.md#6-resource-budgets-agent-and-collector).
 This is not a physical-device, peak-throughput or full-load measurement.
 Standalone development-build `linux_baseline.sh` results and the concurrent
 `quality_concurrent.py` comparison are under
-[Collector baseline](design/network-quality-v1.2.2.md#resource-budgets-agent-and-collector).
+[Collector baseline](design/network-quality-v1.2.2.md#6-resource-budgets-agent-and-collector).
 The baseline-only runs did not concurrently refresh quality pages; the
 concurrent comparison passed every current-build round but not overall because
 the unmodified v1.2.1 baseline saw archive-lock HTTP 500s, and telemetry ACK
@@ -196,4 +196,4 @@ packaging evidence; it has not been rerun for this source tree, and no release
 has been published. The UI E2E suite exercises API shapes
 and browser states against a mock collector; it is not a live Collector/Agent
 integration test. See
-[network-quality-v1.2.2.md](design/network-quality-v1.2.2.md#8-verification-plan-and-current-evidence).
+[network-quality-v1.2.2.md](design/network-quality-v1.2.2.md#7-verification).
