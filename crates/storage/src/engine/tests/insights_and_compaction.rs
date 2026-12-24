@@ -893,6 +893,71 @@ fn compaction_preserves_totals_and_advances_generation() {
 }
 
 #[test]
+fn compaction_makes_incremental_progress_under_tight_temp_budget() {
+    let (_dir, mut backend) = setup();
+    for i in 0..6_u64 {
+        append(&mut backend, i + 1, BASE + i * HOUR, 10 * (i + 1));
+    }
+    backend
+        .maintain_traffic(BASE + DAY + 7 * HOUR, POLICY)
+        .unwrap();
+    let before = backend.query_window(ALL).unwrap();
+    let snapshot = backend.archive.snapshot().unwrap().unwrap();
+    let initial_entries = snapshot.entries_for_query().unwrap().to_vec();
+    assert_eq!(initial_entries.len(), 6);
+    drop(snapshot);
+
+    // Budget fits 2 parts + 16 KiB overhead, but not all 6 parts at once.
+    let pair_budget = 16 * 1024 + initial_entries[0].size_bytes + initial_entries[1].size_bytes + 1;
+    let all_budget = 16 * 1024
+        + initial_entries
+            .iter()
+            .map(|part| part.size_bytes)
+            .sum::<u64>();
+    assert!(
+        pair_budget < all_budget,
+        "test budget ({pair_budget}) must be tighter than full chunk ({all_budget})"
+    );
+    backend.set_test_budgets(DEFAULT_HOT_CONTRIB_BUDGET, u64::MAX / 2, pair_budget);
+
+    assert!(backend.compact_archive().unwrap());
+    let after_first = backend
+        .archive
+        .snapshot()
+        .unwrap()
+        .unwrap()
+        .entries_for_query()
+        .unwrap()
+        .len();
+    assert!(
+        after_first < 6 && after_first > 1,
+        "tight temp budget should compact a subset of parts instead of deadlocking (got {after_first})"
+    );
+    assert_eq!(backend.query_window(ALL).unwrap(), before);
+}
+
+#[test]
+fn compaction_rejects_with_storage_full_when_even_two_parts_exceed_temp_budget() {
+    let (_dir, mut backend) = setup();
+    append(&mut backend, 1, BASE, 10);
+    append(&mut backend, 2, BASE + HOUR, 20);
+    backend
+        .maintain_traffic(BASE + DAY + 2 * HOUR, POLICY)
+        .unwrap();
+    let before = backend.query_window(ALL).unwrap();
+
+    // Below the 16 KiB per-part overhead, so even 2 parts cannot fit.
+    backend.set_test_budgets(DEFAULT_HOT_CONTRIB_BUDGET, u64::MAX / 2, 1024);
+    let error = backend.compact_archive().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::StorageFull);
+    assert!(
+        error.to_string().contains("merge temporary space"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(backend.query_window(ALL).unwrap(), before);
+}
+
+#[test]
 fn retention_deletes_only_expired_tiers() {
     let (dir, mut backend) = setup();
     for (index, (time, bytes)) in [
