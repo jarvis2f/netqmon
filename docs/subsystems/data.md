@@ -139,5 +139,5 @@ Relevant evidence is in `crates/storage/src/tests.rs`, `crates/storage/tests/*`,
 `crates/protocol/src/{codec,validation,sample}.rs`, collector integration tests,
 and classifier-manager unit tests. Run crate tests plus a restart/recovery test
 when changing durable formats; the latest retention test adjustment is
-`d85d088`. Network quality validation remains incomplete; see
-[testing.md](../testing.md).
+`d85d088`. See [testing.md](../testing.md) for network quality verification
+suites.

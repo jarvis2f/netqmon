@@ -54,9 +54,9 @@ per-qdisc `backlog_bytes`/`qlen` gauges with non-regressing
 `qdisc_drops`/`requeues`/`overlimits` deltas keyed by link generation and queue
 key; resets start a new generation and omit interval deltas, series do not add
 queue counters into link totals, and failures emit `netlink_unavailable`
-coverage without modifying qdiscs. Platform capability matrix, Linux verifier
-and target-router validation remain outstanding; see
-[network-quality.md](../network-quality.md).
+coverage without modifying qdiscs. See
+[network-quality.md](../network-quality.md) for platform capability and
+operational limits.
 
 ## OpenWrt contract
 

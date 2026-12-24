@@ -1,0 +1,28 @@
+#!/bin/sh
+
+set -eu
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+
+zero="0000000000000000000000000000000000000000"
+failed=0
+
+while read -r _local_ref local_sha remote_ref _remote_sha; do
+    [ -n "${remote_ref:-}" ] || continue
+    [ "$local_sha" = "$zero" ] && continue
+    case "$remote_ref" in
+        refs/heads/*)
+            branch="${remote_ref#refs/heads/}"
+            if ! python3 scripts/checks/contracts.py branch "$branch"; then
+                failed=1
+            fi
+            ;;
+    esac
+done
+
+if [ "$failed" -ne 0 ]; then
+    echo >&2
+    echo "Push blocked: remote branch name must follow feat/*, fix/* or chore/*." >&2
+    exit 1
+fi

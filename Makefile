@@ -37,10 +37,14 @@ dev-ui:
 check-quick check-changed check-full check-docs check-hardware:
 	@python3 scripts/checks/gate.py $(@:check-%=%)
 
-.PHONY: check-worktree
+.PHONY: check-branch check-worktree
+check-branch:
+	@python3 scripts/checks/contracts.py branch
+
 check-worktree:
 	@set -eu; \
 	branch=$$(git symbolic-ref -q --short HEAD) || { echo "Create a topic branch before editing." >&2; exit 1; }; \
 	test "$$branch" != main || { echo "Use a topic branch for development." >&2; exit 1; }; \
+	python3 scripts/checks/contracts.py branch "$$branch"; \
 	test "$$(git rev-parse --path-format=absolute --git-dir)" != "$$(git rev-parse --path-format=absolute --git-common-dir)" || { echo "Create a linked worktree before editing." >&2; exit 1; }; \
 	echo "Development worktree: $$branch"

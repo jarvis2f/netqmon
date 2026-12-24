@@ -4,7 +4,7 @@ Record the observed problem, reproducer, expected outcome and affected installat
 
 ## Start a task
 
-The primary checkout is for coordination. Use a separate linked worktree for all development, including documentation and release preparation. For an independent task, refresh the remote base and create one topic branch:
+The primary checkout is for coordination. Use a separate linked worktree for all development, including documentation and release preparation. Topic branches must be named `feat/*`, `fix/*` or `chore/*` (lowercase `[a-z0-9._-]`, checked by `make check-branch` and the Git hooks). For an independent task, refresh the remote base and create one topic branch:
 
 ```sh
 git fetch origin main
