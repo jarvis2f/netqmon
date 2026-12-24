@@ -195,7 +195,7 @@ impl Scheduler<'_> {
                     .path
                     .strip_prefix("if-")
                     .and_then(|i| i.parse().ok())
-                    .and_then(|index| sampler.name(index))
+                    .and_then(|index| sampler.path_for_ifindex(index))
                 {
                     o.path = name.to_owned();
                 }

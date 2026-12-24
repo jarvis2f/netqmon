@@ -5,7 +5,7 @@ use netlink_packet_core::{
 };
 use netlink_packet_route::{
     RouteNetlinkMessage as Route,
-    link::{LinkAttribute, LinkMessage, Stats64},
+    link::{LinkAttribute, LinkMessage, State as LinkState, Stats64},
     route::{RouteAddress, RouteAttribute, RouteMessage},
     tc::{TcAttribute, TcMessage, TcStats2},
 };
@@ -81,7 +81,8 @@ pub(super) struct Sampler {
     pub(super) paths: Vec<(bool, String, Option<std::net::IpAddr>, u32)>,
     route_generation: u64,
     previous: HashMap<u32, Link>,
-    queues: HashMap<(u64, u32, u32, String), [u32; 3]>,
+    topology: HashMap<u32, TopologyLink>,
+    queues: HashMap<(u64, u32, u32, u32, String), [u32; 3]>,
 }
 struct Link {
     name: String,
@@ -90,6 +91,34 @@ struct Link {
     generation: u64,
     at: Instant,
     stats: Stats64,
+}
+struct TopologyLink {
+    name: String,
+    controller: Option<u32>,
+    lower_link: Option<u32>,
+    oper_up: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RawQdisc {
+    handle: u32,
+    parent: u32,
+    kind: String,
+    backlog: u32,
+    qlen: u32,
+    drops: u32,
+    requeues: u32,
+    overlimits: u32,
+}
+fn scoped_qdisc_kind(kind: &str, device: &str) -> String {
+    let mut scoped = format!("{kind}@{device}");
+    if scoped.len() > 64 {
+        let mut end = 64;
+        while !scoped.is_char_boundary(end) {
+            end -= 1;
+        }
+        scoped.truncate(end);
+    }
+    scoped
 }
 fn delta(prev: &Link, next: &Link, w: &mut InterfaceWindow) -> bool {
     let a = &prev.stats;
@@ -138,8 +167,156 @@ fn observation(name: &str, w: InterfaceWindow) -> QualityObservation {
     }
 }
 impl Sampler {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn name(&self, index: u32) -> Option<&str> {
         self.previous.get(&index).map(|link| link.name.as_str())
+    }
+    pub(super) fn path_for_ifindex(&self, index: u32) -> Option<&str> {
+        if let Some(link) = self.previous.get(&index) {
+            return Some(link.name.as_str());
+        }
+        // Walk bridge/bond master links (e.g. eth0 -> br-lan) up to 4 hops.
+        let mut current = index;
+        for _ in 0..4 {
+            let Some(master) = self.topology.get(&current).and_then(|l| l.controller) else {
+                break;
+            };
+            if master == current {
+                break;
+            }
+            if let Some(link) = self.previous.get(&master) {
+                return Some(link.name.as_str());
+            }
+            current = master;
+        }
+        // Match a unique sampled upper interface whose lower_link chain reaches `index`
+        // (e.g. VLAN eth0.2 -> eth0).
+        let mut matched: Option<&str> = None;
+        for (&outlet, link) in &self.previous {
+            let mut current = outlet;
+            for _ in 0..4 {
+                let Some(lower) = self.topology.get(&current).and_then(|l| l.lower_link) else {
+                    break;
+                };
+                if lower == current {
+                    break;
+                }
+                if lower == index {
+                    if matched.is_some() {
+                        return None;
+                    }
+                    matched = Some(link.name.as_str());
+                    break;
+                }
+                current = lower;
+            }
+        }
+        matched
+    }
+    fn delegate_qdisc_ifindices(
+        &self,
+        outlet_ifindex: u32,
+        raw_qdiscs: &HashMap<u32, Vec<RawQdisc>>,
+    ) -> Vec<u32> {
+        if raw_qdiscs.contains_key(&outlet_ifindex) {
+            return vec![outlet_ifindex];
+        }
+        // VLAN / upper interface: follow lower_link to the first physical link with a qdisc.
+        let mut current = outlet_ifindex;
+        for _ in 0..4 {
+            let Some(lower) = self.topology.get(&current).and_then(|l| l.lower_link) else {
+                break;
+            };
+            if lower == current {
+                break;
+            }
+            if raw_qdiscs.contains_key(&lower) {
+                return vec![lower];
+            }
+            current = lower;
+        }
+        // Bridge / bond master: collect slave interfaces that have non-noqueue qdiscs.
+        let mut slaves: Vec<(u32, bool)> = self
+            .topology
+            .iter()
+            .filter_map(|(&idx, info)| {
+                (info.controller == Some(outlet_ifindex) && raw_qdiscs.contains_key(&idx))
+                    .then_some((idx, info.oper_up))
+            })
+            .collect();
+        if slaves.iter().any(|&(_, up)| up) {
+            slaves.retain(|&(_, up)| up);
+        }
+        slaves.sort_unstable_by_key(|&(idx, _)| idx);
+        slaves.into_iter().map(|(idx, _)| idx).collect()
+    }
+    fn build_queue_observations(
+        &mut self,
+        raw_qdiscs: &HashMap<u32, Vec<RawQdisc>>,
+    ) -> Vec<QualityObservation> {
+        let mut queues = HashMap::new();
+        let mut observations = Vec::new();
+        let mut outlets: Vec<u32> = self.previous.keys().copied().collect();
+        outlets.sort_unstable();
+        for outlet_ifindex in outlets {
+            let Some(link) = self.previous.get(&outlet_ifindex) else {
+                continue;
+            };
+            let sources = self.delegate_qdisc_ifindices(outlet_ifindex, raw_qdiscs);
+            let multi_source = sources.len() > 1;
+            for src_ifindex in sources {
+                let Some(list) = raw_qdiscs.get(&src_ifindex) else {
+                    continue;
+                };
+                let src_name = self
+                    .topology
+                    .get(&src_ifindex)
+                    .map(|l| l.name.as_str())
+                    .unwrap_or("");
+                for q in list {
+                    if observations.len() >= 128 {
+                        break;
+                    }
+                    let key = (
+                        link.generation,
+                        src_ifindex,
+                        q.handle,
+                        q.parent,
+                        q.kind.clone(),
+                    );
+                    let current = [q.drops, q.requeues, q.overlimits];
+                    let deltas = self.queues.get(&key).and_then(|prev| {
+                        Some([
+                            u64::from(current[0].checked_sub(prev[0])?),
+                            u64::from(current[1].checked_sub(prev[1])?),
+                            u64::from(current[2].checked_sub(prev[2])?),
+                        ])
+                    });
+                    let kind = if multi_source && !src_name.is_empty() {
+                        scoped_qdisc_kind(&q.kind, src_name)
+                    } else {
+                        q.kind.clone()
+                    };
+                    let w = InterfaceWindow {
+                        ifindex: outlet_ifindex,
+                        generation: link.generation,
+                        kind,
+                        handle: q.handle,
+                        parent: q.parent,
+                        backlog_bytes: Some(q.backlog.into()),
+                        qlen: Some(q.qlen.into()),
+                        qdisc_drops: deltas.map(|v| v[0]),
+                        requeues: deltas.map(|v| v[1]),
+                        overlimits: deltas.map(|v| v[2]),
+                        ..Default::default()
+                    };
+                    queues.insert(key, current);
+                    observations.push(observation(&link.name, w));
+                }
+            }
+        }
+        self.queues = queues;
+        observations
     }
     pub(super) fn route_generation(&self) -> u64 {
         self.route_generation
@@ -147,6 +324,7 @@ impl Sampler {
     pub(super) fn invalidate(&mut self) {
         self.paths.clear();
         self.previous.clear();
+        self.topology.clear();
         self.queues.clear();
         self.route_generation += 1;
     }
@@ -201,27 +379,50 @@ impl Sampler {
             self.routes = defaults;
         }
         let mut links = HashMap::new();
+        let mut topology = HashMap::new();
         let mut output = vec![];
         dump(Route::GetLink(LinkMessage::default()), |msg| {
             let Route::NewLink(l) = msg else { return };
             let index = l.header.index;
-            if links.len() >= 8 || index == 0 {
+            if index == 0 {
                 return;
             }
             let mut name = String::new();
             let mut stats = None;
             let mut identity = vec![];
             let mut state = String::new();
+            let mut controller = None;
+            let mut lower_link = None;
+            let mut oper_up = false;
             for a in l.attributes {
                 match a {
                     LinkAttribute::IfName(n) => name = n,
                     LinkAttribute::Stats64(s) => stats = Some(s),
                     LinkAttribute::Address(mac) => identity = mac,
-                    LinkAttribute::OperState(v) => state = format!("{v:?}"),
+                    LinkAttribute::OperState(v) => {
+                        oper_up = matches!(v, LinkState::Up | LinkState::Unknown);
+                        state = format!("{v:?}");
+                    }
+                    LinkAttribute::Controller(idx) if idx != 0 => controller = Some(idx),
+                    LinkAttribute::Link(idx) if idx != 0 => lower_link = Some(idx),
                     _ => {}
                 }
             }
-            if name.is_empty()
+            if name.is_empty() {
+                return;
+            }
+            if topology.len() < 1024 {
+                topology.insert(
+                    index,
+                    TopologyLink {
+                        name: name.clone(),
+                        controller,
+                        lower_link,
+                        oper_up,
+                    },
+                );
+            }
+            if links.len() >= 8
                 || !allowed.map_or_else(|| routes.contains(&index), |v| v.contains(&name))
             {
                 return;
@@ -272,8 +473,9 @@ impl Sampler {
             .collect();
         self.paths.sort_by_key(|v| v.3);
         self.previous = links;
-        let mut queues = HashMap::new();
-        let mut observations = vec![];
+        self.topology = topology;
+        let mut raw_qdiscs: HashMap<u32, Vec<RawQdisc>> = HashMap::new();
+        let mut raw_count = 0usize;
         let result = dump(Route::GetQueueDiscipline(TcMessage::default()), |msg| {
             let Route::NewQueueDiscipline(t) = msg else {
                 return;
@@ -281,10 +483,7 @@ impl Sampler {
             let Ok(index) = u32::try_from(t.header.index) else {
                 return;
             };
-            let Some(link) = self.previous.get(&index) else {
-                return;
-            };
-            if observations.len() >= 128 {
+            if raw_count >= 512 {
                 return;
             }
             let mut kind = String::new();
@@ -307,39 +506,21 @@ impl Sampler {
                 return;
             }
             let Some(stats) = stats else { return };
-            let key = (
-                link.generation,
-                t.header.handle.into(),
-                t.header.parent.into(),
-                kind.clone(),
-            );
-            let current = [stats.drops, stats.requeues, stats.overlimits];
-            let deltas = self.queues.get(&key).and_then(|prev| {
-                Some([
-                    u64::from(current[0].checked_sub(prev[0])?),
-                    u64::from(current[1].checked_sub(prev[1])?),
-                    u64::from(current[2].checked_sub(prev[2])?),
-                ])
-            });
-            let w = InterfaceWindow {
-                ifindex: index,
-                generation: link.generation,
+            raw_count += 1;
+            raw_qdiscs.entry(index).or_default().push(RawQdisc {
+                handle: t.header.handle.into(),
+                parent: t.header.parent.into(),
                 kind,
-                handle: key.1,
-                parent: key.2,
-                backlog_bytes: Some(stats.backlog.into()),
-                qlen: Some(stats.qlen.into()),
-                qdisc_drops: deltas.map(|v| v[0]),
-                requeues: deltas.map(|v| v[1]),
-                overlimits: deltas.map(|v| v[2]),
-                ..Default::default()
-            };
-            queues.insert(key, current);
-            observations.push(observation(&link.name, w));
+                backlog: stats.backlog,
+                qlen: stats.qlen,
+                drops: stats.drops,
+                requeues: stats.requeues,
+                overlimits: stats.overlimits,
+            });
         })
         .await;
         if result.is_ok() {
-            self.queues = queues;
+            let observations = self.build_queue_observations(&raw_qdiscs);
             output.extend(observations);
         } else {
             self.queues.clear();
@@ -480,16 +661,175 @@ mod tests {
         sampler.paths.push((true, "eth0".to_owned(), None, 0));
         sampler
             .queues
-            .insert((1, 2, 3, "fq_codel".to_owned()), [4, 5, 6]);
+            .insert((1, 1, 2, 3, "fq_codel".to_owned()), [4, 5, 6]);
         assert_eq!(
-            sampler.queues.get(&(1, 2, 3, "fq_codel".to_owned())),
+            sampler.queues.get(&(1, 1, 2, 3, "fq_codel".to_owned())),
             Some(&[4, 5, 6])
         );
         sampler.invalidate();
         assert_eq!(sampler.route_generation(), 1);
         assert!(sampler.previous.is_empty());
+        assert!(sampler.topology.is_empty());
         assert!(sampler.paths.is_empty());
         assert!(sampler.queues.is_empty());
         assert!(sampler.name(1).is_none());
+    }
+
+    fn topo(
+        name: &str,
+        controller: Option<u32>,
+        lower_link: Option<u32>,
+        oper_up: bool,
+    ) -> super::TopologyLink {
+        super::TopologyLink {
+            name: name.to_owned(),
+            controller,
+            lower_link,
+            oper_up,
+        }
+    }
+
+    fn raw_qdisc(kind: &str, handle: u32, backlog: u32, qlen: u32, drops: u32) -> super::RawQdisc {
+        super::RawQdisc {
+            handle,
+            parent: u32::MAX,
+            kind: kind.to_owned(),
+            backlog,
+            qlen,
+            drops,
+            requeues: 0,
+            overlimits: 0,
+        }
+    }
+
+    #[test]
+    fn path_for_ifindex_resolves_direct_bridge_slave_and_unique_vlan_lower() {
+        let now = Instant::now();
+        let mut sampler = Sampler::default();
+        sampler
+            .previous
+            .insert(13, link("br-lan", now, stats(0, 0, 0, 0, 0, 0, 0, 0)));
+        sampler
+            .topology
+            .insert(13, topo("br-lan", None, None, true));
+        sampler
+            .topology
+            .insert(2, topo("eth0", Some(13), None, true));
+        sampler
+            .topology
+            .insert(20, topo("veth0", Some(2), None, true));
+        // Cycle safety: 30 <-> 31
+        sampler
+            .topology
+            .insert(30, topo("loop0", Some(31), None, true));
+        sampler
+            .topology
+            .insert(31, topo("loop1", Some(30), None, true));
+
+        assert_eq!(sampler.path_for_ifindex(13), Some("br-lan"));
+        assert_eq!(sampler.path_for_ifindex(2), Some("br-lan"));
+        assert_eq!(sampler.path_for_ifindex(20), Some("br-lan"));
+        assert_eq!(sampler.path_for_ifindex(30), None);
+        assert_eq!(sampler.path_for_ifindex(99), None);
+
+        // Unique VLAN upper -> lower physical link resolves to VLAN name.
+        let mut vlan = Sampler::default();
+        vlan.previous
+            .insert(5, link("eth0.2", now, stats(0, 0, 0, 0, 0, 0, 0, 0)));
+        vlan.topology.insert(5, topo("eth0.2", None, Some(2), true));
+        vlan.topology.insert(2, topo("eth0", None, None, true));
+        assert_eq!(vlan.path_for_ifindex(2), Some("eth0.2"));
+
+        // Ambiguous: two VLAN outlets share eth0 -> must return None.
+        vlan.previous
+            .insert(6, link("eth0.3", now, stats(0, 0, 0, 0, 0, 0, 0, 0)));
+        vlan.topology.insert(6, topo("eth0.3", None, Some(2), true));
+        assert_eq!(vlan.path_for_ifindex(2), None);
+    }
+
+    #[test]
+    fn build_queue_observations_delegates_noqueue_bridge_and_vlan_to_underlying_qdiscs() {
+        let now = Instant::now();
+        let mut sampler = Sampler::default();
+        sampler
+            .previous
+            .insert(13, link("br-lan", now, stats(0, 0, 0, 0, 0, 0, 0, 0)));
+        sampler
+            .topology
+            .insert(13, topo("br-lan", None, None, true));
+        sampler
+            .topology
+            .insert(2, topo("eth0", Some(13), None, true));
+        sampler
+            .topology
+            .insert(3, topo("eth1", Some(13), None, false));
+
+        // First sample: eth0 is UP, eth1 is DOWN -> only eth0 is delegated, kind stays "fq_codel".
+        let mut raw = std::collections::HashMap::new();
+        raw.insert(2, vec![raw_qdisc("fq_codel", 1, 4096, 3, 10)]);
+        raw.insert(3, vec![raw_qdisc("fq_codel", 1, 8192, 6, 20)]);
+        let first = sampler.build_queue_observations(&raw);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].path, "br-lan");
+        let Some(Detail::Interface(w)) = &first[0].detail else {
+            panic!("expected interface detail");
+        };
+        assert_eq!(w.ifindex, 13);
+        assert_eq!(w.generation, 1);
+        assert_eq!(w.kind, "fq_codel");
+        assert_eq!(w.backlog_bytes, Some(4096));
+        assert_eq!(w.qlen, Some(3));
+        assert_eq!(w.qdisc_drops, None);
+
+        // Second sample: delta on eth0 drops works across generations.
+        raw.insert(2, vec![raw_qdisc("fq_codel", 1, 2048, 2, 15)]);
+        let second = sampler.build_queue_observations(&raw);
+        assert_eq!(second.len(), 1);
+        let Some(Detail::Interface(w2)) = &second[0].detail else {
+            panic!("expected interface detail");
+        };
+        assert_eq!(w2.backlog_bytes, Some(2048));
+        assert_eq!(w2.qdisc_drops, Some(5));
+
+        // Multiple UP slaves: both delegated with distinct kind@device and independent deltas.
+        sampler.topology.get_mut(&3).unwrap().oper_up = true;
+        let third = sampler.build_queue_observations(&raw);
+        assert_eq!(third.len(), 2);
+        let kinds: Vec<&str> = third
+            .iter()
+            .map(|o| match &o.detail {
+                Some(Detail::Interface(w)) => w.kind.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(kinds, vec!["fq_codel@eth0", "fq_codel@eth1"]);
+        for o in &third {
+            assert_eq!(o.path, "br-lan");
+            if let Some(Detail::Interface(w)) = &o.detail {
+                assert_eq!(w.ifindex, 13);
+            }
+        }
+
+        // VLAN lower_link delegation.
+        let mut vlan = Sampler::default();
+        vlan.previous
+            .insert(5, link("eth0.2", now, stats(0, 0, 0, 0, 0, 0, 0, 0)));
+        vlan.topology.insert(5, topo("eth0.2", None, Some(2), true));
+        vlan.topology.insert(2, topo("eth0", None, None, true));
+        let mut vlan_raw = std::collections::HashMap::new();
+        vlan_raw.insert(2, vec![raw_qdisc("cake", 1, 1024, 1, 2)]);
+        let vlan_obs = vlan.build_queue_observations(&vlan_raw);
+        assert_eq!(vlan_obs.len(), 1);
+        assert_eq!(vlan_obs[0].path, "eth0.2");
+        let Some(Detail::Interface(vw)) = &vlan_obs[0].detail else {
+            panic!("expected interface detail");
+        };
+        assert_eq!(vw.ifindex, 5);
+        assert_eq!(vw.kind, "cake");
+        assert_eq!(vw.backlog_bytes, Some(1024));
+
+        // scoped_qdisc_kind truncates cleanly to <= 64 bytes.
+        let long = super::scoped_qdisc_kind(&"a".repeat(50), &"b".repeat(30));
+        assert!(long.len() <= 64);
     }
 }

@@ -184,6 +184,51 @@ impl QualityStore {
         Ok(names)
     }
 
+    // When a single-outlet gateway captures passive TCP on an unmapped
+    // interface (e.g. a bridge slave or LAN port recorded as `if-<ifindex>`),
+    // allow falling back to that unique passive path for active series views
+    // only when no exact-path passive data exists and the gateway has at most
+    // one observed interface path in the window.
+    fn fallback_passive_tcp_path(
+        &self,
+        gateway: &str,
+        width: u64,
+        from: u64,
+        to: u64,
+        family: &str,
+    ) -> Result<Option<String>> {
+        let mut iface_stmt = self.db.prepare_cached(
+            "SELECT DISTINCT path FROM quality_bucket
+             WHERE gateway_id=? AND dimension='interface' AND deep=0
+             AND width_ms=? AND at_ms>=? AND at_ms<? AND path<>''
+             LIMIT 2",
+        )?;
+        let iface_count = iface_stmt
+            .query_map(params![gateway, width, from, to], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>>>()?
+            .len();
+        if iface_count > 1 {
+            return Ok(None);
+        }
+        let mut passive_stmt = self.db.prepare_cached(
+            "SELECT DISTINCT path FROM quality_bucket
+             WHERE gateway_id=? AND dimension='gateway' AND deep=1
+             AND width_ms=? AND at_ms>=? AND at_ms<?
+             AND method='passive_tcp' AND (?5='' OR family=?5) AND path LIKE 'if-%'
+             LIMIT 2",
+        )?;
+        let paths = passive_stmt
+            .query_map(params![gateway, width, from, to, family], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        if paths.len() == 1 {
+            Ok(paths.into_iter().next())
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn query(
         &self,
         gateway: &str,
@@ -489,6 +534,77 @@ impl QualityStore {
                     &mut group.basic
                 };
                 summary.add(&source, &stats)?;
+            }
+            if kind == "gateway"
+                && resource == "series"
+                && pro
+                && (measurements == "active" || found_target || dimension == "target")
+                && !points.is_empty()
+                && !points.values().any(|g| g.deep.first.is_some())
+            {
+                let mut primary_path: Option<&str> = None;
+                let mut single_primary = true;
+                for group in points.values() {
+                    if group.basic.mixed {
+                        single_primary = false;
+                        break;
+                    }
+                    let Some(first) = group.basic.first.as_ref() else {
+                        continue;
+                    };
+                    if first.path.is_empty() {
+                        single_primary = false;
+                        break;
+                    }
+                    if let Some(prev) = primary_path {
+                        if prev != first.path {
+                            single_primary = false;
+                            break;
+                        }
+                    } else {
+                        primary_path = Some(first.path.as_str());
+                    }
+                }
+                if single_primary
+                    && let Some(active_path) = primary_path
+                    && let Some(fallback_path) =
+                        self.fallback_passive_tcp_path(gateway, width, from, to, filter("family"))?
+                    && fallback_path != active_path
+                {
+                    let mut fb_stmt = self.db.prepare_cached(
+                        "SELECT at_ms,family,path,stats FROM quality_bucket
+                         WHERE gateway_id=? AND dimension='gateway' AND deep=1
+                         AND width_ms=? AND at_ms>=? AND at_ms<?
+                         AND method='passive_tcp' AND (?5='' OR family=?5) AND path=?",
+                    )?;
+                    let mut fb_rows = fb_stmt.query(params![
+                        gateway,
+                        width,
+                        from,
+                        to,
+                        filter("family"),
+                        fallback_path
+                    ])?;
+                    let origin = from.div_ceil(width) * width;
+                    while let Some(row) = fb_rows.next()? {
+                        let at: u64 = row.get(0)?;
+                        let at = origin + at.saturating_sub(origin) / stride * stride;
+                        let Some(group) = points.get_mut(&at) else {
+                            continue;
+                        };
+                        if group.basic.mixed || group.basic.first.is_none() {
+                            continue;
+                        }
+                        let source = Source {
+                            id: String::new(),
+                            method: "passive_tcp".to_owned(),
+                            family: row.get(1)?,
+                            path: row.get(2)?,
+                        };
+                        let stats: Stats = decode(row.get_ref(3)?.as_str()?)?;
+                        group.deep.add(&source, &stats)?;
+                    }
+                }
             }
         }
         if list {
