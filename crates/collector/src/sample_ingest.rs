@@ -536,10 +536,10 @@ impl QualityAttributionHandoff {
     }
 
     pub(crate) fn enqueue_quality(&self, gateway: &str, stream: &str, flow: &str) -> bool {
-        let Ok(mut guard) = self.staging.try_lock() else {
-            self.record_drop();
-            return false;
-        };
+        let mut guard = self
+            .staging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.closed {
             return false;
         }
@@ -572,10 +572,10 @@ impl QualityAttributionHandoff {
         if client.is_none() && application.is_none() {
             return true;
         }
-        let Ok(mut guard) = self.staging.try_lock() else {
-            self.record_drop();
-            return false;
-        };
+        let mut guard = self
+            .staging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.closed {
             return false;
         }
