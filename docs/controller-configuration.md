@@ -191,7 +191,7 @@ Coverage and empty reports:
 - Manual runs use their own report ID and rolling 24-hour window. They do not advance the automatic checkpoint, consume its pending report or change its retry backoff, so a manual report cannot suppress that day's automatic report.
 - With `flow_sessions_days=1`, the start of the previous UTC day is already outside the retention window when the report runs, so routine reports are partially truncated. Keep `flow_sessions_days >= 2` (the default is `7`) when full-day coverage is required; longer session retention increases archived session disk usage.
 
-### 2.8 Traffic Behavior Analysis (Experimental)
+### 2.8 Traffic Behavior Analysis
 
 Optional bounded 10-minute sliding-window analysis of Internet-scoped communication patterns (`tb-v2`: multi-peer upload, sustained upload, sustained download, sustained bidirectional traffic, and cross-port multi-peer upload). Off by default; when enabled, confirmed `active` episodes are persisted asynchronously to `behavior_episodes` for 24h/7d/30d history queries. Supported for live telemetry on both `local` and `clickhouse` storage backends.
 
