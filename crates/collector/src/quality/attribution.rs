@@ -533,4 +533,40 @@ mod tests {
         assert_eq!(second, first);
         assert!(!queried_again, "cache hit must avoid querying SQLite");
     }
+
+    #[test]
+    fn handoff_concurrent_enqueue_and_drain_does_not_drop_below_capacity() {
+        let handoff = std::sync::Arc::new(QualityAttributionHandoff::new());
+        let consumer_handoff = handoff.clone();
+        let consumer = std::thread::spawn(move || {
+            let mut drained = 0usize;
+            while let Some(batch) = consumer_handoff.drain_batch(BATCH_SIZE) {
+                drained += batch.len();
+            }
+            drained
+        });
+
+        // Enqueue far below the 8192/2048 staging caps while the consumer
+        // actively drains; mutex contention must not cause false drops.
+        for round in 0..200u32 {
+            for i in 0..16u32 {
+                let key = (round * 16 + i).to_be_bytes().to_vec();
+                assert!(handoff.enqueue_traffic_raw(
+                    "gw".to_owned(),
+                    key,
+                    Some("02:00:00:00:00:01".to_owned()),
+                    Some("youtube".to_owned()),
+                ));
+            }
+            assert!(handoff.enqueue_quality("gw", "stream-1", &format!("flow-{round}")));
+        }
+        handoff.close();
+        let drained = consumer.join().unwrap();
+        assert!(drained > 0);
+        assert_eq!(
+            handoff.dropped.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "lock contention below staging capacity must not drop attribution updates"
+        );
+    }
 }
