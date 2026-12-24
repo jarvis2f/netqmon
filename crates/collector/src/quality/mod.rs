@@ -2,6 +2,8 @@ mod api;
 mod attribution;
 mod config;
 mod congestion;
+#[cfg(test)]
+mod gate_tests;
 mod ingest;
 #[cfg(test)]
 mod tests;
