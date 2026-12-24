@@ -180,7 +180,8 @@ function formatConfidence(value: string | number | null | undefined): {
   if (value == null || value === "") return { label: "—", numeric: null };
   const num = typeof value === "number" ? value : Number(value);
   if (Number.isFinite(num)) {
-    const clamped = Math.max(0, Math.min(100, Math.round(num)));
+    const pct = num > 0 && num < 1 ? num * 100 : num;
+    const clamped = Math.max(0, Math.min(100, Math.round(pct)));
     return { label: `${clamped}%`, numeric: clamped };
   }
   return { label: String(value), numeric: null };

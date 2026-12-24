@@ -407,11 +407,11 @@ test.describe("network quality pagination", () => {
       name: /latency.*elevated/i,
     });
     const secondEvent = main.getByRole("button", {
-      name: /packet_loss.*recovered/i,
+      name: /packet loss.*recovered/i,
     });
 
     await expect(firstEvent).toBeVisible();
-    await expect(firstEvent).toContainText("Confidence 0.87");
+    await expect(firstEvent).toContainText("Confidence 87%");
     await expect.poll(() => requestedCursors.length).toBe(1);
     expect(requestedCursors[0]).toBeNull();
     await expect(previous).toBeDisabled();
@@ -430,7 +430,7 @@ test.describe("network quality pagination", () => {
       "1700000000:event-page-1",
     );
     await expect(secondEvent).toBeVisible();
-    await expect(secondEvent).toContainText("Confidence 0.94");
+    await expect(secondEvent).toContainText("Confidence 94%");
     await expect(firstEvent).toHaveCount(0);
     await expect(pageIndicator).toHaveText("2");
     await expect(previous).toBeEnabled();

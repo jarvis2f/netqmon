@@ -1565,9 +1565,10 @@ test.describe("network quality page", () => {
 
     const main = page.getByRole("main");
     await expect(main).toBeVisible();
-    await expect(
-      main.getByText(/Observation limits · gateway_offline/),
-    ).toBeVisible();
+    const reasonsBanner = main.locator("[data-quality-reasons]");
+    await expect(reasonsBanner).toBeVisible();
+    await expect(reasonsBanner).toContainText("Observation limits");
+    await expect(reasonsBanner).toContainText("Gateway offline");
     await expect(
       main.getByText(
         "Could not refresh network quality data. Check the gateway and retry.",
