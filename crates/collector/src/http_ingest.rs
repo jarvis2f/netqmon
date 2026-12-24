@@ -249,12 +249,27 @@ where
         state: &S,
     ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
         let result = (|| {
-            let token = bearer_token(&parts.headers)
-                .ok_or((StatusCode::UNAUTHORIZED, "missing bearer token"))?;
             let collector = CollectorState::from_ref(state);
-            let gateway_id = collector
-                .authenticate(token)
-                .ok_or((StatusCode::UNAUTHORIZED, "invalid agent token"))?;
+            let Some(token) = bearer_token(&parts.headers) else {
+                collector.record_ingest_rejection(
+                    "missing_bearer_token",
+                    StatusCode::UNAUTHORIZED.as_u16(),
+                    None,
+                    None,
+                    "missing bearer token",
+                );
+                return Err((StatusCode::UNAUTHORIZED, "missing bearer token"));
+            };
+            let Some(gateway_id) = collector.authenticate(token) else {
+                collector.record_ingest_rejection(
+                    "invalid_agent_token",
+                    StatusCode::UNAUTHORIZED.as_u16(),
+                    None,
+                    None,
+                    "invalid agent token",
+                );
+                return Err((StatusCode::UNAUTHORIZED, "invalid agent token"));
+            };
             Ok(Self { gateway_id })
         })();
         std::future::ready(result)
@@ -272,6 +287,13 @@ pub(crate) async fn telemetry(
             .get(CONTENT_ENCODING)
             .and_then(|value| value.to_str().ok()),
     ) else {
+        state.record_ingest_rejection(
+            "unsupported_content_encoding",
+            StatusCode::UNSUPPORTED_MEDIA_TYPE.as_u16(),
+            None,
+            None,
+            "unsupported content encoding",
+        );
         return error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported content encoding",
@@ -284,7 +306,11 @@ pub(crate) async fn telemetry(
     let outcome = match tokio::task::spawn_blocking(move || {
         // Batches refused before ingest leave no other trace, so the reason is
         // logged here; otherwise an operator only sees the 4xx on the agent.
-        let reject = |status: StatusCode, message: &str, batch: Option<&TelemetryBatch>| {
+        let reject = |code: &'static str,
+                      status: StatusCode,
+                      message: &str,
+                      batch: Option<&TelemetryBatch>| {
+            ingest_state.record_ingest_rejection(code, status.as_u16(), None, None, message);
             tracing::warn!(
                 gateway_id = %gateway_id,
                 status = status.as_u16(),
@@ -302,6 +328,7 @@ pub(crate) async fn telemetry(
             Ok(batch) => batch,
             Err(DecodeError::TooLarge) => {
                 return Err(reject(
+                    "payload_too_large",
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "decoded batch is too large",
                     None,
@@ -309,6 +336,7 @@ pub(crate) async fn telemetry(
             }
             Err(_) => {
                 return Err(reject(
+                    "invalid_telemetry_batch",
                     StatusCode::BAD_REQUEST,
                     "invalid telemetry batch",
                     None,
@@ -318,6 +346,7 @@ pub(crate) async fn telemetry(
         if let Err(metadata) = validate_batch_metadata(&batch) {
             let message = metadata.to_string();
             return Err(reject(
+                "invalid_telemetry_batch",
                 StatusCode::UNPROCESSABLE_ENTITY,
                 &message,
                 Some(&batch),
@@ -325,6 +354,7 @@ pub(crate) async fn telemetry(
         }
         if batch.gateway_id != gateway_id {
             return Err(reject(
+                "gateway_id_mismatch",
                 StatusCode::FORBIDDEN,
                 "gateway_id does not match agent token",
                 Some(&batch),
@@ -332,6 +362,7 @@ pub(crate) async fn telemetry(
         }
         if batch.flows.len() > MAX_FLOWS_PER_BATCH {
             return Err(reject(
+                "payload_too_large",
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "too many flows in telemetry batch",
                 Some(&batch),
@@ -339,6 +370,7 @@ pub(crate) async fn telemetry(
         }
         if batch.device_discovery_observations.len() > MAX_DISCOVERY_OBSERVATIONS_PER_BATCH {
             return Err(reject(
+                "payload_too_large",
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "too many device discovery observations in telemetry batch",
                 Some(&batch),
@@ -355,6 +387,7 @@ pub(crate) async fn telemetry(
             })
         {
             return Err(reject(
+                "payload_too_large",
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "invalid probe results",
                 Some(&batch),
@@ -387,6 +420,7 @@ pub(crate) async fn telemetry(
     }
     match disposition {
         Ok(BatchDisposition::Accepted) => {
+            state.clear_ingest_rejection();
             let requests = state.take_probe_requests();
             if requests.is_empty() {
                 return StatusCode::NO_CONTENT.into_response();
@@ -405,8 +439,48 @@ pub(crate) async fn telemetry(
             )
                 .into_response()
         }
-        Ok(BatchDisposition::Duplicate) => StatusCode::OK.into_response(),
-        Err(ingest_error) => telemetry_ingest_error_response(ingest_error),
+        Ok(BatchDisposition::Duplicate) => {
+            state.clear_ingest_rejection();
+            StatusCode::OK.into_response()
+        }
+        Err(ingest_error) => {
+            record_telemetry_ingest_error(&state, &ingest_error);
+            telemetry_ingest_error_response(ingest_error)
+        }
+    }
+}
+
+fn record_telemetry_ingest_error(state: &CollectorState, ingest_error: &TelemetryIngestError) {
+    match ingest_error {
+        TelemetryIngestError::ClassifierUnavailable(classifier_error) => {
+            state.record_ingest_rejection(
+                "classifier_unavailable",
+                StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                None,
+                None,
+                &format!("classifier unavailable: {classifier_error}"),
+            );
+        }
+        TelemetryIngestError::Storage(storage_error) if is_capacity_exhausted(storage_error) => {
+            let detail = storage_error.to_string();
+            let (resource, env_var) = crate::classify_capacity_exhausted_resource(&detail);
+            state.record_ingest_rejection(
+                "capacity_exhausted",
+                StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                resource,
+                env_var,
+                &detail,
+            );
+        }
+        TelemetryIngestError::Storage(storage_error) => {
+            state.record_ingest_rejection(
+                "storage_persistence_failed",
+                StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                None,
+                None,
+                &storage_error.to_string(),
+            );
+        }
     }
 }
 

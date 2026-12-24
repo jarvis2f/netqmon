@@ -514,6 +514,24 @@
       "coverageNotice": "カバレッジは {completeness} のため、観測結果が不完全な可能性があります。",
       "footerNote": "中立的な 10 分間のインターネットパターン観測です。アラートやアプリケーションラベルではありません。各項目のバイト数は重複する可能性があり、トラフィック合計には加算されません。",
       "openClientAria": "{client} の {behavior} 挙動詳細を開く"
+    },
+    "diagnosticsAlerts": {
+      "viewDiagnostics": "診断を見る",
+      "ingestAuthRejected": "エージェント送信拒否 (HTTP {status}): トークンが無効または不足しています。再登録してください。",
+      "ingestClassifierUnavailable": "エージェント送信保留 (HTTP 503): 分類サービスが利用できません。自動再試行されます。",
+      "ingestCapacityTempSpace": "エージェント送信拒否 (HTTP 503): マージ一時領域の上限超過。{envVar} を増やすか圧縮完了を待ってください。",
+      "ingestCapacityHotContrib": "エージェント送信拒否 (HTTP 503): ホットメモリ予算の上限超過。{envVar} を増やしてください。",
+      "ingestCapacityColdDisk": "エージェント送信拒否 (HTTP 503): コールドアーカイブ容量の上限超過。{envVar} を増やすか保持期間を短縮してください。",
+      "ingestCapacityFilesystem": "エージェント送信拒否 (HTTP 503): ファイルシステムの空き容量が不足しています。",
+      "ingestCapacityGeneric": "エージェント送信拒否 (HTTP 503): コントローラーのストレージ容量が不足しています。",
+      "ingestPayloadRejected": "エージェント送信拒否 (HTTP {status}): {detail}。エージェントのバージョンや設定を確認してください。",
+      "ingestStorageFailed": "エージェント送信失敗 (HTTP {status}): {detail}。コントローラーのログとストレージを確認してください。",
+      "compactionCapacityExceeded": "アーカイブ圧縮 ({archive}) が容量上限で停止しています。{envVar} を調整してください。",
+      "compactionFailed": "アーカイブ圧縮 ({archive}) に失敗しました: {detail}。",
+      "compactionPartsOverLimit": "トラフィックアーカイブの Parquet パート数が {parts}（上限 {limit}）です。圧縮が追いつき中です。",
+      "queryBudgetParquetParts": "クエリ予算超過（Parquet パート上限 {limit}）。圧縮遅延または {envVar} の引き上げが必要です。",
+      "queryBudgetWithEnv": "クエリ予算超過（{resource}、上限 {limit}）。期間を絞るか {envVar} を引き上げてください。",
+      "queryBudgetGeneric": "クエリ予算超過（{resource}）。期間やフィルタを絞ってください。"
     }
   },
   "traffic": {

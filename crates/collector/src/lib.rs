@@ -776,6 +776,70 @@ async fn bind_listeners(
     Ok((public, internal))
 }
 
+#[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
+pub(crate) struct IngestRejection {
+    pub(crate) code: &'static str,
+    pub(crate) http_status: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) resource: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) env_var: Option<&'static str>,
+    pub(crate) message: String,
+    pub(crate) occurred_at: u64,
+    pub(crate) consecutive_count: u64,
+}
+
+#[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
+pub(crate) struct CompactionErrorInfo {
+    pub(crate) archive: &'static str,
+    pub(crate) code: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) resource: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) env_var: Option<&'static str>,
+    pub(crate) message: String,
+    pub(crate) occurred_at: u64,
+    pub(crate) consecutive_failures: u64,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, PartialEq, Eq)]
+pub(crate) struct ArchiveCompactionHealth {
+    pub(crate) traffic_parts: usize,
+    pub(crate) session_parts: usize,
+    pub(crate) contrib_parts: usize,
+    pub(crate) scan_parts_limit: usize,
+    pub(crate) parts_pressure: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) last_compaction_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) last_error: Option<CompactionErrorInfo>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OperationalDiagnostics {
+    pub(crate) last_ingest_rejection: Option<IngestRejection>,
+    pub(crate) compaction: ArchiveCompactionHealth,
+}
+
+pub(crate) fn classify_capacity_exhausted_resource(
+    message: &str,
+) -> (Option<&'static str>, Option<&'static str>) {
+    if message.contains("merge temporary space") {
+        (
+            Some("merge_temp_space"),
+            Some("NETQMON_CONTRIB_TEMP_MAX_BYTES"),
+        )
+    } else if message.contains("hot contribution") {
+        (Some("hot_contrib"), Some("NETQMON_HOT_CONTRIB_MAX_BYTES"))
+    } else if message.contains("cold disk") {
+        (Some("cold_disk"), Some("NETQMON_COLD_DISK_MAX_BYTES"))
+    } else if message.contains("filesystem free space") {
+        (Some("filesystem_free_space"), None)
+    } else {
+        (None, None)
+    }
+}
+
 #[derive(Clone)]
 struct CollectorState {
     quality: Arc<quality::QualityService>,
@@ -788,6 +852,7 @@ struct CollectorState {
     traffic_queries: Option<Arc<Mutex<query_api::store::StoreQueries>>>,
     session_storage_health: Option<Arc<RwLock<netqmon_storage::engine::SessionStorageHealth>>>,
     traffic_reopen_required: Option<Arc<std::sync::atomic::AtomicBool>>,
+    operational_diagnostics: Arc<RwLock<OperationalDiagnostics>>,
     behavior_cache: behavior::BehaviorCacheHandle,
     query_classifier: ClassifierHandle,
     query_geo: Arc<RwLock<Arc<dyn GeoProvider>>>,
@@ -999,6 +1064,13 @@ impl CollectorState {
             traffic_queries: None,
             session_storage_health: None,
             traffic_reopen_required: None,
+            operational_diagnostics: Arc::new(RwLock::new(OperationalDiagnostics {
+                last_ingest_rejection: None,
+                compaction: ArchiveCompactionHealth {
+                    scan_parts_limit: netqmon_storage::query::QueryLimits::from_env().scan_parts,
+                    ..ArchiveCompactionHealth::default()
+                },
+            })),
             behavior_cache: behavior::BehaviorCacheHandle::default(),
             query_classifier,
             query_geo,
@@ -1045,6 +1117,129 @@ impl CollectorState {
         self.traffic_reopen_required
             .as_ref()
             .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    pub(crate) fn operational_diagnostics_snapshot(&self) -> OperationalDiagnostics {
+        self.operational_diagnostics
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn record_ingest_rejection(
+        &self,
+        code: &'static str,
+        http_status: u16,
+        resource: Option<&'static str>,
+        env_var: Option<&'static str>,
+        message: &str,
+    ) {
+        let occurred_at = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        let mut diag = self
+            .operational_diagnostics
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let consecutive_count = match diag.last_ingest_rejection.as_ref() {
+            Some(prev) if prev.code == code && prev.resource == resource => {
+                prev.consecutive_count.saturating_add(1)
+            }
+            _ => 1,
+        };
+        diag.last_ingest_rejection = Some(IngestRejection {
+            code,
+            http_status,
+            resource,
+            env_var,
+            message: message.to_owned(),
+            occurred_at,
+            consecutive_count,
+        });
+    }
+
+    pub(crate) fn clear_ingest_rejection(&self) {
+        let mut diag = self
+            .operational_diagnostics
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        diag.last_ingest_rejection = None;
+    }
+
+    pub(crate) fn update_archive_part_counts(
+        &self,
+        traffic_parts: usize,
+        session_parts: usize,
+        contrib_parts: usize,
+    ) {
+        let mut diag = self
+            .operational_diagnostics
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let limit = diag.compaction.scan_parts_limit;
+        diag.compaction.traffic_parts = traffic_parts;
+        diag.compaction.session_parts = session_parts;
+        diag.compaction.contrib_parts = contrib_parts;
+        diag.compaction.parts_pressure = limit > 0 && traffic_parts.saturating_mul(2) >= limit;
+    }
+
+    pub(crate) fn record_compaction_result(
+        &self,
+        archive: &'static str,
+        error: Option<&std::io::Error>,
+        now_ms: u64,
+    ) {
+        let mut diag = self
+            .operational_diagnostics
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match error {
+            None => {
+                if diag
+                    .compaction
+                    .last_error
+                    .as_ref()
+                    .is_some_and(|err| err.archive == archive)
+                {
+                    diag.compaction.last_error = None;
+                }
+                if archive == "traffic" {
+                    diag.compaction.last_compaction_at = Some(now_ms);
+                }
+            }
+            Some(err) => {
+                let message = err.to_string();
+                let (code, resource, env_var) = if err.kind() == std::io::ErrorKind::WouldBlock {
+                    ("pinned", None, None)
+                } else if err.kind() == std::io::ErrorKind::StorageFull
+                    && message.contains("CapacityExhausted")
+                {
+                    let (resource, env_var) = classify_capacity_exhausted_resource(&message);
+                    ("capacity_exhausted", resource, env_var)
+                } else {
+                    ("io_error", None, None)
+                };
+                let consecutive_failures = match diag.compaction.last_error.as_ref() {
+                    Some(prev) if prev.archive == archive && prev.code == code => {
+                        prev.consecutive_failures.saturating_add(1)
+                    }
+                    _ => 1,
+                };
+                diag.compaction.last_error = Some(CompactionErrorInfo {
+                    archive,
+                    code,
+                    resource,
+                    env_var,
+                    message,
+                    occurred_at: now_ms,
+                    consecutive_failures,
+                });
+            }
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, CollectorInner> {
@@ -1613,18 +1808,23 @@ impl CollectorState {
             let due = self
                 .last_compaction_ms
                 .load(std::sync::atomic::Ordering::Relaxed);
-            let parts_trigger = {
+            let (parts_trigger, initial_part_counts) = {
                 let guard = traffic
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match guard.backend.compaction_recommended() {
+                let counts = guard.backend.archive_part_counts().ok();
+                let recommended = match guard.backend.compaction_recommended() {
                     Ok(recommended) => recommended,
                     Err(error) => {
                         tracing::warn!(%error, "traffic compaction part-count check failed");
                         false
                     }
-                }
+                };
+                (recommended, counts)
             };
+            if let Some((traffic_parts, session_parts, contrib_parts)) = initial_part_counts {
+                self.update_archive_part_counts(traffic_parts, session_parts, contrib_parts);
+            }
             let mut compaction = CompactionOutcome::NotDue;
             if now.saturating_sub(due) >= COMPACTION_INTERVAL_MS || parts_trigger {
                 if parts_trigger && now.saturating_sub(due) < COMPACTION_INTERVAL_MS {
@@ -1633,32 +1833,46 @@ impl CollectorState {
                     );
                 }
                 compaction = CompactionOutcome::Completed;
-                if let Err(error) = traffic
+                let traffic_result = traffic
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .backend
-                    .compact_archive()
-                {
+                    .compact_archive();
+                if let Err(error) = &traffic_result {
                     compaction = CompactionOutcome::RetryNextTick;
                     tracing::warn!(%error, "traffic archive compaction failed");
                 }
-                if let Err(error) = traffic
+                self.record_compaction_result("traffic", traffic_result.as_ref().err(), now);
+
+                let sessions_result = traffic
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .backend
-                    .compact_sessions()
-                {
+                    .compact_sessions();
+                if let Err(error) = &sessions_result {
                     compaction = CompactionOutcome::RetryNextTick;
                     tracing::warn!(%error, "session archive compaction failed");
                 }
-                if let Err(error) = traffic
+                self.record_compaction_result("sessions", sessions_result.as_ref().err(), now);
+
+                let contrib_result = traffic
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .backend
-                    .compact_contrib()
-                {
+                    .compact_contrib();
+                if let Err(error) = &contrib_result {
                     compaction = CompactionOutcome::RetryNextTick;
                     tracing::warn!(%error, "contribution archive compaction failed");
+                }
+                self.record_compaction_result("contrib", contrib_result.as_ref().err(), now);
+
+                if let Ok((traffic_parts, session_parts, contrib_parts)) = traffic
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .backend
+                    .archive_part_counts()
+                {
+                    self.update_archive_part_counts(traffic_parts, session_parts, contrib_parts);
                 }
                 if compaction == CompactionOutcome::Completed {
                     self.last_compaction_ms

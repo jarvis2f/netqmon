@@ -386,7 +386,6 @@
     "quality": "Network Quality",
     "qualityTab": "Quality",
     "qualityScope": "Application quality across all clients in the selected time range.",
-
     "overview": "Overview",
     "traffic": "Traffic",
     "applications": "Applications",
@@ -515,6 +514,24 @@
       "coverageNotice": "Coverage is {completeness}; observations may be incomplete.",
       "footerNote": "Neutral 10-minute Internet pattern observations — not alerts or application labels; item bytes may overlap and are not added to traffic totals.",
       "openClientAria": "Open {client} behavior details for {behavior}"
+    },
+    "diagnosticsAlerts": {
+      "viewDiagnostics": "View diagnostics",
+      "ingestAuthRejected": "Agent upload rejected (HTTP {status}): invalid or missing agent token. Re-enroll the agent or verify its credentials.",
+      "ingestClassifierUnavailable": "Agent upload deferred (HTTP 503): classifier service is unavailable. Check classifier health; the agent will retry automatically.",
+      "ingestCapacityTempSpace": "Agent upload rejected (HTTP 503): merge temporary space budget exceeded. Increase {envVar} or wait for archive compaction.",
+      "ingestCapacityHotContrib": "Agent upload rejected (HTTP 503): hot contribution memory budget exceeded. Increase {envVar}.",
+      "ingestCapacityColdDisk": "Agent upload rejected (HTTP 503): cold archive disk budget exceeded. Increase {envVar} or shorten retention.",
+      "ingestCapacityFilesystem": "Agent upload rejected (HTTP 503): filesystem free space is exhausted. Free disk space on the controller data volume.",
+      "ingestCapacityGeneric": "Agent upload rejected (HTTP 503): controller storage capacity is exhausted.",
+      "ingestPayloadRejected": "Agent upload rejected (HTTP {status}): {detail}. Check agent version and configuration.",
+      "ingestStorageFailed": "Agent upload failed (HTTP {status}): {detail}. Check controller logs and storage health.",
+      "compactionCapacityExceeded": "Archive compaction ({archive}) blocked by storage budget. Adjust {envVar} and restart if backlog persists.",
+      "compactionFailed": "Archive compaction ({archive}) failed: {detail}.",
+      "compactionPartsOverLimit": "Traffic archive has {parts} Parquet parts (query scan limit: {limit}); compaction is catching up.",
+      "queryBudgetParquetParts": "Query scan budget exceeded ({limit} Parquet parts). Archive compaction may be behind, or raise {envVar}.",
+      "queryBudgetWithEnv": "Query scan budget exceeded ({resource}, limit {limit}). Narrow the time range or raise {envVar}.",
+      "queryBudgetGeneric": "Query scan budget exceeded ({resource}). Narrow the time range or filters."
     }
   },
   "traffic": {

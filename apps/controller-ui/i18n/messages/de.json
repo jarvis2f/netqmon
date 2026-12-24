@@ -386,7 +386,6 @@
     "quality": "Netzwerkqualität",
     "qualityTab": "Qualität",
     "qualityScope": "Anwendungsqualität über alle Clients im ausgewählten Zeitraum.",
-
     "overview": "Übersicht",
     "traffic": "Datenverkehr",
     "applications": "Anwendungen",
@@ -515,6 +514,24 @@
       "coverageNotice": "Abdeckung ist {completeness}; Beobachtungen können unvollständig sein.",
       "footerNote": "Neutrale 10-Minuten-Internetmuster-Beobachtungen — keine Warnungen oder Anwendungslabels; Byte-Werte können sich überschneiden und werden nicht zu Verkehrssummen addiert.",
       "openClientAria": "Verhaltensdetails von {client} für {behavior} öffnen"
+    },
+    "diagnosticsAlerts": {
+      "viewDiagnostics": "Diagnose anzeigen",
+      "ingestAuthRejected": "Agent-Upload abgelehnt (HTTP {status}): Ungültiges oder fehlendes Agent-Token. Agent neu registrieren.",
+      "ingestClassifierUnavailable": "Agent-Upload verzögert (HTTP 503): Klassifizierungsdienst nicht verfügbar. Agent versucht es automatisch erneut.",
+      "ingestCapacityTempSpace": "Agent-Upload abgelehnt (HTTP 503): Temporäres Merge-Budget erschöpft. {envVar} erhöhen oder Kompaktierung abwarten.",
+      "ingestCapacityHotContrib": "Agent-Upload abgelehnt (HTTP 503): Hot-Contribution-Budget erschöpft. {envVar} erhöhen.",
+      "ingestCapacityColdDisk": "Agent-Upload abgelehnt (HTTP 503): Cold-Archive-Budget erschöpft. {envVar} erhöhen oder Aufbewahrung verkürzen.",
+      "ingestCapacityFilesystem": "Agent-Upload abgelehnt (HTTP 503): Freier Speicherplatz im Dateisystem erschöpft. Speicherplatz freigeben.",
+      "ingestCapacityGeneric": "Agent-Upload abgelehnt (HTTP 503): Controller-Speicherkapazität erschöpft.",
+      "ingestPayloadRejected": "Agent-Upload abgelehnt (HTTP {status}): {detail}. Agent-Version und Konfiguration prüfen.",
+      "ingestStorageFailed": "Agent-Upload fehlgeschlagen (HTTP {status}): {detail}. Controller-Logs und Speicher prüfen.",
+      "compactionCapacityExceeded": "Archivkompaktierung ({archive}) durch Speicherbudget blockiert. {envVar} anpassen.",
+      "compactionFailed": "Archivkompaktierung ({archive}) fehlgeschlagen: {detail}.",
+      "compactionPartsOverLimit": "Traffic-Archiv hat {parts} Parquet-Teile (Limit: {limit}); Kompaktierung holt auf.",
+      "queryBudgetParquetParts": "Abfragebudget überschritten ({limit} Parquet-Teile). Kompaktierung verzögert oder {envVar} erhöhen.",
+      "queryBudgetWithEnv": "Abfragebudget überschritten ({resource}, Limit {limit}). Zeitraum eingrenzen oder {envVar} erhöhen.",
+      "queryBudgetGeneric": "Abfragebudget überschritten ({resource}). Zeitraum oder Filter eingrenzen."
     }
   },
   "traffic": {

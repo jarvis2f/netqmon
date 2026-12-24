@@ -1,11 +1,12 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useRouter } from "@/lib/navigation";
+import { Link, useRouter } from "@/lib/navigation";
 import { subscribeVisibleEventSource } from "@/lib/visible-event-source";
 import { Activity, ArrowDown, ArrowUp, CircleAlert, Users } from "lucide-react";
 import { useLocale, useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
+import { useGatewayStatus } from "@/components/app-shell/gateway-status-provider";
 import { MetricCard } from "@/components/data/metric-card";
 import { RankList, type RankItem } from "@/components/data/rank-list";
 import { LookupValue } from "@/components/network/lookup-value";
@@ -18,6 +19,11 @@ import {
   GatewayHealth,
   type GatewayHealthData,
 } from "@/components/dashboard/gateway-health";
+import {
+  formatCompactionIssue,
+  formatIngestRejection,
+  readApiErrorMessage,
+} from "@/lib/operational-diagnostics";
 import { OverviewBehaviorsCard } from "@/components/dashboard/behavior-summary-section";
 import { ApplicationIcon } from "@/components/icons/application-icon";
 import { ClientDeviceIcon } from "@/components/icons/client-device-icon";
@@ -132,7 +138,9 @@ function metricRate(bytesPerSecond: number, available: boolean) {
 
 export function OverviewDashboard({ username }: { username: string }) {
   const t = useTranslations("overview");
+  const tDiag = useTranslations("overview.diagnosticsAlerts");
   const tNav = useTranslations("navigation");
+  const { ingestRejection, compactionHealth } = useGatewayStatus();
   const locale = useLocale();
   const router = useRouter();
 
@@ -426,7 +434,15 @@ export function OverviewDashboard({ username }: { username: string }) {
         const response = await fetch(`/api/traffic?${params}`, {
           signal: controller.signal,
         });
-        if (!response.ok) throw new Error("Category breakdown request failed");
+        if (!response.ok) {
+          const message = await readApiErrorMessage(
+            response,
+            t("loadError"),
+            tDiag,
+          );
+          if (active()) setCategoriesError(message);
+          return;
+        }
         const payload = (await response.json()) as ApiEnvelope<{
           breakdown?: CategoryBreakdownItem[];
         }>;
@@ -450,7 +466,20 @@ export function OverviewDashboard({ username }: { username: string }) {
         const response = await fetch(`/api/${resource}?${params}`, {
           signal: controller.signal,
         });
-        if (!response.ok) throw new Error("Summary request failed");
+        if (!response.ok) {
+          const message = await readApiErrorMessage(
+            response,
+            t("loadError"),
+            tDiag,
+          );
+          if (active()) {
+            setRankErrors((current) => ({
+              ...current,
+              [resource]: message,
+            }));
+          }
+          return;
+        }
         const payload = (await response.json()) as ApiEnvelope<
           { items?: SummaryItem[] } | SummaryItem[]
         >;
@@ -543,7 +572,7 @@ export function OverviewDashboard({ username }: { username: string }) {
       controller.abort();
       stopRealtime();
     };
-  }, [applySnapshot, categoryItems, locale, rankItems, t]);
+  }, [applySnapshot, categoryItems, locale, rankItems, t, tDiag]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -584,12 +613,31 @@ export function OverviewDashboard({ username }: { username: string }) {
     uploadBps: point.upload_bytes_per_second * 8,
   }));
 
+  const operationalBannerText = ingestRejection
+    ? formatIngestRejection(ingestRejection, tDiag)
+    : compactionHealth
+      ? formatCompactionIssue(compactionHealth, tDiag)
+      : null;
+  const warningBanner = error ? (
+    error
+  ) : operationalBannerText ? (
+    <span>
+      {operationalBannerText}{" "}
+      <Link
+        href="/settings#section-diagnostics"
+        className="underline underline-offset-2 hover:opacity-80"
+      >
+        {tDiag("viewDiagnostics")}
+      </Link>
+    </span>
+  ) : undefined;
+
   return (
     <AppLayout
       title={tNav("overview")}
       subtitle={t("subtitle")}
       username={username}
-      warningBanner={error}
+      warningBanner={warningBanner}
     >
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <MetricCard
@@ -702,7 +750,11 @@ export function OverviewDashboard({ username }: { username: string }) {
 
       <OverviewBehaviorsCard summary={behaviorSummary} />
 
-      <GatewayHealth gateway={gateway} />
+      <GatewayHealth
+        gateway={gateway}
+        ingestRejection={ingestRejection}
+        compactionHealth={compactionHealth}
+      />
     </AppLayout>
   );
 }
