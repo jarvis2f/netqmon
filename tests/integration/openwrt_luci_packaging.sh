@@ -118,6 +118,9 @@ assert_contains "$INIT_SCRIPT" 'quality_option handshake_timeout_seconds HANDSHA
 assert_contains "$RPC_PLUGIN" 'quality_option handshake_timeout_seconds HANDSHAKE_TIMEOUT_SECONDS'
 assert_contains "$ADVANCED_JS" 'quality_handshake_timeout_seconds'
 assert_contains "$ADVANCED_JS" 'range\(3,30\)'
+assert_contains "$ADVANCED_JS" 'Follow Controller \(default\)'
+assert_contains "$ADVANCED_JS" 'Default \(Enabled\)'
+assert_contains "$ADVANCED_JS" 'Default \(Disabled\)'
 assert_contains "$UPDATE_HELPER" "validate_package_url"
 assert_contains "$UPDATE_HELPER" "sha256sum"
 assert_contains "$UPDATE_HELPER" "opkg install"

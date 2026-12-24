@@ -28,7 +28,11 @@ var zh = {
   "Allowed IP addresses (JSON array)": "允许的 IP 地址（JSON 数组）",
   "Denied IP addresses (JSON array)": "禁止的 IP 地址（JSON 数组）",
   "Locked fields (JSON array)": "锁定字段（JSON 数组）",
-  Inherit: "继承设置",
+  "Follow Controller (default)": "跟随控制器（默认）",
+  "Local: Enabled": "本地启用",
+  "Local: Disabled": "本地禁用",
+  "Default (Enabled)": "默认（启用）",
+  "Default (Disabled)": "默认（禁用）",
   Enabled: "启用",
   Disabled: "禁用",
   "NetQMon Agent": "NetQMon 代理",
@@ -131,8 +135,8 @@ return view.extend({
 
     m = new form.Map("netqmon", t("NetQMon Agent"));
     m.description = label(
-      "Leave quality settings empty to use Controller settings or Agent defaults. Explicit local values take priority.",
-      "网络质量选项通常保留“继承设置”或留空即可。Agent 优先使用本地指定的值，其余沿用控制器设置或默认值。",
+      "Leave quality settings at their default or empty to follow Controller settings or Agent defaults. Explicit local values take priority and override the Controller.",
+      "网络质量选项通常保留“跟随控制器（默认）”、默认项或留空即可。本地显式指定的值优先级更高，会覆盖控制器设置。",
     );
 
     s = m.section(form.NamedSection, "main", "agent", t("Advanced"));
@@ -372,56 +376,67 @@ return view.extend({
       return option;
     }
 
-    function toggle(tab, key, title, en, cn) {
+    function controllerToggle(tab, key, title, en, cn) {
       var option = setting(tab, form.ListValue, key, title, en, cn);
-      option.value("", t("Inherit"));
+      option.value("", t("Follow Controller (default)"));
+      option.value("1", t("Local: Enabled"));
+      option.value("0", t("Local: Disabled"));
+    }
+
+    function localToggle(tab, key, title, defaultEnabled, en, cn) {
+      var option = setting(tab, form.ListValue, key, title, en, cn);
+      option.value(
+        "",
+        t(defaultEnabled ? "Default (Enabled)" : "Default (Disabled)"),
+      );
       option.value("1", t("Enabled"));
       option.value("0", t("Disabled"));
     }
 
-    toggle(
+    controllerToggle(
       "quality",
       "quality_enabled",
       "Network quality",
       "Turn off to stop both passive observation and active probes.",
       "总开关。关闭后停止被动观测和主动探测。",
     );
-    toggle(
+    localToggle(
       "quality",
       "quality_remote_config_enabled",
       "Accept Controller quality settings",
+      true,
       "Enabled by default. Disable to manage quality entirely on this router.",
       "默认接受控制器下发的设置。仅需在路由器上管理网络质量时可关闭。",
     );
-    toggle(
+    controllerToggle(
       "quality",
       "quality_passive_enabled",
       "Passive observation",
       "Measure existing traffic without sending probes. Enabled by default.",
       "默认开启。根据现有流量统计连接质量，不额外发包。",
     );
-    toggle(
+    controllerToggle(
       "quality",
       "quality_active_enabled",
       "Active probes",
       "Off by default. Enable and confirm targets in the Controller to send periodic probes.",
       "默认关闭。开启后会定期发包，请在控制器中添加并确认探测目标。",
     );
-    toggle(
+    controllerToggle(
       "quality",
       "quality_deep_enabled",
       "Deep observation",
       "Requires passive observation and Agent support. Enable for more detailed connection metrics.",
       "需要开启被动观测且 Agent 支持。需要更详细的连接指标时开启。",
     );
-    toggle(
+    controllerToggle(
       "quality",
       "quality_retransmission_enabled",
       "Retransmission estimates",
       "Requires deep observation. Estimate TCP retransmissions for troubleshooting.",
       "依赖深度观测。排查 TCP 连接异常时可开启重传估算。",
     );
-    toggle(
+    controllerToggle(
       "quality",
       "quality_congestion_enabled",
       "Congestion analysis",
@@ -429,17 +444,19 @@ return view.extend({
       "需要主动探测和已确认的目标。在“质量参数”中填写上下行带宽，便于分析拥塞。",
     );
 
-    toggle(
+    localToggle(
       "targets",
       "quality_allow_external_targets",
       "Allow public probe targets",
+      true,
       "Public addresses are allowed by default. Disable to block public probes.",
       "默认允许探测公网地址。关闭后禁止向公网目标发包。",
     );
-    toggle(
+    localToggle(
       "targets",
       "quality_dns_tcp_fallback",
       "Retry truncated DNS responses over TCP",
+      false,
       "Off by default. Enable if the resolver truncates UDP replies.",
       "默认关闭。若 DNS 服务器截断 UDP 响应，可开启 TCP 重试。",
     );
