@@ -379,14 +379,101 @@
       "active": "Active",
       "resolved": "Resolved",
       "ended": "Ended",
-      "uncertain": "Uncertain"
+      "uncertain": "Uncertain",
+      "open": "Open",
+      "closed": "Closed",
+      "ongoing": "Ongoing"
+    },
+    "eventOverview": "Event summary",
+    "direction": "Direction",
+    "duration": "Duration",
+    "eventDuration": "Duration {duration}",
+    "topClients": "Top clients",
+    "topApplications": "Top applications",
+    "noContributors": "No contributor breakdown recorded for this event.",
+    "eventDirections": {
+      "upload": "Upload",
+      "download": "Download",
+      "bidirectional": "Bidirectional"
+    },
+    "eventKinds": {
+      "latency_under_load": "Latency under load",
+      "congestion": "Link congestion",
+      "bufferbloat": "Bufferbloat",
+      "latency": "High latency",
+      "packet_loss": "Packet loss",
+      "queue_drops": "Queue drops",
+      "retransmission_spike": "Retransmission spike"
+    },
+    "eventKindDescriptions": {
+      "latency_under_load": "Probe latency rose sharply while link utilization was high, indicating possible congestion or bufferbloat.",
+      "congestion": "Sustained link load and elevated latency were observed together on this path.",
+      "bufferbloat": "Queue buildup caused probe latency to spike under traffic load.",
+      "latency": "Observed probe or path latency rose significantly above baseline.",
+      "packet_loss": "Elevated packet loss was observed on this path.",
+      "queue_drops": "Outbound traffic queue dropped packets under load.",
+      "retransmission_spike": "TCP retransmissions rose sharply, suggesting congestion or packet loss."
+    },
+    "eventEvidence": {
+      "high_utilization": "High link utilization",
+      "rtt_inflation": "RTT inflation",
+      "qdisc_drops": "Queue drops",
+      "high_retransmits": "High TCP retransmissions",
+      "retransmits": "TCP retransmissions",
+      "elevated_targets": "Multiple targets elevated",
+      "multi_target_rtt": "Multi-target RTT rise",
+      "queue_backlog": "Queue backlog",
+      "route_changed": "Route changed",
+      "measurement_gap": "Measurement gap",
+      "utilization": "Link utilization",
+      "baseline_ms": "Baseline latency",
+      "target_id": "Probe target"
+    },
+    "eventEvidenceDescriptions": {
+      "high_utilization": "Interface throughput approached configured link capacity.",
+      "rtt_inflation": "Active probe round-trip time increased significantly over baseline.",
+      "qdisc_drops": "Outbound traffic queue dropped packets during this interval.",
+      "high_retransmits": "Elevated TCP retransmissions were observed during this window.",
+      "retransmits": "TCP retransmissions increased during this window.",
+      "elevated_targets": "Multiple independent probe targets showed elevated latency simultaneously.",
+      "multi_target_rtt": "Round-trip latency rose across multiple probe targets at the same time.",
+      "queue_backlog": "Queued bytes waiting for transmission increased.",
+      "route_changed": "A gateway route or interface change occurred during this window.",
+      "measurement_gap": "Part of the observation window had missing measurements."
+    },
+    "attributionDropsCount": "{count} dropped",
+    "queueDropsCount": "{count} windows dropped",
+    "reasonCodes": {
+      "attribution_drop": "Attribution updates dropped",
+      "queue_drop": "Agent queue drops",
+      "storage_pressure": "Storage pressure",
+      "storage_unavailable": "Quality storage unavailable",
+      "gateway_offline": "Gateway offline",
+      "not_enrolled": "Gateway not enrolled",
+      "classifier_unavailable": "Classifier unavailable",
+      "classifier_upgrade_required": "Classifier upgrade required",
+      "quality_pro_required": "Pro license required",
+      "invalid_quality_checkpoint": "Diagnosis checkpoint reset",
+      "netlink_unavailable": "Interface counters unavailable"
+    },
+    "reasonCodeDescriptions": {
+      "attribution_drop": "Some client/application attribution updates were dropped during a recent burst. Clears automatically once attribution catches up.",
+      "queue_drop": "The gateway agent dropped quality observation windows under local queue pressure.",
+      "storage_pressure": "Quality database size approached its disk budget; older or detailed records may be trimmed.",
+      "storage_unavailable": "The local quality SQLite store could not be opened.",
+      "gateway_offline": "No recent quality heartbeat has been received from the gateway.",
+      "not_enrolled": "Connect a gateway before quality observations can be recorded.",
+      "classifier_unavailable": "Congestion diagnosis could not reach the local classifier daemon.",
+      "classifier_upgrade_required": "Update classifierd to enable Pro congestion diagnosis.",
+      "quality_pro_required": "Active Pro entitlement is required for congestion diagnosis.",
+      "invalid_quality_checkpoint": "A stale congestion baseline checkpoint was retired and will rebuild automatically.",
+      "netlink_unavailable": "The gateway could not read interface link or queue counters via netlink."
     }
   },
   "navigation": {
     "quality": "Network Quality",
     "qualityTab": "Quality",
     "qualityScope": "Application quality across all clients in the selected time range.",
-
     "overview": "Overview",
     "traffic": "Traffic",
     "applications": "Applications",

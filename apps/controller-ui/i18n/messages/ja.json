@@ -379,7 +379,95 @@
       "active": "発生中",
       "resolved": "解決済み",
       "ended": "終了",
-      "uncertain": "不確定"
+      "uncertain": "不確定",
+      "open": "進行中",
+      "closed": "終了",
+      "ongoing": "進行中"
+    },
+    "eventOverview": "イベント概要",
+    "direction": "方向",
+    "duration": "継続時間",
+    "eventDuration": "継続 {duration}",
+    "topClients": "主なクライアント",
+    "topApplications": "主なアプリケーション",
+    "noContributors": "このイベントの寄与要因データはありません。",
+    "eventDirections": {
+      "upload": "上り",
+      "download": "下り",
+      "bidirectional": "双方向"
+    },
+    "eventKinds": {
+      "latency_under_load": "高負荷時の遅延上昇",
+      "congestion": "回線輻輳",
+      "bufferbloat": "バッファブロート",
+      "latency": "遅延上昇",
+      "packet_loss": "パケットロス",
+      "queue_drops": "キュードロップ",
+      "retransmission_spike": "TCP 再送急増"
+    },
+    "eventKindDescriptions": {
+      "latency_under_load": "高い回線使用率のもとでプローブ遅延が大きく上昇しました。輻輳やバッファブロートの可能性があります。",
+      "congestion": "この経路で持続的な高負荷と遅延上昇が同時に観測されました。",
+      "bufferbloat": "キューの滞留により負荷時の遅延が急増しました。",
+      "latency": "観測された遅延がベースラインを大きく上回りました。",
+      "packet_loss": "この経路で顕著なパケットロスが観測されました。",
+      "queue_drops": "送信キューで負荷によるパケット破棄が発生しました。",
+      "retransmission_spike": "TCP 再送が急増しており、輻輳またはパケットロスの可能性があります。"
+    },
+    "eventEvidence": {
+      "high_utilization": "高い回線使用率",
+      "rtt_inflation": "RTT 膨張",
+      "qdisc_drops": "キュードロップ",
+      "high_retransmits": "TCP 再送過多",
+      "retransmits": "TCP 再送",
+      "elevated_targets": "複数ターゲットで遅延上昇",
+      "multi_target_rtt": "複数ターゲット RTT 上昇",
+      "queue_backlog": "キュー滞留",
+      "route_changed": "経路変更",
+      "measurement_gap": "観測欠損",
+      "utilization": "回線使用率",
+      "baseline_ms": "ベースライン遅延",
+      "target_id": "プローブ対象"
+    },
+    "eventEvidenceDescriptions": {
+      "high_utilization": "インターフェースのスループットが設定された回線帯域上限に近づきました。",
+      "rtt_inflation": "アクティブプローブの往復遅延がベースラインより大きく増加しました。",
+      "qdisc_drops": "この期間中に送信キューでパケットが破棄されました。",
+      "high_retransmits": "この期間中に高い TCP 再送が観測されました。",
+      "retransmits": "この期間中に TCP 再送が増加しました。",
+      "elevated_targets": "複数の独立したプローブ対象で同時に遅延上昇が見られました。",
+      "multi_target_rtt": "複数のプローブ対象で往復遅延が同時に上昇しました。",
+      "queue_backlog": "送信待ちのキュー滞留量が増加しました。",
+      "route_changed": "この期間中にゲートウェイの経路またはインターフェース変更が発生しました。",
+      "measurement_gap": "観測期間の一部に欠損データがあります。"
+    },
+    "attributionDropsCount": "累計 {count} 件破棄",
+    "queueDropsCount": "{count} ウィンドウ破棄",
+    "reasonCodes": {
+      "attribution_drop": "帰属更新の破棄",
+      "queue_drop": "エージェントキュー破棄",
+      "storage_pressure": "ストレージ逼迫",
+      "storage_unavailable": "品質ストレージ利用不可",
+      "gateway_offline": "ゲートウェイオフライン",
+      "not_enrolled": "ゲートウェイ未登録",
+      "classifier_unavailable": "分類エンジン利用不可",
+      "classifier_upgrade_required": "分類エンジンの更新が必要",
+      "quality_pro_required": "Pro ライセンスが必要",
+      "invalid_quality_checkpoint": "診断ベースラインをリセット",
+      "netlink_unavailable": "インターフェースカウンタ取得不可"
+    },
+    "reasonCodeDescriptions": {
+      "attribution_drop": "直近のトラフィック急増時に一部のクライアント・アプリ帰属更新が破棄されました。安定後に自動解消します。",
+      "queue_drop": "ゲートウェイ Agent のローカルキュー負荷により一部の品質観測ウィンドウが破棄されました。",
+      "storage_pressure": "品質データベースが容量上限に近づいています。古い記録や詳細が削減される場合があります。",
+      "storage_unavailable": "ローカルの品質 SQLite データベースを開けませんでした。",
+      "gateway_offline": "ゲートウェイから直近の品質レポートを受信していません。",
+      "not_enrolled": "品質観測を記録するには先にゲートウェイを接続してください。",
+      "classifier_unavailable": "輻輳診断がローカルの分類デーモンに接続できませんでした。",
+      "classifier_upgrade_required": "Pro 輻輳診断を有効にするには classifierd を更新してください。",
+      "quality_pro_required": "輻輳診断には有効な Pro ライセンスが必要です。",
+      "invalid_quality_checkpoint": "古い輻輳診断チェックポイントを破棄しました。自動で再構築されます。",
+      "netlink_unavailable": "ゲートウェイが netlink 経由でリンク・キューカウンタを読み取れませんでした。"
     }
   },
   "navigation": {

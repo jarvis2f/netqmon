@@ -379,7 +379,95 @@
       "active": "Actif",
       "resolved": "Résolu",
       "ended": "Terminé",
-      "uncertain": "Incertain"
+      "uncertain": "Incertain",
+      "open": "En cours",
+      "closed": "Terminé",
+      "ongoing": "En cours"
+    },
+    "eventOverview": "Résumé de l’événement",
+    "direction": "Direction",
+    "duration": "Durée",
+    "eventDuration": "Durée {duration}",
+    "topClients": "Principaux clients",
+    "topApplications": "Principales applications",
+    "noContributors": "Aucun détail de contributeur enregistré pour cet événement.",
+    "eventDirections": {
+      "upload": "Envoi",
+      "download": "Réception",
+      "bidirectional": "Bidirectionnel"
+    },
+    "eventKinds": {
+      "latency_under_load": "Latence sous charge",
+      "congestion": "Congestion du lien",
+      "bufferbloat": "Bufferbloat",
+      "latency": "Latence élevée",
+      "packet_loss": "Perte de paquets",
+      "queue_drops": "Pertes en file d’attente",
+      "retransmission_spike": "Pic de retransmissions"
+    },
+    "eventKindDescriptions": {
+      "latency_under_load": "La latence de sonde a fortement augmenté lors d’une utilisation élevée du lien, indiquant une congestion ou un bufferbloat possible.",
+      "congestion": "Une charge soutenue et une latence élevée ont été observées simultanément sur ce chemin.",
+      "bufferbloat": "L’accumulation en file d’attente a provoqué un pic de latence sous charge.",
+      "latency": "La latence observée a dépassé nettement la valeur de référence.",
+      "packet_loss": "Une perte de paquets élevée a été observée sur ce chemin.",
+      "queue_drops": "La file d’attente sortante a rejeté des paquets sous charge.",
+      "retransmission_spike": "Les retransmissions TCP ont fortement augmenté, suggérant une congestion ou des pertes."
+    },
+    "eventEvidence": {
+      "high_utilization": "Forte utilisation du lien",
+      "rtt_inflation": "Hausse du RTT",
+      "qdisc_drops": "Pertes en file d’attente",
+      "high_retransmits": "Retransmissions TCP élevées",
+      "retransmits": "Retransmissions TCP",
+      "elevated_targets": "Plusieurs cibles affectées",
+      "multi_target_rtt": "Hausse RTT multi-cibles",
+      "queue_backlog": "Engorgement de file",
+      "route_changed": "Changement de route",
+      "measurement_gap": "Lacune de mesure",
+      "utilization": "Utilisation du lien",
+      "baseline_ms": "Latence de référence",
+      "target_id": "Cible de sonde"
+    },
+    "eventEvidenceDescriptions": {
+      "high_utilization": "Le débit de l’interface s’est approché de la capacité configurée.",
+      "rtt_inflation": "Le temps d’aller-retour des sondes actives a fortement augmenté par rapport à la référence.",
+      "qdisc_drops": "La file d’attente sortante a rejeté des paquets durant cet intervalle.",
+      "high_retransmits": "Des retransmissions TCP élevées ont été observées durant cette fenêtre.",
+      "retransmits": "Les retransmissions TCP ont augmenté durant cette fenêtre.",
+      "elevated_targets": "Plusieurs cibles de sonde indépendantes ont présenté une latence élevée en même temps.",
+      "multi_target_rtt": "Le RTT a augmenté simultanément sur plusieurs cibles de sonde.",
+      "queue_backlog": "Le volume en attente d’émission dans la file a augmenté.",
+      "route_changed": "Un changement de route ou d’interface est survenu durant cette fenêtre.",
+      "measurement_gap": "Une partie de la fenêtre d’observation manque de mesures."
+    },
+    "attributionDropsCount": "{count} ignorées",
+    "queueDropsCount": "{count} fenêtres ignorées",
+    "reasonCodes": {
+      "attribution_drop": "Mises à jour d’attribution perdues",
+      "queue_drop": "Pertes en file de l’agent",
+      "storage_pressure": "Pression de stockage",
+      "storage_unavailable": "Stockage qualité indisponible",
+      "gateway_offline": "Passerelle hors ligne",
+      "not_enrolled": "Passerelle non enregistrée",
+      "classifier_unavailable": "Classifieur indisponible",
+      "classifier_upgrade_required": "Mise à niveau du classifieur requise",
+      "quality_pro_required": "Licence Pro requise",
+      "invalid_quality_checkpoint": "Point de contrôle réinitialisé",
+      "netlink_unavailable": "Compteurs d’interface indisponibles"
+    },
+    "reasonCodeDescriptions": {
+      "attribution_drop": "Certaines mises à jour d’attribution client/application ont été ignorées lors d’un pic récent. Se résout automatiquement.",
+      "queue_drop": "L’agent de la passerelle a ignoré des fenêtres d’observation sous pression de file.",
+      "storage_pressure": "La base qualité approche de sa limite disque ; les données anciennes peuvent être purgées.",
+      "storage_unavailable": "Impossible d’ouvrir la base SQLite de qualité locale.",
+      "gateway_offline": "Aucun rapport qualité récent n’a été reçu de la passerelle.",
+      "not_enrolled": "Connectez une passerelle avant d’enregistrer des observations qualité.",
+      "classifier_unavailable": "Le diagnostic de congestion n’a pas pu joindre le classifieur local.",
+      "classifier_upgrade_required": "Mettez à jour classifierd pour activer le diagnostic de congestion Pro.",
+      "quality_pro_required": "Une licence Pro active est requise pour le diagnostic de congestion.",
+      "invalid_quality_checkpoint": "Un point de contrôle obsolète a été réinitialisé et se reconstruira automatiquement.",
+      "netlink_unavailable": "La passerelle n’a pas pu lire les compteurs d’interface via netlink."
     }
   },
   "navigation": {

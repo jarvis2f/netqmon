@@ -1565,9 +1565,10 @@ test.describe("network quality page", () => {
 
     const main = page.getByRole("main");
     await expect(main).toBeVisible();
-    await expect(
-      main.getByText(/Observation limits · gateway_offline/),
-    ).toBeVisible();
+    const reasonsBanner = main.locator("[data-quality-reasons]");
+    await expect(reasonsBanner).toBeVisible();
+    await expect(reasonsBanner).toContainText("Observation limits");
+    await expect(reasonsBanner).toContainText("Gateway offline");
     await expect(
       main.getByText(
         "Could not refresh network quality data. Check the gateway and retry.",
@@ -1812,13 +1813,15 @@ test.describe("network quality page", () => {
       name: /latency.*open/i,
     });
     await expect(eventButton).toBeVisible();
-    await expect(eventButton).toContainText("Confidence 87");
+    await expect(eventButton).toContainText("Confidence 87%");
     await expect(eventButton).toContainText("Ongoing");
 
     await eventButton.click();
     const panel = page.getByRole("dialog");
-    await expect(panel.getByRole("heading", { name: "latency" })).toBeVisible();
-    await expect(panel.getByText("open", { exact: true })).toBeVisible();
+    await expect(
+      panel.getByRole("heading", { name: "High latency" }),
+    ).toBeVisible();
+    await expect(panel.getByText("Open", { exact: true })).toBeVisible();
     await expect(panel.getByText("Confidence")).toBeVisible();
     await expect(panel.getByText("Public HTTPS")).toBeVisible();
     await panel.getByRole("button", { name: "Close property panel" }).click();
@@ -2111,6 +2114,131 @@ test.describe("network quality page", () => {
     await expect(panel.getByText("Public HTTPS", { exact: true })).toHaveCount(
       0,
     );
+  });
+
+  test("renders structured congestion event details with resolved contributors", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    await activatePro(page);
+    await configureProMonitoring(page);
+
+    const startedMs = Date.now() - 120_000;
+    const endedMs = startedMs + 40_000;
+    const congestionEvent = {
+      id: "congestion-event-structured",
+      kind: "latency_under_load",
+      state: "closed",
+      confidence: 50,
+      started_at_ms: startedMs,
+      updated_at_ms: endedMs,
+      ended_at_ms: endedMs,
+      evidence: ["high_utilization", "rtt_inflation"],
+      contributors: {
+        clients: [
+          { id: "aa:bb:cc:dd:ee:01", bytes: 107_992_372 },
+          { id: "aa:bb:cc:dd:ee:99", bytes: 2_634_269 },
+        ],
+        applications: [
+          { id: "protocol:https", bytes: 62_808_602 },
+          { id: "unknown", bytes: 11_786_376 },
+        ],
+      },
+      contributor_scope: "gateway_wide",
+      path: "br-lan",
+      family: "ipv4",
+      direction: "upload",
+    };
+
+    await page.route(/\/api\/quality\/events(\?|$)/, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        json: {
+          schema_version: 1,
+          data: {
+            items: [congestionEvent],
+            next_cursor: null,
+            status: "ready",
+          },
+          truncated: false,
+        },
+      });
+    });
+
+    await page.route(
+      /\/api\/quality\/events\/congestion-event-structured(\?|$)/,
+      async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          json: {
+            schema_version: 1,
+            data: congestionEvent,
+            truncated: false,
+          },
+        });
+      },
+    );
+
+    await page.goto("/network-quality?tab=events");
+    const main = page.getByRole("main");
+    const eventButton = main.getByRole("button", {
+      name: /Latency under load.*Closed/i,
+    });
+    await expect(eventButton).toBeVisible();
+    await expect(eventButton).toContainText("Upload · br-lan · IPv4");
+    await expect(eventButton).toContainText("High link utilization");
+    await expect(eventButton).toContainText("RTT inflation");
+    await expect(eventButton).toContainText("Duration 40s");
+    await expect(eventButton).toContainText("50%");
+    await expect(eventButton).toContainText("Office Laptop");
+    await expect(eventButton).not.toContainText("latency_under_load");
+
+    await eventButton.click();
+    const panel = page.getByRole("dialog");
+    await expect(panel).toBeVisible();
+    await expect(
+      panel.getByRole("heading", { name: "Latency under load" }),
+    ).toBeVisible();
+    await expect(panel).toContainText("Upload · br-lan · IPv4");
+    await expect(panel).toContainText("High link utilization");
+    await expect(panel).toContainText("RTT inflation");
+    await expect(panel).toContainText("Top clients");
+    await expect(panel).toContainText("Top applications");
+    await expect(panel).toContainText("Office Laptop");
+    await expect(panel).toContainText("103.0 MB");
+    await expect(panel).toContainText("59.9 MB");
+    await expect(panel).toContainText("11.2 MB");
+    await expect(panel).not.toContainText("107992372");
+    await expect(panel).not.toContainText("high_utilization");
+    await expect(panel).not.toContainText("rtt_inflation");
+  });
+
+  test("renders localized observation limit reasons with drop counts", async ({
+    page,
+    request,
+  }) => {
+    await loginAndReset(page, request);
+    await page.route(/\/api\/quality\/status(\?|$)/, async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      body.data = {
+        ...body.data,
+        status: "partial",
+        reason_codes: ["attribution_drop"],
+        attribution_drops: 128,
+      };
+      await route.fulfill({ response, json: body });
+    });
+
+    await page.goto("/network-quality");
+    const banner = page.getByRole("main").locator("[data-quality-reasons]");
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText("Attribution updates dropped");
+    await expect(banner).toContainText("128 dropped");
+    await expect(banner).not.toContainText("attribution_drop");
   });
 
   test("does not request Pro quality endpoints in Community edition", async ({

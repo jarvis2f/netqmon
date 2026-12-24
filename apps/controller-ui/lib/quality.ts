@@ -56,6 +56,8 @@ interface Status {
   retained_days?: number | null;
   sampling_level?: number | null;
   attribution_pending?: number | null;
+  attribution_drops?: number | null;
+  dropped_windows?: number | null;
   rule_lag_ms?: number | null;
 }
 export const metrics = [
@@ -145,6 +147,9 @@ export interface QualityEvent {
   contributors: unknown;
   contributor_scope?: string;
   updated_at_ms?: number;
+  path?: string;
+  family?: string;
+  direction?: string;
 }
 export interface Scope {
   measurements?: Measurements;

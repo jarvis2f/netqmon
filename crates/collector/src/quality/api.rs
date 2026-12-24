@@ -363,12 +363,14 @@ fn query(
                     }
                 }
             }
-            let lost = state
-                .quality
-                .attribution
-                .get()
-                .map_or(0, |h| h.dropped.load(std::sync::atomic::Ordering::Relaxed));
-            if lost > 0 {
+            let now_ms = unix_time_ms();
+            let (lost, recent_drop) = state.quality.attribution.get().map_or((0, false), |h| {
+                (
+                    h.dropped.load(std::sync::atomic::Ordering::Relaxed),
+                    h.has_recent_drop(now_ms),
+                )
+            });
+            if recent_drop {
                 reasons.push("attribution_drop".to_string());
             }
             let status = if bytes >= 232 * 1024 * 1024 {
