@@ -72,7 +72,8 @@ import {
   type Tab,
   type Target,
 } from "@/lib/quality";
-import { Events, InterfaceHealth, Observations } from "./quality/observations";
+import { InterfaceHealth, Observations } from "./quality/observations";
+import { Events } from "./quality/events";
 import { QualitySettings } from "./quality/settings";
 import { SummaryCards, Trends } from "./quality/trends";
 
@@ -194,7 +195,7 @@ function useQualityEntities(
   >(() => new Map());
 
   useEffect(() => {
-    if (tab !== "clients") return;
+    if (tab !== "clients" && tab !== "events") return;
     const controller = new AbortController();
     fetch("/api/clients?limit=200", {
       cache: "no-store",
@@ -207,6 +208,7 @@ function useQualityEntities(
         for (const item of envelope.data) {
           map.set(String(item.id), item);
           if (item.ip) map.set(item.ip, item);
+          if (item.mac) map.set(item.mac.toLowerCase(), item);
         }
         setClients(map);
       })
@@ -215,7 +217,7 @@ function useQualityEntities(
   }, [tab]);
 
   useEffect(() => {
-    if (tab !== "applications") return;
+    if (tab !== "applications" && tab !== "events") return;
     const controller = new AbortController();
     const end =
       range === "custom" && custom?.to ? Date.parse(custom.to) : Date.now();
@@ -442,14 +444,54 @@ function Results({
     <>
       {problem}
       {status.reason_codes.length > 0 && (
-        <div className="flex items-start gap-2.5 rounded-lg border border-warning/30 bg-warning-soft/80 px-3.5 py-2.5 text-xs text-warning">
+        <div
+          data-quality-reasons=""
+          className="flex items-start gap-2.5 rounded-lg border border-warning/30 bg-warning-soft/80 px-3.5 py-2.5 text-xs text-warning"
+        >
           <AlertTriangle
             className="mt-0.5 size-3.5 shrink-0"
             aria-hidden="true"
           />
-          <p className="break-words leading-relaxed">
-            {t("reasons")} · {status.reason_codes.join(" · ")}
-          </p>
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="font-medium">{t("reasons")}</div>
+            <ul className="space-y-1">
+              {status.reason_codes.map((code) => {
+                const valid = /^[a-z0-9_]+$/.test(code);
+                const label =
+                  valid && t.has(`reasonCodes.${code}` as never)
+                    ? t(`reasonCodes.${code}` as never)
+                    : code;
+                const desc =
+                  valid && t.has(`reasonCodeDescriptions.${code}` as never)
+                    ? t(`reasonCodeDescriptions.${code}` as never)
+                    : null;
+                const detailCount =
+                  code === "attribution_drop" &&
+                  (status.attribution_drops ?? 0) > 0
+                    ? t("attributionDropsCount", {
+                        count: status.attribution_drops ?? 0,
+                      })
+                    : code === "queue_drop" && (status.dropped_windows ?? 0) > 0
+                      ? t("queueDropsCount", {
+                          count: status.dropped_windows ?? 0,
+                        })
+                      : null;
+                return (
+                  <li key={code} className="leading-relaxed">
+                    <span className="font-medium">{label}</span>
+                    {detailCount && (
+                      <span className="ml-1.5 inline-flex items-center rounded border border-warning/30 bg-surface/60 px-1.5 py-0.5 font-mono text-[10px] tabular-nums">
+                        {detailCount}
+                      </span>
+                    )}
+                    {desc && (
+                      <span className="ml-1.5 text-warning/85">{desc}</span>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
         </div>
       )}
       {!detail &&
@@ -627,6 +669,9 @@ function Results({
               key={status.gateway_id}
               gateway={status.gateway_id}
               events={data.events}
+              clients={clients}
+              applications={applications}
+              targets={targets}
             />
           )}
           {tab === "congestion" && (

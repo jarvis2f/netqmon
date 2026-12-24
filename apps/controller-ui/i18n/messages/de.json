@@ -379,14 +379,101 @@
       "active": "Aktiv",
       "resolved": "Gelöst",
       "ended": "Beendet",
-      "uncertain": "Unsicher"
+      "uncertain": "Unsicher",
+      "open": "Aktiv",
+      "closed": "Beendet",
+      "ongoing": "Laufend"
+    },
+    "eventOverview": "Ereignisübersicht",
+    "direction": "Richtung",
+    "duration": "Dauer",
+    "eventDuration": "Dauer {duration}",
+    "topClients": "Top-Clients",
+    "topApplications": "Top-Anwendungen",
+    "noContributors": "Für dieses Ereignis wurden keine Verursacher aufgezeichnet.",
+    "eventDirections": {
+      "upload": "Upload",
+      "download": "Download",
+      "bidirectional": "Bidirektional"
+    },
+    "eventKinds": {
+      "latency_under_load": "Latenz unter Last",
+      "congestion": "Verbindungsüberlastung",
+      "bufferbloat": "Bufferbloat",
+      "latency": "Hohe Latenz",
+      "packet_loss": "Paketverlust",
+      "queue_drops": "Warteschlangen-Verwürfe",
+      "retransmission_spike": "Erhöhte Neuübertragungen"
+    },
+    "eventKindDescriptions": {
+      "latency_under_load": "Die Messlatenz stieg bei hoher Leitungsauslastung stark an, was auf Überlastung oder Bufferbloat hindeutet.",
+      "congestion": "Auf diesem Pfad wurden anhaltende Last und erhöhte Latenz gleichzeitig beobachtet.",
+      "bufferbloat": "Warteschlangenstau führte unter Last zu einem starken Latenzanstieg.",
+      "latency": "Die beobachtete Latenz lag deutlich über dem Basiswert.",
+      "packet_loss": "Auf diesem Pfad wurde erhöhter Paketverlust beobachtet.",
+      "queue_drops": "Die Ausgangswarteschlange verwarf unter Last Pakete.",
+      "retransmission_spike": "TCP-Neuübertragungen stiegen stark an, was auf Überlastung oder Paketverlust hindeutet."
+    },
+    "eventEvidence": {
+      "high_utilization": "Hohe Leitungsauslastung",
+      "rtt_inflation": "RTT-Anstieg",
+      "qdisc_drops": "Warteschlangen-Verwürfe",
+      "high_retransmits": "Hohe TCP-Neuübertragungen",
+      "retransmits": "TCP-Neuübertragungen",
+      "elevated_targets": "Mehrere Ziele betroffen",
+      "multi_target_rtt": "RTT-Anstieg über mehrere Ziele",
+      "queue_backlog": "Warteschlangen-Rückstau",
+      "route_changed": "Routenänderung",
+      "measurement_gap": "Messlücke",
+      "utilization": "Leitungsauslastung",
+      "baseline_ms": "Basis-Latenz",
+      "target_id": "Messziel"
+    },
+    "eventEvidenceDescriptions": {
+      "high_utilization": "Der Schnittstellendurchsatz näherte sich der konfigurierten Leitungskapazität.",
+      "rtt_inflation": "Die Umlaufzeit aktiver Messungen stieg deutlich über den Basiswert.",
+      "qdisc_drops": "Die Ausgangswarteschlange verwarf in diesem Zeitraum Pakete.",
+      "high_retransmits": "In diesem Fenster wurden erhöhte TCP-Neuübertragungen beobachtet.",
+      "retransmits": "TCP-Neuübertragungen nahmen in diesem Zeitraum zu.",
+      "elevated_targets": "Mehrere unabhängige Messziele zeigten gleichzeitig erhöhte Latenz.",
+      "multi_target_rtt": "Die Umlaufzeit stieg bei mehreren Messzielen gleichzeitig an.",
+      "queue_backlog": "Die auf Übertragung wartenden Daten in der Warteschlange nahmen zu.",
+      "route_changed": "Während dieses Fensters trat eine Routen- oder Schnittstellenänderung auf.",
+      "measurement_gap": "In Teilen des Beobachtungsfensters fehlten Messdaten."
+    },
+    "attributionDropsCount": "{count} verworfen",
+    "queueDropsCount": "{count} Fenster verworfen",
+    "reasonCodes": {
+      "attribution_drop": "Zuordnungs-Updates verworfen",
+      "queue_drop": "Agent-Warteschlangen-Verwürfe",
+      "storage_pressure": "Speicherdruck",
+      "storage_unavailable": "Qualitätsspeicher nicht verfügbar",
+      "gateway_offline": "Gateway offline",
+      "not_enrolled": "Gateway nicht verbunden",
+      "classifier_unavailable": "Klassifikator nicht verfügbar",
+      "classifier_upgrade_required": "Klassifikator-Upgrade erforderlich",
+      "quality_pro_required": "Pro-Lizenz erforderlich",
+      "invalid_quality_checkpoint": "Diagnose-Checkpoint zurückgesetzt",
+      "netlink_unavailable": "Schnittstellenzähler nicht verfügbar"
+    },
+    "reasonCodeDescriptions": {
+      "attribution_drop": "Während einer Lastspitze wurden einige Client-/Anwendungszuordnungen verworfen. Verschwindet automatisch nach Beruhigung.",
+      "queue_drop": "Der Gateway-Agent hat unter Warteschlangendruck Qualitätsfenster verworfen.",
+      "storage_pressure": "Die Qualitätsdatenbank nähert sich dem Speicherlimit; ältere Daten werden ggf. gekürzt.",
+      "storage_unavailable": "Die lokale Qualitätsdatenbank konnte nicht geöffnet werden.",
+      "gateway_offline": "Vom Gateway wurden kürzlich keine Qualitätsdaten empfangen.",
+      "not_enrolled": "Verbinden Sie zuerst ein Gateway, um Qualitätsdaten zu erfassen.",
+      "classifier_unavailable": "Die Überlastungsdiagnose konnte den Klassifikator nicht erreichen.",
+      "classifier_upgrade_required": "Aktualisieren Sie classifierd für die Pro-Überlastungsdiagnose.",
+      "quality_pro_required": "Für die Überlastungsdiagnose ist eine aktive Pro-Lizenz erforderlich.",
+      "invalid_quality_checkpoint": "Ein veralteter Diagnose-Checkpoint wurde zurückgesetzt und wird neu aufgebaut.",
+      "netlink_unavailable": "Das Gateway konnte Schnittstellen- oder Warteschlangenzähler nicht über Netlink lesen."
     }
   },
   "navigation": {
     "quality": "Netzwerkqualität",
     "qualityTab": "Qualität",
     "qualityScope": "Anwendungsqualität über alle Clients im ausgewählten Zeitraum.",
-
     "overview": "Übersicht",
     "traffic": "Datenverkehr",
     "applications": "Anwendungen",

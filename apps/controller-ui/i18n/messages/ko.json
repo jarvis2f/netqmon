@@ -379,7 +379,95 @@
       "active": "활성",
       "resolved": "해결됨",
       "ended": "종료됨",
-      "uncertain": "불확실"
+      "uncertain": "불확실",
+      "open": "진행 중",
+      "closed": "종료됨",
+      "ongoing": "진행 중"
+    },
+    "eventOverview": "이벤트 요약",
+    "direction": "방향",
+    "duration": "지속 시간",
+    "eventDuration": "지속 {duration}",
+    "topClients": "주요 클라이언트",
+    "topApplications": "주요 애플리케이션",
+    "noContributors": "이 이벤트에 기록된 기여 요인이 없습니다.",
+    "eventDirections": {
+      "upload": "업로드",
+      "download": "다운로드",
+      "bidirectional": "양방향"
+    },
+    "eventKinds": {
+      "latency_under_load": "고부하 지연 상승",
+      "congestion": "링크 혼잡",
+      "bufferbloat": "버퍼블로트",
+      "latency": "높은 지연 시간",
+      "packet_loss": "패킷 손실",
+      "queue_drops": "큐 드롭",
+      "retransmission_spike": "TCP 재전송 급증"
+    },
+    "eventKindDescriptions": {
+      "latency_under_load": "높은 링크 사용률 동안 프로브 지연 시간이 급격히 증가했습니다. 혼잡 또는 버퍼블로트 가능성이 있습니다.",
+      "congestion": "이 경로에서 지속적인 부하와 지연 시간 상승이 함께 관측되었습니다.",
+      "bufferbloat": "큐 적체로 인해 부하 상태에서 지연 시간이 급증했습니다.",
+      "latency": "관측된 지연 시간이 기준선보다 크게 상승했습니다.",
+      "packet_loss": "이 경로에서 높은 패킷 손실이 관측되었습니다.",
+      "queue_drops": "송신 큐가 부하 상태에서 패킷을 폐기했습니다.",
+      "retransmission_spike": "TCP 재전송이 급증하여 혼잡 또는 패킷 손실이 의심됩니다."
+    },
+    "eventEvidence": {
+      "high_utilization": "높은 링크 사용률",
+      "rtt_inflation": "RTT 상승",
+      "qdisc_drops": "큐 드롭",
+      "high_retransmits": "높은 TCP 재전송",
+      "retransmits": "TCP 재전송",
+      "elevated_targets": "다중 대상 지연 상승",
+      "multi_target_rtt": "다중 대상 RTT 상승",
+      "queue_backlog": "큐 적체",
+      "route_changed": "경로 변경",
+      "measurement_gap": "측정 공백",
+      "utilization": "링크 사용률",
+      "baseline_ms": "기준 지연 시간",
+      "target_id": "프로브 대상"
+    },
+    "eventEvidenceDescriptions": {
+      "high_utilization": "인터페이스 처리량이 설정된 링크 대역폭 한계에 근접했습니다.",
+      "rtt_inflation": "능동 프로브 왕복 지연 시간이 기준선 대비 크게 증가했습니다.",
+      "qdisc_drops": "이 구간 동안 송신 큐에서 패킷이 폐기되었습니다.",
+      "high_retransmits": "이 구간 동안 높은 TCP 재전송이 관측되었습니다.",
+      "retransmits": "이 구간 동안 TCP 재전송이 증가했습니다.",
+      "elevated_targets": "여러 독립 프로브 대상에서 동시에 지연 시간이 상승했습니다.",
+      "multi_target_rtt": "여러 프로브 대상의 왕복 지연 시간이 동시에 상승했습니다.",
+      "queue_backlog": "전송 대기 중인 큐 적체량이 증가했습니다.",
+      "route_changed": "이 구간 동안 게이트웨이 경로 또는 인터페이스 변경이 발생했습니다.",
+      "measurement_gap": "관측 구간 일부에 누락된 측정 데이터가 있습니다."
+    },
+    "attributionDropsCount": "누적 {count}건 누락",
+    "queueDropsCount": "{count}개 윈도우 누락",
+    "reasonCodes": {
+      "attribution_drop": "귀속 업데이트 누락",
+      "queue_drop": "에이전트 큐 누락",
+      "storage_pressure": "저장 공간 부족",
+      "storage_unavailable": "품질 저장소 사용 불가",
+      "gateway_offline": "게이트웨이 오프라인",
+      "not_enrolled": "게이트웨이 미연결",
+      "classifier_unavailable": "분류 엔진 사용 불가",
+      "classifier_upgrade_required": "분류 엔진 업그레이드 필요",
+      "quality_pro_required": "Pro 라이선스 필요",
+      "invalid_quality_checkpoint": "진단 기준선 초기화됨",
+      "netlink_unavailable": "인터페이스 카운터 사용 불가"
+    },
+    "reasonCodeDescriptions": {
+      "attribution_drop": "최근 트래픽 급증 중 일부 클라이언트/앱 귀속 업데이트가 누락되었습니다. 안정화되면 자동으로 해소됩니다.",
+      "queue_drop": "게이트웨이 에이전트가 로컬 큐 부하로 일부 품질 관측 윈도우를 누락했습니다.",
+      "storage_pressure": "품질 데이터베이스가 용량 한도에 근접하여 오래된 기록이 정리될 수 있습니다.",
+      "storage_unavailable": "로컬 품질 SQLite 데이터베이스를 열 수 없습니다.",
+      "gateway_offline": "게이트웨이로부터 최근 품질 보고를 수신하지 못했습니다.",
+      "not_enrolled": "품질 관측을 기록하려면 먼저 게이트웨이를 연결하세요.",
+      "classifier_unavailable": "혼잡 진단이 로컬 분류 서비스에 연결하지 못했습니다.",
+      "classifier_upgrade_required": "Pro 혼잡 진단을 사용하려면 classifierd를 업그레이드하세요.",
+      "quality_pro_required": "혼잡 진단에는 유효한 Pro 라이선스가 필요합니다.",
+      "invalid_quality_checkpoint": "만료된 혼잡 진단 체크포인트가 정리되었으며 자동으로 재구성됩니다.",
+      "netlink_unavailable": "게이트웨이가 netlink로 인터페이스 또는 큐 카운터를 읽지 못했습니다."
     }
   },
   "navigation": {

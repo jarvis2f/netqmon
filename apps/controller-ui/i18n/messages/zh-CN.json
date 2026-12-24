@@ -379,14 +379,101 @@
       "active": "进行中",
       "resolved": "已恢复",
       "ended": "已结束",
-      "uncertain": "不确定"
+      "uncertain": "不确定",
+      "open": "进行中",
+      "closed": "已结束",
+      "ongoing": "进行中"
+    },
+    "eventOverview": "事件概览",
+    "direction": "方向",
+    "duration": "持续时长",
+    "eventDuration": "持续 {duration}",
+    "topClients": "主要客户端",
+    "topApplications": "主要应用",
+    "noContributors": "此事件暂无贡献者明细。",
+    "eventDirections": {
+      "upload": "上行",
+      "download": "下行",
+      "bidirectional": "双向"
+    },
+    "eventKinds": {
+      "latency_under_load": "高负载延迟上升",
+      "congestion": "链路拥塞",
+      "bufferbloat": "缓冲膨胀",
+      "latency": "延迟升高",
+      "packet_loss": "丢包异常",
+      "queue_drops": "队列丢包",
+      "retransmission_spike": "TCP 重传升高"
+    },
+    "eventKindDescriptions": {
+      "latency_under_load": "在高链路利用率期间观测到探测延迟显著上升，可能存在链路拥塞或缓冲膨胀。",
+      "congestion": "该路径同时出现持续高负载与延迟升高，可能影响交互式流量响应。",
+      "bufferbloat": "队列积压导致高负载下探测延迟急剧上升。",
+      "latency": "观测到的探测或链路延迟显著高于基线水平。",
+      "packet_loss": "该路径在观测窗口内出现明显丢包。",
+      "queue_drops": "出口队列在高负载下出现数据包丢弃。",
+      "retransmission_spike": "TCP 重传比例明显升高，可能存在链路拥塞或丢包。"
+    },
+    "eventEvidence": {
+      "high_utilization": "高链路利用率",
+      "rtt_inflation": "探测延迟膨胀",
+      "qdisc_drops": "队列丢包",
+      "high_retransmits": "TCP 重传偏高",
+      "retransmits": "TCP 重传",
+      "elevated_targets": "多目标延迟升高",
+      "multi_target_rtt": "多目标 RTT 上升",
+      "queue_backlog": "队列积压",
+      "route_changed": "路由变化",
+      "measurement_gap": "观测中断",
+      "utilization": "链路利用率",
+      "baseline_ms": "基线延迟",
+      "target_id": "探测目标"
+    },
+    "eventEvidenceDescriptions": {
+      "high_utilization": "接口吞吐量接近已配置的链路带宽上限。",
+      "rtt_inflation": "主动探测往返时延（RTT）相对基线显著增加。",
+      "qdisc_drops": "出口流量队列在此期间出现数据包丢弃。",
+      "high_retransmits": "观测窗口内检测到较高的 TCP 重传。",
+      "retransmits": "观测窗口内 TCP 重传次数上升。",
+      "elevated_targets": "多个独立探测目标同时出现延迟升高。",
+      "multi_target_rtt": "多个探测目标的往返时延同步上升。",
+      "queue_backlog": "出口队列中等待发送的数据积压增加。",
+      "route_changed": "观测窗口内检测到网关路由或接口状态变化。",
+      "measurement_gap": "部分时间窗口缺少完整观测数据。"
+    },
+    "attributionDropsCount": "累计丢弃 {count} 条",
+    "queueDropsCount": "丢弃 {count} 个窗口",
+    "reasonCodes": {
+      "attribution_drop": "归因更新发生丢弃",
+      "queue_drop": "网关观测队列丢弃",
+      "storage_pressure": "存储空间受限",
+      "storage_unavailable": "质量存储不可用",
+      "gateway_offline": "网关离线",
+      "not_enrolled": "网关未接入",
+      "classifier_unavailable": "分类引擎不可用",
+      "classifier_upgrade_required": "分类引擎需要升级",
+      "quality_pro_required": "需要 Pro 授权",
+      "invalid_quality_checkpoint": "诊断基线已重置",
+      "netlink_unavailable": "接口计数不可用"
+    },
+    "reasonCodeDescriptions": {
+      "attribution_drop": "近期流量突发期间部分客户端/应用归因更新被丢弃，通道恢复平稳后会自动清除。",
+      "queue_drop": "网关 Agent 在本地队列压力下丢弃了部分质量观测窗口。",
+      "storage_pressure": "质量数据库接近容量上限，可能自动裁剪历史或明细记录。",
+      "storage_unavailable": "无法打开本地质量 SQLite 数据库。",
+      "gateway_offline": "近期未收到网关上报的质量心跳。",
+      "not_enrolled": "请先接入网关后再记录网络质量观测。",
+      "classifier_unavailable": "拥塞诊断暂时无法连接本地分类服务。",
+      "classifier_upgrade_required": "请升级 classifierd 以启用 Pro 拥塞诊断。",
+      "quality_pro_required": "拥塞诊断需要有效的 Pro 授权。",
+      "invalid_quality_checkpoint": "失效的拥塞诊断基线已清理，系统将自动重建。",
+      "netlink_unavailable": "网关无法通过 netlink 读取接口链路或队列计数。"
     }
   },
   "navigation": {
     "quality": "网络质量",
     "qualityTab": "质量",
     "qualityScope": "所选时段内此应用在所有客户端上的网络质量。",
-
     "overview": "概览",
     "traffic": "流量",
     "applications": "应用",

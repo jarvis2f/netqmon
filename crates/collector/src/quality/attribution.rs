@@ -1,7 +1,9 @@
 use super::{CollectorState, QualityStore, effective_config, unix_time_ms};
 use crate::{
     license::LicenseCoordinator,
-    sample_ingest::{QualityAttributionHandoff, QualityAttributionUpdate as Update},
+    sample_ingest::{
+        QualityAttributionHandoff, QualityAttributionUpdate as Update, merge_attribution_value,
+    },
 };
 use netqmon_protocol::v1::QualityBatch;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -9,6 +11,10 @@ use std::collections::{HashMap, VecDeque};
 
 const TTL: u64 = 6 * 60 * 60 * 1000;
 const UNKNOWN: &str = "unattributed";
+const BATCH_SIZE: usize = 256;
+const MAC_CACHE_CAPACITY: usize = 4096;
+const MAC_CACHE_HIT_TTL_MS: u64 = 5 * 60 * 1000;
+const MAC_CACHE_MISS_TTL_MS: u64 = 15 * 1000;
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
@@ -25,9 +31,16 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-fn lookup_client(storage: &netqmon_storage::Storage, gateway: &str, mac: &[u8]) -> Option<String> {
+fn query_device_id(
+    storage: &netqmon_storage::Storage,
+    gateway: &str,
+    mac: &[u8],
+) -> (Option<String>, bool) {
     let Some(db) = storage.sqlite_connection() else {
-        return Some(netqmon_storage::clickhouse::behavior_device_id(mac).to_string());
+        return (
+            Some(netqmon_storage::clickhouse::behavior_device_id(mac).to_string()),
+            false,
+        );
     };
     let id = (|| {
         let mut stmt = db
@@ -37,17 +50,80 @@ fn lookup_client(storage: &netqmon_storage::Storage, gateway: &str, mac: &[u8]) 
             .ok()
             .map(|id| id.to_string())
     })();
+    (id, true)
+}
+
+fn release_reader_snapshot(storage: &netqmon_storage::Storage) {
+    let Some(db) = storage.sqlite_connection() else {
+        return;
+    };
     // `query_reader()` opens `BEGIN DEFERRED` for snapshot consistency. End
-    // that read transaction after each lookup so this long-lived worker does
-    // not pin a SQLite WAL snapshot and block WAL truncation.
+    // that read transaction after each lookup batch so this long-lived worker
+    // does not pin a SQLite WAL snapshot and block WAL truncation.
     if let Err(error) = db.execute_batch("COMMIT; BEGIN DEFERRED") {
         tracing::warn!(%error, "quality attribution reader snapshot reset failed");
+    }
+}
+
+#[cfg(test)]
+fn lookup_client(storage: &netqmon_storage::Storage, gateway: &str, mac: &[u8]) -> Option<String> {
+    let (id, queried_sqlite) = query_device_id(storage, gateway, mac);
+    if queried_sqlite {
+        release_reader_snapshot(storage);
     }
     id
 }
 
+#[derive(Default)]
+struct MacCache {
+    entries: HashMap<(String, [u8; 6]), (u64, Option<String>)>,
+    order: VecDeque<(String, [u8; 6])>,
+}
+
+impl MacCache {
+    fn resolve(
+        &mut self,
+        storage: &netqmon_storage::Storage,
+        gateway: &str,
+        mac: [u8; 6],
+        now: u64,
+        queried_sqlite: &mut bool,
+    ) -> Option<String> {
+        let key = (gateway.to_owned(), mac);
+        if let Some((expires_at, cached)) = self.entries.get(&key) {
+            if *expires_at > now {
+                return cached.clone();
+            }
+        }
+        let (resolved, hit_sqlite) = query_device_id(storage, gateway, &mac);
+        *queried_sqlite |= hit_sqlite;
+        let ttl = if resolved.is_some() {
+            MAC_CACHE_HIT_TTL_MS
+        } else {
+            MAC_CACHE_MISS_TTL_MS
+        };
+        if !self.entries.contains_key(&key) {
+            if self.entries.len() >= MAC_CACHE_CAPACITY {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                }
+            }
+            self.order.push_back(key.clone());
+        }
+        self.entries
+            .insert(key, (now.saturating_add(ttl), resolved.clone()));
+        resolved
+    }
+}
+
+fn parse_mac_bytes(text: &str) -> Option<[u8; 6]> {
+    let decoded = hex::decode(text.replace(':', "")).ok()?;
+    decoded.try_into().ok()
+}
+
 pub(super) fn spawn(state: CollectorState) {
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(2048);
+    let handoff = std::sync::Arc::new(QualityAttributionHandoff::new());
+    let worker_handoff = handoff.clone();
     let quality = std::sync::Arc::downgrade(&state.quality);
     let license = state.license;
     let reader = state
@@ -58,16 +134,34 @@ pub(super) fn spawn(state: CollectorState) {
         .name("quality-attribution".into())
         .spawn(move || {
             let mut cache = Cache::default();
-            while let Some(mut update) = receiver.blocking_recv() {
-                if let Update::Traffic {
-                    gateway, client, ..
-                } = &mut update
-                {
-                    *client = client.as_deref().and_then(|mac| {
-                        let mac = hex::decode(mac.replace(':', "")).ok()?;
-                        let storage = reader.as_ref()?;
-                        lookup_client(storage, gateway, &mac)
-                    });
+            let mut mac_cache = MacCache::default();
+            while let Some(mut batch) = worker_handoff.drain_batch(BATCH_SIZE) {
+                let now = unix_time_ms();
+                let mut queried_sqlite = false;
+                if let Some(storage) = reader.as_ref() {
+                    for update in &mut batch {
+                        if let Update::Traffic {
+                            gateway, client, ..
+                        } = update
+                        {
+                            *client = client.as_deref().and_then(|raw| {
+                                if raw == UNKNOWN {
+                                    return Some(UNKNOWN.to_owned());
+                                }
+                                let mac = parse_mac_bytes(raw)?;
+                                mac_cache.resolve(storage, gateway, mac, now, &mut queried_sqlite)
+                            });
+                        }
+                    }
+                    if queried_sqlite {
+                        release_reader_snapshot(storage);
+                    }
+                } else {
+                    for update in &mut batch {
+                        if let Update::Traffic { client, .. } = update {
+                            *client = None;
+                        }
+                    }
                 }
                 let Some(service) = quality.upgrade() else {
                     break;
@@ -76,8 +170,13 @@ pub(super) fn spawn(state: CollectorState) {
                     break;
                 };
                 let Some(store) = slot.as_mut() else { continue };
-                if let Err(error) = cache.apply(store, &license, update) {
-                    tracing::warn!(%error, "quality attribution correction failed");
+                let mut deep_enabled_by_gateway = HashMap::<String, bool>::new();
+                for update in batch {
+                    if let Err(error) =
+                        cache.apply(store, &license, update, &mut deep_enabled_by_gateway)
+                    {
+                        tracing::warn!(%error, "quality attribution correction failed");
+                    }
                 }
             }
         });
@@ -85,11 +184,6 @@ pub(super) fn spawn(state: CollectorState) {
         tracing::warn!(%error, "quality attribution worker unavailable");
         return;
     }
-    let handoff = std::sync::Arc::new(QualityAttributionHandoff {
-        sender,
-        dropped: std::sync::atomic::AtomicU64::new(0),
-        enabled_until: std::sync::atomic::AtomicU64::new(0),
-    });
     if state.quality.attribution.set(handoff.clone()).is_ok() {
         state
             .inner
@@ -113,15 +207,9 @@ pub(super) fn on_quality_batch(state: &CollectorState, batch: &QualityBatch, all
         .map(|(obs, _)| &obs.quality_flow_id)
         .collect::<std::collections::BTreeSet<_>>();
     for flow in flows {
-        let Ok(slot) = handoff.sender.try_reserve() else {
-            handoff.record_drop();
+        if !handoff.enqueue_quality(&batch.gateway_id, &batch.stream_id, flow) {
             break;
-        };
-        slot.send(Update::Quality {
-            gateway: batch.gateway_id.clone(),
-            stream: batch.stream_id.clone(),
-            flow: flow.clone(),
-        });
+        }
     }
 }
 
@@ -141,29 +229,13 @@ struct Evidence {
     evidence_order: u64,
 }
 
-fn merge(current: &mut Option<String>, incoming: Option<String>) -> bool {
-    let Some(value) = incoming else { return false };
-    if let Some(old) = current {
-        if *old == value || old == UNKNOWN {
-            return false;
-        }
-        match (old.starts_with("protocol:"), value.starts_with("protocol:")) {
-            (false, true) => return false,
-            (true, false) => *old = value,
-            _ => *old = UNKNOWN.into(),
-        }
-    } else {
-        *current = Some(value);
-    }
-    true
-}
-
 impl Cache {
     fn apply(
         &mut self,
         store: &mut QualityStore,
         license: &LicenseCoordinator,
         update: Update,
+        deep_enabled_by_gateway: &mut HashMap<String, bool>,
     ) -> rusqlite::Result<()> {
         let now = unix_time_ms();
         while self.expiry.front().is_some_and(|(until, _)| *until <= now) {
@@ -180,8 +252,16 @@ impl Cache {
             return Ok(());
         }
         let db = store.connection();
-        let config = effective_config(db, gateway)?;
-        if !config.enabled || !config.deep_enabled {
+        let deep_enabled = match deep_enabled_by_gateway.get(gateway) {
+            Some(&enabled) => enabled,
+            None => {
+                let config = effective_config(db, gateway)?;
+                let enabled = config.enabled && config.deep_enabled;
+                deep_enabled_by_gateway.insert(gateway.clone(), enabled);
+                enabled
+            }
+        };
+        if !deep_enabled {
             return Ok(());
         }
         let since = now.saturating_sub(TTL);
@@ -202,8 +282,8 @@ impl Cache {
                     self.expiry.push_back((now + TTL, id.clone()));
                 }
                 let evidence = self.entries.entry(id.clone()).or_default();
-                let changed_client = merge(&mut evidence.client, client);
-                let changed_app = merge(&mut evidence.application, application);
+                let changed_client = merge_attribution_value(&mut evidence.client, client);
+                let changed_app = merge_attribution_value(&mut evidence.application, application);
                 if !changed_client && !changed_app {
                     return Ok(());
                 }
@@ -340,5 +420,117 @@ mod tests {
             checkpoint.busy, 0,
             "idle attribution reader must not pin the WAL snapshot: {checkpoint:?}"
         );
+    }
+
+    #[test]
+    fn staging_coalesces_duplicate_traffic_and_preserves_quality_priority() {
+        let handoff = QualityAttributionHandoff::new();
+        // Repeated deltas for the same flow coalesce into a single staging entry.
+        for _ in 0..(crate::sample_ingest::ATTRIBUTION_TRAFFIC_CAPACITY + 50) {
+            assert!(handoff.enqueue_traffic_raw(
+                "gw".into(),
+                vec![1, 2, 3],
+                Some("aa:bb:cc:dd:ee:01".into()),
+                Some("protocol:https".into()),
+            ));
+        }
+        // Upgrading protocol -> concrete application merges in-place.
+        assert!(handoff.enqueue_traffic_raw(
+            "gw".into(),
+            vec![1, 2, 3],
+            Some("aa:bb:cc:dd:ee:01".into()),
+            Some("github".into()),
+        ));
+        // Duplicate quality notifications deduplicate into one entry.
+        assert!(handoff.enqueue_quality("gw", "stream-1", "flow-1"));
+        assert!(handoff.enqueue_quality("gw", "stream-1", "flow-1"));
+        assert_eq!(
+            handoff.dropped.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        handoff.close();
+        let batch = handoff.drain_batch(16).expect("non-empty batch");
+        assert_eq!(batch.len(), 2);
+        assert!(matches!(
+            &batch[0],
+            Update::Quality { gateway, stream, flow }
+                if gateway == "gw" && stream == "stream-1" && flow == "flow-1"
+        ));
+        assert!(matches!(
+            &batch[1],
+            Update::Traffic { gateway, key, client, application }
+                if gateway == "gw"
+                    && key == &[1, 2, 3]
+                    && client.as_deref() == Some("aa:bb:cc:dd:ee:01")
+                    && application.as_deref() == Some("github")
+        ));
+        assert!(handoff.drain_batch(16).is_none());
+    }
+
+    #[test]
+    fn handoff_drop_window_recovers_after_ten_minutes() {
+        let handoff = QualityAttributionHandoff::new();
+        assert!(!handoff.has_recent_drop(1_000_000));
+        handoff.record_drop_at(1_000_000);
+        assert_eq!(
+            handoff.dropped.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert!(handoff.has_recent_drop(1_000_000));
+        assert!(
+            handoff
+                .has_recent_drop(1_000_000 + crate::sample_ingest::ATTRIBUTION_DROP_WINDOW_MS - 1)
+        );
+        assert!(
+            !handoff.has_recent_drop(1_000_000 + crate::sample_ingest::ATTRIBUTION_DROP_WINDOW_MS)
+        );
+        // Cumulative drop count remains intact for diagnostics.
+        assert_eq!(
+            handoff.dropped.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[test]
+    fn mac_cache_hits_avoid_repeated_sqlite_lookups() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("attribution-mac-cache.db");
+        let writer = SqliteStorage::open_control_plane(&path).unwrap();
+        let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+        writer
+            .connection()
+            .execute_batch(
+                "INSERT INTO sites(id, name, created_at) VALUES ('site', 'test', 0);
+                 INSERT INTO gateways(
+                     id, site_id, name, agent_token_hash, agent_version, status, last_seen, created_at
+                 ) VALUES ('gateway', 'site', 'router', zeroblob(32), 'test', 'online', 0, 0);",
+            )
+            .unwrap();
+        writer
+            .connection()
+            .execute(
+                "INSERT INTO devices(gateway_id, mac, first_seen, last_seen)
+                 VALUES ('gateway', ?1, 0, 0)",
+                params![&mac[..]],
+            )
+            .unwrap();
+        let query_source = Storage::sqlite(SqliteStorage::open_control_plane(&path).unwrap());
+        let reader = query_source.query_reader().unwrap().unwrap();
+
+        let mut cache = MacCache::default();
+        let mut queried = false;
+        let first = cache.resolve(&reader, "gateway", mac, 10_000, &mut queried);
+        assert!(first.is_some());
+        assert!(queried);
+
+        let mut queried_again = false;
+        let second = cache.resolve(&reader, "gateway", mac, 10_001, &mut queried_again);
+        assert_eq!(second, first);
+        assert!(!queried_again, "cache hit must avoid querying SQLite");
     }
 }
