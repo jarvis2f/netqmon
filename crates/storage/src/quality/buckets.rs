@@ -185,9 +185,29 @@ pub(super) fn record(
                 && !obs.grant_id.is_empty()
                 && observed > now.saturating_sub(6 * HOUR)
             {
+                const FLOW_LINKS_MAX_ENTRIES: usize = 16_384;
+                const EVICT_BATCH: usize = 16;
+                let count: usize =
+                    db.query_row("SELECT count(*) FROM quality_flow_links", [], |r| r.get(0))?;
+                if count >= FLOW_LINKS_MAX_ENTRIES {
+                    let exists: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM quality_flow_links WHERE gateway_id=? AND stream_id=? AND quality_flow_id=?)",
+                        params![gateway, stream, flow],
+                        |r| r.get(0),
+                    )?;
+                    if !exists {
+                        db.execute(
+                            "DELETE FROM quality_flow_links WHERE (gateway_id,stream_id,quality_flow_id) IN (
+                                SELECT gateway_id,stream_id,quality_flow_id FROM quality_flow_links
+                                ORDER BY observed_at LIMIT ?
+                            )",
+                            params![EVICT_BATCH],
+                        )?;
+                    }
+                }
                 db.execute(
                     "INSERT OR IGNORE INTO quality_flow_links SELECT ?,?,?,?,?,?,?
-                     WHERE (SELECT count(*) FROM quality_flow_links)<16384",
+                     WHERE (SELECT count(*) FROM quality_flow_links)<?",
                     params![
                         gateway,
                         stream,
@@ -195,7 +215,8 @@ pub(super) fn record(
                         a.flow_key,
                         a.first_seen_ns.to_be_bytes(),
                         a.generation.to_be_bytes(),
-                        observed
+                        observed,
+                        FLOW_LINKS_MAX_ENTRIES
                     ],
                 )?;
             }
@@ -231,24 +252,51 @@ pub(super) fn record(
     }
     let payload = encode(&delta)?;
     let bytes = payload.len() + gateway.len() + stream.len() + flow.len() + 512;
-    db.execute(
-        "INSERT INTO quality_attribution_pending SELECT ?,?,?,?,?,?,?,?,?,?,?
-         FROM quality_pending_budget WHERE entries<16384 AND bytes+?<=8388608",
-        params![
-            gateway,
-            stream,
-            flow,
-            batch.sequence.to_be_bytes(),
-            index,
-            observed,
-            0u64.to_be_bytes(),
-            client,
-            UNKNOWN,
-            payload,
-            bytes,
-            bytes
-        ],
-    )?;
+    const PENDING_MAX_ENTRIES: usize = 16_384;
+    const PENDING_MAX_BYTES: usize = 8_388_608;
+    const EVICT_BATCH: usize = 16;
+    if bytes <= PENDING_MAX_BYTES {
+        for _ in 0..8 {
+            let (entries, used): (usize, usize) = db.query_row(
+                "SELECT entries, bytes FROM quality_pending_budget WHERE singleton=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if entries < PENDING_MAX_ENTRIES && used.saturating_add(bytes) <= PENDING_MAX_BYTES {
+                break;
+            }
+            let deleted = db.execute(
+                "DELETE FROM quality_attribution_pending WHERE rowid IN (
+                    SELECT rowid FROM quality_attribution_pending
+                    ORDER BY observed_at, rowid LIMIT ?
+                )",
+                params![EVICT_BATCH],
+            )?;
+            if deleted == 0 {
+                break;
+            }
+        }
+        db.execute(
+            "INSERT INTO quality_attribution_pending SELECT ?,?,?,?,?,?,?,?,?,?,?
+             FROM quality_pending_budget WHERE entries<? AND bytes+?<=?",
+            params![
+                gateway,
+                stream,
+                flow,
+                batch.sequence.to_be_bytes(),
+                index,
+                observed,
+                0u64.to_be_bytes(),
+                client,
+                UNKNOWN,
+                payload,
+                bytes,
+                PENDING_MAX_ENTRIES,
+                bytes,
+                PENDING_MAX_BYTES
+            ],
+        )?;
+    }
     Ok(())
 }
 

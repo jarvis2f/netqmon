@@ -3446,3 +3446,120 @@ async fn invalid_quality_config_does_not_affect_traffic_or_basic_quality_ingest(
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     assert_eq!(state.stats().accepted_batches, 1);
 }
+
+#[tokio::test]
+async fn pro_grant_allows_buffered_window_skew_and_renewal_without_false_filtering() {
+    let (state, public, enrollment, internal) = enrolled_with_session().await;
+    let (_key, keys, installation_id) = publish_pro_license(&state);
+    let desired = deep_settings();
+    put_config(&internal, &desired).await;
+    let snapshot = current_config(&internal).await;
+    let request = sync_request_with(
+        &enrollment,
+        STREAM_ID,
+        &["deep", "retransmission"],
+        &[],
+        config_ack(&snapshot, "applied", &desired),
+    );
+    let grant1 = send_quality_sync(&public, &enrollment, &request)
+        .await
+        .grant
+        .expect("initial Pro grant expected");
+
+    // 1. A passive window whose observed_at_ms is 15s before grant issuance (window buffering / clock skew)
+    //    must be accepted, while an observation 10 minutes before issuance is still rejected.
+    let now = unix_time_ms();
+    let mut batch1 = basic_batch(&enrollment.gateway_id, 1, now);
+    batch1.observations = vec![
+        tcp_observation(
+            now.saturating_sub(15_000),
+            &grant1.grant_id,
+            "client-skew",
+            true,
+            1,
+            10,
+            Some(valid_metrics()),
+        ),
+        tcp_observation(
+            now.saturating_sub(600_000),
+            &grant1.grant_id,
+            "client-stale",
+            true,
+            1,
+            10,
+            Some(valid_metrics()),
+        ),
+    ];
+    let ack1 = decode_ack(
+        public
+            .clone()
+            .oneshot(ingest_request(&batch1, Some(&enrollment.agent_token)))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        ack1.license_filtered, 1,
+        "15s skew must pass while 10m stale observation must stay filtered"
+    );
+
+    // 2. Simulate grant1 approaching expiry (30s left) so config sync issues a renewed grant2.
+    {
+        let mut ledger = state.quality.grants.lock().unwrap();
+        let g = ledger.back_mut().expect("grant1 in ledger");
+        g.valid_from = now.saturating_sub(240_000);
+        g.until = now + 30_000;
+    }
+    let grant2 = send_quality_sync(&public, &enrollment, &request)
+        .await
+        .grant
+        .expect("renewed Pro grant expected");
+    assert_ne!(grant2.grant_id, grant1.grant_id);
+
+    // A buffered observation from 2 minutes earlier (inside grant1's window) stamped with grant2
+    // must be accepted seamlessly across renewal.
+    let mut batch2 = basic_batch(&enrollment.gateway_id, 2, now);
+    batch2.observations = vec![tcp_observation(
+        now.saturating_sub(120_000),
+        &grant2.grant_id,
+        "client-renewed",
+        true,
+        2,
+        20,
+        Some(valid_metrics()),
+    )];
+    let ack2 = decode_ack(
+        public
+            .clone()
+            .oneshot(ingest_request(&batch2, Some(&enrollment.agent_token)))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        ack2.license_filtered, 0,
+        "renewed grant must accept buffered observations from the preceding active grant window"
+    );
+
+    // 3. Revoking Pro must still immediately reject grants even within the skew/renewal window.
+    revoke_pro_license(&state, installation_id, &keys);
+    let mut batch3 = basic_batch(&enrollment.gateway_id, 3, now);
+    batch3.observations = vec![tcp_observation(
+        now,
+        &grant2.grant_id,
+        "client-revoked",
+        true,
+        1,
+        10,
+        Some(valid_metrics()),
+    )];
+    let ack3 = decode_ack(
+        public
+            .clone()
+            .oneshot(ingest_request(&batch3, Some(&enrollment.agent_token)))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(ack3.license_filtered, 1);
+}

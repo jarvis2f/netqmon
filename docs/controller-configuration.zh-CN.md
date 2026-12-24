@@ -210,7 +210,7 @@ netqmon-migrate --from /data/netqmon.db --to /data/netqmon-1.2.db
 
 ### 2.9 网络质量（未发布候选）
 
-可选、纯本地运行的网络质量观测、主动探测与 Pro 门控深度分析，使用独立的单写入者 `quality.sqlite3` 存储。该功能为尚未发布的候选能力，未包含在当前已发布的版本中，验证仍不完整，不应视为生产就绪；主动探测必须逐目标确认。使用说明、故障排查、备份/恢复与回退见 [网络质量使用指南](network-quality.zh-CN.md) 与 [未发布候选说明](network-quality-release-notes.md)；英文协议与 API 细节见 [Network quality operations](network-quality.md)。
+可选、纯本地运行的网络质量观测、主动探测与 Pro 门控深度分析，使用独立的单写入者 `quality.sqlite3` 存储；主动探测必须逐目标确认。使用说明、故障排查、备份/恢复与回退见 [网络质量使用指南](network-quality.zh-CN.md)，架构说明见 [design/network-quality-v1.2.2.md](design/network-quality-v1.2.2.md)，英文协议与 API 细节见 [Network quality operations](network-quality.md)。
 
 | 组成部分 | 当前行为 |
 | :--- | :--- |

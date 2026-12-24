@@ -2,7 +2,7 @@
 
 > **状态：Beta 发布，尚未生产就绪。** 网络质量随 v1.2.2-beta.5 作为 Beta 功能发布，尚未正式发布。协议、存储、Agent 观测/主动探测、Collector API 和控制台界面已存在于源码中，但验证仍不完整。隔离 Linux 验证覆盖真实 Agent/Collector 链路（本地与 ClickHouse 流量模式，含主动 TCP/DNS/ICMP 探测、重启与幂等批次重放）；在一组已记录的隔离 Linux 负载（15 分钟 × 3 轮中位数）下，所有已测场景均满足 Agent RSS+BPF 与 CPU 预算且无 UDP 丢包，五种架构上的静态 ELF 增长均低于 +1.5 MiB 门限（最大 991,968 字节）；Linux 2 CPU / 1 GiB / 零 swap 上的合成 Agent 24 小时长时运行通过（17,281/17,281 批次、1,149,121 条观测、零队列丢弃、1,800 秒中断积压恢复后清空、重启/配置/幂等冲突/保留期检查通过、50 个客户端、`quick_check` 为 `ok`、DB+WAL+SHM 峰值 81,748,520 字节）。路由器上的 Linux eBPF/TC 行为、峰值吞吐、真实拥塞引擎负载、多平台能力证据、在线备份/恢复失败模式以及完整硬件验收仍待完成。请勿将其视为生产就绪。
 >
-> 本文面向用户，说明配置、同意与隐私、公开接口、运维和恢复边界。协议、字段、错误码与运维诊断见英文 [Network quality operations](network-quality.md)；Beta 发布说明见 [网络质量 Beta 发布说明](network-quality-release-notes.md)。相关配置见 [Agent 命令与配置参考](agent-cli-reference.zh-CN.md)、[Controller 配置与端口说明](controller-configuration.zh-CN.md) 与 [流量存储预算](storage-budgets.zh-CN.md)。
+> 本文面向用户，说明配置、同意与隐私、公开接口、运维和恢复边界。协议、字段、错误码与运维诊断见英文 [Network quality operations](network-quality.md)；架构说明见 [design/network-quality-v1.2.2.md](design/network-quality-v1.2.2.md)。相关配置见 [Agent 命令与配置参考](agent-cli-reference.zh-CN.md)、[Controller 配置与端口说明](controller-configuration.zh-CN.md) 与 [流量存储预算](storage-budgets.zh-CN.md)。
 
 网络质量提供每网关的本地 DNS、TCP 握手、接口健康、主动探测和拥塞观测，不改变现有流量统计与策略执行。质量功能失败只会降级或关闭质量视图，不会阻塞转发或策略执行。
 
