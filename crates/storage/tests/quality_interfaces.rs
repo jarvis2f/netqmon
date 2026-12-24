@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use netqmon_protocol::v1::quality_observation::Detail;
 use netqmon_protocol::v1::{
     ActiveProbeWindow, InterfaceWindow, QualityBatch, QualityMetrics, QualityObservation,
+    TcpQualityWindow,
 };
 use netqmon_storage::quality::QualityStore;
 use serde_json::{Value, json};
@@ -471,4 +472,208 @@ fn interface_detail_groups_before_paging_and_hides_noqueue() {
     assert_eq!(last["items"][0]["handle"], 2);
     assert_eq!(last["items"][0]["results"]["qdisc_drops"], 12);
     assert_eq!(last["has_more"], false);
+}
+
+fn passive_tcp_obs(
+    at_ms: u64,
+    path: &str,
+    direction: &str,
+    retransmitted: u64,
+    segments: u64,
+) -> QualityObservation {
+    QualityObservation {
+        observed_at_ms: at_ms,
+        path: path.to_owned(),
+        family: "ipv4".to_owned(),
+        grant_id: "grant-1".to_owned(),
+        metrics: Some(QualityMetrics {
+            observed: 1,
+            eligible: 1,
+            ..Default::default()
+        }),
+        detail: Some(Detail::Tcp(TcpQualityWindow {
+            deep: true,
+            direction: direction.to_owned(),
+            retransmitted,
+            segments,
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn series_falls_back_to_unique_unmapped_passive_path_on_single_outlet_gateway() {
+    let (_dir, path) = temp_path("quality-passive-fallback.sqlite3");
+    let mut store = QualityStore::open(&path).unwrap();
+
+    let mut active = active_obs(BASE + SECOND, "ipv4", 1);
+    active.path = "br-lan".to_owned();
+    let mut link = interface_obs(
+        BASE + SECOND,
+        link_window(13, 1, 20_000_000, 10_000_000, 2, 0, 0, 0),
+    );
+    link.path = "br-lan".to_owned();
+    let mut qdisc = interface_obs(BASE + SECOND, queue_window(13, 1, 1, u32::MAX, 4_096, 5, 1));
+    qdisc.path = "br-lan".to_owned();
+
+    ingest(
+        &mut store,
+        1,
+        vec![
+            active,
+            link,
+            qdisc,
+            passive_tcp_obs(BASE + SECOND, "if-2", "upload", 100, 1_000),
+            passive_tcp_obs(BASE + SECOND, "if-2", "download", 50, 500),
+        ],
+    );
+
+    let series_filters = filters(&[
+        ("from_ms", &BASE.to_string()),
+        ("to_ms", &(BASE + 10_000).to_string()),
+        ("measurements", "active"),
+        ("target_id", "target-1"),
+        ("method", "icmp"),
+        ("family", "ipv4"),
+        ("path", "br-lan"),
+        ("download_bps", "100000000"),
+        ("upload_bps", "50000000"),
+    ]);
+    let series = store
+        .query(GATEWAY, "series", &series_filters, true)
+        .unwrap();
+    let points = series["points"].as_array().unwrap();
+    assert_eq!(points.len(), 1);
+    let point = &points[0];
+    assert_eq!(point["backlog_bytes"], json!(4_096));
+    assert_eq!(point["qlen"], json!(5));
+    assert_close(&point["retransmission_pct"], 10.0);
+    assert_eq!(point["sampled_payload_bytes"], json!(1_500));
+    assert_eq!(point["suspected_retransmitted_bytes"], json!(150));
+}
+
+#[test]
+fn series_does_not_fallback_when_multiple_outlets_or_multiple_passive_paths_exist() {
+    let (_dir, path) = temp_path("quality-passive-no-fallback.sqlite3");
+    let mut store = QualityStore::open(&path).unwrap();
+
+    let mut active = active_obs(BASE + SECOND, "ipv4", 1);
+    active.path = "wan1".to_owned();
+    let mut link1 = interface_obs(
+        BASE + SECOND,
+        link_window(10, 1, 20_000_000, 10_000_000, 0, 0, 0, 0),
+    );
+    link1.path = "wan1".to_owned();
+    let mut link2 = interface_obs(
+        BASE + SECOND,
+        link_window(11, 1, 15_000_000, 5_000_000, 0, 0, 0, 0),
+    );
+    link2.path = "wan2".to_owned();
+
+    ingest(
+        &mut store,
+        1,
+        vec![
+            active,
+            link1,
+            link2,
+            passive_tcp_obs(BASE + SECOND, "if-2", "upload", 100, 1_000),
+        ],
+    );
+
+    let series_filters = filters(&[
+        ("from_ms", &BASE.to_string()),
+        ("to_ms", &(BASE + 10_000).to_string()),
+        ("measurements", "active"),
+        ("target_id", "target-1"),
+        ("method", "icmp"),
+        ("family", "ipv4"),
+        ("path", "wan1"),
+    ]);
+    let series = store
+        .query(GATEWAY, "series", &series_filters, true)
+        .unwrap();
+    let points = series["points"].as_array().unwrap();
+    assert_eq!(points.len(), 1);
+    assert!(points[0]["retransmission_pct"].is_null());
+
+    // Also test single outlet with multiple unmapped passive paths (if-2 and if-3) -> must stay null.
+    let (_dir2, path2) = temp_path("quality-passive-multi-if.sqlite3");
+    let mut store2 = QualityStore::open(&path2).unwrap();
+    let mut active2 = active_obs(BASE + SECOND, "ipv4", 1);
+    active2.path = "br-lan".to_owned();
+    let mut link_only = interface_obs(
+        BASE + SECOND,
+        link_window(13, 1, 20_000_000, 10_000_000, 0, 0, 0, 0),
+    );
+    link_only.path = "br-lan".to_owned();
+    ingest(
+        &mut store2,
+        1,
+        vec![
+            active2,
+            link_only,
+            passive_tcp_obs(BASE + SECOND, "if-2", "upload", 100, 1_000),
+            passive_tcp_obs(BASE + SECOND, "if-3", "upload", 200, 1_000),
+        ],
+    );
+    let series_filters2 = filters(&[
+        ("from_ms", &BASE.to_string()),
+        ("to_ms", &(BASE + 10_000).to_string()),
+        ("measurements", "active"),
+        ("target_id", "target-1"),
+        ("method", "icmp"),
+        ("family", "ipv4"),
+        ("path", "br-lan"),
+    ]);
+    let series2 = store2
+        .query(GATEWAY, "series", &series_filters2, true)
+        .unwrap();
+    let points2 = series2["points"].as_array().unwrap();
+    assert_eq!(points2.len(), 1);
+    assert!(points2[0]["retransmission_pct"].is_null());
+}
+
+#[test]
+fn series_prefers_exact_passive_path_over_unmapped_fallback() {
+    let (_dir, path) = temp_path("quality-passive-exact.sqlite3");
+    let mut store = QualityStore::open(&path).unwrap();
+
+    let mut active = active_obs(BASE + SECOND, "ipv4", 1);
+    active.path = "br-lan".to_owned();
+    let mut link = interface_obs(
+        BASE + SECOND,
+        link_window(13, 1, 20_000_000, 10_000_000, 0, 0, 0, 0),
+    );
+    link.path = "br-lan".to_owned();
+
+    ingest(
+        &mut store,
+        1,
+        vec![
+            active,
+            link,
+            passive_tcp_obs(BASE + SECOND, "br-lan", "upload", 50, 1_000),
+            passive_tcp_obs(BASE + SECOND, "if-2", "upload", 500, 1_000),
+        ],
+    );
+
+    let series_filters = filters(&[
+        ("from_ms", &BASE.to_string()),
+        ("to_ms", &(BASE + 10_000).to_string()),
+        ("measurements", "active"),
+        ("target_id", "target-1"),
+        ("method", "icmp"),
+        ("family", "ipv4"),
+        ("path", "br-lan"),
+    ]);
+    let series = store
+        .query(GATEWAY, "series", &series_filters, true)
+        .unwrap();
+    let points = series["points"].as_array().unwrap();
+    assert_eq!(points.len(), 1);
+    // Exact path has 5%, fallback has 50%; must use exact only without double-counting.
+    assert_close(&points[0]["retransmission_pct"], 5.0);
+    assert_eq!(points[0]["sampled_payload_bytes"], json!(1_000));
 }
