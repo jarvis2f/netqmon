@@ -101,9 +101,7 @@ NetQmon includes a declarative traffic policy engine that bridges high-level app
 
 ## Network Quality
 
-Network quality is a separate, local-only observation stream that complements traffic accounting and policy enforcement. It does not change existing traffic or policy contracts, and quality failures never block forwarding or enforcement.
-
-**Current status:** the quality protocol, storage, agent observation/probes, collector APIs and controller UI are present in this source tree, but validation is incomplete. Linux eBPF/TC behavior on routers, resource budgets, multi-platform capability evidence and backup/restore failure paths still need verification; do not treat it as production-ready.
+Network quality (Beta) is a separate, local-only observation stream that complements traffic accounting and policy enforcement. It does not change existing traffic or policy contracts, and quality failures never block forwarding or enforcement.
 
 - **Basic passive observation** is on by default for supported Linux agents when quality is enabled. It summarizes TCP handshake behavior (SYN retries, resets, incomplete handshakes), DNS latency/rcode, interface health and observation coverage without sending probe traffic.
 - **Active probes** (ICMP, TCP connect, DNS, HTTPS) are off until an operator enables and explicitly confirms each target per gateway. The Controller presets include dynamic `.invalid` placeholders for the default-route upstream gateway and the router's `/etc/resolv.conf` nameserver; like all presets they do not start traffic until confirmed, and resolved addresses remain subject to local allowlist/denylist limits. Probes are rate-limited, send no user data and keep no payloads. See [Network quality operations](docs/network-quality.md#active-probing-consent-and-privacy).
