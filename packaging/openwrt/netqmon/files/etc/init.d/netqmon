@@ -70,6 +70,9 @@ start_service() {
     config_get telemetry_retry_buffer_bytes main telemetry_retry_buffer_bytes 8388608
     config_get tcp_idle_timeout_seconds main tcp_idle_timeout_seconds 120
     config_get udp_idle_timeout_seconds main udp_idle_timeout_seconds 30
+    local public_address_enabled public_address_url
+    config_get_bool public_address_enabled main public_address_enabled 1
+    config_get public_address_url main public_address_url ""
     config_get sample_enabled main sample_enabled 1
     config_get sample_max_packets_per_direction main sample_max_packets_per_direction 4
     config_get sample_max_bytes_per_packet main sample_max_bytes_per_packet 1024
@@ -164,6 +167,11 @@ start_service() {
     quality_option denylist DENYLIST
     quality_option locked_fields LOCKED_FIELDS
     [ -z "$policy_ws_url" ] || procd_append_param env NETQMON_POLICY_WS_URL="$policy_ws_url"
+    if [ "$public_address_enabled" -eq 0 ]; then
+        procd_append_param env NETQMON_PUBLIC_ADDRESS_URL=""
+    elif [ -n "$(printf '%s' "$public_address_url" | tr -d '[:space:]')" ]; then
+        procd_append_param env NETQMON_PUBLIC_ADDRESS_URL="$public_address_url"
+    fi
     procd_set_param respawn 3600 5 0
     procd_set_param stdout 1
     procd_set_param stderr 1

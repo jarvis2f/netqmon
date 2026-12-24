@@ -93,6 +93,8 @@ assert_env_bridge max_flows NETQMON_MAX_FLOWS
 assert_env_bridge telemetry_retry_buffer_bytes NETQMON_TELEMETRY_RETRY_BUFFER_BYTES
 assert_env_bridge tcp_idle_timeout_seconds NETQMON_TCP_IDLE_TIMEOUT_SECONDS
 assert_env_bridge udp_idle_timeout_seconds NETQMON_UDP_IDLE_TIMEOUT_SECONDS
+assert_env_bridge public_address_enabled NETQMON_PUBLIC_ADDRESS_URL
+assert_env_bridge public_address_url NETQMON_PUBLIC_ADDRESS_URL
 assert_env_bridge sample_enabled NETQMON_SAMPLE_ENABLED
 assert_env_bridge sample_max_packets_per_direction NETQMON_SAMPLE_MAX_PACKETS_PER_DIRECTION
 assert_env_bridge sample_max_bytes_per_packet NETQMON_SAMPLE_MAX_BYTES_PER_PACKET
@@ -307,5 +309,62 @@ fi
 if grep -Eq 'NETQMON_QUALITY_[A-Z_]+=$' "${work_dir}/sparse-handshake.env"; then
     fail "sparse UCI exported an empty quality option: $(cat "${work_dir}/sparse-handshake.env")"
 fi
+
+assert_sparse_init_public_address() {
+    local capture="$1"
+    local enabled="$2"
+    local url="$3"
+    : > "$capture"
+    CAPTURE="$capture" SPARSE_PUBLIC_ADDRESS_ENABLED="$enabled" SPARSE_PUBLIC_ADDRESS_URL="$url" sh -c '
+        . "$1"
+        config_load() { :; }
+        config_get_bool() {
+            local value="${4:-0}"
+            case "$3" in
+                enabled) value="1" ;;
+                public_address_enabled) value="${SPARSE_PUBLIC_ADDRESS_ENABLED:-1}" ;;
+            esac
+            eval "$1=\"\$value\""
+        }
+        config_get() {
+            local name="$1" value="${4:-}"
+            case "$3" in
+                token) value="sparse-token" ;;
+                public_address_url) value="${SPARSE_PUBLIC_ADDRESS_URL:-}" ;;
+            esac
+            eval "$name=\"\$value\""
+        }
+        config_list_foreach() { :; }
+        logger() { :; }
+        procd_open_instance() { :; }
+        procd_close_instance() { :; }
+        procd_set_param() {
+            if [ "$1" = "env" ]; then
+                shift
+                for item in "$@"; do printf "%s\n" "$item" >> "$CAPTURE"; done
+            fi
+        }
+        procd_append_param() {
+            if [ "$1" = "env" ]; then printf "%s\n" "$2" >> "$CAPTURE"; fi
+        }
+        start_service
+    ' -- "$INIT_SCRIPT"
+}
+
+assert_sparse_init_public_address "${work_dir}/public-address-default.env" "1" "   "
+if grep -Fq 'NETQMON_PUBLIC_ADDRESS_URL' "${work_dir}/public-address-default.env"; then
+    fail "default public_address_enabled=1 with blank url should not export NETQMON_PUBLIC_ADDRESS_URL: $(cat "${work_dir}/public-address-default.env")"
+fi
+
+assert_sparse_init_public_address "${work_dir}/public-address-disabled.env" "0" "https://api.ipify.org"
+assert_exact_line "${work_dir}/public-address-disabled.env" 'NETQMON_PUBLIC_ADDRESS_URL='
+
+assert_sparse_init_public_address "${work_dir}/public-address-custom.env" "1" "https://a.example/ip, https://b.example/ip"
+assert_exact_line "${work_dir}/public-address-custom.env" 'NETQMON_PUBLIC_ADDRESS_URL=https://a.example/ip, https://b.example/ip'
+
+diff -u "${ROOT_DIR}/packaging/openwrt/files/etc/config/netqmon" "${ROOT_DIR}/packaging/openwrt/netqmon/files/etc/config/netqmon" ||
+    fail "OpenWrt UCI config copies drifted"
+diff -u "${ROOT_DIR}/packaging/openwrt/files/etc/init.d/netqmon" "${ROOT_DIR}/packaging/openwrt/netqmon/files/etc/init.d/netqmon" ||
+    fail "OpenWrt init script copies drifted"
 
 echo "OpenWrt LuCI packaging checks passed."
