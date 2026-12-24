@@ -926,12 +926,13 @@ impl TrafficEngine {
         self.compaction_recommended_with_limit(COMPACTION_PART_TRIGGER_PARTS)
     }
 
-    /// Same as [`Self::compaction_recommended`] with an explicit part threshold.
-    /// A zero threshold disables the count trigger.
-    pub fn compaction_recommended_with_limit(&self, max_parts: usize) -> io::Result<bool> {
-        if max_parts == 0 {
-            return Ok(false);
-        }
+    /// Returns the current manifest part counts for the traffic, session, and
+    /// contribution archives as `(traffic_parts, session_parts, contrib_parts)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if a manifest snapshot cannot be read.
+    pub fn archive_part_counts(&self) -> io::Result<(usize, usize, usize)> {
         let session_parts = self.session_archive.as_ref().map_or(Ok(0), |archive| {
             archive
                 .pin_for_query()
@@ -951,6 +952,16 @@ impl TrafficEngine {
                     .map(<[crate::manifest::PartEntry]>::len)
             })
             .unwrap_or(0);
+        Ok((traffic_parts, session_parts, contrib_parts))
+    }
+
+    /// Same as [`Self::compaction_recommended`] with an explicit part threshold.
+    /// A zero threshold disables the count trigger.
+    pub fn compaction_recommended_with_limit(&self, max_parts: usize) -> io::Result<bool> {
+        if max_parts == 0 {
+            return Ok(false);
+        }
+        let (traffic_parts, session_parts, contrib_parts) = self.archive_part_counts()?;
         Ok(compaction_parts_exceeded(
             traffic_parts,
             session_parts,

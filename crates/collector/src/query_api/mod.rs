@@ -514,7 +514,8 @@ async fn overview_status(State(state): State<CollectorState>) -> Response {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     });
-    let storage_warning = session_storage.as_ref().and_then(|health| {
+    let operational = state.operational_diagnostics_snapshot();
+    let session_warning = session_storage.as_ref().and_then(|health| {
         if !health.detail_loss.known {
             return Some(
                 "session detail completeness is unconfirmed; the durable marker is missing or unreadable"
@@ -541,13 +542,44 @@ async fn overview_status(State(state): State<CollectorState>) -> Response {
             format!("session archive maintenance failed {error}")
         })
     });
+    let compaction_warning = operational.compaction.last_error.as_ref().and_then(|err| {
+        if err.code == "pinned" && !operational.compaction.parts_pressure {
+            return None;
+        }
+        Some(match err.env_var {
+            Some(env_var) => format!(
+                "{} archive compaction failed ({}, adjust {env_var}): {}",
+                err.archive, err.code, err.message
+            ),
+            None => format!("{} archive compaction failed: {}", err.archive, err.message),
+        })
+    }).or_else(|| {
+        (operational.compaction.scan_parts_limit > 0
+            && operational.compaction.traffic_parts > operational.compaction.scan_parts_limit)
+            .then(|| {
+                format!(
+                    "traffic archive has {} Parquet parts (query budget limit: {}); compaction is catching up",
+                    operational.compaction.traffic_parts,
+                    operational.compaction.scan_parts_limit
+                )
+            })
+    });
+    let storage_warning = match (session_warning, compaction_warning) {
+        (Some(session), Some(compaction)) => Some(format!("{session}; {compaction}")),
+        (Some(warning), None) | (None, Some(warning)) => Some(warning),
+        (None, None) => None,
+    };
     api_ok(json!({
         "gateway_status": gateway_status,
         "gateway": gateway,
         "controller_version": env!("CARGO_PKG_VERSION"),
         "topology": topology,
+        "ingest": {
+            "last_rejection": operational.last_ingest_rejection,
+        },
         "storage": {
             "session_archive": session_storage,
+            "compaction": operational.compaction,
             "warning": storage_warning,
         },
     }))

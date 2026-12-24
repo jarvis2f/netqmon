@@ -5,6 +5,10 @@ import { usePathname } from "@/lib/navigation";
 import type { ReactNode } from "react";
 import { subscribeVisibleEventSource } from "@/lib/visible-event-source";
 import type { Release } from "@/lib/releases";
+import type {
+  ArchiveCompactionHealth,
+  IngestRejectionInfo,
+} from "@/lib/operational-diagnostics";
 
 type GatewayStatus = "online" | "offline" | "degraded" | "loading";
 interface GatewayState {
@@ -19,6 +23,8 @@ interface GatewayState {
   releases: Release[] | null;
   releaseCheckStatus: "loading" | "ready" | "error";
   storageWarning: string | null;
+  ingestRejection: IngestRejectionInfo | null;
+  compactionHealth: ArchiveCompactionHealth | null;
 }
 
 const INITIAL_STATE: GatewayState = {
@@ -33,6 +39,8 @@ const INITIAL_STATE: GatewayState = {
   releases: null,
   releaseCheckStatus: "loading",
   storageWarning: null,
+  ingestRejection: null,
+  compactionHealth: null,
 };
 const GatewayStatusContext = createContext(INITIAL_STATE);
 
@@ -124,7 +132,14 @@ function GatewayStatusConnection({ children }: { children: ReactNode }) {
           current.streamStatus === next.streamStatus &&
           current.controllerVersion === next.controllerVersion &&
           current.agentVersion === next.agentVersion &&
-          current.storageWarning === next.storageWarning
+          current.storageWarning === next.storageWarning &&
+          current.ingestRejection?.code === next.ingestRejection?.code &&
+          current.ingestRejection?.occurred_at ===
+            next.ingestRejection?.occurred_at &&
+          current.compactionHealth?.traffic_parts ===
+            next.compactionHealth?.traffic_parts &&
+          current.compactionHealth?.last_error?.occurred_at ===
+            next.compactionHealth?.last_error?.occurred_at
         ) {
           return current;
         }
@@ -155,7 +170,13 @@ function GatewayStatusConnection({ children }: { children: ReactNode }) {
               latitude?: number | null;
               longitude?: number | null;
             } | null;
-            storage?: { warning?: string | null } | null;
+            ingest?: {
+              last_rejection?: IngestRejectionInfo | null;
+            } | null;
+            storage?: {
+              warning?: string | null;
+              compaction?: ArchiveCompactionHealth | null;
+            } | null;
           };
         };
         if (!active || controller.signal.aborted || document.hidden) return;
@@ -173,6 +194,8 @@ function GatewayStatusConnection({ children }: { children: ReactNode }) {
           gatewayLongitude:
             typeof gateway?.longitude === "number" ? gateway.longitude : null,
           storageWarning: data.storage?.warning || null,
+          ingestRejection: data.ingest?.last_rejection ?? null,
+          compactionHealth: data.storage?.compaction ?? null,
         });
         if (!gateway || gateway.last_seen >= lastSeen) {
           lastSeen = gateway?.last_seen ?? 0;
@@ -291,6 +314,8 @@ export function useGatewayStatus() {
     releases: state.releases,
     releaseCheckStatus: state.releaseCheckStatus,
     storageWarning: state.storageWarning,
+    ingestRejection: state.ingestRejection,
+    compactionHealth: state.compactionHealth,
     isLive:
       state.streamStatus === "loading"
         ? ("loading" as const)

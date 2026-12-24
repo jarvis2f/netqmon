@@ -602,6 +602,24 @@
       "coverageNotice": "커버리지가 {completeness} 상태이므로 관측이 불완전할 수 있습니다.",
       "footerNote": "중립적인 10분 인터넷 패턴 관측치이며 경고나 애플리케이션 레이블이 아닙니다. 항목별 바이트는 중복될 수 있으므로 트래픽 총합에 합산되지 않습니다.",
       "openClientAria": "{behavior}에 대한 {client} 동작 상세 열기"
+    },
+    "diagnosticsAlerts": {
+      "viewDiagnostics": "진단 보기",
+      "ingestAuthRejected": "에이전트 업로드 거부됨(HTTP {status}): 토큰이 없거나 잘못되었습니다. 에이전트를 다시 등록하세요.",
+      "ingestClassifierUnavailable": "에이전트 업로드 지연됨(HTTP 503): 분류기 서비스가 응답하지 않습니다. 자동으로 재시도됩니다.",
+      "ingestCapacityTempSpace": "에이전트 업로드 거부됨(HTTP 503): 병합 임시 공간 예산 초과. {envVar} 값을 높이거나 압축을 기다리세요.",
+      "ingestCapacityHotContrib": "에이전트 업로드 거부됨(HTTP 503): 핫 기여 메모리 예산 초과. {envVar} 값을 높이세요.",
+      "ingestCapacityColdDisk": "에이전트 업로드 거부됨(HTTP 503): 콜드 아카이브 디스크 예산 초과. {envVar} 값을 높이거나 보관 기간을 줄이세요.",
+      "ingestCapacityFilesystem": "에이전트 업로드 거부됨(HTTP 503): 파일 시스템 여유 공간이 부족합니다. 디스크 공간을 확보하세요.",
+      "ingestCapacityGeneric": "에이전트 업로드 거부됨(HTTP 503): 컨트롤러 스토리지 용량이 부족합니다.",
+      "ingestPayloadRejected": "에이전트 업로드 거부됨(HTTP {status}): {detail}. 에이전트 버전과 설정을 확인하세요.",
+      "ingestStorageFailed": "에이전트 업로드 실패(HTTP {status}): {detail}. 컨트롤러 로그와 스토리지 상태를 확인하세요.",
+      "compactionCapacityExceeded": "아카이브 압축({archive})이 예산 제한으로 차단되었습니다. {envVar} 값을 조정하세요.",
+      "compactionFailed": "아카이브 압축({archive}) 실패: {detail}.",
+      "compactionPartsOverLimit": "트래픽 아카이브에 {parts}개의 Parquet 파트가 있습니다(조회 한도: {limit}). 압축이 진행 중입니다.",
+      "queryBudgetParquetParts": "쿼리 스캔 한도 초과(Parquet 파트 {limit}개). 압축 지연을 확인하거나 {envVar} 값을 높이세요.",
+      "queryBudgetWithEnv": "쿼리 스캔 한도 초과({resource}, 한도 {limit}). 시간 범위를 줄이거나 {envVar} 값을 높이세요.",
+      "queryBudgetGeneric": "쿼리 스캔 한도 초과({resource}). 시간 범위나 필터를 줄이세요."
     }
   },
   "traffic": {

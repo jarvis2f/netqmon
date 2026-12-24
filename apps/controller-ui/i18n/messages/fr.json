@@ -602,6 +602,24 @@
       "coverageNotice": "Couverture {completeness} ; les observations peuvent être incomplètes.",
       "footerNote": "Observations neutres de schémas Internet sur 10 minutes — ni alertes ni étiquettes applicatives ; les octets peuvent se chevaucher et ne s'ajoutent pas aux totaux de trafic.",
       "openClientAria": "Ouvrir les détails comportementaux de {client} pour {behavior}"
+    },
+    "diagnosticsAlerts": {
+      "viewDiagnostics": "Voir les diagnostics",
+      "ingestAuthRejected": "Envoi agent rejeté (HTTP {status}) : jeton invalide ou manquant. Réenregistrez l'agent.",
+      "ingestClassifierUnavailable": "Envoi agent différé (HTTP 503) : classificateur indisponible. L'agent réessaiera automatiquement.",
+      "ingestCapacityTempSpace": "Envoi agent rejeté (HTTP 503) : espace temporaire de fusion épuisé. Augmentez {envVar}.",
+      "ingestCapacityHotContrib": "Envoi agent rejeté (HTTP 503) : budget mémoire chaud épuisé. Augmentez {envVar}.",
+      "ingestCapacityColdDisk": "Envoi agent rejeté (HTTP 503) : budget disque froid épuisé. Augmentez {envVar} ou réduisez la rétention.",
+      "ingestCapacityFilesystem": "Envoi agent rejeté (HTTP 503) : espace disque libre épuisé. Libérez de l'espace sur le volume.",
+      "ingestCapacityGeneric": "Envoi agent rejeté (HTTP 503) : capacité de stockage du contrôleur épuisée.",
+      "ingestPayloadRejected": "Envoi agent rejeté (HTTP {status}) : {detail}. Vérifiez la version et la configuration de l'agent.",
+      "ingestStorageFailed": "Échec de l'envoi agent (HTTP {status}) : {detail}. Vérifiez les journaux du contrôleur.",
+      "compactionCapacityExceeded": "Compactage d'archive ({archive}) bloqué par le budget. Ajustez {envVar}.",
+      "compactionFailed": "Échec du compactage d'archive ({archive}) : {detail}.",
+      "compactionPartsOverLimit": "L'archive contient {parts} segments Parquet (limite : {limit}) ; compactage en cours.",
+      "queryBudgetParquetParts": "Budget de requête dépassé ({limit} segments Parquet). Compactage en retard ou augmentez {envVar}.",
+      "queryBudgetWithEnv": "Budget de requête dépassé ({resource}, limite {limit}). Réduisez la plage ou augmentez {envVar}.",
+      "queryBudgetGeneric": "Budget de requête dépassé ({resource}). Réduisez la plage ou les filtres."
     }
   },
   "traffic": {

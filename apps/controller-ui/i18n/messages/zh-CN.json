@@ -602,6 +602,24 @@
       "coverageNotice": "当前窗口覆盖状态为“{completeness}”，观测结果可能不完整。",
       "footerNote": "仅展示最近 10 分钟 Internet 流量模式的中性观测，不作为告警或应用识别标签；各条目字节可能重叠，不计入总流量或覆盖率。",
       "openClientAria": "查看 {client} 的 {behavior} 行为详情"
+    },
+    "diagnosticsAlerts": {
+      "viewDiagnostics": "查看诊断详情",
+      "ingestAuthRejected": "Agent 上报被拒（HTTP {status}）：凭证缺失或无效，请重新注册 Agent 或检查 Token。",
+      "ingestClassifierUnavailable": "Agent 上报暂缓（HTTP 503）：分类器服务不可用，请检查分类器状态，Agent 会自动重试。",
+      "ingestCapacityTempSpace": "Agent 上报被拒（HTTP 503）：归档合并临时空间预算不足，请调大 {envVar} 或等待压缩完成。",
+      "ingestCapacityHotContrib": "Agent 上报被拒（HTTP 503）：热贡献内存预算不足，请调大 {envVar}。",
+      "ingestCapacityColdDisk": "Agent 上报被拒（HTTP 503）：冷归档磁盘预算不足，请调大 {envVar} 或缩短保留期。",
+      "ingestCapacityFilesystem": "Agent 上报被拒（HTTP 503）：文件系统可用空间不足，请清理 Controller 数据盘空间。",
+      "ingestCapacityGeneric": "Agent 上报被拒（HTTP 503）：Controller 存储容量已耗尽。",
+      "ingestPayloadRejected": "Agent 上报被拒（HTTP {status}）：{detail}，请检查 Agent 版本或配置。",
+      "ingestStorageFailed": "Agent 上报写入失败（HTTP {status}）：{detail}，请检查 Controller 日志与存储状态。",
+      "compactionCapacityExceeded": "归档压缩（{archive}）因存储预算不足受阻，如积压持续请调大 {envVar} 并重启。",
+      "compactionFailed": "归档压缩（{archive}）失败：{detail}。",
+      "compactionPartsOverLimit": "流量归档已有 {parts} 个 Parquet 分片（查询上限 {limit}），压缩正在追赶。",
+      "queryBudgetParquetParts": "查询扫描超出分片上限（{limit} 个 Parquet 分片），可能是归档压缩积压，或需调大 {envVar}。",
+      "queryBudgetWithEnv": "查询扫描超出预算（{resource}，上限 {limit}），请缩小时间范围或调大 {envVar}。",
+      "queryBudgetGeneric": "查询扫描超出预算（{resource}），请缩小时间范围或增加筛选条件。"
     }
   },
   "traffic": {
