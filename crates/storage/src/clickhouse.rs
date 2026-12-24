@@ -3015,18 +3015,22 @@ impl StorageBackend for ClickHouseStorage {
         address: &str,
         now_ms: u64,
     ) -> StorageResult<bool> {
+        const REFRESH_INTERVAL_MS: u64 = 60 * 60 * 1_000;
         let sql = format!(
-            "SELECT seq, address FROM gateway_public_addresses
+            "SELECT seq, address, updated_at FROM gateway_public_addresses
              WHERE gateway_id = '{}' ORDER BY seq DESC LIMIT 1 FORMAT JSON",
             escape_sql(gateway_id)
         );
         let result = self.client.query_json(&sql)?;
         let latest = result["data"].as_array().and_then(|rows| rows.first());
-        if latest
+        let same_address = latest
             .and_then(|row| row["address"].as_str())
-            .is_some_and(|latest| latest == address)
-        {
-            return Ok(false);
+            .is_some_and(|latest| latest == address);
+        if same_address {
+            let latest_updated_at = latest.map_or(0, |row| json_u64(&row["updated_at"]));
+            if now_ms.saturating_sub(latest_updated_at) < REFRESH_INTERVAL_MS {
+                return Ok(false);
+            }
         }
         let seq = latest
             .map_or(0, |row| json_u64(&row["seq"]))
@@ -3039,7 +3043,7 @@ impl StorageBackend for ClickHouseStorage {
         });
         self.client
             .insert_json_each_row("gateway_public_addresses", &[record])?;
-        Ok(true)
+        Ok(!same_address)
     }
 
     fn gateway_public_address(

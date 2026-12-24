@@ -1420,6 +1420,86 @@ async fn gateway_public_address_is_recorded_once_and_exposed_in_status() {
 }
 
 #[tokio::test]
+async fn stable_gateway_public_address_refreshes_stale_record_on_next_batch() {
+    let state = query_state();
+    let gateway_id = state.lock().storage.gateway().unwrap().unwrap().id;
+    let stale_at = 1_700_000_000_000_u64;
+    state
+        .lock()
+        .storage
+        .record_gateway_public_address(&gateway_id, "1.1.1.1", stale_at)
+        .unwrap();
+
+    // Before the agent reports again, the >24h-old record is treated as stale.
+    let stale_status = parse_json(
+        internal_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/overview/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        stale_status["data"]["gateway"]["public_address"],
+        serde_json::Value::Null
+    );
+
+    // A new batch carrying the same stable WAN address refreshes updated_at in place.
+    let batch = TelemetryBatch {
+        gateway_id: gateway_id.clone(),
+        boot_id: "boot-stable-public-address".to_owned(),
+        sequence: 1,
+        sent_at: 1_700_000_005_000,
+        agent_version: "0.1.0".to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        health: Some(AgentHealth {
+            observed_at_unix_ms: 1_700_000_005_000,
+            public_address: "1.1.1.1".to_owned(),
+            ..AgentHealth::default()
+        }),
+        ..TelemetryBatch::default()
+    };
+    assert_eq!(
+        state.accept_batch(&batch).unwrap(),
+        BatchDisposition::Accepted
+    );
+
+    let rows: i64 = state
+        .lock()
+        .storage
+        .connection()
+        .query_row("SELECT COUNT(*) FROM gateway_public_addresses", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 1, "refreshing a stable address must not append a row");
+
+    let fresh_status = parse_json(
+        internal_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/overview/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(fresh_status["data"]["gateway"]["public_address"], "1.1.1.1");
+    assert!(
+        fresh_status["data"]["gateway"]["public_address_updated_at"]
+            .as_u64()
+            .is_some_and(|ts| ts > stale_at),
+        "updated_at must advance when the stable address is re-observed"
+    );
+}
+
+#[tokio::test]
 async fn topology_health_is_exposed_in_diagnostics_and_insights() {
     let state = query_state();
     let gateway_id = state.lock().storage.gateway().unwrap().unwrap().id;
