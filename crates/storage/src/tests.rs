@@ -118,6 +118,79 @@ fn gateway_public_address_history_records_only_changes() {
 }
 
 #[test]
+fn gateway_public_address_refreshes_updated_at_in_place_after_interval() {
+    const HOUR_MS: u64 = 60 * 60 * 1_000;
+    let mut storage = Storage::Sqlite(setup());
+
+    assert!(
+        storage
+            .record_gateway_public_address("gateway-1", "8.8.8.8", NOW)
+            .unwrap()
+    );
+    // Within the refresh interval, updated_at stays untouched.
+    assert!(
+        !storage
+            .record_gateway_public_address("gateway-1", "8.8.8.8", NOW + 30 * 60 * 1_000)
+            .unwrap()
+    );
+    assert_eq!(
+        storage
+            .gateway_public_address("gateway-1")
+            .unwrap()
+            .map(|record| (record.address, record.updated_at)),
+        Some(("8.8.8.8".to_owned(), NOW))
+    );
+
+    // At/after the refresh interval, updated_at refreshes in place without adding a row.
+    let refreshed_at = NOW + HOUR_MS;
+    assert!(
+        !storage
+            .record_gateway_public_address("gateway-1", "8.8.8.8", refreshed_at)
+            .unwrap()
+    );
+    assert_eq!(
+        storage
+            .gateway_public_address("gateway-1")
+            .unwrap()
+            .map(|record| (record.address, record.updated_at)),
+        Some(("8.8.8.8".to_owned(), refreshed_at))
+    );
+    let rows: Vec<(i64, String, i64)> = storage
+        .connection()
+        .prepare(
+            "SELECT seq, address, updated_at FROM gateway_public_addresses
+             WHERE gateway_id = 'gateway-1' ORDER BY seq",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![(
+            1,
+            "8.8.8.8".to_owned(),
+            i64::try_from(refreshed_at).unwrap()
+        )]
+    );
+
+    // A wall-clock step backwards must not regress updated_at on the unchanged row.
+    assert!(
+        !storage
+            .record_gateway_public_address("gateway-1", "8.8.8.8", NOW + 1_000)
+            .unwrap()
+    );
+    assert_eq!(
+        storage
+            .gateway_public_address("gateway-1")
+            .unwrap()
+            .map(|record| record.updated_at),
+        Some(refreshed_at)
+    );
+}
+
+#[test]
 fn generic_settings_and_retention_round_trip() {
     let mut backend = SqliteStorage::open_control_plane_in_memory().unwrap();
     let mut storage = Storage::Sqlite(SqliteStorage::open_control_plane_in_memory().unwrap());

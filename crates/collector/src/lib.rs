@@ -2200,7 +2200,7 @@ struct CollectorInner {
     pending_probe_requests: Vec<ProbeRequest>,
     policy_flow_contexts: policy::FlowContextCache,
     pending_flow_samples: policy::PendingFlowSamples,
-    public_address: Option<String>,
+    public_address: Option<(String, u64)>,
     accepted_batches: u64,
     dedupe_hits: u64,
     traffic_bytes: u64,
@@ -2311,6 +2311,7 @@ impl CollectorInner {
     /// be a duplicate. The Agent is not a trust boundary, so private, reserved,
     /// malformed and overlong values are dropped here.
     fn record_public_address(&mut self, batch: &TelemetryBatch, received_at: u64) {
+        const REFRESH_INTERVAL_MS: u64 = 60 * 60 * 1_000;
         let Some(address) = batch
             .health
             .as_ref()
@@ -2318,14 +2319,17 @@ impl CollectorInner {
         else {
             return;
         };
-        if self.public_address.as_deref() == Some(address.as_str()) {
+        if let Some((cached, cached_at)) = &self.public_address
+            && cached == &address
+            && received_at.saturating_sub(*cached_at) < REFRESH_INTERVAL_MS
+        {
             return;
         }
         match self
             .storage
             .record_gateway_public_address(&batch.gateway_id, &address, received_at)
         {
-            Ok(_) => self.public_address = Some(address),
+            Ok(_) => self.public_address = Some((address, received_at)),
             Err(error) => {
                 tracing::warn!(%error, "gateway public address could not be recorded");
             }

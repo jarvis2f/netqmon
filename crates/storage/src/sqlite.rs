@@ -934,19 +934,38 @@ impl StorageBackend for SqliteStorage {
     ) -> StorageResult<bool> {
         const MAX_ROWS_PER_GATEWAY: i64 = 256;
         const RETENTION_MS: i64 = 365 * 24 * 60 * 60 * 1_000;
+        const REFRESH_INTERVAL_MS: u64 = 60 * 60 * 1_000;
         let transaction = self.connection.transaction()?;
-        let latest: Option<(i64, String)> = transaction
+        let latest: Option<(i64, String, u64)> = transaction
             .query_row(
-                "SELECT seq, address FROM gateway_public_addresses
+                "SELECT seq, address, updated_at FROM gateway_public_addresses
                  WHERE gateway_id = ?1 ORDER BY seq DESC LIMIT 1",
                 [gateway_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| {
+                    let updated_at: i64 = row.get(2)?;
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        u64::try_from(updated_at).unwrap_or(0),
+                    ))
+                },
             )
             .optional()?;
-        if latest.as_ref().is_some_and(|(_, latest)| latest == address) {
+        if let Some((seq, latest_address, latest_updated_at)) = &latest
+            && latest_address == address
+        {
+            if now_ms.saturating_sub(*latest_updated_at) >= REFRESH_INTERVAL_MS {
+                transaction.execute(
+                    "UPDATE gateway_public_addresses
+                     SET updated_at = ?1
+                     WHERE gateway_id = ?2 AND seq = ?3",
+                    params![to_i64(now_ms), gateway_id, seq],
+                )?;
+                transaction.commit()?;
+            }
             return Ok(false);
         }
-        let seq = latest.map_or(1, |(seq, _)| seq.saturating_add(1));
+        let seq = latest.map_or(1, |(seq, _, _)| seq.saturating_add(1));
         transaction.execute(
             "INSERT INTO gateway_public_addresses(gateway_id, seq, address, updated_at)
              VALUES (?1, ?2, ?3, ?4)",
