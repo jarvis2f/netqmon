@@ -1,7 +1,7 @@
 {
   "config": {
     "cgroup_available": true,
-    "cgroup_path": "/sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service/app.slice/run-p8002-i6149.scope",
+    "cgroup_path": "/sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service/app.slice/run-p3424-i13058.scope",
     "classifier": "mock-classifierd",
     "concurrency": 2,
     "cpu_quota_percent": 200,
@@ -24,18 +24,18 @@
   },
   "dataset": {
     "backlog": null,
-    "base_ts": 1797915054661,
+    "base_ts": 1797979781278,
     "buckets": 900,
     "cgroup_memory_bytes": null,
     "dataset_age_hours": 38.0,
     "dataset_bytes": 17198088,
     "dataset_path": "/home/runner/work/netqmon/netqmon/bench/dataset.csv",
-    "dataset_sha256": "602d9117030d350b0497300a220175412c47503a061804f4116718277d333ca4",
+    "dataset_sha256": "ffa8d7dbe1823d428e7c9fa40e279d72220b6b4e526483364046f11e8edb4f56",
     "deltas": 200000,
     "devices": 200,
-    "generation_seconds": 0.3576895900000068,
-    "generator_cpu_seconds": 0.387708,
-    "generator_peak_rss_bytes": 27783168,
+    "generation_seconds": 0.4267326720000142,
+    "generator_cpu_seconds": 0.46335899999999997,
+    "generator_peak_rss_bytes": 27754496,
     "ingest_latency_ms": null,
     "label": "non-official: macOS arm64, no cgroup limit",
     "packets": 12899872,
@@ -47,167 +47,167 @@
     "span_ms": 72000000,
     "with_domains": true
   },
-  "finished_at_utc": "2026-12-24T14:54:07.583963+00:00",
+  "finished_at_utc": "2026-12-25T08:53:13.933916+00:00",
   "git": {
     "event_name": "push",
     "ref_name": "main",
-    "sha": "5eedaa131a6688c9bd9a9ca6a8e0cf8dcef65f94"
+    "sha": "e7a9c4be66eae35d172b021974c9e05a12908079"
   },
   "idle": {
-    "cpu_core_seconds": 6.153,
-    "cpu_pct_one_core": 5.13,
-    "duration_sec": 120.186,
+    "cpu_core_seconds": 7.944,
+    "cpu_pct_one_core": 6.63,
+    "duration_sec": 120.104,
     "memory": {
-      "first_current_bytes": 900120576,
-      "last_anon_bytes": 482127872,
-      "last_current_bytes": 875073536,
-      "last_file_bytes": 112435200,
-      "max_anon_bytes": 500105216,
-      "max_current_bytes": 963026944,
-      "max_file_bytes": 119033856
+      "first_current_bytes": 926150656,
+      "last_anon_bytes": 436805632,
+      "last_current_bytes": 790110208,
+      "last_file_bytes": 113459200,
+      "max_anon_bytes": 692133888,
+      "max_current_bytes": 1088061440,
+      "max_file_bytes": 122327040
     },
     "queries": {
       "/internal/applications?limit=50": {
         "errors": 0,
-        "max": 12.36,
-        "n": 96,
-        "p50": 5.61,
-        "p95": 10.57,
-        "p99": 11.92
+        "max": 20.89,
+        "n": 94,
+        "p50": 5.63,
+        "p95": 20.34,
+        "p99": 20.55
       },
       "/internal/clients?limit=50": {
         "errors": 0,
-        "max": 25.24,
-        "n": 96,
-        "p50": 21.23,
-        "p95": 23.34,
-        "p99": 24.92
+        "max": 35.74,
+        "n": 94,
+        "p50": 25.13,
+        "p95": 27.17,
+        "p99": 29.11
       },
       "/internal/flows?limit=20": {
         "errors": 0,
-        "max": 26.37,
-        "n": 96,
-        "p50": 19.58,
-        "p95": 21.56,
-        "p99": 23.96
+        "max": 34.06,
+        "n": 94,
+        "p50": 24.72,
+        "p95": 25.79,
+        "p99": 29.31
       },
       "/internal/insights": {
         "errors": 0,
-        "max": 139.6,
-        "n": 95,
-        "p50": 1.21,
-        "p95": 48.5,
-        "p99": 136.03
+        "max": 188.74,
+        "n": 94,
+        "p50": 2.14,
+        "p95": 72.99,
+        "p99": 186.68
       },
       "/internal/overview?summary=true": {
         "errors": 0,
-        "max": 19.9,
-        "n": 95,
-        "p50": 2.51,
-        "p95": 3.44,
-        "p99": 5.32
+        "max": 575.65,
+        "n": 94,
+        "p50": 2.3,
+        "p95": 3.93,
+        "p99": 46.19
       },
       "/internal/traffic": {
         "errors": 0,
-        "max": 52.98,
-        "n": 95,
-        "p50": 4.08,
-        "p95": 5.14,
-        "p99": 9.32
+        "max": 6.32,
+        "n": 93,
+        "p50": 4.54,
+        "p95": 5.22,
+        "p99": 5.74
       }
     },
     "query_summary": {
       "errors": 0,
-      "max": 139.6,
-      "n": 573,
-      "ok": 573,
-      "p50": 4.21,
-      "p95": 21.83,
-      "p99": 33.82,
-      "worst_p95": 48.5,
+      "max": 575.65,
+      "n": 563,
+      "ok": 563,
+      "p50": 4.76,
+      "p95": 25.86,
+      "p99": 77.26,
+      "worst_p95": 72.99,
       "worst_p95_path": "/internal/insights"
     }
   },
   "ingest": {
     "ack_latency_ms": {
-      "p50": 55.448759,
-      "p95": 233.168958,
-      "p99": 288.50843199999997
+      "p50": 82.82318,
+      "p95": 258.813497,
+      "p99": 300.177752
     },
-    "cpu_core_seconds": 56.4,
-    "cpu_pct_one_core": 85.0,
+    "cpu_core_seconds": 68.188,
+    "cpu_pct_one_core": 79.28,
     "deltas_sent": 200000,
-    "elapsed_sec": 66.397,
+    "elapsed_sec": 86.053,
     "errors": 0,
     "expected_sessions": 200000,
     "memory": {
-      "first_current_bytes": 22917120,
-      "last_anon_bytes": 437526528,
-      "last_current_bytes": 904585216,
-      "last_file_bytes": 114860032,
-      "max_anon_bytes": 1352249344,
-      "max_current_bytes": 1605742592,
-      "max_file_bytes": 114860032
+      "first_current_bytes": 22806528,
+      "last_anon_bytes": 568369152,
+      "last_current_bytes": 974843904,
+      "last_file_bytes": 109563904,
+      "max_anon_bytes": 1134256128,
+      "max_current_bytes": 1370320896,
+      "max_file_bytes": 109563904
     },
     "queries": {
       "/internal/applications?limit=50": {
         "errors": 0,
-        "max": 223.76,
-        "n": 259,
-        "p50": 32.19,
-        "p95": 89.12,
-        "p99": 171.21
+        "max": 103.98,
+        "n": 308,
+        "p50": 28.86,
+        "p95": 73.04,
+        "p99": 95.44
       },
       "/internal/clients?limit=50": {
         "errors": 0,
-        "max": 173.3,
-        "n": 258,
-        "p50": 27.25,
-        "p95": 91.05,
-        "p99": 134.82
+        "max": 270.64,
+        "n": 307,
+        "p50": 32.19,
+        "p95": 82.45,
+        "p99": 120.29
       },
       "/internal/flows?limit=20": {
         "errors": 0,
-        "max": 148.84,
-        "n": 258,
-        "p50": 12.26,
-        "p95": 69.22,
-        "p99": 120.07
+        "max": 88.45,
+        "n": 307,
+        "p50": 13.53,
+        "p95": 68.17,
+        "p99": 77.84
       },
       "/internal/insights": {
         "errors": 0,
-        "max": 307.64,
-        "n": 258,
-        "p50": 125.25,
-        "p95": 243.62,
-        "p99": 268.91
+        "max": 285.57,
+        "n": 307,
+        "p50": 141.88,
+        "p95": 242.85,
+        "p99": 276.72
       },
       "/internal/overview?summary=true": {
         "errors": 0,
-        "max": 2460.64,
-        "n": 258,
-        "p50": 12.09,
-        "p95": 51.37,
-        "p99": 91.28
+        "max": 2843.46,
+        "n": 307,
+        "p50": 13.32,
+        "p95": 65.81,
+        "p99": 77.92
       },
       "/internal/traffic": {
         "errors": 0,
-        "max": 102.6,
-        "n": 258,
-        "p50": 11.09,
-        "p95": 44.66,
-        "p99": 62.35
+        "max": 72.45,
+        "n": 307,
+        "p50": 1.4,
+        "p95": 53.05,
+        "p99": 59.96
       }
     },
     "query_summary": {
       "errors": 0,
-      "max": 2460.64,
-      "n": 1549,
-      "ok": 1549,
-      "p50": 21.57,
-      "p95": 173.8,
-      "p99": 240.25,
-      "worst_p95": 243.62,
+      "max": 2843.46,
+      "n": 1843,
+      "ok": 1843,
+      "p50": 22.13,
+      "p95": 188.51,
+      "p99": 238.12,
+      "worst_p95": 242.85,
       "worst_p95_path": "/internal/insights"
     },
     "rejected_rows": 0,
@@ -215,52 +215,52 @@
     "status_counts": {
       "204": 1564
     },
-    "throughput_sessions_per_sec": 3012.17,
-    "wall_sec": 66.502
+    "throughput_sessions_per_sec": 2324.162,
+    "wall_sec": 86.187
   },
   "maintenance": {
     "dns_deleted_total": 200000,
     "error_count": 0,
     "maintenance_completed_count": 5,
-    "maintenance_max_ms": 2452,
+    "maintenance_max_ms": 3049,
     "panic_count": 0,
     "slow_telemetry_batch_count": 2,
-    "slow_telemetry_max_ms": 2687,
-    "warn_count": 4
+    "slow_telemetry_max_ms": 3068,
+    "warn_count": 5
   },
   "memory": {
     "high_events": 0,
     "max_events": 0,
     "oom_kill_events": 0,
-    "peak_bytes": 1607839744,
-    "peak_sampled_current_bytes": 1605742592
+    "peak_bytes": 1372413952,
+    "peak_sampled_current_bytes": 1370320896
   },
   "run": {
-    "id": "51607870088",
-    "number": "69",
+    "id": "51757799191",
+    "number": "71",
     "repository": "jarvis2f/netqmon",
-    "url": "https://github.com/jarvis2f/netqmon/actions/runs/51607870088"
+    "url": "https://github.com/jarvis2f/netqmon/actions/runs/51757799191"
   },
   "runner": {
     "arch": "X64",
     "cpu_count": 4,
     "machine": "x86_64",
-    "name": "GitHub Actions 1000007478",
+    "name": "GitHub Actions 1000007538",
     "os": "Linux",
     "platform": "Linux-7.0.0-1024-azure-x86_64-with-glibc2.43"
   },
   "schema_version": 1,
-  "started_at_utc": "2026-12-24T14:50:54.661894+00:00",
+  "started_at_utc": "2026-12-25T08:49:41.278386+00:00",
   "storage": {
     "archive_files": {
-      "contrib": 13,
+      "contrib": 17,
       "sessions": 45,
       "traffic": 22
     },
     "db_bytes": 74870784,
     "db_wal_bytes": 0,
-    "total_bytes": 115950564,
-    "traffic_archive_bytes": 41079780
+    "total_bytes": 116954789,
+    "traffic_archive_bytes": 42084005
   },
   "tool": "scripts/benchmark/controller_perf.py",
   "validation_errors": []
