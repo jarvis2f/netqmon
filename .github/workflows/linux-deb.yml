@@ -148,6 +148,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
+          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
           files: |
             dist-release/netqmon-agent_*.deb
             dist-release/linux-deb-SHA256SUMS

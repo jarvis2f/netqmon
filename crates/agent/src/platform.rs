@@ -255,10 +255,7 @@ pub(crate) fn detect_offload_only(config: &PlatformConfig) -> OffloadDetection {
 
 fn detect_offload_inner(config: &PlatformConfig, include_nat: bool) -> OffloadDetection {
     let platform = detect();
-    if !include_nat
-        && config.flow_offloading.is_some()
-        && (config.flow_offloading_hw.is_some() || config.flow_offloading == Some(false))
-    {
+    if !include_nat && config.flow_offloading.is_some() && config.flow_offloading_hw.is_some() {
         return resolve_offload_detection(
             platform.kind,
             config,
