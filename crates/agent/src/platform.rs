@@ -247,15 +247,9 @@ pub(crate) struct OffloadDetection {
 
 pub(crate) fn detect_offload(config: &PlatformConfig) -> OffloadDetection {
     let platform = detect();
-    let openwrt_firewall = if platform.kind == PlatformKind::OpenWrt {
-        fs::read_to_string(OPENWRT_FIREWALL_PATH).ok()
-    } else {
-        None
-    };
+    let openwrt_firewall = fs::read_to_string(OPENWRT_FIREWALL_PATH).ok();
     let nft_ruleset = read_nft_ruleset();
-    let iptables_nat = if matches!(config.nat, NatOverride::Auto)
-        && (platform.kind != PlatformKind::OpenWrt || openwrt_firewall.is_none())
-    {
+    let iptables_nat = if matches!(config.nat, NatOverride::Auto) && openwrt_firewall.is_none() {
         read_iptables_nat()
     } else {
         None
@@ -303,9 +297,7 @@ pub(crate) fn resolve_offload_detection(
     nft_ruleset: Result<&str, &str>,
     iptables_nat: Option<&str>,
 ) -> OffloadDetection {
-    let mut base = if platform == PlatformKind::OpenWrt
-        && let Some(firewall) = openwrt_firewall
-    {
+    let mut base = if let Some(firewall) = openwrt_firewall {
         let (mut sw, mut hw) = parse_openwrt_offloading(firewall);
         let nat = if openwrt_contains_enabled_option(firewall, "masq") {
             NatStatus::Masquerade
