@@ -77,10 +77,11 @@ jobs:
             --version "${{ steps.version.outputs.version }}" \
             --out-dir dist-deb \
             ${base_url:+--base-url "$base_url"}
-          deb_file="dist-deb/netqmon-agent_${{ steps.version.outputs.version }}_${{ matrix.arch }}.deb"
+          deb_file="$(ls dist-deb/netqmon-agent_*_${{ matrix.arch }}.deb | head -n1)"
+          test -f "$deb_file"
           dpkg-deb --info "$deb_file"
           dpkg-deb --contents "$deb_file"
-          (cd dist-deb && sha256sum -c SHA256SUMS)
+          (cd dist-deb && sha256sum -c linux-deb-SHA256SUMS)
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v4
@@ -108,13 +109,17 @@ jobs:
           path: dist-release
           merge-multiple: true
 
-      - name: Generate combined SHA256SUMS and linux-agent-manifest.json
+      - name: Generate combined linux-deb-SHA256SUMS and linux-agent-manifest.json
+        env:
+          RELEASE_TAG: ${{ env.RELEASE_TAG }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           python3 - <<'PY'
+          import importlib.util
+          import os
           import sys
           from pathlib import Path
           sys.path.insert(0, "scripts/release")
-          import importlib.util
           spec = importlib.util.spec_from_file_location("build_deb", "scripts/release/build-deb.py")
           mod = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(mod)
@@ -123,11 +128,12 @@ jobs:
           debs = sorted(out_dir.glob("netqmon-agent_*.deb"))
           assert debs, "no .deb files found"
           version = debs[0].stem.split("_")[1]
-          tag = "${{ env.RELEASE_TAG }}"
-          base_url = f"https://github.com/${{ github.repository }}/releases/download/{tag}" if tag else None
+          tag = os.environ.get("RELEASE_TAG", "")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          base_url = f"https://github.com/{repo}/releases/download/{tag}" if tag else None
           mod.write_checksums_and_manifest(debs, version, out_dir, base_url)
           PY
-          (cd dist-release && sha256sum -c SHA256SUMS)
+          (cd dist-release && sha256sum -c linux-deb-SHA256SUMS)
           ls -lh dist-release/
 
       - name: Upload combined release bundle artifact
@@ -139,11 +145,12 @@ jobs:
 
       - name: Upload .deb assets to GitHub Release
         if: env.RELEASE_TAG != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          files: |
+            dist-release/netqmon-agent_*.deb
+            dist-release/linux-deb-SHA256SUMS
+            dist-release/linux-agent-manifest.json
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload "${RELEASE_TAG}" \
-            dist-release/netqmon-agent_*.deb \
-            dist-release/SHA256SUMS \
-            dist-release/linux-agent-manifest.json \
-            --clobber
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

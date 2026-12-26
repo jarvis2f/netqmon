@@ -88,7 +88,11 @@ def make_tar_gz(entries: list[tuple[str, bytes, int]], include_dirs: bool = Fals
 
 
 def normalize_deb_version(version: str) -> str:
-    return version.lstrip("v")
+    cleaned = version.strip().lstrip("v")
+    if "-" in cleaned:
+        base, prerelease = cleaned.split("-", 1)
+        cleaned = f"{base}~{prerelease.replace('-', '.')}"
+    return cleaned
 
 
 def build_deb(binary_path: Path, arch: str, version: str, out_dir: Path) -> Path:
@@ -179,7 +183,9 @@ def write_checksums_and_manifest(
             entry["url"] = f"{base_url.rstrip('/')}/{path.name}"
         packages.append(entry)
 
-    (out_dir / "SHA256SUMS").write_text("\n".join(checksums_lines) + "\n", encoding="utf-8")
+    (out_dir / "linux-deb-SHA256SUMS").write_text(
+        "\n".join(checksums_lines) + "\n", encoding="utf-8"
+    )
     manifest = {
         "schema_version": 1,
         "version": normalize_deb_version(version),

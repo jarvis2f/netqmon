@@ -19,13 +19,13 @@ case "${1:-}" in
         fi
 
         install -d -m 0750 -o netqmon -g netqmon /var/lib/netqmon
-        install -d -m 0770 -o root -g netqmon /etc/netqmon
+        install -d -m 0750 -o root -g netqmon /etc/netqmon
         if [ -f /etc/netqmon/agent.toml ]; then
             chown root:netqmon /etc/netqmon/agent.toml
             chmod 0640 /etc/netqmon/agent.toml
         fi
         if [ -f /etc/netqmon/agent.env ]; then
-            chown netqmon:netqmon /etc/netqmon/agent.env
+            chown root:root /etc/netqmon/agent.env
             chmod 0600 /etc/netqmon/agent.env
         fi
 

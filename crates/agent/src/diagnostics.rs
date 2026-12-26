@@ -19,6 +19,7 @@ use crate::conntrack::ConntrackStats;
 use crate::transport::TransportStats;
 
 pub const DEFAULT_SOCKET_PATH: &str = "/var/run/netqmon-agent.sock";
+pub const SYSTEMD_SOCKET_PATH: &str = "/run/netqmon/agent.sock";
 
 fn rate_ppm(numerator: u64, denominator: u64) -> u64 {
     if denominator == 0 {
@@ -34,6 +35,10 @@ pub fn default_socket_path() -> PathBuf {
         if !path.is_empty() {
             return PathBuf::from(path);
         }
+    }
+    let systemd_socket = Path::new(SYSTEMD_SOCKET_PATH);
+    if systemd_socket.exists() {
+        return systemd_socket.to_path_buf();
     }
     PathBuf::from(DEFAULT_SOCKET_PATH)
 }
@@ -815,6 +820,7 @@ pub fn persist_uci(enabled: bool) -> Result<(), String> {
 }
 
 pub fn persist_toml(path: &Path, enabled: bool) -> Result<(), String> {
+    let existing_meta = std::fs::metadata(path).ok();
     let existing = match std::fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -823,17 +829,107 @@ pub fn persist_toml(path: &Path, enabled: bool) -> Result<(), String> {
         }
     };
     let updated = upsert_toml_diagnostics_enabled(&existing, enabled);
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
+    if let Err(error) = toml::from_str::<toml::Value>(&updated) {
+        return Err(format!(
+            "refusing to write invalid TOML to {}: {error}",
+            path.display()
+        ));
     }
-    let tmp_path = path.with_extension("toml.tmp");
-    std::fs::write(&tmp_path, updated)
-        .map_err(|error| format!("failed to write {}: {error}", tmp_path.display()))?;
-    std::fs::rename(&tmp_path, path)
-        .map_err(|error| format!("failed to commit {}: {error}", path.display()))
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
+            parent
+        }
+        _ => Path::new("."),
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
+        format!(
+            "failed to create temp file in {}: {error}",
+            parent.display()
+        )
+    })?;
+    tmp.write_all(updated.as_bytes())
+        .and_then(|()| tmp.as_file().sync_all())
+        .map_err(|error| {
+            format!(
+                "failed to write temp config for {}: {error}",
+                path.display()
+            )
+        })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        if let Some(meta) = existing_meta.as_ref() {
+            let _ = std::fs::set_permissions(tmp.path(), meta.permissions());
+            let _ = std::os::unix::fs::chown(tmp.path(), Some(meta.uid()), Some(meta.gid()));
+        } else {
+            let _ = std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o640));
+        }
+    }
+
+    tmp.persist(path)
+        .map(|_| ())
+        .map_err(|error| format!("failed to commit {}: {}", path.display(), error.error))
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &line[..idx],
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
+fn update_bracket_depth(code: &str, depth: &mut usize) {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in code.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '[' => *depth = depth.saturating_add(1),
+                ']' => *depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
 }
 
 fn upsert_toml_diagnostics_enabled(contents: &str, enabled: bool) -> String {
@@ -842,23 +938,41 @@ fn upsert_toml_diagnostics_enabled(contents: &str, enabled: bool) -> String {
     let mut in_top_level = true;
     let mut replaced = false;
     let mut insert_at = None;
+    let mut bracket_depth: usize = 0;
+    let mut pending_value = false;
 
     for line in contents.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && !trimmed.starts_with("[[") || trimmed.starts_with("[[") {
+        let code = strip_toml_comment(line).trim();
+        let is_table_header =
+            bracket_depth == 0 && !pending_value && code.starts_with('[') && code.ends_with(']');
+        if is_table_header {
             if in_top_level && insert_at.is_none() {
                 insert_at = Some(lines.len());
             }
             in_top_level = false;
         }
-        if in_top_level
-            && let Some((key, _)) = trimmed.split_once('=')
-            && key.trim() == "diagnostics_enabled"
-        {
-            lines.push(replacement.clone());
-            replaced = true;
-            continue;
+
+        if in_top_level && bracket_depth == 0 && !pending_value {
+            if let Some((key, value)) = code.split_once('=') {
+                if key.trim() == "diagnostics_enabled" {
+                    lines.push(replacement.clone());
+                    replaced = true;
+                    continue;
+                }
+                let rhs = value.trim();
+                if rhs.is_empty() {
+                    pending_value = true;
+                } else {
+                    update_bracket_depth(rhs, &mut bracket_depth);
+                }
+            }
+        } else if in_top_level {
+            if !code.is_empty() {
+                pending_value = false;
+                update_bracket_depth(code, &mut bracket_depth);
+            }
         }
+
         lines.push(line.to_owned());
     }
 
@@ -1239,5 +1353,36 @@ mod tests {
         let updated = std::fs::read_to_string(&path).unwrap();
         assert!(updated.contains("diagnostics_enabled = false"));
         assert!(!updated.contains("diagnostics_enabled = true"));
+    }
+
+    #[test]
+    fn persist_toml_preserves_multiline_arrays_and_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        std::fs::write(
+            &path,
+            "interfaces = [\n  \"br0\",\n  \"eth1\",\n]\n\n[platform]\nflow_offloading = false\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+
+        persist_toml(&path, true).unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let parsed: toml::Value = toml::from_str(&contents).expect("valid TOML after persist");
+        assert_eq!(parsed["diagnostics_enabled"].as_bool(), Some(true));
+        assert_eq!(parsed["interfaces"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["platform"]["flow_offloading"].as_bool(), Some(false));
+        assert!(!path.with_extension("toml.tmp").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o640);
+        }
     }
 }

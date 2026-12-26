@@ -176,7 +176,10 @@ table ip nat {
 NFT
   nft list ruleset >"${tmp_dir}/nft_before.txt"
 fi
+tc qdisc add dev lan0 clsact
+tc filter add dev lan0 ingress pref 100 protocol ip u32 match u32 0 0 action ok
 tc qdisc show dev lan0 >"${tmp_dir}/tc_qdisc_before.txt"
+tc filter show dev lan0 ingress >"${tmp_dir}/tc_filter_before.txt"
 
 "${agent}" doctor --interface lan0 >"${tmp_dir}/t1_doctor.log" 2>&1
 grep -Eq "^HFO[[:space:]]+OK" "${tmp_dir}/t1_doctor.log"
@@ -190,7 +193,7 @@ agent_pid=$!
 wait_for_attach "${tmp_dir}/t1_agent.log"
 
 ip netns exec nqm-c1 ping -c 4 -W 1 203.0.113.10 >/dev/null
-wait_for_flow_pattern "${tmp_dir}/t1_agent.log" "192\.0\.2\.10"
+wait_for_flow_pattern "${tmp_dir}/t1_agent.log" "flow delta .*client=192\.0\.2\.10:.*remote=203\.0\.113\.10:.*direction=(upload|download) packets=[1-9][0-9]* bytes=[1-9][0-9]*"
 if grep -Eq "client=198\.51\.100\.2" "${tmp_dir}/t1_agent.log"; then
   echo "WAN IP 198.51.100.2 was wrongly attributed as client" >&2
   exit 1
@@ -201,7 +204,11 @@ if command -v nft >/dev/null 2>&1; then
   nft list ruleset >"${tmp_dir}/nft_after.txt"
   diff -u "${tmp_dir}/nft_before.txt" "${tmp_dir}/nft_after.txt"
 fi
-record_result "T1-IPV4-NAT-COEXIST" "PASS" "LAN client 192.0.2.10 attributed through SNAT; nft ruleset preserved"
+tc qdisc show dev lan0 >"${tmp_dir}/tc_qdisc_after.txt"
+tc filter show dev lan0 ingress >"${tmp_dir}/tc_filter_after.txt"
+diff -u "${tmp_dir}/tc_qdisc_before.txt" "${tmp_dir}/tc_qdisc_after.txt"
+diff -u "${tmp_dir}/tc_filter_before.txt" "${tmp_dir}/tc_filter_after.txt"
+record_result "T1-IPV4-NAT-COEXIST" "PASS" "LAN client 192.0.2.10 attributed through SNAT; nft/tc rules and foreign filter preserved"
 reset_links
 
 echo "=== T2: IPv6 Forwarding (ULA/GUA + link-local exclusion) ==="
@@ -237,8 +244,13 @@ agent_pid=$!
 wait_for_attach "${tmp_dir}/t2_agent.log"
 
 ip netns exec nqm-c1 ping -6 -c 4 -W 1 2001:db8:99::10 >/dev/null
-wait_for_flow_pattern "${tmp_dir}/t2_agent.log" "fd10:1::10"
-record_result "T2-IPV6-FORWARD" "PASS" "IPv6 client fd10:1::10 attributed on forwarded path"
+wait_for_flow_pattern "${tmp_dir}/t2_agent.log" "flow delta .*client=fd10:1::10:.*remote=2001:db8:99::10:.*direction=(upload|download) packets=[1-9][0-9]* bytes=[1-9][0-9]*"
+if grep -Eq "flow delta .*client=(fe80:|ff02:)" "${tmp_dir}/t2_agent.log"; then
+  echo "IPv6 link-local or multicast address was wrongly attributed as client" >&2
+  exit 1
+fi
+cleanup_agent
+record_result "T2-IPV6-FORWARD" "PASS" "IPv6 client fd10:1::10 attributed with direction/bytes; link-local/multicast excluded"
 reset_links
 
 echo "=== T3: Linux Bridge Gateway (br0 with multiple clients) ==="
@@ -289,16 +301,28 @@ wait_for_attach "${tmp_dir}/t3_agent.log"
 ip netns exec nqm-c1 ping -c 2 -W 1 192.0.2.12 >/dev/null
 ip netns exec nqm-c1 ping -c 2 -W 1 203.0.113.20 >/dev/null
 ip netns exec nqm-c2 ping -c 2 -W 1 203.0.113.20 >/dev/null
-wait_for_flow_pattern "${tmp_dir}/t3_agent.log" "192\.0\.2\.11"
-wait_for_flow_pattern "${tmp_dir}/t3_agent.log" "192\.0\.2\.12"
-record_result "T3-LINUX-BRIDGE" "PASS" "multi-client bridge attribution verified on br0"
+wait_for_flow_pattern "${tmp_dir}/t3_agent.log" "flow delta .*client=192\.0\.2\.11:.*remote=203\.0\.113\.20:.*direction=(upload|download) packets=[1-9][0-9]* bytes=[1-9][0-9]*"
+wait_for_flow_pattern "${tmp_dir}/t3_agent.log" "flow delta .*client=192\.0\.2\.12:.*remote=203\.0\.113\.20:.*direction=(upload|download) packets=[1-9][0-9]* bytes=[1-9][0-9]*"
+cleanup_agent
+record_result "T3-LINUX-BRIDGE" "PASS" "multi-client bridge attribution with direction/bytes verified on br0"
 reset_links
 
 echo "=== T4: 802.1Q VLAN Subinterfaces ==="
 ip netns add nqm-c1
-ip netns add nqm-up
-ip link add trunk0 type veth peer name c1-trunk
+ip netns add nqm-c2
+ip link add br0 type bridge
+ip link add trunk0 type veth peer name br0-p1
+ip link add br0-p2 type veth peer name c1-trunk
+ip link add wan0 type veth peer name c2-trunk
+ip link set br0-p1 master br0
+ip link set br0-p2 master br0
+ip link set wan0 master br0
 ip link set c1-trunk netns nqm-c1
+ip link set c2-trunk netns nqm-c2
+ip link set br0-p1 up
+ip link set br0-p2 up
+ip link set wan0 up
+ip link set br0 up
 ip link set trunk0 up
 ip link add link trunk0 name trunk0.10 type vlan id 10
 ip link add link trunk0 name trunk0.20 type vlan id 20
@@ -314,9 +338,27 @@ ip netns exec nqm-c1 ip addr add 192.0.2.10/24 dev c1-trunk.10
 ip netns exec nqm-c1 ip link set c1-trunk.10 up
 ip netns exec nqm-c1 ip route add default via 192.0.2.1
 
+ip netns exec nqm-c2 ip link set lo up
+ip netns exec nqm-c2 ip link set c2-trunk up
+ip netns exec nqm-c2 ip link add link c2-trunk name c2-trunk.20 type vlan id 20
+ip netns exec nqm-c2 ip addr add 198.51.100.20/24 dev c2-trunk.20
+ip netns exec nqm-c2 ip link set c2-trunk.20 up
+ip netns exec nqm-c2 ip route add default via 198.51.100.1
+
 "${agent}" doctor --interface trunk0.10 --interface trunk0.20 >"${tmp_dir}/t4_doctor.log" 2>&1
 grep -Eq "Interfaces[[:space:]]+OK[[:space:]]+trunk0\.10" "${tmp_dir}/t4_doctor.log"
-record_result "T4-VLAN-8021Q" "PASS" "802.1Q VLAN subinterfaces attached and probed cleanly"
+
+NETQMON_LOG_LEVEL=debug \
+NETQMON_POLL_INTERVAL_MS=100 \
+NETQMON_TOKEN=test-token \
+  "${agent}" --interface trunk0.10 --interface trunk0.20 >"${tmp_dir}/t4_agent.log" 2>&1 &
+agent_pid=$!
+wait_for_attach "${tmp_dir}/t4_agent.log"
+
+ip netns exec nqm-c1 ping -c 3 -W 1 198.51.100.20 >/dev/null
+wait_for_flow_pattern "${tmp_dir}/t4_agent.log" "flow delta .*client=192\.0\.2\.10:.*remote=198\.51\.100\.20:.*direction=(internal|upload|download) packets=[1-9][0-9]* bytes=[1-9][0-9]*"
+cleanup_agent
+record_result "T4-VLAN-8021Q" "PASS" "802.1Q VLAN subinterfaces attached and forwarded VLAN traffic attributed"
 reset_links
 
 echo "=== T5: Multi-NIC Multi-LAN Deduplication (lan0 + lan1) ==="
@@ -349,9 +391,27 @@ NETQMON_TOKEN=test-token \
 agent_pid=$!
 wait_for_attach "${tmp_dir}/t5_agent.log"
 
-ip netns exec nqm-c1 ping -c 3 -W 1 198.51.100.20 >/dev/null
-wait_for_flow_pattern "${tmp_dir}/t5_agent.log" "192\.0\.2\.10"
-record_result "T5-MULTI-NIC-LAN" "PASS" "multi-LAN interfaces lan0 + lan1 observed cleanly"
+ip netns exec nqm-c1 ping -c 4 -i 0.2 -W 1 198.51.100.20 >/dev/null
+wait_for_flow_pattern "${tmp_dir}/t5_agent.log" "flow delta .*client=192\.0\.2\.10:.*remote=198\.51\.100\.20:.*direction=internal packets=[1-9][0-9]* bytes=[1-9][0-9]*"
+sleep 0.3
+cleanup_agent
+t5_pkts="$(awk '
+  /flow delta / && /client=192\.0\.2\.10:/ && /remote=198\.51\.100\.20:/ {
+    for (i = 1; i <= NF; i++) {
+      if ($i ~ /^packets=/) {
+        sub(/^packets=/, "", $i)
+        sum += $i
+      }
+    }
+  }
+  END { print sum + 0 }
+' "${tmp_dir}/t5_agent.log")"
+if [[ ${t5_pkts} -lt 4 || ${t5_pkts} -gt 8 ]]; then
+  echo "NQM-001 deduplication check failed in T5: expected 4..8 packets for 4 pings, got ${t5_pkts}" >&2
+  grep "flow delta " "${tmp_dir}/t5_agent.log" >&2 || true
+  exit 1
+fi
+record_result "T5-MULTI-NIC-LAN" "PASS" "multi-LAN lan0 + lan1 deduplicated cleanly (packets=${t5_pkts}, no double counting)"
 reset_links
 
 echo "=== T6: Dual-WAN Policy Routing (main + table 100 via Netlink RTM_GETROUTE) ==="
@@ -371,7 +431,22 @@ ip rule add priority 100 from 192.0.2.0/25 table 100
 "${agent}" doctor --interface lan0 >"${tmp_dir}/t6_doctor.log" 2>&1
 grep -Fq "Topology Mode: Router" "${tmp_dir}/t6_doctor.log"
 grep -Fq "Local Networks: 192.0.2.0/24" "${tmp_dir}/t6_doctor.log"
-record_result "T6-MULTI-WAN-POLICY-ROUTE" "PASS" "dual-WAN policy routing table 100 discovered via Netlink"
+"${agent}" doctor --json --interface lan0 >"${tmp_dir}/t6_doctor.json" 2>&1
+python3 - "${tmp_dir}/t6_doctor.json" <<'PY'
+import json
+import sys
+
+report = json.load(open(sys.argv[1], encoding="utf-8"))
+segments = report["topology"]["segments"]
+wan_subnets = {
+    (seg["subnet"], seg.get("interface"))
+    for seg in segments
+    if seg["role"] == "wan"
+}
+assert ("198.51.100.0/24", "wan0") in wan_subnets, f"wan0 missing from WAN segments: {segments}"
+assert ("203.0.113.0/24", "wan1") in wan_subnets, f"wan1 (table 100) missing from WAN segments: {segments}"
+PY
+record_result "T6-MULTI-WAN-POLICY-ROUTE" "PASS" "dual-WAN policy routing table 100 discovered via Netlink (wan0 + wan1 classified as WAN)"
 reset_links
 
 echo "=== T7: One-Arm Router & Explicit TOML Override ==="
@@ -400,6 +475,19 @@ grep -Fq "Topology Mode: One-arm Router" "${tmp_dir}/t7_doctor.log"
 grep -Fq "Ignored Networks: 10.254.0.0/24" "${tmp_dir}/t7_doctor.log"
 record_result "T7-ONE-ARM-TOML-OVERRIDE" "PASS" "one-arm mode and explicit TOML ignore override verified"
 reset_links
+
+echo "=== Negative Path 3: L3/TUN interface boundary (ARPHRD_NONE) ==="
+if [[ -c /dev/net/tun ]]; then
+  ip tuntap add dev tun0 mode tun
+  ip addr add 10.200.0.1/24 dev tun0
+  ip link set tun0 up
+  "${agent}" doctor --interface tun0 >"${tmp_dir}/neg_tun.log" 2>&1 || true
+  grep -Fq "L3/TUN mode (IP-only attribution, no source MAC)" "${tmp_dir}/neg_tun.log"
+  record_result "NEG-L3-TUN-BOUNDARY" "PASS" "L3/TUN interface detected with explicit IP-only attribution notice"
+  reset_links
+else
+  record_result "NEG-L3-TUN-BOUNDARY" "SKIPPED" "/dev/net/tun unavailable in environment"
+fi
 
 echo "=== All Linux gateway topology scenarios completed ==="
 cat "${summary_file}"

@@ -182,13 +182,13 @@ if [ -n "$LOCAL_DEB" ]; then
     DEB_FILE="$LOCAL_DEB"
 else
     BASE_URL="$(release_base_url)"
-    SUMS_FILE="${TMP_DIR}/SHA256SUMS"
-    echo "Fetching checksum manifest from ${BASE_URL}/SHA256SUMS..."
-    download_file "${BASE_URL}/SHA256SUMS" "$SUMS_FILE"
+    SUMS_FILE="${TMP_DIR}/linux-deb-SHA256SUMS"
+    echo "Fetching checksum manifest from ${BASE_URL}/linux-deb-SHA256SUMS..."
+    download_file "${BASE_URL}/linux-deb-SHA256SUMS" "$SUMS_FILE"
     DEB_NAME="$(awk -v arch="_${DEB_ARCH}.deb" '$2 ~ /^netqmon-agent_/ && substr($2, length($2)-length(arch)+1) == arch { print $2; exit }' "$SUMS_FILE")"
     EXPECTED_SHA="$(awk -v name="$DEB_NAME" '$2 == name { print $1; exit }' "$SUMS_FILE")"
     if [ -z "$DEB_NAME" ] || [ -z "$EXPECTED_SHA" ]; then
-        echo "Error: could not find netqmon-agent .deb entry for ${DEB_ARCH} in SHA256SUMS." >&2
+        echo "Error: could not find netqmon-agent .deb entry for ${DEB_ARCH} in linux-deb-SHA256SUMS." >&2
         exit 1
     fi
     DEB_FILE="${TMP_DIR}/${DEB_NAME}"
@@ -202,42 +202,177 @@ else
     echo "SHA-256 verified: ${ACTUAL_SHA}"
 fi
 
+upsert_agent_toml() {
+    toml_path="$1"
+    interfaces_csv="$2"
+    controller_url="$3"
+    tmp_toml="${toml_path}.tmp.$$"
+
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$toml_path" "$tmp_toml" "$interfaces_csv" "$controller_url" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+src_path = Path(sys.argv[1])
+tmp_path = Path(sys.argv[2])
+interfaces_csv = sys.argv[3]
+controller_url = sys.argv[4]
+
+existing = src_path.read_text(encoding="utf-8") if src_path.exists() else ""
+
+updates = {}
+if interfaces_csv:
+    items = [item.strip() for item in interfaces_csv.split(",") if item.strip()]
+    updates["interfaces"] = f"interfaces = {json.dumps(items)}"
+if controller_url:
+    updates["controller_url"] = f"controller_url = {json.dumps(controller_url)}"
+
+lines = existing.splitlines()
+out = []
+seen = set()
+in_top_level = True
+insert_at = None
+
+for line in lines:
+    stripped = line.strip()
+    if stripped.startswith("[") and stripped.endswith("]"):
+        if in_top_level and insert_at is None:
+            insert_at = len(out)
+        in_top_level = False
+    if in_top_level and "=" in stripped and not stripped.startswith("#"):
+        key = stripped.split("=", 1)[0].strip()
+        if key in updates:
+            out.append(updates[key])
+            seen.add(key)
+            continue
+    out.append(line)
+
+missing = [updates[k] for k in ("interfaces", "controller_url") if k in updates and k not in seen]
+if missing:
+    if insert_at is not None:
+        out[insert_at:insert_at] = missing
+    else:
+        out.extend(missing)
+
+tmp_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+PY
+    else
+        awk -v if_csv="$interfaces_csv" -v url="$controller_url" '
+            function toml_escape(s) {
+                gsub(/\\/, "\\\\", s)
+                gsub(/"/, "\\\"", s)
+                return "\"" s "\""
+            }
+            function format_ifaces(csv,    n, i, arr, out, item) {
+                n = split(csv, arr, ",")
+                out = "["
+                for (i = 1; i <= n; i++) {
+                    item = arr[i]
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", item)
+                    if (item == "") continue
+                    if (out != "[") out = out ", "
+                    out = out toml_escape(item)
+                }
+                return out "]"
+            }
+            BEGIN {
+                in_top = 1
+                inserted = 0
+                seen_if = 0
+                seen_url = 0
+                if (if_csv != "") if_line = "interfaces = " format_ifaces(if_csv)
+                if (url != "") url_line = "controller_url = " toml_escape(url)
+            }
+            {
+                trimmed = $0
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", trimmed)
+                if (in_top && trimmed ~ /^\[.*\]$/) {
+                    if (if_csv != "" && !seen_if) { print if_line; seen_if = 1 }
+                    if (url != "" && !seen_url) { print url_line; seen_url = 1 }
+                    in_top = 0
+                    inserted = 1
+                }
+                if (in_top && if_csv != "" && trimmed ~ /^interfaces[[:space:]]*=/) {
+                    print if_line
+                    seen_if = 1
+                    next
+                }
+                if (in_top && url != "" && trimmed ~ /^controller_url[[:space:]]*=/) {
+                    print url_line
+                    seen_url = 1
+                    next
+                }
+                print $0
+            }
+            END {
+                if (!inserted) {
+                    if (if_csv != "" && !seen_if) print if_line
+                    if (url != "" && !seen_url) print url_line
+                }
+            }
+        ' "$toml_path" > "$tmp_toml" 2>/dev/null || {
+            : > "$tmp_toml"
+            [ -n "$interfaces_csv" ] && awk -v csv="$interfaces_csv" 'BEGIN {
+                n = split(csv, arr, ","); printf "interfaces = ["
+                first = 1
+                for (i = 1; i <= n; i++) {
+                    item = arr[i]; gsub(/^[[:space:]]+|[[:space:]]+$/, "", item)
+                    if (item == "") continue
+                    gsub(/\\/, "\\\\", item); gsub(/"/, "\\\"", item)
+                    if (!first) printf ", "; printf "\"%s\"", item; first = 0
+                }
+                print "]"
+            }' >> "$tmp_toml"
+            [ -n "$controller_url" ] && awk -v u="$controller_url" 'BEGIN {
+                gsub(/\\/, "\\\\", u); gsub(/"/, "\\\"", u)
+                printf "controller_url = \"%s\"\n", u
+            }' >> "$tmp_toml"
+        }
+    fi
+
+    mv "$tmp_toml" "$toml_path"
+    chown root:netqmon "$toml_path" 2>/dev/null || true
+    chmod 0640 "$toml_path"
+}
+
+upsert_agent_env() {
+    env_path="$1"
+    token_val="$2"
+    tmp_env="${env_path}.tmp.$$"
+    umask 077
+    if [ -f "$env_path" ]; then
+        awk -v tok="$token_val" '
+            BEGIN { replaced = 0 }
+            /^[[:space:]]*NETQMON_TOKEN=/ {
+                print "NETQMON_TOKEN=" tok
+                replaced = 1
+                next
+            }
+            { print $0 }
+            END {
+                if (!replaced) print "NETQMON_TOKEN=" tok
+            }
+        ' "$env_path" > "$tmp_env"
+    else
+        printf 'NETQMON_TOKEN=%s\n' "$token_val" > "$tmp_env"
+    fi
+    mv "$tmp_env" "$env_path"
+    chown root:root "$env_path" 2>/dev/null || true
+    chmod 0600 "$env_path"
+}
+
 echo "Installing ${DEB_FILE}..."
-dpkg -i "$DEB_FILE"
+DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold -i "$DEB_FILE"
 
 if [ -n "$CONTROLLER_URL" ] || [ -n "$INTERFACES" ]; then
     mkdir -p /etc/netqmon
-    TOML_PATH="/etc/netqmon/agent.toml"
-    if [ -n "$INTERFACES" ]; then
-        IF_TOML="$(printf '%s' "$INTERFACES" | awk -F',' '{
-            printf "["
-            for (i = 1; i <= NF; i++) {
-                gsub(/^[[:space:]]+|[[:space:]]+$/, "", $i)
-                if (i > 1) printf ", "
-                printf "\"%s\"", $i
-            }
-            printf "]"
-        }')"
-        if grep -q '^interfaces[[:space:]]*=' "$TOML_PATH" 2>/dev/null; then
-            sed -i "s|^interfaces[[:space:]]*=.*|interfaces = ${IF_TOML}|" "$TOML_PATH"
-        else
-            printf 'interfaces = %s\n' "$IF_TOML" >> "$TOML_PATH"
-        fi
-    fi
-    if [ -n "$CONTROLLER_URL" ]; then
-        if grep -q '^controller_url[[:space:]]*=' "$TOML_PATH" 2>/dev/null; then
-            sed -i "s|^controller_url[[:space:]]*=.*|controller_url = \"${CONTROLLER_URL}\"|" "$TOML_PATH"
-        else
-            printf 'controller_url = "%s"\n' "$CONTROLLER_URL" >> "$TOML_PATH"
-        fi
-    fi
+    upsert_agent_toml "/etc/netqmon/agent.toml" "$INTERFACES" "$CONTROLLER_URL"
 fi
 
 if [ -n "$TOKEN" ]; then
-    umask 077
-    printf 'NETQMON_TOKEN=%s\n' "$TOKEN" > /etc/netqmon/agent.env
-    chown netqmon:netqmon /etc/netqmon/agent.env 2>/dev/null || true
-    chmod 0600 /etc/netqmon/agent.env
+    mkdir -p /etc/netqmon
+    upsert_agent_env "/etc/netqmon/agent.env" "$TOKEN"
 fi
 
 echo "Running pre-flight diagnostics (netqmon-agent doctor)..."

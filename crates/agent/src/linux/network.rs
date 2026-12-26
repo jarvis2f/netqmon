@@ -86,15 +86,36 @@ fn discover_routes_procfs() -> Vec<RouteInfo> {
 }
 
 fn discover_routes_netlink() -> Result<Vec<RouteInfo>, String> {
+    collect_netlink_routes(dump_netlink_routes, |ifindex| {
+        if_indextoname(ifindex)
+            .ok()
+            .and_then(|name| name.into_string().ok())
+    })
+}
+
+fn collect_netlink_routes<D, L>(mut dump: D, mut ifname_lookup: L) -> Result<Vec<RouteInfo>, String>
+where
+    D: FnMut(AddressFamily) -> Result<Vec<RouteMessage>, String>,
+    L: FnMut(u32) -> Option<String>,
+{
     let mut routes = Vec::new();
+    let mut succeeded = false;
+    let mut last_error = None;
     for family in [AddressFamily::Inet, AddressFamily::Inet6] {
-        for message in dump_netlink_routes(family)? {
-            routes.extend(parse_netlink_route_message(&message, |ifindex| {
-                if_indextoname(ifindex)
-                    .ok()
-                    .and_then(|name| name.into_string().ok())
-            }));
+        match dump(family) {
+            Ok(messages) => {
+                succeeded = true;
+                for message in messages {
+                    routes.extend(parse_netlink_route_message(&message, &mut ifname_lookup));
+                }
+            }
+            Err(error) => {
+                last_error = Some(error);
+            }
         }
+    }
+    if !succeeded {
+        return Err(last_error.unwrap_or_else(|| "netlink route dump failed".to_owned()));
     }
     routes.sort_by(|left, right| {
         (
@@ -199,10 +220,15 @@ fn parse_netlink_route_message(
             RouteAttribute::Destination(address) => route_address_to_ip(address),
             _ => None,
         })
-        .or_else(|| match message.header.address_family {
-            AddressFamily::Inet => Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-            AddressFamily::Inet6 => Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
-            _ => None,
+        .or_else(|| {
+            if message.header.destination_prefix_length != 0 {
+                return None;
+            }
+            match message.header.address_family {
+                AddressFamily::Inet => Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+                AddressFamily::Inet6 => Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+                _ => None,
+            }
         });
     let Some(destination_ip) = destination_ip else {
         return Vec::new();
@@ -784,8 +810,8 @@ fn effective_send_redirects(all: Option<bool>, interface: Option<bool>) -> Optio
     }
 }
 
-pub(crate) fn flow_offloading_disabled() -> bool {
-    let offload = platform::detect_offload(&PlatformConfig::default());
+pub(crate) fn flow_offloading_disabled(platform_config: &PlatformConfig) -> bool {
+    let offload = platform::detect_offload_only(platform_config);
     offload.software == Some(false) && offload.hardware == Some(false)
 }
 
@@ -1681,5 +1707,64 @@ config interface 'corp_wan'
                 .role,
             SegmentRole::Ignore
         );
+    }
+
+    #[test]
+    fn netlink_route_parser_rejects_missing_dst_for_nonzero_prefix_and_tolerates_ipv6_disabled() {
+        let names = |ifindex: u32| match ifindex {
+            2 => Some("eth0".to_owned()),
+            _ => None,
+        };
+
+        let mut malformed = RouteMessage::default();
+        malformed.header.address_family = AddressFamily::Inet;
+        malformed.header.kind = RouteType::Unicast;
+        malformed.header.table = 254;
+        malformed.header.destination_prefix_length = 24;
+        malformed.attributes = vec![RouteAttribute::Oif(2)];
+        assert!(parse_netlink_route_message(&malformed, names).is_empty());
+
+        let mut v4_default = RouteMessage::default();
+        v4_default.header.address_family = AddressFamily::Inet;
+        v4_default.header.kind = RouteType::Unicast;
+        v4_default.header.table = 100;
+        v4_default.header.destination_prefix_length = 0;
+        v4_default.attributes = vec![
+            RouteAttribute::Gateway(RouteAddress::Inet(Ipv4Addr::new(203, 0, 113, 1))),
+            RouteAttribute::Oif(2),
+        ];
+
+        let routes = collect_netlink_routes(
+            |family| match family {
+                AddressFamily::Inet => Ok(vec![v4_default.clone()]),
+                AddressFamily::Inet6 => Err("EAFNOSUPPORT".to_owned()),
+                _ => Ok(Vec::new()),
+            },
+            names,
+        )
+        .expect("ipv4 routes survive ipv6.disable=1");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].interface, "eth0");
+        assert_eq!(routes[0].destination.to_string(), "0.0.0.0/0");
+
+        let both_failed = collect_netlink_routes(|_| Err("netlink unavailable".to_owned()), names);
+        assert!(both_failed.is_err());
+    }
+
+    #[test]
+    fn flow_offloading_disabled_honors_explicit_platform_overrides() {
+        let disabled = PlatformConfig {
+            flow_offloading: Some(false),
+            flow_offloading_hw: Some(false),
+            nat: crate::config::NatOverride::Auto,
+        };
+        assert!(flow_offloading_disabled(&disabled));
+
+        let hw_enabled = PlatformConfig {
+            flow_offloading: Some(false),
+            flow_offloading_hw: Some(true),
+            nat: crate::config::NatOverride::Auto,
+        };
+        assert!(!flow_offloading_disabled(&hw_enabled));
     }
 }

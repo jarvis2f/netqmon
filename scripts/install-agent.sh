@@ -13,6 +13,11 @@ if [ ! -f /etc/openwrt_release ] && ! command -v opkg >/dev/null 2>&1 && ! comma
     if [ -f "${SCRIPT_DIR}/install-linux-agent.sh" ]; then
         exec sh "${SCRIPT_DIR}/install-linux-agent.sh" "$@"
     fi
+    echo "Error: detected Debian/Ubuntu host (dpkg), but ${SCRIPT_DIR}/install-linux-agent.sh was not found." >&2
+    echo "Refusing to fall back to the OpenWrt installer." >&2
+    echo "Download and run the Linux gateway installer directly:" >&2
+    echo "  curl -fsSL https://raw.githubusercontent.com/jarvis2f/netqmon/main/scripts/install-linux-agent.sh -o install-linux-agent.sh && sudo sh install-linux-agent.sh" >&2
+    exit 1
 fi
 
 echo "=== NetQMon OpenWrt Agent Standalone Installer ==="

@@ -246,14 +246,35 @@ pub(crate) struct OffloadDetection {
 }
 
 pub(crate) fn detect_offload(config: &PlatformConfig) -> OffloadDetection {
+    detect_offload_inner(config, true)
+}
+
+pub(crate) fn detect_offload_only(config: &PlatformConfig) -> OffloadDetection {
+    detect_offload_inner(config, false)
+}
+
+fn detect_offload_inner(config: &PlatformConfig, include_nat: bool) -> OffloadDetection {
     let platform = detect();
+    if !include_nat
+        && config.flow_offloading.is_some()
+        && (config.flow_offloading_hw.is_some() || config.flow_offloading == Some(false))
+    {
+        return resolve_offload_detection(
+            platform.kind,
+            config,
+            None,
+            Err("skipped due to explicit config override"),
+            None,
+        );
+    }
     let openwrt_firewall = fs::read_to_string(OPENWRT_FIREWALL_PATH).ok();
     let nft_ruleset = read_nft_ruleset();
-    let iptables_nat = if matches!(config.nat, NatOverride::Auto) && openwrt_firewall.is_none() {
-        read_iptables_nat()
-    } else {
-        None
-    };
+    let iptables_nat =
+        if include_nat && matches!(config.nat, NatOverride::Auto) && openwrt_firewall.is_none() {
+            read_iptables_nat()
+        } else {
+            None
+        };
     resolve_offload_detection(
         platform.kind,
         config,
@@ -357,7 +378,7 @@ pub(crate) fn resolve_offload_detection(
                     format!("OpenWrt firewall config unavailable; nft list ruleset failed: {error}")
                 } else {
                     format!(
-                        "nftables ruleset unavailable ({error}); set [platform] flow_offloading = false if flowtable offload is not used"
+                        "nftables ruleset unavailable ({error}); set [platform] flow_offloading = false and flow_offloading_hw = false if flowtable offload is not used"
                     )
                 };
                 OffloadDetection {
@@ -374,6 +395,9 @@ pub(crate) fn resolve_offload_detection(
     let mut overridden = false;
     if let Some(software) = config.flow_offloading {
         base.software = Some(software);
+        if !software && config.flow_offloading_hw.is_none() && base.hardware.is_none() {
+            base.hardware = Some(false);
+        }
         overridden = true;
     }
     if let Some(hardware) = config.flow_offloading_hw {
@@ -686,6 +710,54 @@ table inet fw4 {
         assert_eq!(detected.hardware, Some(false));
         assert_eq!(detected.nat, NatStatus::Disabled);
         assert_eq!(detected.source, OffloadSource::Config);
+    }
+
+    #[test]
+    fn explicit_flow_offloading_false_without_nft_clears_unknown_hw_and_hw_true_overrides() {
+        let sw_only_false = PlatformConfig {
+            flow_offloading: Some(false),
+            flow_offloading_hw: None,
+            nat: NatOverride::Auto,
+        };
+        let detected = resolve_offload_detection(
+            PlatformKind::GenericLinux,
+            &sw_only_false,
+            None,
+            Err("nft not found"),
+            None,
+        );
+        assert_eq!(detected.software, Some(false));
+        assert_eq!(detected.hardware, Some(false));
+        assert_eq!(detected.source, OffloadSource::Config);
+
+        let hw_true = PlatformConfig {
+            flow_offloading: None,
+            flow_offloading_hw: Some(true),
+            nat: NatOverride::Auto,
+        };
+        let detected_hw = resolve_offload_detection(
+            PlatformKind::GenericLinux,
+            &hw_true,
+            None,
+            Ok("table inet filter {}\n"),
+            None,
+        );
+        assert_eq!(detected_hw.software, Some(false));
+        assert_eq!(detected_hw.hardware, Some(true));
+        assert_eq!(detected_hw.source, OffloadSource::Config);
+    }
+
+    #[test]
+    fn unavailable_nft_guidance_mentions_both_offload_keys() {
+        let detected = resolve_offload_detection(
+            PlatformKind::GenericLinux,
+            &PlatformConfig::default(),
+            None,
+            Err("not found"),
+            None,
+        );
+        assert!(detected.detail.contains("flow_offloading = false"));
+        assert!(detected.detail.contains("flow_offloading_hw = false"));
     }
 
     #[test]

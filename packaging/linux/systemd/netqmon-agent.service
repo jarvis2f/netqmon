@@ -8,6 +8,10 @@ Wants=network-online.target
 Type=simple
 User=netqmon
 Group=netqmon
+RuntimeDirectory=netqmon
+RuntimeDirectoryMode=0750
+Environment=NETQMON_SOCKET_PATH=/run/netqmon/agent.sock
+Environment=NETQMON_CREDENTIALS_PATH=/var/lib/netqmon/credentials.toml
 EnvironmentFile=-/etc/netqmon/agent.env
 ExecStart=/usr/bin/netqmon-agent run --config /etc/netqmon/agent.toml
 Restart=on-failure
@@ -29,7 +33,7 @@ ProtectKernelLogs=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
-ReadWritePaths=/var/lib/netqmon /etc/netqmon
+ReadWritePaths=/var/lib/netqmon
 
 # Resource bounds to protect gateway packet forwarding
 MemoryMax=128M

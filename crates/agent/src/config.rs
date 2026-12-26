@@ -111,8 +111,6 @@ pub enum PoliciesAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentConfig {
     pub network_quality: crate::quality::config::NetworkQualityLocalConfig,
-    pub config_path: Option<PathBuf>,
-    pub interfaces_configured: bool,
     pub interface: String,
     pub interfaces: Vec<String>,
     pub dhcp_lease_path: Option<PathBuf>,
@@ -120,6 +118,7 @@ pub struct AgentConfig {
     pub platform: PlatformConfig,
     pub controller_url: String,
     pub token: String,
+    pub credential_path: PathBuf,
     pub policy_ws_url: Option<String>,
     pub policy_state_path: PathBuf,
     pub policy_disabled_path: PathBuf,
@@ -307,8 +306,6 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             network_quality: Default::default(),
-            config_path: None,
-            interfaces_configured: false,
             interface: DEFAULT_INTERFACE.into(),
             interfaces: vec![DEFAULT_INTERFACE.into()],
             dhcp_lease_path: None,
@@ -316,6 +313,7 @@ impl Default for AgentConfig {
             platform: PlatformConfig::default(),
             controller_url: DEFAULT_CONTROLLER_URL.into(),
             token: String::new(),
+            credential_path: PathBuf::from(crate::transport::DEFAULT_CREDENTIAL_PATH),
             policy_ws_url: None,
             policy_state_path: PathBuf::from(DEFAULT_POLICY_STATE_PATH),
             policy_disabled_path: PathBuf::from(DEFAULT_POLICY_DISABLED_PATH),
@@ -366,6 +364,7 @@ struct PartialConfig {
     dhcp_lease_format: Option<DhcpLeaseFormat>,
     controller_url: Option<String>,
     token: Option<String>,
+    credential_path: Option<PathBuf>,
     policy_ws_url: Option<String>,
     policy_state_path: Option<PathBuf>,
     policy_disabled_path: Option<PathBuf>,
@@ -438,7 +437,6 @@ impl AgentConfig {
         let mut config = Self::default();
 
         if let Some(path) = config_path {
-            config.config_path = Some(path.clone());
             config.apply(read_toml(&path)?);
         }
 
@@ -474,6 +472,7 @@ impl AgentConfig {
                 .transpose()?,
             controller_url: env_string(&get_env, "NETQMON_CONTROLLER_URL")?,
             token: env_string(&get_env, "NETQMON_TOKEN")?,
+            credential_path: env_string(&get_env, "NETQMON_CREDENTIALS_PATH")?.map(PathBuf::from),
             policy_ws_url: env_string(&get_env, "NETQMON_POLICY_WS_URL")?,
             policy_state_path: env_string(&get_env, "NETQMON_POLICY_STATE_PATH")?
                 .map(PathBuf::from),
@@ -597,6 +596,9 @@ impl AgentConfig {
         }
         if let Some(value) = partial.token {
             self.token = value;
+        }
+        if let Some(value) = partial.credential_path {
+            self.credential_path = value;
         }
         if let Some(value) = partial.policy_ws_url {
             self.policy_ws_url = Some(value);
@@ -824,7 +826,6 @@ impl AgentConfig {
             self.interface.clone_from(primary);
         }
         self.interfaces = interfaces;
-        self.interfaces_configured = true;
     }
 }
 
@@ -1403,8 +1404,11 @@ nat = "masquerade"
         let config =
             AgentConfig::load_with_env(&cli(&["--config", path.to_str().unwrap()]), |_| None)
                 .unwrap();
-        assert!(config.interfaces_configured);
         assert_eq!(config.interfaces, ["br0", "eth1"]);
+        assert_eq!(
+            config.credential_path,
+            PathBuf::from(crate::transport::DEFAULT_CREDENTIAL_PATH)
+        );
         assert_eq!(
             config.dhcp_lease_path,
             Some(PathBuf::from("/var/lib/misc/dnsmasq.leases"))
@@ -1418,6 +1422,10 @@ nat = "masquerade"
             ("NETQMON_DHCP_LEASE_FORMAT", "kea"),
             ("NETQMON_FLOW_OFFLOADING", "true"),
             ("NETQMON_NAT_STATUS", "disabled"),
+            (
+                "NETQMON_CREDENTIALS_PATH",
+                "/var/lib/netqmon/credentials.toml",
+            ),
         ]);
         let overridden =
             AgentConfig::load_with_env(&cli(&["--config", path.to_str().unwrap()]), |name| {
@@ -1427,6 +1435,10 @@ nat = "masquerade"
         assert_eq!(overridden.dhcp_lease_format, DhcpLeaseFormat::Kea);
         assert_eq!(overridden.platform.flow_offloading, Some(true));
         assert_eq!(overridden.platform.nat, NatOverride::Disabled);
+        assert_eq!(
+            overridden.credential_path,
+            PathBuf::from("/var/lib/netqmon/credentials.toml")
+        );
     }
 
     fn cli(arguments: &[&str]) -> Cli {

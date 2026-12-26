@@ -295,7 +295,7 @@ jobs:
           bash scripts/release/build-deb.sh --binary target/debug/netqmon-agent --arch amd64 --version 1.2.2 --out-dir "$tmp_deb"
           dpkg-deb --info "$tmp_deb/netqmon-agent_1.2.2_amd64.deb"
           dpkg-deb --contents "$tmp_deb/netqmon-agent_1.2.2_amd64.deb"
-          (cd "$tmp_deb" && sha256sum -c SHA256SUMS)
+          (cd "$tmp_deb" && sha256sum -c linux-deb-SHA256SUMS)
 
       - name: Test flow idle lifecycle
         run: sudo bash tests/integration/flow_lifecycle.sh target/debug/netqmon-agent

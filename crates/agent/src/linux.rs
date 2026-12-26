@@ -1975,15 +1975,10 @@ fn read_trimmed(path: &str) -> String {
         .unwrap_or_default()
 }
 
-#[cfg(feature = "qos-client-priority")]
-fn hardware_flow_offload_status() -> OffloadStatus {
-    hardware_flow_offload_status_with_config(&crate::config::PlatformConfig::default())
-}
-
 fn hardware_flow_offload_status_with_config(
     config: &crate::config::PlatformConfig,
 ) -> OffloadStatus {
-    match crate::platform::detect_offload(config).hardware {
+    match crate::platform::detect_offload_only(config).hardware {
         Some(true) => OffloadStatus::Enabled,
         Some(false) => OffloadStatus::Disabled,
         None => OffloadStatus::Unspecified,
@@ -2759,6 +2754,7 @@ fn read_counter_file(path: &Path) -> std::io::Result<u64> {
     })
 }
 
+#[cfg(test)]
 fn firewall_hw_flow_offload_enabled(firewall: &str) -> bool {
     firewall
         .lines()
@@ -2773,6 +2769,7 @@ fn firewall_hw_flow_offload_enabled(firewall: &str) -> bool {
         })
 }
 
+#[cfg(test)]
 fn truthy_uci_value(value: &str) -> bool {
     matches!(
         value

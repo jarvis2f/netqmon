@@ -100,7 +100,7 @@ class LinuxDebPackagingTests(unittest.TestCase):
                 self.assertEqual(names["./etc/netqmon/agent.env"].mode, 0o600)
 
             expected_sha = hashlib.sha256(deb_a.read_bytes()).hexdigest()
-            sums = (out_a / "SHA256SUMS").read_text(encoding="utf-8")
+            sums = (out_a / "linux-deb-SHA256SUMS").read_text(encoding="utf-8")
             self.assertIn(f"{expected_sha}  netqmon-agent_1.2.2_amd64.deb", sums)
 
             manifest = json.loads((out_a / "linux-agent-manifest.json").read_text(encoding="utf-8"))
@@ -109,10 +109,32 @@ class LinuxDebPackagingTests(unittest.TestCase):
             self.assertEqual(manifest["packages"][0]["sha256"], expected_sha)
             self.assertEqual(manifest["packages"][0]["arch"], "amd64")
 
+    def test_prerelease_version_normalizes_to_debian_tilde(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("build_deb", str(BUILD_DEB))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertEqual(mod.normalize_deb_version("v1.2.3"), "1.2.3")
+        self.assertEqual(mod.normalize_deb_version("v1.2.3-beta.1"), "1.2.3~beta.1")
+        self.assertEqual(mod.normalize_deb_version("v1.2.3-rc-2"), "1.2.3~rc.2")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_bin = tmp_path / "netqmon-agent"
+            fake_bin.write_bytes(b"\x7fELFfake")
+            out_dir = tmp_path / "out"
+            deb = mod.build_deb(fake_bin, "amd64", "v1.2.3-beta.1", out_dir)
+            self.assertEqual(deb.name, "netqmon-agent_1.2.3~beta.1_amd64.deb")
+
     def test_systemd_unit_enforces_minimal_capabilities_and_hardening(self) -> None:
         unit = SERVICE_FILE.read_text(encoding="utf-8")
         for directive in (
             "User=netqmon",
+            "RuntimeDirectory=netqmon",
+            "Environment=NETQMON_SOCKET_PATH=/run/netqmon/agent.sock",
+            "Environment=NETQMON_CREDENTIALS_PATH=/var/lib/netqmon/credentials.toml",
             "NoNewPrivileges=true",
             "ProtectSystem=strict",
             "ProtectHome=true",
@@ -120,9 +142,15 @@ class LinuxDebPackagingTests(unittest.TestCase):
             "CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_DAC_READ_SEARCH",
             "AmbientCapabilities=CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_DAC_READ_SEARCH",
             "EnvironmentFile=-/etc/netqmon/agent.env",
+            "ReadWritePaths=/var/lib/netqmon",
             "TimeoutStopSec=15s",
         ):
             self.assertIn(directive, unit)
+        self.assertNotIn("ReadWritePaths=/var/lib/netqmon /etc/netqmon", unit)
+
+        postinst = (ROOT / "packaging" / "linux" / "deb" / "postinst").read_text(encoding="utf-8")
+        self.assertIn("install -d -m 0750 -o root -g netqmon /etc/netqmon", postinst)
+        self.assertIn("chown root:root /etc/netqmon/agent.env", postinst)
 
     def test_installer_scripts_syntax_and_dry_run(self) -> None:
         for script in (INSTALL_UNIFIED, INSTALL_LINUX):
@@ -161,6 +189,51 @@ class LinuxDebPackagingTests(unittest.TestCase):
         )
         self.assertIn("dry-run: action=uninstall", uninstall.stdout)
         self.assertIn("purge=0", uninstall.stdout)
+
+        install_linux_text = INSTALL_LINUX.read_text(encoding="utf-8")
+        self.assertIn("DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold -i", install_linux_text)
+        self.assertIn("linux-deb-SHA256SUMS", install_linux_text)
+
+        install_unified_text = INSTALL_UNIFIED.read_text(encoding="utf-8")
+        self.assertIn("Refusing to fall back to the OpenWrt installer", install_unified_text)
+
+    def test_installer_toml_and_env_upsert_helpers(self) -> None:
+        import tomllib
+
+        script_text = INSTALL_LINUX.read_text(encoding="utf-8")
+        start = script_text.index("upsert_agent_toml() {")
+        end = script_text.index('echo "Installing ${DEB_FILE}..."')
+        helpers = script_text[start:end]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            toml_file = tmp_path / "agent.toml"
+            toml_file.write_text(
+                "[platform]\nflow_offloading = false\n\n[[topology.networks]]\nsubnet = \"192.0.2.0/24\"\nrole = \"lan\"\n",
+                encoding="utf-8",
+            )
+            env_file = tmp_path / "agent.env"
+            env_file.write_text("NETQMON_LOG_LEVEL=debug\nCUSTOM_VAR=keep&me\n", encoding="utf-8")
+
+            harness = tmp_path / "harness.sh"
+            harness.write_text(
+                f"#!/bin/sh\nset -eu\n{helpers}\n"
+                f'upsert_agent_toml "{toml_file}" "br0, eth1" "https://collector.example/api?a=1&b=2|c"\n'
+                f'upsert_agent_env "{env_file}" "tok&1|2"\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["sh", str(harness)], check=True)
+
+            parsed = tomllib.loads(toml_file.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["interfaces"], ["br0", "eth1"])
+            self.assertEqual(parsed["controller_url"], "https://collector.example/api?a=1&b=2|c")
+            self.assertEqual(parsed["platform"]["flow_offloading"], False)
+            self.assertEqual(parsed["topology"]["networks"][0]["subnet"], "192.0.2.0/24")
+
+            env_lines = env_file.read_text(encoding="utf-8").splitlines()
+            self.assertIn("NETQMON_LOG_LEVEL=debug", env_lines)
+            self.assertIn("CUSTOM_VAR=keep&me", env_lines)
+            self.assertIn("NETQMON_TOKEN=tok&1|2", env_lines)
 
 
 if __name__ == "__main__":
