@@ -42,6 +42,14 @@ impl Access {
         }
         self.grant = grant;
     }
+    pub(super) fn enable_demo_pro(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+        self.grant = Some((
+            Uuid::from_u128(0xde00_de00_de00_de00_de00_de00_de00_0001),
+            0,
+            i64::MAX,
+        ));
+    }
     #[cfg(test)]
     pub(super) fn update_with_test_keys(
         &mut self,

@@ -119,6 +119,12 @@
           "proDesc": "Pro 规则能精准识别 Steam、OpenAI、Bilibili 等应用，让应用限速与阻止策略更准确命中。可在「决策预览」中一键对比社区版与 Pro 效果。",
           "communityTitle": "社区版包含完整策略引擎，Pro 规则可显著提升应用级策略命中率",
           "communityDesc": "当 Steam 下载等流量在社区版中仅被识别为未知/TLS 时，应用级限速规则将无法命中。切换到 Pro 视角并在「决策预览」中验证差异。"
+        },
+        "quality": {
+          "proTitle": "正在预览网络质量 Pro（深度 TCP 重传、应用级质量归因与拥塞事件检测）",
+          "proDesc": "主动探测、接口健康与基础客户端延迟在社区版永久免费。Pro 版本进一步解锁深度 TCP 重传分析、应用级网络质量归因与拥塞事件溯源。",
+          "communityTitle": "社区版网络质量视角（包含主动探测、接口健康与基础客户端延迟）",
+          "communityDesc": "切换到 Pro 视角即可体验深度 TCP 重传诊断、应用级网络质量排行，以及带贡献者归因的链路拥塞事件时间线。"
         }
       },
       "policyPreview": {
@@ -131,7 +137,7 @@
       "modal": {
         "badge": "NetQMon Pro 规则订阅",
         "title": "同一套开源内核，更全面精准的识别覆盖",
-        "honestPromise": "所有流量监控仪表盘、本地存储引擎与流量策略功能均在社区版永久免费开放。Pro 版本提供由 NetQMon Cloud 每周持续更新的更大规模专业规则集。",
+        "honestPromise": "核心流量监控、主动探测、本地存储与流量策略均在社区版永久免费。Pro 提供每周更新的 3,800+ 专业识别规则，以及网络质量 Pro（深度 TCP 诊断、应用级质量归因与拥塞事件检测）。",
         "liveMetricsHeading": "当前 7 天实时演示数据实测对比",
         "metrics": {
           "coverage": "流量识别覆盖率",
@@ -142,7 +148,9 @@
           "rules": "3,800+ 条专业规则（社区版为 2,600+ 条）",
           "devices": "更精细的硬件型号、系统与多源设备指纹",
           "policies": "应用级阻止与限速策略命中覆盖面更广",
-          "updates": "通过 NetQMon Cloud 每周自动同步最新规则"
+          "updates": "通过 NetQMon Cloud 每周自动同步最新规则",
+          "quality": "深度 TCP 重传诊断与应用级网络质量归因分析",
+          "congestion": "链路拥塞自动检测、缓冲膨胀分析与贡献者事件时间线"
         },
         "plans": {
           "monthly": {
@@ -167,7 +175,8 @@
         "primaryCta": "前往官网查看定价与下单",
         "trustNote": "支持 3 天退款保障 · Creem 合规支付（信用卡 / Apple Pay / Google Pay）",
         "close": "关闭弹窗"
-      }
+      },
+      "qualityReadOnly": "演示环境中网络质量配置为只读。可在顶部切换 Pro 与社区版视角，对比两种版本的配置与观测能力。"
     },
     "theme": {
       "switchTheme": "当前主题：{theme}。点击切换主题。",

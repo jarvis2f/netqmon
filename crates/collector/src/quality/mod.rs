@@ -80,6 +80,12 @@ impl QualityService {
         rate.1 += 1;
         true
     }
+
+    pub(crate) fn with_store_mut<R>(&self, f: impl FnOnce(&mut QualityStore) -> R) -> Option<R> {
+        let mut slot = self.store.lock().ok()?;
+        let store = slot.as_mut()?;
+        Some(f(store))
+    }
 }
 
 pub(crate) fn spawn(state: CollectorState) {

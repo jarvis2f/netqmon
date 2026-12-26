@@ -167,14 +167,21 @@ export function DemoUpgradeModal() {
           </div>
 
           <div className="mt-3 grid grid-cols-1 gap-1.5 text-xs text-foreground-secondary sm:grid-cols-2">
-            {(["rules", "devices", "policies", "updates"] as const).map(
-              (key) => (
-                <div key={key} className="flex items-start gap-1.5">
-                  <Check className="mt-0.5 size-3.5 shrink-0 text-emerald-500" />
-                  <span>{t(`highlights.${key}`)}</span>
-                </div>
-              ),
-            )}
+            {(
+              [
+                "rules",
+                "devices",
+                "quality",
+                "congestion",
+                "policies",
+                "updates",
+              ] as const
+            ).map((key) => (
+              <div key={key} className="flex items-start gap-1.5">
+                <Check className="mt-0.5 size-3.5 shrink-0 text-emerald-500" />
+                <span>{t(`highlights.${key}`)}</span>
+              </div>
+            ))}
           </div>
         </div>
 

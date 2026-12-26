@@ -119,6 +119,12 @@
           "proDesc": "Pro Rules recognize apps like Steam, OpenAI, and Bilibili so app-level limits and blocks match accurately. Try Preview Decision and compare with Community.",
           "communityTitle": "Community includes the full policy engine — Pro improves app rule hit rate",
           "communityDesc": "When an app is only seen as TLS/Unknown in Community (e.g. Steam downloads), app-specific rules cannot match it. Switch to Pro to test the difference in Preview Decision."
+        },
+        "quality": {
+          "proTitle": "Previewing Network Quality Pro (deep TCP retransmissions, app quality & congestion events)",
+          "proDesc": "Active probes, interface health, and basic client latency are free in Community. Pro adds deep TCP retransmission diagnostics, per-application quality attribution, and congestion event detection.",
+          "communityTitle": "Community Network Quality view (active probes, interface health & basic client latency)",
+          "communityDesc": "Switch to Pro to unlock deep TCP retransmission metrics, per-application quality attribution, and congestion detection with top contributor breakdowns."
         }
       },
       "policyPreview": {
@@ -131,7 +137,7 @@
       "modal": {
         "badge": "NetQMon Pro Rules",
         "title": "Same open-source engine. Deeper recognition coverage.",
-        "honestPromise": "Every monitoring dashboard, storage engine, and traffic policy control is 100% free in Community. Pro adds a larger, weekly-updated rule dataset delivered via NetQMon Cloud.",
+        "honestPromise": "Core traffic monitoring, active quality probes, storage, and traffic policies are 100% free in Community. Pro adds weekly-updated 3,800+ classification rules plus Network Quality Pro (deep TCP diagnostics, app quality attribution & congestion events).",
         "liveMetricsHeading": "Measured on this live 7-day Demo dataset",
         "metrics": {
           "coverage": "Traffic Recognized",
@@ -142,7 +148,9 @@
           "rules": "3,800+ rules (vs 2,600+ Community rules)",
           "devices": "Precise hardware model & OS fingerprinting",
           "policies": "Higher hit rate for application-level blocks & limits",
-          "updates": "Weekly signature sync via NetQMon Cloud"
+          "updates": "Weekly signature sync via NetQMon Cloud",
+          "quality": "Deep TCP retransmission & per-application network quality attribution",
+          "congestion": "Automated link congestion detection & event timeline with top contributors"
         },
         "plans": {
           "monthly": {
@@ -167,7 +175,8 @@
         "primaryCta": "View Pricing & Upgrade",
         "trustNote": "3-day refund guarantee · Secure checkout via Creem (Card, Apple Pay, Google Pay)",
         "close": "Close dialog"
-      }
+      },
+      "qualityReadOnly": "Network quality settings are read-only in this demo environment. Switch between Pro and Community editions in the header to compare both configurations."
     },
     "theme": {
       "switchTheme": "Current theme: {theme}. Click to switch theme.",

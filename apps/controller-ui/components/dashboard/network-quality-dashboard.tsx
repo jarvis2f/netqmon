@@ -3,6 +3,7 @@ import { useSearchParams } from "react-router";
 import { useTranslations } from "use-intl";
 import {
   AlertTriangle,
+  ArrowLeftRight,
   Boxes,
   CheckCircle2,
   CircleHelp,
@@ -18,12 +19,15 @@ import {
   Route,
   Router,
   Settings2,
+  Sparkles,
   Star,
 } from "lucide-react";
 import { PaginationButtons } from "@/components/data/data-table";
 import { AppLayout } from "@/components/app-shell/app-layout";
 import { useGatewayStatus } from "@/components/app-shell/gateway-status-provider";
 import { useAuthUser } from "@/components/auth-guard";
+import { DemoComparisonBanner } from "@/components/demo/demo-comparison-banner";
+import { useRuntimeMode } from "@/components/runtime-mode-provider";
 import {
   TimeRangePicker,
   type TimeRangeValue,
@@ -113,9 +117,15 @@ function qualityBadgeStatus(status: string): EntityStatus {
 }
 
 function useQuality(scope: Scope, defaultUser?: string) {
+  const { demoEdition } = useRuntimeMode();
   const [attempt, retry] = useState(0);
   const [preferredSource, chooseSource] = useState("");
-  const key = JSON.stringify({ scope, preferredSource, defaultUser });
+  const key = JSON.stringify({
+    scope,
+    preferredSource,
+    defaultUser,
+    demoEdition,
+  });
   const [result, setResult] = useState<{
     key: string;
     data?: QualityData;
@@ -187,6 +197,7 @@ function useQualityEntities(
   range: TimeRangeValue,
   custom?: CustomDateRange,
 ) {
+  const { demoEdition } = useRuntimeMode();
   const [clients, setClients] = useState<Map<string, ClientSummary>>(
     () => new Map(),
   );
@@ -214,7 +225,7 @@ function useQualityEntities(
       })
       .catch(() => {});
     return () => controller.abort();
-  }, [tab]);
+  }, [tab, demoEdition]);
 
   useEffect(() => {
     if (tab !== "applications" && tab !== "events") return;
@@ -247,7 +258,7 @@ function useQualityEntities(
       })
       .catch(() => {});
     return () => controller.abort();
-  }, [tab, range, custom?.from, custom?.to]);
+  }, [tab, range, custom?.from, custom?.to, demoEdition]);
 
   return { clients, applications };
 }
@@ -424,6 +435,8 @@ function Results({
   applications?: Map<string, ApplicationSummary>;
 }) {
   const t = useTranslations("quality");
+  const tDemo = useTranslations("common.demoEdition");
+  const { isDemo, setDemoEdition, openUpgradeModal } = useRuntimeMode();
   const { data, error, reload } = state;
   const { tab, client_id, application_id } = scope;
   const detail = !!client_id || !!application_id;
@@ -611,6 +624,29 @@ function Results({
           <p className="max-w-md text-xs leading-relaxed text-foreground-secondary">
             {t(locked ? "locked" : "disabled")}
           </p>
+          {locked && isDemo && (
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => setDemoEdition("pro")}
+                className="h-7 gap-1.5 text-xs"
+              >
+                <ArrowLeftRight className="size-3" aria-hidden="true" />
+                <span>{tDemo("switchToPro")}</span>
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => openUpgradeModal("quality_locked")}
+                className="h-7 gap-1 text-xs"
+              >
+                <Sparkles className="size-3" aria-hidden="true" />
+                <span>{tDemo("viewProPlans")}</span>
+              </Button>
+            </div>
+          )}
           {detail && (
             <Link
               href="/network-quality"
@@ -647,9 +683,23 @@ function Results({
       )}
       {tab === "overview" && <InterfaceHealth data={data} />}
       {tab === "clients" && !status.pro && !detail && (
-        <div className="flex items-center gap-2 rounded-lg border border-border/80 bg-surface-subtle/50 px-3.5 py-2 text-xs text-foreground-muted">
-          <LockKeyhole className="size-3.5 shrink-0" aria-hidden="true" />
-          <p>{t("basic")}</p>
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-surface-subtle/50 px-3.5 py-2 text-xs text-foreground-muted">
+          <div className="flex items-center gap-2">
+            <LockKeyhole className="size-3.5 shrink-0" aria-hidden="true" />
+            <p>{t("basic")}</p>
+          </div>
+          {isDemo && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setDemoEdition("pro")}
+              className="h-6 gap-1 text-[11px]"
+            >
+              <ArrowLeftRight className="size-3" aria-hidden="true" />
+              <span>{tDemo("switchToPro")}</span>
+            </Button>
+          )}
         </div>
       )}
       {!locked && !disabled && (
@@ -781,6 +831,7 @@ function DefaultTargetButton({
 export function NetworkQualityDashboard() {
   const username = useAuthUser();
   const t = useTranslations("quality");
+  const { demoEdition } = useRuntimeMode();
 
   const [params, setParams] = useSearchParams();
   const [pagination, setPagination] = useState<{
@@ -1080,6 +1131,7 @@ export function NetworkQualityDashboard() {
         </div>
       }
     >
+      <DemoComparisonBanner context="quality" />
       {gateway && <GatewaySummary {...gateway} onSettings={() => open(true)} />}
       <Results
         state={state}
@@ -1114,7 +1166,7 @@ export function NetworkQualityDashboard() {
       )}
       {settings && gateway && (
         <QualitySettings
-          key={gateway.status.gateway_id}
+          key={`${gateway.status.gateway_id}-${demoEdition}`}
           data={gateway}
           onClose={() => open(false)}
           onSaved={(targets) => {

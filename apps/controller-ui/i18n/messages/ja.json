@@ -87,6 +87,100 @@
     "theme": {
       "switchTheme": "現在のテーマ: {theme}。クリックしてテーマを切り替えます。",
       "themeTitle": "テーマ: {theme}（クリックで切り替え）"
+    },
+    "demoBadge": "デモ",
+    "demoEnvironment": "デモ環境",
+    "demoEdition": {
+      "switcherAria": "デモエディションを切り替え",
+      "community": "Community",
+      "pro": "Pro",
+      "upgradeCta": "Pro にアップグレード",
+      "viewProPlans": "比較とアップグレード",
+      "compareCommunity": "Community と比較",
+      "switchToPro": "Pro に切り替え",
+      "dismissBanner": "比較バナーを閉じる",
+      "qualityReadOnly": "デモ環境ではネットワーク品質設定は読み取り専用です。ヘッダーから Pro と Community を切り替えて設定と機能を比較できます。",
+      "banner": {
+        "overview": {
+          "proTitle": "Pro プレビュー（トラフィック識別率 {proPct}% · {proApps} アプリ）",
+          "proDesc": "Community 版でも監視・ポリシー機能はすべて無料です（本トラフィックで識別率 {commPct}%、{commApps} アプリ）。Community に切り替えて比較できます。",
+          "communityTitle": "Community ビュー（識別率 {commPct}% · 約 {unrecPct}% がプロトコル/不明）",
+          "communityDesc": "監視とポリシーは Community で無料利用できます。Pro に切り替えると 3,800+ ルールによる {proApps} アプリ識別（{proPct}%）と詳細なデバイスモデルを確認できます。"
+        },
+        "applications": {
+          "proTitle": "Pro ルールで {proApps} アプリを識別（トラフィックの {proPct}%）",
+          "proDesc": "AI、ゲーム、動画配信、IoT、クラウドバックアップ、VPN を網羅。Community に切り替えると TLS/QUIC や不明にフォールバックする通信を比較できます。",
+          "communityTitle": "Community ルールで主要 {commApps} アプリを識別（{unrecPct}% が未識別）",
+          "communityDesc": "Steam、OpenAI、Bilibili、WeChat、Tailscale、Synology などは Pro ルールなしでは汎用プロトコルまたは不明として表示されます。Pro に切り替えて確認してください。"
+        },
+        "insights": {
+          "proTitle": "Pro ルールにより不明トラフィックを極小化（識別率 {proPct}%）",
+          "proDesc": "Community ビューに切り替えると、同じゲートウェイ通信で不明トラフィック比率の警告が発生する様子を確認できます。",
+          "communityTitle": "Community ルールで不明トラフィック警告が発生中（未識別 {unrecPct}%）",
+          "communityDesc": "毎週更新される 3,800+ の Pro ルールにより不明トラフィック警告を自動的に解消します。Pro に切り替えて比較してください。"
+        },
+        "policies": {
+          "proTitle": "ポリシーエンジンは Community で完全無料 — Pro はアプリ別一致精度を強化",
+          "proDesc": "Steam、OpenAI、Bilibili などを正確に識別し、アプリ単位の帯域制限・ブロックを高精度に適用します。判定プレビューで Community と比較できます。",
+          "communityTitle": "Community に完全なポリシーエンジンを搭載 — Pro でアプリ一致率を向上",
+          "communityDesc": "Community で TLS/不明となる通信（例: Steam ダウンロード）はアプリ別ルールに一致しません。Pro に切り替えて判定プレビューで違いを試せます。"
+        },
+        "quality": {
+          "proTitle": "ネットワーク品質 Pro プレビュー（詳細 TCP 再送・アプリ別品質・輻輳イベント）",
+          "proDesc": "アクティブプローブ、インターフェース健全性、基本クライアント遅延は Community で無料です。Pro は詳細 TCP 再送分析、アプリ別品質帰属、輻輳イベント検知を追加します。",
+          "communityTitle": "Community ネットワーク品質ビュー（アクティブプローブ・インターフェース・基本遅延）",
+          "communityDesc": "Pro に切り替えると、詳細 TCP 再送メトリクス、アプリ別品質帰属、主要原因付きの輻輳イベントタイムラインを確認できます。"
+        }
+      },
+      "policyPreview": {
+        "title": "Pro と Community のポリシー判定を比較",
+        "proHint": "Pro ビューでは Steam ダウンロードが \"steam\"（信頼度 0.97）と識別され、「Limit Steam game downloads」に一致します。",
+        "communityHint": "Community ビューでは Steam 通信が未識別（\"unknown\"）となるため、アプリ別ルール「Limit Steam game downloads」は一致しません。",
+        "fillProSample": "Steam サンプルを入力（Pro: steam）",
+        "fillCommunitySample": "Steam サンプルを入力（Community: unknown）"
+      },
+      "modal": {
+        "badge": "NetQMon Pro",
+        "title": "同じオープンソースエンジン。より深い識別と品質診断。",
+        "honestPromise": "トラフィック監視、アクティブプローブ、ストレージ、トラフィックポリシーは Community で 100% 無料です。Pro は毎週更新される 3,800+ ルールとネットワーク品質 Pro（詳細 TCP 診断・アプリ品質帰属・輻輳検知）を提供します。",
+        "liveMetricsHeading": "7 日間のライブデモデータによる実測比較",
+        "metrics": {
+          "coverage": "トラフィック識別率",
+          "applications": "識別済みアプリ数",
+          "devices": "詳細デバイスモデル"
+        },
+        "highlights": {
+          "rules": "3,800+ プロルール（Community は 2,600+）",
+          "devices": "高精度なハードウェアモデル・OS フィンガープリント",
+          "quality": "詳細 TCP 再送診断とアプリ別ネットワーク品質帰属",
+          "congestion": "リンク輻輳の自動検知と主要原因付きイベントタイムライン",
+          "policies": "アプリ別ブロック・帯域制限の高い一致率",
+          "updates": "NetQMon Cloud による毎週のシグネチャ自動同期"
+        },
+        "plans": {
+          "monthly": {
+            "title": "Pro 月額",
+            "period": "/ 月",
+            "note": "柔軟な月額課金、いつでも解約可能。"
+          },
+          "annual": {
+            "title": "Pro 年額",
+            "period": "/ 年",
+            "badge": "37% オフ",
+            "note": "毎週のルール更新に最もお得なプラン。"
+          },
+          "lifetime": {
+            "title": "Pro 買い切り",
+            "period": "一回払い",
+            "badge": "サブスク不要",
+            "note": "永続ライセンス + 1 年間のルール更新付き。"
+          }
+        },
+        "selectPlan": "プランを選択",
+        "primaryCta": "netqmon.com で料金とプランを見る",
+        "trustNote": "3 日間返金保証 · Creem による安全な決済",
+        "close": "ダイアログを閉じる"
+      }
     }
   },
   "topologyValues": {
@@ -1916,7 +2010,8 @@
       "supported": "対応",
       "unsupported": "未対応",
       "unknown": "未検証",
-      "degraded": "低下"
+      "degraded": "低下",
+      "demo": "デモ"
     },
     "overview": "ポリシー概要",
     "deployment": "ポリシー配信",
@@ -1932,7 +2027,8 @@
       "delivered": "WebSocket 書き込み完了",
       "offline": "オフライン",
       "disabled": "無効",
-      "not_deployed": "配信対象ポリシーなし"
+      "not_deployed": "配信対象ポリシーなし",
+      "demo": "デモ"
     },
     "desiredStage": "目標",
     "deliveredStage": "送信済み",
@@ -1952,7 +2048,8 @@
       "degraded": "Agent が制限された機能でポリシーが動作していることを報告しました。ポリシー状態とデバイス機能を確認してください。",
       "unsupported": "Agent またはデバイスはこれらのポリシーの実行に対応していません。",
       "failed": "Agent が適用失敗を報告しました。以下のポリシー状態とエラーを確認してください。",
-      "disabled": "ポリシー実行は無効になっています。"
+      "disabled": "ポリシー実行は無効になっています。",
+      "demo": "エージェントへの配信や適用確認を行わないサンプルポリシーを表示しています。"
     },
     "lastAck": "最終 Agent 報告: {time}",
     "lastHeartbeat": "最終ハートビート: {time}",
@@ -2001,7 +2098,8 @@
       "partial": "一部適用",
       "failed": "失敗",
       "offline": "オフライン",
-      "pending": "保留中"
+      "pending": "保留中",
+      "demo": "デモ"
     },
     "reasons": {
       "one_arm_icmp_redirects_enabled": "ワンアーム転送が有効で ICMP リダイレクトも有効です。クライアントが上流ゲートウェイを学習してこのポリシーをバイパスする可能性があります。",
@@ -2056,7 +2154,8 @@
       "agent_offline": "Collector が Agent に接続されていません。",
       "client_block_available": "クライアントブロックは利用可能です。",
       "client_block_has_coverage_gaps": "クライアントブロックにカバレッジの欠落があります。",
-      "client_block_unsupported": "この Agent またはトポロジーではクライアントブロックに対応していません。"
+      "client_block_unsupported": "この Agent またはトポロジーではクライアントブロックに対応していません。",
+      "demo_read_only": "デモポリシーは実ネットワークでは適用されません。"
     },
     "weekdays": {
       "mon": "月",
@@ -2230,7 +2329,9 @@
       "enable": "目標状態を有効化",
       "disable": "目標状態を無効化",
       "delete": "ポリシーを削除"
-    }
+    },
+    "demoTitle": "トラフィックポリシーデモ",
+    "demoReadOnly": "サンプルポリシーは閲覧および判定プレビュー専用です。デモ環境では作成・編集・削除・再配信は無効化されています。"
   },
   "states": {
     "empty": {

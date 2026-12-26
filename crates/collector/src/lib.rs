@@ -442,7 +442,7 @@ pub async fn run_from_env() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn reset_demo_runtime_files(database_path: &Path, traffic_dir: &Path) -> Result<(), ConfigError> {
+fn reset_sqlite_files(database_path: &Path) -> Result<(), ConfigError> {
     let db_str = database_path.as_os_str();
     for suffix in ["", "-wal", "-shm"] {
         let mut path_os = db_str.to_os_string();
@@ -457,6 +457,16 @@ fn reset_demo_runtime_files(database_path: &Path, traffic_dir: &Path) -> Result<
             })?;
         }
     }
+    Ok(())
+}
+
+fn reset_demo_runtime_files(
+    database_path: &Path,
+    traffic_dir: &Path,
+    quality_path: &Path,
+) -> Result<(), ConfigError> {
+    reset_sqlite_files(database_path)?;
+    reset_sqlite_files(quality_path)?;
     if traffic_dir.exists() {
         std::fs::remove_dir_all(traffic_dir).map_err(|err| {
             ConfigError(format!(
@@ -514,9 +524,16 @@ async fn run_demo_from_env() -> Result<(), Box<dyn Error>> {
     let community_traffic_dir = PathBuf::from(community_traffic_os);
     let _ = TrafficDirectory::validate(&community_traffic_dir, Some(&community_database_path))?;
 
+    let quality_path = database_path.with_file_name("quality.sqlite3");
+    let community_quality_path = database_path.with_file_name("quality.community.sqlite3");
+
     // Always start Demo Mode with fresh runtime files so no prior state leaks or goes stale.
-    reset_demo_runtime_files(&database_path, &traffic_dir)?;
-    reset_demo_runtime_files(&community_database_path, &community_traffic_dir)?;
+    reset_demo_runtime_files(&database_path, &traffic_dir, &quality_path)?;
+    reset_demo_runtime_files(
+        &community_database_path,
+        &community_traffic_dir,
+        &community_quality_path,
+    )?;
 
     let geo_directory = env::var_os("NETQMON_COLLECTOR_GEO_DIR")
         .filter(|value| !value.is_empty())
@@ -526,10 +543,12 @@ async fn run_demo_from_env() -> Result<(), Box<dyn Error>> {
     let icon_cache_config = IconCacheConfig::default();
 
     let build_edition_state = |db_path: &Path,
-                               t_dir: &Path|
+                               t_dir: &Path,
+                               q_path: &Path,
+                               edition: demo::DemoEdition|
      -> Result<CollectorState, Box<dyn Error>> {
         let sqlite = open_sqlite_for_collector(db_path)?;
-        let state = CollectorState::with_geo_provider(
+        let mut state = CollectorState::with_geo_provider(
             "demo-token",
             Storage::sqlite(sqlite),
             ClassifierHandle::for_demo(),
@@ -542,18 +561,43 @@ async fn run_demo_from_env() -> Result<(), Box<dyn Error>> {
         )
         .map_err(|err| ConfigError(format!("failed to initialize demo collector state: {err}")))?
         .with_traffic_store(t_dir)?;
+        state.quality = quality::QualityService::open(q_path);
+        if let Ok(mut guard) = state.gateway_auth.write() {
+            *guard = Some(GatewayCredential {
+                gateway_id: demo::seed::DEMO_GATEWAY_ID.to_owned(),
+                agent_token_hash: [0u8; 32],
+            });
+        }
+        if edition == demo::DemoEdition::Pro {
+            state.license.enable_demo_pro_quality();
+        }
         Ok(state)
     };
 
-    let mut pro_state = build_edition_state(&database_path, &traffic_dir)?;
-    let mut community_state =
-        build_edition_state(&community_database_path, &community_traffic_dir)?;
+    let mut pro_state = build_edition_state(
+        &database_path,
+        &traffic_dir,
+        &quality_path,
+        demo::DemoEdition::Pro,
+    )?;
+    let mut community_state = build_edition_state(
+        &community_database_path,
+        &community_traffic_dir,
+        &community_quality_path,
+        demo::DemoEdition::Community,
+    )?;
 
     let seed_now = unix_time_ms();
     let next_sequence = demo::seed::seed_demo_storage(&pro_state, seed_now, demo::DemoEdition::Pro)
         .map_err(ConfigError)?;
     let _ = demo::seed::seed_demo_storage(&community_state, seed_now, demo::DemoEdition::Community)
         .map_err(ConfigError)?;
+    let next_quality_sequence =
+        demo::quality::seed_demo_quality(&pro_state, seed_now, demo::DemoEdition::Pro)
+            .map_err(ConfigError)?;
+    let _ =
+        demo::quality::seed_demo_quality(&community_state, seed_now, demo::DemoEdition::Community)
+            .map_err(ConfigError)?;
     let comparison = demo::seed::compute_comparison_summary(&pro_state, &community_state, seed_now);
     tracing::info!(
         pro_recognized_pct = comparison.pro_recognized_pct,
@@ -590,6 +634,11 @@ async fn run_demo_from_env() -> Result<(), Box<dyn Error>> {
         pro_state.clone(),
         community_state.clone(),
         next_sequence,
+    );
+    demo::quality::spawn_demo_quality_task(
+        pro_state.clone(),
+        community_state.clone(),
+        next_quality_sequence,
     );
 
     let internal_listener = TcpListener::bind(internal_addr).await?;

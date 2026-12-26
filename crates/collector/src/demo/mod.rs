@@ -1,6 +1,7 @@
 pub(crate) mod behaviors;
 pub(crate) mod geo;
 pub(crate) mod policies;
+pub(crate) mod quality;
 pub(crate) mod seed;
 
 use std::collections::HashMap;

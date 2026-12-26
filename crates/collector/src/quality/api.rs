@@ -31,11 +31,13 @@ fn scope(
     headers: &HeaderMap,
     filters: &Filters,
 ) -> Result<String, Response> {
-    let Some(token) = crate::bearer_token(headers) else {
-        return Err(StatusCode::UNAUTHORIZED.into_response());
-    };
-    if crate::auth::verify_token(state, token).is_err() {
-        return Err(StatusCode::UNAUTHORIZED.into_response());
+    if !state.is_demo() {
+        let Some(token) = crate::bearer_token(headers) else {
+            return Err(StatusCode::UNAUTHORIZED.into_response());
+        };
+        if crate::auth::verify_token(state, token).is_err() {
+            return Err(StatusCode::UNAUTHORIZED.into_response());
+        }
     }
     let id = gateway(state).unwrap_or_default();
     if filters.get("gateway_id").is_some_and(|s| *s != id) {

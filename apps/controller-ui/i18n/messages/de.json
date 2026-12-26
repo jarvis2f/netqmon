@@ -87,6 +87,100 @@
     "theme": {
       "switchTheme": "Aktuelles Design: {theme}. Klicken zum Wechseln.",
       "themeTitle": "Design: {theme} (Klicken zum Wechseln)"
+    },
+    "demoBadge": "Demo",
+    "demoEnvironment": "Demo-Umgebung",
+    "demoEdition": {
+      "switcherAria": "Demo-Edition wechseln",
+      "community": "Community",
+      "pro": "Pro",
+      "upgradeCta": "Auf Pro upgraden",
+      "viewProPlans": "Vergleichen & Upgraden",
+      "compareCommunity": "Mit Community vergleichen",
+      "switchToPro": "Zu Pro wechseln",
+      "dismissBanner": "Vergleichsbanner ausblenden",
+      "qualityReadOnly": "Die Einstellungen für die Netzwerkqualität sind in dieser Demo-Umgebung schreibgeschützt. Wechseln Sie oben zwischen Pro und Community, um beide Editionen zu vergleichen.",
+      "banner": {
+        "overview": {
+          "proTitle": "Pro-Vorschau ({proPct}% Datenverkehr erkannt · {proApps} Apps)",
+          "proDesc": "Die Community-Edition enthält alle Monitoring- und Richtlinienfunktionen kostenlos ({commPct}% erkannt, {commApps} Apps). Wechseln Sie zu Community für den direkten Vergleich.",
+          "communityTitle": "Community-Ansicht ({commPct}% erkannt · ~{unrecPct}% Protokoll/Unbekannt)",
+          "communityDesc": "Alle Monitoring- und Richtlinienfunktionen sind in Community kostenlos. Wechseln Sie zu Pro, um zu sehen, wie 3.800+ Regeln {proApps} Apps ({proPct}% Abdeckung) und genaue Gerätemodelle erkennen."
+        },
+        "applications": {
+          "proTitle": "Pro-Regeln erkennen {proApps} Anwendungen ({proPct}% des Datenverkehrs)",
+          "proDesc": "Umfasst KI-, Gaming-, Streaming-, IoT-, Cloud-Backup- und VPN-Dienste. Wechseln Sie zu Community, um zu sehen, welche Flows auf TLS/QUIC oder Unbekannt zurückfallen.",
+          "communityTitle": "Community-Regeln erkennen {commApps} Kern-Apps ({unrecPct}% nicht identifiziert)",
+          "communityDesc": "Dienste wie Steam, OpenAI, Bilibili, WeChat, Tailscale und Synology erscheinen ohne Pro-Regeln als generisches Protokoll oder Unbekannt. Wechseln Sie zu Pro."
+        },
+        "insights": {
+          "proTitle": "Pro-Regeln halten unbekannten Datenverkehr nahe null ({proPct}% erkannt)",
+          "proDesc": "Wechseln Sie zur Community-Ansicht, um zu sehen, wie geringere Regelabdeckung bei demselben Gateway-Datenverkehr eine Warnung auslöst.",
+          "communityTitle": "Warnung für unbekannten Datenverkehr unter Community-Regeln ({unrecPct}% nicht erkannt)",
+          "communityDesc": "Pro-Regeln erweitern die Abdeckung auf 3.800+ wöchentlich aktualisierte Signaturen und lösen diese Warnung automatisch. Wechseln Sie zu Pro zum Vergleich."
+        },
+        "policies": {
+          "proTitle": "Die Richtlinien-Engine ist in Community 100% kostenlos — Pro erweitert die App-Erkennung",
+          "proDesc": "Pro-Regeln erkennen Apps wie Steam, OpenAI und Bilibili für präzise App-Limits und Sperren. Testen Sie die Entscheidungsvorschau im Vergleich zu Community.",
+          "communityTitle": "Community enthält die vollständige Richtlinien-Engine — Pro verbessert die App-Trefferquote",
+          "communityDesc": "Wenn eine App in Community nur als TLS/Unbekannt erkannt wird (z. B. Steam-Downloads), greifen App-Regeln nicht. Wechseln Sie zu Pro, um den Unterschied zu testen."
+        },
+        "quality": {
+          "proTitle": "Vorschau auf Netzwerkqualität Pro (tiefe TCP-Retransmissions, App-Qualität & Überlastungsereignisse)",
+          "proDesc": "Aktive Probes, Schnittstellenstatus und grundlegende Client-Latenz sind in Community kostenlos. Pro ergänzt tiefe TCP-Retransmission-Analysen, App-Qualitätszuordnung und Überlastungserkennung.",
+          "communityTitle": "Community-Netzwerkqualität (aktive Probes, Schnittstellenstatus & Basis-Client-Latenz)",
+          "communityDesc": "Wechseln Sie zu Pro, um tiefe TCP-Retransmissions, App-Qualitätszuordnung und Überlastungsereignisse mit Hauptverursachern freizuschalten."
+        }
+      },
+      "policyPreview": {
+        "title": "Pro- vs. Community-Richtlinienabgleich vergleichen",
+        "proHint": "In der Pro-Ansicht werden Steam-Downloads als \"steam\" (Konfidenz 0,97) erkannt und lösen \"Limit Steam game downloads\" aus.",
+        "communityHint": "In der Community-Ansicht bleibt Steam-Datenverkehr unbekannt (\"unknown\"), sodass App-Regeln wie \"Limit Steam game downloads\" nicht greifen.",
+        "fillProSample": "Steam-Beispiel laden (Pro: steam)",
+        "fillCommunitySample": "Steam-Beispiel laden (Community: unknown)"
+      },
+      "modal": {
+        "badge": "NetQMon Pro",
+        "title": "Dieselbe Open-Source-Engine. Tiefere Erkennung & Diagnose.",
+        "honestPromise": "Kern-Traffic-Monitoring, aktive Qualitäts-Probes, Speicher-Engine und Traffic-Richtlinien sind in Community 100% kostenlos. Pro ergänzt 3.800+ wöchentlich aktualisierte Regeln sowie Netzwerkqualität Pro (tiefe TCP-Diagnose, App-Qualität & Überlastungsereignisse).",
+        "liveMetricsHeading": "Gemessen an diesem 7-Tage-Live-Demo-Datensatz",
+        "metrics": {
+          "coverage": "Erkannter Datenverkehr",
+          "applications": "Erkannte Apps",
+          "devices": "Genaue Gerätemodelle"
+        },
+        "highlights": {
+          "rules": "3.800+ Regeln (vs. 2.600+ Community-Regeln)",
+          "devices": "Präzise Hardwaremodell- und OS-Erkennung",
+          "quality": "Tiefe TCP-Retransmissions & App-Qualitätszuordnung",
+          "congestion": "Automatische Überlastungserkennung & Ereignis-Timeline",
+          "policies": "Höhere Trefferquote für App-Sperren und Bandbreitenlimits",
+          "updates": "Wöchentliche Signatur-Synchronisation über NetQMon Cloud"
+        },
+        "plans": {
+          "monthly": {
+            "title": "Pro Monatlich",
+            "period": "/ Monat",
+            "note": "Flexible monatliche Abrechnung, jederzeit kündbar."
+          },
+          "annual": {
+            "title": "Pro Jährlich",
+            "period": "/ Jahr",
+            "badge": "37% sparen",
+            "note": "Bestes Preis-Leistungs-Verhältnis für laufende Updates."
+          },
+          "lifetime": {
+            "title": "Pro Lebenslang",
+            "period": "einmalig",
+            "badge": "Kein Abo",
+            "note": "Dauerhafte Lizenz + 1 Jahr Regel-Updates inklusive."
+          }
+        },
+        "selectPlan": "Plan wählen",
+        "primaryCta": "Preise & Pläne auf netqmon.com ansehen",
+        "trustNote": "3 Tage Geld-zurück-Garantie · Sicherer Checkout über Creem",
+        "close": "Dialog schließen"
+      }
     }
   },
   "topologyValues": {
@@ -1916,7 +2010,8 @@
       "supported": "Unterstützt",
       "unsupported": "Nicht unterstützt",
       "unknown": "Nicht verifiziert",
-      "degraded": "Eingeschränkt"
+      "degraded": "Eingeschränkt",
+      "demo": "Demo"
     },
     "overview": "Richtlinienübersicht",
     "deployment": "Richtlinienverteilung",
@@ -1932,7 +2027,8 @@
       "delivered": "WebSocket-Übertragung abgeschlossen",
       "offline": "Offline",
       "disabled": "Deaktiviert",
-      "not_deployed": "Keine Richtlinien zur Verteilung"
+      "not_deployed": "Keine Richtlinien zur Verteilung",
+      "demo": "Demo"
     },
     "desiredStage": "Soll",
     "deliveredStage": "Gesendet",
@@ -1952,7 +2048,8 @@
       "degraded": "Der Agent meldete, dass Richtlinien mit reduzierter Funktionalität laufen. Prüfen Sie Richtlinienzustand und Gerätefähigkeiten.",
       "unsupported": "Der Agent oder das Gerät unterstützt die Ausführung dieser Richtlinien nicht.",
       "failed": "Der Agent meldete einen Anwendungsfehler. Prüfen Sie Richtlinienzustand und Fehler unten.",
-      "disabled": "Die Richtlinienausführung ist deaktiviert."
+      "disabled": "Die Richtlinienausführung ist deaktiviert.",
+      "demo": "Zeigt Beispielrichtlinien ohne Agent-Bereitstellung oder Durchsetzungsbestätigung."
     },
     "lastAck": "Letzter Agent-Bericht: {time}",
     "lastHeartbeat": "Letzter Heartbeat: {time}",
@@ -2001,7 +2098,8 @@
       "partial": "Teilweise angewendet",
       "failed": "Fehlgeschlagen",
       "offline": "Offline",
-      "pending": "Ausstehend"
+      "pending": "Ausstehend",
+      "demo": "Demo"
     },
     "reasons": {
       "one_arm_icmp_redirects_enabled": "One-Arm-Weiterleitung ist aktiv und ICMP-Redirects sind aktiviert. Clients könnten das Upstream-Gateway erlernen und diese Richtlinie umgehen.",
@@ -2056,7 +2154,8 @@
       "agent_offline": "Der Collector ist nicht mit dem Agent verbunden.",
       "client_block_available": "Client-Sperre ist verfügbar.",
       "client_block_has_coverage_gaps": "Client-Sperre weist Abdeckungslücken auf.",
-      "client_block_unsupported": "Client-Sperre wird von diesem Agent oder dieser Topologie nicht unterstützt."
+      "client_block_unsupported": "Client-Sperre wird von diesem Agent oder dieser Topologie nicht unterstützt.",
+      "demo_read_only": "Demo-Richtlinien werden nicht in einem echten Netzwerk durchgesetzt."
     },
     "weekdays": {
       "mon": "Mo",
@@ -2230,7 +2329,9 @@
       "enable": "Soll-Zustand aktiviert",
       "disable": "Soll-Zustand deaktiviert",
       "delete": "Richtlinie gelöscht"
-    }
+    },
+    "demoTitle": "Traffic-Richtlinien-Demo",
+    "demoReadOnly": "Beispielrichtlinien dienen nur der Ansicht und Entscheidungsvorschau. Erstellen, Bearbeiten, Löschen und erneutes Veröffentlichen sind im Demo-Modus deaktiviert."
   },
   "states": {
     "empty": {

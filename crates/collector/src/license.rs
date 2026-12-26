@@ -202,6 +202,10 @@ impl LicenseCoordinator {
         self.quality.borrow().current(now())
     }
 
+    pub(crate) fn enable_demo_pro_quality(&self) {
+        self.quality.send_modify(quality::Access::enable_demo_pro);
+    }
+
     #[cfg(test)]
     pub(crate) fn publish_quality_identity_for_test(
         &self,

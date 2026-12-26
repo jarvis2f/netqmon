@@ -14,6 +14,7 @@ import {
 import { useEffect, useId, useState } from "react";
 import { useTranslations } from "use-intl";
 import { SidePanel } from "@/components/overlays/side-panel";
+import { useRuntimeMode } from "@/components/runtime-mode-provider";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -268,6 +269,8 @@ export function QualitySettings({
 }) {
   const t = useTranslations("quality");
   const a = useTranslations("common.actions");
+  const tDemo = useTranslations("common.demoEdition");
+  const { isDemo } = useRuntimeMode();
   const [base, setBase] = useState(data.config);
   const [draft, setDraft] = useState(base.desired);
   const [saving, setSaving] = useState(false);
@@ -281,7 +284,7 @@ export function QualitySettings({
   const conflict =
     error === "conflict" ||
     JSON.stringify(base.desired) !== JSON.stringify(config.desired);
-  const readOnly = locked || saving || conflict;
+  const readOnly = isDemo || locked || saving || conflict;
   const confirmed = draft.targets.some(
     (target) => target.enabled && target.confirmed,
   );
@@ -368,22 +371,24 @@ export function QualitySettings({
       subtitle={t("gatewayAck", { ack: config.ack_status })}
       footerActions={
         <div className="w-full space-y-2.5">
-          {(locked || conflict || error || invalid) && (
+          {(isDemo || locked || conflict || error || invalid) && (
             <div className="flex items-start gap-2 rounded-md border border-warning/30 bg-warning-soft/80 px-3 py-2 text-xs text-warning">
               <AlertTriangle
                 className="mt-0.5 size-3.5 shrink-0"
                 aria-hidden="true"
               />
               <p role="alert" className="leading-relaxed">
-                {t(
-                  locked
-                    ? status.gateway_id
-                      ? "local"
-                      : "notEnrolled"
-                    : conflict
-                      ? "conflict"
-                      : error || "confirmRequired",
-                )}
+                {isDemo
+                  ? tDemo("qualityReadOnly")
+                  : t(
+                      locked
+                        ? status.gateway_id
+                          ? "local"
+                          : "notEnrolled"
+                        : conflict
+                          ? "conflict"
+                          : error || "confirmRequired",
+                    )}
               </p>
             </div>
           )}
@@ -391,7 +396,7 @@ export function QualitySettings({
             <Button variant="outline" disabled={saving} onClick={onClose}>
               {a("cancel")}
             </Button>
-            {conflict ? (
+            {conflict && !isDemo ? (
               <Button disabled={saving} onClick={reset}>
                 {t("reload")}
               </Button>
@@ -399,7 +404,7 @@ export function QualitySettings({
               <Button
                 type="submit"
                 form="quality-settings"
-                disabled={saving || locked || invalid}
+                disabled={isDemo || saving || locked || invalid}
               >
                 {a("saveChanges")}
               </Button>
@@ -412,7 +417,8 @@ export function QualitySettings({
         id="quality-settings"
         onSubmit={(e) => {
           e.preventDefault();
-          if (!saving && !locked && !conflict && !invalid) void save();
+          if (!isDemo && !saving && !locked && !conflict && !invalid)
+            void save();
         }}
       >
         <fieldset className="min-w-0 space-y-5 text-xs">

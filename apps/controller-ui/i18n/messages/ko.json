@@ -87,6 +87,100 @@
     "theme": {
       "switchTheme": "현재 테마: {theme}. 클릭하여 테마를 전환하세요.",
       "themeTitle": "테마: {theme} (클릭하여 전환)"
+    },
+    "demoBadge": "데모",
+    "demoEnvironment": "데모 환경",
+    "demoEdition": {
+      "switcherAria": "데모 에디션 전환",
+      "community": "Community",
+      "pro": "Pro",
+      "upgradeCta": "Pro로 업그레이드",
+      "viewProPlans": "비교 및 업그레이드",
+      "compareCommunity": "Community와 비교",
+      "switchToPro": "Pro로 전환",
+      "dismissBanner": "비교 배너 닫기",
+      "qualityReadOnly": "이 데모 환경에서는 네트워크 품질 설정이 읽기 전용입니다. 상단에서 Pro와 Community를 전환하여 두 구성을 비교해 보세요.",
+      "banner": {
+        "overview": {
+          "proTitle": "Pro 미리보기 (트래픽 {proPct}% 식별 · 앱 {proApps}개)",
+          "proDesc": "Community 에디션에서도 모든 모니터링 및 정책 기능이 무료입니다 (식별률 {commPct}%, 앱 {commApps}개). Community로 전환해 나란히 비교해 보세요.",
+          "communityTitle": "Community 보기 (식별률 {commPct}% · 약 {unrecPct}% 프로토콜/미식별)",
+          "communityDesc": "모든 모니터링 및 정책 기능은 Community에서 무료입니다. Pro로 전환하여 3,800+ 규칙이 {proApps}개 앱({proPct}%)과 상세 기기 모델을 식별하는 모습을 확인하세요."
+        },
+        "applications": {
+          "proTitle": "Pro 규칙으로 {proApps}개 앱 식별 (전체 트래픽의 {proPct}%)",
+          "proDesc": "AI, 게임, 스트리밍, IoT, 클라우드 백업, VPN 서비스를 포함합니다. Community로 전환해 TLS/QUIC 또는 미식별로 표시되는 흐름을 비교하세요.",
+          "communityTitle": "Community 규칙으로 핵심 앱 {commApps}개 식별 ({unrecPct}% 미식별)",
+          "communityDesc": "Steam, OpenAI, Bilibili, WeChat, Tailscale, Synology 등은 Pro 규칙 없이 일반 프로토콜이나 미식별로 표시됩니다. Pro로 전환해 확인해 보세요."
+        },
+        "insights": {
+          "proTitle": "Pro 규칙으로 미식별 트래픽을 거의 0으로 유지 (식별률 {proPct}%)",
+          "proDesc": "Community 보기로 전환하면 동일한 게이트웨이 트래픽에서 미식별 트래픽 비율 경고가 발생하는 것을 확인할 수 있습니다.",
+          "communityTitle": "Community 규칙에서 미식별 트래픽 경고 발생 ({unrecPct}% 미식별)",
+          "communityDesc": "매주 업데이트되는 3,800+ Pro 시그니처로 이 경고를 자동으로 해소합니다. Pro로 전환해 비교해 보세요."
+        },
+        "policies": {
+          "proTitle": "정책 엔진은 Community에서 100% 무료 — Pro는 앱 수준 매칭을 강화",
+          "proDesc": "Steam, OpenAI, Bilibili 같은 앱을 정확히 식별해 앱별 속도 제한과 차단을 정밀하게 적용합니다. 결정 미리보기에서 Community와 비교해 보세요.",
+          "communityTitle": "Community에 전체 정책 엔진 포함 — Pro로 앱 규칙 적중률 향상",
+          "communityDesc": "Community에서 TLS/미식별로만 보이는 트래픽(예: Steam 다운로드)에는 앱별 규칙이 일치하지 않습니다. Pro로 전환해 차이를 테스트해 보세요."
+        },
+        "quality": {
+          "proTitle": "네트워크 품질 Pro 미리보기 (심층 TCP 재전송, 앱별 품질 및 혼잡 이벤트)",
+          "proDesc": "능동 프로브, 인터페이스 상태 및 기본 클라이언트 지연 시간은 Community에서 무료입니다. Pro는 심층 TCP 재전송 진단, 앱별 품질 귀속 및 혼잡 감지를 추가합니다.",
+          "communityTitle": "Community 네트워크 품질 보기 (능동 프로브, 인터페이스 상태 및 기본 지연)",
+          "communityDesc": "Pro로 전환하여 심층 TCP 재전송 지표, 앱별 품질 분석 및 주요 원인별 혼잡 이벤트 타임라인을 확인하세요."
+        }
+      },
+      "policyPreview": {
+        "title": "Pro vs Community 정책 매칭 비교",
+        "proHint": "Pro 보기에서는 Steam 다운로드가 \"steam\"(신뢰도 0.97)으로 식별되어 \"Limit Steam game downloads\" 정책에 일치합니다.",
+        "communityHint": "Community 보기에서는 Steam 트래픽이 미식별(\"unknown\")로 처리되어 앱별 규칙이 일치하지 않습니다.",
+        "fillProSample": "Steam 샘플 채우기 (Pro: steam)",
+        "fillCommunitySample": "Steam 샘플 채우기 (Community: unknown)"
+      },
+      "modal": {
+        "badge": "NetQMon Pro",
+        "title": "동일한 오픈소스 엔진. 더 깊은 식별과 품질 진단.",
+        "honestPromise": "핵심 트래픽 모니터링, 능동 품질 프로브, 스토리지 및 트래픽 정책은 Community에서 100% 무료입니다. Pro는 매주 업데이트되는 3,800+ 분류 규칙과 네트워크 품질 Pro(심층 TCP 진단, 앱 품질 귀속, 혼잡 이벤트)를 제공합니다.",
+        "liveMetricsHeading": "실시간 7일 데모 데이터셋 측정 비교",
+        "metrics": {
+          "coverage": "트래픽 식별률",
+          "applications": "식별된 앱 수",
+          "devices": "상세 기기 모델"
+        },
+        "highlights": {
+          "rules": "3,800+ Pro 규칙 (Community 2,600+ 대비)",
+          "devices": "정밀한 하드웨어 모델 및 OS 핑거프린팅",
+          "quality": "심층 TCP 재전송 진단 및 앱별 네트워크 품질 귀속",
+          "congestion": "자동 링크 혼잡 감지 및 주요 원인별 이벤트 타임라인",
+          "policies": "앱별 차단 및 속도 제한 규칙의 높은 적중률",
+          "updates": "NetQMon Cloud를 통한 매주 시그니처 자동 동기화"
+        },
+        "plans": {
+          "monthly": {
+            "title": "Pro 월간",
+            "period": "/ 월",
+            "note": "유연한 월간 결제, 언제든 해지 가능."
+          },
+          "annual": {
+            "title": "Pro 연간",
+            "period": "/ 년",
+            "badge": "37% 절약",
+            "note": "매주 규칙 업데이트를 위한 가장 합리적인 요금제."
+          },
+          "lifetime": {
+            "title": "Pro 평생 라이선스",
+            "period": "일회성",
+            "badge": "구독 없음",
+            "note": "영구 라이선스 + 1년 규칙 업데이트 포함."
+          }
+        },
+        "selectPlan": "플랜 선택",
+        "primaryCta": "netqmon.com에서 요금제 확인하기",
+        "trustNote": "3일 환불 보장 · Creem 안전 결제",
+        "close": "대화상자 닫기"
+      }
     }
   },
   "topologyValues": {
@@ -1916,7 +2010,8 @@
       "supported": "지원됨",
       "unsupported": "지원되지 않음",
       "unknown": "미확인",
-      "degraded": "성능 저하"
+      "degraded": "성능 저하",
+      "demo": "데모"
     },
     "overview": "정책 개요",
     "deployment": "정책 배포",
@@ -1932,7 +2027,8 @@
       "delivered": "WebSocket 전송 완료",
       "offline": "오프라인",
       "disabled": "비활성화됨",
-      "not_deployed": "배포할 정책 없음"
+      "not_deployed": "배포할 정책 없음",
+      "demo": "데모"
     },
     "desiredStage": "원하는 상태",
     "deliveredStage": "전송됨",
@@ -1952,7 +2048,8 @@
       "degraded": "Agent가 제한된 기능으로 정책이 실행 중이라고 보고했습니다. 정책 상태와 기기 기능을 검토하세요.",
       "unsupported": "Agent 또는 기기가 이 정책들의 실행을 지원하지 않습니다.",
       "failed": "Agent가 적용 실패를 보고했습니다. 아래에서 정책 상태와 오류를 검토하세요.",
-      "disabled": "정책 집행이 비활성화되어 있습니다."
+      "disabled": "정책 집행이 비활성화되어 있습니다.",
+      "demo": "에이전트 배포나 적용 확인 없이 예시 정책을 표시합니다."
     },
     "lastAck": "마지막 Agent 보고: {time}",
     "lastHeartbeat": "마지막 하트비트: {time}",
@@ -2001,7 +2098,8 @@
       "partial": "부분 적용됨",
       "failed": "실패",
       "offline": "오프라인",
-      "pending": "대기 중"
+      "pending": "대기 중",
+      "demo": "데모"
     },
     "reasons": {
       "one_arm_icmp_redirects_enabled": "원암 포워딩이 활성화되어 있고 ICMP 리다이렉트가 켜져 있습니다. 클라이언트가 업스트림 게이트웨이를 학습해 이 정책을 우회할 수 있습니다.",
@@ -2056,7 +2154,8 @@
       "agent_offline": "Collector가 Agent에 연결되어 있지 않습니다.",
       "client_block_available": "클라이언트 차단을 사용할 수 있습니다.",
       "client_block_has_coverage_gaps": "클라이언트 차단에 커버리지 공백이 있습니다.",
-      "client_block_unsupported": "이 Agent 또는 토폴로지에서는 클라이언트 차단을 지원하지 않습니다."
+      "client_block_unsupported": "이 Agent 또는 토폴로지에서는 클라이언트 차단을 지원하지 않습니다.",
+      "demo_read_only": "데모 정책은 실제 네트워크에 적용되지 않습니다."
     },
     "weekdays": {
       "mon": "월",
@@ -2230,7 +2329,9 @@
       "enable": "원하는 상태 활성화됨",
       "disable": "원하는 상태 비활성화됨",
       "delete": "정책 삭제됨"
-    }
+    },
+    "demoTitle": "트래픽 정책 데모",
+    "demoReadOnly": "예시 정책은 조회 및 결정 미리보기 전용입니다. 데모 환경에서는 생성, 수정, 삭제 및 재배포가 비활성화되어 있습니다."
   },
   "states": {
     "empty": {

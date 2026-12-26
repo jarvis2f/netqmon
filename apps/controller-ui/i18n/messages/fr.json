@@ -87,6 +87,100 @@
     "theme": {
       "switchTheme": "Thème actuel : {theme}. Cliquez pour changer de thème.",
       "themeTitle": "Thème : {theme} (cliquer pour basculer)"
+    },
+    "demoBadge": "Démo",
+    "demoEnvironment": "Environnement de démo",
+    "demoEdition": {
+      "switcherAria": "Changer d'édition de démo",
+      "community": "Community",
+      "pro": "Pro",
+      "upgradeCta": "Passer à Pro",
+      "viewProPlans": "Comparer & Passer à Pro",
+      "compareCommunity": "Comparer avec Community",
+      "switchToPro": "Passer en vue Pro",
+      "dismissBanner": "Masquer la bannière de comparaison",
+      "qualityReadOnly": "Les paramètres de qualité réseau sont en lecture seule dans cette démo. Basculez entre Pro et Community dans l'en-tête pour comparer les deux éditions.",
+      "banner": {
+        "overview": {
+          "proTitle": "Aperçu Pro ({proPct}% du trafic reconnu · {proApps} applications)",
+          "proDesc": "L'édition Community inclut gratuitement toute la surveillance et les politiques ({commPct}% reconnu, {commApps} apps). Passez à Community pour comparer côte à côte.",
+          "communityTitle": "Vue Community ({commPct}% reconnu · ~{unrecPct}% en protocole/inconnu)",
+          "communityDesc": "La surveillance et les politiques sont gratuites dans Community. Passez en vue Pro pour voir comment 3 800+ règles identifient {proApps} apps ({proPct}% de couverture) et les modèles d'appareils."
+        },
+        "applications": {
+          "proTitle": "Les règles Pro identifient {proApps} applications ({proPct}% du trafic)",
+          "proDesc": "Inclut IA, jeux, streaming, IoT, sauvegarde cloud et VPN. Passez à Community pour voir quels flux retombent en TLS/QUIC ou Inconnu.",
+          "communityTitle": "Les règles Community identifient {commApps} apps clés ({unrecPct}% non identifié)",
+          "communityDesc": "Des services comme Steam, OpenAI, Bilibili, WeChat, Tailscale et Synology apparaissent comme protocole générique ou Inconnu sans les règles Pro. Passez à Pro pour les révéler."
+        },
+        "insights": {
+          "proTitle": "Les règles Pro maintiennent le trafic inconnu proche de zéro ({proPct}% reconnu)",
+          "proDesc": "Passez en vue Community pour voir comment une couverture réduite déclenche une alerte de trafic inconnu sur le même trafic.",
+          "communityTitle": "Alerte de trafic inconnu déclenchée sous Community ({unrecPct}% non reconnu)",
+          "communityDesc": "Les règles Pro étendent la couverture à 3 800+ signatures mises à jour chaque semaine et résolvent cette alerte automatiquement. Passez à Pro pour comparer."
+        },
+        "policies": {
+          "proTitle": "Le moteur de politiques est 100% gratuit dans Community — Pro améliore le ciblage par app",
+          "proDesc": "Les règles Pro identifient Steam, OpenAI et Bilibili pour appliquer précisément limites et blocages. Testez l'aperçu de décision et comparez avec Community.",
+          "communityTitle": "Community inclut tout le moteur de politiques — Pro augmente le taux de correspondance",
+          "communityDesc": "Lorsqu'une application n'est vue qu'en TLS/Inconnu (ex. Steam), les règles applicatives ne correspondent pas. Passez à Pro pour tester la différence."
+        },
+        "quality": {
+          "proTitle": "Aperçu Qualité Réseau Pro (retransmissions TCP approfondies, qualité par app & congestion)",
+          "proDesc": "Les sondes actives, la santé des interfaces et la latence client de base sont gratuites dans Community. Pro ajoute l'analyse TCP approfondie, la qualité par app et la détection de congestion.",
+          "communityTitle": "Vue Qualité Réseau Community (sondes actives, interfaces & latence client de base)",
+          "communityDesc": "Passez en vue Pro pour débloquer les retransmissions TCP approfondies, l'attribution par application et la chronologie des événements de congestion."
+        }
+      },
+      "policyPreview": {
+        "title": "Comparer la correspondance des politiques Pro vs Community",
+        "proHint": "En vue Pro, les téléchargements Steam sont reconnus comme \"steam\" (confiance 0,97) et correspondent à \"Limit Steam game downloads\".",
+        "communityHint": "En vue Community, le trafic Steam reste inconnu (\"unknown\") et les règles applicatives comme \"Limit Steam game downloads\" ne s'appliquent pas.",
+        "fillProSample": "Charger l'exemple Steam (Pro : steam)",
+        "fillCommunitySample": "Charger l'exemple Steam (Community : unknown)"
+      },
+      "modal": {
+        "badge": "NetQMon Pro",
+        "title": "Même moteur open-source. Couverture et diagnostic approfondis.",
+        "honestPromise": "La surveillance du trafic, les sondes actives, le stockage et les politiques sont 100% gratuits dans Community. Pro ajoute 3 800+ règles mises à jour chaque semaine ainsi que Qualité Réseau Pro (TCP approfondi, qualité par app et congestion).",
+        "liveMetricsHeading": "Mesuré sur ce jeu de données de démo sur 7 jours",
+        "metrics": {
+          "coverage": "Trafic reconnu",
+          "applications": "Apps identifiées",
+          "devices": "Modèles d'appareils précis"
+        },
+        "highlights": {
+          "rules": "3 800+ règles (contre 2 600+ en Community)",
+          "devices": "Empreinte précise du matériel et du système d'exploitation",
+          "quality": "Retransmissions TCP approfondies & qualité par application",
+          "congestion": "Détection automatique de congestion & chronologie des événements",
+          "policies": "Taux de correspondance accru pour les blocages et limites par app",
+          "updates": "Synchronisation hebdomadaire des signatures via NetQMon Cloud"
+        },
+        "plans": {
+          "monthly": {
+            "title": "Pro Mensuel",
+            "period": "/ mois",
+            "note": "Facturation mensuelle flexible, annulable à tout moment."
+          },
+          "annual": {
+            "title": "Pro Annuel",
+            "period": "/ an",
+            "badge": "Économisez 37%",
+            "note": "Meilleur rapport qualité-prix pour les mises à jour hebdomadaires."
+          },
+          "lifetime": {
+            "title": "Pro À vie",
+            "period": "paiement unique",
+            "badge": "Sans abonnement",
+            "note": "Licence permanente + 1 an de mises à jour inclus."
+          }
+        },
+        "selectPlan": "Choisir ce forfait",
+        "primaryCta": "Voir les tarifs sur netqmon.com",
+        "trustNote": "Garantie satisfait ou remboursé 3 jours · Paiement sécurisé Creem",
+        "close": "Fermer la fenêtre"
+      }
     }
   },
   "topologyValues": {
@@ -1916,7 +2010,8 @@
       "supported": "Pris en charge",
       "unsupported": "Non pris en charge",
       "unknown": "Non vérifié",
-      "degraded": "Dégradé"
+      "degraded": "Dégradé",
+      "demo": "Démo"
     },
     "overview": "Vue d'ensemble des politiques",
     "deployment": "Distribution des politiques",
@@ -1932,7 +2027,8 @@
       "delivered": "Écriture WebSocket terminée",
       "offline": "Hors ligne",
       "disabled": "Désactivée",
-      "not_deployed": "Aucune politique à distribuer"
+      "not_deployed": "Aucune politique à distribuer",
+      "demo": "Démo"
     },
     "desiredStage": "Souhaitée",
     "deliveredStage": "Envoyée",
@@ -1952,7 +2048,8 @@
       "degraded": "L'Agent a signalé des politiques fonctionnant avec des capacités réduites. Vérifiez les états des politiques et les capacités de l'appareil.",
       "unsupported": "L'Agent ou l'appareil ne prend pas en charge l'exécution de ces politiques.",
       "failed": "L'Agent a signalé un échec d'application. Vérifiez les états et erreurs des politiques ci-dessous.",
-      "disabled": "L'exécution des politiques est désactivée."
+      "disabled": "L'exécution des politiques est désactivée.",
+      "demo": "Affiche des politiques d'exemple sans déploiement ni confirmation d'agent."
     },
     "lastAck": "Dernier rapport de l'Agent : {time}",
     "lastHeartbeat": "Dernier battement : {time}",
@@ -2001,7 +2098,8 @@
       "partial": "Partiellement appliquée",
       "failed": "Échec",
       "offline": "Hors ligne",
-      "pending": "En attente"
+      "pending": "En attente",
+      "demo": "Démo"
     },
     "reasons": {
       "one_arm_icmp_redirects_enabled": "Le transfert one-arm est actif et les redirections ICMP sont activées. Les clients peuvent apprendre la passerelle amont et contourner cette politique.",
@@ -2056,7 +2154,8 @@
       "agent_offline": "Le Collecteur n'est pas connecté à l'Agent.",
       "client_block_available": "Le blocage client est disponible.",
       "client_block_has_coverage_gaps": "Le blocage client présente des lacunes de couverture.",
-      "client_block_unsupported": "Le blocage client n'est pas pris en charge par cet Agent ou cette topologie."
+      "client_block_unsupported": "Le blocage client n'est pas pris en charge par cet Agent ou cette topologie.",
+      "demo_read_only": "Les politiques de démo ne sont pas appliquées sur un réseau réel."
     },
     "weekdays": {
       "mon": "Lun",
@@ -2230,7 +2329,9 @@
       "enable": "État souhaité activé",
       "disable": "État souhaité désactivé",
       "delete": "Politique supprimée"
-    }
+    },
+    "demoTitle": "Démo des politiques de trafic",
+    "demoReadOnly": "Les politiques d'exemple sont en lecture seule et destinées à l'aperçu de décision. La création, la modification, la suppression et la republication sont désactivées en démo."
   },
   "states": {
     "empty": {
