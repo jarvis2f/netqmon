@@ -13,8 +13,9 @@ use std::{
 use netqmon_classifier_client::{
     ClassificationBatchResult, ClassificationEvidence, ClassificationResult, ClassifiedEntity,
     ClassifierEntitlement, ClassifierHealth, ClassifierVersion, ClientRequest,
-    DeviceEvidenceResult, EntityKind, EntityMetadata, FlowSampleMatchBatchResult,
-    FlowSampleMatchResult, MetadataBatchResult, RuleStats, RuleVersion, ServerResponse,
+    DeviceEvidenceResult, EntityKind, EntityMetadata, FlowSampleApplicationMatch,
+    FlowSampleMatchBatchResult, FlowSampleMatchResult, Handshake, MetadataBatchResult,
+    QualityResult, RuleStats, RuleVersion, ServerResponse,
 };
 
 const MOCK_CLASSIFIER_VERSION: &str = "mock-1.0.0";
@@ -23,6 +24,9 @@ const MOCK_RULE_VERSION: &str = "mock-community-2026.09";
 #[derive(Clone)]
 struct MockState {
     entitlement: ClassifierEntitlement,
+    sample_match_requests: u64,
+    signature_match_count: u64,
+    signature_match_application_count: u64,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -33,6 +37,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let listener = UnixListener::bind(&socket_path)?;
     let state = Arc::new(Mutex::new(MockState {
         entitlement: community_entitlement(),
+        sample_match_requests: 0,
+        signature_match_count: 0,
+        signature_match_application_count: 0,
     }));
 
     for stream in listener.incoming() {
@@ -117,12 +124,21 @@ fn response_for(request: ClientRequest, state: &Arc<Mutex<MockState>>) -> Server
         ClientRequest::Handshake {
             request_id,
             handshake,
-        } => ServerResponse::Handshake {
-            request_id,
-            handshake,
-            accepted: true,
-            error: None,
-        },
+        } => {
+            let mut capabilities = handshake.capabilities;
+            if !capabilities.iter().any(|cap| cap == "quality_pro_v1") {
+                capabilities.push("quality_pro_v1".to_owned());
+            }
+            ServerResponse::Handshake {
+                request_id,
+                handshake: Handshake {
+                    capabilities,
+                    ..handshake
+                },
+                accepted: true,
+                error: None,
+            }
+        }
         ClientRequest::MatchFlowSamplesBatch {
             request_id,
             request,
@@ -132,8 +148,10 @@ fn response_for(request: ClientRequest, state: &Arc<Mutex<MockState>>) -> Server
                 entries: request
                     .entries
                     .iter()
-                    .map(|entry| FlowSampleMatchResult {
-                        matches: mock_signature_matches(entry),
+                    .map(|entry| {
+                        let matches = mock_signature_matches(entry);
+                        record_sample_match(state, &matches);
+                        FlowSampleMatchResult { matches }
                     })
                     .collect(),
                 errors: Vec::new(),
@@ -157,12 +175,14 @@ fn response_for(request: ClientRequest, state: &Arc<Mutex<MockState>>) -> Server
         ClientRequest::MatchFlowSamples {
             request_id,
             request,
-        } => ServerResponse::FlowSampleMatch {
-            request_id,
-            result: FlowSampleMatchResult {
-                matches: mock_signature_matches(&request),
-            },
-        },
+        } => {
+            let matches = mock_signature_matches(&request);
+            record_sample_match(state, &matches);
+            ServerResponse::FlowSampleMatch {
+                request_id,
+                result: FlowSampleMatchResult { matches },
+            }
+        }
         ClientRequest::Health { request_id } => ServerResponse::Health {
             request_id,
             health: ClassifierHealth {
@@ -244,6 +264,35 @@ fn response_for(request: ClientRequest, state: &Arc<Mutex<MockState>>) -> Server
                 public_key: "00".repeat(32),
             },
         },
+        ClientRequest::EvaluateQualityCongestion {
+            request_id,
+            installation_id: _,
+            streams,
+        } => ServerResponse::QualityCongestion {
+            request_id,
+            results: streams
+                .iter()
+                .map(|stream| QualityResult {
+                    checkpoint: stream.checkpoint.clone().unwrap_or_else(|| {
+                        format!(
+                            "mock-checkpoint:{}:{}:{}",
+                            stream.path_id, stream.family, stream.direction
+                        )
+                    }),
+                    events: Vec::new(),
+                    removed_event_ids: Vec::new(),
+                })
+                .collect(),
+        },
+    }
+}
+
+fn record_sample_match(state: &Arc<Mutex<MockState>>, matches: &[FlowSampleApplicationMatch]) {
+    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    state.sample_match_requests += 1;
+    if !matches.is_empty() {
+        state.signature_match_count += 1;
+        state.signature_match_application_count += matches.len() as u64;
     }
 }
 
@@ -490,20 +539,21 @@ fn community_entitlement() -> ClassifierEntitlement {
 }
 
 fn mock_stats(state: &Arc<Mutex<MockState>>) -> RuleStats {
+    let state = state.lock().unwrap_or_else(PoisonError::into_inner);
     RuleStats {
         application_count: 3,
         selfhost_application_count: 1,
         client_count: 1,
         protocol_count: 2,
         rule_version: state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .entitlement
             .rule_version
             .clone()
             .unwrap_or_else(|| MOCK_RULE_VERSION.to_owned()),
         updated_at_unix_ms: 1_800_000_000_000,
-        ..Default::default()
+        sample_match_requests: state.sample_match_requests,
+        signature_match_count: state.signature_match_count,
+        signature_match_application_count: state.signature_match_application_count,
     }
 }
 
@@ -512,13 +562,17 @@ mod tests {
     use super::*;
     use netqmon_classifier_client::{
         AllowedRule, ApplicationSignatureEvidence, ClassificationBatchRequest,
-        ClassificationRequest, EntitlementLease, FlowSampleMatchRequest, SamplePacketDirection,
+        ClassificationRequest, EntitlementLease, FlowSampleMatchBatchRequest,
+        FlowSampleMatchRequest, QualityStream, QualityWindow, SamplePacketDirection,
         SamplePacketInput,
     };
 
     fn state() -> Arc<Mutex<MockState>> {
         Arc::new(Mutex::new(MockState {
             entitlement: community_entitlement(),
+            sample_match_requests: 0,
+            signature_match_count: 0,
+            signature_match_application_count: 0,
         }))
     }
 
@@ -529,6 +583,7 @@ mod tests {
     ) -> ClassificationRequest {
         ClassificationRequest {
             entry_id: entry_id.to_owned(),
+            domain_only: false,
             domain: domain.map(str::to_owned),
             remote_ip: None,
             remote_asn: None,
@@ -553,6 +608,7 @@ mod tests {
                         request("claude", Some("claude.ai"), Some(443)),
                         request("bittorrent", None, Some(51_413)),
                     ],
+                    expected_rule_context: None,
                 },
             },
             &state(),
@@ -636,11 +692,13 @@ mod tests {
                         direction: SamplePacketDirection::Upload,
                         captured_length: u32::try_from(miss.len()).unwrap(),
                         payload: miss,
+                        payload_b64: None,
                     },
                     SamplePacketInput {
                         direction: SamplePacketDirection::Upload,
                         captured_length: u32::try_from(hit.len()).unwrap(),
                         payload: hit,
+                        payload_b64: None,
                     },
                 ]),
             },
@@ -661,6 +719,7 @@ mod tests {
                     direction: SamplePacketDirection::Upload,
                     captured_length: u32::try_from(udp.len()).unwrap(),
                     payload: udp,
+                    payload_b64: None,
                 }]),
             },
             &state(),
@@ -686,6 +745,7 @@ mod tests {
                 request_id: "batch".to_owned(),
                 request: ClassificationBatchRequest {
                     entries: vec![entry],
+                    expected_rule_context: None,
                 },
             },
             &state(),
@@ -780,6 +840,7 @@ mod tests {
             ClientRequest::ApplyEntitlement {
                 request_id: "apply".to_owned(),
                 entitlement: EntitlementLease {
+                    signed_entitlement: None,
                     edition: "pro".to_owned(),
                     license_status: "active".to_owned(),
                     lease_valid_until: 1_800_000_000,
@@ -808,5 +869,180 @@ mod tests {
             ServerResponse::EntitlementStatus { entitlement: ClassifierEntitlement { edition, rule_version: Some(rule_version), .. }, .. }
                 if edition == "pro" && rule_version == "pro-2026.09"
         ));
+    }
+
+    #[test]
+    fn handshake_advertises_quality_capability_without_dropping_requested_ones() {
+        let response = response_for(
+            ClientRequest::Handshake {
+                request_id: "handshake".to_owned(),
+                handshake: Handshake {
+                    min_protocol_version: 1,
+                    max_protocol_version: 1,
+                    capabilities: vec!["classify_batch_v2".to_owned(), "payload_b64_v1".to_owned()],
+                    max_frame_bytes: 4 * 1024 * 1024,
+                },
+            },
+            &state(),
+        );
+        let ServerResponse::Handshake {
+            handshake,
+            accepted: true,
+            ..
+        } = response
+        else {
+            panic!("mock returned the wrong handshake response");
+        };
+        assert!(
+            handshake
+                .capabilities
+                .iter()
+                .any(|cap| cap == "classify_batch_v2")
+        );
+        assert!(
+            handshake
+                .capabilities
+                .iter()
+                .any(|cap| cap == "payload_b64_v1")
+        );
+        assert!(
+            handshake
+                .capabilities
+                .iter()
+                .any(|cap| cap == "quality_pro_v1")
+        );
+        assert_eq!(
+            handshake
+                .capabilities
+                .iter()
+                .filter(|cap| cap.as_str() == "quality_pro_v1")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn evaluates_quality_streams_with_opaque_checkpoints() {
+        let streams = vec![
+            QualityStream {
+                gateway_id: "gateway-1".to_owned(),
+                path_id: "wan".to_owned(),
+                family: "ipv4".to_owned(),
+                direction: "upload".to_owned(),
+                checkpoint: Some("opaque-token".to_owned()),
+                windows: vec![QualityWindow {
+                    bucket_start: 1_800_000_000,
+                    utilization_permille: Some(550),
+                    rtt_ms: Some(24),
+                    target_count: 2,
+                    elevated_targets: 1,
+                    target_rtts: vec![],
+                    qdisc_drops: 3,
+                    retransmits: 4,
+                    gap: true,
+                    route_changed: false,
+                }],
+            },
+            QualityStream {
+                gateway_id: "gateway-1".to_owned(),
+                path_id: "wan".to_owned(),
+                family: "ipv6".to_owned(),
+                direction: "download".to_owned(),
+                checkpoint: None,
+                windows: vec![],
+            },
+        ];
+        let response = response_for(
+            ClientRequest::EvaluateQualityCongestion {
+                request_id: "quality-1".to_owned(),
+                installation_id: "install-1".to_owned(),
+                streams,
+            },
+            &state(),
+        );
+        let ServerResponse::QualityCongestion {
+            request_id,
+            results,
+        } = response
+        else {
+            panic!("mock returned the wrong quality response");
+        };
+        assert_eq!(request_id, "quality-1");
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].checkpoint, "opaque-token");
+        assert_eq!(results[1].checkpoint, "mock-checkpoint:wan:ipv6:download");
+        assert!(results.iter().all(|result| result.events.is_empty()));
+        assert!(
+            results
+                .iter()
+                .all(|result| result.removed_event_ids.is_empty())
+        );
+    }
+
+    #[test]
+    fn signature_matches_update_diagnostic_counters() {
+        let state = state();
+        let hit = ipv4_tcp_packet(&[0x33, 0x66, 0x00, 0x0b, 0xff]);
+        let miss = ipv4_tcp_packet(&[0x33, 0x66, 0x00, 0x0c, 0xff]);
+        let batch = response_for(
+            ClientRequest::MatchFlowSamplesBatch {
+                request_id: "batch-samples".to_owned(),
+                request: FlowSampleMatchBatchRequest {
+                    entries: vec![
+                        sample_request(vec![SamplePacketInput {
+                            direction: SamplePacketDirection::Upload,
+                            captured_length: u32::try_from(miss.len()).unwrap(),
+                            payload: miss,
+                            payload_b64: None,
+                        }]),
+                        sample_request(vec![SamplePacketInput {
+                            direction: SamplePacketDirection::Upload,
+                            captured_length: u32::try_from(hit.len()).unwrap(),
+                            payload: hit,
+                            payload_b64: None,
+                        }]),
+                    ],
+                    expected_rule_context: None,
+                },
+            },
+            &state,
+        );
+        let ServerResponse::MatchFlowSamplesBatch { result, .. } = batch else {
+            panic!("mock returned the wrong batch response");
+        };
+        assert!(result.entries[0].matches.is_empty());
+        assert_eq!(result.entries[1].matches.len(), 1);
+        assert_eq!(result.entries[1].matches[0].signature_hits, 1);
+
+        let single = response_for(
+            ClientRequest::MatchFlowSamples {
+                request_id: "single-sample".to_owned(),
+                request: sample_request(vec![SamplePacketInput {
+                    direction: SamplePacketDirection::Download,
+                    captured_length: 5,
+                    payload: ipv4_udp_packet(&[0x28, 0x28, 0x00]),
+                    payload_b64: None,
+                }]),
+            },
+            &state,
+        );
+        let ServerResponse::FlowSampleMatch { result, .. } = single else {
+            panic!("mock returned the wrong sample response");
+        };
+        assert_eq!(result.matches[0].application_id, "qq_speed");
+
+        let stats = response_for(
+            ClientRequest::RuleStats {
+                request_id: "stats".to_owned(),
+            },
+            &state,
+        );
+        let ServerResponse::RuleStats { stats, .. } = stats else {
+            panic!("mock returned the wrong stats response");
+        };
+        assert_eq!(stats.sample_match_requests, 3);
+        assert_eq!(stats.signature_match_count, 2);
+        assert_eq!(stats.signature_match_application_count, 2);
+        assert_eq!(stats.application_count, 3);
     }
 }

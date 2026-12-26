@@ -16,6 +16,7 @@ use netqmon_storage::query::{
 
 use super::*;
 use crate::QueryContext;
+use crate::query_api::settings::AuxiliaryFiles;
 use crate::realtime::RealtimeSnapshot;
 
 #[derive(Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -2307,6 +2308,7 @@ impl StoreQueries {
         inner: &QueryContext<'_>,
         topology: Option<crate::realtime::TopologySummarySnapshot>,
         sampling: Value,
+        files: AuxiliaryFiles<'_>,
     ) -> Result<DiagnosticsPlan, Response> {
         let result = (|| -> Result<DiagnosticsPlan, ApiError> {
             let budget = self.engine.session_scan_budget();
@@ -2322,6 +2324,7 @@ impl StoreQueries {
             if let Some((session_records, groups, truncated, coverage_from)) = cached {
                 let response = self.finish_diagnostics_inner(
                     inner,
+                    files,
                     topology,
                     sampling,
                     counts,
@@ -2361,6 +2364,7 @@ impl StoreQueries {
     pub(crate) fn finish_diagnostics(
         &self,
         inner: &QueryContext<'_>,
+        files: AuxiliaryFiles<'_>,
         topology: Option<crate::realtime::TopologySummarySnapshot>,
         sampling: Value,
         counts: netqmon_storage::engine::SessionCountsSummary,
@@ -2372,6 +2376,7 @@ impl StoreQueries {
     ) -> Response {
         self.finish_diagnostics_inner(
             inner,
+            files,
             topology,
             sampling,
             counts,
@@ -2390,6 +2395,7 @@ impl StoreQueries {
     fn finish_diagnostics_inner(
         &self,
         inner: &QueryContext<'_>,
+        files: AuxiliaryFiles<'_>,
         topology: Option<crate::realtime::TopologySummarySnapshot>,
         sampling: Value,
         counts: netqmon_storage::engine::SessionCountsSummary,
@@ -2542,7 +2548,15 @@ impl StoreQueries {
             };
             let traffic_disk = self.backend.disk_usage()?;
             let parquet_bytes = traffic_disk.parquet_bytes();
+            let (policy, quality) = files.sizes(connection.path().map(std::path::Path::new));
+            let control_plane = sqlite_bytes;
+            let sqlite_bytes = control_plane
+                .saturating_add(policy.unwrap_or_default())
+                .saturating_add(quality.unwrap_or_default());
             let storage_usage = json!({
+                "control_plane_bytes": control_plane,
+                "policy_bytes": policy,
+                "quality_bytes": quality,
                 "sqlite_bytes": sqlite_bytes,
                 "parquet_bytes": parquet_bytes,
                 "traffic_archive_bytes": traffic_disk.traffic_archive_bytes,

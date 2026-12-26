@@ -11,6 +11,10 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::{BoxError, Router};
 use futures_util::StreamExt;
+use netqmon_protocol::PROTOCOL_VERSION;
+use netqmon_protocol::quality as quality_protocol;
+use netqmon_protocol::v1::{EnrollRequest, EnrollResponse, QualitySettings, QualityTarget};
+use prost::Message;
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
 use tower::ServiceExt;
@@ -700,4 +704,313 @@ async fn asset_subdirectories_do_not_redirect_or_fallback_to_spa() {
         "public, max-age=31536000, immutable"
     );
     assert_eq!(to_bytes(file.into_body(), 1024).await.unwrap(), SUB_JS);
+}
+
+async fn enroll_quality_gateway(state: &CollectorState) -> String {
+    let request = EnrollRequest {
+        enrollment_token: super::ENROLLMENT_TOKEN.to_owned(),
+        agent_version: "0.1.0".to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        boot_id: "quality-ui-boot".to_owned(),
+        gateway_name: "quality-ui-gateway".to_owned(),
+    };
+    let public = crate::public_router(state.clone());
+    let response = public
+        .oneshot(
+            Request::post("/v1/ingest/enroll")
+                .header(header::CONTENT_TYPE, "application/x-protobuf")
+                .body(Body::from(request.encode_to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    EnrollResponse::decode(body.as_ref()).unwrap().gateway_id
+}
+
+async fn submit_credentials(app: &Router, path: &str) -> String {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(path)
+                .header(header::HOST, HOST)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username": "admin", "password": "strongpassword12"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let set_cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+    set_cookie.split(';').next().unwrap().to_owned()
+}
+
+fn active_quality_settings(upload_bps: u64, download_bps: u64) -> Value {
+    json!(QualitySettings {
+        enabled: true,
+        passive_enabled: true,
+        active_enabled: true,
+        upload_bps,
+        download_bps,
+        targets: vec![QualityTarget {
+            id: "target-1".to_owned(),
+            label: "HTTPS probe".to_owned(),
+            host: "example.com".to_owned(),
+            family: "ipv4".to_owned(),
+            method: "https".to_owned(),
+            port: 443,
+            path: "health".to_owned(),
+            interval_seconds: 10,
+            timeout_ms: 200,
+            enabled: true,
+            confirmed: true,
+        }],
+        ..QualitySettings::default()
+    })
+}
+
+fn quality_put_request(
+    uri: &str,
+    cookie: &str,
+    origin: Option<&str>,
+    body: &Value,
+) -> Request<Body> {
+    let mut request = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::HOST, HOST)
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(origin) = origin {
+        request = request.header(header::ORIGIN, origin);
+    }
+    request.body(Body::from(body.to_string())).unwrap()
+}
+
+#[tokio::test]
+async fn quality_api_requires_ui_session_and_rejects_cross_origin_mutations() {
+    let dist = tempdir().unwrap();
+    let state = test_state();
+    let gateway_id = enroll_quality_gateway(&state).await;
+    let internal = internal_router(state.clone());
+    let app = ui::listener::router(dist.path(), state, Arc::from(SECRET), internal);
+
+    for cookie in [None, Some("netqmon_session=invalid")] {
+        assert_json(
+            get(&app, "/api/quality/status", cookie).await,
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "unauthorized"}),
+        )
+        .await;
+    }
+
+    let cookie = submit_credentials(&app, "/api/auth/setup").await;
+    let status = get(&app, "/api/quality/status", Some(&cookie)).await;
+    assert_eq!(status.status(), StatusCode::OK);
+    assert_eq!(status.headers()[header::CONTENT_TYPE], "application/json");
+    let status_body = parse_json(status).await;
+    assert_eq!(status_body["data"]["gateway_id"], gateway_id);
+    assert_eq!(status_body["data"]["pro"], false);
+    assert_json(
+        get(&app, "/internal/quality/status", Some(&cookie)).await,
+        StatusCode::NOT_FOUND,
+        json!({"error": "not_found"}),
+    )
+    .await;
+
+    let logged_out = app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/logout")
+                .header(header::HOST, HOST)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logged_out.status(), StatusCode::NO_CONTENT);
+    assert_json(
+        get(&app, "/api/quality/status", Some(&cookie)).await,
+        StatusCode::UNAUTHORIZED,
+        json!({"error": "unauthorized"}),
+    )
+    .await;
+
+    let cookie = submit_credentials(&app, "/api/auth/login").await;
+    assert_eq!(
+        get(&app, "/api/quality/status", Some(&cookie))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let config_uri = format!("/api/quality/config?gateway_id={gateway_id}");
+    let settings = active_quality_settings(1_000, 2_000);
+    for origin in [None, Some("http://evil.test")] {
+        let response = app
+            .clone()
+            .oneshot(quality_put_request(&config_uri, &cookie, origin, &settings))
+            .await
+            .unwrap();
+        assert_json(
+            response,
+            StatusCode::FORBIDDEN,
+            json!({"error": "invalid origin"}),
+        )
+        .await;
+    }
+    let config = get(&app, &config_uri, Some(&cookie)).await;
+    assert_eq!(config.status(), StatusCode::OK);
+    let config = parse_json(config).await;
+    assert_eq!(
+        config["data"]["desired"],
+        json!(quality_protocol::defaults())
+    );
+}
+
+#[tokio::test]
+async fn quality_config_put_checks_previous_settings() {
+    let dist = tempdir().unwrap();
+    let state = test_state();
+    let gateway_id = enroll_quality_gateway(&state).await;
+    let cookie = live_cookie(&state);
+    let internal = internal_router(state.clone());
+    let app = ui::listener::router(dist.path(), state, Arc::from(SECRET), internal);
+    let config_uri = format!("/api/quality/config?gateway_id={gateway_id}");
+
+    let initial = get(&app, &config_uri, Some(&cookie)).await;
+    assert_eq!(initial.status(), StatusCode::OK);
+    let initial = parse_json(initial).await;
+    assert_eq!(
+        initial["data"]["desired"],
+        json!(quality_protocol::defaults())
+    );
+
+    let settings = active_quality_settings(1_000, 2_000);
+    let updated = app
+        .clone()
+        .oneshot(quality_put_request(
+            &config_uri,
+            &cookie,
+            Some(ORIGIN),
+            &settings,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), StatusCode::OK);
+    assert_eq!(updated.headers()[header::CONTENT_TYPE], "application/json");
+    let updated = parse_json(updated).await;
+    assert_eq!(updated["schema_version"], 1);
+    assert_eq!(updated["data"]["desired"], settings);
+
+    let next = active_quality_settings(3_000, 4_000);
+    let mut stale_settings = next.clone();
+    stale_settings["previous"] = initial["data"]["desired"].clone();
+    let stale = app
+        .clone()
+        .oneshot(quality_put_request(
+            &config_uri,
+            &cookie,
+            Some(ORIGIN),
+            &stale_settings,
+        ))
+        .await
+        .unwrap();
+    assert_json(
+        stale,
+        StatusCode::CONFLICT,
+        json!({"error": "settings_changed", "code": "settings_changed"}),
+    )
+    .await;
+    let unchanged = get(&app, &config_uri, Some(&cookie)).await;
+    assert_eq!(unchanged.status(), StatusCode::OK);
+    let unchanged = parse_json(unchanged).await;
+    assert_eq!(unchanged["data"]["desired"], settings);
+}
+
+#[tokio::test]
+async fn quality_api_enforces_pro_boundaries_and_protocol_application_ids() {
+    let dist = tempdir().unwrap();
+    let state = test_state();
+    let gateway_id = enroll_quality_gateway(&state).await;
+    let cookie = live_cookie(&state);
+    let internal = internal_router(state.clone());
+    let app = ui::listener::router(dist.path(), state, Arc::from(SECRET), internal);
+
+    let status = get(&app, "/api/quality/status", Some(&cookie)).await;
+    assert_eq!(status.status(), StatusCode::OK);
+    let status = parse_json(status).await;
+    assert_eq!(status["data"]["gateway_id"], gateway_id);
+    assert_eq!(status["data"]["pro"], false);
+
+    for uri in [
+        "/api/quality/applications",
+        "/api/quality/applications/protocol%3Atls",
+        "/api/quality/applications/protocol:https",
+        "/api/quality/events",
+        "/api/quality/overview?application_id=protocol%3Atls",
+        "/api/quality/overview?application_id=app-1",
+    ] {
+        assert_json(
+            get(&app, uri, Some(&cookie)).await,
+            StatusCode::FORBIDDEN,
+            json!({"error": "quality_pro_required", "code": "quality_pro_required"}),
+        )
+        .await;
+    }
+
+    for uri in [
+        "/api/quality/clients/protocol%3Atls",
+        "/api/quality/applications/protocol%3Atls%2Fevil",
+        "/api/quality/applications/protocol%3A",
+    ] {
+        assert_json(
+            get(&app, uri, Some(&cookie)).await,
+            StatusCode::NOT_FOUND,
+            json!({"error": "unknown API resource"}),
+        )
+        .await;
+    }
+
+    let config_uri = format!("/api/quality/config?gateway_id={gateway_id}");
+    for field in [
+        "deep_enabled",
+        "retransmission_enabled",
+        "congestion_enabled",
+    ] {
+        let mut settings = active_quality_settings(0, 0);
+        settings
+            .as_object_mut()
+            .unwrap()
+            .insert(field.to_owned(), json!(true));
+        let response = app
+            .clone()
+            .oneshot(quality_put_request(
+                &config_uri,
+                &cookie,
+                Some(ORIGIN),
+                &settings,
+            ))
+            .await
+            .unwrap();
+        assert_json(
+            response,
+            StatusCode::FORBIDDEN,
+            json!({"error": "quality_pro_required", "code": "quality_pro_required"}),
+        )
+        .await;
+    }
+    let config = get(&app, &config_uri, Some(&cookie)).await;
+    assert_eq!(config.status(), StatusCode::OK);
+    let config = parse_json(config).await;
+    assert_eq!(
+        config["data"]["desired"],
+        json!(quality_protocol::defaults())
+    );
 }

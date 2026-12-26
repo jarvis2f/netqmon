@@ -144,6 +144,7 @@ pub(super) fn doctor(config: &AgentConfig) -> bool {
     let report = capabilities::probe(config);
     print!("{report}");
     print!("{}", crate::policy::doctor_text(config));
+    crate::quality::scheduler::doctor(&config.network_quality);
     report.is_healthy()
 }
 
@@ -172,6 +173,75 @@ impl fmt::Display for AgentError {
 }
 
 impl Error for AgentError {}
+
+fn open_dataplane<'a>(
+    object: &'a mut MaybeUninit<libbpf_rs::OpenObject>,
+    config: &AgentConfig,
+    enabled: bool,
+) -> Result<crate::bpf::FlowSkel<'a>, AgentError> {
+    let builder = FlowSkelBuilder::default();
+
+    let mut open_skeleton = builder
+        .open(object)
+        .map_err(|error| classify_bpf_error(BpfStage::Open, error))?;
+    open_skeleton
+        .maps
+        .flow_map
+        .set_max_entries(config.max_flows)
+        .map_err(|err| classify_map_error("flow_map", err))?;
+    open_skeleton
+        .maps
+        .sample_budgets
+        .set_max_entries(if config.sample_enabled {
+            config.max_flows
+        } else {
+            1
+        })
+        .map_err(|err| classify_map_error("sample_budgets", err))?;
+    if !config.sample_enabled {
+        let default_entries = open_skeleton.maps.sample_events.max_entries();
+        if let Some(size) = disabled_sample_ringbuf_size(system_page_size(), default_entries) {
+            open_skeleton
+                .maps
+                .sample_events
+                .set_max_entries(size)
+                .map_err(|err| classify_map_error("sample_events", err))?;
+        }
+    }
+    if !enabled {
+        open_skeleton
+            .maps
+            .quality_syn
+            .set_max_entries(1)
+            .map_err(|err| classify_map_error("quality_syn", err))?;
+        let entries = open_skeleton.maps.quality_events.max_entries();
+        if let Some(size) = disabled_sample_ringbuf_size(system_page_size(), entries) {
+            open_skeleton
+                .maps
+                .quality_events
+                .set_max_entries(size)
+                .map_err(|err| classify_map_error("quality_events", err))?;
+        }
+        open_skeleton
+            .maps
+            .quality_flows
+            .set_max_entries(1)
+            .map_err(|err| classify_map_error("quality_flows", err))?;
+    }
+    open_skeleton.progs.netqmon_attach_probe.set_autoload(false);
+    if let Some(rodata) = open_skeleton.maps.rodata_data.as_deref_mut() {
+        rodata.quality_basic_enabled = u8::from(enabled);
+        rodata.quality_deep_enabled = u8::from(enabled);
+        rodata.sample_enabled = u8::from(config.sample_enabled);
+        rodata.sample_max_packets_per_direction =
+            u32::from(config.sample_max_packets_per_direction);
+        rodata.sample_max_bytes_per_packet =
+            u32::try_from(config.sample_max_bytes_per_packet).unwrap_or(1024);
+        rodata.sample_max_bytes_per_flow =
+            u32::try_from(config.sample_max_bytes_per_flow).unwrap_or(4096);
+    }
+    bpf_token::load(open_skeleton).map_err(|error| classify_bpf_error(BpfStage::Load, error))
+}
 
 pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
     let interface = config.interface.clone();
@@ -227,47 +297,20 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         resolve_observation_interfaces(&configured_interfaces, capture_is_bridge)?;
     let observed_ingress_ifindices =
         compute_observed_ingress_ifindices(&config.interfaces, &observation_interfaces);
-    let builder = FlowSkelBuilder::default();
     let mut open_object = MaybeUninit::uninit();
-    let mut open_skeleton = builder
-        .open(&mut open_object)
-        .map_err(|error| classify_bpf_error(BpfStage::Open, error))?;
-    open_skeleton
-        .maps
-        .flow_map
-        .set_max_entries(config.max_flows)
-        .map_err(|err| classify_map_error("flow_map", err))?;
-    open_skeleton
-        .maps
-        .sample_budgets
-        .set_max_entries(if config.sample_enabled {
-            config.max_flows
-        } else {
-            1
-        })
-        .map_err(|err| classify_map_error("sample_budgets", err))?;
-    if !config.sample_enabled {
-        let default_entries = open_skeleton.maps.sample_events.max_entries();
-        if let Some(size) = disabled_sample_ringbuf_size(system_page_size(), default_entries) {
-            open_skeleton
-                .maps
-                .sample_events
-                .set_max_entries(size)
-                .map_err(|err| classify_map_error("sample_events", err))?;
+    let mut fallback = MaybeUninit::uninit();
+    let enabled = config.network_quality.enabled.unwrap_or(true);
+    let (skeleton, quality_enabled) = match open_dataplane(&mut open_object, &config, enabled) {
+        Ok(skel) => (skel, enabled),
+        Err(error) if enabled => {
+            log_warn(
+                log_level,
+                format_args!("Retrying BPF load without passive quality: {error}"),
+            );
+            (open_dataplane(&mut fallback, &config, false)?, false)
         }
-    }
-    open_skeleton.progs.netqmon_attach_probe.set_autoload(false);
-    if let Some(rodata) = open_skeleton.maps.rodata_data.as_deref_mut() {
-        rodata.sample_enabled = u8::from(config.sample_enabled);
-        rodata.sample_max_packets_per_direction =
-            u32::from(config.sample_max_packets_per_direction);
-        rodata.sample_max_bytes_per_packet =
-            u32::try_from(config.sample_max_bytes_per_packet).unwrap_or(1024);
-        rodata.sample_max_bytes_per_flow =
-            u32::try_from(config.sample_max_bytes_per_flow).unwrap_or(4096);
-    }
-    let skeleton = bpf_token::load(open_skeleton)
-        .map_err(|error| classify_bpf_error(BpfStage::Load, error))?;
+        Err(error) => return Err(error),
+    };
     #[cfg(feature = "qos-client-priority")]
     let priority_maps = Arc::new(Mutex::new(
         (|| -> anyhow::Result<_> {
@@ -538,6 +581,35 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         .map(|(name, _)| name.as_str())
         .collect::<Vec<_>>()
         .join(", ");
+    let mut quality = if quality_enabled {
+        crate::quality_passive::Reader::new(
+            &skeleton.maps.quality_events,
+            Arc::clone(&shared_network),
+            Arc::clone(&conntrack),
+        )
+        .map_err(|err| {
+            log_warn(
+                log_level,
+                format_args!("Passive quality reader unavailable: {err}"),
+            )
+        })
+        .ok()
+    } else {
+        None
+    };
+    crate::quality_passive::AVAILABLE.store(quality.is_some(), Ordering::Release);
+    crate::quality_passive::RETRANSMISSION_AVAILABLE.store(
+        quality.is_some()
+            && shared_network.snapshot.flow_offloading == Some(false)
+            && shared_network.snapshot.flow_offloading_hw == Some(false),
+        Ordering::Release,
+    );
+    let quality_worker = crate::quality::runtime::spawn(
+        &config,
+        session_boot_id.clone(),
+        telemetry_queue.policy_credentials(),
+        Arc::clone(&shutdown),
+    );
     let mut ring_buffer_builder = RingBufferBuilder::new();
     let captured_dns_observations = Arc::clone(&dns_observations);
     let dns_network = Arc::clone(&shared_network);
@@ -722,6 +794,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
     let asymmetry_window = batch_interval.max(poll_interval);
     let started = Instant::now();
     let boot_epoch_ms = boot_epoch_ms();
+    crate::quality_passive::wire::initialize(&flow_policy_boot_id, boot_epoch_ms);
     let mut next_poll = Instant::now() + poll_interval;
     let mut next_batch = Instant::now() + batch_interval;
     let mut next_asymmetry_window = Instant::now() + asymmetry_window;
@@ -735,7 +808,12 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
     let mut next_sample_budget_gc = Instant::now() + SAMPLE_BUDGET_GC_INTERVAL;
     let mut sample_budget_gc = SampleBudgetGc::default();
     let mut deferred_sample_events = VecDeque::new();
-    let mut pending_flows = Vec::new();
+    let batch_byte_limit =
+        telemetry::MAX_UNCOMPRESSED_BATCH_BYTES.min(config.telemetry_retry_buffer_bytes);
+    let mut pending_flows = telemetry::PendingFlows::with_limits(
+        telemetry::MAX_FLOWS_PER_TELEMETRY_BATCH,
+        batch_byte_limit,
+    );
     let mut ignored_flow_bytes = 0_u64;
     let mut ignored_flow_packets = 0_u64;
     let mut policy_flow_cache_full = 0_u64;
@@ -794,6 +872,20 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         ),
     );
     while !shutdown.load(Ordering::Relaxed) {
+        if let Some(reader) = quality.as_mut()
+            && let Err(error) =
+                reader.tick(&skeleton.maps.quality_control, &skeleton.maps.quality_stats)
+        {
+            log_warn(log_level, format_args!("Passive quality disabled: {error}"));
+            let _ =
+                skeleton
+                    .maps
+                    .quality_control
+                    .update(&0u32.to_ne_bytes(), &[0; 20], MapFlags::ANY);
+            crate::quality_passive::AVAILABLE.store(false, Ordering::Release);
+            crate::quality_passive::set_mode(false, false, false);
+            quality = None;
+        }
         if let Err(error) = ring_buffer.consume() {
             log_warn(
                 log_level,
@@ -1471,14 +1563,8 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
             diagnostics_hub.update_dns_drops(dns_drops);
             let (sample_queue_items, sample_queue_bytes) = sample_queue.queue_stats();
             diagnostics_hub.update_sample_queue(sample_queue_items, sample_queue_bytes);
-            let flow_delta_bytes = pending_flows.iter().fold(0_u64, |total, flow| {
-                total
-                    .saturating_add(flow.upload_bytes)
-                    .saturating_add(flow.download_bytes)
-            });
-            let flow_delta_packets = pending_flows
-                .iter()
-                .fold(0_u64, |total, flow| total.saturating_add(flow.packets));
+            let flow_delta_bytes = pending_flows.bytes();
+            let flow_delta_packets = pending_flows.packets();
             let filtered_bytes = std::mem::take(&mut ignored_flow_bytes);
             let filtered_packets = std::mem::take(&mut ignored_flow_packets);
             if filtered_packets != 0 || filtered_bytes != 0 {
@@ -1500,7 +1586,6 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                 sent_at,
                 agent_version: env!("CARGO_PKG_VERSION").to_owned(),
                 protocol_version: PROTOCOL_VERSION,
-                flows: std::mem::take(&mut pending_flows),
                 dns_observations: dns,
                 device_discovery_observations: discovery,
                 device_observations: devices
@@ -1576,7 +1661,11 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                 }),
                 ..TelemetryBatch::default()
             };
-            telemetry_queue.submit(batch);
+            for queued in
+                telemetry::split_report_cycle(batch, pending_flows.take_batches(), batch_byte_limit)
+            {
+                telemetry_queue.submit(queued);
+            }
             next_batch = now + batch_interval;
         }
         let next_wakeup = next_poll.min(next_batch).min(next_interface_reconcile);
@@ -1640,6 +1729,9 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         queue.stop();
     }
     telemetry_queue.stop();
+    if let Some(worker) = quality_worker {
+        let _ = worker.join();
+    }
     #[cfg(feature = "qos-client-priority")]
     if let Some(error) = priority_shutdown_error {
         return Err(AgentError::Runtime(format!(

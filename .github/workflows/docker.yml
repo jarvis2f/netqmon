@@ -50,6 +50,7 @@ jobs:
 
       - name: Validate classifier component trust key
         env:
+          NETQMON_QUALITY_PUBLIC_KEYS: ${{ vars.NETQMON_QUALITY_PUBLIC_KEYS }}
           NETQMON_CLASSIFIER_COMPONENT_PUBLIC_KEY_HEX: ${{ vars.NETQMON_CLASSIFIER_COMPONENT_PUBLIC_KEY_HEX }}
         run: |
           test "${#NETQMON_CLASSIFIER_COMPONENT_PUBLIC_KEY_HEX}" -eq 64
@@ -59,9 +60,11 @@ jobs:
 
       - name: Build Controller image for smoke test
         env:
+          NETQMON_QUALITY_PUBLIC_KEYS: ${{ vars.NETQMON_QUALITY_PUBLIC_KEYS }}
           NETQMON_CLASSIFIER_COMPONENT_PUBLIC_KEY_HEX: ${{ vars.NETQMON_CLASSIFIER_COMPONENT_PUBLIC_KEY_HEX }}
         run: >-
           docker build
+          --build-arg "NETQMON_QUALITY_PUBLIC_KEYS=${NETQMON_QUALITY_PUBLIC_KEYS}"
           --build-arg "NETQMON_CLASSIFIER_COMPONENT_PUBLIC_KEY_HEX=${NETQMON_CLASSIFIER_COMPONENT_PUBLIC_KEY_HEX}"
           -f deploy/docker/Dockerfile.controller
           -t ghcr.io/${{ github.repository }}:latest
@@ -135,6 +138,7 @@ jobs:
           file: deploy/docker/Dockerfile.controller
           platforms: ${{ matrix.platform }}
           build-args: |
+            NETQMON_QUALITY_PUBLIC_KEYS=${{ vars.NETQMON_QUALITY_PUBLIC_KEYS }}
             NETQMON_CLASSIFIER_COMPONENT_PUBLIC_KEY_HEX=${{ vars.NETQMON_CLASSIFIER_COMPONENT_PUBLIC_KEY_HEX }}
           outputs: type=image,"name=ghcr.io/${{ github.repository }}",push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=controller-${{ matrix.arch }}

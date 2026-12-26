@@ -1,7 +1,7 @@
 # NetQmon Controller 配置与端口说明
 
 NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 Docker 容器部署。它整合了以下两个核心运行时进程：
-* **`netqmon-collector`**：高性能遥测数据接收与查询引擎（支持 `local` 本地 SQLite 控制面 + Journal/Parquet 流量存储以及可选 ClickHouse 后端、nDPI 深度报文解析、GeoIP 与 MAC 厂商解析），并内置 UI 监听器直接托管静态 `controller-ui` Web 控制台、Cookie 会话鉴权与 `/api/*` 接口。
+* **`netqmon-collector`**：高性能遥测数据接收与查询引擎（支持 `local` 本地 SQLite 控制面 + Journal/Parquet 流量存储以及可选 ClickHouse 后端、nDPI 深度报文解析、GeoIP 与 MAC 厂商解析），并内置 UI 监听器直接托管静态 `controller-ui` Web 控制台、Cookie 会话鉴权、`/api/*` 接口，以及由独立 `quality.sqlite3` 承载的本地网络质量服务。
 * **`netqmon-classifier-manager`**：分类守护进程与组件热更新管理器。
 
 ---
@@ -12,8 +12,8 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 
 | 端口号 | 协议 | 暴露范围 | 用途说明 |
 | :--- | :--- | :--- | :--- |
-| **`3000`** | TCP (HTTP) | 公开 / 局域网 | **Web 控制台与鉴权 API 端口**。由 `netqmon-collector` 内置 UI 监听器直接提供（可通过 `NETQMON_UI_ADDR` 配置），管理员通过浏览器访问此端口进入 NetQmon 管理界面。 |
-| **`8090`** | TCP (HTTP/Protobuf) | 局域网 / 路由可达 | **Agent 遥测数据上报端口**。部署在 OpenWrt 路由器上的 `netqmon-agent` 通过此端口完成初始注册并持续推送流遥测 Batch。 |
+| **`3000`** | TCP (HTTP) | 公开 / 局域网 | **Web 控制台与鉴权 API 端口**。由 `netqmon-collector` 内置 UI 监听器直接提供（可通过 `NETQMON_UI_ADDR` 配置），管理员通过浏览器访问此端口进入 NetQmon 管理界面，包括 `/network-quality` 路由和 `/api/quality/*` 接口。 |
+| **`8090`** | TCP (HTTP/Protobuf) | 局域网 / 路由可达 | **Agent 遥测数据上报端口**。部署在 OpenWrt 路由器上的 `netqmon-agent` 通过此端口完成初始注册并持续推送流遥测 Batch，包括可选的 `/v1/ingest/quality` 与 `/v1/agent/quality/config/sync` 路由。 |
 | **`8091`** | TCP (HTTP/JSON) | 仅容器内部 (`127.0.0.1`) | **内部 Collector 查询 API**。供容器健康检查、内部诊断与测试脚本调用，**禁止直接暴露给公网**。 |
 | **`8123`** | TCP (HTTP) | 可选（ClickHouse Profile） | ClickHouse HTTP 查询端口（仅在使用 ClickHouse 存储模式时启用）。 |
 | **`9000`** | TCP (Native) | 可选（ClickHouse Profile） | ClickHouse TCP 原生协议端口（仅在使用 ClickHouse 存储模式时启用）。 |
@@ -39,8 +39,13 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 | :--- | :--- | :--- |
 | `NETQMON_STORAGE_BACKEND` | `local` | 支持 `local`（SQLite 控制面 + Journal/Parquet 流量存储与 Rust 列式直查）和 `clickhouse`。 |
 | `NETQMON_COLLECTOR_DATABASE_PATH` | `/data/netqmon.db` | 本地控制面 SQLite 数据库路径。 |
+| `NETQMON_QUALITY_DB_PATH` | `<NETQMON_COLLECTOR_DATABASE_PATH 所在目录>/quality.sqlite3`（例如 `/data/quality.sqlite3`） | 网络质量观测与配置状态使用的独立单写入者 SQLite 数据库（API 读取使用独立只读连接，`local` 与 `clickhouse` 后端均使用）。不得指向 `netqmon.db` 或流量数据目录。 |
 | `NETQMON_TRAFFIC_DATA_DIR` | `<NETQMON_COLLECTOR_DATABASE_PATH>.traffic` | 独立流量数据目录（存放 `journal-*.log`、`ingest-seal.json`、`ingest-checkpoint.json`、`ingest-batches.log`、`.traffic-writer.lock` 与 `traffic-archive/` 下的 `manifest-*.json`、`part-*.parquet`）。`NETQMON_STORAGE_BACKEND=local` 时由读写与维护路径共用。 |
 | `NETQMON_HOT_SESSION_MAX_BYTES` | `67108864`（64 MiB） | 本地后端热会话的最大常驻字节数。预算耗尽时遥测写入会返回 `503 CapacityExhausted: hot session budget exceeded`，网关及其客户端会显示离线，直到会话归档或调高上限。繁忙网关可提高到 `268435456`（256 MiB）。该值只约束内存占用，不改变保留期。 |
+| `NETQMON_HOT_CONTRIB_MAX_BYTES` | 自动 | 热贡献归档阈值，按每条 256 字节估算。显式设置会覆盖启动时计算的阈值。热贡献已计入热会话总预算。 |
+| `NETQMON_COLD_DISK_MAX_BYTES` | `4294967296`（4 GiB） | 冷归档字节上限，超过时遥测写入返回 `503 CapacityExhausted: cold disk contribution budget exceeded`。旧别名为 `NETQMON_COLD_CONTRIB_MAX_BYTES`；两个变量同时设置时取较小值。 |
+| `NETQMON_CONTRIB_TEMP_MAX_BYTES` | `268435456`（256 MiB） | 合并或重写冷归档时的临时空间上限，超过时返回 `503 CapacityExhausted: merge temporary space contribution budget exceeded`。旧别名为 `NETQMON_COMPACT_TEMP_MAX_BYTES`；两个变量同时设置时取较小值。 |
+| `NETQMON_COLD_CONTRIB` | `true` | 允许将贡献明细写入冷归档。关闭时保留内存明细，无法释放足够空间时拒绝写入。 |
 | `NETQMON_LICENSE_STATE_PATH` | `/data/license.json` | 持久化许可证身份与安装凭据。必须位于持久化的 `/data` 中，确保替换容器后安装实例 ID 不变。 |
 | `NETQMON_ICON_CACHE_PATH` | `<NETQMON_COLLECTOR_DATABASE_PATH 所在目录>/icon-cache.db`（默认 `/data/icon-cache.db`） | 远程 favicon 磁盘持久化缓存的 SQLite 文件路径（重启不失效；设为 `memory` 或 `:memory:` 可切回纯内存模式）。 |
 | `NETQMON_ICON_CACHE_MAX_BYTES` | `33554432`（32 MiB） | 图标缓存触发 LRU 淘汰前的最大总字节数上限。 |
@@ -56,8 +61,11 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 | `NETQMON_QUERY_HOT_SCAN_ROWS` | `2000000` | 单个请求最多遍历的内存会话条数。繁忙网关每连接一个会话，该值必须高于保留期内的会话总数，否则全量索引端点（`/internal/settings/diagnostics`、`/internal/insights`）会返回 `query_budget_exceeded`。 |
 | `NETQMON_QUERY_SCAN_ROWS` | `20000000` | 单个请求最多扫描的归档行数。 |
 | `NETQMON_QUERY_SCAN_BYTES` | `1073741824` | 单次扫描计入的最大字节数。 |
+| `NETQMON_QUERY_SCAN_PARTS` | `1024` | 单次查询最多扫描的 Parquet part 数。应让 compaction 保持领先；仅在紧急兜底时调大。 |
 
 热会话预算：本地后端会把活跃及刚结束的流量会话保留在内存中，上限由 `NETQMON_HOT_SESSION_MAX_BYTES` 控制（默认 64 MiB）。预算耗尽后，遥测写入会返回 `503 CapacityExhausted: hot session budget exceeded`，网关会显示离线，策略也无法对新流量分类。繁忙网关应调高该值（例如 `268435456`，即 256 MiB）并重启 Collector。该预算只约束常驻内存，不改变保留期和 Parquet 归档；可结合 `traffic resident composition` 日志中的 `hot_session_bytes` 调整。
+
+热贡献、临时空间与冷盘预算（`NETQMON_HOT_CONTRIB_MAX_BYTES`、`NETQMON_CONTRIB_TEMP_MAX_BYTES`、`NETQMON_COLD_DISK_MAX_BYTES`）及其别名、耗尽时的行为与取值方法见 [流量存储预算](storage-budgets.zh-CN.md)。网络质量使用独立存储与压力阈值，见本文「2.9 网络质量（未发布候选）」与 [网络质量使用指南](network-quality.zh-CN.md)。
 
 本地流量存储通过 Rust 直接查询内存流量投影和 Parquet 列。归档扫描按请求时间窗口筛选分片和行组，只读取查询所需的列。
 
@@ -83,6 +91,9 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 │       └── part-*.parquet     # 不可变 ZSTD Parquet 分片
 ├── netqmon-policies.db        # 独立策略 SQLite 库（NETQMON_COLLECTOR_POLICY_DB_PATH）
 ├── icon-cache.db              # 持久化远程图标缓存 SQLite 库（NETQMON_ICON_CACHE_PATH）
+├── quality.sqlite3            # 独立网络质量 SQLite 库（NETQMON_QUALITY_DB_PATH；可选功能）
+├── quality.sqlite3-wal        # 网络质量 SQLite WAL
+├── quality.sqlite3-shm        # 网络质量 SQLite SHM
 └── license.json               # 许可证状态（NETQMON_LICENSE_STATE_PATH）
 ```
 
@@ -177,7 +188,7 @@ netqmon-migrate --from /data/netqmon.db --to /data/netqmon-1.2.db
 - 手动上报使用独立的上报 ID 与最近 24 小时窗口，不会推进自动上报的检查点、占用其待上报记录或改变其重试退避，因此手动上报不会抑制当天的自动上报。
 - 将 `flow_sessions_days` 设为 `1` 时，自动上报运行前上一个 UTC 日的开头已被保留策略淘汰，因此日常上报必然带部分覆盖截断。需要全天覆盖时，保持 `flow_sessions_days >= 2`（默认值为 `7`）；更长的会话保留期会增加会话归档的磁盘占用。
 
-### 2.8 流量行为分析（实验性）
+### 2.8 流量行为分析
 
 可选：基于有界 10 分钟内存滑窗的公网通信行为模式观测（`tb-v2`：多节点上传、持续上传、持续下载、持续双向大流量、跨端口多节点上传）。默认关闭；启用后已确认进入 `active` 状态的行为事件会异步落库至 `behavior_episodes` 以支持 24h/7d/30d 历史回看。在 `local` 与 `clickhouse` 存储后端均支持实时遥测分析。
 
@@ -196,6 +207,23 @@ netqmon-migrate --from /data/netqmon.db --to /data/netqmon-1.2.db
 | `NETQMON_TRAFFIC_BEHAVIOR_HISTORY_DAYS` | `30` | 已确认行为事件历史（`behavior_episodes`）的落库保留天数（范围 `1..=365`）。 |
 
 行为观测仅描述通信流量模式，不代表应用、PCDN 或恶意软件识别结论。
+
+### 2.9 网络质量（未发布候选）
+
+可选、纯本地运行的网络质量观测、主动探测与 Pro 门控深度分析，使用独立的单写入者 `quality.sqlite3` 存储；主动探测必须逐目标确认。使用说明、故障排查、备份/恢复与回退见 [网络质量使用指南](network-quality.zh-CN.md)，架构说明见 [design/network-quality-v1.2.2.md](design/network-quality-v1.2.2.md)，英文协议与 API 细节见 [Network quality operations](network-quality.md)。
+
+| 组成部分 | 当前行为 |
+| :--- | :--- |
+| 质量数据库 | `NETQMON_QUALITY_DB_PATH`，默认 `<NETQMON_COLLECTOR_DATABASE_PATH 所在目录>/quality.sqlite3`（例如 `/data/quality.sqlite3`）。`local` 与 `clickhouse` 后端均使用；绝不与 `netqmon.db` 或流量存储共用。写入以及 `status`/`config` 读取通过质量服务串行化；其他读取使用独立只读连接（最多 6 个并发查询槽位）。 |
+| 模式与保留期 | 独立 schema 版本 2。目标/网关/接口基础桶保留层级为 10 秒/1 分钟/15 分钟/1 小时，最长 90 天；客户端/应用明细最长 30 天。摄入回执 1 天。 |
+| 压力行为 | 主数据库 + WAL + SHM 合并计算：192 MiB 维护水位（每轮最多 500 行、20 ms，缩短明细保留年龄，增量 vacuum，`PASSIVE`）；232 MiB 明细截止（带短 busy timeout 的 `RESTART`，被固定读者阻塞时跳过；状态 `degraded`/`storage_pressure`）；248 MiB 非健康写入拒绝守卫（HTTP `503 storage_pressure`，`Retry-After: 30`）；252 MiB 控制写入上限（仅健康批次可在 252 MiB 以下绕过 248 MiB 守卫；配置同步/PUT 共享此保留空间）；约 240 MiB SQLite 页上限与 256 MiB 设计上限。流量与策略路径保持独立。 |
+| 鉴权与同步 | Agent 路由位于 `8090`：`POST /v1/ingest/quality` 与 `POST /v1/agent/quality/config/sync`（Agent bearer token，`application/x-protobuf`）。UI 路由位于 `3000`：`/api/quality/*`；内部 `/internal/quality/*` 仅在 `8091` 回环监听。 |
+| 能力与凭证 | 配置同步声明基础探测能力（`tcp`、`dns`、`https`、`netlink`；仅在对应 ICMP 探测套接字可打开时加入 `icmp_v4`/`icmp_v6`；仅在被动质量可用时加入 `passive_tcp`、`passive_dns`）并报告生效设置与 ACK 状态。任何网关凭证变更都会结束当前质量会话、生成新的随机流 ID 并重新执行配置同步。 |
+| 备份 | `netqmon-collector quality-backup SOURCE DESTINATION` 在 Collector 运行时创建一致性在线 SQLite 备份。`SOURCE` 以只读方式打开并禁止跟随符号链接，且必须是质量 schema 版本 2；`DESTINATION` 必须不存在且父目录必须存在。命令写入临时文件、校验 `PRAGMA quick_check`、fsync，并以不覆盖方式发布、权限 `0600`。不提供 HTTP 备份端点；在线/离线（停止 Collector）、恢复与回退步骤见 [网络质量使用指南](network-quality.zh-CN.md)。 |
+| 本地优先级 | 每网关的期望设置会同步到 Agent；本地 `[network_quality]`/UCI/`NETQMON_QUALITY_*`、`locked_fields`、目标策略与 `remote_config_enabled=false` 可限制或否决期望值。Agent 报告期望与生效状态及 ACK；Controller 保存成功本身不表示已生效。当 ACK 为 `local_disabled` 时远端期望被忽略。 |
+| 默认值与同意 | 受支持的 Linux Agent 在质量启用时默认开启基础被动观测。主动探测与深度/重传/拥塞默认关闭；主动目标（包括 `.invalid` 预设）必须确认；Pro 特性需要有效的 Pro 授权。 |
+
+仓库自带的 `docker-compose.yml` 只透传其中列出的变量；如需覆盖 `/data` 下的默认质量数据库路径，请在 `controller` 服务的 `environment:` 列表中补充 `NETQMON_QUALITY_DB_PATH`。
 
 ---
 

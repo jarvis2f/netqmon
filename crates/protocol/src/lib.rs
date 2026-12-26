@@ -3,6 +3,7 @@
 mod address;
 mod codec;
 pub mod policy;
+pub mod quality;
 mod sample;
 mod validation;
 
@@ -15,8 +16,8 @@ pub mod v1 {
 
 pub use address::normalize_public_address;
 pub use codec::{
-    ContentEncoding, DecodeError, EncodeError, EncodedTelemetryBatch, decode_telemetry_batch,
-    encode_telemetry_batch,
+    ContentEncoding, DecodeError, EncodeError, EncodedTelemetryBatch, TelemetryFlows,
+    decode_telemetry_batch, encode_telemetry_batch,
 };
 pub use codec::{decode_flow_sample_batch, encode_flow_sample_batch};
 pub use sample::*;

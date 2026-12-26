@@ -468,11 +468,11 @@ async fn traffic_session_endpoints_enforce_scan_budgets_and_deadline() {
         for uri in &scan_endpoints {
             let (actual_status, body) = get(&traffic, uri).await;
             assert_eq!(actual_status, status, "{uri}: {body}");
-            assert_eq!(
-                body["error"],
-                json!({ "code": code, "message": message }),
-                "{uri}"
-            );
+            assert_eq!(body["error"]["code"], code, "{uri}: {body}");
+            assert_eq!(body["error"]["message"], message, "{uri}: {body}");
+            if code == "query_budget_exceeded" {
+                assert!(body["error"]["details"].is_object(), "{uri}: {body}");
+            }
         }
         let (diag_status, diag_body) = get(&traffic, "/internal/settings/diagnostics").await;
         if status == StatusCode::GATEWAY_TIMEOUT {

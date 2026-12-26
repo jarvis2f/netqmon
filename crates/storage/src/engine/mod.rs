@@ -11,7 +11,7 @@ use std::num::NonZeroUsize;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use netqmon_protocol::v1::{Direction, FlowDelta, FlowLifecycle, FlowScope, TelemetryBatch};
@@ -24,7 +24,7 @@ use serde::{
 use crate::aggregate::{AggregateError, Correction, Counter, FactRef, HotAggregator};
 use crate::archive::{Archive, ArchiveState, TierLayout};
 pub use crate::archive::{RoutedTraffic, Tier, TrafficRetention};
-use crate::cold::contrib::{CidxLookup, ColdContribRow, ContribArchive};
+use crate::cold::contrib::{CidxLookup, ColdContribRow, ContribArchive, ContribCorrections};
 use crate::cold::manifest::{
     ArchiveKind, ColdDictRefs, ColdPartStats, ColdQuerySnapshot, ContribArchiveState,
     SessionArchiveState, serialized_size,
@@ -86,6 +86,16 @@ pub use types::{
 pub(crate) const FIRST_SEQ: u64 = 0;
 pub(crate) const PROJECTION_VERSION: u32 = 5;
 
+fn compaction_parts_exceeded(
+    traffic_parts: usize,
+    session_parts: usize,
+    contrib_parts: usize,
+    max_parts: usize,
+) -> bool {
+    max_parts > 0
+        && (traffic_parts > max_parts || session_parts > max_parts || contrib_parts > max_parts)
+}
+
 fn projection_checkpoint_interval_ms() -> u64 {
     std::env::var("NETQMON_PROJECTION_CHECKPOINT_INTERVAL_MS")
         .ok()
@@ -93,6 +103,7 @@ fn projection_checkpoint_interval_ms() -> u64 {
         .unwrap_or(0)
 }
 
+const COMPACTION_PART_TRIGGER_PARTS: usize = crate::query::DEFAULT_SCAN_PARTS / 2;
 const DEFAULT_CONTRIBUTION_LIMIT: usize = 4096;
 const CONTRIBUTION_COOLING_WINDOW_MS: i64 = crate::aggregate::ATTRIBUTION_WINDOW_MS;
 
@@ -109,8 +120,9 @@ const COLD_CONTRIB_BUDGET_ENV: &str = "NETQMON_COLD_CONTRIB_MAX_BYTES";
 const COLD_DISK_BUDGET_ENV: &str = "NETQMON_COLD_DISK_MAX_BYTES";
 const CONTRIB_TEMP_BUDGET_ENV: &str = "NETQMON_CONTRIB_TEMP_MAX_BYTES";
 const COMPACT_TEMP_BUDGET_ENV: &str = "NETQMON_COMPACT_TEMP_MAX_BYTES";
-const DEFAULT_HOT_CONTRIB_BUDGET: u64 = 4 * 1024 * 1024;
+const DEFAULT_HOT_CONTRIB_BUDGET: u64 = 8 * 1024 * 1024;
 const HOT_CONTRIB_BYTES_PER_ENTRY: u64 = 256;
+const COOLING_PROBE_INTERVAL_MS: u64 = 15_000;
 const DEFAULT_COLD_CONTRIB_BUDGET: u64 = 4 * 1024 * 1024 * 1024;
 const DEFAULT_CONTRIB_TEMP_BUDGET: u64 = 256 * 1024 * 1024;
 const FILESYSTEM_HEADROOM_BYTES: u64 = 1024 * 1024;
@@ -121,6 +133,65 @@ const HOT_SESSION_EVICT_ENV: &str = "NETQMON_HOT_SESSION_EVICT";
 const HOT_SESSION_BUDGET_ENV: &str = "NETQMON_HOT_SESSION_MAX_BYTES";
 const DEFAULT_HOT_SESSION_BUDGET: u64 = 64 * 1024 * 1024;
 const HOT_SESSION_INDEX_BYTES_PER_ENTRY: u64 = 128;
+
+// Leave room for session metadata and unrelated collector allocations. Read
+// resource files once per open, never during batch admission or journal replay.
+fn contribution_target(session_limit: u64, memory: Option<u64>) -> u64 {
+    (session_limit / 8)
+        .min(memory.map_or(DEFAULT_HOT_CONTRIB_BUDGET, |bytes| bytes / 64))
+        .min(64 * 1024 * 1024)
+}
+
+fn memory_ceiling() -> Option<u64> {
+    let host = fs::read_to_string("/proc/meminfo").ok().and_then(|data| {
+        data.lines().find_map(|line| {
+            line.strip_prefix("MemTotal:")?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()?
+                .checked_mul(1024)
+        })
+    });
+    let mut limit = host;
+    let groups = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    for (root, name, controller) in [
+        ("/sys/fs/cgroup", "memory.max", ""),
+        ("/sys/fs/cgroup/memory", "memory.limit_in_bytes", "memory"),
+    ] {
+        let root = Path::new(root);
+        let relative = groups
+            .lines()
+            .find_map(|line| {
+                let mut fields = line.splitn(3, ':');
+                fields.next()?;
+                fields
+                    .next()?
+                    .split(',')
+                    .any(|c| c == controller)
+                    .then_some(fields.next()?)
+            })
+            .unwrap_or("/")
+            .trim_start_matches('/');
+        let path = if Path::new(relative)
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            root.join(relative)
+        } else {
+            root.to_owned()
+        };
+        for dir in path.ancestors().take_while(|dir| dir.starts_with(root)) {
+            if let Some(bytes) = fs::read_to_string(dir.join(name))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+            {
+                limit = Some(limit.unwrap_or(u64::MAX).min(bytes));
+            }
+        }
+    }
+    limit
+}
 
 fn configured_budget(name: &str, default: u64) -> io::Result<u64> {
     match std::env::var(name) {
@@ -364,12 +435,12 @@ fn persist_session_detail_loss(dir: &Path, loss: &SessionDetailLossFile) -> io::
         let mut file = File::create(&temporary)?;
         serde_json::to_writer(&mut file, loss)
             .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
-        file.sync_all()?;
+        crate::sync_all(&file)?;
     }
     fs::rename(&temporary, dir.join(SESSION_DETAIL_LOSS_FILE))?;
     // Best effort: some filesystems (notably APFS) reject fsync on a directory.
     if let Ok(directory) = File::open(dir) {
-        let _ = directory.sync_all();
+        let _ = crate::sync_all(&directory);
     }
     Ok(())
 }
@@ -478,7 +549,7 @@ fn reclaim_dirs(
             }
         }
         if removed_projection {
-            File::open(ingest_dir)?.sync_all()?;
+            crate::sync_all(&File::open(ingest_dir)?)?;
         }
         Ok(())
     })
@@ -506,6 +577,26 @@ impl TrafficDiskUsage {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct MemoryBreakdown {
+    pub summary_app_org_entries: usize,
+    pub summary_destination_entries: usize,
+    pub summary_destination_client_entries: usize,
+    pub summary_org_group_entries: usize,
+    pub summary_proto_group_entries: usize,
+    pub summary_group_client_entries: usize,
+    pub summary_device_traffic_devices: usize,
+    pub summary_device_traffic_timestamps: usize,
+    pub summary_app_classification_entries: usize,
+    pub summary_app_clients_hot_entries: usize,
+    pub session_manifest_entries: usize,
+    pub session_manifest_rows: u64,
+    pub session_manifest_dict_ref_ids: usize,
+    pub contrib_manifest_entries: usize,
+    pub contrib_manifest_dict_ref_ids: usize,
+    pub traffic_manifest_entries: usize,
+}
+
 pub struct TrafficEngine {
     ingest: DurabilityPipeline,
     archive: Archive,
@@ -514,6 +605,9 @@ pub struct TrafficEngine {
     sessions_retained_from_ms: Option<i64>,
     projection: Option<Projection>,
     pending_admission_checkpoint: Option<AdmissionCheckpoint>,
+    contribution_target: u64,
+    explicit_contribution_target: bool,
+    next_cooling_probe_ms: u64,
     pending_retention_checkpoint: bool,
     pending_retention_rotate: bool,
     pending_retention_manifest_sync: bool,
@@ -524,8 +618,15 @@ pub struct TrafficEngine {
     app_client_build: std::sync::Mutex<()>,
     pending_app_client_observations: Vec<CachedAppClient>,
     last_projection_checkpoint_ms: Option<u64>,
+    projection_checkpoint_interval_ms: u64,
+    last_policy_flow_prune_ms: Option<u64>,
+    policy_flow_prune_interval_ms: u64,
+    policy_flow_prune_full_pending: bool,
+    pending_policy_flow_prune_candidates: HashSet<u64>,
+    traffic_part_json_sizes: std::sync::Mutex<HashMap<String, u64>>,
     session_health: SessionStorageHealth,
     published_session_health: Arc<std::sync::RwLock<SessionStorageHealth>>,
+    reopen_required: Arc<AtomicBool>,
     session_detail_loss: Option<SessionDetailLossFile>,
     /// True only when a clean marker matching the in-memory summary is durable.
     detail_loss_persisted: bool,
@@ -562,7 +663,163 @@ pub struct TrafficEngine {
     test_hot_session_max_bytes: Option<u64>,
 }
 
+/// Retention and rotation mark the same high-cardinality IDs. Only allocate
+/// words for referenced ranges, even if the durable ID space has large gaps.
+#[derive(Default)]
+struct ReferencedFlows(HashMap<u64, u64>);
+
+impl ReferencedFlows {
+    fn insert(&mut self, id: u64) {
+        *self.0.entry(id / 64).or_default() |= 1 << (id % 64);
+    }
+
+    fn mark(&mut self, ids: &[u64]) {
+        for &id in ids {
+            self.insert(id);
+        }
+    }
+
+    fn contains(&self, id: u64) -> bool {
+        self.0
+            .get(&(id / 64))
+            .is_some_and(|word| word & (1 << (id % 64)) != 0)
+    }
+}
+
 impl TrafficEngine {
+    /// Approximate allocated bytes for live dictionary values and their indexes.
+    /// Excludes allocator rounding, tombstones and archive references.
+    pub fn dictionary_estimated_bytes(&self) -> u64 {
+        self.ingest.dictionary_estimated_bytes()
+    }
+
+    /// Structural memory breakdown used by the virtual-time memory simulator.
+    /// Counts are intentionally cheap and exclude allocator overhead.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the projection or archive manifests cannot be read.
+    pub fn memory_breakdown(&self) -> io::Result<MemoryBreakdown> {
+        let projection = self.projection()?;
+        let summaries = &projection.summaries;
+        let (session_manifest_entries, session_manifest_rows, session_manifest_dict_ref_ids) = self
+            .session_archive
+            .as_ref()
+            .and_then(|archive| archive.pin_for_query().ok().flatten())
+            .map_or((0, 0, 0), |pin| {
+                let ids = pin
+                    .manifest
+                    .entries
+                    .iter()
+                    .filter_map(|entry| entry.dict_refs.as_ref())
+                    .map(|refs| {
+                        refs.device_ids.len()
+                            + refs.application_ids.len()
+                            + refs.category_ids.len()
+                            + refs.organization_ids.len()
+                            + refs.protocol_ids.len()
+                            + refs.domain_ids.len()
+                            + refs.remote_ip_ids.len()
+                            + refs.policy_boot_ids.len()
+                            + refs.policy_flow_ids.len()
+                    })
+                    .sum();
+                (pin.manifest.entries.len(), pin.manifest.total_rows, ids)
+            });
+        let (contrib_manifest_entries, contrib_manifest_dict_ref_ids) = self
+            .contrib_archive
+            .pin_for_query()
+            .ok()
+            .flatten()
+            .map_or((0, 0), |pin| {
+                let ids = pin
+                    .manifest
+                    .entries
+                    .iter()
+                    .filter_map(|entry| entry.dict_refs.as_ref())
+                    .map(|refs| {
+                        refs.device_ids.len()
+                            + refs.application_ids.len()
+                            + refs.category_ids.len()
+                            + refs.organization_ids.len()
+                            + refs.protocol_ids.len()
+                            + refs.domain_ids.len()
+                            + refs.remote_ip_ids.len()
+                            + refs.policy_boot_ids.len()
+                            + refs.policy_flow_ids.len()
+                    })
+                    .sum();
+                (pin.manifest.entries.len(), ids)
+            });
+        let traffic_manifest_entries = self
+            .archive
+            .snapshot()
+            .ok()
+            .flatten()
+            .and_then(|snapshot| {
+                snapshot
+                    .entries_for_query()
+                    .ok()
+                    .map(<[crate::manifest::PartEntry]>::len)
+            })
+            .unwrap_or(0);
+        Ok(MemoryBreakdown {
+            summary_app_org_entries: summaries.app_org.entries.len(),
+            summary_destination_entries: summaries.dest_meta.entries.len(),
+            summary_destination_client_entries: summaries
+                .dest_meta
+                .entries
+                .values()
+                .map(|entry| entry.clients.len())
+                .sum(),
+            summary_org_group_entries: summaries.org_stats.entries.len(),
+            summary_proto_group_entries: summaries.proto_stats.entries.len(),
+            summary_group_client_entries: summaries
+                .org_stats
+                .entries
+                .values()
+                .map(|entry| entry.clients.len())
+                .sum::<usize>()
+                + summaries
+                    .proto_stats
+                    .entries
+                    .values()
+                    .map(|entry| entry.clients.len())
+                    .sum::<usize>(),
+            summary_device_traffic_devices: summaries.device_last_traffic.entries.len(),
+            summary_device_traffic_timestamps: summaries.device_last_traffic.order.len(),
+            summary_app_classification_entries: summaries.app_classification.entries.len(),
+            summary_app_clients_hot_entries: summaries.app_clients.hot.len(),
+            session_manifest_entries,
+            session_manifest_rows,
+            session_manifest_dict_ref_ids,
+            contrib_manifest_entries,
+            contrib_manifest_dict_ref_ids,
+            traffic_manifest_entries,
+        })
+    }
+
+    /// Override the projection checkpoint interval for an isolated simulator
+    /// run. Production builds use `NETQMON_PROJECTION_CHECKPOINT_INTERVAL_MS`
+    /// (default 0 = every maintenance tick).
+    pub fn set_projection_checkpoint_interval_ms(&mut self, interval_ms: u64) {
+        self.projection_checkpoint_interval_ms = interval_ms;
+    }
+
+    /// Override how often maintenance prunes unreferenced `PolicyFlow` IDs.
+    /// `0` (the production default) checks on every maintenance tick. The
+    /// simulator can raise this to avoid an O(retained) scan per virtual minute.
+    pub fn set_policy_flow_prune_interval_ms(&mut self, interval_ms: u64) {
+        self.policy_flow_prune_interval_ms = interval_ms;
+    }
+
+    fn policy_flow_prune_due(&self, now_ms: u64) -> bool {
+        self.policy_flow_prune_interval_ms == 0
+            || self.last_policy_flow_prune_ms.is_none_or(|last| {
+                now_ms.saturating_sub(last) >= self.policy_flow_prune_interval_ms
+            })
+    }
+
     /// Ingest dictionary and cold app-client cache composition for the
     /// periodic memory log: `((entries, value_bytes, policy_flows, tombstones),
     /// (cache_entries, cache_bytes))`.
@@ -662,6 +919,63 @@ impl TrafficEngine {
         ))
     }
 
+    /// Whether archive part counts recommend running compaction before the
+    /// regular interval elapses. Keeps the default query scan-parts budget
+    /// from being exceeded if the timer lags or a compaction attempt fails.
+    pub fn compaction_recommended(&self) -> io::Result<bool> {
+        self.compaction_recommended_with_limit(COMPACTION_PART_TRIGGER_PARTS)
+    }
+
+    /// Returns the current manifest part counts for the traffic, session, and
+    /// contribution archives as `(traffic_parts, session_parts, contrib_parts)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if a manifest snapshot cannot be read.
+    pub fn archive_part_counts(&self) -> io::Result<(usize, usize, usize)> {
+        let session_parts = self.session_archive.as_ref().map_or(Ok(0), |archive| {
+            archive
+                .pin_for_query()
+                .map(|pin| pin.map_or(0, |snapshot| snapshot.manifest.entries.len()))
+        })?;
+        let contrib_parts = self
+            .contrib_archive
+            .pin_for_query()?
+            .map_or(0, |snapshot| snapshot.manifest.entries.len());
+        let traffic_parts = self
+            .archive
+            .snapshot()?
+            .and_then(|snapshot| {
+                snapshot
+                    .entries_for_query()
+                    .ok()
+                    .map(<[crate::manifest::PartEntry]>::len)
+            })
+            .unwrap_or(0);
+        Ok((traffic_parts, session_parts, contrib_parts))
+    }
+
+    /// Same as [`Self::compaction_recommended`] with an explicit part threshold.
+    /// A zero threshold disables the count trigger.
+    pub fn compaction_recommended_with_limit(&self, max_parts: usize) -> io::Result<bool> {
+        if max_parts == 0 {
+            return Ok(false);
+        }
+        let (traffic_parts, session_parts, contrib_parts) = self.archive_part_counts()?;
+        Ok(compaction_parts_exceeded(
+            traffic_parts,
+            session_parts,
+            contrib_parts,
+            max_parts,
+        ))
+    }
+
+    /// Estimated contribution bytes that trigger a cooling probe.
+    #[must_use]
+    pub fn hot_contribution_target(&self) -> u64 {
+        self.contribution_target
+    }
+
     /// Hot session composition: count, evidence JSON bytes, attribution string
     /// bytes, and contribution bucket count.
     ///
@@ -727,6 +1041,11 @@ impl TrafficEngine {
     ///
     /// Returns an error if the committed journal cannot be opened or projected.
     pub fn open(dir: &Path) -> io::Result<Self> {
+        #[cfg(feature = "memory-sim")]
+        tracing::warn!(
+            target: "netqmon::storage",
+            "memory-sim feature enabled: OS fsync barriers are disabled; this build must not serve production data"
+        );
         Self::open_with_contribution_limit(dir, std::env::var(CONTRIBUTION_LIMIT_ENV))
     }
 
@@ -734,6 +1053,13 @@ impl TrafficEngine {
         dir: &Path,
         configured: Result<String, std::env::VarError>,
     ) -> io::Result<Self> {
+        let contribution_target = configured_budget(
+            HOT_CONTRIB_BUDGET_ENV,
+            contribution_target(
+                configured_budget(HOT_SESSION_BUDGET_ENV, DEFAULT_HOT_SESSION_BUDGET)?,
+                memory_ceiling(),
+            ),
+        )?;
         let writer = crate::manifest::lock_writer(dir)?;
         let mut ingest = DurabilityPipeline::open(dir, FIRST_SEQ)?;
         let (archive, snapshot) = Archive::open(dir)?;
@@ -882,6 +1208,9 @@ impl TrafficEngine {
             sessions_retained_from_ms: Some(sessions_retained_from_ms),
             projection: Some(projection),
             pending_admission_checkpoint: None,
+            contribution_target,
+            explicit_contribution_target: std::env::var_os(HOT_CONTRIB_BUDGET_ENV).is_some(),
+            next_cooling_probe_ms: 0,
             pending_retention_checkpoint: false,
             pending_retention_rotate: false,
             pending_retention_manifest_sync: false,
@@ -892,10 +1221,17 @@ impl TrafficEngine {
             app_client_build: std::sync::Mutex::new(()),
             pending_app_client_observations: Vec::new(),
             last_projection_checkpoint_ms: None,
+            projection_checkpoint_interval_ms: projection_checkpoint_interval_ms(),
+            last_policy_flow_prune_ms: None,
+            policy_flow_prune_interval_ms: 0,
+            policy_flow_prune_full_pending: true,
+            pending_policy_flow_prune_candidates: HashSet::new(),
+            traffic_part_json_sizes: std::sync::Mutex::new(HashMap::new()),
             session_health: SessionStorageHealth::default(),
             published_session_health: Arc::new(std::sync::RwLock::new(
                 SessionStorageHealth::default(),
             )),
+            reopen_required: Arc::new(AtomicBool::new(false)),
             detail_loss_persisted,
             session_detail_loss,
             detail_loss_sealable: false,
@@ -1161,7 +1497,7 @@ impl TrafficEngine {
         let checkpoint_through = Self::checkpoint_through(archive)?;
         let mut domains = HashSet::new();
         let mut remote_ips = HashSet::new();
-        let mut policy_flows = HashSet::new();
+        let mut policy_flows = ReferencedFlows::default();
         for fact in projection.traffic.aggregate.facts(TimeWindow {
             from_ms: projection.traffic.layout.minute_from(),
             to_ms: i64::MAX,
@@ -1181,7 +1517,7 @@ impl TrafficEngine {
         let mut mark_cold_refs = |refs: &ColdDictRefs| {
             domains.extend(refs.domain_ids.iter().copied());
             remote_ips.extend(refs.remote_ip_ids.iter().copied());
-            policy_flows.extend(refs.policy_flow_ids.iter().copied());
+            policy_flows.mark(&refs.policy_flow_ids);
         };
         contrib_archive.visit_dict_refs(&mut mark_cold_refs)?;
         if let Some(archive) = session_archive {
@@ -1205,7 +1541,7 @@ impl TrafficEngine {
         let mut rotated = false;
         Self::with_unpinned_archives(archive, contrib_archive, session_archive, || {
             ingest.rotate(checkpoint_through, |kind, id| match kind {
-                PolicyFlow => policy_flows.contains(&id),
+                PolicyFlow => policy_flows.contains(id),
                 Domain => domains.contains(&id),
                 RemoteIp => remote_ips.contains(&id),
                 _ => true,
@@ -1359,6 +1695,7 @@ impl TrafficEngine {
         attribution: &FlowAttribution,
         observed_at_ms: u64,
     ) -> io::Result<()> {
+        let original_flow = flow;
         let flow = Flow::new(flow, attribution)?;
         self.recover_admission_checkpoint()?;
 
@@ -1378,7 +1715,7 @@ impl TrafficEngine {
             .as_ref()
             .unwrap_or_else(|| &projection.sessions[&key]);
         let mut merged = existing.attribution.clone();
-        if !merged.merge(attribution) {
+        if existing.dropped_contributions != 0 || !merged.merge(attribution) {
             return Ok(());
         }
         let (hot_limit, cold_limit, temp_limit) = self.budget_limits()?;
@@ -1427,7 +1764,7 @@ impl TrafficEngine {
             projection.projected_hot_contribution_bytes(&self.ingest, &HashSet::new()) > hot_limit;
         let session_exceeded = self.hot_session_budget_active()
             && projected_session_bytes(projection) > hot_session_limit;
-        if contrib_exceeded || session_exceeded {
+        if session_exceeded || (contrib_exceeded && self.inline_cooling_due(observed_at_ms)) {
             #[cfg(test)]
             let cold_enabled = self
                 .test_cold_contrib_enabled
@@ -1443,81 +1780,66 @@ impl TrafficEngine {
                     .has_coolable_contributions(layout.day_from(), cutoff);
             let session_evict = self.hot_session_evict_enabled() && self.session_archive.is_some();
 
-            if contrib_exceeded && !has_coolable {
-                return Err(capacity_exhausted("hot contribution"));
+            // Never discard a contribution. If both limits bind and
+            // the request can fit, persist the resident rows before rechecking
+            // admission (including COW reservations against the new archive).
+            if cold_enabled
+                && contrib_exceeded
+                && session_exceeded
+                && self.spill_recent(
+                    projected_session_bytes(projection),
+                    hot_session_limit,
+                    &mut disk_reservation,
+                )?
+            {
+                return self.reclassify_flow(gateway, original_flow, attribution, observed_at_ms);
             }
+            if !session_exceeded && !has_coolable {
+                self.next_cooling_probe_ms =
+                    observed_at_ms.saturating_add(COOLING_PROBE_INTERVAL_MS);
+            }
+            if session_exceeded || has_coolable {
+                let checkpoint_output =
+                    self.checkpoint_disk_output(layout, has_coolable.then_some(cutoff))?;
+                disk_reservation.reserve(checkpoint_output)?;
+                let hot_evict_keys: HashSet<FlowSessionKey> = if session_exceeded && session_evict {
+                    let archived_candidates =
+                        self.maintain_session_archive(observed_at_ms, cutoff, 0, disk_reservation)?;
+                    let projection = self.projection()?;
+                    let stale_cutoff = i64::try_from(
+                        observed_at_ms.saturating_sub(projection.stale_open_grace_ms),
+                    )
+                    .map_err(invalid)?;
+                    archived_candidates
+                        .into_iter()
+                        .filter(|candidate| {
+                            *candidate != key
+                                && projection.is_hot_evict_eligible(
+                                    *candidate,
+                                    cutoff,
+                                    stale_cutoff,
+                                )
+                        })
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
 
-            let checkpoint_output =
-                self.checkpoint_disk_output(layout, has_coolable.then_some(cutoff))?;
-            disk_reservation.reserve(checkpoint_output)?;
-            let hot_evict_keys: HashSet<FlowSessionKey> = if session_exceeded && session_evict {
-                let archived_candidates =
-                    self.maintain_session_archive(observed_at_ms, cutoff, 0, disk_reservation)?;
-                let projection = self.projection()?;
-                let stale_cutoff =
-                    i64::try_from(observed_at_ms.saturating_sub(projection.stale_open_grace_ms))
-                        .map_err(invalid)?;
-                archived_candidates
-                    .into_iter()
-                    .filter(|candidate| {
-                        *candidate != key
-                            && projection.is_hot_evict_eligible(*candidate, cutoff, stale_cutoff)
-                    })
-                    .collect()
-            } else {
-                HashSet::new()
-            };
-
-            if has_coolable || !hot_evict_keys.is_empty() {
-                self.pending_admission_checkpoint = Some(AdmissionCheckpoint {
-                    previous: self
-                        .archive
-                        .snapshot()?
-                        .and_then(|snapshot| snapshot.checkpoint()),
-                    cutoff,
-                    evicted_sessions: hot_evict_keys.iter().copied().collect(),
-                });
-                let projection = self.projection.as_mut().expect("validated projection");
-                if !hot_evict_keys.is_empty() {
-                    projection.has_archived_sessions = true;
+                if session_exceeded && hot_evict_keys.is_empty() && !has_coolable {
+                    return Err(capacity_exhausted("hot session"));
                 }
-                if let Err(error) = Self::publish_checkpoint_with_excluded_sessions(
-                    &self.archive,
-                    &self.contrib_archive,
-                    &self.ingest,
-                    projection,
+
+                self.checkpoint_for_admission(
                     layout,
                     has_coolable.then_some(cutoff),
                     &hot_evict_keys,
-                ) {
-                    if let Err(recovery_error) = self.recover_admission_checkpoint() {
-                        tracing::warn!(
-                            %recovery_error,
-                            "admission checkpoint recovery will be retried"
-                        );
-                    }
-                    return Err(if error.kind() == ErrorKind::StorageFull {
-                        capacity_exhausted("cold disk")
-                    } else {
-                        error
-                    });
+                )?;
+                self.next_cooling_probe_ms =
+                    observed_at_ms.saturating_add(COOLING_PROBE_INTERVAL_MS);
+                let projection = self.projection()?;
+                if session_exceeded && projected_session_bytes(projection) > hot_session_limit {
+                    return Err(capacity_exhausted("hot session"));
                 }
-                projection.traffic.unload_archive();
-                for evict_key in &hot_evict_keys {
-                    projection.evict_hot_session_to_cold(*evict_key);
-                }
-                self.pending_admission_checkpoint = None;
-            }
-
-            let projection = self.projection()?;
-            if contrib_exceeded
-                && projection.projected_hot_contribution_bytes(&self.ingest, &HashSet::new())
-                    > hot_limit
-            {
-                return Err(capacity_exhausted("hot contribution"));
-            }
-            if session_exceeded && projected_session_bytes(projection) > hot_session_limit {
-                return Err(capacity_exhausted("hot session"));
             }
         }
 
@@ -1690,6 +2012,25 @@ impl TrafficEngine {
     pub(super) fn app_client_rebuild_count(&self) -> u64 {
         self.app_client_rebuilds
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Return a lock-free readable handle indicating whether the engine entered
+    /// an unrecoverable state (missing projection or failed journal I/O) and
+    /// must be reopened before it can accept further writes.
+    #[must_use]
+    pub fn reopen_required_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.reopen_required)
+    }
+
+    /// Returns true when the engine must be reopened before accepting writes.
+    #[must_use]
+    pub fn requires_reopen(&self) -> bool {
+        if self.projection.is_none() || self.ingest.requires_reopen() {
+            self.reopen_required.store(true, Ordering::Release);
+            true
+        } else {
+            self.reopen_required.load(Ordering::Acquire)
+        }
     }
 
     /// Return a lock-free readable handle to the latest published session
@@ -1942,9 +2283,10 @@ impl TrafficEngine {
     }
 
     fn projection(&self) -> io::Result<&Projection> {
-        self.projection
-            .as_ref()
-            .ok_or_else(|| io::Error::other("traffic engine requires reopening"))
+        self.projection.as_ref().ok_or_else(|| {
+            self.reopen_required.store(true, Ordering::Release);
+            io::Error::other("traffic engine requires reopening")
+        })
     }
 
     fn validate_batch(
@@ -2078,18 +2420,32 @@ impl TrafficEngine {
         )?;
         disk_reservation.reserve(batch_output)?;
 
-        let contrib_exceeded =
-            projection.projected_hot_contribution_bytes(&self.ingest, &batch_entries) > hot_limit;
-        let session_exceeded = session_budget_active
-            && projection.projected_hot_session_bytes(
+        let projected_sessions = if session_budget_active {
+            let bytes = projection.projected_hot_session_bytes(
                 &self.ingest,
                 gateway_id,
                 flows,
                 sent_at_ms,
                 received_at_ms,
                 &recalled_sessions,
-            )? > hot_session_limit;
-        if !contrib_exceeded && !session_exceeded {
+            )?;
+            if bytes <= hot_session_limit && !self.inline_cooling_due(received_at_ms) {
+                return Ok(recalled_sessions);
+            }
+            Some(bytes)
+        } else {
+            None
+        };
+        let projected_contributions =
+            projection.projected_hot_contribution_bytes(&self.ingest, &batch_entries);
+        let contrib_exceeded = projected_contributions > hot_limit;
+        // Without a session budget, enforce the standalone contribution limit.
+        let (projected, hot_session_limit) = projected_sessions
+            .map_or((projected_contributions, hot_limit), |bytes| {
+                (bytes, hot_session_limit)
+            });
+        let session_exceeded = projected > hot_session_limit;
+        if !session_exceeded && !contrib_exceeded {
             return Ok(recalled_sessions);
         }
 
@@ -2105,41 +2461,117 @@ impl TrafficEngine {
         let layout = projection.traffic.layout;
         let has_coolable =
             cold_enabled && projection.has_coolable_contributions(layout.day_from(), cutoff);
-        if contrib_exceeded && !has_coolable {
-            return Err(capacity_exhausted("hot contribution"));
+        // Never discard a contribution. If both limits bind and
+        // the request can fit, persist the resident rows before rechecking
+        // admission (including COW reservations against the new archive).
+        if cold_enabled
+            && contrib_exceeded
+            && session_exceeded
+            && projected
+                .saturating_sub(projected_contributions)
+                .saturating_add(
+                    (batch_entries.len() as u64).saturating_mul(HOT_CONTRIB_BYTES_PER_ENTRY),
+                )
+                <= hot_session_limit
+            && self.spill_recent(projected, hot_session_limit, &mut disk_reservation)?
+        {
+            return self.validate_batch(gateway, flows, sent_at_ms, received_at_ms, journal_bytes);
         }
+        if !session_exceeded && !has_coolable {
+            self.next_cooling_probe_ms = received_at_ms.saturating_add(COOLING_PROBE_INTERVAL_MS);
+        }
+        if session_exceeded || has_coolable {
+            let checkpoint_output =
+                self.checkpoint_disk_output(layout, has_coolable.then_some(cutoff))?;
+            disk_reservation.reserve(checkpoint_output)?;
+            let hot_evict_keys: HashSet<FlowSessionKey> = if session_exceeded && session_evict {
+                let archived_candidates =
+                    self.maintain_session_archive(received_at_ms, cutoff, 0, disk_reservation)?;
+                let projection = self.projection()?;
+                let stale_cutoff =
+                    i64::try_from(received_at_ms.saturating_sub(projection.stale_open_grace_ms))
+                        .unwrap_or(i64::MAX);
+                archived_candidates
+                    .into_iter()
+                    .filter(|key| {
+                        !totals.contains_key(key)
+                            && projection.is_hot_evict_eligible(*key, cutoff, stale_cutoff)
+                    })
+                    .collect()
+            } else {
+                HashSet::new()
+            };
 
-        let checkpoint_output =
-            self.checkpoint_disk_output(layout, has_coolable.then_some(cutoff))?;
-        disk_reservation.reserve(checkpoint_output)?;
-        let hot_evict_keys: HashSet<FlowSessionKey> = if session_exceeded && session_evict {
-            let archived_candidates =
-                self.maintain_session_archive(received_at_ms, cutoff, 0, disk_reservation)?;
+            if session_exceeded && hot_evict_keys.is_empty() && !has_coolable {
+                return Err(capacity_exhausted(if session_budget_active {
+                    "hot session"
+                } else {
+                    "hot contribution"
+                }));
+            }
+
+            self.checkpoint_for_admission(layout, has_coolable.then_some(cutoff), &hot_evict_keys)?;
+            self.next_cooling_probe_ms = received_at_ms.saturating_add(COOLING_PROBE_INTERVAL_MS);
             let projection = self.projection()?;
-            let stale_cutoff =
-                i64::try_from(received_at_ms.saturating_sub(projection.stale_open_grace_ms))
-                    .unwrap_or(i64::MAX);
-            archived_candidates
-                .into_iter()
-                .filter(|key| {
-                    !totals.contains_key(key)
-                        && projection.is_hot_evict_eligible(*key, cutoff, stale_cutoff)
-                })
-                .collect()
-        } else {
-            HashSet::new()
-        };
-
-        if !contrib_exceeded && hot_evict_keys.is_empty() && !has_coolable {
-            return Err(capacity_exhausted("hot session"));
+            if !session_budget_active {
+                if projection.projected_hot_contribution_bytes(&self.ingest, &batch_entries)
+                    > hot_limit
+                {
+                    return Err(capacity_exhausted("hot contribution"));
+                }
+            } else if session_exceeded
+                && projection.projected_hot_session_bytes(
+                    &self.ingest,
+                    gateway_id,
+                    flows,
+                    sent_at_ms,
+                    received_at_ms,
+                    &recalled_sessions,
+                )? > hot_session_limit
+            {
+                return Err(capacity_exhausted("hot session"));
+            }
         }
+        Ok(recalled_sessions)
+    }
 
+    // A successful spill empties the resident contribution set, so a second
+    // admission pass cannot spill again. Session eviction keeps its usual age.
+    fn spill_recent(
+        &mut self,
+        projected: u64,
+        limit: u64,
+        reservation: &mut DiskWriteReservation,
+    ) -> io::Result<bool> {
+        let projection = self.projection()?;
+        let resident = projection
+            .hot_contributions_total
+            .saturating_mul(HOT_CONTRIB_BYTES_PER_ENTRY);
+        let layout = projection.traffic.layout;
+        if !cold_contrib_enabled()
+            || resident == 0
+            || projected.saturating_sub(resident) > limit
+            || !projection.has_coolable_contributions(layout.day_from(), i64::MAX)
+        {
+            return Ok(false);
+        }
+        reservation.reserve(self.checkpoint_disk_output(layout, Some(i64::MAX))?)?;
+        self.checkpoint_for_admission(layout, Some(i64::MAX), &HashSet::new())?;
+        Ok(true)
+    }
+
+    fn checkpoint_for_admission(
+        &mut self,
+        layout: TierLayout,
+        cutoff: Option<i64>,
+        hot_evict_keys: &HashSet<FlowSessionKey>,
+    ) -> io::Result<()> {
         self.pending_admission_checkpoint = Some(AdmissionCheckpoint {
             previous: self
                 .archive
                 .snapshot()?
                 .and_then(|snapshot| snapshot.checkpoint()),
-            cutoff,
+            cutoff: cutoff.unwrap_or(i64::MIN),
             evicted_sessions: hot_evict_keys.iter().copied().collect(),
         });
         let projection = self.projection.as_mut().expect("validated projection");
@@ -2152,8 +2584,8 @@ impl TrafficEngine {
             &self.ingest,
             projection,
             layout,
-            has_coolable.then_some(cutoff),
-            &hot_evict_keys,
+            cutoff,
+            hot_evict_keys,
         ) {
             if let Err(recovery_error) = self.recover_admission_checkpoint() {
                 tracing::warn!(%recovery_error, "admission checkpoint recovery will be retried");
@@ -2165,29 +2597,11 @@ impl TrafficEngine {
             });
         }
         projection.traffic.unload_archive();
-        for key in &hot_evict_keys {
+        for key in hot_evict_keys {
             projection.evict_hot_session_to_cold(*key);
         }
         self.pending_admission_checkpoint = None;
-        let projection = self.projection()?;
-        if contrib_exceeded
-            && projection.projected_hot_contribution_bytes(&self.ingest, &batch_entries) > hot_limit
-        {
-            return Err(capacity_exhausted("hot contribution"));
-        }
-        if session_exceeded
-            && projection.projected_hot_session_bytes(
-                &self.ingest,
-                gateway_id,
-                flows,
-                sent_at_ms,
-                received_at_ms,
-                &recalled_sessions,
-            )? > hot_session_limit
-        {
-            return Err(capacity_exhausted("hot session"));
-        }
-        Ok(recalled_sessions)
+        Ok(())
     }
 
     fn reset_session_archive_status(&mut self) {
@@ -2201,7 +2615,7 @@ impl TrafficEngine {
 
     fn recover_admission_checkpoint(&mut self) -> io::Result<()> {
         if self.pending_retention_manifest_sync {
-            File::open(self.archive.directory())?.sync_all()?;
+            crate::sync_all(&File::open(self.archive.directory())?)?;
             self.pending_retention_manifest_sync = false;
         }
         if self.pending_retention_session_recovery {
@@ -2227,7 +2641,7 @@ impl TrafficEngine {
             let (contrib_archive, _) = ContribArchive::open(self.ingest.directory())?;
             self.contrib_archive = Arc::new(contrib_archive);
         } else {
-            File::open(self.archive.directory())?.sync_all()?;
+            crate::sync_all(&File::open(self.archive.directory())?)?;
             let evicted = self
                 .pending_admission_checkpoint
                 .as_mut()
@@ -2250,6 +2664,17 @@ impl TrafficEngine {
             return enabled;
         }
         hot_session_evict_enabled()
+    }
+
+    // Automatic cooling runs on the existing maintenance tick. Only an
+    // operator-specified target requests extra inline cooling during ingest.
+    // A hard session limit always bypasses this gate.
+    fn inline_cooling_due(&self, now_ms: u64) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        let explicit = self.test_budgets.is_some() || self.explicit_contribution_target;
+        #[cfg(not(any(test, feature = "test-support")))]
+        let explicit = self.explicit_contribution_target;
+        explicit && now_ms >= self.next_cooling_probe_ms
     }
 
     fn hot_session_budget_active(&self) -> bool {
@@ -2416,13 +2841,15 @@ impl TrafficEngine {
         let Some(snapshot) = self.contrib_archive.pin_for_query()? else {
             return Ok(0);
         };
-        let mut candidates = BTreeMap::new();
+        let mut candidates = BTreeMap::<u64, BTreeSet<String>>::new();
         for id in std::iter::once(first_id).chain(session_ids) {
-            let (writes, _, _, _) = candidates
+            candidates
                 .entry(xxh3_64(id.as_bytes()))
-                .or_insert_with(|| (0u64, 0u64, 0u64, BTreeSet::new()));
-            *writes = writes.saturating_add(1);
+                .or_default()
+                .insert(id);
         }
+        let mut partitions = BTreeSet::new();
+        let mut rows = 0u64;
         let retained_from = retained_from.max(snapshot.manifest.state.retained_from_ms);
         for entry in &snapshot.manifest.entries {
             let ColdPartStats::Contrib {
@@ -2441,7 +2868,7 @@ impl TrafficEngine {
                 continue;
             }
             let mut matches = candidates
-                .range_mut(min_session_hash..=max_session_hash)
+                .range(min_session_hash..=max_session_hash)
                 .peekable();
             if matches.peek().is_none() {
                 continue;
@@ -2450,29 +2877,37 @@ impl TrafficEngine {
             store.verify_index_cached(entry)?;
             let path = store.directory().join(&entry.index_filename);
             let mut index = CidxLookup::open(&path)?;
-            for (&hash, (_, rows, previous_bytes, partitions)) in matches {
-                if index.contains(hash)? {
-                    *rows = rows.saturating_add(entry.row_count);
-                    *previous_bytes = previous_bytes
-                        .saturating_add(entry.size_bytes)
-                        .saturating_add(entry.index_size_bytes);
+            for (&hash, ids) in matches {
+                let slices = index.matches(hash)?;
+                if slices.is_empty()
+                    || ids.iter().all(|id| {
+                        crate::cold::contrib::is_superseded(
+                            &snapshot.manifest.superseded_sessions,
+                            entry.gateway_id,
+                            entry.hour_bucket_ms,
+                            id,
+                            entry.seq,
+                        )
+                    })
+                {
+                    continue;
+                }
+                for (_, _, count) in slices {
+                    rows = rows.saturating_add(count as u64);
                     partitions.insert((entry.gateway_id, entry.hour_bucket_ms));
                 }
             }
         }
-        Ok(candidates.into_values().fold(
-            0u64,
-            |output, (writes, rows, previous_bytes, partitions)| {
-                if partitions.is_empty() {
-                    return output;
-                }
-                let bytes = snapshot
-                    .manifest_bytes
-                    .saturating_add(cold_output_estimate(rows, partitions.len()))
-                    .saturating_add(previous_bytes.saturating_mul(2));
-                output.saturating_add(writes.saturating_mul(bytes))
-            },
-        ))
+        if partitions.is_empty() {
+            return Ok(0);
+        }
+        // One manifest and at most one part per affected gateway/hour.
+        // Sparse updates use deltas. A dense rewrite can additionally retain
+        // at most as many old rows as there are replacements (see cow_replace).
+        Ok(snapshot.manifest_bytes.saturating_add(cold_output_estimate(
+            rows.saturating_mul(2),
+            partitions.len(),
+        )))
     }
 
     fn checkpoint_disk_output(
@@ -2483,12 +2918,13 @@ impl TrafficEngine {
         let projection = self.projection()?;
         let mut output = 1024u64;
         let mut target_parts = BTreeSet::new();
-        let mut traffic_rows = 0u64;
+        let mut hot_traffic_rows = 0u64;
+        let mut archived_traffic_bytes = 0u64;
         for fact in projection.traffic.aggregate.facts(layout.archived()) {
             let fact = fact.map_err(aggregate_error)?;
             if let Some((tier, start)) = layout.bucket(fact.bucket_start_ms)? {
                 target_parts.insert((start, tier));
-                traffic_rows = traffic_rows.saturating_add(1);
+                hot_traffic_rows = hot_traffic_rows.saturating_add(1);
             }
         }
         if let Some(snapshot) = self.archive.snapshot()? {
@@ -2503,14 +2939,40 @@ impl TrafficEngine {
                         .next()
                         .is_none();
                 if unchanged {
-                    output = output.saturating_add(serialized_size(part)?);
+                    let cached = self
+                        .traffic_part_json_sizes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&part.filename)
+                        .copied();
+                    let part_bytes = match cached {
+                        Some(bytes) => bytes,
+                        None => {
+                            let bytes = serialized_size(part)?;
+                            let mut cache = self
+                                .traffic_part_json_sizes
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if cache.len() >= 16_384 {
+                                cache.clear();
+                            }
+                            cache.insert(part.filename.clone(), bytes);
+                            bytes
+                        }
+                    };
+                    output = output.saturating_add(part_bytes);
                 } else {
                     let mut time = part.min_bucket_ms.max(layout.day_from());
                     let end = part
                         .max_bucket_ms
                         .min(layout.hot_minute_from().saturating_sub(1));
                     if time <= end {
-                        traffic_rows = traffic_rows.saturating_add(part.row_count);
+                        // Existing Parquet parts are already compressed on disk;
+                        // sizing rewritten/rolled-up archive input from on-disk
+                        // `size_bytes` avoids inflating rollup estimates by 10x-30x
+                        // when `part.row_count` is multiplied by `COLD_FIXED_ROW_BYTES`.
+                        archived_traffic_bytes =
+                            archived_traffic_bytes.saturating_add(part.size_bytes);
                     }
                     while time <= end {
                         let Some((tier, start)) = layout.bucket(time)? else {
@@ -2522,16 +2984,34 @@ impl TrafficEngine {
                 }
             }
         }
-        output = output.saturating_add(cold_output_estimate(traffic_rows, target_parts.len()));
+        output = output
+            .saturating_add(archived_traffic_bytes)
+            .saturating_add(cold_output_estimate(hot_traffic_rows, target_parts.len()));
 
         let existing_contrib = self.contrib_archive.pin_for_query()?;
-        let contrib_rows = cool_before.filter(|_| cold_contrib_enabled()).map_or_else(
-            || Ok(Vec::new()),
-            |cutoff| {
-                projection.collect_coolable_contributions(&self.ingest, layout.day_from(), cutoff)
-            },
-        )?;
-        if !contrib_rows.is_empty()
+        // Estimate without building (and then discarding) a second archive
+        // payload. A partially tracked tally becomes two physical rows.
+        let mut contrib_rows = 0u64;
+        let mut strings = 0u64;
+        let mut partitions = BTreeSet::new();
+        if let Some(cutoff) = cool_before.filter(|_| cold_contrib_enabled()) {
+            for session in projection.sessions.values() {
+                for (key, value) in session.coolable(layout.day_from(), cutoff) {
+                    let count = 1 + u64::from(matches!(value.insight, TrackedInsight::Partial(_)));
+                    let len = match session.cursor_id.as_deref() {
+                        Some(id) => id.len(),
+                        None => session.session_id(&self.ingest)?.len(),
+                    };
+                    contrib_rows = contrib_rows.saturating_add(count);
+                    strings = strings.saturating_add((len as u64).saturating_mul(count));
+                    partitions.insert((
+                        key.gateway_id.0,
+                        crate::cold::manifest::hour_floor(key.minute_start_ms),
+                    ));
+                }
+            }
+        }
+        if contrib_rows != 0
             || existing_contrib.as_ref().is_some_and(|snapshot| {
                 snapshot.manifest.state.retained_from_ms < layout.day_from()
             })
@@ -2539,28 +3019,18 @@ impl TrafficEngine {
             let manifest_bytes = existing_contrib
                 .as_ref()
                 .map_or(1024, |snapshot| snapshot.manifest_bytes);
-            let partitions: BTreeSet<_> = contrib_rows
-                .iter()
-                .map(|row| (row.gateway_id, row.hour_bucket_ms()))
-                .collect();
-            let strings = contrib_rows
-                .iter()
-                .map(|row| row.session_id.len() as u64)
-                .fold(0, u64::saturating_add);
             output = output
                 .saturating_add(manifest_bytes)
-                .saturating_add(cold_output_estimate(
-                    contrib_rows.len() as u64,
-                    partitions.len(),
-                ))
+                .saturating_add(cold_output_estimate(contrib_rows, partitions.len()))
                 .saturating_add(strings.saturating_mul(4));
         }
         if output > 268_435_456 {
             tracing::warn!(
                 output,
-                traffic_rows,
+                hot_traffic_rows,
+                archived_traffic_bytes,
                 target_parts = target_parts.len(),
-                contrib_rows = contrib_rows.len(),
+                contrib_rows,
                 "traffic checkpoint disk estimate is large"
             );
         }
@@ -2573,7 +3043,7 @@ impl TrafficEngine {
             return Ok(budgets);
         }
         Ok((
-            configured_budget(HOT_CONTRIB_BUDGET_ENV, DEFAULT_HOT_CONTRIB_BUDGET)?,
+            self.contribution_target,
             configured_budget_pair(
                 COLD_DISK_BUDGET_ENV,
                 COLD_CONTRIB_BUDGET_ENV,
@@ -2719,10 +3189,11 @@ impl TrafficEngine {
             fs2::available_space(self.ingest.directory())?,
             journal_write_bytes(record.payload.len()),
         )?;
-        let mut projection = self
-            .projection
-            .take()
-            .ok_or_else(|| io::Error::other("traffic engine requires reopening"))?;
+        let mut projection = self.projection.take().ok_or_else(|| {
+            self.reopen_required.store(true, Ordering::Release);
+            io::Error::other("traffic engine requires reopening")
+        })?;
+        let mut commit_guard = ReopenRequiredGuard::new(&self.reopen_required);
         let outcome = self
             .ingest
             .accept_batch(identity, &[record], &refs)
@@ -2748,6 +3219,7 @@ impl TrafficEngine {
         projection.refresh_app_classification(&self.ingest, self.session_archive.as_deref())?;
         drop(archive_read);
         self.projection = Some(projection);
+        commit_guard.disarm();
         let layout = self.projection()?.traffic.layout;
         let cool_before = Some(ts_ms.saturating_sub(CONTRIBUTION_COOLING_WINDOW_MS));
         let rotate = if self.ingest.needs_rotation() {
@@ -2766,6 +3238,7 @@ impl TrafficEngine {
             false
         };
         let mut projection = self.projection.take().expect("validated projection");
+        let mut rotate_guard = ReopenRequiredGuard::new(&self.reopen_required);
         if rotate {
             Self::publish_checkpoint(
                 &self.archive,
@@ -2785,6 +3258,7 @@ impl TrafficEngine {
             )?;
         }
         self.projection = Some(projection);
+        rotate_guard.disarm();
         if rotate {
             Self::reclaim(
                 &self.archive,
@@ -2794,6 +3268,32 @@ impl TrafficEngine {
             )?;
         }
         Ok(())
+    }
+}
+
+struct ReopenRequiredGuard {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl ReopenRequiredGuard {
+    fn new(flag: &Arc<AtomicBool>) -> Self {
+        Self {
+            flag: Arc::clone(flag),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReopenRequiredGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -2808,6 +3308,23 @@ struct DiskWriteReservation {
 }
 
 impl DiskWriteReservation {
+    fn available_output_budget(&self) -> u64 {
+        let by_cold = self.cold_limit.saturating_sub(
+            self.cold
+                .saturating_add(self.temp)
+                .saturating_add(self.output),
+        );
+        let by_temp = self
+            .temp_limit
+            .saturating_sub(self.temp.saturating_add(self.output));
+        let by_fs = self.available.saturating_sub(
+            FILESYSTEM_HEADROOM_BYTES
+                .saturating_add(self.output)
+                .saturating_add(self.journal),
+        );
+        by_cold.min(by_temp).min(by_fs)
+    }
+
     fn reserve_journal(&mut self, bytes: u64) -> io::Result<()> {
         check_filesystem_available(self.available, self.output.saturating_add(bytes))?;
         self.journal = bytes;
@@ -2904,15 +3421,43 @@ fn directory_file_bytes(path: &Path) -> io::Result<u64> {
     Ok(total)
 }
 
+/// Entry inspections tolerate `NotFound` because deferred reclamation can unlink
+/// retired archive files after `read_dir` yields them.
+fn contribution_entry_usage(entry: &fs::DirEntry) -> io::Result<Option<(bool, u64)>> {
+    let file_type = match entry.file_type() {
+        Ok(file_type) => file_type,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !file_type.is_file() {
+        return Ok(None);
+    }
+    let metadata = match entry.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let temporary = entry.path().extension().is_some_and(|ext| ext == "tmp");
+    Ok(Some((temporary, metadata.len())))
+}
+
 fn contribution_disk_usage(path: &Path) -> io::Result<(u64, u64)> {
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok((0, 0)),
+        Err(error) => return Err(error),
+    };
     let (mut cold_bytes, mut temp_bytes) = (0u64, 0u64);
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let Some((temporary, len)) = contribution_entry_usage(&entry)? else {
             continue;
-        }
-        let len = entry.metadata()?.len();
-        if entry.path().extension().is_some_and(|ext| ext == "tmp") {
+        };
+        if temporary {
             temp_bytes = temp_bytes.saturating_add(len);
         } else {
             cold_bytes = cold_bytes.saturating_add(len);

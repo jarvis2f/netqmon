@@ -4,6 +4,9 @@
 //! protocol.  This crate contains neither a rule engine nor any rule package
 //! loading, decryption, or indexing code.
 
+mod quality;
+pub use quality::{QualityEvent, QualityResult, QualityStream, QualityWindow};
+
 use std::{
     collections::BTreeMap,
     io::{self, BufRead, BufReader, Read, Write},
@@ -328,6 +331,8 @@ pub struct EntitlementLease {
     pub installation_credential: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_rule_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_entitlement: Option<String>,
 }
 
 /// Public authorization state. Credentials are intentionally never returned.
@@ -510,6 +515,11 @@ pub enum ClientRequest {
         /// Client-generated correlation identifier.
         request_id: String,
     },
+    EvaluateQualityCongestion {
+        request_id: String,
+        installation_id: String,
+        streams: Vec<QualityStream>,
+    },
     /// Apply a Cloud authorization lease.
     ApplyEntitlement {
         request_id: String,
@@ -594,6 +604,10 @@ pub enum ServerResponse {
         request_id: String,
         /// Requested entity metadata, if the entity is known.
         metadata: Option<EntityMetadata>,
+    },
+    QualityCongestion {
+        request_id: String,
+        results: Vec<QualityResult>,
     },
     /// The lease was accepted for asynchronous rule activation.
     EntitlementApplied {
@@ -731,6 +745,7 @@ pub struct ClassifierClient {
 struct Connection {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
+    quality_pro: bool,
     max_frame_bytes: usize,
 }
 
@@ -745,6 +760,7 @@ enum ExpectedResponse {
     RuleStats,
     ReloadRules,
     Metadata,
+    QualityCongestion,
     EntitlementApplied,
     EntitlementStatus,
     Identity,
@@ -1034,6 +1050,122 @@ impl ClassifierClient {
         )
     }
 
+    /// Evaluates ordered streams against the peer's opaque checkpoints.
+    ///
+    /// # Errors
+    /// Returns a transport or protocol error, or a server error with code
+    /// `classifier_upgrade_required` when the peer did not offer quality support.
+    pub fn evaluate_quality_congestion(
+        &self,
+        installation_id: String,
+        streams: Vec<QualityStream>,
+    ) -> Result<Vec<QualityResult>, ClassifierClientError> {
+        let count = streams.len();
+        let request = ClientRequest::EvaluateQualityCongestion {
+            request_id: self.next_request_id(),
+            installation_id,
+            streams,
+        };
+        match self.request(&request, ExpectedResponse::QualityCongestion)? {
+            ServerResponse::QualityCongestion { results, .. } if results.len() == count => {
+                Ok(results)
+            }
+            _ => Err(ClassifierClientError::Protocol {
+                message: "quality result count mismatch".into(),
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn supports_quality_pro(&self) -> bool {
+        self.connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|connection| connection.quality_pro)
+    }
+
+    fn handshake(&self) -> Result<Connection, ClassifierClientError> {
+        let mut connected = Connection::connect(&self.config)?;
+        let handshake_id = self.next_request_id();
+        let request = ClientRequest::Handshake {
+            request_id: handshake_id.clone(),
+            handshake: Handshake {
+                min_protocol_version: PROTOCOL_VERSION,
+                max_protocol_version: PROTOCOL_VERSION,
+                capabilities: vec![
+                    "classify_batch_v2".into(),
+                    "match_flow_samples_batch_v1".into(),
+                    "payload_b64_v1".into(),
+                    "rule_context_v1".into(),
+                ],
+                max_frame_bytes: MAX_FRAME_BYTES,
+            },
+        };
+        match connected.exchange(&request, &self.config)? {
+            ServerResponse::Handshake {
+                request_id,
+                handshake,
+                accepted: true,
+                ..
+            } if request_id == handshake_id => {
+                self.negotiated_protocol_version
+                    .store(u64::from(handshake.max_protocol_version), Ordering::Release);
+                self.v1_fallback.store(false, Ordering::Release);
+                self.supports_payload_b64.store(
+                    handshake
+                        .capabilities
+                        .iter()
+                        .any(|cap| cap == "payload_b64_v1"),
+                    Ordering::Release,
+                );
+                // Legacy peers echo requested capabilities. Only trust an unsolicited offer.
+                connected.quality_pro = handshake
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == "quality_pro_v1");
+                connected.max_frame_bytes = if handshake.max_frame_bytes == 0 {
+                    LEGACY_FRAME_BYTES
+                } else {
+                    handshake.max_frame_bytes.min(MAX_FRAME_BYTES)
+                };
+            }
+            ServerResponse::Error {
+                request_id, code, ..
+            } if request_id == handshake_id && code == "invalid_request" => {
+                self.negotiated_protocol_version.store(1, Ordering::Release);
+                self.v1_fallback.store(true, Ordering::Release);
+                self.supports_payload_b64.store(false, Ordering::Release);
+                connected.max_frame_bytes = LEGACY_FRAME_BYTES;
+            }
+            ServerResponse::Handshake {
+                accepted: false,
+                error,
+                ..
+            } => {
+                return Err(ClassifierClientError::Protocol {
+                    message: format!(
+                        "classifier rejected handshake: {}",
+                        error.unwrap_or_else(|| "unknown error".into())
+                    ),
+                });
+            }
+            ServerResponse::Error { code, message, .. }
+                if code == "unsupported_protocol_version" =>
+            {
+                return Err(ClassifierClientError::Protocol {
+                    message: format!("unsupported protocol version: {message}"),
+                });
+            }
+            _ => {
+                return Err(ClassifierClientError::Protocol {
+                    message: "invalid classifier handshake response".into(),
+                });
+            }
+        }
+        Ok(connected)
+    }
+
     fn request(
         &self,
         request: &ClientRequest,
@@ -1045,81 +1177,17 @@ impl ClassifierClient {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if connection.is_none() {
-            let mut connected = Connection::connect(&self.config)?;
-            let handshake_id = self.next_request_id();
-            let request = ClientRequest::Handshake {
-                request_id: handshake_id.clone(),
-                handshake: Handshake {
-                    min_protocol_version: PROTOCOL_VERSION,
-                    max_protocol_version: PROTOCOL_VERSION,
-                    capabilities: vec![
-                        "classify_batch_v2".into(),
-                        "match_flow_samples_batch_v1".into(),
-                        "payload_b64_v1".into(),
-                        "rule_context_v1".into(),
-                    ],
-                    max_frame_bytes: MAX_FRAME_BYTES,
-                },
-            };
-            match connected.exchange(&request, &self.config)? {
-                ServerResponse::Handshake {
-                    request_id,
-                    handshake,
-                    accepted: true,
-                    ..
-                } if request_id == handshake_id => {
-                    self.negotiated_protocol_version
-                        .store(u64::from(handshake.max_protocol_version), Ordering::Release);
-                    self.v1_fallback.store(false, Ordering::Release);
-                    self.supports_payload_b64.store(
-                        handshake
-                            .capabilities
-                            .iter()
-                            .any(|cap| cap == "payload_b64_v1"),
-                        Ordering::Release,
-                    );
-                    connected.max_frame_bytes = if handshake.max_frame_bytes == 0 {
-                        LEGACY_FRAME_BYTES
-                    } else {
-                        handshake.max_frame_bytes.min(MAX_FRAME_BYTES)
-                    };
-                }
-                ServerResponse::Error {
-                    request_id, code, ..
-                } if request_id == handshake_id && code == "invalid_request" => {
-                    self.negotiated_protocol_version.store(1, Ordering::Release);
-                    self.v1_fallback.store(true, Ordering::Release);
-                    self.supports_payload_b64.store(false, Ordering::Release);
-                    connected.max_frame_bytes = LEGACY_FRAME_BYTES;
-                }
-                ServerResponse::Handshake {
-                    accepted: false,
-                    error,
-                    ..
-                } => {
-                    return Err(ClassifierClientError::Protocol {
-                        message: format!(
-                            "classifier rejected handshake: {}",
-                            error.unwrap_or_else(|| "unknown error".into())
-                        ),
-                    });
-                }
-                ServerResponse::Error { code, message, .. }
-                    if code == "unsupported_protocol_version" =>
-                {
-                    return Err(ClassifierClientError::Protocol {
-                        message: format!("unsupported protocol version: {message}"),
-                    });
-                }
-                _ => {
-                    return Err(ClassifierClientError::Protocol {
-                        message: "invalid classifier handshake response".into(),
-                    });
-                }
-            }
-            *connection = Some(connected);
+            *connection = Some(self.handshake()?);
         }
 
+        if matches!(expected, ExpectedResponse::QualityCongestion)
+            && !connection.as_ref().is_some_and(|peer| peer.quality_pro)
+        {
+            return Err(ClassifierClientError::Server {
+                code: "classifier_upgrade_required".into(),
+                message: "classifier does not offer quality_pro_v1".into(),
+            });
+        }
         let result = connection
             .as_mut()
             .expect("connection is populated above")
@@ -1160,6 +1228,7 @@ impl Connection {
         Ok(Self {
             reader: BufReader::new(stream),
             writer,
+            quality_pro: false,
             max_frame_bytes: config.max_line_bytes.min(LEGACY_FRAME_BYTES),
         })
     }
@@ -1337,6 +1406,7 @@ fn request_id(request: &ClientRequest) -> &str {
         | ClientRequest::ReloadRules { request_id }
         | ClientRequest::Metadata { request_id, .. }
         | ClientRequest::Identity { request_id }
+        | ClientRequest::EvaluateQualityCongestion { request_id, .. }
         | ClientRequest::ApplyEntitlement { request_id, .. }
         | ClientRequest::EntitlementStatus { request_id } => request_id,
     }
@@ -1356,6 +1426,7 @@ fn response_request_id(response: &ServerResponse) -> &str {
         | ServerResponse::ReloadRules { request_id, .. }
         | ServerResponse::Metadata { request_id, .. }
         | ServerResponse::Identity { request_id, .. }
+        | ServerResponse::QualityCongestion { request_id, .. }
         | ServerResponse::EntitlementApplied { request_id, .. }
         | ServerResponse::EntitlementStatus { request_id, .. }
         | ServerResponse::Error { request_id, .. } => request_id,
@@ -1410,6 +1481,10 @@ fn validate_response(
             )
             | (ExpectedResponse::Metadata, ServerResponse::Metadata { .. })
             | (ExpectedResponse::Identity, ServerResponse::Identity { .. })
+            | (
+                ExpectedResponse::QualityCongestion,
+                ServerResponse::QualityCongestion { .. }
+            )
             | (
                 ExpectedResponse::EntitlementApplied,
                 ServerResponse::EntitlementApplied { .. }
@@ -1921,6 +1996,24 @@ mod tests {
             ClientRequest::MatchFlowSamplesBatch { .. } | ClientRequest::MetadataBatch { .. } => {
                 panic!("unexpected v2 request in legacy mock")
             }
+            ClientRequest::EvaluateQualityCongestion {
+                request_id,
+                streams,
+                ..
+            } => ServerResponse::QualityCongestion {
+                request_id,
+                results: streams
+                    .iter()
+                    .map(|stream| QualityResult {
+                        checkpoint: stream
+                            .checkpoint
+                            .clone()
+                            .unwrap_or_else(|| format!("mock-checkpoint:{}", stream.path_id)),
+                        events: Vec::new(),
+                        removed_event_ids: Vec::new(),
+                    })
+                    .collect(),
+            },
             ClientRequest::Health { request_id } => ServerResponse::Health {
                 request_id,
                 health: ClassifierHealth {
@@ -2152,6 +2245,7 @@ mod tests {
         let request = ClientRequest::ApplyEntitlement {
             request_id: "lease-1".into(),
             entitlement: EntitlementLease {
+                signed_entitlement: None,
                 edition: "pro".into(),
                 license_status: "active".into(),
                 lease_valid_until: 1_800_000_000,
@@ -2313,6 +2407,754 @@ mod tests {
         client.health().unwrap();
         assert!(client.v1_fallback());
         assert!(!client.supports_payload_b64());
+        server.join().unwrap();
+    }
+
+    fn quality_stream(checkpoint: Option<&str>) -> QualityStream {
+        QualityStream {
+            gateway_id: "gateway-1".into(),
+            path_id: "wan".into(),
+            family: "ipv4".into(),
+            direction: "upload".into(),
+            checkpoint: checkpoint.map(str::to_owned),
+            windows: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn capability_negotiation_tracks_quality_and_payload_support() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let socket_path = tempdir.path().join("classifier.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let ClientRequest::Handshake {
+                request_id,
+                handshake,
+            } = serde_json::from_str(line.trim_end()).unwrap()
+            else {
+                panic!("expected handshake");
+            };
+            assert_eq!(handshake.min_protocol_version, PROTOCOL_VERSION);
+            assert_eq!(handshake.max_protocol_version, PROTOCOL_VERSION);
+            assert_eq!(handshake.max_frame_bytes, MAX_FRAME_BYTES);
+            for expected in [
+                "classify_batch_v2",
+                "match_flow_samples_batch_v1",
+                "payload_b64_v1",
+                "rule_context_v1",
+            ] {
+                assert!(
+                    handshake.capabilities.iter().any(|cap| cap == expected),
+                    "missing requested capability {expected}"
+                );
+            }
+            assert!(
+                !handshake
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == "quality_pro_v1"),
+                "quality_pro_v1 must be an unsolicited daemon offer"
+            );
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string(&ServerResponse::Handshake {
+                    request_id,
+                    handshake: Handshake {
+                        min_protocol_version: PROTOCOL_VERSION,
+                        max_protocol_version: PROTOCOL_VERSION,
+                        capabilities: vec![
+                            "classify_batch_v2".into(),
+                            "payload_b64_v1".into(),
+                            "quality_pro_v1".into(),
+                        ],
+                        max_frame_bytes: 2048,
+                    },
+                    accepted: true,
+                    error: None,
+                })
+                .unwrap()
+            )
+            .unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let request: ClientRequest = serde_json::from_str(line.trim_end()).unwrap();
+            assert!(matches!(request, ClientRequest::Health { .. }));
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string(&response_for(request)).unwrap()
+            )
+            .unwrap();
+        });
+        let client = ClassifierClient::new(test_config(socket_path)).unwrap();
+        assert!(!client.supports_payload_b64());
+        assert!(!client.supports_quality_pro());
+        client.health().unwrap();
+        assert!(client.supports_payload_b64());
+        assert!(client.supports_quality_pro());
+        assert!(!client.v1_fallback());
+        assert_eq!(client.negotiated_protocol_version(), PROTOCOL_VERSION);
+        assert_eq!(client.negotiated_max_frame_bytes(), 2048);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn echoed_requested_capabilities_do_not_grant_quality_pro() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let socket_path = tempdir.path().join("classifier.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let ClientRequest::Handshake {
+                request_id,
+                handshake,
+            } = serde_json::from_str(line.trim_end()).unwrap()
+            else {
+                panic!("expected handshake");
+            };
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string(&ServerResponse::Handshake {
+                    request_id,
+                    handshake: Handshake {
+                        min_protocol_version: PROTOCOL_VERSION,
+                        max_protocol_version: PROTOCOL_VERSION,
+                        capabilities: handshake.capabilities,
+                        max_frame_bytes: MAX_FRAME_BYTES,
+                    },
+                    accepted: true,
+                    error: None,
+                })
+                .unwrap()
+            )
+            .unwrap();
+            for _ in 0..2 {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                let request: ClientRequest = serde_json::from_str(line.trim_end()).unwrap();
+                assert!(
+                    matches!(request, ClientRequest::Health { .. }),
+                    "quality request must short-circuit before the wire"
+                );
+                writeln!(
+                    writer,
+                    "{}",
+                    serde_json::to_string(&response_for(request)).unwrap()
+                )
+                .unwrap();
+            }
+        });
+        let client = ClassifierClient::new(test_config(socket_path)).unwrap();
+        client.health().unwrap();
+        assert!(client.supports_payload_b64());
+        assert!(!client.supports_quality_pro());
+        let error = client
+            .evaluate_quality_congestion("installation-1".into(), vec![quality_stream(None)])
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ClassifierClientError::Server { ref code, .. } if code == "classifier_upgrade_required"
+        ));
+        assert!(client.health().unwrap().ready);
+        assert!(!client.supports_quality_pro());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn legacy_daemon_falls_back_to_v1_and_refuses_quality_ipc() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let socket_path = tempdir.path().join("classifier.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let ClientRequest::Handshake { request_id, .. } =
+                serde_json::from_str(line.trim_end()).unwrap()
+            else {
+                panic!("expected handshake");
+            };
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string(&ServerResponse::Error {
+                    request_id,
+                    code: "invalid_request".into(),
+                    message: "unknown request type handshake".into(),
+                })
+                .unwrap()
+            )
+            .unwrap();
+            for expected in ["classify", "health"] {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                let request: ClientRequest = serde_json::from_str(line.trim_end()).unwrap();
+                match (expected, &request) {
+                    ("classify", ClientRequest::ClassifyBatch { .. })
+                    | ("health", ClientRequest::Health { .. }) => {}
+                    _ => panic!("unexpected legacy daemon request during {expected}"),
+                }
+                writeln!(
+                    writer,
+                    "{}",
+                    serde_json::to_string(&response_for(request)).unwrap()
+                )
+                .unwrap();
+            }
+        });
+        let client = ClassifierClient::new(test_config(socket_path)).unwrap();
+        assert!(
+            client
+                .classify_batch(ClassificationBatchRequest {
+                    entries: vec![],
+                    expected_rule_context: None,
+                })
+                .is_ok()
+        );
+        assert!(client.v1_fallback());
+        assert_eq!(client.negotiated_protocol_version(), 1);
+        assert_eq!(client.negotiated_max_frame_bytes(), LEGACY_FRAME_BYTES);
+        assert!(!client.supports_payload_b64());
+        assert!(!client.supports_quality_pro());
+        let error = client
+            .evaluate_quality_congestion("installation-1".into(), vec![quality_stream(None)])
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ClassifierClientError::Server { ref code, .. } if code == "classifier_upgrade_required"
+        ));
+        assert!(client.health().unwrap().ready);
+        assert!(client.v1_fallback());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn handshake_unsupported_protocol_version_maps_to_protocol_error() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let socket_path = tempdir.path().join("classifier.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let ClientRequest::Handshake { request_id, .. } =
+                serde_json::from_str(line.trim_end()).unwrap()
+            else {
+                panic!("expected handshake");
+            };
+            writeln!(
+                stream,
+                "{}",
+                serde_json::to_string(&ServerResponse::Error {
+                    request_id,
+                    code: "unsupported_protocol_version".into(),
+                    message: "only protocol 2 is supported".into(),
+                })
+                .unwrap()
+            )
+            .unwrap();
+        });
+        let client = ClassifierClient::new(test_config(socket_path)).unwrap();
+        let error = client.health().unwrap_err();
+        assert!(matches!(
+            error,
+            ClassifierClientError::Protocol { ref message }
+                if message.contains("unsupported protocol version: only protocol 2 is supported")
+        ));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn quality_congestion_ipc_round_trips_checkpoints_and_events() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let socket_path = tempdir.path().join("classifier.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let ClientRequest::Handshake { request_id, .. } =
+                serde_json::from_str(line.trim_end()).unwrap()
+            else {
+                panic!("expected handshake");
+            };
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string(&ServerResponse::Handshake {
+                    request_id,
+                    handshake: Handshake {
+                        min_protocol_version: PROTOCOL_VERSION,
+                        max_protocol_version: PROTOCOL_VERSION,
+                        capabilities: vec!["classify_batch_v2".into(), "quality_pro_v1".into(),],
+                        max_frame_bytes: MAX_FRAME_BYTES,
+                    },
+                    accepted: true,
+                    error: None,
+                })
+                .unwrap()
+            )
+            .unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let ClientRequest::EvaluateQualityCongestion {
+                request_id,
+                installation_id,
+                streams,
+            } = serde_json::from_str(line.trim_end()).unwrap()
+            else {
+                panic!("expected quality evaluation request");
+            };
+            assert_eq!(installation_id, "installation-1");
+            assert_eq!(streams.len(), 2);
+            assert_eq!(streams[0].checkpoint.as_deref(), Some("opaque-0"));
+            assert_eq!(streams[1].direction, "download");
+            assert_eq!(streams[1].family, "ipv6");
+            let response = ServerResponse::QualityCongestion {
+                request_id,
+                results: vec![
+                    QualityResult {
+                        checkpoint: "opaque-1".into(),
+                        events: vec![QualityEvent {
+                            event_id: "event-1".into(),
+                            kind: "congestion".into(),
+                            status: "open".into(),
+                            started_at: 1_800_000_000,
+                            updated_at: 1_800_000_010,
+                            confidence: 80,
+                            evidence: vec!["utilization=900".into()],
+                        }],
+                        removed_event_ids: vec!["event-0".into()],
+                    },
+                    QualityResult {
+                        checkpoint: "opaque-2".into(),
+                        events: Vec::new(),
+                        removed_event_ids: Vec::new(),
+                    },
+                ],
+            };
+            writeln!(writer, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+        });
+        let streams = vec![
+            quality_stream(Some("opaque-0")),
+            QualityStream {
+                family: "ipv6".into(),
+                direction: "download".into(),
+                ..quality_stream(None)
+            },
+        ];
+        let client = ClassifierClient::new(test_config(socket_path)).unwrap();
+        let results = client
+            .evaluate_quality_congestion("installation-1".into(), streams)
+            .unwrap();
+        assert!(client.supports_quality_pro());
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].checkpoint, "opaque-1");
+        assert_eq!(results[0].events.len(), 1);
+        assert_eq!(results[0].events[0].event_id, "event-1");
+        assert_eq!(results[0].events[0].status, "open");
+        assert_eq!(results[0].removed_event_ids, vec!["event-0"]);
+        assert_eq!(results[1].checkpoint, "opaque-2");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn quality_congestion_rejects_result_count_mismatch() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let socket_path = tempdir.path().join("classifier.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let ClientRequest::Handshake { request_id, .. } =
+                serde_json::from_str(line.trim_end()).unwrap()
+            else {
+                panic!("expected handshake");
+            };
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string(&ServerResponse::Handshake {
+                    request_id,
+                    handshake: Handshake {
+                        min_protocol_version: PROTOCOL_VERSION,
+                        max_protocol_version: PROTOCOL_VERSION,
+                        capabilities: vec!["quality_pro_v1".into()],
+                        max_frame_bytes: MAX_FRAME_BYTES,
+                    },
+                    accepted: true,
+                    error: None,
+                })
+                .unwrap()
+            )
+            .unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let ClientRequest::EvaluateQualityCongestion { request_id, .. } =
+                serde_json::from_str(line.trim_end()).unwrap()
+            else {
+                panic!("expected first quality evaluation request");
+            };
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string(&ServerResponse::QualityCongestion {
+                    request_id,
+                    results: Vec::new(),
+                })
+                .unwrap()
+            )
+            .unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let ClientRequest::EvaluateQualityCongestion { request_id, .. } =
+                serde_json::from_str(line.trim_end()).unwrap()
+            else {
+                panic!("expected second quality evaluation request");
+            };
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string(&ServerResponse::QualityCongestion {
+                    request_id,
+                    results: vec![QualityResult {
+                        checkpoint: "opaque-unchanged".into(),
+                        events: Vec::new(),
+                        removed_event_ids: Vec::new(),
+                    }],
+                })
+                .unwrap()
+            )
+            .unwrap();
+        });
+        let client = ClassifierClient::new(test_config(socket_path)).unwrap();
+        let error = client
+            .evaluate_quality_congestion("installation-1".into(), vec![quality_stream(None)])
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ClassifierClientError::Protocol { ref message }
+                if message == "quality result count mismatch"
+        ));
+        let results = client
+            .evaluate_quality_congestion("installation-1".into(), vec![quality_stream(None)])
+            .unwrap();
+        assert_eq!(results[0].checkpoint, "opaque-unchanged");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn quality_window_target_rtts_old_json_omission_and_round_trip() {
+        let old_json = r#"{"bucket_start":1800000000,"utilization_permille":550,"rtt_ms":24,"target_count":2,"elevated_targets":1,"qdisc_drops":3,"retransmits":4,"gap":true,"route_changed":false}"#;
+        let decoded: QualityWindow = serde_json::from_str(old_json).unwrap();
+        assert!(decoded.target_rtts.is_empty());
+        assert_eq!(
+            serde_json::to_value(&decoded).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&old_json).unwrap()
+        );
+        assert!(
+            !serde_json::to_string(&decoded)
+                .unwrap()
+                .contains("target_rtts")
+        );
+
+        let with_targets = QualityWindow {
+            target_rtts: vec![(0x0102_0304_0506_0708, 17), (42, 240)],
+            ..decoded
+        };
+        let json = serde_json::to_string(&with_targets).unwrap();
+        assert!(json.contains(r#""target_rtts":[[72623859790382856,17],[42,240]]"#));
+        let round_trip: QualityWindow = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_trip, with_targets);
+    }
+
+    #[test]
+    fn quality_congestion_wire_contract_is_stable() {
+        let request = ClientRequest::EvaluateQualityCongestion {
+            request_id: "quality-1".into(),
+            installation_id: "install-1".into(),
+            streams: vec![QualityStream {
+                gateway_id: "gateway-1".into(),
+                path_id: "wan".into(),
+                family: "ipv4".into(),
+                direction: "upload".into(),
+                checkpoint: Some("opaque-0".into()),
+                windows: vec![QualityWindow {
+                    bucket_start: 1_800_000_000,
+                    utilization_permille: Some(550),
+                    rtt_ms: Some(24),
+                    target_count: 2,
+                    elevated_targets: 1,
+                    target_rtts: vec![],
+                    qdisc_drops: 3,
+                    retransmits: 4,
+                    gap: true,
+                    route_changed: false,
+                }],
+            }],
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"evaluate_quality_congestion","request_id":"quality-1","installation_id":"install-1","streams":[{"gateway_id":"gateway-1","path_id":"wan","family":"ipv4","direction":"upload","checkpoint":"opaque-0","windows":[{"bucket_start":1800000000,"utilization_permille":550,"rtt_ms":24,"target_count":2,"elevated_targets":1,"qdisc_drops":3,"retransmits":4,"gap":true,"route_changed":false}]}]}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ClientRequest>(&json).unwrap(),
+            request
+        );
+
+        let response = ServerResponse::QualityCongestion {
+            request_id: "quality-1".into(),
+            results: vec![QualityResult {
+                checkpoint: "opaque-1".into(),
+                events: vec![QualityEvent {
+                    event_id: "event-1".into(),
+                    kind: "congestion".into(),
+                    status: "open".into(),
+                    started_at: 1_800_000_000,
+                    updated_at: 1_800_000_010,
+                    confidence: 80,
+                    evidence: vec!["utilization=900".into()],
+                }],
+                removed_event_ids: vec!["event-0".into()],
+            }],
+        };
+        let json = serde_json::to_string(&response).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"quality_congestion","request_id":"quality-1","results":[{"checkpoint":"opaque-1","events":[{"event_id":"event-1","kind":"congestion","status":"open","started_at":1800000000,"updated_at":1800000010,"confidence":80,"evidence":["utilization=900"]}],"removed_event_ids":["event-0"]}]}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ServerResponse>(&json).unwrap(),
+            response
+        );
+    }
+
+    #[test]
+    fn flow_sample_match_batch_signature_fields_round_trip() {
+        let response = ServerResponse::MatchFlowSamplesBatch {
+            request_id: "batch-1".into(),
+            result: FlowSampleMatchBatchResult {
+                entries: vec![FlowSampleMatchResult {
+                    matches: vec![FlowSampleApplicationMatch {
+                        application_id: "honor_of_kings".into(),
+                        confidence: 0.95,
+                        signature_hits: 2,
+                    }],
+                }],
+                errors: Vec::new(),
+                rule_context: None,
+            },
+        };
+        let json = serde_json::to_string(&response).unwrap();
+        assert!(json.contains(r#""type":"match_flow_samples_batch""#));
+        assert!(json.contains(r#""signature_hits":2"#));
+        assert!(!json.contains(r#""errors""#));
+        assert!(!json.contains(r#""rule_context""#));
+        assert_eq!(
+            serde_json::from_str::<ServerResponse>(&json).unwrap(),
+            response
+        );
+
+        let legacy: ServerResponse = serde_json::from_str(
+            r#"{"type":"match_flow_samples_batch","request_id":"batch-2","result":{"entries":[{"matches":[{"application_id":"qq_speed","confidence":0.9}]}]}}"#,
+        )
+        .unwrap();
+        let ServerResponse::MatchFlowSamplesBatch { result, .. } = legacy else {
+            panic!("expected batch response");
+        };
+        assert_eq!(result.entries[0].matches[0].signature_hits, 1);
+        assert!(result.errors.is_empty());
+        assert!(result.rule_context.is_none());
+
+        let request = ClientRequest::ClassifyBatch {
+            request_id: "request-signature".into(),
+            request: ClassificationBatchRequest {
+                entries: vec![ClassificationRequest {
+                    entry_id: "flow-1".into(),
+                    domain_only: false,
+                    domain: None,
+                    remote_ip: None,
+                    remote_asn: None,
+                    remote_port: Some(443),
+                    protocol: Some("tcp".into()),
+                    favicon_sha256: None,
+                    dpi_evidence: None,
+                    device_evidence: Vec::new(),
+                    signature_evidence: vec![ApplicationSignatureEvidence {
+                        application_id: "honor_of_kings".into(),
+                        source: "payload_signature".into(),
+                        confidence: 0.95,
+                        signature_hits: 2,
+                    }],
+                }],
+                expected_rule_context: None,
+            },
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.contains(r#""signature_evidence""#));
+        assert!(json.contains(r#""signature_hits":2"#));
+        assert_eq!(
+            serde_json::from_str::<ClientRequest>(&json).unwrap(),
+            request
+        );
+    }
+
+    #[test]
+    fn diagnostic_ipc_maps_health_version_stats_and_errors() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let socket_path = tempdir.path().join("classifier.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let ClientRequest::Handshake { request_id, .. } =
+                serde_json::from_str(line.trim_end()).unwrap()
+            else {
+                panic!("expected handshake");
+            };
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string(&ServerResponse::Handshake {
+                    request_id,
+                    handshake: Handshake {
+                        min_protocol_version: PROTOCOL_VERSION,
+                        max_protocol_version: PROTOCOL_VERSION,
+                        capabilities: vec!["classify_batch_v2".into()],
+                        max_frame_bytes: MAX_FRAME_BYTES,
+                    },
+                    accepted: true,
+                    error: None,
+                })
+                .unwrap()
+            )
+            .unwrap();
+            let mut health_calls = 0;
+            let mut reload_calls = 0;
+            for _ in 0..6 {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                let request: ClientRequest = serde_json::from_str(line.trim_end()).unwrap();
+                let response = match request {
+                    ClientRequest::Health { request_id } => {
+                        health_calls += 1;
+                        ServerResponse::Health {
+                            request_id,
+                            health: ClassifierHealth {
+                                ready: health_calls > 1,
+                                detail: (health_calls == 1).then(|| "loading rules".to_owned()),
+                            },
+                        }
+                    }
+                    ClientRequest::Version { request_id } => ServerResponse::Version {
+                        request_id,
+                        version: ClassifierVersion {
+                            version: "1.2.3".into(),
+                            build: Some("build-1".into()),
+                        },
+                        rule_context: Some(RuleContext {
+                            instance_id: "instance-1".into(),
+                            rule_generation: 7,
+                            entitlement_epoch: 3,
+                            rule_version: "2026.09".into(),
+                            rule_revision: "rev-1".into(),
+                            edition: "pro".into(),
+                        }),
+                    },
+                    ClientRequest::RuleStats { request_id } => ServerResponse::RuleStats {
+                        request_id,
+                        stats: RuleStats {
+                            application_count: 5,
+                            selfhost_application_count: 1,
+                            client_count: 2,
+                            protocol_count: 3,
+                            rule_version: "2026.09".into(),
+                            updated_at_unix_ms: 1_800_000_000_000,
+                            sample_match_requests: 7,
+                            signature_match_count: 3,
+                            signature_match_application_count: 4,
+                        },
+                    },
+                    ClientRequest::ReloadRules { request_id } => {
+                        reload_calls += 1;
+                        if reload_calls == 1 {
+                            ServerResponse::Error {
+                                request_id,
+                                code: "not_ready".into(),
+                                message: "reloading rules".into(),
+                            }
+                        } else {
+                            ServerResponse::Error {
+                                request_id,
+                                code: "rule_reload_failed".into(),
+                                message: "invalid rules".into(),
+                            }
+                        }
+                    }
+                    _ => panic!("unexpected diagnostic IPC request"),
+                };
+                writeln!(writer, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+            }
+        });
+        let client = ClassifierClient::new(test_config(socket_path)).unwrap();
+        assert!(matches!(
+            client.health(),
+            Err(ClassifierClientError::NotReady { ref detail })
+                if detail == ": loading rules"
+        ));
+        let (version, context) = client.classifier_version_with_rule_context().unwrap();
+        assert_eq!(version.version, "1.2.3");
+        assert_eq!(version.build.as_deref(), Some("build-1"));
+        assert_eq!(
+            context,
+            Some(RuleContext {
+                instance_id: "instance-1".into(),
+                rule_generation: 7,
+                entitlement_epoch: 3,
+                rule_version: "2026.09".into(),
+                rule_revision: "rev-1".into(),
+                edition: "pro".into(),
+            })
+        );
+        let stats = client.rule_stats().unwrap();
+        assert_eq!(stats.application_count, 5);
+        assert_eq!(stats.sample_match_requests, 7);
+        assert_eq!(stats.signature_match_count, 3);
+        assert_eq!(stats.signature_match_application_count, 4);
+        assert!(matches!(
+            client.reload_rules(),
+            Err(ClassifierClientError::NotReady { ref detail })
+                if detail == ": reloading rules"
+        ));
+        assert!(matches!(
+            client.reload_rules(),
+            Err(ClassifierClientError::Server { ref code, ref message })
+                if code == "rule_reload_failed" && message == "invalid rules"
+        ));
+        assert!(client.health().unwrap().ready);
         server.join().unwrap();
     }
 }

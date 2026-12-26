@@ -173,6 +173,43 @@ jobs:
       - name: Build Collector, load generator, and mock classifierd
         run: cargo build --package netqmon-collector --bins --examples --package netqmon-classifier-client --example mock-classifierd
 
+      - name: Verify network quality ingestion, recovery and retention
+        run: |
+          python3 -m unittest discover -s tests/integration -p 'test_quality_*.py'
+          python3 tests/integration/quality_soak.py target/debug/netqmon-collector --smoke
+
+      - name: Verify Agent enrollment, observations and replay against the Collector
+        run: |
+          sudo unshare --net --mount --mount-proc sh -ec '
+            mount -t sysfs sysfs /sys
+            mount -t tmpfs tmpfs /run
+            exec python3 tests/integration/quality_agent_e2e.py \
+              --agent target/debug/netqmon-agent \
+              --collector target/debug/netqmon-collector
+          '
+
+      - name: Verify quality replay preserves ClickHouse traffic
+        run: |
+          server=$(docker run --rm -d --network none clickhouse/clickhouse-server:24.3-alpine)
+          trap 'docker rm -f "$server" >/dev/null' EXIT
+          for attempt in {1..60}; do
+            if docker exec "$server" clickhouse-client --query "SELECT 1"; then break; fi
+            sleep 1
+          done
+          pid=$(docker inspect -f '{{.State.Pid}}' "$server")
+          test "$pid" -gt 1
+          sudo nsenter --target "$pid" --net -- unshare --mount --mount-proc sh -ec '
+            mount -t sysfs sysfs /sys
+            mount -t tmpfs tmpfs /run
+            export NETQMON_TEST_CLICKHOUSE_URL=http://127.0.0.1:8123
+            export NETQMON_TEST_CLICKHOUSE_DATABASE=default
+            exec python3 tests/integration/quality_agent_e2e.py \
+              --agent target/debug/netqmon-agent \
+              --collector target/debug/netqmon-collector \
+              --mock-classifierd target/debug/examples/mock-classifierd \
+              --storage-backend clickhouse
+          '
+
       # Agent data path: eBPF loading, TC ownership, qdisc policy and the
       # privileged lifecycle scripts that drive target/debug/netqmon-agent.
       - name: Test BPF context compatibility and MIPS32 call-free stages
@@ -209,6 +246,17 @@ jobs:
           legacy_test_binary=$(cargo test -p netqmon-agent --no-default-features --no-run --message-format=json | jq -r 'select(.profile.test == true) | .executable // empty' | head -1)
           test -n "$legacy_test_binary"
           sudo "$legacy_test_binary" --exact policy::flow_verdict::tests::overlapping_directional_blocks_transfer_only_to_live_compatible_owners --ignored --nocapture
+
+      - name: Verify active probes in a loopback-only network namespace
+        run: |
+          test_binary=$(cargo test --locked -p netqmon-agent --bin netqmon-agent --no-run --message-format=json | jq -r 'select(.profile.test == true) | .executable // empty')
+          test -x "$test_binary"
+          sudo unshare --net --mount --mount-proc sh -ec '
+            mount -t sysfs sysfs /sys
+            ip link set lo up
+            echo 1 > /proc/sys/net/ipv4/icmp_echo_ignore_all
+            exec "$1" quality::scheduler::active_tests --include-ignored --test-threads=1 --nocapture
+          ' sh "$test_binary"
 
       - name: Test shared egress application lifecycle on Linux
         run: |

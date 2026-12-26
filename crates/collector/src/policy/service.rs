@@ -59,6 +59,7 @@ fn session_write(affected_rows: usize) -> SessionWrite {
 }
 
 pub(crate) struct PolicyService {
+    pub(crate) database_path: Option<PathBuf>,
     repository: PolicyRepository,
     last_metrics_prune_ms: std::sync::Mutex<std::collections::HashMap<String, i64>>,
 }
@@ -168,6 +169,7 @@ impl PolicyService {
     pub(crate) fn open(path: &Path) -> Result<Self, String> {
         Ok(Self {
             repository: PolicyRepository::open(path)?,
+            database_path: path.canonicalize().ok(),
             last_metrics_prune_ms: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
@@ -175,6 +177,7 @@ impl PolicyService {
     pub(crate) fn open_in_memory() -> Result<Self, String> {
         Ok(Self {
             repository: PolicyRepository::open_in_memory()?,
+            database_path: None,
             last_metrics_prune_ms: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }

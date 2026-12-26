@@ -130,7 +130,7 @@ pub(crate) fn seal_session_part_with_hasher(
         stage_session_part(dir, seq, is_cow_delta, rows, hasher, &mut |_| Ok(()))?;
     temporary.cleanup = false;
     temporary.finalize(dir, &entry)?;
-    File::open(dir)?.sync_all()?;
+    crate::sync_all(&File::open(dir)?)?;
     Ok(entry)
 }
 
@@ -191,6 +191,48 @@ pub(super) fn parquet_write_error(error: parquet::errors::ParquetError) -> io::E
         },
         error => io::Error::other(error),
     }
+}
+
+fn session_writer_properties() -> WriterProperties {
+    static PROPERTIES: std::sync::OnceLock<WriterProperties> = std::sync::OnceLock::new();
+    PROPERTIES
+        .get_or_init(|| {
+            let mut builder = WriterProperties::builder()
+                .set_compression(Compression::ZSTD(
+                    ZstdLevel::try_new(1).expect("static zstd level is valid"),
+                ))
+                .set_max_row_group_row_count(Some(SESSION_ROW_GROUP_ROWS))
+                .set_statistics_enabled(EnabledStatistics::Page)
+                .set_column_statistics_enabled(
+                    ColumnPath::from("last_seen_at_ms"),
+                    EnabledStatistics::Page,
+                )
+                .set_column_statistics_enabled(
+                    ColumnPath::from("started_at_ms"),
+                    EnabledStatistics::Page,
+                );
+            for column in [
+                "session_id",
+                "client_ip",
+                "remote_ip",
+                "started_at_ms",
+                "last_seen_at_ms",
+                "ended_at_ms",
+                "policy_flow_id",
+                "upload_bytes",
+                "download_bytes",
+                "packets",
+                "evidence_json",
+                "app_conf",
+                "org_conf",
+                "proto_conf",
+                "conf",
+            ] {
+                builder = builder.set_column_dictionary_enabled(ColumnPath::from(column), false);
+            }
+            builder.build()
+        })
+        .clone()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -264,15 +306,7 @@ pub(super) fn stage_session_part(
     let mut batches = rows.chunks(SESSION_BATCH_ROWS).map(session_batch);
     let first_batch = batches.next().expect("non-empty rows")?;
     let schema = first_batch.schema();
-    let props = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(
-            ZstdLevel::try_new(1).map_err(io::Error::other)?,
-        ))
-        .set_max_row_group_row_count(Some(SESSION_ROW_GROUP_ROWS))
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .set_column_statistics_enabled(ColumnPath::from("last_seen_at_ms"), EnabledStatistics::Page)
-        .set_column_statistics_enabled(ColumnPath::from("started_at_ms"), EnabledStatistics::Page)
-        .build();
+    let props = session_writer_properties();
     let mut writer = ArrowWriter::try_new(
         ReservedWriter {
             file: &mut file,
@@ -288,7 +322,7 @@ pub(super) fn stage_session_part(
         writer.write(&batch?).map_err(parquet_write_error)?;
     }
     writer.close().map_err(parquet_write_error)?;
-    file.sync_all()?;
+    crate::sync_all(&file)?;
 
     let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&temporary.parquet)?)
         .map_err(io::Error::other)?;

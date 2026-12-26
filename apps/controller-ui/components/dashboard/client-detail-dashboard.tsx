@@ -1,6 +1,14 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Link, useRouter } from "@/lib/navigation";
 import { subscribeVisibleEventSource } from "@/lib/visible-event-source";
 import {
@@ -74,7 +82,12 @@ import type {
   PortSummary,
 } from "@/lib/network-types";
 
+const QualityDetail = lazy(async () => ({
+  default: (await import("./network-quality-dashboard")).QualityDetail,
+}));
+
 type Tab =
+  | "quality"
   | "overview"
   | "applications"
   | "domains"
@@ -301,6 +314,7 @@ export function ClientDetailDashboard({
     { id: "domains", label: t("detail.tabs.domains") },
     { id: "destinations", label: t("detail.tabs.destinations") },
     { id: "ports", label: t("detail.tabs.ports") },
+    { id: "quality", label: tNav("qualityTab") },
     { id: "flows", label: t("detail.tabs.flows") },
     { id: "behaviors", label: t("detail.tabs.behaviors") },
   ];
@@ -1564,6 +1578,14 @@ export function ClientDetailDashboard({
           affectedScope={`Client ${clientId}`}
           onRetry={() => setReloadKey((value) => value + 1)}
         />
+      ) : initialTab === "quality" ? (
+        <Suspense
+          fallback={
+            <div className="h-40 animate-pulse rounded bg-surface-subtle" />
+          }
+        >
+          <QualityDetail clientId={clientId} />
+        </Suspense>
       ) : initialTab === "overview" ? (
         <>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">

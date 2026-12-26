@@ -11,8 +11,16 @@ repository.workspace = true
 [features]
 default = []
 rust-heap-meter = []
+memory-sim = ["netqmon-storage/memory-sim"]
+
+[[bin]]
+name = "netqmon-memsim"
+path = "src/bin/netqmon-memsim.rs"
+required-features = ["memory-sim"]
 
 [dependencies]
+ed25519-dalek = "2.2.0"
+hex = "0.4.3"
 argon2 = "0.5.3"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 form_urlencoded = "1.2.2"

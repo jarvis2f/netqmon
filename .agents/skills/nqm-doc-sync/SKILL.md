@@ -17,4 +17,4 @@ Every changed command resolves and each behavioral claim cites an owner, test or
 
 ## Failure handling and limits
 
-Label unknown platform behavior unverified. Do not edit generated Next instructions or duplicate architecture in a second guide.
+Label unknown platform behavior unverified. Do not edit generated Next instructions or duplicate architecture in a second guide. Do not commit per-run benchmark numbers, stage validation ledgers or temporary readiness status into `docs/`; record those in PR descriptions or CI artifacts instead.

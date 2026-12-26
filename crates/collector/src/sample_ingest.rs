@@ -396,6 +396,14 @@ pub(crate) fn commit_sample_result(
         &batch.flows[0],
         &attributions[0],
     )?;
+    if let Some(handoff) = &inner.quality_attribution {
+        handoff.traffic(
+            &cached.gateway,
+            &cached.boot,
+            &batch.flows[0],
+            &attributions[0],
+        );
+    }
     let contexts = inner
         .policy_flow_contexts
         .matching(cached, std::time::Instant::now())
@@ -431,4 +439,272 @@ pub(crate) fn commit_sample_result(
         "completed asynchronous flow sample classification"
     );
     Ok(contexts)
+}
+
+pub(crate) const ATTRIBUTION_TRAFFIC_CAPACITY: usize = 8192;
+pub(crate) const ATTRIBUTION_QUALITY_CAPACITY: usize = 2048;
+pub(crate) const ATTRIBUTION_DROP_WINDOW_MS: u64 = 10 * 60 * 1000;
+const ATTRIBUTION_UNKNOWN: &str = "unattributed";
+
+pub(crate) fn merge_attribution_value(
+    current: &mut Option<String>,
+    incoming: Option<String>,
+) -> bool {
+    let Some(value) = incoming else { return false };
+    if let Some(old) = current {
+        if *old == value || old == ATTRIBUTION_UNKNOWN {
+            return false;
+        }
+        match (old.starts_with("protocol:"), value.starts_with("protocol:")) {
+            (false, true) => return false,
+            (true, false) => *old = value,
+            _ => *old = ATTRIBUTION_UNKNOWN.into(),
+        }
+    } else {
+        *current = Some(value);
+    }
+    true
+}
+
+#[derive(Default)]
+struct TrafficPending {
+    client: Option<String>,
+    application: Option<String>,
+}
+
+#[derive(Default)]
+struct QualityAttributionStaging {
+    traffic_order: std::collections::VecDeque<(String, Vec<u8>)>,
+    traffic_map: std::collections::HashMap<(String, Vec<u8>), TrafficPending>,
+    quality_order: std::collections::VecDeque<(String, String, String)>,
+    quality_set: std::collections::HashSet<(String, String, String)>,
+    closed: bool,
+}
+
+pub(crate) struct QualityAttributionHandoff {
+    pub(crate) enabled_until: std::sync::atomic::AtomicU64,
+    pub(crate) dropped: std::sync::atomic::AtomicU64,
+    pub(crate) last_drop_ms: std::sync::atomic::AtomicU64,
+    staging: std::sync::Mutex<QualityAttributionStaging>,
+    ready: std::sync::Condvar,
+}
+
+pub(crate) enum QualityAttributionUpdate {
+    Traffic {
+        gateway: String,
+        key: Vec<u8>,
+        client: Option<String>,
+        application: Option<String>,
+    },
+    Quality {
+        gateway: String,
+        stream: String,
+        flow: String,
+    },
+}
+
+impl QualityAttributionHandoff {
+    pub(crate) fn new() -> Self {
+        Self {
+            enabled_until: std::sync::atomic::AtomicU64::new(0),
+            dropped: std::sync::atomic::AtomicU64::new(0),
+            last_drop_ms: std::sync::atomic::AtomicU64::new(0),
+            staging: std::sync::Mutex::new(QualityAttributionStaging::default()),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    pub(crate) fn record_drop(&self) {
+        self.record_drop_at(crate::unix_time_ms());
+    }
+
+    pub(crate) fn record_drop_at(&self, now_ms: u64) {
+        self.last_drop_ms
+            .store(now_ms, std::sync::atomic::Ordering::Relaxed);
+        let dropped = self
+            .dropped
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
+        if dropped.is_power_of_two() {
+            tracing::warn!(dropped, "quality attribution handoff lost updates");
+        }
+    }
+
+    pub(crate) fn has_recent_drop(&self, now_ms: u64) -> bool {
+        let last = self.last_drop_ms.load(std::sync::atomic::Ordering::Relaxed);
+        last > 0 && now_ms.saturating_sub(last) < ATTRIBUTION_DROP_WINDOW_MS
+    }
+
+    pub(crate) fn enqueue_quality(&self, gateway: &str, stream: &str, flow: &str) -> bool {
+        let mut guard = self
+            .staging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.closed {
+            return false;
+        }
+        let id = (gateway.to_owned(), stream.to_owned(), flow.to_owned());
+        if guard.quality_set.contains(&id) {
+            return true;
+        }
+        if guard.quality_set.len() >= ATTRIBUTION_QUALITY_CAPACITY {
+            drop(guard);
+            self.record_drop();
+            return false;
+        }
+        let was_empty = guard.traffic_order.is_empty() && guard.quality_order.is_empty();
+        guard.quality_set.insert(id.clone());
+        guard.quality_order.push_back(id);
+        drop(guard);
+        if was_empty {
+            self.ready.notify_one();
+        }
+        true
+    }
+
+    pub(crate) fn enqueue_traffic_raw(
+        &self,
+        gateway: String,
+        key: Vec<u8>,
+        client: Option<String>,
+        application: Option<String>,
+    ) -> bool {
+        if client.is_none() && application.is_none() {
+            return true;
+        }
+        let mut guard = self
+            .staging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.closed {
+            return false;
+        }
+        let id = (gateway, key);
+        if let Some(existing) = guard.traffic_map.get_mut(&id) {
+            merge_attribution_value(&mut existing.client, client);
+            merge_attribution_value(&mut existing.application, application);
+            return true;
+        }
+        if guard.traffic_map.len() >= ATTRIBUTION_TRAFFIC_CAPACITY {
+            drop(guard);
+            self.record_drop();
+            return false;
+        }
+        let was_empty = guard.traffic_order.is_empty() && guard.quality_order.is_empty();
+        guard.traffic_map.insert(
+            id.clone(),
+            TrafficPending {
+                client,
+                application,
+            },
+        );
+        guard.traffic_order.push_back(id);
+        drop(guard);
+        if was_empty {
+            self.ready.notify_one();
+        }
+        true
+    }
+
+    pub(crate) fn drain_batch(&self, max_items: usize) -> Option<Vec<QualityAttributionUpdate>> {
+        let mut guard = self
+            .staging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.traffic_order.is_empty() && guard.quality_order.is_empty() && !guard.closed {
+            guard = self
+                .ready
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        if guard.traffic_order.is_empty() && guard.quality_order.is_empty() && guard.closed {
+            return None;
+        }
+        let mut batch = Vec::with_capacity(
+            max_items.min(guard.traffic_order.len() + guard.quality_order.len()),
+        );
+        let quality_quota = (max_items / 2).max(1);
+        while batch.len() < quality_quota {
+            let Some(id) = guard.quality_order.pop_front() else {
+                break;
+            };
+            guard.quality_set.remove(&id);
+            batch.push(QualityAttributionUpdate::Quality {
+                gateway: id.0,
+                stream: id.1,
+                flow: id.2,
+            });
+        }
+        while batch.len() < max_items {
+            let Some(id) = guard.traffic_order.pop_front() else {
+                break;
+            };
+            if let Some(pending) = guard.traffic_map.remove(&id) {
+                batch.push(QualityAttributionUpdate::Traffic {
+                    gateway: id.0,
+                    key: id.1,
+                    client: pending.client,
+                    application: pending.application,
+                });
+            }
+        }
+        while batch.len() < max_items {
+            let Some(id) = guard.quality_order.pop_front() else {
+                break;
+            };
+            guard.quality_set.remove(&id);
+            batch.push(QualityAttributionUpdate::Quality {
+                gateway: id.0,
+                stream: id.1,
+                flow: id.2,
+            });
+        }
+        Some(batch)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close(&self) {
+        let mut guard = self
+            .staging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed = true;
+        drop(guard);
+        self.ready.notify_all();
+    }
+
+    pub(crate) fn traffic(
+        &self,
+        gateway: &str,
+        boot: &str,
+        flow: &netqmon_protocol::v1::FlowDelta,
+        attribution: &FlowAttribution,
+    ) {
+        if self
+            .enabled_until
+            .load(std::sync::atomic::Ordering::Relaxed)
+            <= crate::unix_time_ms()
+            || gateway.len() > 128
+            || boot.is_empty()
+            || flow.first_seen_unix_ms == 0
+        {
+            return;
+        }
+        let (application, _) = query_api::effective_application_id(
+            &attribution.application_id,
+            &attribution.protocol_id,
+        );
+        let application = (application != "unknown" && application.len() <= 192)
+            .then(|| application.into_owned());
+        let client = (flow.client_mac.len() == 6 && flow.client_mac != [0; 6])
+            .then(|| query_api::format_mac(&flow.client_mac));
+        if client.is_some() || application.is_some() {
+            self.enqueue_traffic_raw(
+                gateway.to_owned(),
+                netqmon_protocol::quality::attribution_key(boot, flow),
+                client,
+                application,
+            );
+        }
+    }
 }

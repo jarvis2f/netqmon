@@ -1420,6 +1420,86 @@ async fn gateway_public_address_is_recorded_once_and_exposed_in_status() {
 }
 
 #[tokio::test]
+async fn stable_gateway_public_address_refreshes_stale_record_on_next_batch() {
+    let state = query_state();
+    let gateway_id = state.lock().storage.gateway().unwrap().unwrap().id;
+    let stale_at = 1_700_000_000_000_u64;
+    state
+        .lock()
+        .storage
+        .record_gateway_public_address(&gateway_id, "1.1.1.1", stale_at)
+        .unwrap();
+
+    // Before the agent reports again, the >24h-old record is treated as stale.
+    let stale_status = parse_json(
+        internal_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/overview/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        stale_status["data"]["gateway"]["public_address"],
+        serde_json::Value::Null
+    );
+
+    // A new batch carrying the same stable WAN address refreshes updated_at in place.
+    let batch = TelemetryBatch {
+        gateway_id: gateway_id.clone(),
+        boot_id: "boot-stable-public-address".to_owned(),
+        sequence: 1,
+        sent_at: 1_700_000_005_000,
+        agent_version: "0.1.0".to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        health: Some(AgentHealth {
+            observed_at_unix_ms: 1_700_000_005_000,
+            public_address: "1.1.1.1".to_owned(),
+            ..AgentHealth::default()
+        }),
+        ..TelemetryBatch::default()
+    };
+    assert_eq!(
+        state.accept_batch(&batch).unwrap(),
+        BatchDisposition::Accepted
+    );
+
+    let rows: i64 = state
+        .lock()
+        .storage
+        .connection()
+        .query_row("SELECT COUNT(*) FROM gateway_public_addresses", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 1, "refreshing a stable address must not append a row");
+
+    let fresh_status = parse_json(
+        internal_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/overview/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(fresh_status["data"]["gateway"]["public_address"], "1.1.1.1");
+    assert!(
+        fresh_status["data"]["gateway"]["public_address_updated_at"]
+            .as_u64()
+            .is_some_and(|ts| ts > stale_at),
+        "updated_at must advance when the stable address is re-observed"
+    );
+}
+
+#[tokio::test]
 async fn topology_health_is_exposed_in_diagnostics_and_insights() {
     let state = query_state();
     let gateway_id = state.lock().storage.gateway().unwrap().unwrap().id;
@@ -1727,4 +1807,184 @@ async fn destinations_include_identity_traffic_clients_and_geo_placeholders() {
     assert!(destination.get("country_code").is_some());
     assert!(destination.get("asn").is_some());
     assert!(destination.get("organization").is_some());
+}
+
+#[tokio::test]
+async fn overview_status_records_and_clears_ingest_rejection() {
+    let dir = tempdir().unwrap();
+    let state = CollectorState::open("secret", &dir.path().join("collector.db")).unwrap();
+    let enrolled = state
+        .enroll(&EnrollRequest {
+            enrollment_token: "secret".into(),
+            gateway_name: "router".into(),
+            protocol_version: PROTOCOL_VERSION,
+            ..EnrollRequest::default()
+        })
+        .unwrap();
+
+    // 1. Rejected request with invalid bearer token is recorded in /internal/overview/status.
+    let unauthorized = public_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/v1/ingest/telemetry")
+                .header(AUTHORIZATION, "Bearer wrong-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    let status = parse_json(
+        internal_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/overview/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status["data"]["ingest"]["last_rejection"]["code"],
+        "invalid_agent_token"
+    );
+    assert_eq!(
+        status["data"]["ingest"]["last_rejection"]["http_status"],
+        401
+    );
+    assert_eq!(
+        status["data"]["ingest"]["last_rejection"]["consecutive_count"],
+        1
+    );
+
+    // 2. Accepted telemetry batch clears the active ingest rejection.
+    let batch = TelemetryBatch {
+        gateway_id: enrolled.gateway_id.clone(),
+        boot_id: "boot-diag".into(),
+        sequence: 1,
+        sent_at: 1_700_000_000_000,
+        agent_version: "0.1.0".into(),
+        protocol_version: PROTOCOL_VERSION,
+        ..TelemetryBatch::default()
+    };
+    let accepted = public_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/v1/ingest/telemetry")
+                .header(AUTHORIZATION, format!("Bearer {}", enrolled.agent_token))
+                .header(CONTENT_TYPE, "application/x-protobuf")
+                .body(Body::from(batch.encode_to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), StatusCode::NO_CONTENT);
+
+    let cleared = parse_json(
+        internal_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/overview/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        cleared["data"]["ingest"]["last_rejection"],
+        serde_json::Value::Null
+    );
+}
+
+#[tokio::test]
+async fn overview_status_exposes_compaction_error_and_parts_pressure() {
+    let dir = tempdir().unwrap();
+    let state = CollectorState::open("secret", &dir.path().join("collector.db")).unwrap();
+    state.update_archive_part_counts(1208, 1921, 908);
+    let temp_err = std::io::Error::new(
+        std::io::ErrorKind::StorageFull,
+        "CapacityExhausted: merge temporary space contribution budget exceeded",
+    );
+    state.record_compaction_result("traffic", Some(&temp_err), 1_700_000_000_000);
+
+    let status = parse_json(
+        internal_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/overview/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let compaction = &status["data"]["storage"]["compaction"];
+    assert_eq!(compaction["traffic_parts"], 1208);
+    assert_eq!(compaction["parts_pressure"], true);
+    assert_eq!(compaction["last_error"]["archive"], "traffic");
+    assert_eq!(compaction["last_error"]["code"], "capacity_exhausted");
+    assert_eq!(compaction["last_error"]["resource"], "merge_temp_space");
+    assert_eq!(
+        compaction["last_error"]["env_var"],
+        "NETQMON_CONTRIB_TEMP_MAX_BYTES"
+    );
+    assert!(
+        status["data"]["storage"]["warning"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("NETQMON_CONTRIB_TEMP_MAX_BYTES")
+    );
+
+    // Succeeding compaction clears the traffic compaction error.
+    state.record_compaction_result("traffic", None, 1_700_000_060_000);
+    state.update_archive_part_counts(12, 5, 4);
+    let recovered = parse_json(
+        internal_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/internal/overview/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        recovered["data"]["storage"]["compaction"]["last_error"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        recovered["data"]["storage"]["compaction"]["parts_pressure"],
+        false
+    );
+    assert!(
+        !recovered["data"]["storage"]["warning"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("NETQMON_CONTRIB_TEMP_MAX_BYTES")
+    );
+}
+
+#[tokio::test]
+async fn scan_budget_exceeded_includes_structured_details() {
+    let response = crate::query_api::store::scan_budget_exceeded_response("Parquet parts");
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = parse_json(response).await;
+    assert_eq!(body["error"]["code"], "query_budget_exceeded");
+    assert_eq!(body["error"]["message"], "Parquet parts");
+    assert_eq!(body["error"]["details"]["resource"], "parquet_parts");
+    assert_eq!(
+        body["error"]["details"]["env_var"],
+        "NETQMON_QUERY_SCAN_PARTS"
+    );
+    assert!(body["error"]["details"]["limit"].as_u64().unwrap_or(0) > 0);
 }

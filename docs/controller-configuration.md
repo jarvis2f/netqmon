@@ -1,7 +1,7 @@
 # NetQmon Controller Configuration & Port Reference
 
 The NetQmon Controller is the central server component of the NetQmon observability stack, packaged and deployed as a Docker container. It coordinates two core runtime processes:
-* **`netqmon-collector`**: High-performance telemetry ingestion and query engine (supporting the `local` SQLite control-plane + journal/Parquet traffic backend and optional ClickHouse, bounded nDPI deep packet analysis, GeoIP, and MAC OUI vendor resolution), which also hosts the static `controller-ui` web console, cookie session authentication, and `/api/*` endpoints directly on the UI listener.
+* **`netqmon-collector`**: High-performance telemetry ingestion and query engine (supporting the `local` SQLite control-plane + journal/Parquet traffic backend and optional ClickHouse, bounded nDPI deep packet analysis, GeoIP, and MAC OUI vendor resolution), which also hosts the static `controller-ui` web console, cookie session authentication, `/api/*` endpoints directly on the UI listener, and the local network-quality service backed by `quality.sqlite3`.
 * **`netqmon-classifier-manager`**: Classification daemon supervisor and signed component update coordinator.
 
 ---
@@ -12,8 +12,8 @@ In a standard deployment (such as via `docker-compose.yml`), the Controller cont
 
 | Port | Protocol | Scope | Description |
 | :--- | :--- | :--- | :--- |
-| **`3000`** | TCP (HTTP) | Public / LAN | **Web Console & API Port**. Served directly by `netqmon-collector` (configurable via `NETQMON_UI_ADDR`). Network administrators access this port in a web browser to view the NetQmon dashboard. |
-| **`8090`** | TCP (HTTP/Protobuf) | LAN / Routable | **Agent Telemetry Ingestion Port**. OpenWrt routers running `netqmon-agent` connect to this port for initial gateway enrollment and ongoing telemetry batch streaming. |
+| **`3000`** | TCP (HTTP) | Public / LAN | **Web Console & API Port**. Served directly by `netqmon-collector` (configurable via `NETQMON_UI_ADDR`). Network administrators access this port in a web browser to view the NetQmon dashboard, including the `/network-quality` route and `/api/quality/*` endpoints. |
+| **`8090`** | TCP (HTTP/Protobuf) | LAN / Routable | **Agent Telemetry Ingestion Port**. OpenWrt routers running `netqmon-agent` connect to this port for initial gateway enrollment and ongoing telemetry batch streaming, including the optional `/v1/ingest/quality` and `/v1/agent/quality/config/sync` routes. |
 | **`8091`** | TCP (HTTP/JSON) | Container Internal (`127.0.0.1`) | **Internal Collector Query API**. Used by internal healthchecks, diagnostics, and test tooling. **Must not be exposed directly to untrusted networks**. |
 | **`8123`** | TCP (HTTP) | Optional (ClickHouse Profile) | ClickHouse HTTP query port (only utilized when running with the ClickHouse storage backend). |
 | **`9000`** | TCP (Native) | Optional (ClickHouse Profile) | ClickHouse native TCP port (only utilized when running with the ClickHouse storage backend). |
@@ -39,8 +39,13 @@ In a standard deployment (such as via `docker-compose.yml`), the Controller cont
 | :--- | :--- | :--- |
 | `NETQMON_STORAGE_BACKEND` | `local` | Supported values are `local` (SQLite control plane and journal/Parquet traffic with Rust columnar queries) and `clickhouse`. |
 | `NETQMON_COLLECTOR_DATABASE_PATH` | `/data/netqmon.db` | Path to the local SQLite control-plane database. |
+| `NETQMON_QUALITY_DB_PATH` | `<directory of NETQMON_COLLECTOR_DATABASE_PATH>/quality.sqlite3` (e.g. `/data/quality.sqlite3`) | Independent single-writer SQLite database (with independent read-only query readers for API reads) for network-quality observations and configuration state (used by both `local` and `clickhouse` backends). Never place it at `netqmon.db` or inside the traffic data directory. |
 | `NETQMON_TRAFFIC_DATA_DIR` | `<NETQMON_COLLECTOR_DATABASE_PATH>.traffic` | Dedicated directory for local traffic storage (`journal-*.log`, `ingest-seal.json`, `ingest-checkpoint.json`, `ingest-batches.log`, `.traffic-writer.lock`, and `traffic-archive/` containing `manifest-*.json` and `part-*.parquet`). Used by read, write, and maintenance paths when `NETQMON_STORAGE_BACKEND=local`. |
 | `NETQMON_HOT_SESSION_MAX_BYTES` | `67108864` (64 MiB) | Maximum resident bytes for hot flow sessions in the local backend. When the budget is exhausted, ingest rejects telemetry with `503 CapacityExhausted: hot session budget exceeded`, and the gateway and its clients appear offline until sessions are archived or the limit is raised. Raise it for busy gateways (for example `268435456` / 256 MiB). The value bounds memory and does not change retention. |
+| `NETQMON_HOT_CONTRIB_MAX_BYTES` | Automatic | Cooling target for hot contributions, estimated at 256 bytes per entry. An explicit value overrides the startup calculation. Contributions count toward the hot session budget. |
+| `NETQMON_COLD_DISK_MAX_BYTES` | `4294967296` (4 GiB) | Maximum cold archive bytes before ingest rejects telemetry with `503 CapacityExhausted: cold disk contribution budget exceeded`. Legacy alias: `NETQMON_COLD_CONTRIB_MAX_BYTES`; when both are set, the smaller value wins. |
+| `NETQMON_CONTRIB_TEMP_MAX_BYTES` | `268435456` (256 MiB) | Maximum temporary space used while merging or rewriting cold archives before ingest rejects with `503 CapacityExhausted: merge temporary space contribution budget exceeded`. Legacy alias: `NETQMON_COMPACT_TEMP_MAX_BYTES`; when both are set, the smaller value wins. |
+| `NETQMON_COLD_CONTRIB` | `true` | Allow contribution archival. When disabled, detail stays in memory and ingest can be rejected if there is insufficient room. |
 | `NETQMON_LICENSE_STATE_PATH` | `/data/license.json` | Persistent license identity and installation credential state. Keep this path on the persistent `/data` volume so the installation ID survives container replacement. |
 | `NETQMON_ICON_CACHE_PATH` | `<parent of NETQMON_COLLECTOR_DATABASE_PATH>/icon-cache.db` (e.g. `/data/icon-cache.db`) | SQLite file path for the persistent remote favicon cache (survives restarts; set to `memory` or `:memory:` for in-memory only). |
 | `NETQMON_ICON_CACHE_MAX_BYTES` | `33554432` (32 MiB) | Maximum total weighted size in bytes for cached remote icons before LRU eviction. |
@@ -56,8 +61,11 @@ In a standard deployment (such as via `docker-compose.yml`), the Controller cont
 | `NETQMON_QUERY_HOT_SCAN_ROWS` | `2000000` | Maximum in-memory session records one request may walk. A busy gateway creates one session per connection, so this must stay above the retained session count or full-index endpoints (`/internal/settings/diagnostics`, `/internal/insights`) answer `query_budget_exceeded`. |
 | `NETQMON_QUERY_SCAN_ROWS` | `20000000` | Maximum archived rows one request may scan. |
 | `NETQMON_QUERY_SCAN_BYTES` | `1073741824` | Maximum charged bytes for one scan. |
+| `NETQMON_QUERY_SCAN_PARTS` | `1024` | Maximum Parquet parts one query may scan. Keep compaction ahead of this budget; raise only as an emergency fallback. |
 
 Hot-session budget: the local backend keeps active and recently ended flow sessions in memory up to `NETQMON_HOT_SESSION_MAX_BYTES` (64 MiB by default). When the budget is exhausted, ingest rejects telemetry with `503 CapacityExhausted: hot session budget exceeded`; the gateway then appears offline and policies cannot classify new flows. Raise the limit for busy gateways (for example `268435456`, 256 MiB) and restart the Collector. The budget bounds resident memory only; retention and the Parquet archive are unchanged. Use the `traffic resident composition` log line (`hot_session_bytes`) to size it.
+
+See [Traffic Storage Budgets](storage-budgets.md) for the hot contribution, temporary, and cold disk budgets (`NETQMON_HOT_CONTRIB_MAX_BYTES`, `NETQMON_CONTRIB_TEMP_MAX_BYTES`, `NETQMON_COLD_DISK_MAX_BYTES`), their aliases, what happens when each budget is exhausted, and sizing guidance. Network quality has its own independent store and pressure thresholds; see [Network Quality](#29-network-quality-experimental) and [network-quality.md](network-quality.md).
 
 Local traffic queries read the in-memory traffic projection and Parquet columns directly. Archived scans select the parts and row groups that overlap the requested window and read the columns required by the query.
 
@@ -83,6 +91,9 @@ When `NETQMON_STORAGE_BACKEND=local` (default) starts on a clean data root (for 
 │       └── part-*.parquet     # Immutable ZSTD Parquet traffic parts
 ├── netqmon-policies.db        # Independent policy SQLite DB (NETQMON_COLLECTOR_POLICY_DB_PATH)
 ├── icon-cache.db              # Persistent remote favicon cache SQLite DB (NETQMON_ICON_CACHE_PATH)
+├── quality.sqlite3            # Independent network-quality SQLite DB (NETQMON_QUALITY_DB_PATH; optional feature)
+├── quality.sqlite3-wal        # Network-quality SQLite WAL
+├── quality.sqlite3-shm        # Network-quality SQLite SHM
 └── license.json               # License identity state (NETQMON_LICENSE_STATE_PATH)
 ```
 
@@ -180,7 +191,7 @@ Coverage and empty reports:
 - Manual runs use their own report ID and rolling 24-hour window. They do not advance the automatic checkpoint, consume its pending report or change its retry backoff, so a manual report cannot suppress that day's automatic report.
 - With `flow_sessions_days=1`, the start of the previous UTC day is already outside the retention window when the report runs, so routine reports are partially truncated. Keep `flow_sessions_days >= 2` (the default is `7`) when full-day coverage is required; longer session retention increases archived session disk usage.
 
-### 2.8 Traffic Behavior Analysis (Experimental)
+### 2.8 Traffic Behavior Analysis
 
 Optional bounded 10-minute sliding-window analysis of Internet-scoped communication patterns (`tb-v2`: multi-peer upload, sustained upload, sustained download, sustained bidirectional traffic, and cross-port multi-peer upload). Off by default; when enabled, confirmed `active` episodes are persisted asynchronously to `behavior_episodes` for 24h/7d/30d history queries. Supported for live telemetry on both `local` and `clickhouse` storage backends.
 
@@ -199,6 +210,23 @@ Optional bounded 10-minute sliding-window analysis of Internet-scoped communicat
 | `NETQMON_TRAFFIC_BEHAVIOR_HISTORY_DAYS` | `30` | Retention window in days (`1..=365`) for persisted confirmed behavior episodes (`behavior_episodes`). |
 
 Behavior observations describe observed communication patterns only; they are not application, PCDN, or malware identification.
+
+### 2.9 Network Quality (Experimental)
+
+Optional local-only network quality observations, active probes and Pro-gated deep analysis, backed by the independent single-writer `quality.sqlite3` store. The feature is present in this tree but validation is incomplete; see [network-quality.md](network-quality.md) for consent/privacy, API, troubleshooting, backup/restore/rollback and [design/network-quality-v1.2.2.md](design/network-quality-v1.2.2.md) for design notes.
+
+| Building block | Current behavior |
+| :--- | :--- |
+| Quality database | `NETQMON_QUALITY_DB_PATH`, default `<directory of NETQMON_COLLECTOR_DATABASE_PATH>/quality.sqlite3` (for example `/data/quality.sqlite3`). Used by both `local` and `clickhouse` backends; never shares `netqmon.db` or traffic storage. Writes and `status`/`config` reads serialize through the quality service; other reads use independent read-only connections (up to six concurrent query slots). |
+| Schema and retention | Independent schema version 2. Basic target/gateway/interface buckets retained at 10 s/1 min/15 min/1 h tiers up to 90 days; client/application detail up to 30 days. Ingest receipts 1 day. |
+| Pressure behavior | Combined main DB + WAL + SHM: maintenance watermark 192 MiB (evict at most 500 rows in 20 ms, shorter detail age, incremental vacuum, `PASSIVE`), detail cutoff 232 MiB (`RESTART` with a short busy timeout and skipped when a pinned reader blocks it, status `degraded`/`storage_pressure`), non-health ingest guard at 248 MiB (HTTP `503 storage_pressure`, `Retry-After: 30`), 252 MiB control-write limit (health-only batches bypass the ingest guard only below it; config sync/PUT require it) and ~240 MiB SQLite page backstop with a 256 MiB design ceiling. Traffic and policy paths stay independent. |
+| Auth and sync | Agent routes on port `8090`: `POST /v1/ingest/quality` and `POST /v1/agent/quality/config/sync` (bearer agent token, `application/x-protobuf`). UI routes on port `3000`: `/api/quality/*`; internal `/internal/quality/*` is loopback-only on `8091`. |
+| Capabilities and credentials | Config sync advertises basic probe capabilities (`tcp`, `dns`, `https`, `netlink`; `icmp_v4`/`icmp_v6` when that ICMP probe socket can be opened; `passive_tcp`, `passive_dns` only while passive quality is available) and reports effective settings and ACK state. Any gateway credential change ends the current quality session, starts a new random stream ID and reruns config sync. |
+| Backup | `netqmon-collector quality-backup SOURCE DESTINATION` takes a consistent online SQLite backup while the Collector runs. `SOURCE` is opened read-only with `NOFOLLOW` and must be quality schema version 2; `DESTINATION` must not exist and its parent directory must exist. The command writes a temporary file, verifies `PRAGMA quick_check`, fsyncs and publishes no-clobber with mode `0600`. There is no HTTP backup endpoint; online, offline (Collector stopped), restore and rollback steps are in [network-quality.md](network-quality.md#backup-restore-and-rollback). |
+| Local precedence | Per-gateway desired settings sync to the Agent; local `[network_quality]`/UCI/`NETQMON_QUALITY_*` values, `locked_fields`, target policy and `remote_config_enabled=false` cap or veto desired values. The Agent reports desired vs effective and ACK status; a successful controller save alone does not establish enforcement. When the ACK is `local_disabled`, remote desired values are ignored. |
+| Defaults and consent | Basic passive observation is on by default for supported Linux agents when quality is enabled. Active probes and deep/retransmission/congestion are off by default; active targets must be confirmed, including `.invalid` presets, and Pro features require an active Pro license. |
+
+The stock `docker-compose.yml` forwards only its listed variables; add `NETQMON_QUALITY_DB_PATH` to the `controller` service `environment:` list if overriding the default under `/data`.
 
 ---
 

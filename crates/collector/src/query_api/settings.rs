@@ -210,7 +210,47 @@ pub(crate) async fn reload_rules(State(state): State<CollectorState>) -> Respons
     }
 }
 
+// Keep diagnostics independent of the policy and quality writer locks. Only
+// count files belonging to the opened databases, including custom paths.
+#[derive(Clone, Copy)]
+pub(crate) struct AuxiliaryFiles<'a> {
+    policy: Option<&'a FsPath>,
+    quality: Option<&'a FsPath>,
+}
+
+fn sqlite_file_bytes(path: &FsPath) -> Option<u64> {
+    let mut bytes = std::fs::metadata(path).ok()?.len();
+    for suffix in ["-wal", "-shm"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        match std::fs::metadata(name) {
+            Ok(meta) => bytes = bytes.saturating_add(meta.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return None,
+        }
+    }
+    Some(bytes)
+}
+
+impl AuxiliaryFiles<'_> {
+    pub(crate) fn sizes(self, main: Option<&FsPath>) -> (Option<u64>, Option<u64>) {
+        let policy = self
+            .policy
+            .filter(|p| Some(*p) != main)
+            .and_then(sqlite_file_bytes);
+        let quality = self
+            .quality
+            .filter(|p| Some(*p) != main && Some(*p) != self.policy)
+            .and_then(sqlite_file_bytes);
+        (policy, quality)
+    }
+}
+
 pub(crate) async fn diagnostics(State(state): State<CollectorState>) -> Response {
+    let files = AuxiliaryFiles {
+        policy: state.policy_service.database_path.as_deref(),
+        quality: state.quality.database_path.as_deref(),
+    };
     let topology = state
         .realtime_snapshot()
         .gateway_health
@@ -221,7 +261,7 @@ pub(crate) async fn diagnostics(State(state): State<CollectorState>) -> Response
         let plan = {
             let inner = state.query();
             match store::serve_or_error(traffic_queries, |queries| {
-                queries.prepare_diagnostics(&inner, topology.clone(), sampling.clone())
+                queries.prepare_diagnostics(&inner, topology.clone(), sampling.clone(), files)
             }) {
                 Ok(plan) => plan,
                 Err(response) => return response,
@@ -261,6 +301,7 @@ pub(crate) async fn diagnostics(State(state): State<CollectorState>) -> Response
                 store::serve(traffic_queries, |queries| {
                     queries.finish_diagnostics(
                         &inner,
+                        files,
                         topology,
                         sampling,
                         counts,
@@ -310,11 +351,23 @@ pub(crate) async fn diagnostics(State(state): State<CollectorState>) -> Response
             })
         });
 
+        let (policy, quality) = files.sizes(None);
+        let sqlite = policy
+            .unwrap_or_default()
+            .saturating_add(quality.unwrap_or_default());
         Ok(json!({
             "collector_version": env!("CARGO_PKG_VERSION"),
             "db_backend": inner.storage.backend_name(),
             "db_size_bytes": db_size,
-            "storage_usage": Value::Null,
+            "storage_usage": {
+                "clickhouse_bytes": db_size,
+                "sqlite_bytes": sqlite,
+                "policy_bytes": policy,
+                "quality_bytes": quality,
+                "parquet_bytes": 0, "journal_bytes": 0,
+                "traffic_archive_bytes": 0, "session_archive_bytes": 0, "contrib_archive_bytes": 0,
+                "total_bytes": u64::try_from(db_size).unwrap_or_default().saturating_add(sqlite),
+            },
             "sqlite": Value::Null,
             "gateway": gateway,
             "active_flows": active_flows,

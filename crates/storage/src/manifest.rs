@@ -7,7 +7,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use fs2::FileExt;
 use hashlink::LinkedHashMap;
@@ -86,7 +86,12 @@ impl PartFileIdentity {
     #[cfg(unix)]
     pub(crate) fn read(path: &Path) -> io::Result<Option<Self>> {
         let metadata = path.metadata()?;
-        Ok(Some(Self {
+        Ok(Self::from_metadata(&metadata))
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn from_metadata(metadata: &fs::Metadata) -> Option<Self> {
+        Some(Self {
             dev: metadata.dev(),
             ino: metadata.ino(),
             size: metadata.len(),
@@ -94,7 +99,12 @@ impl PartFileIdentity {
             mtime_nsec: metadata.mtime_nsec(),
             ctime_sec: metadata.ctime(),
             ctime_nsec: metadata.ctime_nsec(),
-        }))
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn from_metadata(_metadata: &fs::Metadata) -> Option<Self> {
+        None
     }
 
     #[cfg(not(unix))]
@@ -313,7 +323,7 @@ fn bucket_bounds(entries: &[PartEntry]) -> (Option<i64>, Option<i64>) {
 
 /// Keep this handle alive through the last read of the returned part names.
 pub(crate) struct Snapshot {
-    manifest: Manifest,
+    manifest: Arc<Manifest>,
     invalid_parts: Vec<(String, io::Error)>,
     _pin: File,
 }
@@ -385,28 +395,103 @@ pub(crate) struct LoadReport {
 /// Pin the newest final manifest and report parts unreferenced by any retained generation.
 #[cfg(test)]
 pub(crate) fn load_current(dir: &Path) -> io::Result<LoadReport> {
-    load_current_inner(dir, None)
+    load_current_inner(dir, None, None)
 }
 
 pub(crate) fn load_current_cached(
     dir: &Path,
     cache: &Mutex<VerifiedPartCache>,
+    manifest_cache: &Mutex<Option<(PartFileIdentity, Arc<Manifest>)>>,
 ) -> io::Result<LoadReport> {
-    load_current_inner(dir, Some(cache))
+    load_current_inner(dir, Some(cache), Some(manifest_cache))
+}
+
+pub(crate) fn load_current_snapshot_cached(
+    dir: &Path,
+    cache: &Mutex<VerifiedPartCache>,
+    manifest_cache: &Mutex<Option<(PartFileIdentity, Arc<Manifest>)>>,
+) -> io::Result<Option<Snapshot>> {
+    let lock = open_lock(&dir.join(".archive.lock"))?;
+    FileExt::lock_shared(&lock)?;
+    let inventory = Inventory::read(dir)?;
+    let Some((&generation, path)) = inventory.manifests.last_key_value() else {
+        *manifest_cache.lock().expect("manifest cache poisoned") = None;
+        return Ok(None);
+    };
+    let pin = File::open(path)?;
+    FileExt::lock_shared(&pin)?;
+    let metadata = pin.metadata()?;
+    let manifest = cached_or_read_manifest(generation, &pin, &metadata, Some(manifest_cache))?;
+    drop(lock);
+    let invalid_parts = verify_manifest_parts(dir, &manifest, Some(cache));
+    Ok(Some(Snapshot {
+        manifest,
+        invalid_parts,
+        _pin: pin,
+    }))
+}
+
+fn cached_or_read_manifest(
+    generation: u64,
+    file: &File,
+    metadata: &fs::Metadata,
+    manifest_cache: Option<&Mutex<Option<(PartFileIdentity, Arc<Manifest>)>>>,
+) -> io::Result<Arc<Manifest>> {
+    let identity = PartFileIdentity::from_metadata(metadata);
+    if let (Some(cache), Some(identity)) = (manifest_cache, identity) {
+        let guard = cache.lock().expect("manifest cache poisoned");
+        if let Some((cached_identity, manifest)) = guard.as_ref()
+            && *cached_identity == identity
+            && manifest.generation == generation
+        {
+            return Ok(Arc::clone(manifest));
+        }
+    }
+    let manifest = Arc::new(read_manifest(generation, file)?);
+    if let (Some(cache), Some(identity)) = (manifest_cache, identity) {
+        *cache.lock().expect("manifest cache poisoned") = Some((identity, Arc::clone(&manifest)));
+    }
+    Ok(manifest)
+}
+
+fn verify_manifest_parts(
+    dir: &Path,
+    manifest: &Manifest,
+    cache: Option<&Mutex<VerifiedPartCache>>,
+) -> Vec<(String, io::Error)> {
+    manifest
+        .entries
+        .iter()
+        .filter_map(|entry| {
+            let result = match cache {
+                Some(cache) => cache
+                    .lock()
+                    .expect("verified cache poisoned")
+                    .verify(dir, entry),
+                None => entry.verify(dir),
+            };
+            result.err().map(|error| (entry.filename.clone(), error))
+        })
+        .collect()
 }
 
 fn load_current_inner(
     dir: &Path,
     cache: Option<&Mutex<VerifiedPartCache>>,
+    manifest_cache: Option<&Mutex<Option<(PartFileIdentity, Arc<Manifest>)>>>,
 ) -> io::Result<LoadReport> {
     let lock = open_lock(&dir.join(".archive.lock"))?;
     FileExt::lock_shared(&lock)?;
     let inventory = Inventory::read(dir)?;
-    File::open(dir)?.sync_all()?;
+    crate::sync_all(&File::open(dir)?)?;
     let snapshot = if let Some((&generation, path)) = inventory.manifests.last_key_value() {
         let pin = File::open(path)?;
         FileExt::lock_shared(&pin)?;
-        Some((read_manifest(generation, &pin)?, pin))
+        let metadata = pin.metadata()?;
+        Some((
+            cached_or_read_manifest(generation, &pin, &metadata, manifest_cache)?,
+            pin,
+        ))
     } else {
         None
     };
@@ -427,20 +512,7 @@ fn load_current_inner(
     drop(lock);
 
     let snapshot = snapshot.map(|(manifest, pin)| {
-        let invalid_parts = manifest
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                let result = match cache {
-                    Some(cache) => cache
-                        .lock()
-                        .expect("verified cache poisoned")
-                        .verify(dir, entry),
-                    None => entry.verify(dir),
-                };
-                result.err().map(|error| (entry.filename.clone(), error))
-            })
-            .collect();
+        let invalid_parts = verify_manifest_parts(dir, &manifest, cache);
         Snapshot {
             manifest,
             invalid_parts,
@@ -528,14 +600,14 @@ fn commit_inner(
     if retry {
         return sync_published_manifest(dir, &directory);
     }
-    directory.sync_all()?;
+    crate::sync_all(&directory)?;
     let final_name = format!("manifest-{}.json", manifest.generation);
     let temp_path = dir.join(format!("{final_name}.tmp"));
     let temp = File::create(&temp_path)?;
     let mut writer = BufWriter::new(&temp);
     serde_json::to_writer(&mut writer, manifest)?;
     writer.flush()?;
-    temp.sync_all()?;
+    crate::sync_all(&temp)?;
     fs::rename(temp_path, dir.join(final_name))?;
     sync_published_manifest(dir, &directory)
 }
@@ -545,10 +617,10 @@ fn sync_published_manifest(dir: &Path, directory: &File) -> io::Result<()> {
     let sync = if FAIL_NEXT_MANIFEST_SYNC.replace(false) {
         Err(io::Error::other("injected post-rename sync failure"))
     } else {
-        directory.sync_all()
+        crate::sync_all(&directory)
     };
     #[cfg(not(test))]
-    let sync = directory.sync_all();
+    let sync = crate::sync_all(&directory);
     sync.map_err(|error| {
         io::Error::new(
             error.kind(),
@@ -616,11 +688,11 @@ pub(crate) fn reclaim(dir: &Path, keep_generations: u64, active_readers: &[u64])
     }
 
     let directory = File::open(dir)?;
-    directory.sync_all()?;
+    crate::sync_all(&directory)?;
     for path in retired_manifests {
         fs::remove_file(path)?;
     }
-    directory.sync_all()?;
+    crate::sync_all(&directory)?;
     for filename in retired_parts {
         if !kept_parts.contains(&filename) {
             match fs::remove_file(dir.join(filename)) {
@@ -630,7 +702,7 @@ pub(crate) fn reclaim(dir: &Path, keep_generations: u64, active_readers: &[u64])
             }
         }
     }
-    directory.sync_all()
+    crate::sync_all(&directory)
 }
 
 struct Inventory {

@@ -13,7 +13,7 @@ pub(super) struct Session {
     #[serde(default)]
     pub(super) recent_evidence_at_ms: Option<i64>,
     pub(super) contributions: HotContributionMap,
-    #[serde(skip_deserializing)]
+    #[serde(default)]
     pub(super) dropped_contributions: u64,
     #[serde(skip)]
     pub(super) archived_revision: Option<u64>,
@@ -311,14 +311,38 @@ impl Session {
         )
     }
 
+    pub(super) fn coolable(
+        &self,
+        day_from: i64,
+        cutoff: i64,
+    ) -> impl Iterator<Item = (&ContributionKey, &ContributionValue)> {
+        self.contributions.0.iter().filter(move |(key, value)| {
+            key.minute_start_ms >= day_from && value.total.max_event_at_ms < cutoff
+        })
+    }
+
     pub(super) fn cold_contrib_possible(&self, observed_at_ms: i64) -> bool {
         if !self.has_traffic() {
             return false;
         }
+        self.old_enough_for_cooling(observed_at_ms) || self.hot_coverage() != self.traffic()
+    }
+
+    fn old_enough_for_cooling(&self, observed_at_ms: i64) -> bool {
         let first_minute_ms =
             Tier::Minute.floor(i64::try_from(self.fact.key.started_at_ms).unwrap_or(0));
         let cooling_cutoff_ms = observed_at_ms.saturating_sub(CONTRIBUTION_COOLING_WINDOW_MS);
         first_minute_ms < cooling_cutoff_ms
+    }
+
+    fn hot_coverage(&self) -> [u64; 3] {
+        let mut covered = [0u64; 3];
+        for value in self.contributions.0.values() {
+            covered[0] = covered[0].saturating_add(value.total.upload_bytes);
+            covered[1] = covered[1].saturating_add(value.total.download_bytes);
+            covered[2] = covered[2].saturating_add(value.total.packets);
+        }
+        covered
     }
 
     pub(super) fn cold_contrib_from_ms(&self, day_from: i64) -> i64 {
@@ -418,8 +442,13 @@ impl Session {
         traffic: &mut TrafficProjection,
         insights: &mut InsightMinutes,
         archive: Option<&ArchiveRead<'_>>,
-        contrib_archive: Option<&ContribArchive>,
+        corrections: Option<&mut ContribCorrections<'_>>,
     ) -> io::Result<()> {
+        // Legacy checkpoints may already have lost contribution detail.
+        // Do not move a whole session if its rollups cannot follow.
+        if self.dropped_contributions != 0 {
+            return Ok(());
+        }
         let mut merged_attribution = self.attribution.clone();
         let attribution_changed = if prefer_incoming_on_tie {
             merged_attribution.merge_prefer_incoming(incoming)
@@ -477,34 +506,23 @@ impl Session {
         let mut loaded_cold = None;
         let mut updated_insights = None;
 
-        // Cold rows only carry a session's older minutes, so they can only
-        // need rewriting when a contribution key component changes. Loading
+        // Cold rows only need rewriting when a key component changes. Loading
         // them for an unchanged merge opens every contribution part that could
         // hold the session hash, which re-reads the whole cold archive on the
         // per-flow merge path.
         let cold_keys_may_change = attribution_changed || device_changed || scope_changed;
-        // Cooling only moves minutes older than the cooling window, so a
-        // session that started inside it cannot have cold rows yet. New flows
-        // create such sessions constantly, and probing the archive for them
-        // scans every part that covers the session hash.
-        let cold_rows_possible = self.cold_contrib_possible(observed_at_ms);
-
-        // A device change is only safe when every contribution that carries the
-        // session's traffic can move with it. Missing hot/cold rows would leave
-        // rollup bytes on the old device, so keep the existing device instead.
-        let mut covered = [0u64; 3];
-        for value in self.contributions.0.values() {
-            covered[0] = covered[0].saturating_add(value.total.upload_bytes);
-            covered[1] = covered[1].saturating_add(value.total.download_bytes);
-            covered[2] = covered[2].saturating_add(value.total.packets);
-        }
+        // Pressure checkpoints may have archived even the current minute.
+        // Keep the fast path for new sessions fully covered by hot rows.
+        let mut covered = self.hot_coverage();
+        let cold_rows_possible =
+            covered != self.traffic() || self.old_enough_for_cooling(observed_at_ms);
         if cold_rows_possible
             && cold_keys_may_change
-            && let Some(contrib_archive) = contrib_archive
+            && let Some(pending) = corrections.as_ref()
         {
             let session_id = self.session_id(ingest)?;
             let cold_from_ms = self.cold_contrib_from_ms(day_from);
-            if let Some(loaded) = contrib_archive.load_session_buckets(&session_id, cold_from_ms)? {
+            if let Some(loaded) = pending.load(&session_id, cold_from_ms)? {
                 for row in &loaded.rows {
                     covered[0] = covered[0].saturating_add(row.upload_bytes);
                     covered[1] = covered[1].saturating_add(row.download_bytes);
@@ -611,8 +629,7 @@ impl Session {
             }
         }
 
-        if let (Some(contrib_archive), Some((session_id, loaded))) = (contrib_archive, loaded_cold)
-        {
+        if let (Some(pending), Some((session_id, mut loaded))) = (corrections, loaded_cold) {
             let session_key_hash = xxh3_64(session_id.as_bytes());
             let mut replacement_rows = Vec::with_capacity(updated_cold_rows.len());
             for ((key, insight_tracked), (tally, version)) in updated_cold_rows {
@@ -635,12 +652,9 @@ impl Session {
                 through: ingest.acknowledged_through().or(loaded.state.through),
                 checkpoint: loaded.state.checkpoint.max(uncommitted_checkpoint),
             };
-            contrib_archive.replace_session_buckets(
-                Some(loaded.generation),
-                &session_id,
-                &replacement_rows,
-                new_state,
-            )?;
+            loaded.state = new_state;
+            loaded.rows = replacement_rows;
+            pending.stage(session_id, loaded);
         }
 
         self.attribution = merged_attribution;

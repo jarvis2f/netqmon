@@ -70,6 +70,9 @@ start_service() {
     config_get telemetry_retry_buffer_bytes main telemetry_retry_buffer_bytes 8388608
     config_get tcp_idle_timeout_seconds main tcp_idle_timeout_seconds 120
     config_get udp_idle_timeout_seconds main udp_idle_timeout_seconds 30
+    local public_address_enabled public_address_url
+    config_get_bool public_address_enabled main public_address_enabled 1
+    config_get public_address_url main public_address_url ""
     config_get sample_enabled main sample_enabled 1
     config_get sample_max_packets_per_direction main sample_max_packets_per_direction 4
     config_get sample_max_bytes_per_packet main sample_max_bytes_per_packet 1024
@@ -133,7 +136,42 @@ start_service() {
         NETQMON_INTERFACE_COUNTER_MAX_UNACCOUNTED_RATIO="$interface_counter_max_unaccounted_ratio" \
         NETQMON_LOG_LEVEL="$log_level" \
         NETQMON_DIAGNOSTICS_ENABLED="$diagnostics_bool"
+    local quality_value
+    quality_option() {
+        config_get quality_value main "quality_$1" ""
+        [ -z "$quality_value" ] || procd_append_param env "NETQMON_QUALITY_$2=$quality_value"
+    }
+    quality_option enabled ENABLED
+    quality_option remote_config_enabled REMOTE_CONFIG_ENABLED
+    quality_option passive_enabled PASSIVE_ENABLED
+    quality_option active_enabled ACTIVE_ENABLED
+    quality_option deep_enabled DEEP_ENABLED
+    quality_option retransmission_enabled RETRANSMISSION_ENABLED
+    quality_option congestion_enabled CONGESTION_ENABLED
+    quality_option allow_external_targets ALLOW_EXTERNAL_TARGETS
+    quality_option dns_tcp_fallback DNS_TCP_FALLBACK
+    quality_option upload_bps UPLOAD_BPS
+    quality_option download_bps DOWNLOAD_BPS
+    quality_option max_concurrent_probes MAX_CONCURRENT_PROBES
+    quality_option max_targets MAX_TARGETS
+    quality_option max_probe_streams MAX_PROBE_STREAMS
+    quality_option queue_max_bytes QUEUE_MAX_BYTES
+    quality_option timeout_ms TIMEOUT_MS
+    quality_option handshake_timeout_seconds HANDSHAKE_TIMEOUT_SECONDS
+    quality_option interface_interval_seconds INTERFACE_INTERVAL_SECONDS
+    quality_option source_address SOURCE_ADDRESS
+    quality_option targets TARGETS
+    quality_option allowed_wans ALLOWED_WANS
+    quality_option allowed_methods ALLOWED_METHODS
+    quality_option allowlist ALLOWLIST
+    quality_option denylist DENYLIST
+    quality_option locked_fields LOCKED_FIELDS
     [ -z "$policy_ws_url" ] || procd_append_param env NETQMON_POLICY_WS_URL="$policy_ws_url"
+    if [ "$public_address_enabled" -eq 0 ]; then
+        procd_append_param env NETQMON_PUBLIC_ADDRESS_URL=""
+    elif [ -n "$(printf '%s' "$public_address_url" | tr -d '[:space:]')" ]; then
+        procd_append_param env NETQMON_PUBLIC_ADDRESS_URL="$public_address_url"
+    fi
     procd_set_param respawn 3600 5 0
     procd_set_param stdout 1
     procd_set_param stderr 1

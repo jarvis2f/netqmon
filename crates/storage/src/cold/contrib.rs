@@ -137,6 +137,58 @@ pub(crate) struct SessionColdBuckets {
     pub rows: Vec<ColdContribRow>,
 }
 
+/// One journal event publishes one generation. A later flow for the same
+/// session must see the preceding correction even before the CAS commit.
+pub(crate) struct ContribCorrections<'a> {
+    archive: &'a ContribArchive,
+    pending: BTreeMap<String, SessionColdBuckets>,
+}
+
+impl<'a> ContribCorrections<'a> {
+    pub(crate) fn new(archive: &'a ContribArchive) -> Self {
+        Self {
+            archive,
+            pending: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn load(&self, id: &str, from: i64) -> io::Result<Option<SessionColdBuckets>> {
+        if let Some(staged) = self.pending.get(id) {
+            return Ok(Some(staged.clone()));
+        }
+        self.archive.load_session_buckets(id, from)
+    }
+
+    pub(crate) fn stage(&mut self, id: String, buckets: SessionColdBuckets) {
+        self.pending.insert(id, buckets);
+    }
+
+    pub(crate) fn commit(self) -> io::Result<()> {
+        let Some(first) = self.pending.values().next() else {
+            return Ok(());
+        };
+        let generation = first.generation;
+        let state = first.state;
+        let mut updates = Vec::new();
+        for (id, buckets) in self.pending {
+            if buckets.generation != generation || buckets.state != state {
+                return Err(invalid_data(
+                    "inconsistent contribution snapshot during correction",
+                ));
+            }
+            if buckets.rows.iter().any(|row| row.session_id != id) {
+                return Err(invalid_data("contribution correction session mismatch"));
+            }
+            updates.extend(buckets.rows);
+        }
+        // Corrections only change dimensions and combine like rows. Every
+        // retained (gateway, hour, session) still has a replacement row.
+        self.archive
+            .cow_replace(Some(generation), &updates, &BTreeSet::new(), state)?;
+        Ok(())
+    }
+}
+
 pub(crate) struct ContribArchive {
     store: ColdManifestStore<ContribArchiveState>,
     cow_threshold: usize,
@@ -212,7 +264,7 @@ impl ContribArchive {
             }
         }
         if removed {
-            File::open(self.directory())?.sync_all()?;
+            crate::sync_all(&File::open(self.directory())?)?;
         }
         Ok(removed)
     }
@@ -405,18 +457,19 @@ impl ContribArchive {
                     else {
                         return Err(invalid_data("expected contrib stats"));
                     };
-                    let mut index_verified = false;
+                    let mut index = None;
                     for id in &touched_ids {
                         let hash = xxh3_64(id.as_bytes());
                         if hash < min_session_hash || hash > max_session_hash {
                             continue;
                         }
-                        if !index_verified {
+                        let lookup = if let Some(lookup) = &mut index {
+                            lookup
+                        } else {
                             self.store.verify_index_cached(entry)?;
-                            index_verified = true;
-                        }
-                        let slices = lookup_in_cidx(&cidx_path, hash)?;
-                        if !slices.is_empty() {
+                            index.insert(CidxLookup::open(&cidx_path)?)
+                        };
+                        if !lookup.matches(hash)?.is_empty() {
                             part_hits.push(id.clone());
                         }
                     }
@@ -445,7 +498,13 @@ impl ContribArchive {
                 continue;
             }
 
-            if total_hit_rows <= self.cow_threshold {
+            // Keep sparse corrections proportional to the replacement rows.
+            // Admission reserves at most one additional old row per update.
+            if total_hit_rows <= self.cow_threshold
+                && part_updates
+                    .as_ref()
+                    .is_none_or(|rows| total_hit_rows <= rows.len())
+            {
                 hit_parts.sort_by_key(|(p, _)| p.seq);
                 let mut retained_rows = Vec::new();
                 for (part, _) in &hit_parts {
@@ -713,25 +772,6 @@ impl ContribArchive {
         }))
     }
 
-    /// Atomically replaces all retained cold contributions for `session_id`
-    /// using CAS on `expected_generation`.
-    pub(crate) fn replace_session_buckets(
-        &self,
-        expected_generation: Option<u64>,
-        session_id: &str,
-        updated_rows: &[ColdContribRow],
-        new_state: ContribArchiveState,
-    ) -> io::Result<ColdManifest<ContribArchiveState>> {
-        if updated_rows.iter().any(|row| row.session_id != session_id) {
-            return Err(invalid_data(
-                "replace_session_buckets updated_rows must match target session_id",
-            ));
-        }
-        let mut remove_ids = BTreeSet::new();
-        remove_ids.insert(session_id.to_owned());
-        self.cow_replace(expected_generation, updated_rows, &remove_ids, new_state)
-    }
-
     /// Pulls back all cold contributions for `session_id` (filtered by `retained_from_ms` and
     /// optional `min_minute_ms`) using `.cidx` lookup and exact `session_id` filtering.
     #[cfg(test)]
@@ -989,6 +1029,41 @@ pub(crate) fn compute_contrib_dict_refs(rows: &[ColdContribRow]) -> ColdDictRefs
 }
 
 #[allow(clippy::too_many_lines)]
+fn contrib_writer_properties() -> WriterProperties {
+    static PROPERTIES: std::sync::OnceLock<WriterProperties> = std::sync::OnceLock::new();
+    PROPERTIES
+        .get_or_init(|| {
+            let mut builder = WriterProperties::builder()
+                .set_compression(Compression::ZSTD(
+                    ZstdLevel::try_new(1).expect("static zstd level is valid"),
+                ))
+                .set_max_row_group_row_count(Some(CONTRIB_ROW_GROUP_ROWS))
+                .set_statistics_enabled(EnabledStatistics::Page)
+                .set_column_statistics_enabled(
+                    ColumnPath::from("session_key_hash"),
+                    EnabledStatistics::Page,
+                )
+                .set_column_statistics_enabled(
+                    ColumnPath::from("minute_start_ms"),
+                    EnabledStatistics::Page,
+                );
+            for column in [
+                "session_key_hash",
+                "session_id",
+                "min_event_at_ms",
+                "max_event_at_ms",
+                "upload_bytes",
+                "download_bytes",
+                "packets",
+                "flow_count",
+            ] {
+                builder = builder.set_column_dictionary_enabled(ColumnPath::from(column), false);
+            }
+            builder.build()
+        })
+        .clone()
+}
+
 pub(crate) fn seal_contrib_part_with_hasher(
     dir: &Path,
     seq: u64,
@@ -1068,18 +1143,7 @@ pub(crate) fn seal_contrib_part_with_hasher(
     let mut batches = rows.chunks(CONTRIB_BATCH_ROWS).map(contrib_batch);
     let first_batch = batches.next().expect("non-empty rows")?;
     let schema = first_batch.schema();
-    let props = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(
-            ZstdLevel::try_new(1).map_err(io::Error::other)?,
-        ))
-        .set_max_row_group_row_count(Some(CONTRIB_ROW_GROUP_ROWS))
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .set_column_statistics_enabled(
-            ColumnPath::from("session_key_hash"),
-            EnabledStatistics::Page,
-        )
-        .set_column_statistics_enabled(ColumnPath::from("minute_start_ms"), EnabledStatistics::Page)
-        .build();
+    let props = contrib_writer_properties();
     let mut writer = ArrowWriter::try_new(&mut file, Arc::clone(&schema), Some(props))
         .map_err(io::Error::other)?;
     writer.write(&first_batch).map_err(io::Error::other)?;
@@ -1088,7 +1152,7 @@ pub(crate) fn seal_contrib_part_with_hasher(
         writer.write(&batch?).map_err(io::Error::other)?;
     }
     writer.close().map_err(io::Error::other)?;
-    file.sync_all()?;
+    crate::sync_all(&file)?;
     drop(file);
 
     let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&part_temp)?)
@@ -1121,7 +1185,7 @@ pub(crate) fn seal_contrib_part_with_hasher(
 
     finalize_temp_file(&part_temp, &part_path, size_bytes, &sha256)?;
     finalize_temp_file(&cidx_temp, &cidx_path, index_size_bytes, &index_sha256)?;
-    directory.sync_all()?;
+    crate::sync_all(&directory)?;
 
     let dict_refs = compute_contrib_dict_refs(rows);
 
@@ -1206,7 +1270,7 @@ fn write_cidx_temp(
         }
         writer.flush()?;
     }
-    file.sync_all()
+    crate::sync_all(&file)
 }
 
 struct CidxHeader {
@@ -1347,12 +1411,7 @@ impl CidxLookup {
         Ok(lo)
     }
 
-    pub(crate) fn contains(&mut self, target_hash: u64) -> io::Result<bool> {
-        let idx = self.lower_bound(target_hash)?;
-        Ok(idx < self.header.entry_count && self.read_entry(idx)?.0 == target_hash)
-    }
-
-    fn matches(&mut self, target_hash: u64) -> io::Result<Vec<(usize, usize, usize)>> {
+    pub(crate) fn matches(&mut self, target_hash: u64) -> io::Result<Vec<(usize, usize, usize)>> {
         let mut out = Vec::new();
         let mut idx = self.lower_bound(target_hash)?;
         while idx < self.header.entry_count {

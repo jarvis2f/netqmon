@@ -1,0 +1,86 @@
+{
+  "version": "1.2.1",
+  "channel": "stable",
+  "binaries": [
+    {
+      "arch": "x86_64",
+      "name": "netqmon-agent",
+      "ipk": "netqmon-agent_1.2.1-r1_x86_64.ipk",
+      "ipk_sha256": "9ddb6cd3a6f33f87476be9503c54d47b20bee57cf0b6538a0d0d8f883d2b6df6",
+      "elf_bytes": 10536355,
+      "elf_sha256": "2323b03050257d5044df7a6a19a12c8638eb87cdf8eebc0a4d69e0b94f176372"
+    },
+    {
+      "arch": "x86_64",
+      "name": "netqmon-agent-priority",
+      "ipk": "netqmon-agent-priority_1.2.1-r1_x86_64.ipk",
+      "ipk_sha256": "c89bf592d7708d3f64a8c330c6bf6a570efc00644ebdcab3a3582d8874ee5dea",
+      "elf_bytes": 11519523,
+      "elf_sha256": "16a0e98a17ef600f3a43be3806fd86b1973769269f1ec76819246c549f2693e7"
+    },
+    {
+      "arch": "aarch64",
+      "name": "netqmon-agent",
+      "ipk": "netqmon-agent_1.2.1-r1_aarch64_generic.ipk",
+      "ipk_sha256": "ca3deb5d04be6585add2ff04d03d5ff7eaa41f7ff9c0f4836f1f31df6c896fe1",
+      "elf_bytes": 9246235,
+      "elf_sha256": "03da5ea852de00505436e9fd27501b8cf4640005dcca4b83683fd25c98276e7e"
+    },
+    {
+      "arch": "aarch64",
+      "name": "netqmon-agent-priority",
+      "ipk": "netqmon-agent-priority_1.2.1-r1_aarch64_generic.ipk",
+      "ipk_sha256": "66315b54d07859e9d226bbc8eaa2057c1574be185c7a9b81166b46b51ea33146",
+      "elf_bytes": 10032811,
+      "elf_sha256": "354ffb786b5ffb7d7b85ac5d046b058926c41ec8a9c125a3e7b488e90c5a1c69"
+    },
+    {
+      "arch": "armv7hf",
+      "name": "netqmon-agent",
+      "ipk": "netqmon-agent_1.2.1-r1_arm_cortex-a7_neon-vfpv4.ipk",
+      "ipk_sha256": "bcc9a1aff588ffa210c39334ae3af574a74702d1b753965f86ea7d2861fd94d1",
+      "elf_bytes": 8248403,
+      "elf_sha256": "fff037b48058823155fd8d4aa6b5369037ea9032480db297dd6c5797dde57b35"
+    },
+    {
+      "arch": "armv7hf",
+      "name": "netqmon-agent-priority",
+      "ipk": "netqmon-agent-priority_1.2.1-r1_arm_cortex-a7_neon-vfpv4.ipk",
+      "ipk_sha256": "9c636437af879004e7e50e6b5875e806917b8b36dcba1b020d84eeb7badc73d6",
+      "elf_bytes": 9067675,
+      "elf_sha256": "fd023e277961b193532eb4c6fe609c83a2f081935ba66f113317c6f093840ab3"
+    },
+    {
+      "arch": "riscv64",
+      "name": "netqmon-agent",
+      "ipk": "netqmon-agent_1.2.1-r1_riscv64_riscv64.ipk",
+      "ipk_sha256": "0dce59e6d86d6bc6f786a1a6b3a17f6818a009efb305951ac758764644a52c16",
+      "elf_bytes": 8861446,
+      "elf_sha256": "867db8554dad2d0ea0d6c4d9b22844568f1141ee1185e5199495a0e0554da4be"
+    },
+    {
+      "arch": "riscv64",
+      "name": "netqmon-agent-priority",
+      "ipk": "netqmon-agent-priority_1.2.1-r1_riscv64_riscv64.ipk",
+      "ipk_sha256": "5603a49c267a85ec31f26b4d7296dc5f3efb03acd819d7d602875cfbf447fa31",
+      "elf_bytes": 9648022,
+      "elf_sha256": "821ac1fb5319e2f5d998eb17465504db794d162d7a6fe9f86492f9e8d0442365"
+    },
+    {
+      "arch": "mipsel32r2",
+      "name": "netqmon-agent",
+      "ipk": "netqmon-agent_1.2.1-r1_mipsel_24kc.ipk",
+      "ipk_sha256": "26042927477f912da60057d513afd2eac14c54ed5d16ac782988e9c86b94a81f",
+      "elf_bytes": 12510303,
+      "elf_sha256": "f3baa90595da095842c82337a2c41f3e9af57eacc5b9498bcc1b39f826e562ec"
+    },
+    {
+      "arch": "mipsel32r2",
+      "name": "netqmon-agent-priority",
+      "ipk": "netqmon-agent-priority_1.2.1-r1_mipsel_24kc.ipk",
+      "ipk_sha256": "b88d66e01481735101f971f225ea87aa3f3012a83e6279e93b882104910295ad",
+      "elf_bytes": 13598563,
+      "elf_sha256": "ca89d17dfcaf1e1188d561cda660e3877cfa37c38dd95e6fff7737a8fda981c7"
+    }
+  ]
+}

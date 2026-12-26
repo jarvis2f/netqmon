@@ -4,14 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
 use crate::aggregate::{FactAddress, HotAggregator};
 use crate::fact::TrafficFact;
 use crate::manifest::{self, Manifest, PartEntry, Snapshot, VerifiedPartCache};
-use crate::seal::{read_part, seal};
+use crate::seal::seal;
 use crate::store::TimeWindow;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -223,6 +223,12 @@ impl ArchiveState {
 pub(crate) struct Archive {
     dir: PathBuf,
     verified_cache: Mutex<VerifiedPartCache>,
+    manifest_cache: Mutex<
+        Option<(
+            crate::manifest::PartFileIdentity,
+            Arc<crate::manifest::Manifest>,
+        )>,
+    >,
 }
 
 impl Archive {
@@ -233,17 +239,22 @@ impl Archive {
     pub(crate) fn open(root: &Path) -> io::Result<(Self, Option<Snapshot>)> {
         let dir = root.join("traffic-archive");
         fs::create_dir_all(&dir)?;
-        File::open(root)?.sync_all()?;
+        crate::sync_all(&File::open(root)?)?;
         let archive = Self {
             dir,
             verified_cache: Mutex::new(VerifiedPartCache::default()),
+            manifest_cache: Mutex::new(None),
         };
         let snapshot = archive.load_for_write()?;
         Ok((archive, snapshot))
     }
 
     pub(crate) fn snapshot(&self) -> io::Result<Option<Snapshot>> {
-        Ok(manifest::load_current_cached(&self.dir, &self.verified_cache)?.snapshot)
+        manifest::load_current_snapshot_cached(
+            &self.dir,
+            &self.verified_cache,
+            &self.manifest_cache,
+        )
     }
 
     #[cfg(test)]
@@ -526,11 +537,12 @@ impl Archive {
 
     #[cfg(test)]
     pub(crate) fn compact(&self) -> io::Result<bool> {
-        self.compact_with(|_| Ok(()))
+        self.compact_with(u64::MAX, |_| Ok(()))
     }
 
     pub(crate) fn compact_with(
         &self,
+        max_bytes: u64,
         reserve: impl FnOnce(u64) -> io::Result<()>,
     ) -> io::Result<bool> {
         let Some(snapshot) = self.load_for_write()? else {
@@ -540,28 +552,30 @@ impl Archive {
             .archive()
             .ok_or_else(|| invalid("archive state is missing"))?;
         let mut entries = snapshot.entries_for_query()?.to_vec();
-        let chunks = plan_compaction(state.layout, &entries);
-        if chunks.is_empty() {
+        let planned = plan_compaction(state.layout, &entries);
+        if planned.is_empty() {
             return Ok(false);
         }
-        let rows: u64 = chunks
-            .iter()
-            .map(|chunk| {
-                entries[chunk.start..chunk.end]
-                    .iter()
-                    .fold(0_u64, |total, part| total.saturating_add(part.row_count))
-            })
-            .sum();
-        reserve(compact_output_estimate(rows, chunks.len()))?;
+        let (chunks, estimated_bytes) = match select_compaction_chunks(&entries, planned, max_bytes)
+        {
+            Ok(selected) => selected,
+            Err(min_required_bytes) => {
+                reserve(min_required_bytes)?;
+                return Ok(false);
+            }
+        };
+        reserve(estimated_bytes)?;
         let generation = next_generation(Some(&snapshot))?;
         let checkpoint = snapshot.checkpoint();
         let mut merged = Vec::with_capacity(entries.len());
         let mut cursor = 0;
+        let mut facts = Vec::new();
         for chunk in &chunks {
             merged.extend_from_slice(&entries[cursor..chunk.start]);
-            let mut facts = self.read(&entries[chunk.start], chunk.tier)?;
+            facts.clear();
+            self.read_into(&entries[chunk.start], chunk.tier, &mut facts)?;
             for part in &entries[chunk.start + 1..chunk.end] {
-                facts.extend(self.read(part, chunk.tier)?);
+                self.read_into(part, chunk.tier, &mut facts)?;
             }
             merged.push(self.seal_part(generation, &facts)?);
             cursor = chunk.end;
@@ -603,7 +617,8 @@ impl Archive {
     }
 
     pub(crate) fn load_for_write(&self) -> io::Result<Option<Snapshot>> {
-        let report = manifest::load_current_cached(&self.dir, &self.verified_cache)?;
+        let report =
+            manifest::load_current_cached(&self.dir, &self.verified_cache, &self.manifest_cache)?;
         let mut unpublished = report.orphan_parts;
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
@@ -620,29 +635,43 @@ impl Archive {
             for path in unpublished {
                 fs::remove_file(path)?;
             }
-            File::open(&self.dir)?.sync_all()?;
+            crate::sync_all(&File::open(&self.dir)?)?;
         }
         Ok(report.snapshot)
     }
 
     fn read(&self, part: &PartEntry, tier: Tier) -> io::Result<Vec<TrafficFact>> {
-        let result = read_part(&self.dir, part).and_then(|rows| {
-            if rows.iter().any(|row| {
+        let mut rows = Vec::new();
+        self.read_into(part, tier, &mut rows)?;
+        Ok(rows)
+    }
+
+    fn read_into(
+        &self,
+        part: &PartEntry,
+        tier: Tier,
+        rows: &mut Vec<TrafficFact>,
+    ) -> io::Result<()> {
+        let start = rows.len();
+        let result = crate::seal::read_part_into(&self.dir, part, rows).and_then(|()| {
+            if rows[start..].iter().any(|row| {
                 row.bucket_ms != tier.bucket_ms()
                     || row.bucket_start_ms != tier.floor(row.bucket_start_ms)
             }) {
+                rows.truncate(start);
                 return Err(invalid("Parquet bucket disagrees with the archive tier"));
             }
-            Ok(rows)
+            Ok(())
         });
         if let Err(error) = result {
+            rows.truncate(start);
             self.verified_cache
                 .lock()
                 .expect("verified cache poisoned")
                 .invalidate_and_verify(&self.dir, part)?;
             return Err(error);
         }
-        result
+        Ok(())
     }
 }
 
@@ -679,20 +708,125 @@ fn roll_up(
 
 /// Upper bound of source rows rewritten by one compaction pass.
 const MAX_COMPACTED_ROWS_PER_PASS: u64 = 131_072;
-/// Conservative on-disk estimate per rewritten row, matching the writer budget.
-const COMPACT_ROW_BYTES: u64 = 512;
-/// Conservative estimate per output part.
+/// Conservative Parquet footer/metadata estimate per output part.
 const COMPACT_PART_OVERHEAD_BYTES: u64 = 16 * 1024;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct CompactChunk {
     start: usize,
     end: usize,
     tier: Tier,
 }
 
-fn compact_output_estimate(rows: u64, parts: usize) -> u64 {
-    rows.saturating_mul(COMPACT_ROW_BYTES)
-        .saturating_add((parts as u64).saturating_mul(COMPACT_PART_OVERHEAD_BYTES))
+/// Estimates the compressed on-disk size of merging `chunk`'s Parquet parts.
+///
+/// Existing Parquet parts are already compressed on disk; sizing merged output
+/// from on-disk `size_bytes` avoids inflating compaction estimates by 10x-30x
+/// compared to a fixed per-row byte multiplier.
+fn chunk_output_estimate(entries: &[PartEntry], chunk: &CompactChunk) -> u64 {
+    entries[chunk.start..chunk.end]
+        .iter()
+        .fold(COMPACT_PART_OVERHEAD_BYTES, |total, part| {
+            total.saturating_add(part.size_bytes)
+        })
+}
+
+fn chunk_row_count(entries: &[PartEntry], chunk: &CompactChunk) -> u64 {
+    entries[chunk.start..chunk.end]
+        .iter()
+        .fold(0_u64, |total, part| total.saturating_add(part.row_count))
+}
+
+/// Finds the first contiguous slice of at least two parts inside `chunk` whose
+/// estimated output fits within `max_bytes`. Returns the smallest adjacent-pair
+/// estimate if no pair fits.
+fn fit_chunk_within_budget(
+    entries: &[PartEntry],
+    chunk: &CompactChunk,
+    max_bytes: u64,
+) -> Result<(CompactChunk, u64), u64> {
+    let mut min_pair_bytes = u64::MAX;
+    let mut start = chunk.start;
+    while start + 1 < chunk.end {
+        let pair_bytes = COMPACT_PART_OVERHEAD_BYTES
+            .saturating_add(entries[start].size_bytes)
+            .saturating_add(entries[start + 1].size_bytes);
+        if pair_bytes > max_bytes {
+            min_pair_bytes = min_pair_bytes.min(pair_bytes);
+            start += 1;
+            continue;
+        }
+        let mut bytes = pair_bytes;
+        let mut end = start + 2;
+        while end < chunk.end {
+            let next_bytes = bytes.saturating_add(entries[end].size_bytes);
+            if next_bytes > max_bytes {
+                break;
+            }
+            bytes = next_bytes;
+            end += 1;
+        }
+        return Ok((
+            CompactChunk {
+                start,
+                end,
+                tier: chunk.tier,
+            },
+            bytes,
+        ));
+    }
+    Err(min_pair_bytes)
+}
+
+/// Selects a bounded subset of planned compaction chunks for one pass so that:
+/// - total rewritten rows stay within `MAX_COMPACTED_ROWS_PER_PASS`, and
+/// - total estimated output stays within `max_bytes`.
+///
+/// When the first eligible chunk exceeds `max_bytes`, it shrinks to the longest
+/// contiguous sub-range of at least two parts that fits so compaction still
+/// makes forward progress instead of deadlocking. Returns `Err(min_bytes)` only
+/// when not even two adjacent parts in any planned chunk fit within `max_bytes`.
+fn select_compaction_chunks(
+    entries: &[PartEntry],
+    planned: Vec<CompactChunk>,
+    max_bytes: u64,
+) -> Result<(Vec<CompactChunk>, u64), u64> {
+    let mut selected = Vec::new();
+    let mut total_rows = 0_u64;
+    let mut total_bytes = 0_u64;
+    let mut min_required_bytes = u64::MAX;
+
+    for chunk in planned {
+        let rows = chunk_row_count(entries, &chunk);
+        let bytes = chunk_output_estimate(entries, &chunk);
+        let next_rows = total_rows.saturating_add(rows);
+        let next_bytes = total_bytes.saturating_add(bytes);
+        if next_rows <= MAX_COMPACTED_ROWS_PER_PASS && next_bytes <= max_bytes {
+            selected.push(chunk);
+            total_rows = next_rows;
+            total_bytes = next_bytes;
+            continue;
+        }
+        if !selected.is_empty() {
+            break;
+        }
+        match fit_chunk_within_budget(entries, &chunk, max_bytes) {
+            Ok((fitted, fitted_bytes)) => {
+                selected.push(fitted);
+                total_bytes = fitted_bytes;
+                break;
+            }
+            Err(min_pair) => {
+                min_required_bytes = min_required_bytes.min(min_pair);
+            }
+        }
+    }
+
+    if selected.is_empty() {
+        Err(min_required_bytes)
+    } else {
+        Ok((selected, total_bytes))
+    }
 }
 
 /// Oldest part a merged chunk may span, per tier.
@@ -877,5 +1011,143 @@ mod tests {
             ),
         ];
         assert!(plan_compaction(layout, &tier_boundary).is_empty());
+    }
+
+    fn sized_part(
+        min_bucket_ms: i64,
+        max_bucket_ms: i64,
+        row_count: u64,
+        size_bytes: u64,
+        seq: u64,
+    ) -> PartEntry {
+        PartEntry {
+            size_bytes,
+            ..part(min_bucket_ms, max_bucket_ms, row_count, seq)
+        }
+    }
+
+    #[test]
+    fn select_compaction_chunks_caps_total_rows_per_pass_and_uses_disk_sizes() {
+        let now = 31 * DAY_MS;
+        let layout = TierLayout::default()
+            .advance(
+                u64::try_from(now).unwrap(),
+                TrafficRetention {
+                    minute_days: 30,
+                    hour_days: 365,
+                    day_days: 0,
+                },
+            )
+            .unwrap();
+        // 5 closed chunks x 130_000 rows = 650_000 rows total (would inflate to >330 MiB
+        // under rows * 512 B, exceeding the 256 MiB default temp budget), plus a
+        // trailing part to close the 5th chunk in the Minute tier.
+        let base = now - 35 * HOUR_MS;
+        let mut entries = Vec::new();
+        for chunk_idx in 0..5_i64 {
+            let chunk_start = base + chunk_idx * 5 * HOUR_MS;
+            for offset in 0..10_i64 {
+                let bucket = chunk_start + offset * MINUTE_MS;
+                entries.push(sized_part(
+                    bucket,
+                    bucket,
+                    13_000,
+                    200 * 1024,
+                    (chunk_idx * 10 + offset + 1) as u64,
+                ));
+            }
+        }
+        let tail_bucket = base + 25 * HOUR_MS;
+        entries.push(sized_part(tail_bucket, tail_bucket, 13_000, 200 * 1024, 51));
+        let planned = plan_compaction(layout, &entries);
+        assert_eq!(planned.len(), 5);
+
+        let default_temp_budget = 256 * 1024 * 1024;
+        let (selected, estimate) =
+            select_compaction_chunks(&entries, planned, default_temp_budget).unwrap();
+        assert_eq!(
+            selected.len(),
+            1,
+            "pass must stay within MAX_COMPACTED_ROWS_PER_PASS"
+        );
+        assert_eq!(selected[0].start, 0);
+        assert_eq!(selected[0].end, 10);
+        assert_eq!(estimate, 10 * 200 * 1024 + COMPACT_PART_OVERHEAD_BYTES);
+    }
+
+    #[test]
+    fn select_compaction_chunks_shrinks_oversized_chunk_to_fit_tight_budget() {
+        let base = 10 * HOUR_MS;
+        let entries: Vec<PartEntry> = (0..6_i64)
+            .map(|i| {
+                sized_part(
+                    base + i * MINUTE_MS,
+                    base + i * MINUTE_MS,
+                    100,
+                    20 * 1024,
+                    (i + 1) as u64,
+                )
+            })
+            .collect();
+        let planned = vec![CompactChunk {
+            start: 0,
+            end: 6,
+            tier: Tier::Minute,
+        }];
+        // 80 KiB allows 16 KiB overhead + 3 * 20 KiB = 76 KiB, but not 4 * 20 KiB (96 KiB).
+        let (selected, estimate) = select_compaction_chunks(&entries, planned, 80 * 1024).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].start, 0);
+        assert_eq!(selected[0].end, 3);
+        assert_eq!(estimate, 3 * 20 * 1024 + COMPACT_PART_OVERHEAD_BYTES);
+    }
+
+    #[test]
+    fn select_compaction_chunks_skips_unmergeable_leading_part_and_merges_tail() {
+        let base = 10 * HOUR_MS;
+        let entries = vec![
+            sized_part(base, base, 500, 100 * 1024, 1),
+            sized_part(base + MINUTE_MS, base + MINUTE_MS, 100, 10 * 1024, 2),
+            sized_part(
+                base + 2 * MINUTE_MS,
+                base + 2 * MINUTE_MS,
+                100,
+                10 * 1024,
+                3,
+            ),
+            sized_part(
+                base + 3 * MINUTE_MS,
+                base + 3 * MINUTE_MS,
+                100,
+                10 * 1024,
+                4,
+            ),
+        ];
+        let planned = vec![CompactChunk {
+            start: 0,
+            end: 4,
+            tier: Tier::Minute,
+        }];
+        let (selected, estimate) = select_compaction_chunks(&entries, planned, 60 * 1024).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].start, 1);
+        assert_eq!(selected[0].end, 4);
+        assert_eq!(estimate, 3 * 10 * 1024 + COMPACT_PART_OVERHEAD_BYTES);
+    }
+
+    #[test]
+    fn select_compaction_chunks_returns_min_pair_when_budget_too_small() {
+        let base = 10 * HOUR_MS;
+        let entries = vec![
+            sized_part(base, base, 100, 10 * 1024, 1),
+            sized_part(base + MINUTE_MS, base + MINUTE_MS, 100, 10 * 1024, 2),
+        ];
+        let planned = vec![CompactChunk {
+            start: 0,
+            end: 2,
+            tier: Tier::Minute,
+        }];
+        let err = select_compaction_chunks(&entries, planned, 20 * 1024).unwrap_err();
+        assert_eq!(err, 2 * 10 * 1024 + COMPACT_PART_OVERHEAD_BYTES);
     }
 }

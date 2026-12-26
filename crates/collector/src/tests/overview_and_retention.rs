@@ -287,6 +287,21 @@ async fn telemetry_capacity_exhausted_returns_503_without_acking_and_allows_retr
         .unwrap();
     assert_eq!(accepted.status(), StatusCode::NO_CONTENT);
 
+    // Exhaust the merge temporary-space reservation budget so admission
+    // returns a hard capacity error; hot contribution overflow now degrades
+    // instead of rejecting.
+    let temp_blocker = {
+        let mut queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
+        queries
+            .backend
+            .set_test_disk_budgets(Some((u64::MAX, u64::MAX, 1)));
+        let blocker = queries
+            .backend
+            .test_archive_dir()
+            .join("capacity-test.parquet.tmp");
+        std::fs::write(&blocker, b"blocked").unwrap();
+        blocker
+    };
     let rejected_batch = make_batch(2, 8_500, 8_500, 250);
     let rejected = router
         .clone()
@@ -353,6 +368,11 @@ async fn telemetry_capacity_exhausted_returns_503_without_acking_and_allows_retr
     };
     assert_eq!(total_upload_before_retry(), 8_500 * 100);
 
+    std::fs::remove_file(&temp_blocker).unwrap();
+    {
+        let mut queries = state.traffic_queries.as_ref().unwrap().lock().unwrap();
+        queries.backend.set_test_disk_budgets(None);
+    }
     assert!(state.run_maintenance_at(false, now + 120_000).unwrap());
 
     let retried = router

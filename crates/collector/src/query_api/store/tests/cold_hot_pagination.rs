@@ -427,7 +427,14 @@ async fn client_history_includes_cooled_sessions_and_prefers_hot_revisions() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{uri}: {body}");
     assert_eq!(
         body["error"],
-        json!({"code": "query_budget_exceeded", "message": "session rows"})
+        json!({
+            "code": "query_budget_exceeded",
+            "message": "session rows",
+            "details": {
+                "resource": "session_rows",
+                "env_var": "NETQMON_QUERY_SCAN_ROWS",
+            },
+        })
     );
 }
 
@@ -462,7 +469,14 @@ async fn client_history_keeps_row_budget_across_internal_pages() {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{uri}: {body}");
         assert_eq!(
             body["error"],
-            json!({"code": "query_budget_exceeded", "message": "session rows"})
+            json!({
+                "code": "query_budget_exceeded",
+                "message": "session rows",
+                "details": {
+                    "resource": "session_rows",
+                    "env_var": "NETQMON_QUERY_SCAN_ROWS",
+                },
+            })
         );
     }
 

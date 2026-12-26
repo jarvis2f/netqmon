@@ -18,6 +18,9 @@ pub(super) struct Projection {
     pub(super) stale_open_grace_ms: u64,
     pub(super) hot_sessions_bytes_total: u64,
     pub(super) hot_contributions_total: u64,
+    /// PolicyFlow IDs whose hot reference was removed; maintenance re-checks
+    /// whether any cold archive part still references them.
+    pub(super) released_policy_flows: Vec<u64>,
 }
 
 impl Default for Projection {
@@ -40,6 +43,7 @@ impl Default for Projection {
             stale_open_grace_ms: STALE_OPEN_GRACE_MS,
             hot_sessions_bytes_total: 0,
             hot_contributions_total: 0,
+            released_policy_flows: Vec::new(),
         }
     }
 }
@@ -717,11 +721,9 @@ impl Projection {
     }
 
     pub(super) fn has_coolable_contributions(&self, day_from: i64, cool_before_ms: i64) -> bool {
-        self.sessions.values().any(|session| {
-            session.contributions.0.iter().any(|(key, value)| {
-                key.minute_start_ms >= day_from && value.total.max_event_at_ms < cool_before_ms
-            })
-        })
+        self.sessions
+            .values()
+            .any(|session| session.coolable(day_from, cool_before_ms).next().is_some())
     }
 
     pub(super) fn collect_coolable_contributions(
@@ -732,12 +734,13 @@ impl Projection {
     ) -> io::Result<Vec<ColdContribRow>> {
         let mut rows = Vec::new();
         for session in self.sessions.values() {
+            let mut entries = session.coolable(day_from, cool_before_ms).peekable();
+            if entries.peek().is_none() {
+                continue;
+            }
             let session_id = session.session_id(ingest)?;
             let session_key_hash = xxh3_64(session_id.as_bytes());
-            for (key, value) in &session.contributions.0 {
-                if key.minute_start_ms < day_from || value.total.max_event_at_ms >= cool_before_ms {
-                    continue;
-                }
+            for (key, value) in entries {
                 let (tally, tracked) = match value.insight {
                     TrackedInsight::All => (value.total, true),
                     TrackedInsight::None => (value.total, false),
@@ -999,6 +1002,10 @@ impl Projection {
         })
     }
 
+    pub(super) fn take_released_policy_flows(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.released_policy_flows)
+    }
+
     pub(super) fn evict_hot_session_to_cold(&mut self, key: FlowSessionKey) -> bool {
         if let Some(session) = self.sessions.get(&key) {
             self.summaries.record_cold_device_summary(session);
@@ -1009,6 +1016,9 @@ impl Projection {
     /// Remove a session together with every derived index entry.
     pub(super) fn remove_session(&mut self, key: FlowSessionKey) -> Option<Session> {
         let session = self.sessions.remove(&key)?;
+        if let Some(policy) = session.fact.policy_flow {
+            self.released_policy_flows.push(policy.flow_id.0);
+        }
         self.hot_sessions_bytes_total = self
             .hot_sessions_bytes_total
             .saturating_sub(session_estimated_bytes(&session));
@@ -1380,6 +1390,7 @@ impl Projection {
         baselines: &mut SessionBaselines<'_>,
     ) -> io::Result<()> {
         let received_at = u64::try_from(ts_ms).map_err(invalid)?;
+        let mut corrections = contrib_archive.map(ContribCorrections::new);
         match event {
             Event::Batch {
                 gateway,
@@ -1477,9 +1488,16 @@ impl Projection {
                         &mut self.traffic,
                         &mut self.insights,
                         archive,
-                        contrib_archive,
+                        corrections.as_mut(),
                     )?;
-                    session.fact.policy_flow = policy_flow.or(session.fact.policy_flow);
+                    let previous_policy = session.fact.policy_flow;
+                    let next_policy = policy_flow.or(previous_policy);
+                    if let (Some(previous), Some(next)) = (previous_policy, next_policy)
+                        && previous.flow_id != next.flow_id
+                    {
+                        self.released_policy_flows.push(previous.flow_id.0);
+                    }
+                    session.fact.policy_flow = next_policy;
                     session.path_type = flow.path_type;
                     session.nat = flow.nat;
                     session.source_segment.clone_from(&flow.source_segment);
@@ -1620,7 +1638,7 @@ impl Projection {
                     &mut self.traffic,
                     &mut self.insights,
                     archive,
-                    contrib_archive,
+                    corrections.as_mut(),
                 )?;
                 session.recent_evidence_at_ms = session.recent_evidence_at_ms.max(Some(ts_ms));
                 session.fact.revision += 1;
@@ -1652,6 +1670,9 @@ impl Projection {
                     );
                 }
             }
+        }
+        if let Some(corrections) = corrections {
+            corrections.commit()?;
         }
         Ok(())
     }

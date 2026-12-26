@@ -6,6 +6,13 @@ import { StatusBadge } from "@/components/network/status-badge";
 import { Card } from "@/components/ui/card";
 import { SimpleTooltip } from "@/components/ui/tooltip";
 import { formatTimestamp } from "@/lib/formatters";
+import { Link } from "@/lib/navigation";
+import {
+  formatCompactionIssue,
+  formatIngestRejection,
+  type ArchiveCompactionHealth,
+  type IngestRejectionInfo,
+} from "@/lib/operational-diagnostics";
 
 export interface GatewayHealthData {
   id: string;
@@ -27,13 +34,31 @@ export interface GatewayHealthData {
 
 export function GatewayHealth({
   gateway,
+  ingestRejection = null,
+  compactionHealth = null,
 }: {
   gateway: GatewayHealthData | null;
+  ingestRejection?: IngestRejectionInfo | null;
+  compactionHealth?: ArchiveCompactionHealth | null;
 }) {
   const t = useTranslations("overview");
+  const tDiag = useTranslations("overview.diagnosticsAlerts");
   const tStatus = useTranslations("common.status");
 
   const valueOrUnknown = (value: string) => value || tStatus("unknown");
+  const ingestMessage = ingestRejection
+    ? formatIngestRejection(ingestRejection, tDiag)
+    : null;
+  const compactionMessage = compactionHealth
+    ? formatCompactionIssue(compactionHealth, tDiag)
+    : null;
+  const captureMessage =
+    ingestMessage && gateway?.status === "offline"
+      ? null
+      : gateway?.capture_warning || null;
+  const hasAnyWarning = Boolean(
+    ingestMessage || compactionMessage || captureMessage,
+  );
 
   return (
     <Card className="p-4" aria-labelledby="gateway-health-title">
@@ -126,17 +151,61 @@ export function GatewayHealth({
         </div>
       </dl>
 
-      <div className="flex items-start gap-2 border-t border-border pt-3 text-[11px]">
-        {gateway?.capture_warning ? (
+      <div className="space-y-1.5 border-t border-border pt-3 text-[11px]">
+        {hasAnyWarning ? (
           <>
-            <AlertTriangle
-              className="mt-0.5 size-3.5 shrink-0 text-warning"
-              aria-hidden="true"
-            />
-            <span className="text-warning">{gateway.capture_warning}</span>
+            {ingestMessage && (
+              <div
+                className="flex items-start gap-2"
+                data-testid="ingest-rejection-warning"
+              >
+                <AlertTriangle
+                  className="mt-0.5 size-3.5 shrink-0 text-warning"
+                  aria-hidden="true"
+                />
+                <span className="text-warning">
+                  {ingestMessage}{" "}
+                  <Link
+                    href="/settings#section-diagnostics"
+                    className="underline underline-offset-2 hover:opacity-80"
+                  >
+                    {tDiag("viewDiagnostics")}
+                  </Link>
+                </span>
+              </div>
+            )}
+            {compactionMessage && (
+              <div
+                className="flex items-start gap-2"
+                data-testid="compaction-health-warning"
+              >
+                <AlertTriangle
+                  className="mt-0.5 size-3.5 shrink-0 text-warning"
+                  aria-hidden="true"
+                />
+                <span className="text-warning">
+                  {compactionMessage}{" "}
+                  <Link
+                    href="/settings#section-diagnostics"
+                    className="underline underline-offset-2 hover:opacity-80"
+                  >
+                    {tDiag("viewDiagnostics")}
+                  </Link>
+                </span>
+              </div>
+            )}
+            {captureMessage && (
+              <div className="flex items-start gap-2">
+                <AlertTriangle
+                  className="mt-0.5 size-3.5 shrink-0 text-warning"
+                  aria-hidden="true"
+                />
+                <span className="text-warning">{captureMessage}</span>
+              </div>
+            )}
           </>
         ) : (
-          <>
+          <div className="flex items-start gap-2">
             <CheckCircle2
               className="mt-0.5 size-3.5 shrink-0 text-success"
               aria-hidden="true"
@@ -144,7 +213,7 @@ export function GatewayHealth({
             <span className="text-foreground-muted">
               {t("noCaptureWarnings")}
             </span>
-          </>
+          </div>
         )}
       </div>
     </Card>

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useRouter } from "@/lib/navigation";
 import {
   ArrowDown,
@@ -69,7 +69,12 @@ function rangeBounds(range: TimeRangeValue, from?: string, to?: string) {
   return { from: start, to: end };
 }
 
-type Tab = "overview" | "clients" | "domains" | "destinations" | "flows";
+const QualityDetail = lazy(async () => ({
+  default: (await import("./network-quality-dashboard")).QualityDetail,
+}));
+
+type Tab =
+  "quality" | "overview" | "clients" | "domains" | "destinations" | "flows";
 
 interface TrafficPayload {
   bucket_ms: number;
@@ -129,9 +134,11 @@ export function ApplicationDetailDashboard({
     { id: "domains", label: t("detail.tabs.domains") },
     { id: "destinations", label: t("detail.tabs.destinations") },
     { id: "flows", label: t("detail.tabs.flows") },
+    { id: "quality", label: tNav("qualityTab") },
   ];
 
   const tabScope = {
+    quality: { label: tNav("qualityTab"), description: tNav("qualityScope") },
     overview: {
       label: t("detail.tabs.overview"),
       description: t("detail.scope.tabs.overview"),
@@ -701,6 +708,19 @@ export function ApplicationDetailDashboard({
           affectedScope={applicationId}
           onRetry={() => setReloadKey((value) => value + 1)}
         />
+      ) : initialTab === "quality" ? (
+        <Suspense
+          fallback={
+            <div className="h-40 animate-pulse rounded bg-surface-subtle" />
+          }
+        >
+          <QualityDetail
+            applicationId={applicationId}
+            range={initialRange}
+            from={initialFrom}
+            to={initialTo}
+          />
+        </Suspense>
       ) : initialTab === "overview" ? (
         <>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">

@@ -9,6 +9,15 @@ if [ "$(git config --bool --get netqmon.requireWorktree)" = true ]; then
     make check-worktree
 fi
 
+branch=$(git symbolic-ref -q --short HEAD || true)
+if [ -n "$branch" ]; then
+    if ! python3 scripts/checks/contracts.py branch "$branch"; then
+        echo >&2
+        echo "Commit blocked: branch name does not follow feat/*, fix/* or chore/*." >&2
+        exit 1
+    fi
+fi
+
 echo "Checking Rust formatting (cargo fmt)..."
 if ! cargo fmt --all --check; then
     echo >&2

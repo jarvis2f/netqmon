@@ -728,7 +728,7 @@ fn bounded_summaries_match_full_scan_across_eviction_reclassify_and_reopen() {
 #[test]
 fn budgets_are_consistent_and_reject_pre_write_across_all_write_entrypoints() {
     assert_eq!(DEFAULT_HOT_SESSION_BUDGET, 64 * 1024 * 1024);
-    assert_eq!(DEFAULT_HOT_CONTRIB_BUDGET, 4 * 1024 * 1024);
+    assert_eq!(DEFAULT_HOT_CONTRIB_BUDGET, 8 * 1024 * 1024);
     assert_eq!(DEFAULT_COLD_CONTRIB_BUDGET, 4 * 1024 * 1024 * 1024);
     assert_eq!(DEFAULT_CONTRIB_TEMP_BUDGET, 256 * 1024 * 1024);
 
@@ -1782,4 +1782,18 @@ fn dictionary_tombstones_allow_reinterning_after_reopen() {
 
     let reopened = TrafficEngine::open(dir.path()).unwrap();
     assert!(reopened.dictionary_id(kind, "reused-policy").is_some());
+}
+
+#[test]
+fn policy_flow_reference_marks_preserve_sparse_ids_and_word_boundaries() {
+    let mut refs = ReferencedFlows::default();
+    refs.mark(&[1, 63, 64, 64, 126, u64::MAX]);
+    refs.insert(127);
+    assert_eq!(refs.0.len(), 3);
+    for id in [1, 63, 64, 126, 127, u64::MAX] {
+        assert!(refs.contains(id));
+    }
+    for id in [0, 2, 62, 65, 125, 128, u64::MAX - 1] {
+        assert!(!refs.contains(id));
+    }
 }

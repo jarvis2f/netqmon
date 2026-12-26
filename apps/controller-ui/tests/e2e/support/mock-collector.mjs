@@ -1,5 +1,6 @@
 import http from "node:http";
 import { createDemoState, handleDemoInternal } from "./mock-demo.mjs";
+import { createQualityState, handleQualityInternal } from "./mock-quality.mjs";
 
 const gatewayId = "openwrt-dev";
 const token = "netqmon-e2e-session-token";
@@ -806,6 +807,22 @@ function handleInternal(request, response, pathname, params, state) {
   const scenario = state.scenario;
   const path = pathname.replace(/^\/internal\/?/, "");
 
+  if (
+    handleQualityInternal({
+      request,
+      response,
+      path,
+      params,
+      state,
+      gatewayId,
+      scenario,
+      now,
+      token,
+    })
+  ) {
+    return true;
+  }
+
   if (state.demo) {
     const handled = handleDemoInternal({
       request,
@@ -899,13 +916,16 @@ function handleInternal(request, response, pathname, params, state) {
         db_backend: "local",
         db_size_bytes: 1048576,
         storage_usage: {
-          sqlite_bytes: 1572864,
+          control_plane_bytes: 1572864,
+          policy_bytes: 2_097_152,
+          quality_bytes: 8_388_608,
+          sqlite_bytes: 12_058_624,
           parquet_bytes: 33554432,
           traffic_archive_bytes: 20971520,
           session_archive_bytes: 10485760,
           contrib_archive_bytes: 2097152,
           journal_bytes: 4194304,
-          total_bytes: 39321600,
+          total_bytes: 49_807_360,
         },
         gateway: null,
         active_flows: 4,
@@ -2128,7 +2148,9 @@ export function createMockCollectorServer(options = {}) {
     ? options.scenario
     : "live";
   const demo = Boolean(options.demo);
+  const pro = Boolean(options.pro);
   const demoState = demo ? createDemoState(gatewayId) : null;
+  const nowSec = Math.floor(Date.now() / 1000);
   const state = {
     scenario: initialScenario,
     demo,
@@ -2140,6 +2162,19 @@ export function createMockCollectorServer(options = {}) {
     retention: demoState ? demoState.retention : null,
     iconCache: demoState ? demoState.iconCache : null,
     reporting: demoState ? demoState.reporting : null,
+    quality: createQualityState({ pro }),
+    license: pro
+      ? {
+          installation_id: "00000000-0000-0000-0000-000000000001",
+          activated: true,
+          edition: "pro",
+          license_status: "active",
+          rule_version: "2026.09.08-pro",
+          lease_valid_until: nowSec + 86400 * 30,
+          last_success_at: nowSec,
+          last_error: null,
+        }
+      : undefined,
   };
   return http.createServer((request, response) => {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
@@ -2156,6 +2191,7 @@ export function createMockCollectorServer(options = {}) {
       state.policies = [];
       state.policyEvents = [];
       state.policyRevision = 0;
+      state.quality = createQualityState();
       state.license = {
         installation_id: "00000000-0000-0000-0000-000000000001",
         activated: false,

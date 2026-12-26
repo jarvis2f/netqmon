@@ -254,11 +254,9 @@ impl JournalWriter {
     fn sync_inner(&mut self, sync_directory: bool) -> io::Result<()> {
         self.check_write_status()?;
         let data_result = if sync_directory {
-            self.file
-                .sync_all()
-                .and_then(|()| self.directory.sync_all())
+            crate::sync_all(&self.file).and_then(|()| crate::sync_all(&self.directory))
         } else {
-            self.file.sync_data()
+            crate::sync_data(&self.file)
         };
         if let Err(err) = data_result {
             // A writeback error can be reported only once by the OS.
@@ -274,6 +272,10 @@ impl JournalWriter {
     #[cfg(any(test, feature = "test-support"))]
     pub fn sealed_len(&self) -> u64 {
         self.sealed_len
+    }
+
+    pub(crate) fn is_io_failed(&self) -> bool {
+        self.io_failed
     }
 
     fn check_write_status(&self) -> io::Result<()> {

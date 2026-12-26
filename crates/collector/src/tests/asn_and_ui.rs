@@ -580,9 +580,11 @@ async fn overview_status_is_small_and_matches_overview() {
         }
         let status = &responses[0]["data"];
         let full = &responses[1]["data"];
-        assert_eq!(status.as_object().unwrap().len(), 5);
+        assert_eq!(status.as_object().unwrap().len(), 6);
+        assert!(status["ingest"].is_object());
         assert!(status["storage"].is_object());
         assert!(status["storage"].get("session_archive").is_some());
+        assert!(status["storage"].get("compaction").is_some());
         assert_eq!(status["controller_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(
             status["gateway_status"],

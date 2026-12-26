@@ -379,31 +379,9 @@ external inventory. Its initial supported cut is fully checkpointed.
 
 ## Verification commands, environment and outstanding evidence
 
-Use `make check-worktree`, `make check-docs`, `cargo test -p netqmon-storage`,
-`cargo check --workspace` and `BASE=main make check-changed`. The local target
-is macOS arm64 with Python 3.11 or newer and a non-symlinked temporary directory.
-Focused tests in `crates/storage/src/behavior/tests.rs` cover invalid windows,
-canonical keys, directed inputs, budgets, partial coverage and a synthetic
-JSONL line. Existing storage tests cover IPv6 session lookup, partial insight
-COW, replay, retention and detail loss.
-
-To reproduce the baseline probe on a disposable synthetic store, set
-`NETQMON_HOT_CONTRIB_MAX_BYTES=33554432` for fixture generation only. Start
-60 minutes at UTC epoch millisecond 864000000. Emit one batch per minute at
-the minute start plus 1 ms, with one gateway, one address pair,
-unidentified device, Internet scope, TCP and client ports 0 through 299.
-For each port reuse the first batch's start time and send separate active
-Upload, Download and Unspecified deltas of 1, 2 and 3 bytes respectively.
-Run `maintain_traffic` at 867600000 with minute/hour/day retention of 1/2/3
-days. Compare `nqm_contrib <copy> 864000000 867600000 1 0` and
-`nqm_contrib <copy> 867000000 867600000 1 0` using totals across devices.
-The latter window had 10,800/5,400 upload/download bytes cold and 1,200/600
-hot, matching the pre-cooling 12,000/6,000. The first clean loss marker had
-`since_ms` equal to the window end, so coverage would be partial with
-`history_unconfirmed` even though the byte totals match. Seed the marker
-before the first event when testing complete coverage.
-
-Isolated 2 vCPU / 1 GiB / 0 swap Linux A/B benchmarks (`TB-41`), Local rollback/downgrade drills (`TB-42`), disposable ClickHouse `24.3.18.7` container live parity (`TB-43`), and independent cross-vendor reviews have been executed against synthetic fixtures. Still needed before any default-on change or external real-world accuracy claim are authorized sanitized real-sample validation (`>= 30` independent positive and `>= 50` negative scenarios), privileged Linux eBPF/TC runs (unchanged `crates/agent`), and an optional ClickHouse-enabled ingest A/B measurement for the post-commit `behavior_known_device_macs` lookup.
+- Commands: `make check-docs`, `cargo test -p netqmon-storage`, `cargo check --workspace` and `BASE=main make check-changed`.
+- Focused tests in `crates/storage/src/behavior/tests.rs` cover invalid windows, canonical keys, directed inputs, budgets, partial coverage and JSONL fixtures; existing storage tests cover IPv6 session lookup, partial insight COW, replay, retention and detail loss.
+- Outstanding before any default-on change or real-world accuracy claim: authorized sanitized real-sample validation, privileged Linux eBPF/TC verification, and ClickHouse ingest A/B measurement for the `behavior_known_device_macs` lookup.
 
 ## Source paths and revision
 

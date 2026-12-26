@@ -179,6 +179,40 @@ doctor_call() {
     sample_bool="$(uci_bool_value "$sample_enabled")"
 
     output="$(
+        if command -v config_get >/dev/null 2>&1; then
+            config_get config_file main config_file ""
+            [ -z "$config_file" ] || export NETQMON_CONFIG="$config_file"
+            local quality_value
+            quality_option() {
+                config_get quality_value main "quality_$1" ""
+                [ -z "$quality_value" ] || export "NETQMON_QUALITY_$2=$quality_value"
+            }
+            quality_option enabled ENABLED
+            quality_option remote_config_enabled REMOTE_CONFIG_ENABLED
+            quality_option passive_enabled PASSIVE_ENABLED
+            quality_option active_enabled ACTIVE_ENABLED
+            quality_option deep_enabled DEEP_ENABLED
+            quality_option retransmission_enabled RETRANSMISSION_ENABLED
+            quality_option congestion_enabled CONGESTION_ENABLED
+            quality_option allow_external_targets ALLOW_EXTERNAL_TARGETS
+            quality_option dns_tcp_fallback DNS_TCP_FALLBACK
+            quality_option upload_bps UPLOAD_BPS
+            quality_option download_bps DOWNLOAD_BPS
+            quality_option max_concurrent_probes MAX_CONCURRENT_PROBES
+            quality_option max_targets MAX_TARGETS
+            quality_option max_probe_streams MAX_PROBE_STREAMS
+            quality_option queue_max_bytes QUEUE_MAX_BYTES
+            quality_option timeout_ms TIMEOUT_MS
+            quality_option handshake_timeout_seconds HANDSHAKE_TIMEOUT_SECONDS
+            quality_option interface_interval_seconds INTERFACE_INTERVAL_SECONDS
+            quality_option source_address SOURCE_ADDRESS
+            quality_option targets TARGETS
+            quality_option allowed_wans ALLOWED_WANS
+            quality_option allowed_methods ALLOWED_METHODS
+            quality_option allowlist ALLOWLIST
+            quality_option denylist DENYLIST
+            quality_option locked_fields LOCKED_FIELDS
+        fi
         NETQMON_INTERFACE="$primary_interface" \
         NETQMON_INTERFACES="$interfaces" \
         NETQMON_MAX_FLOWS="$max_flows" \

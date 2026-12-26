@@ -965,11 +965,9 @@ pub(super) fn respond(result: Result<Response, ApiError>) -> Response {
             "unsupported_query_precision",
             &message,
         ),
-        Err(ApiError::Query(QueryError::ScanBudget(resource))) => api_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "query_budget_exceeded",
-            resource,
-        ),
+        Err(ApiError::Query(QueryError::ScanBudget(resource))) => {
+            scan_budget_exceeded_response(resource)
+        }
         Err(ApiError::Query(QueryError::Busy)) => with_retry_after(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "query_busy",
@@ -989,6 +987,52 @@ pub(super) fn respond(result: Result<Response, ApiError>) -> Response {
             storage_error(error)
         }
     }
+}
+
+pub(crate) fn scan_budget_exceeded_response(resource: &str) -> Response {
+    let limits = netqmon_storage::query::QueryLimits::from_env();
+    let (resource_key, limit, env_var): (&str, Option<u64>, Option<&str>) = match resource {
+        "Parquet parts" => (
+            "parquet_parts",
+            u64::try_from(limits.scan_parts).ok(),
+            Some("NETQMON_QUERY_SCAN_PARTS"),
+        ),
+        "Parquet bytes" => (
+            "parquet_bytes",
+            Some(limits.scan_bytes),
+            Some("NETQMON_QUERY_SCAN_BYTES"),
+        ),
+        "Parquet rows" => (
+            "parquet_rows",
+            Some(limits.scan_rows),
+            Some("NETQMON_QUERY_SCAN_ROWS"),
+        ),
+        "hot projection rows" => (
+            "hot_projection_rows",
+            u64::try_from(limits.hot_scan_rows).ok(),
+            Some("NETQMON_QUERY_HOT_SCAN_ROWS"),
+        ),
+        "session rows" => ("session_rows", None, Some("NETQMON_QUERY_SCAN_ROWS")),
+        "session bytes" => ("session_bytes", None, Some("NETQMON_QUERY_SCAN_BYTES")),
+        "API rollup groups" => ("rollup_groups", None, None),
+        _ => ("other", None, None),
+    };
+    let mut details = serde_json::Map::new();
+    details.insert("resource".to_owned(), serde_json::json!(resource_key));
+    if let Some(limit) = limit {
+        details.insert("limit".to_owned(), serde_json::json!(limit));
+    }
+    if let Some(env_var) = env_var {
+        details.insert("env_var".to_owned(), serde_json::json!(env_var));
+    }
+    super::api_error_response(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        &serde_json::json!({
+            "code": "query_budget_exceeded",
+            "message": resource,
+            "details": details,
+        }),
+    )
 }
 
 pub(crate) fn with_retry_after(mut response: Response) -> Response {

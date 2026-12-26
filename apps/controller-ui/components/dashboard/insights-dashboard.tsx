@@ -458,7 +458,10 @@ export function InsightsDashboard({ username }: { username: string }) {
         if (filter === "traffic") return item.category === "traffic";
         if (filter === "security")
           return item.category === "protocol" || item.category === "dns";
-        if (filter === "quality") return item.category === "classification";
+        if (filter === "quality")
+          return ["classification", "network_quality", "connectivity"].includes(
+            item.category,
+          );
         if (filter === "system") return item.category === "capture";
         return true;
       }),
@@ -839,6 +842,17 @@ export function InsightsDashboard({ username }: { username: string }) {
                 );
               })}
             </section>
+            {["classification", "network_quality", "connectivity"].includes(
+              selected.category,
+            ) && (
+              <Link
+                href="/network-quality"
+                className="inline-flex items-center gap-2 text-xs font-medium text-accent hover:underline"
+              >
+                <Link2 className="size-3" />
+                {tNav("quality")}
+              </Link>
+            )}
             {selectedMatchedBehaviors &&
               selectedMatchedBehaviors.length > 0 && (
                 <section

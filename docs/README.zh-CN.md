@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="../README.md">English</a> · <strong>简体中文</strong>
+  <a href="../README.md">English</a> · <strong>简体中文</strong> · <a href="README.ru.md">Русский</a> · <a href="README.fr.md">Français</a> · <a href="README.de.md">Deutsch</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a>
 </p>
 
 <p align="center">
@@ -43,6 +43,7 @@ NetQmon 是一个面向 OpenWrt 的自托管网络可观测与流量策略管理
 | **流量策略** | 基于应用、分类与客户端的策略引擎：支持精准阻断、双向限速整形（TC/eBPF）、优先级与时间调度。 |
 | **Flow** | 查询 IPv4/IPv6 Flow，查看源/目的地址、协议、端口、流量与分类上下文。 |
 | **目的地** | 从域名、国家/地区、ASN/ISP 和地理视图理解流量去向。 |
+| **网络质量** | 本地被动 DNS/TCP/接口健康观测、需逐目标确认的主动探测，以及 Pro 授权的深度拥塞分析。 |
 | **实时与历史** | 在同一个界面观察当前网络活动，并查询不同时间范围的历史数据。 |
 | **仿真与生命周期** | 支持下发前预览判决仿真评估，端到端追踪期望、发送、确认与生效（Desired → Applied）4 阶段状态。 |
 | **OpenWrt 原生体验** | TC eBPF 数据面、`procd` 服务、UCI 配置、诊断与紧急避险命令，以及可选的 LuCI 界面。 |
@@ -98,6 +99,15 @@ NetQmon 内置声明式流量策略引擎，将上层的应用识别能力与底
   - **能力协商与降级保护**：Agent 自动探测网关内核能力（eBPF Map、tc qdisc、mark 标记等），不满足条件时优雅报告降级，避免网络异常。
   - **本地紧急避险指令**：如遇极端误配导致网络异常，可在 OpenWrt 终端执行 `netqmon-agent policies unlock` 立即一键清空所有生效的策略规则与 qdisc 队列，迅速恢复网络畅通，后续可使用 `netqmon-agent policies resume` 恢复。
 
+## 网络质量
+
+网络质量（Beta）是独立的本地观测通道，不改变现有流量统计与策略执行；质量功能失败不会阻塞转发或策略。
+
+- **基础被动观测** 在受支持的 Linux Agent 上默认开启（网络质量启用时）。它汇总 TCP 握手行为（SYN 重试、重置、未完成握手）、DNS 延迟/rcode、接口健康和观测覆盖率，不发送探测流量。
+- **主动探测**（ICMP、TCP 连接、DNS、HTTPS）默认关闭，必须按网关逐个启用并显式确认每个目标。控制台预设（包括上游网关与系统 DNS 的动态 `.invalid` 占位符）只添加草稿，确认并保存且网关回执生效前不会发起探测；解析出的地址仍受本地 allowlist/denylist 等策略约束。探测有限速、不携带用户数据，也不保存载荷。详见 [网络质量使用指南](network-quality.zh-CN.md)。
+- **Pro 深度分析**（客户端/应用明细、重传估计与拥塞事件）需要有效的 Pro 授权；Pro 不可用或未启用时回退到基础能力，绝不禁用流量或策略。深度分析在本地 Collector 上完成，Agent 从不访问分类器。
+- **本地数据与存储** 使用 Controller 上独立的 `quality.sqlite3`（`local` 与 `clickhouse` 后端均相同），具有有界保留期和压力策略；写入通过单一写入者串行化，API 读取使用独立只读连接。在线一致性备份使用 `netqmon-collector quality-backup SOURCE DESTINATION`（不提供 HTTP 备份端点）。质量观测与派生数据不会上传到任何云端端点。配置、API、故障排查、备份/恢复与回退见 [网络质量使用指南](network-quality.zh-CN.md)；架构说明见 [design notes](design/network-quality-v1.2.2.md)；英文协议与运维细节见 [Network quality operations](network-quality.md)。
+
 ## 快速开始
 
 ### Controller
@@ -150,7 +160,7 @@ Community 和 Pro 使用同一套 NetQmon 监控能力、策略框架与管理�
 | **Community** | 面向常见应用和服务的社区规则数据集。 |
 | **Pro** | 通过 NetQmon Cloud 提供规模更大、持续维护的规则数据集，以覆盖更多应用和组织。 |
 
-Pro 扩展的是识别覆盖率，并不是另一套采集引擎，也不会把基础监控或策略功能拆成单独的付费功能。
+Pro 扩展的是识别覆盖率，并解锁深度网络质量分析；它不会替换基础监控或策略能力。Pro 质量功能与回退行为见 [网络质量使用指南](network-quality.zh-CN.md)。
 
 更多信息见 [netqmon.com](https://netqmon.com)。
 
@@ -158,9 +168,11 @@ Pro 扩展的是识别覆盖率，并不是另一套采集引擎，也不会把�
 
 NetQmon 的目标是网络可观测与受控治理，而不是内容审查。协议识别在必要时可能读取连接开始阶段少量且受限的数据样本，但不会解密 TLS。
 
+网络质量为纯本地功能：被动观测只使用头部/流元数据与时间信息，不保留报文载荷；主动探测需逐目标显式开启、有限速且不携带用户数据；质量数据、覆盖情况和派生结果不会上传到云端端点。深度分析在本地 Collector 上完成，Agent 不会调用分类器。
+
 标准部署方式下，Controller 与流量数据库运行在你自己管理的设备或服务器上。
 
-具体实现与采样限制见 [Agent 采样选项](agent-cli-reference.zh-CN.md)。
+具体实现与采样限制见 [Agent 采样选项](agent-cli-reference.zh-CN.md) 与 [网络质量使用指南](network-quality.zh-CN.md)。
 
 ## 项目结构
 
