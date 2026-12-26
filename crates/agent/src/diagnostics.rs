@@ -819,6 +819,60 @@ pub fn persist_uci(enabled: bool) -> Result<(), String> {
     }
 }
 
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn create_unique_temp_file(
+    parent: &Path,
+    mode: u32,
+) -> Result<(std::fs::File, TempFileGuard), std::io::Error> {
+    let pid = std::process::id();
+    for attempt in 0..32u32 {
+        let mut rand = [0u8; 8];
+        let _ = getrandom::fill(&mut rand);
+        let suffix = u64::from_le_bytes(rand);
+        let candidate = parent.join(format!(".netqmon-agent-{pid}-{attempt}-{suffix:016x}.tmp"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        match options.open(&candidate) {
+            Ok(file) => return Ok((file, TempFileGuard::new(candidate))),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary file",
+    ))
+}
+
 pub fn persist_toml(path: &Path, enabled: bool) -> Result<(), String> {
     let existing_meta = std::fs::metadata(path).ok();
     let existing = match std::fs::read_to_string(path) {
@@ -843,35 +897,45 @@ pub fn persist_toml(path: &Path, enabled: bool) -> Result<(), String> {
         }
         _ => Path::new("."),
     };
-    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
+    #[cfg(unix)]
+    let target_mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        existing_meta
+            .as_ref()
+            .map_or(0o640, |meta| meta.permissions().mode() & 0o777)
+    };
+    #[cfg(not(unix))]
+    let target_mode = 0o640;
+
+    let (mut file, mut guard) = create_unique_temp_file(parent, target_mode).map_err(|error| {
         format!(
             "failed to create temp file in {}: {error}",
             parent.display()
         )
     })?;
-    tmp.write_all(updated.as_bytes())
-        .and_then(|()| tmp.as_file().sync_all())
+    file.write_all(updated.as_bytes())
+        .and_then(|()| file.sync_all())
         .map_err(|error| {
             format!(
                 "failed to write temp config for {}: {error}",
                 path.display()
             )
         })?;
+    drop(file);
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let _ = std::fs::set_permissions(&guard.path, std::fs::Permissions::from_mode(target_mode));
         if let Some(meta) = existing_meta.as_ref() {
-            let _ = std::fs::set_permissions(tmp.path(), meta.permissions());
-            let _ = std::os::unix::fs::chown(tmp.path(), Some(meta.uid()), Some(meta.gid()));
-        } else {
-            let _ = std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o640));
+            let _ = std::os::unix::fs::chown(&guard.path, Some(meta.uid()), Some(meta.gid()));
         }
     }
 
-    tmp.persist(path)
-        .map(|_| ())
-        .map_err(|error| format!("failed to commit {}: {}", path.display(), error.error))
+    std::fs::rename(&guard.path, path)
+        .map_err(|error| format!("failed to commit {}: {error}", path.display()))?;
+    guard.disarm();
+    Ok(())
 }
 
 fn strip_toml_comment(line: &str) -> &str {
