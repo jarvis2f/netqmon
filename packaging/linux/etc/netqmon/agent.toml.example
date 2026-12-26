@@ -1,0 +1,33 @@
+# NetQMon Linux Gateway Agent configuration (/etc/netqmon/agent.toml)
+# Credentials (NETQMON_TOKEN) are stored separately in /etc/netqmon/agent.env (0600).
+
+# Capture interface(s): set to your LAN bridge, VLAN subinterface(s), or LAN NIC(s).
+# Run `netqmon-agent doctor` to list available interfaces on this gateway.
+interfaces = ["br0"]
+
+# Collector / Controller HTTP(S) URL
+controller_url = "http://127.0.0.1:8090"
+
+# Local state paths (writable by the netqmon service user)
+policy_state_path = "/var/lib/netqmon/policy-state.json"
+policy_disabled_path = "/var/lib/netqmon/policies-disabled"
+
+# Logging & diagnostics
+log_level = "info"
+diagnostics_enabled = false
+
+# Optional: override DHCP lease file path and format ("auto" | "dnsmasq" | "isc" | "kea" | "systemd-networkd")
+# dhcp_lease_path = "/var/lib/misc/dnsmasq.leases"
+# dhcp_lease_format = "auto"
+
+# Optional: explicit platform overrides (take precedence over auto-detection)
+# [platform]
+# flow_offloading = false
+# flow_offloading_hw = false
+# nat = "auto"
+
+# Optional: explicit topology overrides (always take precedence over auto-detection)
+# [[topology.networks]]
+# subnet = "192.168.10.0/24"
+# role = "lan"
+# interface = "br0"

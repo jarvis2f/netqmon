@@ -2139,7 +2139,9 @@ impl PriorityRuntime {
                 Err(error) => return Err(error.into()),
             }
         }
-        if super::hardware_flow_offload_status() != netqmon_protocol::v1::OffloadStatus::Disabled {
+        if super::hardware_flow_offload_status_with_config(&agent.platform)
+            != netqmon_protocol::v1::OffloadStatus::Disabled
+        {
             bail!("priority_offload_unknown: hardware flow offload is enabled or unspecified");
         }
         let config: RuntimeConfig = if let Some(path) = path {

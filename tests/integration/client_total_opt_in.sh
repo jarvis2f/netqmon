@@ -76,7 +76,14 @@ if [[ "$topology" == foreign-filter || "$topology" == bridge-foreign-filter ]]; 
     tc filter add dev "$filter_dev" egress pref 123 matchall action pass
     tc -j filter show dev "$filter_dev" egress > "$work/filters-before.json"
 fi
-[[ "$topology" != offload-unknown ]] || rm /etc/config/firewall
+agent_path="$PATH"
+if [[ "$topology" == offload-unknown ]]; then
+    rm /etc/config/firewall
+    mkdir -p "$work/bin"
+    printf '#!/bin/sh\nexit 1\n' > "$work/bin/nft"
+    chmod +x "$work/bin/nft"
+    agent_path="$work/bin:$PATH"
+fi
 if [[ "$topology" == offload-enabled ]]; then
     printf "config defaults\n option flow_offloading '0'\n option flow_offloading_hw '1'\n" > /etc/config/firewall
 fi
@@ -110,6 +117,7 @@ candidate="/tmp/netqmon-priority-${namespace}-${index}"
 [[ ! -e "$candidate" && ! -L "$candidate" ]] || { echo 'Refusing to reuse existing evidence directory' >&2; exit 1; }
 runtime_dir=$candidate
 unset NETQMON_QOS_PRIORITY_CONFIG
+PATH="$agent_path" \
 NETQMON_POLICY_CLIENT_TOTAL_ENABLED=1 \
 NETQMON_POLICY_INTERFACE_CAPACITY_BPS="$capacities" \
 NETQMON_POLICY_STATE_PATH="$work/policy-state.json" \

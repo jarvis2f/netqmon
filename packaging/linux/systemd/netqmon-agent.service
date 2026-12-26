@@ -1,0 +1,43 @@
+[Unit]
+Description=NetQMon Linux Gateway Telemetry Agent
+Documentation=https://github.com/jarvis2f/netqmon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=netqmon
+Group=netqmon
+RuntimeDirectory=netqmon
+RuntimeDirectoryMode=0750
+Environment=NETQMON_SOCKET_PATH=/run/netqmon/agent.sock
+Environment=NETQMON_CREDENTIALS_PATH=/var/lib/netqmon/credentials.toml
+EnvironmentFile=-/etc/netqmon/agent.env
+ExecStart=/usr/bin/netqmon-agent run --config /etc/netqmon/agent.toml
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+KillSignal=SIGTERM
+
+# Minimal Linux capabilities for eBPF TC/TCX observation, Netlink routing/neighbors,
+# ringbuf/perf counters, and reading /proc/net/nf_conntrack + DHCP lease files.
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_DAC_READ_SEARCH
+
+# Filesystem & privilege hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/var/lib/netqmon
+
+# Resource bounds to protect gateway packet forwarding
+MemoryMax=128M
+CPUQuota=50%
+
+[Install]
+WantedBy=multi-user.target

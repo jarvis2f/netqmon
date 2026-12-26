@@ -29,7 +29,7 @@ use crate::bpf::FlowSkelBuilder;
 use crate::config::{AgentConfig, AttachOrder, LogLevel, TcxOrder};
 use crate::conntrack::{ConntrackContext, ConntrackStats, SharedConntrack};
 use crate::device::DeviceObservationCache;
-use crate::dhcp::{DEFAULT_LEASE_PATH, parse_packet, read_leases};
+use crate::dhcp::{DhcpLeaseSource, discover_lease_source, parse_packet, read_leases_with_format};
 use crate::dhcp_event::DhcpEvent;
 use crate::discovery;
 use crate::dns_event::{DNS_MAX_PAYLOAD_LENGTH, DnsEvent};
@@ -74,7 +74,6 @@ const SAMPLE_COUNTER_SAMPLE_DROPS: u32 = 2;
 const SAMPLE_COUNTER_DROPPED_SAMPLE_BYTES: u32 = 3;
 const SAMPLE_COUNTER_SUBMITTED_EVENTS: u32 = 4;
 const SAMPLE_EVENT_MAX_PAYLOAD_SIZE: usize = 4096;
-const FIREWALL_CONFIG_PATH: &str = "/etc/config/firewall";
 
 struct PendingSampleEvents {
     events: Mutex<VecDeque<Vec<u8>>>,
@@ -855,8 +854,9 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
     let mut last_neighbor_refresh_duration_us = 0_u64;
     let mut last_dhcp_lease_refresh_duration_us = 0_u64;
     let kernel_version = read_trimmed("/proc/sys/kernel/osrelease");
-    let openwrt_version = openwrt_version();
-    let offload_status = hardware_flow_offload_status();
+    let platform = crate::platform::detect();
+    let openwrt_version = platform.openwrt_version.clone();
+    let offload_status = hardware_flow_offload_status_with_config(&config.platform);
     let mut interface_counter = InterfaceCounterSanity::new(
         &interface,
         config.interface_counter_sanity_enabled,
@@ -1221,7 +1221,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         if now >= next_dhcp_lease_refresh {
             let refresh_started = Instant::now();
             if let Ok(mut devices) = devices.lock() {
-                refresh_dhcp_leases(&mut devices, &network, log_level);
+                refresh_dhcp_leases(&mut devices, &network, &config, platform.kind, log_level);
             }
             last_dhcp_lease_refresh_duration_us = refresh_started.elapsed().as_micros() as u64;
             diagnostics_hub.update_refresh_durations(
@@ -1975,23 +1975,13 @@ fn read_trimmed(path: &str) -> String {
         .unwrap_or_default()
 }
 
-fn openwrt_version() -> String {
-    fs::read_to_string("/etc/openwrt_release")
-        .ok()
-        .and_then(|release| {
-            release.lines().find_map(|line| {
-                line.strip_prefix("DISTRIB_RELEASE=")
-                    .map(|value| value.trim_matches('\'').to_owned())
-            })
-        })
-        .unwrap_or_default()
-}
-
-fn hardware_flow_offload_status() -> OffloadStatus {
-    match fs::read_to_string(FIREWALL_CONFIG_PATH) {
-        Ok(firewall) if firewall_hw_flow_offload_enabled(&firewall) => OffloadStatus::Enabled,
-        Ok(_) => OffloadStatus::Disabled,
-        Err(_) => OffloadStatus::Unspecified,
+fn hardware_flow_offload_status_with_config(
+    config: &crate::config::PlatformConfig,
+) -> OffloadStatus {
+    match crate::platform::detect_offload_only(config).hardware {
+        Some(true) => OffloadStatus::Enabled,
+        Some(false) => OffloadStatus::Disabled,
+        None => OffloadStatus::Unspecified,
     }
 }
 
@@ -2040,9 +2030,15 @@ fn refresh_neighbors(
 fn refresh_dhcp_leases(
     cache: &mut DeviceObservationCache,
     network: &TopologyContext,
+    config: &AgentConfig,
+    platform_kind: crate::platform::PlatformKind,
     log_level: LogLevel,
 ) {
-    match read_leases(Path::new(DEFAULT_LEASE_PATH)) {
+    let DhcpLeaseSource::File { path, format, .. } = discover_lease_source(config, platform_kind)
+    else {
+        return;
+    };
+    match read_leases_with_format(&path, format) {
         Ok(leases) => {
             let leases = leases
                 .into_iter()
@@ -2054,7 +2050,7 @@ fn refresh_dhcp_leases(
             if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => log_warn(
             log_level,
-            format_args!("DHCP lease discovery failed: {error}"),
+            format_args!("DHCP lease discovery failed ({}): {error}", path.display()),
         ),
     }
 }
@@ -2758,6 +2754,7 @@ fn read_counter_file(path: &Path) -> std::io::Result<u64> {
     })
 }
 
+#[cfg(test)]
 fn firewall_hw_flow_offload_enabled(firewall: &str) -> bool {
     firewall
         .lines()
@@ -2772,6 +2769,7 @@ fn firewall_hw_flow_offload_enabled(firewall: &str) -> bool {
         })
 }
 
+#[cfg(test)]
 fn truthy_uci_value(value: &str) -> bool {
     matches!(
         value
@@ -2783,8 +2781,19 @@ fn truthy_uci_value(value: &str) -> bool {
 }
 
 fn resolve_interface(interface: &str) -> Result<i32, AgentError> {
-    let ifindex = if_nametoindex(interface)
-        .map_err(|error| AgentError::MissingInterface(format!("{interface:?} ({error})")))?;
+    let ifindex = if_nametoindex(interface).map_err(|error| {
+        let candidates = network::candidate_capture_interfaces();
+        if candidates.is_empty() {
+            AgentError::MissingInterface(format!(
+                "{interface:?} ({error}); configure capture interfaces with --interface <name> or interfaces = [\"...\"] in /etc/netqmon/agent.toml"
+            ))
+        } else {
+            AgentError::MissingInterface(format!(
+                "{interface:?} ({error}); available interfaces: {}; configure with --interface <name> or interfaces = [\"...\"] in /etc/netqmon/agent.toml",
+                candidates.join(", ")
+            ))
+        }
+    })?;
     i32::try_from(ifindex).map_err(|error| {
         AgentError::MissingInterface(format!("{interface:?} has an invalid index ({error})"))
     })

@@ -10,6 +10,7 @@ use http::Uri;
 use serde::Deserialize;
 
 pub const DEFAULT_INTERFACE: &str = "br-lan";
+pub const DEFAULT_CONFIG_PATH: &str = "/etc/netqmon/agent.toml";
 pub const DEFAULT_CONTROLLER_URL: &str = "http://127.0.0.1:8090";
 pub const DEFAULT_POLICY_STATE_PATH: &str = "/etc/netqmon/policy-state.json";
 pub const DEFAULT_POLICY_DISABLED_PATH: &str = "/etc/netqmon/policies-disabled";
@@ -112,8 +113,12 @@ pub struct AgentConfig {
     pub network_quality: crate::quality::config::NetworkQualityLocalConfig,
     pub interface: String,
     pub interfaces: Vec<String>,
+    pub dhcp_lease_path: Option<PathBuf>,
+    pub dhcp_lease_format: DhcpLeaseFormat,
+    pub platform: PlatformConfig,
     pub controller_url: String,
     pub token: String,
+    pub credential_path: PathBuf,
     pub policy_ws_url: Option<String>,
     pub policy_state_path: PathBuf,
     pub policy_disabled_path: PathBuf,
@@ -145,6 +150,77 @@ pub struct AgentConfig {
     pub attach_backend: AttachBackend,
     pub attach_order: AttachOrder,
     pub topology_networks: Vec<ConfiguredNetwork>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum DhcpLeaseFormat {
+    #[default]
+    Auto,
+    Dnsmasq,
+    Isc,
+    Kea,
+    SystemdNetworkd,
+}
+
+impl std::fmt::Display for DhcpLeaseFormat {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Auto => "auto",
+            Self::Dnsmasq => "dnsmasq",
+            Self::Isc => "isc",
+            Self::Kea => "kea",
+            Self::SystemdNetworkd => "systemd-networkd",
+        })
+    }
+}
+
+impl std::str::FromStr for DhcpLeaseFormat {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "dnsmasq" => Ok(Self::Dnsmasq),
+            "isc" | "dhcpd" => Ok(Self::Isc),
+            "kea" => Ok(Self::Kea),
+            "systemd-networkd" | "systemd" => Ok(Self::SystemdNetworkd),
+            _ => bail!(
+                "dhcp_lease_format must be one of auto, dnsmasq, isc, kea, or systemd-networkd"
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum NatOverride {
+    #[default]
+    Auto,
+    Masquerade,
+    Disabled,
+}
+
+impl std::str::FromStr for NatOverride {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "masquerade" | "nat" | "enabled" => Ok(Self::Masquerade),
+            "disabled" | "none" | "off" => Ok(Self::Disabled),
+            _ => bail!("platform.nat must be one of auto, masquerade, or disabled"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PlatformConfig {
+    pub flow_offloading: Option<bool>,
+    pub flow_offloading_hw: Option<bool>,
+    #[serde(default)]
+    pub nat: NatOverride,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -232,8 +308,12 @@ impl Default for AgentConfig {
             network_quality: Default::default(),
             interface: DEFAULT_INTERFACE.into(),
             interfaces: vec![DEFAULT_INTERFACE.into()],
+            dhcp_lease_path: None,
+            dhcp_lease_format: DhcpLeaseFormat::Auto,
+            platform: PlatformConfig::default(),
             controller_url: DEFAULT_CONTROLLER_URL.into(),
             token: String::new(),
+            credential_path: PathBuf::from(crate::transport::DEFAULT_CREDENTIAL_PATH),
             policy_ws_url: None,
             policy_state_path: PathBuf::from(DEFAULT_POLICY_STATE_PATH),
             policy_disabled_path: PathBuf::from(DEFAULT_POLICY_DISABLED_PATH),
@@ -277,10 +357,14 @@ struct PartialConfig {
     sample: Option<PartialSampleConfig>,
     bpf: Option<PartialBpfConfig>,
     topology: Option<PartialTopologyConfig>,
+    platform: Option<PartialPlatformConfig>,
     interface: Option<String>,
     interfaces: Option<Vec<String>>,
+    dhcp_lease_path: Option<PathBuf>,
+    dhcp_lease_format: Option<DhcpLeaseFormat>,
     controller_url: Option<String>,
     token: Option<String>,
+    credential_path: Option<PathBuf>,
     policy_ws_url: Option<String>,
     policy_state_path: Option<PathBuf>,
     policy_disabled_path: Option<PathBuf>,
@@ -318,6 +402,14 @@ struct PartialBpfConfig {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PartialPlatformConfig {
+    flow_offloading: Option<bool>,
+    flow_offloading_hw: Option<bool>,
+    nat: Option<NatOverride>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PartialTopologyConfig {
     #[serde(default)]
     networks: Vec<ConfiguredNetwork>,
@@ -351,20 +443,36 @@ impl AgentConfig {
         let env_interfaces = env_string(&get_env, "NETQMON_INTERFACES")?
             .map(|value| split_interfaces(&value))
             .transpose()?;
+        let env_platform = PartialPlatformConfig {
+            flow_offloading: env_bool(&get_env, "NETQMON_FLOW_OFFLOADING")?,
+            flow_offloading_hw: env_bool(&get_env, "NETQMON_FLOW_OFFLOADING_HW")?,
+            nat: env_string(&get_env, "NETQMON_NAT_STATUS")?
+                .map(|value| value.parse())
+                .transpose()?,
+        };
+        let has_env_platform = env_platform.flow_offloading.is_some()
+            || env_platform.flow_offloading_hw.is_some()
+            || env_platform.nat.is_some();
         config.network_quality.apply_env(&get_env)?;
         config.apply(PartialConfig {
             network_quality: None,
             sample: None,
             bpf: None,
             topology: None,
+            platform: has_env_platform.then_some(env_platform),
             interface: if env_interfaces.is_none() {
                 env_string(&get_env, "NETQMON_INTERFACE")?
             } else {
                 None
             },
             interfaces: env_interfaces,
+            dhcp_lease_path: env_string(&get_env, "NETQMON_DHCP_LEASE_PATH")?.map(PathBuf::from),
+            dhcp_lease_format: env_string(&get_env, "NETQMON_DHCP_LEASE_FORMAT")?
+                .map(|value| value.parse())
+                .transpose()?,
             controller_url: env_string(&get_env, "NETQMON_CONTROLLER_URL")?,
             token: env_string(&get_env, "NETQMON_TOKEN")?,
+            credential_path: env_string(&get_env, "NETQMON_CREDENTIALS_PATH")?.map(PathBuf::from),
             policy_ws_url: env_string(&get_env, "NETQMON_POLICY_WS_URL")?,
             policy_state_path: env_string(&get_env, "NETQMON_POLICY_STATE_PATH")?
                 .map(PathBuf::from),
@@ -446,6 +554,23 @@ impl AgentConfig {
         if let Some(topology) = partial.topology {
             self.topology_networks = topology.networks;
         }
+        if let Some(platform) = partial.platform {
+            if let Some(value) = platform.flow_offloading {
+                self.platform.flow_offloading = Some(value);
+            }
+            if let Some(value) = platform.flow_offloading_hw {
+                self.platform.flow_offloading_hw = Some(value);
+            }
+            if let Some(value) = platform.nat {
+                self.platform.nat = value;
+            }
+        }
+        if let Some(value) = partial.dhcp_lease_path {
+            self.dhcp_lease_path = Some(value);
+        }
+        if let Some(value) = partial.dhcp_lease_format {
+            self.dhcp_lease_format = value;
+        }
         if let Some(sample) = partial.sample {
             if let Some(value) = sample.enabled {
                 self.sample_enabled = value;
@@ -471,6 +596,9 @@ impl AgentConfig {
         }
         if let Some(value) = partial.token {
             self.token = value;
+        }
+        if let Some(value) = partial.credential_path {
+            self.credential_path = value;
         }
         if let Some(value) = partial.policy_ws_url {
             self.policy_ws_url = Some(value);
@@ -1249,6 +1377,68 @@ log_level = "debug"
     fn clap_reports_invalid_cli_arguments() {
         let error = Cli::try_parse_from(["netqmon-agent", "--unknown"]).unwrap_err();
         assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn parses_platform_and_dhcp_overrides_from_toml_and_env() {
+        use super::{DhcpLeaseFormat, NatOverride};
+        use std::path::PathBuf;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("agent.toml");
+        fs::write(
+            &path,
+            r#"
+interfaces = ["br0", "eth1"]
+dhcp_lease_path = "/var/lib/misc/dnsmasq.leases"
+dhcp_lease_format = "dnsmasq"
+
+[platform]
+flow_offloading = false
+flow_offloading_hw = false
+nat = "masquerade"
+"#,
+        )
+        .unwrap();
+
+        let config =
+            AgentConfig::load_with_env(&cli(&["--config", path.to_str().unwrap()]), |_| None)
+                .unwrap();
+        assert_eq!(config.interfaces, ["br0", "eth1"]);
+        assert_eq!(
+            config.credential_path,
+            PathBuf::from(crate::transport::DEFAULT_CREDENTIAL_PATH)
+        );
+        assert_eq!(
+            config.dhcp_lease_path,
+            Some(PathBuf::from("/var/lib/misc/dnsmasq.leases"))
+        );
+        assert_eq!(config.dhcp_lease_format, DhcpLeaseFormat::Dnsmasq);
+        assert_eq!(config.platform.flow_offloading, Some(false));
+        assert_eq!(config.platform.flow_offloading_hw, Some(false));
+        assert_eq!(config.platform.nat, NatOverride::Masquerade);
+
+        let variables = HashMap::from([
+            ("NETQMON_DHCP_LEASE_FORMAT", "kea"),
+            ("NETQMON_FLOW_OFFLOADING", "true"),
+            ("NETQMON_NAT_STATUS", "disabled"),
+            (
+                "NETQMON_CREDENTIALS_PATH",
+                "/var/lib/netqmon/credentials.toml",
+            ),
+        ]);
+        let overridden =
+            AgentConfig::load_with_env(&cli(&["--config", path.to_str().unwrap()]), |name| {
+                variables.get(name).map(OsString::from)
+            })
+            .unwrap();
+        assert_eq!(overridden.dhcp_lease_format, DhcpLeaseFormat::Kea);
+        assert_eq!(overridden.platform.flow_offloading, Some(true));
+        assert_eq!(overridden.platform.nat, NatOverride::Disabled);
+        assert_eq!(
+            overridden.credential_path,
+            PathBuf::from("/var/lib/netqmon/credentials.toml")
+        );
     }
 
     fn cli(arguments: &[&str]) -> Cli {
