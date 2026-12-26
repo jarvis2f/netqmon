@@ -87,6 +87,28 @@ wait_for_flow_pattern() {
   return 1
 }
 
+send_udp_burst() {
+  local ns="$1"
+  local dst_ip="$2"
+  local dst_port="$3"
+  local count="$4"
+  local family="${5:-4}"
+  ip netns exec "${ns}" python3 - "${dst_ip}" "${dst_port}" "${count}" "${family}" <<'PY'
+import socket
+import sys
+import time
+
+dst_ip, dst_port, count, family = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+af = socket.AF_INET6 if family == 6 else socket.AF_INET
+sock = socket.socket(af, socket.SOCK_DGRAM)
+payload = b"netqmon-topo-test-payload-0123456789abcdef"
+for _ in range(count):
+    sock.sendto(payload, (dst_ip, dst_port))
+    time.sleep(0.02)
+sock.close()
+PY
+}
+
 reset_links() {
   cleanup_agent
   for ns in nqm-c1 nqm-c2 nqm-up nqm-up2; do
@@ -177,7 +199,7 @@ NFT
   nft list ruleset >"${tmp_dir}/nft_before.txt"
 fi
 tc qdisc add dev lan0 clsact
-tc filter add dev lan0 ingress pref 100 protocol ip u32 match u32 0 0 action ok
+tc filter add dev lan0 ingress pref 100 protocol ip u32 match u32 0 0 action continue
 tc qdisc show dev lan0 >"${tmp_dir}/tc_qdisc_before.txt"
 tc filter show dev lan0 ingress >"${tmp_dir}/tc_filter_before.txt"
 
@@ -192,8 +214,9 @@ NETQMON_TOKEN=test-token \
 agent_pid=$!
 wait_for_attach "${tmp_dir}/t1_agent.log"
 
-ip netns exec nqm-c1 ping -c 4 -W 1 203.0.113.10 >/dev/null
-wait_for_flow_pattern "${tmp_dir}/t1_agent.log" "flow delta .*client=192\.0\.2\.10:.*remote=203\.0\.113\.10:.*direction=(upload|download) packets=[1-9][0-9]* bytes=[1-9][0-9]*"
+ip netns exec nqm-c1 ping -c 1 -W 1 203.0.113.10 >/dev/null
+send_udp_burst nqm-c1 203.0.113.10 48001 5 4
+wait_for_flow_pattern "${tmp_dir}/t1_agent.log" "flow delta ip=4 protocol=17 client=192\.0\.2\.10:[0-9]+ remote=203\.0\.113\.10:48001 direction=upload packets=[1-9][0-9]* bytes=[1-9][0-9]*"
 if grep -Eq "client=198\.51\.100\.2" "${tmp_dir}/t1_agent.log"; then
   echo "WAN IP 198.51.100.2 was wrongly attributed as client" >&2
   exit 1
@@ -243,8 +266,9 @@ NETQMON_TOKEN=test-token \
 agent_pid=$!
 wait_for_attach "${tmp_dir}/t2_agent.log"
 
-ip netns exec nqm-c1 ping -6 -c 4 -W 1 2001:db8:99::10 >/dev/null
-wait_for_flow_pattern "${tmp_dir}/t2_agent.log" "flow delta .*client=fd10:1::10:.*remote=2001:db8:99::10:.*direction=(upload|download) packets=[1-9][0-9]* bytes=[1-9][0-9]*"
+ip netns exec nqm-c1 ping -6 -c 1 -W 1 2001:db8:99::10 >/dev/null
+send_udp_burst nqm-c1 2001:db8:99::10 48002 5 6
+wait_for_flow_pattern "${tmp_dir}/t2_agent.log" "flow delta ip=6 protocol=17 client=fd10:1::10:[0-9]+ remote=2001:db8:99::10:48002 direction=upload packets=[1-9][0-9]* bytes=[1-9][0-9]*"
 if grep -Eq "flow delta .*client=(fe80:|ff02:)" "${tmp_dir}/t2_agent.log"; then
   echo "IPv6 link-local or multicast address was wrongly attributed as client" >&2
   exit 1
@@ -298,11 +322,13 @@ NETQMON_TOKEN=test-token \
 agent_pid=$!
 wait_for_attach "${tmp_dir}/t3_agent.log"
 
-ip netns exec nqm-c1 ping -c 2 -W 1 192.0.2.12 >/dev/null
-ip netns exec nqm-c1 ping -c 2 -W 1 203.0.113.20 >/dev/null
-ip netns exec nqm-c2 ping -c 2 -W 1 203.0.113.20 >/dev/null
-wait_for_flow_pattern "${tmp_dir}/t3_agent.log" "flow delta .*client=192\.0\.2\.11:.*remote=203\.0\.113\.20:.*direction=(upload|download) packets=[1-9][0-9]* bytes=[1-9][0-9]*"
-wait_for_flow_pattern "${tmp_dir}/t3_agent.log" "flow delta .*client=192\.0\.2\.12:.*remote=203\.0\.113\.20:.*direction=(upload|download) packets=[1-9][0-9]* bytes=[1-9][0-9]*"
+ip netns exec nqm-c1 ping -c 1 -W 1 192.0.2.12 >/dev/null
+ip netns exec nqm-c1 ping -c 1 -W 1 203.0.113.20 >/dev/null
+ip netns exec nqm-c2 ping -c 1 -W 1 203.0.113.20 >/dev/null
+send_udp_burst nqm-c1 203.0.113.20 48003 5 4
+send_udp_burst nqm-c2 203.0.113.20 48004 5 4
+wait_for_flow_pattern "${tmp_dir}/t3_agent.log" "flow delta ip=4 protocol=17 client=192\.0\.2\.11:[0-9]+ remote=203\.0\.113\.20:48003 direction=upload packets=[1-9][0-9]* bytes=[1-9][0-9]*"
+wait_for_flow_pattern "${tmp_dir}/t3_agent.log" "flow delta ip=4 protocol=17 client=192\.0\.2\.12:[0-9]+ remote=203\.0\.113\.20:48004 direction=upload packets=[1-9][0-9]* bytes=[1-9][0-9]*"
 cleanup_agent
 record_result "T3-LINUX-BRIDGE" "PASS" "multi-client bridge attribution with direction/bytes verified on br0"
 reset_links
@@ -355,8 +381,9 @@ NETQMON_TOKEN=test-token \
 agent_pid=$!
 wait_for_attach "${tmp_dir}/t4_agent.log"
 
-ip netns exec nqm-c1 ping -c 3 -W 1 198.51.100.20 >/dev/null
-wait_for_flow_pattern "${tmp_dir}/t4_agent.log" "flow delta .*client=192\.0\.2\.10:.*remote=198\.51\.100\.20:.*direction=(internal|upload|download) packets=[1-9][0-9]* bytes=[1-9][0-9]*"
+ip netns exec nqm-c1 ping -c 1 -W 1 198.51.100.20 >/dev/null
+send_udp_burst nqm-c1 198.51.100.20 48005 5 4
+wait_for_flow_pattern "${tmp_dir}/t4_agent.log" "flow delta ip=4 protocol=17 client=192\.0\.2\.10:[0-9]+ remote=198\.51\.100\.20:48005 direction=(internal|upload|download) packets=[1-9][0-9]* bytes=[1-9][0-9]*"
 cleanup_agent
 record_result "T4-VLAN-8021Q" "PASS" "802.1Q VLAN subinterfaces attached and forwarded VLAN traffic attributed"
 reset_links
@@ -391,12 +418,13 @@ NETQMON_TOKEN=test-token \
 agent_pid=$!
 wait_for_attach "${tmp_dir}/t5_agent.log"
 
-ip netns exec nqm-c1 ping -c 4 -i 0.2 -W 1 198.51.100.20 >/dev/null
-wait_for_flow_pattern "${tmp_dir}/t5_agent.log" "flow delta .*client=192\.0\.2\.10:.*remote=198\.51\.100\.20:.*direction=internal packets=[1-9][0-9]* bytes=[1-9][0-9]*"
+ip netns exec nqm-c1 ping -c 1 -W 1 198.51.100.20 >/dev/null
+send_udp_burst nqm-c1 198.51.100.20 48006 6 4
+wait_for_flow_pattern "${tmp_dir}/t5_agent.log" "flow delta ip=4 protocol=17 client=192\.0\.2\.10:[0-9]+ remote=198\.51\.100\.20:48006 direction=internal packets=[1-9][0-9]* bytes=[1-9][0-9]*"
 sleep 0.3
 cleanup_agent
 t5_pkts="$(awk '
-  /flow delta / && /client=192\.0\.2\.10:/ && /remote=198\.51\.100\.20:/ {
+  /flow delta ip=4 protocol=17 / && /client=192\.0\.2\.10:/ && /remote=198\.51\.100\.20:48006 / {
     for (i = 1; i <= NF; i++) {
       if ($i ~ /^packets=/) {
         sub(/^packets=/, "", $i)
@@ -406,8 +434,8 @@ t5_pkts="$(awk '
   }
   END { print sum + 0 }
 ' "${tmp_dir}/t5_agent.log")"
-if [[ ${t5_pkts} -lt 4 || ${t5_pkts} -gt 8 ]]; then
-  echo "NQM-001 deduplication check failed in T5: expected 4..8 packets for 4 pings, got ${t5_pkts}" >&2
+if [[ ${t5_pkts} -ne 6 ]]; then
+  echo "NQM-001 deduplication check failed in T5: expected 6 packets for 6 UDP datagrams, got ${t5_pkts}" >&2
   grep "flow delta " "${tmp_dir}/t5_agent.log" >&2 || true
   exit 1
 fi
