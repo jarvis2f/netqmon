@@ -285,6 +285,18 @@ jobs:
       - name: Test multi-interface routing and deduplication
         run: sudo bash tests/integration/multi_interface.sh target/debug/netqmon-agent
 
+      - name: Test generic Linux gateway topology attribution and coexistence
+        run: sudo bash tests/integration/linux_gateway_topology.sh target/debug/netqmon-agent
+
+      - name: Smoke-test Linux gateway .deb packaging
+        run: |
+          tmp_deb=$(mktemp -d)
+          trap 'rm -rf "$tmp_deb"' EXIT
+          bash scripts/release/build-deb.sh --binary target/debug/netqmon-agent --arch amd64 --version 1.2.2 --out-dir "$tmp_deb"
+          dpkg-deb --info "$tmp_deb/netqmon-agent_1.2.2_amd64.deb"
+          dpkg-deb --contents "$tmp_deb/netqmon-agent_1.2.2_amd64.deb"
+          (cd "$tmp_deb" && sha256sum -c SHA256SUMS)
+
       - name: Test flow idle lifecycle
         run: sudo bash tests/integration/flow_lifecycle.sh target/debug/netqmon-agent
 

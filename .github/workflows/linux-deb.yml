@@ -1,0 +1,149 @@
+name: Linux Gateway Debian Packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing version tag to publish .deb packages to (leave empty for dry-run)
+        required: false
+        type: string
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-deb-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
+
+jobs:
+  build-deb:
+    name: Build static .deb (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+          - arch: arm64
+            platform: linux/arm64
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+
+      - name: Resolve package version
+        id: version
+        run: |
+          if [ -n "${RELEASE_TAG}" ]; then
+            ver="${RELEASE_TAG#v}"
+          else
+            ver="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          fi
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        if: matrix.arch == 'arm64'
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build static musl netqmon-agent binary
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.agent
+          platforms: ${{ matrix.platform }}
+          outputs: type=local,dest=dist-bin/${{ matrix.arch }}
+
+      - name: Build and verify .deb package
+        run: |
+          mkdir -p dist-deb
+          base_url=""
+          if [ -n "${RELEASE_TAG}" ]; then
+            base_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"
+          fi
+          bash scripts/release/build-deb.sh \
+            --binary "dist-bin/${{ matrix.arch }}/netqmon-agent" \
+            --arch "${{ matrix.arch }}" \
+            --version "${{ steps.version.outputs.version }}" \
+            --out-dir dist-deb \
+            ${base_url:+--base-url "$base_url"}
+          deb_file="dist-deb/netqmon-agent_${{ steps.version.outputs.version }}_${{ matrix.arch }}.deb"
+          dpkg-deb --info "$deb_file"
+          dpkg-deb --contents "$deb_file"
+          (cd dist-deb && sha256sum -c SHA256SUMS)
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-deb-${{ matrix.arch }}
+          path: dist-deb/netqmon-agent_*.deb
+          if-no-files-found: error
+
+  publish-deb:
+    name: Assemble manifest and publish Linux .deb assets
+    needs: build-deb
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+
+      - name: Download built .deb artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: linux-deb-*
+          path: dist-release
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS and linux-agent-manifest.json
+        run: |
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts/release")
+          import importlib.util
+          spec = importlib.util.spec_from_file_location("build_deb", "scripts/release/build-deb.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+
+          out_dir = Path("dist-release")
+          debs = sorted(out_dir.glob("netqmon-agent_*.deb"))
+          assert debs, "no .deb files found"
+          version = debs[0].stem.split("_")[1]
+          tag = "${{ env.RELEASE_TAG }}"
+          base_url = f"https://github.com/${{ github.repository }}/releases/download/{tag}" if tag else None
+          mod.write_checksums_and_manifest(debs, version, out_dir, base_url)
+          PY
+          (cd dist-release && sha256sum -c SHA256SUMS)
+          ls -lh dist-release/
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-deb-release
+          path: dist-release/*
+          if-no-files-found: error
+
+      - name: Upload .deb assets to GitHub Release
+        if: env.RELEASE_TAG != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${RELEASE_TAG}" \
+            dist-release/netqmon-agent_*.deb \
+            dist-release/SHA256SUMS \
+            dist-release/linux-agent-manifest.json \
+            --clobber

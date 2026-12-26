@@ -814,21 +814,105 @@ pub fn persist_uci(enabled: bool) -> Result<(), String> {
     }
 }
 
-pub fn handle_command(args: DiagnosticsArgs) {
+pub fn persist_toml(path: &Path, enabled: bool) -> Result<(), String> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(format!("failed to read {}: {error}", path.display()));
+        }
+    };
+    let updated = upsert_toml_diagnostics_enabled(&existing, enabled);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
+    }
+    let tmp_path = path.with_extension("toml.tmp");
+    std::fs::write(&tmp_path, updated)
+        .map_err(|error| format!("failed to write {}: {error}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, path)
+        .map_err(|error| format!("failed to commit {}: {error}", path.display()))
+}
+
+fn upsert_toml_diagnostics_enabled(contents: &str, enabled: bool) -> String {
+    let replacement = format!("diagnostics_enabled = {enabled}");
+    let mut lines = Vec::new();
+    let mut in_top_level = true;
+    let mut replaced = false;
+    let mut insert_at = None;
+
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && !trimmed.starts_with("[[") || trimmed.starts_with("[[") {
+            if in_top_level && insert_at.is_none() {
+                insert_at = Some(lines.len());
+            }
+            in_top_level = false;
+        }
+        if in_top_level
+            && let Some((key, _)) = trimmed.split_once('=')
+            && key.trim() == "diagnostics_enabled"
+        {
+            lines.push(replacement.clone());
+            replaced = true;
+            continue;
+        }
+        lines.push(line.to_owned());
+    }
+
+    if !replaced {
+        match insert_at {
+            Some(index) => lines.insert(index, replacement),
+            None => lines.push(replacement),
+        }
+    }
+    let mut output = lines.join("\n");
+    output.push('\n');
+    output
+}
+
+pub fn persist_diagnostics_config(
+    enabled: bool,
+    config_path: Option<&Path>,
+) -> Result<String, String> {
+    if let Some(path) = config_path {
+        persist_toml(path, enabled)?;
+        return Ok(format!("toml:{}", path.display()));
+    }
+    let platform = crate::platform::detect();
+    if platform.kind == crate::platform::PlatformKind::OpenWrt {
+        persist_uci(enabled)?;
+        return Ok("uci".to_owned());
+    }
+    let default_toml = Path::new(crate::config::DEFAULT_CONFIG_PATH);
+    if default_toml.exists() {
+        persist_toml(default_toml, enabled)?;
+        return Ok(format!("toml:{}", default_toml.display()));
+    }
+    Err(format!(
+        "no config file found at {}; pass --config <path> or set diagnostics_enabled = {enabled} in your TOML config",
+        default_toml.display()
+    ))
+}
+
+pub fn handle_command(args: DiagnosticsArgs, config_path: Option<&Path>) {
     let socket = default_socket_path();
 
     match args.action {
         Some(DiagnosticsAction::Enable) => {
             let ipc_result = send_ipc_command(&socket, "ENABLE");
-            let uci_result = persist_uci(true);
+            let persist_result = persist_diagnostics_config(true, config_path);
 
             if args.json {
                 let obj = serde_json::json!({
                     "action": "enable",
                     "runtime_updated": ipc_result.is_ok(),
                     "runtime_message": ipc_result.as_deref().unwrap_or("agent not running"),
-                    "persisted": uci_result.is_ok(),
-                    "persist_error": uci_result.err(),
+                    "persisted": persist_result.is_ok(),
+                    "persist_backend": persist_result.as_deref().ok(),
+                    "persist_error": persist_result.err(),
                 });
                 println!("{obj}");
             } else {
@@ -836,24 +920,24 @@ pub fn handle_command(args: DiagnosticsArgs) {
                     Ok(_) => println!("Diagnostics enabled (runtime updated)."),
                     Err(e) => println!("Note: {e}"),
                 }
-                if let Err(e) = uci_result {
-                    eprintln!("Warning: failed to persist configuration via uci: {e}");
-                } else {
-                    println!("Diagnostics configuration committed.");
+                match persist_result {
+                    Ok(backend) => println!("Diagnostics configuration committed ({backend})."),
+                    Err(e) => eprintln!("Warning: failed to persist configuration: {e}"),
                 }
             }
         }
         Some(DiagnosticsAction::Disable) => {
             let ipc_result = send_ipc_command(&socket, "DISABLE");
-            let uci_result = persist_uci(false);
+            let persist_result = persist_diagnostics_config(false, config_path);
 
             if args.json {
                 let obj = serde_json::json!({
                     "action": "disable",
                     "runtime_updated": ipc_result.is_ok(),
                     "runtime_message": ipc_result.as_deref().unwrap_or("agent not running"),
-                    "persisted": uci_result.is_ok(),
-                    "persist_error": uci_result.err(),
+                    "persisted": persist_result.is_ok(),
+                    "persist_backend": persist_result.as_deref().ok(),
+                    "persist_error": persist_result.err(),
                 });
                 println!("{obj}");
             } else {
@@ -861,10 +945,9 @@ pub fn handle_command(args: DiagnosticsArgs) {
                     Ok(_) => println!("Diagnostics disabled (runtime updated)."),
                     Err(e) => println!("Note: {e}"),
                 }
-                if let Err(e) = uci_result {
-                    eprintln!("Warning: failed to persist configuration via uci: {e}");
-                } else {
-                    println!("Diagnostics configuration committed.");
+                match persist_result {
+                    Ok(backend) => println!("Diagnostics configuration committed ({backend})."),
+                    Err(e) => eprintln!("Warning: failed to persist configuration: {e}"),
                 }
             }
         }
@@ -1140,5 +1223,21 @@ mod tests {
                 json: false,
             }))
         );
+    }
+
+    #[test]
+    fn persists_diagnostics_enabled_in_toml_before_table_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        std::fs::write(&path, "interface = \"br0\"\n\n[bpf]\nbackend = \"auto\"\n").unwrap();
+
+        persist_toml(&path, true).unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("diagnostics_enabled = true\n[bpf]"));
+
+        persist_toml(&path, false).unwrap();
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("diagnostics_enabled = false"));
+        assert!(!updated.contains("diagnostics_enabled = true"));
     }
 }

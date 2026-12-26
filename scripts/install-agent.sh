@@ -1,15 +1,26 @@
 #!/bin/sh
 set -eu
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+NETQMON_DEFAULT_RELEASE_TAG="${NETQMON_DEFAULT_RELEASE_TAG:-}"
+
+# Dispatch Debian / Ubuntu Linux gateways to the systemd + .deb installer
+# while preserving the OpenWrt path untouched.
+if [ ! -f /etc/openwrt_release ] && ! command -v opkg >/dev/null 2>&1 && ! command -v apk >/dev/null 2>&1 && command -v dpkg >/dev/null 2>&1; then
+    if [ -x "${SCRIPT_DIR}/install-linux-agent.sh" ]; then
+        exec "${SCRIPT_DIR}/install-linux-agent.sh" "$@"
+    fi
+    if [ -f "${SCRIPT_DIR}/install-linux-agent.sh" ]; then
+        exec sh "${SCRIPT_DIR}/install-linux-agent.sh" "$@"
+    fi
+fi
+
 echo "=== NetQMon OpenWrt Agent Standalone Installer ==="
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "Error: this installer must be run as root." >&2
     exit 1
 fi
-
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-NETQMON_DEFAULT_RELEASE_TAG="${NETQMON_DEFAULT_RELEASE_TAG:-}"
 
 if command -v opkg >/dev/null 2>&1; then
     PACKAGE_MANAGER=opkg

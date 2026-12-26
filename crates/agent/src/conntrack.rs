@@ -186,6 +186,70 @@ fn parse_proc_address(value: &str, ipv6: bool) -> Option<(IpAddr, u16)> {
 
 pub(crate) type SharedConntrack = Arc<RwLock<Arc<ConntrackContext>>>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ConntrackAvailability {
+    Available { path: String, entries: usize },
+    Unavailable { reason: String },
+}
+
+pub(crate) fn probe_availability() -> ConntrackAvailability {
+    probe_availability_at(&[
+        std::path::Path::new("/proc/net/nf_conntrack"),
+        std::path::Path::new("/proc/net/ip_conntrack"),
+    ])
+}
+
+pub(crate) fn probe_availability_at(paths: &[&std::path::Path]) -> ConntrackAvailability {
+    let mut last_error: Option<(String, std::io::Error)> = None;
+    for path in paths {
+        match File::open(path) {
+            Ok(file) => {
+                let mut reader = BufReader::with_capacity(64 * 1024, file);
+                let mut line = String::with_capacity(256);
+                let mut entries = 0usize;
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => {
+                            return ConntrackAvailability::Available {
+                                path: path.display().to_string(),
+                                entries,
+                            };
+                        }
+                        Ok(_) => {
+                            if !line.trim().is_empty() {
+                                entries += 1;
+                            }
+                        }
+                        Err(error) => {
+                            last_error = Some((path.display().to_string(), error));
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                last_error = Some((path.display().to_string(), error));
+            }
+        }
+    }
+    let reason = match last_error {
+        Some((path, error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            format!(
+                "{path} permission denied; grant CAP_DAC_READ_SEARCH or root to resolve NAT clients"
+            )
+        }
+        Some((path, error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            format!(
+                "{path} not found; load nf_conntrack (modprobe nf_conntrack) or check CONFIG_NF_CONNTRACK_PROCFS if this gateway performs NAT"
+            )
+        }
+        Some((path, error)) => format!("{path}: {error}"),
+        None => "no conntrack procfs paths configured".to_owned(),
+    };
+    ConntrackAvailability::Unavailable { reason }
+}
+
 impl ConntrackContext {
     pub fn discover() -> Self {
         for path in ["/proc/net/nf_conntrack", "/proc/net/ip_conntrack"] {
@@ -392,5 +456,31 @@ mod tests {
             "192.168.2.100".parse::<IpAddr>().unwrap()
         );
         assert!(entry.source_nat);
+    }
+
+    #[test]
+    fn probes_conntrack_availability_for_present_and_missing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nf_conntrack");
+        let unavailable = probe_availability_at(&[missing.as_path()]);
+        assert!(matches!(
+            unavailable,
+            ConntrackAvailability::Unavailable { ref reason } if reason.contains("nf_conntrack")
+        ));
+
+        let present = dir.path().join("present_conntrack");
+        fs::write(
+            &present,
+            "ipv4 2 tcp 6 431999 ESTABLISHED src=192.168.2.100 dst=1.1.1.1 sport=50000 dport=443 src=1.1.1.1 dst=192.168.2.8 sport=443 dport=50000 [ASSURED]\n",
+        )
+        .unwrap();
+        let available = probe_availability_at(&[missing.as_path(), present.as_path()]);
+        assert_eq!(
+            available,
+            ConntrackAvailability::Available {
+                path: present.display().to_string(),
+                entries: 1,
+            }
+        );
     }
 }

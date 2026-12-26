@@ -71,7 +71,7 @@ operational limits.
 - Existing qdisc topology is not reconstructed or destroyed.
 - Quality passive stages retain no payloads, do not alter verdicts/accounting and fall back to the normal dataplane when unsupported; active probes are user-space opt-in only.
 
-Primary checks: `cargo test -p netqmon-agent`; `tests/integration/bpf_context.py`; `tests/integration/test_multi_interface_extended.sh`; `tests/integration/ifb_egress_compat.sh`; `tests/integration/openwrt_luci_packaging.sh`; `tests/release/test_openwrt_*.py`.
+Primary checks: `cargo test -p netqmon-agent`; `tests/integration/bpf_context.py`; `tests/integration/linux_gateway_topology.sh`; `tests/integration/test_multi_interface_extended.sh`; `tests/integration/ifb_egress_compat.sh`; `tests/integration/openwrt_luci_packaging.sh`; `tests/release/test_openwrt_*.py`.
 
 ## Shared WAN and LAN bridges
 

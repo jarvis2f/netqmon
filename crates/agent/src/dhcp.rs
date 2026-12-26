@@ -1,16 +1,21 @@
 use std::error::Error;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr};
-
-#[cfg(target_os = "linux")]
 use std::fs;
-#[cfg(target_os = "linux")]
-use std::path::Path;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
 
+use crate::config::{AgentConfig, DhcpLeaseFormat};
 use crate::identity::{MacAddress, MacAddressParseError};
+use crate::platform::PlatformKind;
 
-#[cfg(target_os = "linux")]
 pub(super) const DEFAULT_LEASE_PATH: &str = "/tmp/dhcp.leases";
+
+const LINUX_DEFAULT_LEASE_CANDIDATES: &[&str] = &[
+    "/var/lib/misc/dnsmasq.leases",
+    "/var/lib/dhcp/dhcpd.leases",
+    "/var/lib/kea/kea-leases4.csv",
+    DEFAULT_LEASE_PATH,
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DhcpLease {
@@ -47,10 +52,286 @@ impl DhcpObservation {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn read_leases(path: &Path) -> Result<Vec<DhcpLease>, DhcpLeaseReadError> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DhcpLeaseSource {
+    File {
+        path: PathBuf,
+        format: DhcpLeaseFormat,
+        configured: bool,
+    },
+    PassiveOnly,
+}
+
+pub(crate) fn discover_lease_source(
+    config: &AgentConfig,
+    platform: PlatformKind,
+) -> DhcpLeaseSource {
+    if let Some(path) = &config.dhcp_lease_path {
+        return DhcpLeaseSource::File {
+            path: path.clone(),
+            format: config.dhcp_lease_format,
+            configured: true,
+        };
+    }
+    let candidates: &[&str] = match platform {
+        PlatformKind::OpenWrt => &[DEFAULT_LEASE_PATH],
+        PlatformKind::GenericLinux => LINUX_DEFAULT_LEASE_CANDIDATES,
+    };
+    for candidate in candidates {
+        let path = Path::new(candidate);
+        if path.exists() {
+            return DhcpLeaseSource::File {
+                path: path.to_path_buf(),
+                format: config.dhcp_lease_format,
+                configured: false,
+            };
+        }
+    }
+    DhcpLeaseSource::PassiveOnly
+}
+
+pub(super) fn read_leases_with_format(
+    path: &Path,
+    format: DhcpLeaseFormat,
+) -> Result<Vec<DhcpLease>, DhcpLeaseReadError> {
     let contents = fs::read_to_string(path).map_err(DhcpLeaseReadError::Io)?;
-    parse_leases(&contents).map_err(DhcpLeaseReadError::Parse)
+    parse_leases_with_format(&contents, format, Some(path)).map_err(DhcpLeaseReadError::Parse)
+}
+
+#[cfg(all(target_os = "linux", test))]
+pub(super) fn read_leases(path: &Path) -> Result<Vec<DhcpLease>, DhcpLeaseReadError> {
+    read_leases_with_format(path, DhcpLeaseFormat::Auto)
+}
+
+pub(super) fn parse_leases_with_format(
+    contents: &str,
+    format: DhcpLeaseFormat,
+    path_hint: Option<&Path>,
+) -> Result<Vec<DhcpLease>, DhcpLeaseParseError> {
+    let resolved = match format {
+        DhcpLeaseFormat::Auto => detect_lease_format(contents, path_hint),
+        explicit => explicit,
+    };
+    match resolved {
+        DhcpLeaseFormat::Dnsmasq | DhcpLeaseFormat::Auto => parse_leases(contents),
+        DhcpLeaseFormat::Isc => parse_isc_leases(contents),
+        DhcpLeaseFormat::Kea => parse_kea_leases(contents),
+        DhcpLeaseFormat::SystemdNetworkd => parse_systemd_networkd_leases(contents),
+    }
+}
+
+fn detect_lease_format(contents: &str, path_hint: Option<&Path>) -> DhcpLeaseFormat {
+    if let Some(name) = path_hint
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str())
+    {
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("kea") || lower.ends_with(".csv") {
+            return DhcpLeaseFormat::Kea;
+        }
+        if lower.contains("dhcpd.leases") {
+            return DhcpLeaseFormat::Isc;
+        }
+    }
+    for line in contents.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with("lease ") && line.contains('{') {
+            return DhcpLeaseFormat::Isc;
+        }
+        if line.starts_with("address,hwaddr,") {
+            return DhcpLeaseFormat::Kea;
+        }
+        if line.starts_with("ADDRESS=") || line.starts_with("CLIENTID=") {
+            return DhcpLeaseFormat::SystemdNetworkd;
+        }
+        break;
+    }
+    DhcpLeaseFormat::Dnsmasq
+}
+
+fn parse_isc_leases(contents: &str) -> Result<Vec<DhcpLease>, DhcpLeaseParseError> {
+    let mut leases = Vec::new();
+    let mut current_ip: Option<IpAddr> = None;
+    let mut current_mac: Option<MacAddress> = None;
+    let mut current_hostname: Option<String> = None;
+    let mut current_active = true;
+    let mut in_block = false;
+
+    for (index, raw_line) in contents.lines().enumerate() {
+        let line_number = index + 1;
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if !in_block {
+            if let Some(rest) = line.strip_prefix("lease ") {
+                let ip_str = rest.split_whitespace().next().unwrap_or("");
+                let ip = ip_str
+                    .parse::<IpAddr>()
+                    .map_err(|_| DhcpLeaseParseError::Ip {
+                        line: line_number,
+                        value: ip_str.to_owned(),
+                    })?;
+                current_ip = Some(ip);
+                current_mac = None;
+                current_hostname = None;
+                current_active = true;
+                in_block = true;
+            }
+            continue;
+        }
+        if line == "}" {
+            if current_active && let (Some(ip), Some(mac)) = (current_ip, current_mac) {
+                leases.push(DhcpLease {
+                    expiry_unix_seconds: 0,
+                    mac,
+                    ip,
+                    hostname: current_hostname.take(),
+                    client_identifier: None,
+                });
+            }
+            in_block = false;
+            current_ip = None;
+            continue;
+        }
+        let stmt = line.trim_end_matches(';').trim();
+        if let Some(rest) = stmt.strip_prefix("hardware ethernet ") {
+            let mac_str = rest.trim();
+            let mac = mac_str
+                .parse::<MacAddress>()
+                .map_err(|source| DhcpLeaseParseError::Mac {
+                    line: line_number,
+                    source,
+                })?;
+            current_mac = Some(mac);
+        } else if let Some(rest) = stmt.strip_prefix("client-hostname ") {
+            let host = rest.trim().trim_matches('"').trim();
+            if !host.is_empty() {
+                current_hostname = Some(host.to_owned());
+            }
+        } else if let Some(rest) = stmt.strip_prefix("binding state ") {
+            current_active = rest.trim().eq_ignore_ascii_case("active");
+        }
+    }
+    Ok(leases)
+}
+
+fn parse_kea_leases(contents: &str) -> Result<Vec<DhcpLease>, DhcpLeaseParseError> {
+    let mut leases = Vec::new();
+    for (index, raw_line) in contents.lines().enumerate() {
+        let line_number = index + 1;
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("address,hwaddr") {
+            continue;
+        }
+        let fields = line.split(',').collect::<Vec<_>>();
+        if fields.len() < 5 {
+            return Err(DhcpLeaseParseError::FieldCount {
+                line: line_number,
+                count: fields.len(),
+            });
+        }
+        // Kea state column (index 9): 0 = default/active, 1 = declined, 2 = expired-reclaimed
+        if let Some(state) = fields.get(9).map(|value| value.trim())
+            && !state.is_empty()
+            && state != "0"
+        {
+            continue;
+        }
+        let ip = fields[0]
+            .trim()
+            .parse::<IpAddr>()
+            .map_err(|_| DhcpLeaseParseError::Ip {
+                line: line_number,
+                value: fields[0].trim().to_owned(),
+            })?;
+        let mac =
+            fields[1]
+                .trim()
+                .parse::<MacAddress>()
+                .map_err(|source| DhcpLeaseParseError::Mac {
+                    line: line_number,
+                    source,
+                })?;
+        let expiry_unix_seconds =
+            fields[4]
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| DhcpLeaseParseError::Expiry {
+                    line: line_number,
+                    value: fields[4].trim().to_owned(),
+                })?;
+        let client_identifier =
+            (!fields[2].trim().is_empty()).then(|| parse_client_identifier(fields[2].trim()));
+        let hostname = fields
+            .get(8)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty() && *value != "*")
+            .map(str::to_owned);
+        leases.push(DhcpLease {
+            expiry_unix_seconds,
+            mac,
+            ip,
+            hostname,
+            client_identifier,
+        });
+    }
+    Ok(leases)
+}
+
+fn parse_systemd_networkd_leases(contents: &str) -> Result<Vec<DhcpLease>, DhcpLeaseParseError> {
+    let mut ip: Option<IpAddr> = None;
+    let mut mac: Option<MacAddress> = None;
+    let mut hostname: Option<String> = None;
+    let mut client_id: Option<Vec<u8>> = None;
+
+    for (index, raw_line) in contents.lines().enumerate() {
+        let line_number = index + 1;
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "ADDRESS" => {
+                ip = Some(
+                    value
+                        .parse::<IpAddr>()
+                        .map_err(|_| DhcpLeaseParseError::Ip {
+                            line: line_number,
+                            value: value.to_owned(),
+                        })?,
+                );
+            }
+            "HOSTNAME" if !value.is_empty() => hostname = Some(value.to_owned()),
+            "CLIENTID" if !value.is_empty() => {
+                let bytes = parse_client_identifier(value);
+                if bytes.len() == 7 && bytes[0] == 1 {
+                    mac = MacAddress::from_bytes(&bytes[1..7]).ok();
+                } else if bytes.len() == 6 {
+                    mac = MacAddress::from_bytes(&bytes).ok();
+                }
+                client_id = Some(bytes);
+            }
+            _ => {}
+        }
+    }
+
+    match (ip, mac) {
+        (Some(ip), Some(mac)) => Ok(vec![DhcpLease {
+            expiry_unix_seconds: 0,
+            mac,
+            ip,
+            hostname,
+            client_identifier: client_id,
+        }]),
+        _ => Ok(Vec::new()),
+    }
 }
 
 pub(super) fn parse_leases(contents: &str) -> Result<Vec<DhcpLease>, DhcpLeaseParseError> {
@@ -196,14 +477,12 @@ fn parse_client_identifier(value: &str) -> Vec<u8> {
     value.as_bytes().to_vec()
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub(super) enum DhcpLeaseReadError {
     Io(std::io::Error),
     Parse(DhcpLeaseParseError),
 }
 
-#[cfg(target_os = "linux")]
 impl fmt::Display for DhcpLeaseReadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -213,7 +492,6 @@ impl fmt::Display for DhcpLeaseReadError {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl Error for DhcpLeaseReadError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
@@ -423,5 +701,62 @@ mod tests {
             .expect_err("invalid expiry should fail");
 
         assert!(matches!(error, DhcpLeaseParseError::Expiry { line: 1, .. }));
+    }
+
+    #[test]
+    fn parses_isc_dhcpd_leases_and_skips_inactive_entries() {
+        let isc = r#"
+# ISC DHCP synthetic lease fixture
+lease 192.0.2.30 {
+  starts 4 2026/12/26 01:00:00;
+  ends 4 2026/12/26 13:00:00;
+  binding state active;
+  hardware ethernet 02:00:00:00:00:30;
+  client-hostname "workstation";
+}
+lease 192.0.2.31 {
+  binding state free;
+  hardware ethernet 02:00:00:00:00:31;
+  client-hostname "retired";
+}
+"#;
+        let leases = parse_leases_with_format(isc, DhcpLeaseFormat::Auto, None).unwrap();
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].ip, "192.0.2.30".parse::<IpAddr>().unwrap());
+        assert_eq!(leases[0].mac.to_string(), "02:00:00:00:00:30");
+        assert_eq!(leases[0].hostname.as_deref(), Some("workstation"));
+    }
+
+    #[test]
+    fn parses_kea_csv_leases_and_rejects_malformed_rows() {
+        let kea = "\
+address,hwaddr,client_id,valid_lifetime,expire,subnet_id,fqdn_fwd,fqdn_rev,hostname,state,user_context,pool_id
+192.0.2.40,02:00:00:00:00:40,01:02:00:00:00:00:40,3600,4102444800,1,0,0,nas-box,0,,0
+192.0.2.41,02:00:00:00:00:41,,3600,4102444800,1,0,0,expired-box,2,,0
+";
+        let leases = parse_leases_with_format(kea, DhcpLeaseFormat::Auto, None).unwrap();
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].ip, "192.0.2.40".parse::<IpAddr>().unwrap());
+        assert_eq!(leases[0].mac.to_string(), "02:00:00:00:00:40");
+        assert_eq!(leases[0].hostname.as_deref(), Some("nas-box"));
+        assert_eq!(leases[0].expiry_unix_seconds, 4_102_444_800);
+
+        let malformed = "address,hwaddr,client_id,valid_lifetime,expire\n192.0.2.40,bad-mac\n";
+        let err = parse_leases_with_format(malformed, DhcpLeaseFormat::Kea, None).unwrap_err();
+        assert!(matches!(
+            err,
+            DhcpLeaseParseError::FieldCount { line: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn parses_systemd_networkd_lease_file() {
+        let systemd =
+            "ADDRESS=192.0.2.50\nHOSTNAME=gateway-client\nCLIENTID=01:02:00:00:00:00:50\n";
+        let leases = parse_leases_with_format(systemd, DhcpLeaseFormat::Auto, None).unwrap();
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].ip, "192.0.2.50".parse::<IpAddr>().unwrap());
+        assert_eq!(leases[0].mac.to_string(), "02:00:00:00:00:50");
+        assert_eq!(leases[0].hostname.as_deref(), Some("gateway-client"));
     }
 }
