@@ -196,7 +196,7 @@ struct PriorityState {
     expires_at_ms: i64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ActiveApplicationClass {
     policy_id: String,
