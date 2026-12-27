@@ -2247,6 +2247,7 @@
       "optionsCapped": "총 {total}개 중 {shown}개 표시. 목록을 좁히려면 검색하세요.",
       "minApplicationConfidence": "최소 앱 식별 신뢰도",
       "minApplicationConfidenceHelp": "앱 또는 카테고리 정책이 적용되기 위한 최소 식별 신뢰도(0.80–1.00).",
+      "confidenceRangeError": "0.80에서 1.00 사이의 신뢰도 값을 입력하세요.",
       "priorityRequired": "0에서 1000 사이의 정수 우선순위를 입력하세요.",
       "priorityRangeError": "우선순위는 0에서 1000 사이의 정수여야 합니다.",
       "rateUnit": "속도 단위",

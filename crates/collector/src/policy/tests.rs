@@ -1508,3 +1508,154 @@ async fn read_only_policy_endpoints_do_not_block_on_writer_state_lock() {
     }
     drop(writer_guard);
 }
+
+#[tokio::test]
+async fn set_enabled_skips_catalog_for_non_app_limits_and_returns_503_on_catalog_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().canonicalize().unwrap().join("policy-toggle.db");
+    let state = CollectorState::open("enrollment-token", &db_path).unwrap();
+    let now = unix_time_ms();
+    {
+        let mut inner = state.lock();
+        inner
+            .storage
+            .create_admin("admin-1", "admin", "test-password-hash", now)
+            .unwrap();
+        inner
+            .storage
+            .save_gateway("gw-1", "Test gateway", "test", &[7; 32], now)
+            .unwrap();
+        inner
+            .storage
+            .create_session("admin-1", &hash_token("valid-session"), now, now + 60_000)
+            .unwrap();
+    }
+
+    // Create three disabled policies directly via PolicyService:
+    // 1. Client-only block
+    // 2. Client-only rate limit
+    // 3. Application-targeted rate limit
+    let mut client_block: crate::policy::model::PolicySpecV1 =
+        serde_json::from_value(policy_spec("internet")).unwrap();
+    client_block.name = "Client block".to_owned();
+    client_block.enabled = false;
+    let block_record = state
+        .policy_service
+        .create(&client_block, "admin-1", 0)
+        .unwrap()
+        .policy
+        .unwrap();
+
+    let mut client_limit: crate::policy::model::PolicySpecV1 =
+        serde_json::from_value(policy_spec("internet")).unwrap();
+    client_limit.name = "Client limit".to_owned();
+    client_limit.enabled = false;
+    client_limit.action = crate::policy::model::PolicyAction {
+        kind: crate::policy::model::ActionKind::Limit,
+        download_bps: Some(10_000_000),
+        upload_bps: None,
+    };
+    let client_limit_record = state
+        .policy_service
+        .create(&client_limit, "admin-1", 1)
+        .unwrap()
+        .policy
+        .unwrap();
+
+    let mut app_limit: crate::policy::model::PolicySpecV1 =
+        serde_json::from_value(policy_spec("internet")).unwrap();
+    app_limit.name = "App limit".to_owned();
+    app_limit.enabled = false;
+    app_limit.selectors.applications = vec!["youtube".to_owned()];
+    app_limit.action = crate::policy::model::PolicyAction {
+        kind: crate::policy::model::ActionKind::Limit,
+        download_bps: Some(5_000_000),
+        upload_bps: None,
+    };
+    let app_limit_record = state
+        .policy_service
+        .create(&app_limit, "admin-1", 2)
+        .unwrap()
+        .policy
+        .unwrap();
+
+    // Poison the local traffic query mutex so any application_categories_catalog lookup fails.
+    let traffic = Arc::clone(state.traffic_queries.as_ref().unwrap());
+    let _ = std::thread::spawn(move || {
+        let _guard = traffic.lock().unwrap();
+        panic!("simulate broken traffic query engine");
+    })
+    .join();
+
+    let app = internal_router(state.clone());
+
+    // 1. Enabling a client-only Block must skip catalog lookup and succeed (200).
+    let block_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/internal/policies/{}/enabled", block_record.id))
+                .method("PATCH")
+                .header("authorization", "Bearer valid-session")
+                .header("content-type", "application/json")
+                .header("if-match", "\"rev:3\"")
+                .header(
+                    "x-expected-policy-version",
+                    block_record.version.to_string(),
+                )
+                .body(Body::from(r#"{"enabled":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(block_resp.status(), StatusCode::OK);
+
+    // 2. Enabling a client-only Limit must skip catalog lookup and succeed (200).
+    let client_limit_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/internal/policies/{}/enabled",
+                    client_limit_record.id
+                ))
+                .method("PATCH")
+                .header("authorization", "Bearer valid-session")
+                .header("content-type", "application/json")
+                .header("if-match", "\"rev:4\"")
+                .header(
+                    "x-expected-policy-version",
+                    client_limit_record.version.to_string(),
+                )
+                .body(Body::from(r#"{"enabled":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(client_limit_resp.status(), StatusCode::OK);
+
+    // 3. Enabling an application Limit must return 503 when catalog lookup fails (not swallow
+    // the error into a false-positive 409 or 200).
+    let app_limit_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/internal/policies/{}/enabled",
+                    app_limit_record.id
+                ))
+                .method("PATCH")
+                .header("authorization", "Bearer valid-session")
+                .header("content-type", "application/json")
+                .header("if-match", "\"rev:5\"")
+                .header(
+                    "x-expected-policy-version",
+                    app_limit_record.version.to_string(),
+                )
+                .body(Body::from(r#"{"enabled":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(app_limit_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+}

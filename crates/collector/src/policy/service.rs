@@ -372,9 +372,21 @@ impl PolicyService {
                           AND ?3 < reported_revision THEN capabilities_json
                      ELSE ?4 END,
                  last_heartbeat_at_ms = ?5,
-                 last_error_code = ?6, last_error_message = ?7,
+                 last_error_code = CASE
+                     WHEN ?8 = 1 THEN ?6
+                     WHEN controller_epoch IS NOT ?2 OR agent_boot_id IS NOT ?1
+                          OR last_error_code IN ('emergency_disabled', 'revision_rollback_detected')
+                     THEN NULL
+                     ELSE last_error_code END,
+                 last_error_message = CASE
+                     WHEN ?8 = 1 THEN ?7
+                     WHEN controller_epoch IS NOT ?2 OR agent_boot_id IS NOT ?1
+                          OR last_error_code IN ('emergency_disabled', 'revision_rollback_detected')
+                     THEN NULL
+                     ELSE last_error_message END,
                  status = CASE WHEN ?8 = 1 THEN 'failed'
-                               WHEN (controller_epoch IS NOT ?2 OR agent_boot_id IS NOT ?1) AND desired_revision > 0 THEN 'pending'
+                               WHEN controller_epoch IS NOT ?2 OR agent_boot_id IS NOT ?1 THEN
+                                   CASE WHEN desired_revision = 0 THEN 'not_deployed' ELSE 'pending' END
                                WHEN desired_revision > reported_revision THEN 'pending'
                                WHEN last_error_code IN ('emergency_disabled', 'revision_rollback_detected')
                                     OR status IN ('offline', 'failed')
@@ -3247,5 +3259,142 @@ mod tests {
         assert_eq!(republish_event.policy_id, None);
         let delete_event = page.items.iter().find(|e| e.action == "delete").unwrap();
         assert_eq!(delete_event.policy_id.as_deref(), Some(id.as_str()));
+    }
+
+    #[test]
+    fn record_health_session_change_with_zero_desired_revision_resets_to_not_deployed() {
+        let service = PolicyService::open_in_memory().unwrap();
+        let session = connect(&service, "gw-1", 1);
+        let mut caps = WireCapabilities::unsupported();
+        caps.client_block = netqmon_protocol::policy::PolicyCapability::Supported;
+
+        // Simulate a prior session where desired_revision == 0 had an applied acknowledged_status
+        // and then transitioned into emergency_disabled (failed).
+        service
+            .record_ack(
+                "gw-1",
+                session,
+                "boot-1",
+                "controller-1",
+                0,
+                1,
+                "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+                PolicyAckStatus::Applied,
+                &caps,
+                &[],
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(service.deployment("gw-1").unwrap().status, "applied");
+        service
+            .record_health(
+                "gw-1",
+                session,
+                "boot-1",
+                "controller-1",
+                0,
+                &caps,
+                true,
+                1_500,
+            )
+            .unwrap();
+        assert_eq!(service.deployment("gw-1").unwrap().status, "failed");
+
+        // On a new boot_id (session change) with desired_revision == 0, record_health must NOT
+        // read the pre-update acknowledged_status ('applied') via COALESCE.
+        service
+            .record_health(
+                "gw-1",
+                session,
+                "boot-2",
+                "controller-1",
+                0,
+                &caps,
+                false,
+                2_000,
+            )
+            .unwrap();
+        let deployment = service.deployment("gw-1").unwrap();
+        assert_eq!(deployment.status, "not_deployed");
+        assert_eq!(deployment.last_error_code, None);
+        assert_eq!(deployment.last_error_message, None);
+    }
+
+    #[test]
+    fn record_health_preserves_non_heartbeat_last_error_until_session_change() {
+        let service = PolicyService::open_in_memory().unwrap();
+        let session = connect(&service, "gw-1", 1);
+        let mut caps = WireCapabilities::unsupported();
+        caps.client_block = netqmon_protocol::policy::PolicyCapability::Supported;
+        let created = service.create(&spec(true), "admin-1", 0).unwrap();
+        let policy_id = created.policy.unwrap().id;
+
+        service
+            .record_ack(
+                "gw-1",
+                session,
+                "boot-1",
+                "controller-1",
+                1,
+                1,
+                "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+                PolicyAckStatus::Failed,
+                &caps,
+                &[PolicyResult {
+                    policy_id,
+                    status: netqmon_protocol::policy::PolicyResultStatus::Failed,
+                    reason_code: Some("one_arm_redirects_unsafe".to_owned()),
+                    message: Some("ICMP redirects must be confirmed disabled".to_owned()),
+                    details: None,
+                }],
+                1_000,
+            )
+            .unwrap();
+        let acked = service.deployment("gw-1").unwrap();
+        assert_eq!(
+            acked.last_error_code.as_deref(),
+            Some("one_arm_redirects_unsafe")
+        );
+
+        // Same boot/epoch healthy heartbeat must preserve the non-heartbeat ack diagnostic.
+        service
+            .record_health(
+                "gw-1",
+                session,
+                "boot-1",
+                "controller-1",
+                1,
+                &caps,
+                false,
+                2_000,
+            )
+            .unwrap();
+        let same_session = service.deployment("gw-1").unwrap();
+        assert_eq!(
+            same_session.last_error_code.as_deref(),
+            Some("one_arm_redirects_unsafe")
+        );
+        assert_eq!(
+            same_session.last_error_message.as_deref(),
+            Some("ICMP redirects must be confirmed disabled")
+        );
+
+        // A session/boot change clears stale ack diagnostics and resets to pending.
+        service
+            .record_health(
+                "gw-1",
+                session,
+                "boot-2",
+                "controller-1",
+                1,
+                &caps,
+                false,
+                3_000,
+            )
+            .unwrap();
+        let new_session = service.deployment("gw-1").unwrap();
+        assert_eq!(new_session.status, "pending");
+        assert_eq!(new_session.last_error_code, None);
+        assert_eq!(new_session.last_error_message, None);
     }
 }

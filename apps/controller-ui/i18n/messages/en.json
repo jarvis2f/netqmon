@@ -2247,6 +2247,7 @@
       "optionsCapped": "Showing {shown} of {total}. Search to narrow the list.",
       "minApplicationConfidence": "Minimum application confidence",
       "minApplicationConfidenceHelp": "Minimum classification confidence (0.80–1.00) required before an application or category policy matches.",
+      "confidenceRangeError": "Enter a confidence value between 0.80 and 1.00.",
       "priorityRequired": "Enter an integer priority from 0 through 1000.",
       "priorityRangeError": "Priority must be an integer between 0 and 1000.",
       "rateUnit": "Rate unit",

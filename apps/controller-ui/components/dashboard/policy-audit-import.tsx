@@ -144,30 +144,56 @@ export function GatewayAuditPanel({
   const [data, setData] = useState<PolicyEventPage | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
+  const prevOpenRef = useRef(false);
+  const prevGatewayRef = useRef(gatewayId);
   const pageSize = 25;
 
   const load = useCallback(
     async (targetPage: number) => {
       if (!gatewayId) return;
+      const requestId = ++requestSeqRef.current;
       setLoading(true);
       setError(null);
       try {
         const result = await requestData<PolicyEventPage>(
           `/api/policies/events?gateway_id=${encodeURIComponent(gatewayId)}&page=${targetPage}&page_size=${pageSize}`,
         );
+        if (requestId !== requestSeqRef.current) return;
         setData(result);
       } catch (err) {
+        if (requestId !== requestSeqRef.current) return;
         setError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoading(false);
+        if (requestId === requestSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [gatewayId, requestData],
   );
 
   useEffect(() => {
-    if (!open || !gatewayId) return;
-    const timer = window.setTimeout(() => void load(page), 0);
+    if (!open || !gatewayId) {
+      prevOpenRef.current = false;
+      requestSeqRef.current += 1;
+      return;
+    }
+    const reopened = !prevOpenRef.current;
+    const gatewayChanged = prevGatewayRef.current !== gatewayId;
+    prevOpenRef.current = true;
+    prevGatewayRef.current = gatewayId;
+    const timer = window.setTimeout(() => {
+      if (reopened || gatewayChanged) {
+        setData(null);
+        setError(null);
+        if (page !== 1) {
+          setPage(1);
+          return;
+        }
+      }
+      void load(page);
+    }, 0);
     return () => window.clearTimeout(timer);
   }, [open, gatewayId, page, load]);
 
@@ -320,6 +346,7 @@ export function PolicyImportDialog({
   isValidPolicySpec,
   requestData,
   onClose,
+  onRefresh,
   onImported,
 }: {
   open: boolean;
@@ -328,11 +355,13 @@ export function PolicyImportDialog({
   isValidPolicySpec: (value: unknown) => value is PolicySpecV1;
   requestData: <T>(url: string, init?: RequestInit) => Promise<T>;
   onClose: () => void;
+  onRefresh: () => Promise<void>;
   onImported: (message: string) => Promise<void>;
 }) {
   const t = useTranslations("policies") as unknown as TranslateFn;
   const common = useTranslations("common.actions");
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const prevOpenRef = useRef(false);
   const [yamlText, setYamlText] = useState("");
   const [parseError, setParseError] = useState<string | null>(null);
   const [entries, setEntries] = useState<ImportEntry[]>([]);
@@ -340,12 +369,20 @@ export function PolicyImportDialog({
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
 
-  const reset = () => {
+  const reset = useCallback(() => {
     setYamlText("");
     setParseError(null);
     setEntries([]);
     setImportError(null);
-  };
+  }, []);
+
+  useEffect(() => {
+    const opening = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!opening) return;
+    const timer = window.setTimeout(() => reset(), 0);
+    return () => window.clearTimeout(timer);
+  }, [open, reset]);
 
   const handleClose = () => {
     if (importing || validating) return;
@@ -463,14 +500,26 @@ export function PolicyImportDialog({
       reset();
       await onImported(t("importExport.imported", { count: createdCount }));
     } catch (err) {
+      const errorCode =
+        err &&
+        typeof err === "object" &&
+        "code" in err &&
+        typeof (err as { code?: unknown }).code === "string"
+          ? (err as { code: string }).code
+          : null;
+      const baseReason = err instanceof Error ? err.message : String(err);
+      const reason =
+        errorCode && !baseReason.includes(errorCode)
+          ? `${errorCode}: ${baseReason}`
+          : baseReason;
       setImportError(
         t("importExport.partialFailure", {
           imported: createdCount,
-          reason: err instanceof Error ? err.message : String(err),
+          reason,
         }),
       );
       if (createdCount > 0) {
-        await onImported(t("importExport.imported", { count: createdCount }));
+        await onRefresh().catch(() => undefined);
       }
     } finally {
       setImporting(false);

@@ -2247,6 +2247,7 @@
       "optionsCapped": "显示 {shown}/{total} 项，请搜索以缩小范围。",
       "minApplicationConfidence": "最低应用识别置信度",
       "minApplicationConfidenceHelp": "应用或分类策略生效所需的最低识别置信度（0.80–1.00）。",
+      "confidenceRangeError": "请输入 0.80 到 1.00 之间的置信度。",
       "priorityRequired": "请输入 0 到 1000 之间的整数优先级。",
       "priorityRangeError": "优先级必须是 0 到 1000 之间的整数。",
       "rateUnit": "速率单位",

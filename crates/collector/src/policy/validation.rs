@@ -531,17 +531,30 @@ fn schedules_can_overlap(left: &PolicySpecV1, right: &PolicySpecV1) -> bool {
         return true;
     }
     const TWO_WEEKS_MS: i64 = 14 * 24 * 60 * 60 * 1_000;
-    // Check winter, spring-DST, summer, and fall-DST fortnights so timezone/DST shifts cannot
-    // hide a real schedule overlap across different IANA zones.
+    const FIVE_WEEKS_MS: i64 = 35 * 24 * 60 * 60 * 1_000;
+    // Check winter, summer, and 5-week spring/fall DST windows (Mar 2..Apr 6 and Oct 1..Nov 5)
+    // so US, EU, and Southern Hemisphere DST transitions cannot hide a schedule overlap.
     let probes = [
-        Utc.with_ymd_and_hms(2026, 1, 5, 0, 0, 0).unwrap(),
-        Utc.with_ymd_and_hms(2026, 3, 2, 0, 0, 0).unwrap(),
-        Utc.with_ymd_and_hms(2026, 7, 6, 0, 0, 0).unwrap(),
-        Utc.with_ymd_and_hms(2026, 10, 26, 0, 0, 0).unwrap(),
+        (
+            Utc.with_ymd_and_hms(2026, 1, 5, 0, 0, 0).unwrap(),
+            TWO_WEEKS_MS,
+        ),
+        (
+            Utc.with_ymd_and_hms(2026, 3, 2, 0, 0, 0).unwrap(),
+            FIVE_WEEKS_MS,
+        ),
+        (
+            Utc.with_ymd_and_hms(2026, 7, 6, 0, 0, 0).unwrap(),
+            TWO_WEEKS_MS,
+        ),
+        (
+            Utc.with_ymd_and_hms(2026, 10, 1, 0, 0, 0).unwrap(),
+            FIVE_WEEKS_MS,
+        ),
     ];
-    for start in probes {
+    for (start, span_ms) in probes {
         let from_ms = start.timestamp_millis();
-        let until_ms = from_ms + TWO_WEEKS_MS;
+        let until_ms = from_ms + span_ms;
         let (Ok(left_intervals), Ok(right_intervals)) = (
             super::compiler::expand_schedule(left, from_ms, until_ms),
             super::compiler::expand_schedule(right, from_ms, until_ms),
@@ -917,5 +930,31 @@ mod tests {
             &right,
             Some(&catalog)
         ));
+
+        // Southern Hemisphere DST shift (Australia/Sydney moves to UTC+11 in early October while
+        // Europe/Berlin is still on UTC+2, shifting local offset by 1h before EU falls back).
+        // 08:00-09:00 UTC is 18:00-19:00 AEST (UTC+10) in July, and 19:00-20:00 AEDT (UTC+11) in
+        // early October. Comparing UTC 08:00-09:00 vs Australia/Sydney 19:30-20:30 overlaps only
+        // during AEDT (Oct..Apr) and is caught by the widened Oct 1..Nov 5 probe.
+        left.selectors.applications = vec!["youtube".to_owned()];
+        right.selectors.applications = vec!["youtube".to_owned()];
+        right.selectors.categories.clear();
+        left.schedule = Some(crate::policy::model::Schedule {
+            timezone: "UTC".to_owned(),
+            windows: vec![crate::policy::model::ScheduleWindow {
+                days: vec![Weekday::Wed],
+                start: "08:00".to_owned(),
+                end: "09:00".to_owned(),
+            }],
+        });
+        right.schedule = Some(crate::policy::model::Schedule {
+            timezone: "Australia/Sydney".to_owned(),
+            windows: vec![crate::policy::model::ScheduleWindow {
+                days: vec![Weekday::Wed],
+                start: "19:30".to_owned(),
+                end: "20:30".to_owned(),
+            }],
+        });
+        assert!(application_limits_overlap(&left, &right));
     }
 }

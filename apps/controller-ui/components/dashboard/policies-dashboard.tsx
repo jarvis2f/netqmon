@@ -430,12 +430,16 @@ export function PoliciesDashboard({
   const [gatewayId, setGatewayId] = useState("");
   const [pageData, setPageData] = useState<PolicyPage | null>(null);
   const [deployment, setDeployment] = useState<PolicyDeployment | null>(null);
-  const [deploymentPolled, setDeploymentPolled] = useState(false);
   const [policies, setPolicies] = useState<PolicyRecord[]>([]);
   const [loadingGateways, setLoadingGateways] = useState(true);
   const [gatewaysReady, setGatewaysReady] = useState(false);
   const [loading, setLoading] = useState(false);
   const gatewayRequestSeq = useRef(0);
+  const policiesRequestSeq = useRef(0);
+  const loadedPoliciesRevisionRef = useRef<number | null>(null);
+  const latestDeploymentRevisionRef = useRef<number | null>(null);
+  const detailFetchedAtRef = useRef(0);
+  const prevEditorOpenRef = useRef(false);
   const consumedInitialCreateRef = useRef(false);
   const [pageError, setPageError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -530,9 +534,9 @@ export function PoliciesDashboard({
     setPreviewInput((current) => ({
       ...current,
       mode: isClientOnly ? "client" : "application",
-      client_mac: spec.selectors.clients[0] ?? current.client_mac,
-      application_id: spec.selectors.applications[0] ?? current.application_id,
-      category_id: spec.selectors.categories[0] ?? current.category_id,
+      client_mac: spec.selectors.clients[0] ?? "",
+      application_id: spec.selectors.applications[0] ?? "",
+      category_id: spec.selectors.categories[0] ?? "unknown",
       application_confidence: spec.selectors.min_application_confidence,
     }));
     setPreviewResult(null);
@@ -572,7 +576,10 @@ export function PoliciesDashboard({
   }, []);
 
   const loadPolicies = useCallback(async () => {
+    const requestId = ++policiesRequestSeq.current;
     if (!gatewayId) {
+      loadedPoliciesRevisionRef.current = null;
+      latestDeploymentRevisionRef.current = null;
       setPolicies([]);
       setPageData(null);
       setDeployment(null);
@@ -592,12 +599,14 @@ export function PoliciesDashboard({
           `/api/policies/deployment?gateway_id=${encodeURIComponent(gatewayId)}`,
         ),
       ]);
+      if (requestId !== policiesRequestSeq.current) return;
       const pages = Math.ceil(first.total / FETCH_PAGE_SIZE);
       const additional = await Promise.all(
         Array.from({ length: Math.max(0, pages - 1) }, (_, index) =>
           fetchPage(index + 2),
         ),
       );
+      if (requestId !== policiesRequestSeq.current) return;
       const allPages = [first, ...additional];
       if (
         allPages.some(
@@ -611,18 +620,22 @@ export function PoliciesDashboard({
         );
       }
       const nextItems = allPages.flatMap((result) => result.items);
+      loadedPoliciesRevisionRef.current = first.desired_revision;
+      latestDeploymentRevisionRef.current = status.desired_revision;
       setPolicies(nextItems);
       setPageData(first);
       setDeployment(status);
-      setDeploymentPolled(false);
       setSelectedIds((current) =>
         current.filter((id) => nextItems.some((item) => item.id === id)),
       );
       setPage(1);
     } catch (error) {
+      if (requestId !== policiesRequestSeq.current) return;
       setPageError(apiErrorText(error));
     } finally {
-      setLoading(false);
+      if (requestId === policiesRequestSeq.current) {
+        setLoading(false);
+      }
     }
   }, [gatewayId, t]);
 
@@ -654,24 +667,37 @@ export function PoliciesDashboard({
     router.replace("/policies", { scroll: false });
   }, [gatewayId, initialCreate, loadingGateways, router]);
 
-  // 5-second live deployment poll merged into policies, anomaly stats, desired revision, and open detail drawer.
-  const desiredRevisionRef = useRef<number | null>(null);
+  // Reload list if a remote desired_revision bump arrived while the editor was open.
   useEffect(() => {
-    desiredRevisionRef.current = pageData?.desired_revision ?? null;
-  }, [pageData?.desired_revision]);
+    const isOpen = editor !== null;
+    const wasOpen = prevEditorOpenRef.current;
+    prevEditorOpenRef.current = isOpen;
+    if (
+      wasOpen &&
+      !isOpen &&
+      latestDeploymentRevisionRef.current !== null &&
+      loadedPoliciesRevisionRef.current !== null &&
+      latestDeploymentRevisionRef.current !== loadedPoliciesRevisionRef.current
+    ) {
+      const timer = window.setTimeout(() => void loadPolicies(), 0);
+      return () => window.clearTimeout(timer);
+    }
+  }, [editor, loadPolicies]);
 
+  // 5-second live deployment poll merged into policies, anomaly stats, desired revision, and open detail drawer.
   useEffect(() => {
     if (!gatewayId) return;
     let active = true;
     const refreshDeployment = async () => {
       if (typeof document !== "undefined" && document.hidden) return;
+      const pollStartedAt = Date.now();
       try {
         const status = await requestData<PolicyDeployment>(
           `/api/policies/deployment?gateway_id=${encodeURIComponent(gatewayId)}`,
         );
         if (!active) return;
+        latestDeploymentRevisionRef.current = status.desired_revision;
         setDeployment(status);
-        setDeploymentPolled(true);
         setPageData((current) =>
           current
             ? {
@@ -709,37 +735,39 @@ export function PoliciesDashboard({
             }),
           );
         }
-        setDetail((current) => {
-          if (!current) return current;
-          const live = byId.get(current.policy.id);
-          return {
-            ...current,
-            desired_revision: status.desired_revision,
-            applied_revision: status.applied_revision,
-            policy: live
-              ? {
-                  ...current.policy,
-                  execution_status:
-                    live.status ?? current.policy.execution_status,
-                  execution_reason_code:
-                    live.reason_code !== undefined
-                      ? live.reason_code
-                      : current.policy.execution_reason_code,
-                  execution_message:
-                    live.message !== undefined
-                      ? live.message
-                      : current.policy.execution_message,
-                  execution_details:
-                    live.details !== undefined
-                      ? live.details
-                      : current.policy.execution_details,
-                }
-              : current.policy,
-          };
-        });
+        if (pollStartedAt >= detailFetchedAtRef.current) {
+          setDetail((current) => {
+            if (!current) return current;
+            const live = byId.get(current.policy.id);
+            return {
+              ...current,
+              desired_revision: status.desired_revision,
+              applied_revision: status.applied_revision,
+              policy: live
+                ? {
+                    ...current.policy,
+                    execution_status:
+                      live.status ?? current.policy.execution_status,
+                    execution_reason_code:
+                      live.reason_code !== undefined
+                        ? live.reason_code
+                        : current.policy.execution_reason_code,
+                    execution_message:
+                      live.message !== undefined
+                        ? live.message
+                        : current.policy.execution_message,
+                    execution_details:
+                      live.details !== undefined
+                        ? live.details
+                        : current.policy.execution_details,
+                  }
+                : current.policy,
+            };
+          });
+        }
         if (
-          desiredRevisionRef.current !== null &&
-          status.desired_revision !== desiredRevisionRef.current &&
+          loadedPoliciesRevisionRef.current !== null &&
+          status.desired_revision !== loadedPoliciesRevisionRef.current &&
           !editorOpenRef.current
         ) {
           void loadPolicies();
@@ -759,36 +787,7 @@ export function PoliciesDashboard({
   }, [gatewayId, loadPolicies]);
 
   const mergedPolicies = policies;
-  const liveDetail = useMemo<PolicyDetail | null>(() => {
-    if (!detail) return null;
-    if (!deploymentPolled || !deployment) return detail;
-    const live = deployment.policies?.find(
-      (item) => item.policy_id === detail.policy.id,
-    );
-    return {
-      ...detail,
-      desired_revision: deployment.desired_revision,
-      applied_revision: deployment.applied_revision,
-      policy: live
-        ? {
-            ...detail.policy,
-            execution_status: live.status ?? detail.policy.execution_status,
-            execution_reason_code:
-              live.reason_code !== undefined
-                ? live.reason_code
-                : detail.policy.execution_reason_code,
-            execution_message:
-              live.message !== undefined
-                ? live.message
-                : detail.policy.execution_message,
-            execution_details:
-              live.details !== undefined
-                ? live.details
-                : detail.policy.execution_details,
-          }
-        : detail.policy,
-    };
-  }, [detail, deployment, deploymentPolled]);
+  const liveDetail = detail;
 
   const effectiveDesiredRevision =
     deployment?.desired_revision ?? pageData?.desired_revision ?? 0;
@@ -872,12 +871,13 @@ export function PoliciesDashboard({
   const openDetail = useCallback(async (record: PolicyRecord) => {
     setDetailLoading(true);
     setDetail(null);
+    const fetchedAt = Date.now();
     try {
-      setDetail(
-        await requestData<PolicyDetail>(
-          `/api/policies/${encodeURIComponent(record.id)}`,
-        ),
+      const next = await requestData<PolicyDetail>(
+        `/api/policies/${encodeURIComponent(record.id)}`,
       );
+      detailFetchedAtRef.current = fetchedAt;
+      setDetail(next);
     } catch (error) {
       setNotice(apiErrorText(error));
     } finally {
@@ -2188,6 +2188,7 @@ export function PoliciesDashboard({
         isValidPolicySpec={isPolicySpec}
         requestData={requestData}
         onClose={() => setImportOpen(false)}
+        onRefresh={loadPolicies}
         onImported={async (message) => {
           setImportOpen(false);
           setNotice(message);
@@ -2391,6 +2392,9 @@ function PolicyEditor({
   const [priorityInput, setPriorityInput] = useState(() =>
     String(startingSpec.priority),
   );
+  const [confidenceInput, setConfidenceInput] = useState(() =>
+    String(startingSpec.selectors.min_application_confidence),
+  );
   const [rateUnit, setRateUnit] = useState<"Mbps" | "Kbps">("Mbps");
   const [mode, setMode] = useState<"visual" | "yaml">(() =>
     record && visualUnsupportedPath(record.spec) ? "yaml" : "visual",
@@ -2416,9 +2420,15 @@ function PolicyEditor({
 
   const isDirty = useMemo(() => {
     if (mode === "visual") {
+      const hasAppOrCat =
+        draft.selectors.applications.length > 0 ||
+        draft.selectors.categories.length > 0;
       return (
         JSON.stringify(withVisualScope(draft)) !== baselineSnapshot ||
-        priorityInput.trim() !== String(draft.priority)
+        priorityInput.trim() !== String(draft.priority) ||
+        (hasAppOrCat &&
+          confidenceInput.trim() !==
+            String(draft.selectors.min_application_confidence))
       );
     }
     try {
@@ -2427,7 +2437,7 @@ function PolicyEditor({
     } catch {
       return true;
     }
-  }, [baselineSnapshot, draft, mode, priorityInput, yaml]);
+  }, [baselineSnapshot, confidenceInput, draft, mode, priorityInput, yaml]);
 
   const requestClose = () => {
     if (saving) return;
@@ -2471,6 +2481,9 @@ function PolicyEditor({
         const normalized = withVisualScope(parsed);
         setDraft(normalized);
         setPriorityInput(String(normalized.priority));
+        setConfidenceInput(
+          String(normalized.selectors.min_application_confidence),
+        );
         setYamlError(null);
         setValidation(null);
         setConversionError(null);
@@ -2501,7 +2514,32 @@ function PolicyEditor({
         setValidationError(t("fields.priorityRangeError"));
         return null;
       }
-      return withVisualScope({ ...draft, priority: parsedPriority });
+      let nextConfidence = draft.selectors.min_application_confidence;
+      if (
+        draft.selectors.applications.length > 0 ||
+        draft.selectors.categories.length > 0
+      ) {
+        const trimmedConfidence = confidenceInput.trim();
+        const parsedConfidence = Number(trimmedConfidence);
+        if (
+          trimmedConfidence === "" ||
+          !Number.isFinite(parsedConfidence) ||
+          parsedConfidence < 0.8 ||
+          parsedConfidence > 1
+        ) {
+          setValidationError(t("fields.confidenceRangeError"));
+          return null;
+        }
+        nextConfidence = parsedConfidence;
+      }
+      return withVisualScope({
+        ...draft,
+        priority: parsedPriority,
+        selectors: {
+          ...draft.selectors,
+          min_application_confidence: nextConfidence,
+        },
+      });
     }
     try {
       const parsed = parsePolicyYaml(yaml);
@@ -2551,6 +2589,9 @@ function PolicyEditor({
       if (result.normalized_spec) {
         setDraft(result.normalized_spec);
         setPriorityInput(String(result.normalized_spec.priority));
+        setConfidenceInput(
+          String(result.normalized_spec.selectors.min_application_confidence),
+        );
       }
       if (mode === "yaml" && result.normalized_spec)
         setYaml(formatPolicyYaml(result.normalized_spec));
@@ -2687,6 +2728,7 @@ function PolicyEditor({
     const remoteSpec = conflict.current.spec;
     setDraft(remoteSpec);
     setPriorityInput(String(remoteSpec.priority));
+    setConfidenceInput(String(remoteSpec.selectors.min_application_confidence));
     setYaml(formatPolicyYaml(remoteSpec));
     setBaselineSnapshot(JSON.stringify(remoteSpec));
     if (typeof conflict.revision === "number") {
@@ -3009,17 +3051,29 @@ function PolicyEditor({
                     min={0.8}
                     max={1}
                     step={0.01}
-                    value={draft.selectors.min_application_confidence}
+                    value={confidenceInput}
                     onChange={(event) => {
-                      const val = Number(event.target.value);
-                      if (Number.isFinite(val)) {
-                        setVisual((current) => ({
-                          ...current,
-                          selectors: {
-                            ...current.selectors,
-                            min_application_confidence: val,
-                          },
-                        }));
+                      const raw = event.target.value;
+                      setConfidenceInput(raw);
+                      setValidation(null);
+                      setValidationError(null);
+                      const trimmed = raw.trim();
+                      const val = Number(trimmed);
+                      if (
+                        trimmed !== "" &&
+                        Number.isFinite(val) &&
+                        val >= 0.8 &&
+                        val <= 1
+                      ) {
+                        setDraft((current) =>
+                          withVisualScope({
+                            ...current,
+                            selectors: {
+                              ...current.selectors,
+                              min_application_confidence: val,
+                            },
+                          }),
+                        );
                       }
                     }}
                   />

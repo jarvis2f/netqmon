@@ -646,31 +646,40 @@ async fn set_enabled(
         Err(response) => return response,
     };
     let worker_state = state.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || -> Result<_, Box<Response>> {
         let app_categories = if request.enabled {
-            worker_state
+            let detail = worker_state
                 .policy_service
                 .detail(&id)
-                .ok()
-                .and_then(|detail| {
-                    application_categories_catalog(&worker_state, &detail.policy.spec.gateway_id)
-                        .ok()
-                })
+                .map_err(|error| Box::new(failure(error)))?;
+            let spec = &detail.policy.spec;
+            let needs_catalog = spec.action.kind == super::model::ActionKind::Limit
+                && (!spec.selectors.applications.is_empty()
+                    || !spec.selectors.categories.is_empty());
+            if needs_catalog {
+                Some(
+                    application_categories_catalog(&worker_state, &spec.gateway_id)
+                        .map_err(|error| Box::new(policy_lookup_failure(error)))?,
+                )
+            } else {
+                None
+            }
         } else {
             None
         };
-        worker_state.policy_service.set_enabled_with_catalog(
+        Ok(worker_state.policy_service.set_enabled_with_catalog(
             &id,
             request.enabled,
             &session.user_id,
             expected_revision,
             expected_version,
             app_categories.as_ref(),
-        )
+        ))
     })
     .await;
     match result {
-        Ok(mutation) => mutation_response(&state, mutation, StatusCode::OK, &[]),
+        Ok(Ok(mutation)) => mutation_response(&state, mutation, StatusCode::OK, &[]),
+        Ok(Err(response)) => *response,
         Err(error) => {
             tracing::error!(%error, "policy toggle worker failed");
             store_unavailable()
@@ -951,6 +960,8 @@ fn policy_options(
 
     let classifier = inner.classifier.clone();
     if matches!(kind, "applications" | "categories") {
+        let clickhouse = inner.storage.clickhouse_storage().cloned();
+        drop(inner);
         let mut candidate_ids = BTreeSet::new();
         if kind == "categories" {
             for category in STANDARD_POLICY_CATEGORIES {
@@ -972,19 +983,15 @@ fn policy_options(
             }
         }
         if let Some(traffic) = &state.traffic_queries {
-            drop(inner);
             let observed = crate::query_api::store::serve_result(traffic, |queries| {
                 queries
                     .policy_named_ids(&gateway_id, kind)
                     .map_err(PolicyLookupError::from)
             })?;
             candidate_ids.extend(observed);
-        } else if let Some(clickhouse) = inner.storage.clickhouse_storage().cloned() {
-            drop(inner);
+        } else if let Some(clickhouse) = clickhouse {
             let observed = clickhouse_named_ids(&clickhouse, &gateway_id, kind)?;
             candidate_ids.extend(observed);
-        } else {
-            drop(inner);
         }
         if kind == "applications" && !search.is_empty() {
             let lowered = search.to_ascii_lowercase();
@@ -1245,20 +1252,6 @@ fn options_result(query: &PolicyOptionsQuery<'_>) -> Result<Value, String> {
             query.page_size,
             query.offset,
         )?,
-        "applications" => option_applications(
-            query.storage,
-            query.gateway_id,
-            query.search,
-            query.page_size,
-            query.offset,
-        )?,
-        "categories" => option_categories(
-            query.storage,
-            query.gateway_id,
-            query.search,
-            query.page_size,
-            query.offset,
-        )?,
         _ => return Err("unsupported option kind".to_owned()),
     };
     Ok(json!({
@@ -1330,61 +1323,6 @@ fn option_clients(
         .collect())
 }
 
-fn option_applications(
-    storage: &Storage,
-    gateway_id: &str,
-    search: &str,
-    page_size: u32,
-    offset: i64,
-) -> Result<Vec<Value>, String> {
-    let clickhouse = storage
-        .clickhouse_storage()
-        .ok_or_else(|| "traffic query engine required for local policy options".to_owned())?;
-    let filter = clickhouse_search("application_id", search);
-    let ids: Vec<String> = clickhouse_rows(clickhouse, &format!(
-        "SELECT application_id FROM (
-            SELECT application_id FROM flow_sessions FINAL WHERE gateway_id = {} AND application_id NOT IN ('unknown', '') AND NOT startsWith(application_id, 'protocol:')
-            UNION DISTINCT SELECT application_id FROM traffic_application_minute FINAL WHERE gateway_id = {} AND application_id NOT IN ('unknown', '') AND NOT startsWith(application_id, 'protocol:')
-         ) WHERE {}
-         ORDER BY application_id LIMIT {} OFFSET {}",
-        clickhouse_literal(gateway_id), clickhouse_literal(gateway_id), filter, page_size, offset
-    ))?
-    .into_iter()
-    .filter_map(|row| row["application_id"].as_str().map(str::to_owned))
-    .collect();
-    Ok(ids
-        .into_iter()
-        .map(|id| json!({ "id": id, "name": id }))
-        .collect())
-}
-
-fn option_categories(
-    storage: &Storage,
-    gateway_id: &str,
-    search: &str,
-    page_size: u32,
-    offset: i64,
-) -> Result<Vec<Value>, String> {
-    let clickhouse = storage
-        .clickhouse_storage()
-        .ok_or_else(|| "traffic query engine required for local policy options".to_owned())?;
-    let filter = clickhouse_search("category_id", search);
-    let ids: Vec<String> = clickhouse_rows(clickhouse, &format!(
-        "SELECT category_id FROM (
-            SELECT category_id FROM flow_sessions FINAL WHERE gateway_id = {} AND category_id IS NOT NULL AND category_id != '' AND category_id != 'unknown'
-            UNION DISTINCT SELECT category_id FROM traffic_application_minute FINAL WHERE gateway_id = {} AND category_id IS NOT NULL AND category_id != '' AND category_id != 'unknown'
-         ) WHERE {} ORDER BY category_id LIMIT {} OFFSET {}",
-        clickhouse_literal(gateway_id), clickhouse_literal(gateway_id), filter, page_size, offset
-    ))?
-    .into_iter()
-    .filter_map(|row| row["category_id"].as_str().map(str::to_owned))
-    .collect();
-    Ok(ids
-        .into_iter()
-        .map(|id| json!({ "id": id, "name": id }))
-        .collect())
-}
-
 fn items_total(
     storage: &Storage,
     gateway_id: &str,
@@ -1398,9 +1336,6 @@ fn items_total(
                  AND (?2 = '' OR instr(lower(hex(mac)), lower(replace(?2, ':', ''))) > 0 OR instr(lower(display_name), lower(?2)) > 0 OR instr(lower(hostname), lower(?2)) > 0)",
                 params![gateway_id, search], |row| row.get(0),
             ).map_err(|error| error.to_string())?,
-            "applications" | "categories" => {
-                return Err("traffic query engine required for local policy options".to_owned());
-            }
             _ => return Err("unsupported option kind".to_owned()),
         };
         return Ok(u64::try_from(count).unwrap_or(0));
@@ -1418,20 +1353,6 @@ fn items_total(
                 "SELECT count() AS total FROM devices FINAL WHERE gateway_id = {} AND {filter}",
                 clickhouse_literal(gateway_id)
             )
-        }
-        "applications" => {
-            let filter = clickhouse_search("application_id", search);
-            format!("SELECT count() AS total FROM (
-                SELECT application_id FROM flow_sessions FINAL WHERE gateway_id = {} AND application_id NOT IN ('unknown', '') AND NOT startsWith(application_id, 'protocol:')
-                UNION DISTINCT SELECT application_id FROM traffic_application_minute FINAL WHERE gateway_id = {} AND application_id NOT IN ('unknown', '') AND NOT startsWith(application_id, 'protocol:')
-             ) WHERE {filter}", clickhouse_literal(gateway_id), clickhouse_literal(gateway_id))
-        }
-        "categories" => {
-            let filter = clickhouse_search("category_id", search);
-            format!("SELECT count() AS total FROM (
-                SELECT category_id FROM flow_sessions FINAL WHERE gateway_id = {} AND category_id IS NOT NULL AND category_id != '' AND category_id != 'unknown'
-                UNION DISTINCT SELECT category_id FROM traffic_application_minute FINAL WHERE gateway_id = {} AND category_id IS NOT NULL AND category_id != '' AND category_id != 'unknown'
-             ) WHERE {filter}", clickhouse_literal(gateway_id), clickhouse_literal(gateway_id))
         }
         _ => return Err("unsupported option kind".to_owned()),
     };
@@ -1706,18 +1627,27 @@ fn validate_spec(
     } else {
         None
     };
-    if include_overlap_issue
-        && errors.is_empty()
-        && let Err(PolicyFailure::LimitOverlapUnsupported) =
-            state
-                .policy_service
-                .check_overlap(&spec, exclude_policy_id, app_categories.as_ref())
-    {
-        errors.push(ValidationIssue {
-            path: "action".to_owned(),
-            code: "limit_overlap_unsupported".to_owned(),
-            message: "application-level limits must not overlap for the same client".to_owned(),
-        });
+    if include_overlap_issue && errors.is_empty() {
+        match state
+            .policy_service
+            .check_overlap(&spec, exclude_policy_id, app_categories.as_ref())
+        {
+            Ok(()) => {}
+            Err(PolicyFailure::LimitOverlapUnsupported) => {
+                errors.push(ValidationIssue {
+                    path: "action".to_owned(),
+                    code: "limit_overlap_unsupported".to_owned(),
+                    message: "application-level limits must not overlap for the same client"
+                        .to_owned(),
+                });
+            }
+            Err(PolicyFailure::Store(message)) => {
+                return Err(PolicyLookupError::Storage(message));
+            }
+            Err(other) => {
+                return Err(PolicyLookupError::Storage(format!("{other:?}")));
+            }
+        }
     }
     let mut warnings = Vec::new();
     if spec.action.kind == super::model::ActionKind::Allow {

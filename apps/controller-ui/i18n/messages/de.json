@@ -2247,6 +2247,7 @@
       "optionsCapped": "{shown} von {total} angezeigt. Suchen Sie, um die Liste einzugrenzen.",
       "minApplicationConfidence": "Minimale Anwendungskonfidenz",
       "minApplicationConfidenceHelp": "Mindestkonfidenz (0,80–1,00), bevor eine Anwendungs- oder Kategorierichtlinie greift.",
+      "confidenceRangeError": "Geben Sie einen Konfidenzwert zwischen 0.80 und 1.00 ein.",
       "priorityRequired": "Geben Sie eine ganzzahlige Priorität zwischen 0 und 1000 ein.",
       "priorityRangeError": "Die Priorität muss eine Ganzzahl zwischen 0 und 1000 sein.",
       "rateUnit": "Rateneinheit",

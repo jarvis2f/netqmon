@@ -2247,6 +2247,7 @@
       "optionsCapped": "Affichage de {shown} sur {total}. Recherchez pour affiner la liste.",
       "minApplicationConfidence": "Confiance minimale d'application",
       "minApplicationConfidenceHelp": "Confiance minimale (0,80–1,00) requise avant qu'une politique d'application ou de catégorie ne s'applique.",
+      "confidenceRangeError": "Saisissez une valeur de confiance comprise entre 0.80 et 1.00.",
       "priorityRequired": "Saisissez une priorité entière entre 0 et 1000.",
       "priorityRangeError": "La priorité doit être un entier entre 0 et 1000.",
       "rateUnit": "Unité de débit",

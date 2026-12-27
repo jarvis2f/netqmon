@@ -1148,24 +1148,23 @@ test.describe("traffic policies", () => {
       page.getByTestId("policy-flow-enforcement-stats"),
     ).toContainText("partial_alias_coverage: 2");
 
-    // Wait for next 5s poll to transition to emergency_disabled banner & failed row without manual refresh
-    await expect(page.getByTestId("policy-anomaly-banner")).toBeVisible({
-      timeout: 10_000,
-    });
-    await expect(page.getByTestId("policy-anomaly-banner")).toContainText(
-      "rm -f /etc/netqmon/policy.disabled",
-    );
-
-    // Detail drawer prominently shows execution diagnostic + client name + sampled timestamp
+    // Open detail drawer before the next 5s poll to verify live deployment merge into both
+    // the open detail drawer and the background table / anomaly banner.
     await page.getByRole("button", { name: "Live status policy" }).click();
     const detail = page.getByRole("dialog");
     await expect(detail.getByTestId("policy-detail-diagnostic")).toContainText(
       "emergency_disabled",
+      { timeout: 10_000 },
     );
     await expect(detail.getByTestId("policy-block-metric-row")).toContainText(
       "Office Laptop",
     );
     await detail.getByRole("button", { name: "Close property panel" }).click();
+
+    await expect(page.getByTestId("policy-anomaly-banner")).toBeVisible();
+    await expect(page.getByTestId("policy-anomaly-banner")).toContainText(
+      "rm -f /etc/netqmon/policy.disabled",
+    );
 
     // Gateway audit log lists events including republish
     await page.getByRole("button", { name: "Republish after restore" }).click();
@@ -1202,5 +1201,168 @@ test.describe("traffic policies", () => {
     ).toBeVisible();
     await preview.getByRole("button", { name: "Run preview" }).click();
     await expect(preview.getByText(/YouTube cap \(Draft\)/)).toBeVisible();
+  });
+
+  test("keeps import dialog open with error and refreshes table on partial batch failure", async ({
+    page,
+  }) => {
+    await openPolicies(page);
+
+    let postCount = 0;
+    await page.route("**/api/policies", async (route) => {
+      if (route.request().method() !== "POST") {
+        await route.continue();
+        return;
+      }
+      postCount += 1;
+      if (postCount === 2) {
+        await route.fulfill({
+          status: 409,
+          contentType: "application/json",
+          body: JSON.stringify({
+            error: {
+              code: "limit_overlap_unsupported",
+              message:
+                "application-level limits must not overlap for the same client",
+            },
+          }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.getByRole("button", { name: "Import YAML" }).click();
+    const dialog = page.getByRole("dialog", {
+      name: "Import policies from YAML",
+    });
+    const batchYaml = [
+      "schema_version: 1",
+      "gateway_id: openwrt-dev",
+      "name: Imported first policy",
+      'description: ""',
+      "enabled: false",
+      "priority: 500",
+      "network:",
+      "  scope: internet",
+      "  direction: both",
+      "selectors:",
+      "  clients:",
+      "    - AA:BB:CC:DD:EE:01",
+      "  applications: []",
+      "  categories: []",
+      "  min_application_confidence: 0.8",
+      "action:",
+      "  type: block",
+      "  download_bps: null",
+      "  upload_bps: null",
+      "schedule: null",
+      "---",
+      "schema_version: 1",
+      "gateway_id: openwrt-dev",
+      "name: Imported overlapping policy",
+      'description: ""',
+      "enabled: true",
+      "priority: 500",
+      "network:",
+      "  scope: internet",
+      "  direction: both",
+      "selectors:",
+      "  clients:",
+      "    - AA:BB:CC:DD:EE:01",
+      "  applications:",
+      "    - youtube",
+      "  categories: []",
+      "  min_application_confidence: 0.8",
+      "action:",
+      "  type: limit",
+      "  download_bps: 10000000",
+      "  upload_bps: null",
+      "schedule: null",
+    ].join("\n");
+
+    await dialog.locator("textarea").fill(batchYaml);
+    await dialog.getByRole("button", { name: "Validate documents" }).click();
+    await expect(dialog.getByText("Valid", { exact: true })).toHaveCount(2);
+    await dialog.getByRole("button", { name: "Import 2 valid" }).click();
+
+    // Dialog stays open showing partial failure error; success notice must NOT appear.
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole("alert")).toContainText(
+      "limit_overlap_unsupported",
+    );
+    await expect(dialog.getByRole("alert")).toContainText("1");
+    await expect(page.getByText("Imported 1 policy(ies).")).toHaveCount(0);
+
+    // Close dialog and confirm the first policy was refreshed into the background table.
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(
+      page.getByText("Imported first policy", { exact: true }),
+    ).toBeVisible();
+
+    // Reopening the import dialog starts with clean reset state.
+    await page.getByRole("button", { name: "Import YAML" }).click();
+    const reopened = page.getByRole("dialog", {
+      name: "Import policies from YAML",
+    });
+    await expect(reopened.locator("textarea")).toHaveValue("");
+    await expect(reopened.getByRole("alert")).toHaveCount(0);
+  });
+
+  test("refreshes policy list after closing editor when a remote revision bump occurred", async ({
+    page,
+  }) => {
+    await openPolicies(page);
+    await page.getByRole("button", { name: "New policy" }).first().click();
+    const editor = page.getByRole("dialog", { name: "Create traffic policy" });
+    await expect(editor).toBeVisible();
+
+    const deploymentPollPromise = page.waitForResponse(
+      (response) =>
+        response.request().method() === "GET" &&
+        new URL(response.url()).pathname === "/api/policies/deployment",
+    );
+
+    // Create a policy remotely while the editor is open to bump desired_revision.
+    const createResp = await page
+      .context()
+      .request.post(`${PLAYWRIGHT_ORIGIN}/api/policies`, {
+        headers: {
+          origin: PLAYWRIGHT_ORIGIN,
+          "content-type": "application/json",
+          "if-match": '"rev:0"',
+        },
+        data: {
+          schema_version: 1,
+          gateway_id: gatewayId,
+          name: "Remote background policy",
+          description: "created while editor open",
+          enabled: false,
+          priority: 500,
+          network: { scope: "internet", direction: "both" },
+          selectors: {
+            clients: ["AA:BB:CC:DD:EE:01"],
+            applications: [],
+            categories: [],
+            min_application_confidence: 0.8,
+          },
+          action: { type: "block", download_bps: null, upload_bps: null },
+          schedule: null,
+        },
+      });
+    expect(createResp.status()).toBe(201);
+
+    // Wait for a 5s deployment poll to observe the bumped desired_revision while editor is open.
+    const pollResp = await deploymentPollPromise;
+    const pollJson = await pollResp.json();
+    expect(pollJson.data.desired_revision).toBe(1);
+
+    // Closing the editor must reload the list so the remote policy appears automatically.
+    await editor.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(editor).toHaveCount(0);
+    await expect(
+      page.getByText("Remote background policy", { exact: true }),
+    ).toBeVisible();
   });
 });

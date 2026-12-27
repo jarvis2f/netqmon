@@ -185,6 +185,9 @@ export async function readApiErrorMessage(
   try {
     const payload = (await response.json()) as ApiErrorPayload;
     const err = payload?.error;
+    // Overview diagnostics intentionally preserve the localized `fallback` for bare string
+    // error envelopes (e.g. 503 `{ error: "unavailable" }`); policy/mutation callers use
+    // `extractApiError()` to surface string BFF errors directly.
     if (!err || typeof err === "string") return fallback;
     if (err.code === "query_budget_exceeded") {
       const resource = err.details?.resource;

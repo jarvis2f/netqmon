@@ -2247,6 +2247,7 @@
       "optionsCapped": "全 {total} 件中 {shown} 件を表示しています。検索して絞り込んでください。",
       "minApplicationConfidence": "最小アプリ識別信頼度",
       "minApplicationConfidenceHelp": "アプリまたはカテゴリポリシーが一致するために必要な最小信頼度（0.80–1.00）。",
+      "confidenceRangeError": "0.80 から 1.00 の間の信頼度を入力してください。",
       "priorityRequired": "0〜1000 の整数で優先度を入力してください。",
       "priorityRangeError": "優先度は 0〜1000 の整数である必要があります。",
       "rateUnit": "帯域単位",
