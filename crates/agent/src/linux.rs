@@ -882,6 +882,8 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         config.interface_counter_min_bytes,
         config.interface_counter_max_unaccounted_ratio,
     );
+    #[cfg(feature = "qos-client-priority")]
+    let mut pending_priority_membership_sync = false;
 
     log_info(
         log_level,
@@ -930,6 +932,10 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                 Ok(refreshed_observation) => {
                     let refreshed_is_empty = refreshed_observation.is_empty();
                     let interfaces_changed = refreshed_observation != observation_interfaces;
+                    #[cfg(feature = "qos-client-priority")]
+                    if interfaces_changed {
+                        pending_priority_membership_sync = true;
+                    }
                     if interfaces_changed || !hooks_attached {
                         #[cfg(feature = "qos-client-path-probe")]
                         if let Some(probe) = &mut qos_path_probe {
@@ -1089,11 +1095,12 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                                                 ),
                                             );
                                             #[cfg(feature = "qos-client-priority")]
-                                            if interfaces_changed
+                                            if pending_priority_membership_sync
                                                 && let Some(tx) = &priority_membership_tx
                                             {
                                                 let _ =
                                                     tx.send(Some(observation_interfaces.clone()));
+                                                pending_priority_membership_sync = false;
                                             }
                                         }
                                     }

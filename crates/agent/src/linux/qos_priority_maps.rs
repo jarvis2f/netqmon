@@ -518,6 +518,18 @@ fn collect_internal_networks(
         }
     };
 
+    let mut excluded_prefixes = Vec::new();
+    for network in config
+        .topology_networks
+        .iter()
+        .filter(|network| matches!(network.role.as_str(), "wan" | "ignore"))
+    {
+        let (address, prefix_len) = parse_network_prefix(&network.subnet)?;
+        if let Ok(prefix) = NetworkPrefix::new(address, prefix_len) {
+            excluded_prefixes.push(prefix);
+        }
+    }
+
     for network in config
         .topology_networks
         .iter()
@@ -525,29 +537,52 @@ fn collect_internal_networks(
     {
         let (address, prefix_len) = parse_network_prefix(&network.subnet)?;
         let prefix = NetworkPrefix::new(address, prefix_len).map_err(anyhow::Error::msg)?;
-        insert_discovered(prefix);
+        if prefix.prefix_length > 0 {
+            insert_discovered(prefix);
+        }
     }
 
     if let Some(snapshot) = topology {
+        for segment in &snapshot.segments {
+            if matches!(segment.role, SegmentRole::Wan | SegmentRole::Ignore) {
+                excluded_prefixes.push(segment.subnet);
+            }
+        }
         for segment in snapshot.segments.iter().filter(|segment| {
             matches!(
                 segment.role,
                 SegmentRole::Lan | SegmentRole::RoutedLan | SegmentRole::Tunnel
             )
         }) {
-            insert_discovered(segment.subnet);
+            if segment.subnet.prefix_length > 0 {
+                insert_discovered(segment.subnet);
+            }
         }
-        // Include LAN interface addresses (e.g. DHCPv6 delegated prefixes or
-        // directly configured subnets) even when no explicit TOML override exists.
-        for iface in snapshot.interfaces.iter().filter(|iface| {
-            iface.name == config.interface || config.interfaces.contains(&iface.name)
-        }) {
+        // Include primary LAN interface addresses (e.g. DHCPv6 delegated prefixes or
+        // directly configured subnets) even when no explicit TOML override exists,
+        // while excluding /0 and any prefix assigned to a WAN/ignore segment.
+        for iface in snapshot
+            .interfaces
+            .iter()
+            .filter(|iface| iface.name == config.interface)
+        {
             for &(address, prefix_len) in &iface.addresses {
-                if address.is_loopback() || address.is_unspecified() || is_link_local(address) {
+                if prefix_len == 0
+                    || address.is_loopback()
+                    || address.is_unspecified()
+                    || is_link_local(address)
+                {
                     continue;
                 }
                 if let Ok(prefix) = NetworkPrefix::new(address, prefix_len) {
-                    insert_discovered(prefix);
+                    let is_excluded = excluded_prefixes.iter().any(|excluded| {
+                        *excluded == prefix
+                            || (excluded.prefix_length <= prefix.prefix_length
+                                && excluded.contains(prefix.network))
+                    });
+                    if !is_excluded {
+                        insert_discovered(prefix);
+                    }
                 }
             }
         }

@@ -337,6 +337,8 @@ int netqmon_qos_priority_ifb(struct __sk_buff *skb)
 {
 #ifdef NETQMON_QOS_PATH_PROBE
     qos_path_observe(skb, NETQMON_HOOK_EGRESS);
+#else
+    (void)skb;
 #endif
     return -1;
 }

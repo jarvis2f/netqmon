@@ -84,6 +84,11 @@ fn recovery_interfaces(agent_interfaces: &[String], layout: &DeliveryLayout) -> 
     interfaces
 }
 
+struct ApplyOutcome {
+    selection: PrioritySelection,
+    expired: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RuntimeConfig {
@@ -2581,10 +2586,6 @@ impl PriorityRuntime {
             })
     }
 
-    pub(crate) fn client_delivery_map(&self) -> DeliverySnapshot {
-        delivery_snapshot_for_layout(&self.layout)
-    }
-
     pub(crate) fn delivery_snapshot_handle(&self) -> Arc<Mutex<DeliverySnapshot>> {
         Arc::clone(&self.delivery_snapshot)
     }
@@ -3426,7 +3427,10 @@ impl PriorityRuntime {
         flow_bpf_ready: bool,
     ) -> PolicyWireFrame {
         match self.apply(snapshot, gateway) {
-            Ok(mut selection) => {
+            Ok(ApplyOutcome {
+                mut selection,
+                expired,
+            }) => {
                 let client_block_degraded = !selection.blocked_macs.is_empty()
                     && self.client_block_capability() != PolicyCapability::Supported;
                 if client_block_degraded {
@@ -3456,6 +3460,20 @@ impl PriorityRuntime {
                         }
                     }
                 }
+                let ack_status = if expired {
+                    PolicyAckStatus::Failed
+                } else if selection.results.iter().any(|result| {
+                    matches!(
+                        result.status,
+                        PolicyResultStatus::Failed
+                            | PolicyResultStatus::Unsupported
+                            | PolicyResultStatus::Degraded
+                    )
+                }) {
+                    PolicyAckStatus::Partial
+                } else {
+                    PolicyAckStatus::Applied
+                };
                 crate::policy::executor::priority_policy_ack(
                     snapshot,
                     boot_id,
@@ -3467,18 +3485,7 @@ impl PriorityRuntime {
                             PolicyCapability::Supported
                         },
                     ),
-                    if selection.results.iter().any(|result| {
-                        matches!(
-                            result.status,
-                            PolicyResultStatus::Failed
-                                | PolicyResultStatus::Unsupported
-                                | PolicyResultStatus::Degraded
-                        )
-                    }) {
-                        PolicyAckStatus::Partial
-                    } else {
-                        PolicyAckStatus::Applied
-                    },
+                    ack_status,
                     selection.results,
                 )
             }
@@ -3488,7 +3495,7 @@ impl PriorityRuntime {
         }
     }
 
-    fn apply(&mut self, snapshot: &PolicyWireFrame, gateway: &str) -> Result<PrioritySelection> {
+    fn apply(&mut self, snapshot: &PolicyWireFrame, gateway: &str) -> Result<ApplyOutcome> {
         if self.shutdown_done {
             bail!("priority_runtime_stopped");
         }
@@ -3554,24 +3561,30 @@ impl PriorityRuntime {
             if self.expired_snapshot_identity.as_ref() == Some(&snapshot_identity)
                 && !self.force_reapply
             {
-                return Ok(selection);
+                return Ok(ApplyOutcome {
+                    selection,
+                    expired: true,
+                });
             }
             self.maps
                 .lock()
                 .map_err(|_| anyhow!("priority map lock poisoned"))?
                 .publish_empty()?;
+            if let Some(old) = old {
+                self.active = Some(old);
+            }
             if let Some(plan) = self.active_plan.take() {
                 let empty = empty_priority_plan(&plan);
                 self.active_plan = Some(empty);
                 let _ = self.prune_unused_classes_after_flow_reset();
             }
-            if let Some(old) = old {
-                self.active = Some(old);
-            }
             self.expired_snapshot_identity = Some(snapshot_identity);
             self.force_reapply = false;
             let _ = self.write_evidence("expired");
-            return Ok(selection);
+            return Ok(ApplyOutcome {
+                selection,
+                expired: true,
+            });
         }
         self.expired_snapshot_identity = None;
 
@@ -3593,18 +3606,24 @@ impl PriorityRuntime {
 
         let delivery_changed = layout.client_delivery != self.layout.client_delivery
             || layout.unresolved_clients != self.layout.unresolved_clients;
+        let snapshot_identity_changed = old.as_ref().is_none_or(|old| {
+            old.controller_epoch != identity.1
+                || old.config_revision != identity.2
+                || old.bundle_generation != identity.3
+                || old.checksum != identity.4
+        });
         if let Some(old) = &old
-            && old.controller_epoch == identity.1
-            && old.config_revision == identity.2
-            && old.bundle_generation == identity.3
-            && old.checksum == identity.4
+            && !snapshot_identity_changed
             && now < old.expires_at_ms
             && !self.force_reapply
             && !delivery_changed
             && self.active_plan.is_some()
         {
             self.active = Some(old.clone());
-            return Ok(selection);
+            return Ok(ApplyOutcome {
+                selection,
+                expired: false,
+            });
         }
 
         let previous_leases = old
@@ -3805,13 +3824,18 @@ impl PriorityRuntime {
                 "priority state commit failed: {error}; map rollback: {map_rollback:?}; queue rollback: {queue_rollback:?}"
             ));
         }
+        let app_classes_changed = old
+            .as_ref()
+            .is_none_or(|old| old.application_classes != next.application_classes);
         self.active = Some(next);
         self.active_plan = Some(plan);
         self.layout = layout;
         self.force_reapply = false;
         self.refresh_delivery_snapshot();
-        if delivery_changed {
-            // Reclaim stale classes left on a previous bridge port after client roaming.
+        if delivery_changed && !snapshot_identity_changed && !app_classes_changed {
+            // Reclaim stale classes left on a previous bridge port after pure FDB roaming.
+            // When snapshot or application classes changed, receiver.rs resets flow_verdict_map
+            // first and then invokes prune_unused_classes_after_flow_reset().
             let _ = self.prune_unused_classes_after_flow_reset();
         }
         if let Err(error) = fs::remove_file(&self.journal_path) {
@@ -3820,7 +3844,10 @@ impl PriorityRuntime {
             }
         }
         self.write_evidence("applied")?;
-        Ok(selection)
+        Ok(ApplyOutcome {
+            selection,
+            expired: false,
+        })
     }
 
     fn port_capacities(&self) -> Result<BTreeMap<u32, u64>> {
@@ -4291,6 +4318,49 @@ impl PriorityRuntime {
             .map(|owned| (owned.port.ifindex, owned.clone()))
             .collect::<BTreeMap<_, _>>();
 
+        // Pre-validate all newly added ports before mutating existing ports or kernel state.
+        let mut added_ports = Vec::new();
+        for port in &refreshed.egress_ports {
+            let already_owned = self
+                .ports
+                .iter()
+                .any(|owned| owned.port.ifindex == port.ifindex && owned.port.name == port.name);
+            if already_owned {
+                continue;
+            }
+            if !valid_runtime_name(&port.name, self.config.allow_initial_namespace) {
+                bail!(
+                    "priority_private_interface_required: added port {} is not allowed",
+                    port.name
+                );
+            }
+            if has_tcx_attachment(port.ifindex) {
+                bail!(
+                    "priority_attach_order_unverified: a TCX program is attached to {}",
+                    port.name
+                );
+            }
+            crate::policy::capacity::effective(
+                &port.name,
+                self.agent
+                    .policy_interface_capacity_bps
+                    .get(&port.name)
+                    .copied(),
+            )
+            .map_err(|reason| anyhow!("priority_capacity_unknown: {}: {reason}", port.name))?;
+            ensure_no_hw_tc_offload(&port.name, false)?;
+            verify_no_foreign_filters_on_hotplug_port(
+                &port.name,
+                self.agent.attach_order.tc_handle,
+            )?;
+            let qdiscs = parse_json(
+                &tc(&["-j", "qdisc", "show", "dev", &port.name])?,
+                "hotplug LAN qdisc",
+            )?;
+            let original_root = capture_original_root(&qdiscs)?;
+            added_ports.push((port.clone(), original_root));
+        }
+
         // 1. Clean up removed ports (and ports whose ifindex changed).
         for (ifindex, owned) in &old_ports_by_ifindex {
             let still_present = new_ports_by_ifindex
@@ -4343,46 +4413,19 @@ impl PriorityRuntime {
             .context("invalid priority matcher pin path")?
             .to_owned();
         let priority_str = self.priority.to_string();
-        for port in &refreshed.egress_ports {
-            let already_owned = self
-                .ports
-                .iter()
-                .any(|owned| owned.port.ifindex == port.ifindex && owned.port.name == port.name);
-            if already_owned {
-                continue;
+        let mut attach_error: Option<anyhow::Error> = None;
+        for (port, original_root) in added_ports {
+            if let Err(error) = self.add_root(&port.name, classid::DOWNLOAD_MAJOR, &original_root) {
+                attach_error = Some(error);
+                break;
             }
-            if !valid_runtime_name(&port.name, self.config.allow_initial_namespace) {
-                bail!(
-                    "priority_private_interface_required: added port {} is not allowed",
-                    port.name
-                );
+            if let Err(error) = self.ensure_clsact(&port.name) {
+                let _ = self.remove_owned_root(&port.name, classid::DOWNLOAD_MAJOR, &original_root);
+                self.owned_roots
+                    .remove(&(port.name.clone(), classid::DOWNLOAD_MAJOR));
+                attach_error = Some(error);
+                break;
             }
-            if has_tcx_attachment(port.ifindex) {
-                bail!(
-                    "priority_attach_order_unverified: a TCX program is attached to {}",
-                    port.name
-                );
-            }
-            crate::policy::capacity::effective(
-                &port.name,
-                self.agent
-                    .policy_interface_capacity_bps
-                    .get(&port.name)
-                    .copied(),
-            )
-            .map_err(|reason| anyhow!("priority_capacity_unknown: {}: {reason}", port.name))?;
-            ensure_no_hw_tc_offload(&port.name, false)?;
-            verify_no_foreign_filters_on_hotplug_port(
-                &port.name,
-                self.agent.attach_order.tc_handle,
-            )?;
-            let qdiscs = parse_json(
-                &tc(&["-j", "qdisc", "show", "dev", &port.name])?,
-                "hotplug LAN qdisc",
-            )?;
-            let original_root = capture_original_root(&qdiscs)?;
-            self.add_root(&port.name, classid::DOWNLOAD_MAJOR, &original_root)?;
-            self.ensure_clsact(&port.name)?;
             if let Err(error) = tc(&[
                 "filter",
                 "add",
@@ -4408,12 +4451,14 @@ impl PriorityRuntime {
                 let _ = self.remove_owned_root(&port.name, classid::DOWNLOAD_MAJOR, &original_root);
                 self.owned_roots
                     .remove(&(port.name.clone(), classid::DOWNLOAD_MAJOR));
-                return Err(error).with_context(|| {
-                    format!("attach priority matcher on hotplugged {}", port.name)
-                });
+                attach_error = Some(error.context(format!(
+                    "attach priority matcher on hotplugged {}",
+                    port.name
+                )));
+                break;
             }
             self.matcher_attached.push(port.clone());
-            {
+            let map_result = (|| -> Result<()> {
                 let maps = self
                     .maps
                     .lock()
@@ -4422,15 +4467,34 @@ impl PriorityRuntime {
                     .update(&port.ifindex.to_ne_bytes(), &[1], MapFlags::ANY)?;
                 maps.roots
                     .update(&port.ifindex.to_ne_bytes(), &[1], MapFlags::ANY)?;
+                Ok(())
+            })();
+            if let Err(error) = map_result {
+                let _ =
+                    remove_owned_filter_filtered(&port.name, "ingress", MATCHER_HANDLE_ID, None);
+                self.matcher_attached
+                    .retain(|item| item.ifindex != port.ifindex);
+                let _ = self.remove_owned_root(&port.name, classid::DOWNLOAD_MAJOR, &original_root);
+                self.owned_roots
+                    .remove(&(port.name.clone(), classid::DOWNLOAD_MAJOR));
+                attach_error = Some(error);
+                break;
             }
             self.ports.push(OwnedPort {
-                port: port.clone(),
+                port,
                 original_root,
             });
         }
 
-        self.layout.ingress_ports = refreshed.ingress_ports;
-        self.layout.egress_ports = refreshed.egress_ports;
+        // Keep self.layout synchronized with the actual attached port set even on partial attach error.
+        let mut attached_ports = self
+            .ports
+            .iter()
+            .map(|owned| owned.port.clone())
+            .collect::<Vec<_>>();
+        attached_ports.sort_by(|a, b| a.name.cmp(&b.name).then(a.ifindex.cmp(&b.ifindex)));
+        self.layout.ingress_ports = attached_ports.clone();
+        self.layout.egress_ports = attached_ports;
         self.layout.client_delivery.retain(|_, port| {
             self.layout
                 .egress_ports
@@ -4439,8 +4503,15 @@ impl PriorityRuntime {
         });
         self.force_reapply = true;
         self.refresh_delivery_snapshot();
+        if let Some(error) = attach_error {
+            return Err(error);
+        }
         if let Some(active) = self.active.clone() {
-            let _ = self.apply(&active.snapshot, &active.gateway_id);
+            if let Err(error) = self.apply(&active.snapshot, &active.gateway_id) {
+                eprintln!(
+                    "priority policy reapply after bridge membership reconcile failed: {error:#}"
+                );
+            }
         }
         let _ = self.write_evidence("reconciled-membership");
         Ok(())
@@ -5049,6 +5120,40 @@ fn validate_application_policy_references(
     })
 }
 
+fn verify_hotplug_filter_entries(
+    entries: &[Value],
+    dev: &str,
+    hook: &str,
+    agent_hook_handle: u32,
+    expected_program: &str,
+) -> Result<()> {
+    let owned_prefs = entries
+        .iter()
+        .filter(|entry| {
+            filter_handle(entry) == Some(agent_hook_handle)
+                && entry.get("kind").and_then(Value::as_str) == Some("bpf")
+                && filter_program_name(entry)
+                    .is_some_and(|name| program_name_matches(name, expected_program))
+        })
+        .filter_map(filter_preference)
+        .collect::<BTreeSet<_>>();
+
+    for entry in entries {
+        let is_owned_agent_hook = filter_handle(entry) == Some(agent_hook_handle)
+            && entry.get("kind").and_then(Value::as_str) == Some("bpf")
+            && filter_program_name(entry)
+                .is_some_and(|name| program_name_matches(name, expected_program));
+        let is_owned_bpf_header = entry.get("kind").and_then(Value::as_str) == Some("bpf")
+            && entry.get("options").is_none()
+            && filter_handle(entry).is_none()
+            && filter_preference(entry).is_some_and(|pref| owned_prefs.contains(&pref));
+        if !is_owned_agent_hook && !is_owned_bpf_header {
+            bail!("priority_tc_conflict: foreign filter exists on {dev} {hook}");
+        }
+    }
+    Ok(())
+}
+
 fn verify_no_foreign_filters_on_hotplug_port(dev: &str, agent_hook_handle: u32) -> Result<()> {
     for (hook, expected_program) in [("ingress", "netqmon_ingress"), ("egress", "netqmon_egress")] {
         let Some(dump) = dump_filters(dev, hook)? else {
@@ -5057,15 +5162,7 @@ fn verify_no_foreign_filters_on_hotplug_port(dev: &str, agent_hook_handle: u32) 
         let Some(entries) = dump.as_array() else {
             bail!("priority_tc_conflict: invalid filter dump on {dev} {hook}");
         };
-        for entry in entries {
-            let is_owned_agent_hook = filter_handle(entry) == Some(agent_hook_handle)
-                && entry.get("kind").and_then(Value::as_str) == Some("bpf")
-                && filter_program_name(entry)
-                    .is_some_and(|name| program_name_matches(name, expected_program));
-            if !is_owned_agent_hook {
-                bail!("priority_tc_conflict: foreign filter exists on {dev} {hook}");
-            }
-        }
+        verify_hotplug_filter_entries(entries, dev, hook, agent_hook_handle, expected_program)?;
     }
     Ok(())
 }
@@ -6354,6 +6451,59 @@ mod priority_recovery_gate_tests {
         assert_eq!(
             download_clients,
             std::collections::BTreeSet::from(["02:00:00:00:aa:02".to_owned()])
+        );
+    }
+
+    #[test]
+    fn hotplug_filter_check_accepts_iproute2_bpf_header_plus_owned_instance() {
+        let entries = serde_json::json!([
+            {"protocol": "all", "pref": 49152, "kind": "bpf", "chain": 0},
+            {
+                "protocol": "all",
+                "pref": 49152,
+                "kind": "bpf",
+                "chain": 0,
+                "options": {
+                    "handle": "0x2",
+                    "bpf_name": "netqmon_ingress",
+                    "prog": {"id": 42, "name": "netqmon_ingress"}
+                }
+            }
+        ]);
+        super::verify_hotplug_filter_entries(
+            entries.as_array().unwrap(),
+            "lan2",
+            "ingress",
+            2,
+            "netqmon_ingress",
+        )
+        .expect("owned bpf header + instance should pass");
+
+        let foreign = serde_json::json!([
+            {"protocol": "all", "pref": 49152, "kind": "bpf", "chain": 0},
+            {
+                "protocol": "all",
+                "pref": 49152,
+                "kind": "bpf",
+                "chain": 0,
+                "options": {
+                    "handle": "0x2",
+                    "bpf_name": "netqmon_ingress",
+                    "prog": {"id": 42, "name": "netqmon_ingress"}
+                }
+            },
+            {"protocol": "all", "pref": 100, "kind": "u32", "chain": 0}
+        ]);
+        assert!(
+            super::verify_hotplug_filter_entries(
+                foreign.as_array().unwrap(),
+                "lan2",
+                "ingress",
+                2,
+                "netqmon_ingress",
+            )
+            .is_err(),
+            "foreign filter must be rejected"
         );
     }
 }

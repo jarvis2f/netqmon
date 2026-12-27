@@ -1131,10 +1131,15 @@ pub(crate) fn status_json(config: &AgentConfig) -> serde_json::Value {
     let priority_state =
         crate::linux::qos_priority_runtime::load_priority_state_summary(&config.policy_state_path);
     #[cfg(feature = "qos-client-priority")]
-    let priority_journal_pending = config
-        .policy_state_path
-        .with_extension("priority-journal.json")
-        .exists();
+    let priority_journal_pending = priority_state
+        .as_ref()
+        .map(|priority| priority.journal_pending)
+        .unwrap_or_else(|| {
+            config
+                .policy_state_path
+                .with_extension("priority-journal.json")
+                .exists()
+        });
     let topology = capabilities::inspect(config);
     #[cfg(feature = "qos-client-priority")]
     let policy_backend = if config.policy_client_total_enabled
@@ -1154,7 +1159,27 @@ pub(crate) fn status_json(config: &AgentConfig) -> serde_json::Value {
     };
     #[cfg(feature = "qos-client-priority")]
     let (gateway_id, config_revision, bundle_generation, checksum, policy_state_valid) =
-        if let Some(state) = state.as_ref() {
+        if policy_backend == "priority" {
+            if let Some(priority) = priority_state.as_ref() {
+                (
+                    Some(priority.gateway_id.as_str()),
+                    priority.config_revision,
+                    priority.bundle_generation,
+                    Some(priority.checksum.as_str()),
+                    true,
+                )
+            } else if let Some(state) = state.as_ref() {
+                (
+                    Some(state.gateway_id.as_str()),
+                    state.config_revision,
+                    state.bundle_generation,
+                    Some(state.checksum.as_str()),
+                    true,
+                )
+            } else {
+                (None, 0, 0, None, false)
+            }
+        } else if let Some(state) = state.as_ref() {
             (
                 Some(state.gateway_id.as_str()),
                 state.config_revision,
@@ -1245,6 +1270,16 @@ fn has_enabled_application_policy(snapshot: &PolicyWireFrame) -> bool {
 pub(crate) fn restore_command(config: &AgentConfig) -> Result<(), String> {
     if !is_root() {
         return Err("policy resume must run as root".to_owned());
+    }
+    #[cfg(feature = "qos-client-priority")]
+    let priority_requested = config.policy_client_total_enabled
+        || std::env::var_os("NETQMON_QOS_PRIORITY_CONFIG").is_some_and(|value| !value.is_empty());
+    #[cfg(feature = "qos-client-priority")]
+    if priority_requested
+        && crate::linux::qos_priority_runtime::has_valid_priority_state(&config.policy_state_path)
+    {
+        state::remove_disabled_marker(&config.policy_disabled_path)?;
+        return Ok(());
     }
     let legacy_saved = state::load_any(&config.policy_state_path)?;
     #[cfg(feature = "qos-client-priority")]
