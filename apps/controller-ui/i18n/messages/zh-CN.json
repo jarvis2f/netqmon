@@ -1903,7 +1903,32 @@
       "limits": "匹配的限速策略",
       "selected": "已选中",
       "noMatches": "没有启用的应用策略匹配这些输入。",
-      "unsupported": "能力或覆盖范围限制"
+      "unsupported": "能力或覆盖范围限制",
+      "modeLabel": "预览模式",
+      "applicationMode": "应用流量",
+      "clientMode": "仅客户端级别",
+      "testTime": "评估时间",
+      "useCurrentTime": "使用当前时间",
+      "draftBannerTitle": "正在预览未保存草稿：{name}",
+      "draftBannerHelp": "未保存草稿将作为启用状态与现有已保存策略一同评估，不会写入数据库。",
+      "unnamedDraft": "未命名策略",
+      "draftTag": "草稿",
+      "clientVerdict": "选中的客户端级别判定",
+      "clientMatches": "匹配的客户端级别策略",
+      "clientLimits": "匹配的客户端级别限速",
+      "explanations": {
+        "unsupported_scope": "应用策略仅适用于互联网流量。",
+        "application_id_unknown_fail_open": "应用未知，应用策略按默认放行处理。",
+        "no_match": "当前没有启用的应用策略匹配该客户端、应用、置信度与时间窗口。",
+        "unsupported_capability": "已匹配策略，但该网关缺少经过验证的应用流执行能力。",
+        "block_selected": "选中的应用策略将在识别后阻止该流量。",
+        "allow_selected": "选中的应用放行规则清除应用层阻止；客户端阻止和限速仍会生效。",
+        "limit_only_match": "已匹配应用策略，其动作不会产生阻止或放行判定。",
+        "client_only_no_match": "当前没有启用的客户端级别策略匹配该客户端与时间窗口。",
+        "client_block_selected": "在所评估的时间窗口内，有客户端级别阻止策略匹配该客户端。",
+        "client_limit_selected": "在所评估的时间窗口内，有一条或多条客户端级别限速策略匹配该客户端。",
+        "client_only_matched": "已匹配客户端级别策略。"
+      }
     },
     "capabilities": {
       "client_block": "客户端阻止",
@@ -2056,7 +2081,50 @@
       "agent_offline": "Collector 尚未连接到 Agent。",
       "client_block_available": "客户端阻止功能可用。",
       "client_block_has_coverage_gaps": "客户端阻止功能存在覆盖缺口。",
-      "client_block_unsupported": "此 Agent 或网络拓扑不支持客户端阻止。"
+      "client_block_unsupported": "此 Agent 或网络拓扑不支持客户端阻止。",
+      "priority_backend_failed": "客户端总限速专用执行后端应用策略失败。",
+      "priority_class_cleanup_failed": "清理接口上残留的优先级限速分类失败。",
+      "priority_class_slots_exhausted": "优先级限速分类槽位已用尽，无法为更多客户端分配。",
+      "priority_gateway_mismatch": "策略网关 ID 与优先级后端网关不匹配。",
+      "priority_identity_invalid": "一个或多个客户端身份对优先级后端无效。",
+      "priority_policy_shape_not_verified": "经过验证的优先级后端不支持此策略形态。",
+      "priority_snapshot_required": "应用优先级限速前需要有效的策略快照。",
+      "unsupported_scope": "此策略类型不支持该网络范围。",
+      "unsupported_selector": "一个或多个选择器无效或不受支持。",
+      "application_id_unknown_fail_open": "应用未知，应用级策略按默认放行处理。",
+      "invalid_application_confidence": "应用识别置信度必须在 0 到 1 之间。",
+      "application_client_selector_required": "应用级策略必须至少选择一个客户端。",
+      "unsupported_application_block": "当前网关不支持应用级流量阻止。",
+      "limit_overlap_unsupported": "已启用的应用级限速策略不能在同一客户端、目标和时间窗口内重叠。",
+      "revision_conflict": "网关策略修订版本已被并发修改。",
+      "policy_limit_exceeded": "该网关已达到 256 条策略的数量上限。",
+      "schedule_complexity_exceeded": "合并后的定时窗口展开规模超出了网关复杂度上限。",
+      "enforcement_available": "当前 Agent 支持策略执行。",
+      "enforcement_degraded": "当前 Agent 策略执行可用，但存在覆盖缺口或降级能力。",
+      "enforcement_unsupported": "当前 Agent 暂不支持任何策略执行能力。",
+      "partial_alias_coverage": "仅安装了部分观测到的流别名，Collector 将自动重试。",
+      "alias_direction_unknown": "无法确定流别名方向以执行精确策略。",
+      "alias_tuple_unverified": "观测到的流五元组无法与活跃连接核验匹配。",
+      "application_class_unresolved": "未找到匹配该流指令的活跃应用限速分类。",
+      "application_enforcement_unavailable": "Agent 当前无法执行应用流策略。",
+      "application_policy_disabled": "所引用的应用策略当前已禁用。",
+      "bpf_map_write_failed": "向内核 BPF Map 写入流裁决失败。",
+      "bpf_map_write_failure": "向内核 BPF Map 写入流裁决失败。",
+      "classification_or_command_late": "流量识别或指令下发到达时，该连接已结束。",
+      "flow_command_backpressure": "Agent 流指令队列因背压已满。",
+      "flow_command_rejected": "Agent 拒绝了该流执行指令。",
+      "flow_identity_or_alias_mismatch": "流指令身份未能匹配任何活跃内核流别名。",
+      "flow_identity_partial": "内核中仅匹配到部分客户端流身份。",
+      "flow_identity_unresolved": "无法将该流身份解析到活跃内核连接。",
+      "ifb_filter_conflict": "现有 IFB 入向过滤器与策略整形冲突。",
+      "invalid_flow_operation": "流指令操作无效。",
+      "invalid_flow_ttl": "流指令有效期无效或已过期。",
+      "invalid_policy_reference": "流指令引用了未知或未激活的策略。",
+      "proxy_alias_capacity_exceeded": "网关的代理别名追踪容量已超限。",
+      "revision_mismatch": "流指令修订版本与 Agent 当前生效的策略修订版本不匹配。",
+      "stale_flow_command": "该流指令已被更新的指令或修订版本取代。",
+      "stale_flow_command_snapshot": "该流指令属于过期的策略快照。",
+      "expired": "流指令在生效前已过期。"
     },
     "weekdays": {
       "mon": "周一",
@@ -2113,7 +2181,10 @@
       "deleteTitle": "确认删除策略",
       "deleteRisk": "要删除“{name}”吗？更新后的配置将加入下发队列，以移除 Agent 上的对应规则。",
       "saveRisk": "要保存这些修改吗？更新后的策略将加入 Agent 下发队列，可能影响互联网访问。",
-      "reloadConflict": "用服务器最新版本替换当前草稿吗？当前编辑内容将被丢弃。"
+      "reloadConflict": "用服务器最新版本替换当前草稿吗？当前编辑内容将被丢弃。",
+      "discardTitle": "放弃未保存的更改？",
+      "discardDescription": "现在关闭编辑器将会丢失尚未保存的修改。",
+      "discardAction": "放弃更改"
     },
     "editor": {
       "createTitle": "创建流量策略",
@@ -2127,7 +2198,9 @@
       "validate": "校验",
       "working": "处理中…",
       "notAppliedWarning": "保存后会将策略加入 Agent 下发队列。实际执行取决于 Agent 拓扑、offload 和当前客户端身份解析能力。",
-      "validating": "正在根据当前网关元数据校验策略…"
+      "validating": "正在根据当前网关元数据校验策略…",
+      "previewDraft": "预览草稿",
+      "validateAndSave": "校验并保存"
     },
     "fields": {
       "name": "策略名称",
@@ -2164,14 +2237,25 @@
       "days": "星期",
       "start": "开始时间",
       "end": "结束时间",
-      "crossMidnightHelp": "不接受跨午夜时段。请在高级 YAML 中拆成不同星期的窗口。",
+      "crossMidnightHelp": "支持多时间窗口、当天结束时间（24:00）以及原生跨午夜窗口（如 22:00–07:00），零点无缝衔接。",
       "desiredEnabled": "在期望配置中启用",
       "desiredEnabledHelp": "保存后将启用配置下发到 Agent。实际生效情况以 Agent 回报的执行状态为准。",
       "searchOption": "搜索{name}",
       "searchOptionPlaceholder": "搜索",
       "removeOption": "移除{name}",
       "noOptions": "没有匹配的现有元数据",
-      "optionsCapped": "显示 {shown}/{total} 项，请搜索以缩小范围。"
+      "optionsCapped": "显示 {shown}/{total} 项，请搜索以缩小范围。",
+      "minApplicationConfidence": "最低应用识别置信度",
+      "minApplicationConfidenceHelp": "应用或分类策略生效所需的最低识别置信度（0.80–1.00）。",
+      "priorityRequired": "请输入 0 到 1000 之间的整数优先级。",
+      "priorityRangeError": "优先级必须是 0 到 1000 之间的整数。",
+      "rateUnit": "速率单位",
+      "kbpsHelp": "1 Kbps = 1,000 bps（64–1,000,000 Kbps）。留空表示该方向不限速。",
+      "windowNumber": "时间窗口 {index}",
+      "addWindow": "添加时间窗口",
+      "removeWindow": "移除",
+      "endOfDay": "当天结束 (24:00)",
+      "overnightBadge": "跨午夜 → 次日 {end}"
     },
     "yaml": {
       "title": "PolicySpecV1 YAML",
@@ -2182,11 +2266,20 @@
       "lineError": "第 {line} 行，第 {column} 列：{message}",
       "visualUnsupported": "此策略无法转换为可视化配置（{path}）。请继续在高级 YAML 中编辑。",
       "invalidShape": "YAML 内容不符合 PolicySpecV1。",
-      "visualOnly": "此规则只能在高级 YAML 中编辑。"
+      "visualOnly": "此规则只能在高级 YAML 中编辑。",
+      "errors": {
+        "tooLarge": "YAML 内容超出最大允许大小。",
+        "nestingTooDeep": "YAML 嵌套深度超过 32 层。",
+        "plainOnly": "仅支持纯 YAML 映射与标量值。",
+        "unsafeKey": "不安全的映射键：{key}",
+        "indentationTooDeep": "YAML 缩进超过 64 个空格。",
+        "anchorsUnsupported": "不支持 YAML 锚点（anchors）。",
+        "aliasesUnsupported": "不支持 YAML 别名（aliases）。",
+        "customTagsUnsupported": "不支持自定义 YAML 标签。"
+      }
     },
     "validation": {
-      "validTitle": "策略有效",
-      "notEffective": "本阶段保存的策略仍处于未下发状态。"
+      "validTitle": "策略有效"
     },
     "conflict": {
       "title": "检测到并发修改",
@@ -2195,7 +2288,9 @@
       "yourDraft": "当前草稿",
       "serverVersion": "服务器版本",
       "reload": "重新载入服务器版本",
-      "refreshList": "请刷新列表后重新打开策略并对照修改。"
+      "refreshList": "请刷新列表后重新打开策略并对照修改。",
+      "createRetryDescription": "在你编辑期间，网关策略修订版本已被其他操作更新。你的草稿已保留。",
+      "retryCreate": "使用最新修订版本重试保存"
     },
     "detail": {
       "title": "策略详情",
@@ -2222,14 +2317,94 @@
       "revision": "网关版本 {revision}",
       "beforeSnapshot": "修改前快照",
       "afterSnapshot": "修改后快照",
-      "noAudit": "暂无审计记录。"
+      "noAudit": "暂无审计记录。",
+      "executionReason": "执行诊断信息",
+      "sampledAt": "采样时间：{time}"
     },
     "audit": {
       "create": "创建策略",
       "update": "更新策略",
       "enable": "启用期望状态",
       "disable": "停用期望状态",
-      "delete": "删除策略"
+      "delete": "删除策略",
+      "republish": "网关策略已重新发布"
+    },
+    "executionFilter": "按执行状态筛选",
+    "allExecutionStates": "全部执行状态",
+    "duplicate": "复制",
+    "copySuffix": "副本",
+    "banners": {
+      "regionLabel": "策略执行告警",
+      "emergencyDisabledTitle": "Agent 已启用本地紧急停用，所有策略执行已暂停",
+      "emergencyDisabledDescription": "Agent 检测到本地紧急停用标记文件并暂停了策略下发。在网关上删除该标记文件后，策略执行将自动恢复。",
+      "copyCommand": "复制命令",
+      "copied": "已复制",
+      "rollbackTitle": "检测到策略修订版本回退",
+      "rollbackDescription": "Agent 本地已持久化的策略修订版本高于 Collector 数据库（例如从备份恢复后）。请重新发布策略以推进修订版本并重新同步。",
+      "capabilityTitle": "当前网关的策略执行能力受限",
+      "agentOfflineTitle": "Agent 离线 — 期望策略变更已排队等待同步"
+    },
+    "flowEnforcement": {
+      "title": "应用流执行诊断",
+      "lastAck": "最近 FlowAck：{time}",
+      "activeFlows": "活跃生效流",
+      "appliedAcks": "已应用 FlowAck",
+      "partialAlias": "部分别名覆盖",
+      "failedAcks": "失败 / 不支持",
+      "expiredAcks": "已过期",
+      "inFlight": "下发中",
+      "failureBreakdown": "非成功原因分布"
+    },
+    "batch": {
+      "barLabel": "批量策略操作",
+      "selectedCount": "已选 {count} 项",
+      "selectAll": "全选当前页策略",
+      "selectPolicy": "选择 {name}",
+      "clear": "取消选择",
+      "confirmTitle": {
+        "enable": "启用所选的 {count} 条策略？",
+        "disable": "禁用所选的 {count} 条策略？",
+        "delete": "删除所选的 {count} 条策略？"
+      },
+      "confirmDescription": {
+        "enable": "所选的 {count} 条策略将被启用并排队下发至 Agent。",
+        "disable": "所选的 {count} 条策略将被禁用并排队下发至 Agent。",
+        "delete": "所选的 {count} 条策略将从期望配置中永久删除。"
+      },
+      "completed": {
+        "enable": "已启用 {count} 条策略。",
+        "disable": "已禁用 {count} 条策略。",
+        "delete": "已删除 {count} 条策略。"
+      }
+    },
+    "gatewayAudit": {
+      "open": "审计日志",
+      "title": "网关策略审计日志",
+      "subtitle": "该网关的全部策略变更记录，包含已删除策略与重新发布事件",
+      "totalEvents": "共 {count} 条事件"
+    },
+    "importExport": {
+      "import": "导入 YAML",
+      "export": "导出 YAML",
+      "exportYaml": "导出 YAML",
+      "importTitle": "从 YAML 导入策略",
+      "importDescription": "上传 .yaml 文件，或粘贴一个或多个使用 --- 分隔的 PolicySpecV1 文档。",
+      "chooseFile": "选择 YAML 文件",
+      "validateAll": "校验全部文档",
+      "pastePlaceholder": "粘贴一个或多个 PolicySpecV1 YAML 文档（多条策略请使用 --- 分隔）...",
+      "textareaLabel": "YAML 导入内容",
+      "emptyInput": "输入中未找到任何 YAML 文档。",
+      "validBadge": "通过",
+      "invalidBadge": "无效",
+      "importAction": "导入 {count} 条有效策略",
+      "imported": "已成功导入 {count} 条策略。",
+      "partialFailure": "已导入 {imported} 条策略，随后发生错误：{reason}"
+    },
+    "crossPage": {
+      "activePolicies": "{count} 条启用策略",
+      "limitOrBlock": "限速 / 阻止",
+      "gatewayAnomaly": "有 {count} 项策略执行异常需要处理。",
+      "viewPolicies": "查看策略"
     }
   },
   "states": {

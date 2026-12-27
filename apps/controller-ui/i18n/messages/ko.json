@@ -1903,7 +1903,32 @@
       "limits": "일치하는 제한",
       "selected": "선택됨",
       "noMatches": "이 입력과 일치하는 활성 애플리케이션 정책이 없습니다.",
-      "unsupported": "기능 또는 커버리지 제한"
+      "unsupported": "기능 또는 커버리지 제한",
+      "modeLabel": "미리보기 모드",
+      "applicationMode": "앱 플로우",
+      "clientMode": "클라이언트 수준만",
+      "testTime": "평가 시각",
+      "useCurrentTime": "현재 시각 사용",
+      "draftBannerTitle": "저장되지 않은 초안 미리보기: {name}",
+      "draftBannerHelp": "초안은 활성화된 상태로 기존 정책과 함께 평가되며 저장되지 않습니다.",
+      "unnamedDraft": "제목 없는 정책",
+      "draftTag": "초안",
+      "clientVerdict": "선택된 클라이언트 판정",
+      "clientMatches": "일치하는 클라이언트 정책",
+      "clientLimits": "일치하는 클라이언트 제한",
+      "explanations": {
+        "unsupported_scope": "애플리케이션 정책은 인터넷 플로우에만 적용됩니다.",
+        "application_id_unknown_fail_open": "앱이 알 수 없음 상태이므로 앱 정책은 허용(fail-open) 처리됩니다.",
+        "no_match": "이 클라이언트, 앱, 신뢰도 및 시간대에 일치하는 활성 앱 정책이 없습니다.",
+        "unsupported_capability": "정책이 일치하지만 이 게이트웨이에 검증된 앱 플로우 집행 기능이 없습니다.",
+        "block_selected": "선택된 앱 정책이 식별 후 이 플로우를 차단합니다.",
+        "allow_selected": "선택된 앱 허용 규칙이 앱 차단을 해제합니다. 클라이언트 차단과 제한은 계속 적용됩니다.",
+        "limit_only_match": "앱 정책이 일치하지만 차단/허용 판정은 선택되지 않았습니다.",
+        "client_only_no_match": "이 클라이언트와 시간대에 일치하는 활성 클라이언트 정책이 없습니다.",
+        "client_block_selected": "평가 시각에 클라이언트 차단 정책이 일치합니다.",
+        "client_limit_selected": "평가 시각에 하나 이상의 클라이언트 속도 제한이 일치합니다.",
+        "client_only_matched": "클라이언트 수준 정책이 일치했습니다."
+      }
     },
     "capabilities": {
       "client_block": "클라이언트 차단",
@@ -2056,7 +2081,50 @@
       "agent_offline": "Collector가 Agent에 연결되어 있지 않습니다.",
       "client_block_available": "클라이언트 차단을 사용할 수 있습니다.",
       "client_block_has_coverage_gaps": "클라이언트 차단에 커버리지 공백이 있습니다.",
-      "client_block_unsupported": "이 Agent 또는 토폴로지에서는 클라이언트 차단을 지원하지 않습니다."
+      "client_block_unsupported": "이 Agent 또는 토폴로지에서는 클라이언트 차단을 지원하지 않습니다.",
+      "priority_backend_failed": "전용 클라이언트 총 제한 백엔드에서 정책 적용에 실패했습니다.",
+      "priority_class_cleanup_failed": "인터페이스의 오래된 우선순위 클래스 정리에 실패했습니다.",
+      "priority_class_slots_exhausted": "추가 클라이언트를 위한 우선순위 셰이핑 슬롯이 부족합니다.",
+      "priority_gateway_mismatch": "정책 게이트웨이가 우선순위 백엔드와 일치하지 않습니다.",
+      "priority_identity_invalid": "우선순위 백엔드에서 유효하지 않은 클라이언트 식별자가 있습니다.",
+      "priority_policy_shape_not_verified": "검증된 우선순위 백엔드에서 지원하지 않는 정책 형식입니다.",
+      "priority_snapshot_required": "우선순위 셰이핑을 적용하려면 유효한 스냅샷이 필요합니다.",
+      "unsupported_scope": "이 정책 유형에서는 해당 네트워크 범위를 지원하지 않습니다.",
+      "unsupported_selector": "하나 이상의 선택자가 잘못되었거나 지원되지 않습니다.",
+      "application_id_unknown_fail_open": "앱이 알 수 없음이므로 앱 정책은 허용 처리됩니다.",
+      "invalid_application_confidence": "앱 신뢰도는 0과 1 사이여야 합니다.",
+      "application_client_selector_required": "앱 정책에는 최소 하나의 클라이언트를 지정해야 합니다.",
+      "unsupported_application_block": "이 게이트웨이는 앱 수준 플로우 차단을 지원하지 않습니다.",
+      "limit_overlap_unsupported": "활성화된 앱 속도 제한은 동일한 클라이언트, 대상, 시간대에서 겹칠 수 없습니다.",
+      "revision_conflict": "게이트웨이 정책 리비전이 동시에 변경되었습니다.",
+      "policy_limit_exceeded": "이 게이트웨이의 최대 정책 수(256개)에 도달했습니다.",
+      "schedule_complexity_exceeded": "결합된 일정 투영이 게이트웨이 복잡도 한도를 초과했습니다.",
+      "enforcement_available": "이 Agent에서 정책 집행을 사용할 수 있습니다.",
+      "enforcement_degraded": "정책 집행은 가능하지만 일부 범위나 기능이 저하되었습니다.",
+      "enforcement_unsupported": "이 Agent는 현재 정책 집행 기능을 지원하지 않습니다.",
+      "partial_alias_coverage": "일부 플로우 별칭만 설치되었습니다. Collector가 자동으로 재시도합니다.",
+      "alias_direction_unknown": "정확한 집행을 위한 플로우 별칭 방향을 확인할 수 없습니다.",
+      "alias_tuple_unverified": "관찰된 플로우 튜플을 활성 연결과 검증할 수 없습니다.",
+      "application_class_unresolved": "이 플로우 명령과 일치하는 활성 앱 셰이핑 클래스가 없습니다.",
+      "application_enforcement_unavailable": "Agent에서 현재 앱 플로우 집행을 사용할 수 없습니다.",
+      "application_policy_disabled": "참조된 앱 정책이 현재 비활성화되어 있습니다.",
+      "bpf_map_write_failed": "커널 BPF 맵에 플로우 판정을 기록하지 못했습니다.",
+      "bpf_map_write_failure": "커널 BPF 맵에 플로우 판정을 기록하지 못했습니다.",
+      "classification_or_command_late": "플로우 종료 후 분류 또는 명령이 도착했습니다.",
+      "flow_command_backpressure": "백프레셔로 인해 Agent 플로우 명령 대기열이 가득 찼습니다.",
+      "flow_command_rejected": "Agent가 플로우 집행 명령을 거부했습니다.",
+      "flow_identity_or_alias_mismatch": "플로우 명령 식별자가 활성 커널 별칭과 일치하지 않습니다.",
+      "flow_identity_partial": "클라이언트 플로우 식별자의 일부만 커널에서 일치했습니다.",
+      "flow_identity_unresolved": "플로우 식별자를 활성 커널 연결로 해석하지 못했습니다.",
+      "ifb_filter_conflict": "기존 IFB 인그레스 필터가 정책 셰이핑과 충돌합니다.",
+      "invalid_flow_operation": "플로우 명령 작업이 유효하지 않습니다.",
+      "invalid_flow_ttl": "플로우 명령 수명이 잘못되었거나 만료되었습니다.",
+      "invalid_policy_reference": "플로우 명령이 알 수 없거나 비활성 정책을 참조합니다.",
+      "proxy_alias_capacity_exceeded": "프록시 별칭 추적 용량을 초과했습니다.",
+      "revision_mismatch": "플로우 명령 리비전이 Agent의 활성 리비전과 일치하지 않습니다.",
+      "stale_flow_command": "플로우 명령이 더 최신 명령 또는 리비전으로 대체되었습니다.",
+      "stale_flow_command_snapshot": "플로우 명령이 오래된 스냅샷에 속합니다.",
+      "expired": "플로우 명령이 적용되기 전에 만료되었습니다."
     },
     "weekdays": {
       "mon": "월",
@@ -2113,7 +2181,10 @@
       "deleteTitle": "정책을 삭제하시겠습니까?",
       "deleteRisk": "“{name}”을(를) 삭제하시겠습니까? 업데이트된 구성이 대기열에 추가되어 Agent에서 해당 규칙이 제거됩니다.",
       "saveRisk": "이 변경 사항을 저장하시겠습니까? 업데이트된 정책이 Agent 대기열에 추가되며 인터넷 접속에 영향을 줄 수 있습니다.",
-      "reloadConflict": "초안을 최신 서버 버전으로 교체하시겠습니까? 현재 편집 내용은 삭제됩니다."
+      "reloadConflict": "초안을 최신 서버 버전으로 교체하시겠습니까? 현재 편집 내용은 삭제됩니다.",
+      "discardTitle": "저장되지 않은 변경 사항을 버릴까요?",
+      "discardDescription": "지금 편집기를 닫으면 저장되지 않은 내용이 사라집니다.",
+      "discardAction": "변경 버리기"
     },
     "editor": {
       "createTitle": "트래픽 정책 생성",
@@ -2127,7 +2198,9 @@
       "validate": "검증",
       "working": "처리 중…",
       "notAppliedWarning": "저장하면 이 정책이 Agent 대기열에 추가됩니다. 실제 집행은 Agent 토폴로지, 오프로드 및 현재 클라이언트 식별 지원 여부에 따라 달라집니다.",
-      "validating": "현재 게이트웨이 메타데이터와 대조하여 이 정책을 검사하는 중…"
+      "validating": "현재 게이트웨이 메타데이터와 대조하여 이 정책을 검사하는 중…",
+      "previewDraft": "초안 미리보기",
+      "validateAndSave": "검증 후 저장"
     },
     "fields": {
       "name": "정책 이름",
@@ -2164,14 +2237,25 @@
       "days": "요일",
       "start": "시작 시간",
       "end": "종료 시간",
-      "crossMidnightHelp": "자정을 넘는 시간 구간은 허용되지 않습니다. 고급 YAML에서 요일별 구간으로 나누어 작성하세요.",
+      "crossMidnightHelp": "다중 시간대, 24:00 종료, 자정을 넘는 야간 시간대(예: 22:00–07:00)를 공백 없이 지원합니다.",
       "desiredEnabled": "원하는 구성에서 활성화",
       "desiredEnabledHelp": "저장하면 활성화된 구성이 Agent로 전송됩니다. 집행 여부를 확인하려면 Agent가 보고한 실행 상태를 확인하세요.",
       "searchOption": "{name} 검색",
       "searchOptionPlaceholder": "검색",
       "removeOption": "{name} 제거",
       "noOptions": "일치하는 기존 메타데이터 없음",
-      "optionsCapped": "총 {total}개 중 {shown}개 표시. 목록을 좁히려면 검색하세요."
+      "optionsCapped": "총 {total}개 중 {shown}개 표시. 목록을 좁히려면 검색하세요.",
+      "minApplicationConfidence": "최소 앱 식별 신뢰도",
+      "minApplicationConfidenceHelp": "앱 또는 카테고리 정책이 적용되기 위한 최소 식별 신뢰도(0.80–1.00).",
+      "priorityRequired": "0에서 1000 사이의 정수 우선순위를 입력하세요.",
+      "priorityRangeError": "우선순위는 0에서 1000 사이의 정수여야 합니다.",
+      "rateUnit": "속도 단위",
+      "kbpsHelp": "1 Kbps = 1,000 bps (64–1,000,000 Kbps). 비워 두면 제한 없음.",
+      "windowNumber": "시간대 {index}",
+      "addWindow": "시간대 추가",
+      "removeWindow": "제거",
+      "endOfDay": "하루 끝 (24:00)",
+      "overnightBadge": "야간 → 다음 날 {end}"
     },
     "yaml": {
       "title": "PolicySpecV1 YAML",
@@ -2182,11 +2266,20 @@
       "lineError": "{line}번째 줄, {column}번째 열: {message}",
       "visualUnsupported": "이 정책은 시각적 구성으로 표현할 수 없습니다 ({path}). 고급 YAML에서 계속 편집하세요.",
       "invalidShape": "YAML이 PolicySpecV1 형식과 일치하지 않습니다.",
-      "visualOnly": "이 규칙은 고급 YAML에서만 편집할 수 있습니다."
+      "visualOnly": "이 규칙은 고급 YAML에서만 편집할 수 있습니다.",
+      "errors": {
+        "tooLarge": "YAML 입력이 최대 허용 크기를 초과했습니다.",
+        "nestingTooDeep": "YAML 중첩 깊이가 32단계를 초과했습니다.",
+        "plainOnly": "일반 YAML 매핑과 스칼라 값만 지원됩니다.",
+        "unsafeKey": "안전하지 않은 매핑 키: {key}",
+        "indentationTooDeep": "YAML 들여쓰기가 64칸을 초과했습니다.",
+        "anchorsUnsupported": "YAML 앵커는 지원되지 않습니다.",
+        "aliasesUnsupported": "YAML 별칭은 지원되지 않습니다.",
+        "customTagsUnsupported": "사용자 지정 YAML 태그는 지원되지 않습니다."
+      }
     },
     "validation": {
-      "validTitle": "정책이 유효합니다",
-      "notEffective": "저장된 정책은 이 단계에서 미배포 상태로 유지됩니다."
+      "validTitle": "정책이 유효합니다"
     },
     "conflict": {
       "title": "동시 편집이 감지되었습니다",
@@ -2195,7 +2288,9 @@
       "yourDraft": "내 초안",
       "serverVersion": "서버 버전",
       "reload": "서버 버전 다시 불러오기",
-      "refreshList": "목록을 새로고침하고 이 정책을 다시 열어 변경 사항을 비교하세요."
+      "refreshList": "목록을 새로고침하고 이 정책을 다시 열어 변경 사항을 비교하세요.",
+      "createRetryDescription": "편집하는 동안 게이트웨이 리비전이 변경되었습니다. 초안은 유지됩니다.",
+      "retryCreate": "최신 리비전으로 다시 저장"
     },
     "detail": {
       "title": "정책 상세",
@@ -2222,14 +2317,94 @@
       "revision": "게이트웨이 리비전 {revision}",
       "beforeSnapshot": "변경 전 스냅샷",
       "afterSnapshot": "변경 후 스냅샷",
-      "noAudit": "아직 감사 이벤트가 없습니다."
+      "noAudit": "아직 감사 이벤트가 없습니다.",
+      "executionReason": "실행 진단",
+      "sampledAt": "수집 시각: {time}"
     },
     "audit": {
       "create": "정책 생성됨",
       "update": "정책 업데이트됨",
       "enable": "원하는 상태 활성화됨",
       "disable": "원하는 상태 비활성화됨",
-      "delete": "정책 삭제됨"
+      "delete": "정책 삭제됨",
+      "republish": "게이트웨이 정책 재배포됨"
+    },
+    "executionFilter": "실행 상태로 필터링",
+    "allExecutionStates": "모든 실행 상태",
+    "duplicate": "복제",
+    "copySuffix": "복사본",
+    "banners": {
+      "regionLabel": "정책 집행 알림",
+      "emergencyDisabledTitle": "Agent에서 비상 비활성화가 켜져 정책 집행이 일시 중지되었습니다",
+      "emergencyDisabledDescription": "Agent가 로컬 비상 비활성화 마커를 감지하여 모든 정책 집행을 중단했습니다. 게이트웨이에서 마커 파일을 제거하면 자동으로 재개됩니다.",
+      "copyCommand": "명령어 복사",
+      "copied": "복사됨",
+      "rollbackTitle": "정책 리비전 롤백 감지됨",
+      "rollbackDescription": "Agent에 저장된 리비전이 Collector 데이터베이스보다 최신입니다. 정책을 다시 배포하여 리비전을 동기화하세요.",
+      "capabilityTitle": "이 게이트웨이의 정책 집행 기능이 제한되어 있습니다",
+      "agentOfflineTitle": "Agent 오프라인 — 변경 사항이 대기열에 보관되었습니다"
+    },
+    "flowEnforcement": {
+      "title": "앱 플로우 집행 진단",
+      "lastAck": "최근 FlowAck: {time}",
+      "activeFlows": "활성 적용 플로우",
+      "appliedAcks": "적용된 FlowAck",
+      "partialAlias": "부분 별칭 적용",
+      "failedAcks": "실패 / 미지원",
+      "expiredAcks": "만료됨",
+      "inFlight": "전송 중",
+      "failureBreakdown": "미적용 원인 내역"
+    },
+    "batch": {
+      "barLabel": "일괄 정책 작업",
+      "selectedCount": "{count}개 선택됨",
+      "selectAll": "현재 페이지 정책 모두 선택",
+      "selectPolicy": "{name} 선택",
+      "clear": "선택 해제",
+      "confirmTitle": {
+        "enable": "선택한 정책 {count}개를 활성화할까요?",
+        "disable": "선택한 정책 {count}개를 비활성화할까요?",
+        "delete": "선택한 정책 {count}개를 삭제할까요?"
+      },
+      "confirmDescription": {
+        "enable": "선택한 {count}개 정책이 활성화되어 Agent 전달 대기열에 추가됩니다.",
+        "disable": "선택한 {count}개 정책이 비활성화되어 Agent 전달 대기열에 추가됩니다.",
+        "delete": "선택한 {count}개 정책이 영구적으로 삭제됩니다."
+      },
+      "completed": {
+        "enable": "정책 {count}개를 활성화했습니다.",
+        "disable": "정책 {count}개를 비활성화했습니다.",
+        "delete": "정책 {count}개를 삭제했습니다."
+      }
+    },
+    "gatewayAudit": {
+      "open": "감사 로그",
+      "title": "게이트웨이 정책 감사 로그",
+      "subtitle": "삭제된 정책과 재배포 이벤트를 포함한 모든 변경 기록",
+      "totalEvents": "총 {count}건"
+    },
+    "importExport": {
+      "import": "YAML 가져오기",
+      "export": "YAML 내보내기",
+      "exportYaml": "YAML 내보내기",
+      "importTitle": "YAML에서 정책 가져오기",
+      "importDescription": ".yaml 파일을 업로드하거나 ---로 구분된 하나 이상의 PolicySpecV1 문서를 붙여넣으세요.",
+      "chooseFile": "YAML 파일 선택",
+      "validateAll": "문서 검증",
+      "pastePlaceholder": "하나 이상의 PolicySpecV1 YAML 문서를 붙여넣으세요 (여러 개는 ---로 구분)...",
+      "textareaLabel": "YAML 가져오기 입력",
+      "emptyInput": "입력에서 YAML 문서를 찾을 수 없습니다.",
+      "validBadge": "유효함",
+      "invalidBadge": "유효하지 않음",
+      "importAction": "유효한 {count}개 가져오기",
+      "imported": "정책 {count}개를 가져왔습니다.",
+      "partialFailure": "{imported}개 가져온 후 오류 발생: {reason}"
+    },
+    "crossPage": {
+      "activePolicies": "활성 정책 {count}개",
+      "limitOrBlock": "제한 / 차단",
+      "gatewayAnomaly": "주의가 필요한 정책 집행 알림이 {count}건 있습니다.",
+      "viewPolicies": "정책 보기"
     }
   },
   "states": {

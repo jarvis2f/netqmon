@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,6 +8,7 @@ use futures_util::StreamExt as _;
 use netqmon_protocol::policy::{
     FlowAckStatus, FlowCommandOperation, POLICY_MAX_FRAME_BYTES, PolicyWireFrame,
 };
+use serde::Serialize;
 use tokio::sync::{Notify, watch};
 use tokio::time::{Duration, Instant};
 
@@ -23,6 +24,35 @@ const FLOW_COMMAND_IN_FLIGHT_CAPACITY: usize = 64;
 const FLOW_COMMAND_RETRY_AFTER: Duration = Duration::from_secs(5);
 const FLOW_COMMAND_MAX_ATTEMPTS: u8 = 3;
 const FLOW_EVALUATION_CONTEXT_TTL_MS: i64 = 300_000;
+const FLOW_FAILURE_BREAKDOWN_CAPACITY: usize = 32;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct FlowEnforcementStats {
+    pub active_enforced_flows: usize,
+    pub in_flight_commands: usize,
+    pub pending_commands: usize,
+    pub partial_alias_retries: usize,
+    pub ack_applied: u64,
+    pub ack_partial: u64,
+    pub ack_unsupported: u64,
+    pub ack_failed: u64,
+    pub ack_expired: u64,
+    pub partial_alias_coverage_count: u64,
+    pub failure_breakdown: BTreeMap<String, u64>,
+    pub last_flow_ack_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FlowAckCounters {
+    ack_applied: u64,
+    ack_partial: u64,
+    ack_unsupported: u64,
+    ack_failed: u64,
+    ack_expired: u64,
+    partial_alias_coverage_count: u64,
+    failure_breakdown: BTreeMap<String, u64>,
+    last_flow_ack_at_ms: Option<i64>,
+}
 
 #[derive(Clone)]
 pub(crate) struct PolicyHub {
@@ -53,6 +83,7 @@ struct GatewayState {
     flow_partial_retries: HashMap<String, DelayedPartialRetry>,
     flow_notify: Arc<Notify>,
     flow_capabilities: Option<SessionFlowCapabilities>,
+    flow_ack_counters: FlowAckCounters,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1024,6 +1055,39 @@ impl PolicyHub {
             state.flow_in_flight.insert(command_id.to_owned(), sent);
             return false;
         }
+        let ack_now = now_ms();
+        state.flow_ack_counters.last_flow_ack_at_ms = Some(ack_now);
+        match status {
+            FlowAckStatus::Applied => state.flow_ack_counters.ack_applied += 1,
+            FlowAckStatus::Partial => state.flow_ack_counters.ack_partial += 1,
+            FlowAckStatus::Unsupported => state.flow_ack_counters.ack_unsupported += 1,
+            FlowAckStatus::Failed => state.flow_ack_counters.ack_failed += 1,
+            FlowAckStatus::Expired => state.flow_ack_counters.ack_expired += 1,
+        }
+        if reason_code == Some("partial_alias_coverage") {
+            state.flow_ack_counters.partial_alias_coverage_count += 1;
+        }
+        if status != FlowAckStatus::Applied {
+            let reason_key = reason_code.unwrap_or(match status {
+                FlowAckStatus::Partial => "partial",
+                FlowAckStatus::Unsupported => "unsupported",
+                FlowAckStatus::Failed => "failed",
+                FlowAckStatus::Expired => "expired",
+                FlowAckStatus::Applied => "applied",
+            });
+            if state
+                .flow_ack_counters
+                .failure_breakdown
+                .contains_key(reason_key)
+                || state.flow_ack_counters.failure_breakdown.len() < FLOW_FAILURE_BREAKDOWN_CAPACITY
+            {
+                *state
+                    .flow_ack_counters
+                    .failure_breakdown
+                    .entry(reason_key.to_owned())
+                    .or_insert(0) += 1;
+            }
+        }
         let retry_partial = status == FlowAckStatus::Partial
             && reason_code == Some("partial_alias_coverage")
             && matches!(
@@ -1074,6 +1138,44 @@ impl PolicyHub {
             state.flow_notify.notify_one();
         }
         true
+    }
+
+    pub(crate) fn flow_enforcement_stats(&self, gateway_id: &str) -> FlowEnforcementStats {
+        let now = now_ms();
+        let Ok(gateways) = self.inner.gateways.lock() else {
+            return FlowEnforcementStats::default();
+        };
+        let Some(state) = gateways.get(gateway_id) else {
+            return FlowEnforcementStats::default();
+        };
+        let active_enforced_flows = state
+            .flow_states
+            .values()
+            .filter(|frame| {
+                matches!(
+                    frame,
+                    PolicyWireFrame::FlowCommand {
+                        operation: FlowCommandOperation::Upsert,
+                        expires_at_ms,
+                        ..
+                    } if *expires_at_ms > now
+                )
+            })
+            .count();
+        FlowEnforcementStats {
+            active_enforced_flows,
+            in_flight_commands: state.flow_in_flight.len(),
+            pending_commands: state.flow_pending.len(),
+            partial_alias_retries: state.flow_partial_retries.len(),
+            ack_applied: state.flow_ack_counters.ack_applied,
+            ack_partial: state.flow_ack_counters.ack_partial,
+            ack_unsupported: state.flow_ack_counters.ack_unsupported,
+            ack_failed: state.flow_ack_counters.ack_failed,
+            ack_expired: state.flow_ack_counters.ack_expired,
+            partial_alias_coverage_count: state.flow_ack_counters.partial_alias_coverage_count,
+            failure_breakdown: state.flow_ack_counters.failure_breakdown.clone(),
+            last_flow_ack_at_ms: state.flow_ack_counters.last_flow_ack_at_ms,
+        }
     }
 
     pub(crate) fn notify_flow_commands(&self, session: &AgentSession) {
@@ -1137,6 +1239,7 @@ fn gateway_state<'a>(
             flow_partial_retries: HashMap::new(),
             flow_notify: Arc::new(Notify::new()),
             flow_capabilities: None,
+            flow_ack_counters: FlowAckCounters::default(),
         }
     })
 }

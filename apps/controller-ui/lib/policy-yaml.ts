@@ -1,11 +1,24 @@
-import { dump, JSON_SCHEMA, load, type YAMLException } from "js-yaml";
+import { dump, JSON_SCHEMA, load, loadAll, type YAMLException } from "js-yaml";
 import type { PolicySpecV1 } from "@/lib/network-types";
+
+export type PolicyYamlErrorCode =
+  | "tooLarge"
+  | "nestingTooDeep"
+  | "plainOnly"
+  | "unsafeKey"
+  | "indentationTooDeep"
+  | "anchorsUnsupported"
+  | "aliasesUnsupported"
+  | "customTagsUnsupported"
+  | "syntax";
 
 export class PolicyYamlError extends Error {
   constructor(
     message: string,
     readonly line?: number,
     readonly column?: number,
+    readonly code?: PolicyYamlErrorCode,
+    readonly params?: Record<string, string | number>,
   ) {
     super(message);
     this.name = "PolicyYamlError";
@@ -14,7 +27,12 @@ export class PolicyYamlError extends Error {
 
 export function parsePolicyYaml(source: string): PolicySpecV1 {
   if (new TextEncoder().encode(source).byteLength > 64 * 1024) {
-    throw new PolicyYamlError("YAML input exceeds 64 KiB");
+    throw new PolicyYamlError(
+      "YAML input exceeds 64 KiB",
+      undefined,
+      undefined,
+      "tooLarge",
+    );
   }
   preflightYaml(source);
   let value: unknown;
@@ -26,18 +44,61 @@ export function parsePolicyYaml(source: string): PolicySpecV1 {
       yamlError.message,
       yamlError.mark ? yamlError.mark.line + 1 : undefined,
       yamlError.mark ? yamlError.mark.column + 1 : undefined,
+      "syntax",
     );
   }
   assertPlainData(value, 0);
   return value as PolicySpecV1;
 }
 
+export function parsePolicyYamlBatch(source: string): unknown[] {
+  if (new TextEncoder().encode(source).byteLength > 512 * 1024) {
+    throw new PolicyYamlError(
+      "YAML input exceeds 512 KiB",
+      undefined,
+      undefined,
+      "tooLarge",
+    );
+  }
+  preflightYaml(source);
+  let docs: unknown[];
+  try {
+    docs = loadAll(source, undefined, { schema: JSON_SCHEMA, json: false });
+  } catch (error) {
+    const yamlError = error as YAMLException;
+    throw new PolicyYamlError(
+      yamlError.message,
+      yamlError.mark ? yamlError.mark.line + 1 : undefined,
+      yamlError.mark ? yamlError.mark.column + 1 : undefined,
+      "syntax",
+    );
+  }
+  const nonEmpty = docs.filter((doc) => doc !== null && doc !== undefined);
+  for (const doc of nonEmpty) {
+    assertPlainData(doc, 0);
+  }
+  return nonEmpty;
+}
+
 export function formatPolicyYaml(spec: PolicySpecV1) {
   return dump(spec, { lineWidth: 100, noRefs: true, sortKeys: false });
 }
 
+export function formatPolicyYamlBatch(specs: PolicySpecV1[]) {
+  return (
+    specs.map((spec) => formatPolicyYaml(spec).trimEnd()).join("\n---\n") + "\n"
+  );
+}
+
 function assertPlainData(value: unknown, depth: number): void {
-  if (depth > 32) throw new PolicyYamlError("YAML nesting exceeds 32 levels");
+  if (depth > 32) {
+    throw new PolicyYamlError(
+      "YAML nesting exceeds 32 levels",
+      undefined,
+      undefined,
+      "nestingTooDeep",
+    );
+  }
   if (value === null || ["string", "number", "boolean"].includes(typeof value))
     return;
   if (Array.isArray(value)) {
@@ -50,11 +111,20 @@ function assertPlainData(value: unknown, depth: number): void {
   ) {
     throw new PolicyYamlError(
       "Only plain YAML mappings and scalar values are supported",
+      undefined,
+      undefined,
+      "plainOnly",
     );
   }
   for (const [key, child] of Object.entries(value)) {
     if (key === "__proto__" || key === "constructor" || key === "prototype") {
-      throw new PolicyYamlError(`Unsafe mapping key: ${key}`);
+      throw new PolicyYamlError(
+        `Unsafe mapping key: ${key}`,
+        undefined,
+        undefined,
+        "unsafeKey",
+        { key },
+      );
     }
     assertPlainData(child, depth + 1);
   }
@@ -71,6 +141,8 @@ function preflightYaml(source: string) {
       throw new PolicyYamlError(
         "YAML indentation exceeds 64 spaces",
         lineIndex + 1,
+        undefined,
+        "indentationTooDeep",
       );
     }
     let previousOnLine: string | null = null;
@@ -103,6 +175,8 @@ function preflightYaml(source: string) {
           throw new PolicyYamlError(
             "YAML nesting exceeds 32 levels",
             lineIndex + 1,
+            undefined,
+            "nestingTooDeep",
           );
       } else if (character === "]" || character === "}") {
         flowDepth = Math.max(0, flowDepth - 1);
@@ -113,16 +187,17 @@ function preflightYaml(source: string) {
           previousOnLine === null ||
           [":", "-", "[", "{", ",", "?"].includes(previousOnLine);
         if (boundary && next && !/\s/.test(next)) {
-          const feature =
+          const [feature, code]: [string, PolicyYamlErrorCode] =
             character === "&"
-              ? "anchors"
+              ? ["anchors", "anchorsUnsupported"]
               : character === "*"
-                ? "aliases"
-                : "custom tags";
+                ? ["aliases", "aliasesUnsupported"]
+                : ["custom tags", "customTagsUnsupported"];
           throw new PolicyYamlError(
             `YAML ${feature} are not supported`,
             lineIndex + 1,
             index + 1,
+            code,
           );
         }
       }

@@ -1,3 +1,5 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -7,16 +9,23 @@ use axum::routing::get;
 use axum::{Json, Router};
 use netqmon_storage::{ClickHouseStorage, Storage};
 use rusqlite::params;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::CollectorState;
 
-use super::evaluator::{PolicyPreviewRequest, evaluate_preview};
+use super::evaluator::{
+    ClientPolicyPreview, PolicyPreviewRequest, PolicyPreviewResult, evaluate_client_policies,
+    evaluate_preview,
+};
 use super::model::{MAX_REQUEST_BYTES, PolicySpecV1};
-use super::service::{MutationResult, PolicyFailure};
-use super::validation::{KnownSelectors, ValidationIssue, normalize_and_validate};
+use super::push::FlowEnforcementStats;
+use super::service::{MutationResult, PolicyDeployment, PolicyFailure};
+use super::validation::{
+    KnownSelectors, STANDARD_POLICY_CATEGORIES, ValidationIssue, is_named_selector,
+    normalize_and_validate,
+};
 
 const SCHEMA_VERSION: u8 = 1;
 const DEFAULT_PAGE_SIZE: u32 = 20;
@@ -33,6 +42,7 @@ pub(crate) fn router() -> Router<CollectorState> {
         .route("/internal/policies/preview", axum::routing::post(preview))
         .route("/internal/policies/validate", axum::routing::post(validate))
         .route("/internal/policies/deployment", get(deployment))
+        .route("/internal/policies/events", get(events))
         .route(
             "/internal/policies/{id}",
             get(detail).put(update).delete(delete),
@@ -44,15 +54,59 @@ pub(crate) fn router() -> Router<CollectorState> {
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
 }
 
+fn default_preview_confidence() -> f64 {
+    1.0
+}
+
+fn default_preview_scope() -> String {
+    "internet".to_owned()
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApiPreviewRequest {
+    gateway_id: String,
+    client_mac: String,
+    #[serde(default)]
+    application_id: String,
+    #[serde(default)]
+    category_id: String,
+    #[serde(default = "default_preview_confidence")]
+    application_confidence: f64,
+    #[serde(default = "default_preview_scope")]
+    scope: String,
+    at_ms: i64,
+    #[serde(default)]
+    draft_spec: Option<PolicySpecV1>,
+    #[serde(default)]
+    draft_policy_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ApiPreviewResponse {
+    #[serde(flatten)]
+    application: PolicyPreviewResult,
+    #[serde(flatten)]
+    client: ClientPolicyPreview,
+    draft_included: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct PolicyDeploymentResponse {
+    #[serde(flatten)]
+    deployment: PolicyDeployment,
+    flow_enforcement: FlowEnforcementStats,
+}
+
 async fn preview(
     State(state): State<CollectorState>,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    if let Err(response) = require_session(&state, &headers) {
+    if let Err(response) = require_session(&state, &headers).await {
         return response;
     }
-    let mut request: PolicyPreviewRequest = match parse_body(body) {
+    let mut request: ApiPreviewRequest = match parse_body(body) {
         Ok(request) => request,
         Err(response) => return response,
     };
@@ -66,11 +120,14 @@ async fn preview(
         );
     };
     request.client_mac = client_mac;
+    request.application_id = request.application_id.trim().to_owned();
+    request.category_id = request.category_id.trim().to_owned();
+    if request.category_id.is_empty() {
+        "unknown".clone_into(&mut request.category_id);
+    }
     if request.gateway_id.is_empty()
         || request.gateway_id.len() > 128
-        || request.application_id.is_empty()
         || request.application_id.len() > 128
-        || request.category_id.is_empty()
         || request.category_id.len() > 128
         || request.application_id.chars().any(char::is_control)
         || request.category_id.chars().any(char::is_control)
@@ -85,36 +142,142 @@ async fn preview(
             None,
         );
     }
-    match registered_gateway(&state, &request.gateway_id) {
-        Ok(true) => {}
-        Ok(false) => {
+    if let Some(draft) = request.draft_spec.as_mut() {
+        let issues = normalize_and_validate(draft, None);
+        if !issues.is_empty() {
+            return validation_failure(&issues);
+        }
+        if draft.gateway_id != request.gateway_id {
             return api_error(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "gateway was not found",
+                StatusCode::BAD_REQUEST,
+                "invalid_preview",
+                "draft_spec.gateway_id must match preview gateway_id",
                 None,
             );
         }
-        Err(_) => return store_unavailable(),
     }
-    let (_, policies) = match state.policy_service.snapshot(&request.gateway_id) {
-        Ok(snapshot) => snapshot,
-        Err(error) => return failure(error),
-    };
-    let deployment = match state.policy_service.deployment(&request.gateway_id) {
-        Ok(deployment) => deployment,
-        Err(error) => return failure(error),
-    };
-    let result = evaluate_preview(
-        &request,
-        &policies,
-        matches!(
-            deployment.capabilities.application_block.as_str(),
-            "supported" | "degraded"
-        ),
-        deployment.capabilities.application_limit == "supported",
-    );
-    success(StatusCode::OK, result)
+    let result = tokio::task::spawn_blocking(move || -> Result<ApiPreviewResponse, Box<Response>> {
+        match registered_gateway(&state, &request.gateway_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(Box::new(api_error(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "gateway was not found",
+                    None,
+                )));
+            }
+            Err(_) => return Err(Box::new(store_unavailable())),
+        }
+        let (_, mut policies) = state
+            .policy_service
+            .snapshot(&request.gateway_id)
+            .map_err(|err| Box::new(failure(err)))?;
+        let draft_included = if let Some(mut draft) = request.draft_spec {
+            // Preview evaluates the draft as active so operators can verify behavior before enabling.
+            draft.enabled = true;
+            if let Some(replace_id) = request.draft_policy_id.as_deref() {
+                policies.retain(|entry| entry.id != replace_id);
+                policies.push(netqmon_protocol::policy::PolicySnapshotEntry {
+                    id: replace_id.to_owned(),
+                    spec: draft,
+                });
+            } else {
+                policies.push(netqmon_protocol::policy::PolicySnapshotEntry {
+                    id: "__draft__".to_owned(),
+                    spec: draft,
+                });
+            }
+            true
+        } else {
+            false
+        };
+        let deployment = state
+            .policy_service
+            .deployment(&request.gateway_id)
+            .map_err(|err| Box::new(failure(err)))?;
+        let client_preview = evaluate_client_policies(
+            &request.gateway_id,
+            &request.client_mac,
+            &request.scope,
+            request.at_ms,
+            &policies,
+            matches!(
+                deployment.capabilities.client_block.as_str(),
+                "supported" | "degraded"
+            ),
+            matches!(
+                deployment.capabilities.client_limit.as_str(),
+                "supported" | "degraded"
+            ),
+            deployment.capabilities.client_total_limit == "supported",
+        );
+        let application_preview = if request.application_id.is_empty() {
+            let (explanation_code, explanation) = if client_preview.client_matched_policies.is_empty()
+            {
+                (
+                    "client_only_no_match",
+                    "No enabled client-level policy matches this client and time window.",
+                )
+            } else if client_preview.selected_client_verdict == "block" {
+                (
+                    "client_block_selected",
+                    "A client-level block policy matches this client in the evaluated time window.",
+                )
+            } else if !client_preview.active_client_limits.is_empty() {
+                (
+                    "client_limit_selected",
+                    "One or more client-level rate limits match this client in the evaluated time window.",
+                )
+            } else {
+                (
+                    "client_only_matched",
+                    "Client-level policies matched this client.",
+                )
+            };
+            PolicyPreviewResult {
+                matched_policies: Vec::new(),
+                selected_block_verdict: "none".to_owned(),
+                active_limits: Vec::new(),
+                explanation: explanation.to_owned(),
+                explanation_code: explanation_code.to_owned(),
+                unsupported_reasons: client_preview.client_unsupported_reasons.clone(),
+            }
+        } else {
+            let eval_request = PolicyPreviewRequest {
+                gateway_id: request.gateway_id,
+                client_mac: request.client_mac,
+                application_id: request.application_id,
+                category_id: request.category_id,
+                application_confidence: request.application_confidence,
+                scope: request.scope,
+                at_ms: request.at_ms,
+            };
+            evaluate_preview(
+                &eval_request,
+                &policies,
+                matches!(
+                    deployment.capabilities.application_block.as_str(),
+                    "supported" | "degraded"
+                ),
+                deployment.capabilities.application_limit == "supported",
+            )
+        };
+        Ok(ApiPreviewResponse {
+            application: application_preview,
+            client: client_preview,
+            draft_included,
+        })
+    })
+    .await;
+    match result {
+        Ok(Ok(data)) => success(StatusCode::OK, data),
+        Ok(Err(response)) => *response,
+        Err(error) => {
+            tracing::error!(%error, "policy preview worker failed");
+            store_unavailable()
+        }
+    }
 }
 
 async fn list(
@@ -122,7 +285,7 @@ async fn list(
     headers: HeaderMap,
     query: Result<Query<PolicyListQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
-    if let Err(response) = require_session(&state, &headers) {
+    if let Err(response) = require_session(&state, &headers).await {
         return response;
     }
     let Query(query) = match query {
@@ -144,25 +307,36 @@ async fn list(
             None,
         );
     };
-    match registered_gateway(&state, &gateway_id) {
-        Ok(true) => {}
-        Ok(false) => {
-            return api_error(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "gateway was not found",
-                None,
-            );
-        }
-        Err(_) => return store_unavailable(),
-    }
     let (page, page_size) = match parse_page(query.page, query.page_size) {
         Ok(value) => value,
         Err(response) => return response,
     };
-    match state.policy_service.list(&gateway_id, page, page_size) {
-        Ok(data) => success(StatusCode::OK, data),
-        Err(error) => failure(error),
+    let result = tokio::task::spawn_blocking(move || -> Result<_, Box<Response>> {
+        match registered_gateway(&state, &gateway_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(Box::new(api_error(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "gateway was not found",
+                    None,
+                )));
+            }
+            Err(_) => return Err(Box::new(store_unavailable())),
+        }
+        state
+            .policy_service
+            .list(&gateway_id, page, page_size)
+            .map_err(|err| Box::new(failure(err)))
+    })
+    .await;
+    match result {
+        Ok(Ok(data)) => success(StatusCode::OK, data),
+        Ok(Err(response)) => *response,
+        Err(error) => {
+            tracing::error!(%error, "policy list worker failed");
+            store_unavailable()
+        }
     }
 }
 
@@ -171,12 +345,77 @@ async fn detail(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(response) = require_session(&state, &headers) {
+    if let Err(response) = require_session(&state, &headers).await {
         return response;
     }
-    match state.policy_service.detail(&id) {
-        Ok(data) => success(StatusCode::OK, data),
-        Err(error) => failure(error),
+    let result = tokio::task::spawn_blocking(move || state.policy_service.detail(&id)).await;
+    match result {
+        Ok(Ok(data)) => success(StatusCode::OK, data),
+        Ok(Err(error)) => failure(error),
+        Err(error) => {
+            tracing::error!(%error, "policy detail worker failed");
+            store_unavailable()
+        }
+    }
+}
+
+async fn events(
+    State(state): State<CollectorState>,
+    headers: HeaderMap,
+    query: Result<Query<PolicyListQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    if let Err(response) = require_session(&state, &headers).await {
+        return response;
+    }
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(error) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_query",
+                error.body_text(),
+                None,
+            );
+        }
+    };
+    let Some(gateway_id) = query.gateway_id.filter(|value| !value.trim().is_empty()) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_query",
+            "gateway_id is required",
+            None,
+        );
+    };
+    let (page, page_size) = match parse_page(query.page, query.page_size) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let result = tokio::task::spawn_blocking(move || -> Result<_, Box<Response>> {
+        match registered_gateway(&state, &gateway_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(Box::new(api_error(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "gateway was not found",
+                    None,
+                )));
+            }
+            Err(_) => return Err(Box::new(store_unavailable())),
+        }
+        state
+            .policy_service
+            .gateway_events(&gateway_id, page, page_size)
+            .map_err(|err| Box::new(failure(err)))
+    })
+    .await;
+    match result {
+        Ok(Ok(data)) => success(StatusCode::OK, data),
+        Ok(Err(response)) => *response,
+        Err(error) => {
+            tracing::error!(%error, "policy events worker failed");
+            store_unavailable()
+        }
     }
 }
 
@@ -185,7 +424,7 @@ async fn create(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    let session = match require_session(&state, &headers) {
+    let session = match require_session(&state, &headers).await {
         Ok(session) => session,
         Err(response) => return response,
     };
@@ -197,17 +436,35 @@ async fn create(
         Ok(spec) => spec,
         Err(response) => return response,
     };
-    let (spec, errors, warnings) = match validate_spec(&state, spec) {
-        Ok(result) => result,
-        Err(error) => return policy_lookup_failure(error),
-    };
-    if !errors.is_empty() {
-        return validation_failure(&errors);
+    let worker_state = state.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<_, Box<Response>> {
+        let (spec, errors, warnings, app_categories) =
+            match validate_spec(&worker_state, spec, None, false) {
+                Ok(result) => result,
+                Err(error) => return Err(Box::new(policy_lookup_failure(error))),
+            };
+        if !errors.is_empty() {
+            return Err(Box::new(validation_failure(&errors)));
+        }
+        let result = worker_state.policy_service.create_with_catalog(
+            &spec,
+            &session.user_id,
+            expected_revision,
+            app_categories.as_ref(),
+        );
+        Ok((result, warnings))
+    })
+    .await;
+    match result {
+        Ok(Ok((mutation, warnings))) => {
+            mutation_response(&state, mutation, StatusCode::CREATED, &warnings)
+        }
+        Ok(Err(response)) => *response,
+        Err(error) => {
+            tracing::error!(%error, "policy create worker failed");
+            store_unavailable()
+        }
     }
-    let result = state
-        .policy_service
-        .create(&spec, &session.user_id, expected_revision);
-    mutation_response(&state, result, StatusCode::CREATED, &warnings)
 }
 
 async fn update(
@@ -216,7 +473,7 @@ async fn update(
     Path(id): Path<String>,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    let session = match require_session(&state, &headers) {
+    let session = match require_session(&state, &headers).await {
         Ok(session) => session,
         Err(response) => return response,
     };
@@ -232,21 +489,37 @@ async fn update(
         Ok(spec) => spec,
         Err(response) => return response,
     };
-    let (spec, errors, warnings) = match validate_spec(&state, spec) {
-        Ok(result) => result,
-        Err(error) => return policy_lookup_failure(error),
-    };
-    if !errors.is_empty() {
-        return validation_failure(&errors);
+    let worker_state = state.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<_, Box<Response>> {
+        let (spec, errors, warnings, app_categories) =
+            match validate_spec(&worker_state, spec, Some(&id), false) {
+                Ok(result) => result,
+                Err(error) => return Err(Box::new(policy_lookup_failure(error))),
+            };
+        if !errors.is_empty() {
+            return Err(Box::new(validation_failure(&errors)));
+        }
+        let result = worker_state.policy_service.update_with_catalog(
+            &id,
+            &spec,
+            &session.user_id,
+            expected_revision,
+            expected_version,
+            app_categories.as_ref(),
+        );
+        Ok((result, warnings))
+    })
+    .await;
+    match result {
+        Ok(Ok((mutation, warnings))) => {
+            mutation_response(&state, mutation, StatusCode::OK, &warnings)
+        }
+        Ok(Err(response)) => *response,
+        Err(error) => {
+            tracing::error!(%error, "policy update worker failed");
+            store_unavailable()
+        }
     }
-    let result = state.policy_service.update(
-        &id,
-        &spec,
-        &session.user_id,
-        expected_revision,
-        expected_version,
-    );
-    mutation_response(&state, result, StatusCode::OK, &warnings)
 }
 
 async fn delete(
@@ -254,7 +527,7 @@ async fn delete(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let session = match require_session(&state, &headers) {
+    let session = match require_session(&state, &headers).await {
         Ok(session) => session,
         Err(response) => return response,
     };
@@ -262,15 +535,23 @@ async fn delete(
         Ok(revision) => revision,
         Err(response) => return response,
     };
-    match state
-        .policy_service
-        .delete(&id, &session.user_id, expected_revision)
-    {
-        Ok(result) => {
+    let worker_state = state.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        worker_state
+            .policy_service
+            .delete(&id, &session.user_id, expected_revision)
+    })
+    .await;
+    match result {
+        Ok(Ok(result)) => {
             publish_mutation(&state, &result);
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(error) => failure(error),
+        Ok(Err(error)) => failure(error),
+        Err(error) => {
+            tracing::error!(%error, "policy delete worker failed");
+            store_unavailable()
+        }
     }
 }
 
@@ -279,7 +560,7 @@ async fn republish(
     headers: HeaderMap,
     query: Result<Query<GatewayQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
-    let session = match require_session(&state, &headers) {
+    let session = match require_session(&state, &headers).await {
         Ok(session) => session,
         Err(response) => return response,
     };
@@ -294,34 +575,45 @@ async fn republish(
             );
         }
     };
-    match registered_gateway(&state, &query.gateway_id) {
-        Ok(true) => {}
-        Ok(false) => {
-            return api_error(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "gateway was not found",
-                None,
-            );
+    let gateway_id = query.gateway_id;
+    let worker_state = state.clone();
+    let worker_gateway = gateway_id.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<_, Box<Response>> {
+        match registered_gateway(&worker_state, &worker_gateway) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(Box::new(api_error(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "gateway was not found",
+                    None,
+                )));
+            }
+            Err(_) => return Err(Box::new(store_unavailable())),
         }
-        Err(_) => return store_unavailable(),
-    }
-    match state
-        .policy_service
-        .republish(&query.gateway_id, &session.user_id)
-    {
-        Ok(revision) => {
+        worker_state
+            .policy_service
+            .republish(&worker_gateway, &session.user_id)
+            .map_err(|err| Box::new(failure(err)))
+    })
+    .await;
+    match result {
+        Ok(Ok(revision)) => {
             crate::policy::push::schedule_refresh(
                 std::sync::Arc::clone(&state.policy_service),
                 state.policy_hub.clone(),
-                query.gateway_id,
+                gateway_id,
             );
             success(
                 StatusCode::OK,
                 json!({ "desired_revision": revision, "changed": true }),
             )
         }
-        Err(error) => failure(error),
+        Ok(Err(response)) => *response,
+        Err(error) => {
+            tracing::error!(%error, "policy republish worker failed");
+            store_unavailable()
+        }
     }
 }
 
@@ -337,7 +629,7 @@ async fn set_enabled(
     Path(id): Path<String>,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    let session = match require_session(&state, &headers) {
+    let session = match require_session(&state, &headers).await {
         Ok(session) => session,
         Err(response) => return response,
     };
@@ -353,20 +645,45 @@ async fn set_enabled(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let result = state.policy_service.set_enabled(
-        &id,
-        request.enabled,
-        &session.user_id,
-        expected_revision,
-        expected_version,
-    );
-    mutation_response(&state, result, StatusCode::OK, &[])
+    let worker_state = state.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let app_categories = if request.enabled {
+            worker_state
+                .policy_service
+                .detail(&id)
+                .ok()
+                .and_then(|detail| {
+                    application_categories_catalog(&worker_state, &detail.policy.spec.gateway_id)
+                        .ok()
+                })
+        } else {
+            None
+        };
+        worker_state.policy_service.set_enabled_with_catalog(
+            &id,
+            request.enabled,
+            &session.user_id,
+            expected_revision,
+            expected_version,
+            app_categories.as_ref(),
+        )
+    })
+    .await;
+    match result {
+        Ok(mutation) => mutation_response(&state, mutation, StatusCode::OK, &[]),
+        Err(error) => {
+            tracing::error!(%error, "policy toggle worker failed");
+            store_unavailable()
+        }
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ValidateRequest {
     spec: PolicySpecV1,
+    #[serde(default)]
+    policy_id: Option<String>,
 }
 
 async fn validate(
@@ -374,16 +691,24 @@ async fn validate(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    if let Err(response) = require_session(&state, &headers) {
+    if let Err(response) = require_session(&state, &headers).await {
         return response;
     }
     let request: ValidateRequest = match parse_body(body) {
         Ok(value) => value,
         Err(response) => return response,
     };
-    let (spec, errors, warnings) = match validate_spec(&state, request.spec) {
-        Ok(result) => result,
-        Err(error) => return policy_lookup_failure(error),
+    let result = tokio::task::spawn_blocking(move || {
+        validate_spec(&state, request.spec, request.policy_id.as_deref(), true)
+    })
+    .await;
+    let (spec, errors, warnings, _) = match result {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => return policy_lookup_failure(error),
+        Err(error) => {
+            tracing::error!(%error, "policy validate worker failed");
+            return store_unavailable();
+        }
     };
     let valid = errors.is_empty();
     let normalized_spec = valid.then_some(spec);
@@ -403,7 +728,7 @@ async fn deployment(
     headers: HeaderMap,
     query: Result<Query<GatewayQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
-    if let Err(response) = require_session(&state, &headers) {
+    if let Err(response) = require_session(&state, &headers).await {
         return response;
     }
     let Query(query) = match query {
@@ -417,21 +742,53 @@ async fn deployment(
             );
         }
     };
-    match registered_gateway(&state, &query.gateway_id) {
-        Ok(true) => {}
-        Ok(false) => {
-            return api_error(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "gateway was not found",
-                None,
-            );
+    let result = tokio::task::spawn_blocking(move || -> Result<_, Box<Response>> {
+        match registered_gateway(&state, &query.gateway_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(Box::new(api_error(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "gateway was not found",
+                    None,
+                )));
+            }
+            Err(_) => return Err(Box::new(store_unavailable())),
         }
-        Err(_) => return store_unavailable(),
-    }
-    match state.policy_service.deployment(&query.gateway_id) {
-        Ok(data) => success(StatusCode::OK, data),
-        Err(error) => failure(error),
+        let mut data = state
+            .policy_service
+            .deployment(&query.gateway_id)
+            .map_err(|err| Box::new(failure(err)))?;
+        let macs: BTreeSet<String> = data
+            .policies
+            .iter()
+            .flat_map(|policy| policy.traffic_metrics.iter().map(|m| m.mac.clone()))
+            .collect();
+        if !macs.is_empty()
+            && let Ok(names) = lookup_client_names(&state, &query.gateway_id, &macs)
+        {
+            for policy in &mut data.policies {
+                for metric in &mut policy.traffic_metrics {
+                    if let Some(name) = names.get(&metric.mac) {
+                        metric.client_name = Some(name.clone());
+                    }
+                }
+            }
+        }
+        let flow_enforcement = state.policy_hub.flow_enforcement_stats(&query.gateway_id);
+        Ok(PolicyDeploymentResponse {
+            deployment: data,
+            flow_enforcement,
+        })
+    })
+    .await;
+    match result {
+        Ok(Ok(data)) => success(StatusCode::OK, data),
+        Ok(Err(response)) => *response,
+        Err(error) => {
+            tracing::error!(%error, "policy deployment worker failed");
+            store_unavailable()
+        }
     }
 }
 
@@ -464,7 +821,7 @@ async fn options(
     headers: HeaderMap,
     query: Result<Query<OptionsQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
-    if let Err(response) = require_session(&state, &headers) {
+    if let Err(response) = require_session(&state, &headers).await {
         return response;
     }
     let Query(query) = match query {
@@ -500,15 +857,13 @@ async fn options(
             None,
         );
     }
-    if kind != "gateways" {
-        if query.gateway_id.is_none() {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_query",
-                "gateway_id is required for this option kind",
-                None,
-            );
-        }
+    if kind != "gateways" && query.gateway_id.is_none() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_query",
+            "gateway_id is required for this option kind",
+            None,
+        );
     }
     let kind = kind.to_owned();
     let search = search.to_owned();
@@ -595,40 +950,242 @@ fn policy_options(
     }
 
     let classifier = inner.classifier.clone();
-    let mut result = if let Some(traffic) = &state.traffic_queries
-        && matches!(kind, "applications" | "categories")
-    {
-        drop(inner);
-        crate::query_api::store::serve_result(traffic, |queries| {
-            queries
-                .policy_named_options(&gateway_id, kind, search, page, page_size)
-                .map_err(PolicyLookupError::from)
-        })?
-    } else {
-        let result = options_result(&PolicyOptionsQuery {
-            storage: &inner.storage,
-            gateway_id: &gateway_id,
-            kind,
-            search,
-            page,
-            page_size,
-            offset,
-        })?;
-        drop(inner);
-        result
-    };
-    if kind == "applications" {
-        if let Some(items) = result["items"].as_array_mut() {
-            for item in items {
-                if let Some(id) = item["id"].as_str() {
-                    if let Some(metadata) = classifier.application_metadata(id) {
-                        item["name"] = json!(metadata.name);
+    if matches!(kind, "applications" | "categories") {
+        let mut candidate_ids = BTreeSet::new();
+        if kind == "categories" {
+            for category in STANDARD_POLICY_CATEGORIES {
+                candidate_ids.insert((*category).to_owned());
+            }
+        }
+        if let Ok((_, saved_policies)) = state.policy_service.snapshot(&gateway_id) {
+            for entry in saved_policies {
+                let ids = if kind == "applications" {
+                    &entry.spec.selectors.applications
+                } else {
+                    &entry.spec.selectors.categories
+                };
+                for id in ids {
+                    if is_named_selector(id) {
+                        candidate_ids.insert(id.clone());
                     }
                 }
             }
         }
+        if let Some(traffic) = &state.traffic_queries {
+            drop(inner);
+            let observed = crate::query_api::store::serve_result(traffic, |queries| {
+                queries
+                    .policy_named_ids(&gateway_id, kind)
+                    .map_err(PolicyLookupError::from)
+            })?;
+            candidate_ids.extend(observed);
+        } else if let Some(clickhouse) = inner.storage.clickhouse_storage().cloned() {
+            drop(inner);
+            let observed = clickhouse_named_ids(&clickhouse, &gateway_id, kind)?;
+            candidate_ids.extend(observed);
+        } else {
+            drop(inner);
+        }
+        if kind == "applications" && !search.is_empty() {
+            let lowered = search.to_ascii_lowercase();
+            let underscored = lowered.replace([' ', '-'], "_");
+            for probe in [lowered, underscored] {
+                if is_named_selector(&probe)
+                    && !candidate_ids.contains(&probe)
+                    && classifier.application_metadata(&probe).is_some()
+                {
+                    candidate_ids.insert(probe);
+                }
+            }
+        }
+        let search_lower = search.to_ascii_lowercase();
+        let mut enriched: Vec<(String, String)> = candidate_ids
+            .into_iter()
+            .filter(|id| is_named_selector(id))
+            .map(|id| {
+                let name = if kind == "applications" {
+                    classifier
+                        .application_metadata(&id)
+                        .map_or_else(|| id.clone(), |meta| meta.name)
+                } else {
+                    id.clone()
+                };
+                (id, name)
+            })
+            .filter(|(id, name)| {
+                search_lower.is_empty()
+                    || id.to_ascii_lowercase().contains(&search_lower)
+                    || name.to_ascii_lowercase().contains(&search_lower)
+            })
+            .collect();
+        enriched.sort_by(|left, right| {
+            left.1
+                .to_ascii_lowercase()
+                .cmp(&right.1.to_ascii_lowercase())
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        let total = u64::try_from(enriched.len()).unwrap_or(u64::MAX);
+        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+        let items: Vec<Value> = enriched
+            .into_iter()
+            .skip(skip)
+            .take(page_size as usize)
+            .map(|(id, name)| json!({ "id": id, "name": name }))
+            .collect();
+        return Ok(json!({
+            "items": items,
+            "page": page,
+            "page_size": page_size,
+            "total": total,
+        }));
     }
+
+    let result = options_result(&PolicyOptionsQuery {
+        storage: &inner.storage,
+        gateway_id: &gateway_id,
+        kind,
+        search,
+        page,
+        page_size,
+        offset,
+    })?;
+    drop(inner);
     Ok(result)
+}
+
+fn clickhouse_named_ids(
+    clickhouse: &ClickHouseStorage,
+    gateway_id: &str,
+    kind: &str,
+) -> Result<BTreeSet<String>, String> {
+    let gw = clickhouse_literal(gateway_id);
+    let query = match kind {
+        "applications" => format!(
+            "SELECT application_id AS id FROM (
+                SELECT application_id FROM flow_sessions FINAL
+                WHERE gateway_id = {gw} AND application_id NOT IN ('unknown', '') AND NOT startsWith(application_id, 'protocol:')
+                UNION DISTINCT
+                SELECT application_id FROM traffic_application_minute FINAL
+                WHERE gateway_id = {gw} AND application_id NOT IN ('unknown', '') AND NOT startsWith(application_id, 'protocol:')
+             )"
+        ),
+        "categories" => format!(
+            "SELECT category_id AS id FROM (
+                SELECT category_id FROM flow_sessions FINAL
+                WHERE gateway_id = {gw} AND category_id IS NOT NULL AND category_id NOT IN ('', 'unknown')
+                UNION DISTINCT
+                SELECT category_id FROM traffic_application_minute FINAL
+                WHERE gateway_id = {gw} AND category_id IS NOT NULL AND category_id NOT IN ('', 'unknown')
+             )"
+        ),
+        _ => return Err("unsupported option kind".to_owned()),
+    };
+    Ok(clickhouse_rows(clickhouse, &query)?
+        .into_iter()
+        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+        .filter(|id| is_named_selector(id))
+        .collect())
+}
+
+fn lookup_client_names(
+    state: &CollectorState,
+    gateway_id: &str,
+    macs: &BTreeSet<String>,
+) -> Result<HashMap<String, String>, String> {
+    if macs.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let inner = state.query();
+    if let Some(connection) = inner.storage.sqlite_connection() {
+        let mut statement = connection
+            .prepare(
+                "SELECT mac, COALESCE(NULLIF(display_name, ''), NULLIF(hostname, ''), '')
+                 FROM devices WHERE gateway_id = ?1",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([gateway_id], |row| {
+                let mac_bytes: Vec<u8> = row.get(0)?;
+                let mac = crate::query_api::format_mac(&mac_bytes).to_ascii_uppercase();
+                let name: String = row.get(1)?;
+                Ok((mac, name))
+            })
+            .map_err(|error| error.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| error.to_string())?;
+        return Ok(rows
+            .into_iter()
+            .filter(|(mac, name)| macs.contains(mac) && !name.is_empty())
+            .collect());
+    }
+    let Some(clickhouse) = inner.storage.clickhouse_storage().cloned() else {
+        return Ok(HashMap::new());
+    };
+    drop(inner);
+    let mac_list: Vec<String> = macs.iter().cloned().collect();
+    let rows = clickhouse_rows(
+        &clickhouse,
+        &format!(
+            "SELECT upper(mac) AS mac, coalesce(nullIf(display_name, ''), nullIf(hostname, ''), '') AS name
+             FROM devices FINAL WHERE gateway_id = {} AND upper(mac) IN ({})",
+            clickhouse_literal(gateway_id),
+            selector_literals(&mac_list),
+        ),
+    )?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let mac = row["mac"].as_str()?.to_owned();
+            let name = row["name"].as_str()?.to_owned();
+            (!name.is_empty()).then_some((mac, name))
+        })
+        .collect())
+}
+
+fn application_categories_catalog(
+    state: &CollectorState,
+    gateway_id: &str,
+) -> Result<HashMap<String, HashSet<String>>, PolicyLookupError> {
+    if let Some(traffic_queries) = &state.traffic_queries {
+        return crate::query_api::store::serve_result(traffic_queries, |queries| {
+            queries
+                .policy_application_categories(gateway_id)
+                .map_err(PolicyLookupError::from)
+        });
+    }
+    let inner = state.query();
+    let Some(clickhouse) = inner.storage.clickhouse_storage().cloned() else {
+        return Ok(HashMap::new());
+    };
+    drop(inner);
+    let gw = clickhouse_literal(gateway_id);
+    let rows = clickhouse_rows(
+        &clickhouse,
+        &format!(
+            "SELECT application_id, category_id FROM (
+                SELECT application_id, category_id FROM flow_sessions FINAL
+                WHERE gateway_id = {gw} AND application_id NOT IN ('', 'unknown') AND NOT startsWith(application_id, 'protocol:')
+                  AND category_id IS NOT NULL AND category_id NOT IN ('', 'unknown')
+                UNION DISTINCT
+                SELECT application_id, category_id FROM traffic_application_minute FINAL
+                WHERE gateway_id = {gw} AND application_id NOT IN ('', 'unknown') AND NOT startsWith(application_id, 'protocol:')
+                  AND category_id IS NOT NULL AND category_id NOT IN ('', 'unknown')
+             )"
+        ),
+    )?;
+    let mut map = HashMap::<String, HashSet<String>>::new();
+    for row in rows {
+        if let (Some(app), Some(cat)) =
+            (row["application_id"].as_str(), row["category_id"].as_str())
+            && is_named_selector(app)
+            && is_named_selector(cat)
+        {
+            map.entry(app.to_owned())
+                .or_default()
+                .insert(cat.to_owned());
+        }
+    }
+    Ok(map)
 }
 
 #[cfg(test)]
@@ -639,7 +1196,8 @@ mod options_concurrency_tests {
     #[test]
     fn file_backed_options_do_not_wait_for_writer_state() {
         let dir = tempfile::tempdir().unwrap();
-        let state = CollectorState::open("test-token", &dir.path().join("options.db")).unwrap();
+        let db_path = dir.path().canonicalize().unwrap().join("options.db");
+        let state = CollectorState::open("test-token", &db_path).unwrap();
         state
             .lock()
             .storage
@@ -785,8 +1343,8 @@ fn option_applications(
     let filter = clickhouse_search("application_id", search);
     let ids: Vec<String> = clickhouse_rows(clickhouse, &format!(
         "SELECT application_id FROM (
-            SELECT application_id FROM flow_sessions FINAL WHERE gateway_id = {} AND application_id NOT IN ('unknown', '')
-            UNION DISTINCT SELECT application_id FROM traffic_application_minute FINAL WHERE gateway_id = {} AND application_id NOT IN ('unknown', '')
+            SELECT application_id FROM flow_sessions FINAL WHERE gateway_id = {} AND application_id NOT IN ('unknown', '') AND NOT startsWith(application_id, 'protocol:')
+            UNION DISTINCT SELECT application_id FROM traffic_application_minute FINAL WHERE gateway_id = {} AND application_id NOT IN ('unknown', '') AND NOT startsWith(application_id, 'protocol:')
          ) WHERE {}
          ORDER BY application_id LIMIT {} OFFSET {}",
         clickhouse_literal(gateway_id), clickhouse_literal(gateway_id), filter, page_size, offset
@@ -864,8 +1422,8 @@ fn items_total(
         "applications" => {
             let filter = clickhouse_search("application_id", search);
             format!("SELECT count() AS total FROM (
-                SELECT application_id FROM flow_sessions FINAL WHERE gateway_id = {} AND application_id NOT IN ('unknown', '')
-                UNION DISTINCT SELECT application_id FROM traffic_application_minute FINAL WHERE gateway_id = {} AND application_id NOT IN ('unknown', '')
+                SELECT application_id FROM flow_sessions FINAL WHERE gateway_id = {} AND application_id NOT IN ('unknown', '') AND NOT startsWith(application_id, 'protocol:')
+                UNION DISTINCT SELECT application_id FROM traffic_application_minute FINAL WHERE gateway_id = {} AND application_id NOT IN ('unknown', '') AND NOT startsWith(application_id, 'protocol:')
              ) WHERE {filter}", clickhouse_literal(gateway_id), clickhouse_literal(gateway_id))
         }
         "categories" => {
@@ -896,7 +1454,7 @@ fn policy_catalog(
     state: &CollectorState,
     spec: &PolicySpecV1,
 ) -> Result<KnownSelectors, PolicyLookupError> {
-    let inner = state.lock();
+    let inner = state.query();
     let registered = inner.storage.gateway().map_err(|error| error.to_string())?;
     let gateway_exists = registered
         .as_ref()
@@ -925,7 +1483,7 @@ fn policy_catalog(
         })?;
         known.applications.extend(apps);
         known.categories.extend(cats);
-        add_application_metadata(&mut known, &classifier, spec);
+        add_standard_and_classifier_metadata(&mut known, &classifier, spec);
         return Ok(known);
     }
     if inner.storage.sqlite_connection().is_some() {
@@ -943,7 +1501,7 @@ fn policy_catalog(
         .ok_or_else(|| "storage backend unavailable".to_owned())?;
     drop(inner);
     known = clickhouse_selector_catalog(&clickhouse, spec)?;
-    add_application_metadata(&mut known, &classifier, spec);
+    add_standard_and_classifier_metadata(&mut known, &classifier, spec);
     Ok(known)
 }
 
@@ -1047,13 +1605,17 @@ fn insert_known_selector(known: &mut KnownSelectors, kind: &str, selector: Strin
     }
 }
 
-fn add_application_metadata(
+fn add_standard_and_classifier_metadata(
     known: &mut KnownSelectors,
     classifier: &crate::classifier::ClassifierHandle,
     spec: &PolicySpecV1,
 ) {
+    for category in STANDARD_POLICY_CATEGORIES {
+        known.categories.insert((*category).to_owned());
+    }
     for application in &spec.selectors.applications {
-        if classifier.application_metadata(application).is_some() {
+        if is_named_selector(application) && classifier.application_metadata(application).is_some()
+        {
             known.applications.insert(application.clone());
         }
     }
@@ -1092,17 +1654,28 @@ fn clickhouse_literal(value: &str) -> String {
 
 fn registered_gateway(state: &CollectorState, gateway_id: &str) -> Result<bool, String> {
     state
-        .lock()
+        .query()
         .storage
         .gateway()
         .map(|gateway| gateway.is_some_and(|gateway| gateway.id == gateway_id))
         .map_err(|error| error.to_string())
 }
 
+#[allow(clippy::type_complexity)]
 fn validate_spec(
     state: &CollectorState,
     mut spec: PolicySpecV1,
-) -> Result<(PolicySpecV1, Vec<ValidationIssue>, Vec<String>), PolicyLookupError> {
+    exclude_policy_id: Option<&str>,
+    include_overlap_issue: bool,
+) -> Result<
+    (
+        PolicySpecV1,
+        Vec<ValidationIssue>,
+        Vec<String>,
+        Option<HashMap<String, HashSet<String>>>,
+    ),
+    PolicyLookupError,
+> {
     let structural_errors = normalize_and_validate(&mut spec, None);
     if spec.selectors.clients.len() > 32
         || spec.selectors.applications.len() > 32
@@ -1120,10 +1693,32 @@ fn validate_spec(
             .any(|value| value.len() > 128)
         || spec.gateway_id.is_empty()
     {
-        return Ok((spec, structural_errors, Vec::new()));
+        return Ok((spec, structural_errors, Vec::new(), None));
     }
     let known = policy_catalog(state, &spec)?;
-    let errors = normalize_and_validate(&mut spec, Some(&known));
+    let mut errors = normalize_and_validate(&mut spec, Some(&known));
+    let app_categories = if spec.enabled
+        && spec.action.kind == super::model::ActionKind::Limit
+        && (!spec.selectors.applications.is_empty() || !spec.selectors.categories.is_empty())
+        && known.gateway_exists
+    {
+        Some(application_categories_catalog(state, &spec.gateway_id)?)
+    } else {
+        None
+    };
+    if include_overlap_issue
+        && errors.is_empty()
+        && let Err(PolicyFailure::LimitOverlapUnsupported) =
+            state
+                .policy_service
+                .check_overlap(&spec, exclude_policy_id, app_categories.as_ref())
+    {
+        errors.push(ValidationIssue {
+            path: "action".to_owned(),
+            code: "limit_overlap_unsupported".to_owned(),
+            message: "application-level limits must not overlap for the same client".to_owned(),
+        });
+    }
     let mut warnings = Vec::new();
     if spec.action.kind == super::model::ActionKind::Allow {
         warnings.push(
@@ -1163,15 +1758,15 @@ fn validate_spec(
         warnings
             .push("min_application_confidence is ignored for client-only selectors.".to_owned());
     }
-    Ok((spec, errors, warnings))
+    Ok((spec, errors, warnings, app_categories))
 }
 
 #[allow(clippy::result_large_err)]
-fn require_session(
+async fn require_session(
     state: &CollectorState,
     headers: &HeaderMap,
 ) -> Result<netqmon_storage::SessionRecord, Response> {
-    let Some(token) = crate::bearer_token(headers) else {
+    let Some(token) = crate::bearer_token(headers).map(str::to_owned) else {
         return Err(api_error(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -1179,20 +1774,33 @@ fn require_session(
             None,
         ));
     };
-    let result = state
-        .lock()
-        .storage
-        .session(&crate::hash_token(token), crate::unix_time_ms());
+    let worker_state = state.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        worker_state
+            .query()
+            .storage
+            .session(&crate::hash_token(&token), crate::unix_time_ms())
+    })
+    .await;
     match result {
-        Ok(Some(session)) => Ok(session),
-        Ok(None) => Err(api_error(
+        Ok(Ok(Some(session))) => Ok(session),
+        Ok(Ok(None)) => Err(api_error(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
             "a valid admin session is required",
             None,
         )),
-        Err(error) => {
+        Ok(Err(error)) => {
             tracing::error!(%error, "policy session verification failed");
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "policy_store_unavailable",
+                "session verification is temporarily unavailable",
+                None,
+            ))
+        }
+        Err(error) => {
+            tracing::error!(%error, "policy session worker failed");
             Err(api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "policy_store_unavailable",

@@ -23,7 +23,16 @@ pub(crate) struct PolicyPreviewResult {
     pub selected_block_verdict: String,
     pub active_limits: Vec<PolicyPreviewLimit>,
     pub explanation: String,
+    pub explanation_code: String,
     pub unsupported_reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct ClientPolicyPreview {
+    pub client_matched_policies: Vec<PolicyPreviewMatch>,
+    pub selected_client_verdict: String,
+    pub active_client_limits: Vec<PolicyPreviewLimit>,
+    pub client_unsupported_reasons: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -114,7 +123,7 @@ pub(crate) fn evaluate_preview(
         unsupported_reasons.push("unsupported_scope".to_owned());
         matches.clear();
     }
-    if request.application_id == "unknown" {
+    if request.application_id == "unknown" || request.application_id.starts_with("protocol:") {
         unsupported_reasons.push("application_id_unknown_fail_open".to_owned());
         matches.clear();
     } else if !request.application_confidence.is_finite()
@@ -199,30 +208,162 @@ pub(crate) fn evaluate_preview(
             selected: selected_id == Some(policy.id.as_str()),
         })
         .collect::<Vec<_>>();
-    let explanation = if request.scope != "internet" {
-        "Application policies only apply to internet flows.".to_owned()
-    } else if request.application_id == "unknown" {
-        "The application is unknown, so application policies fail open.".to_owned()
+    let (explanation_code, explanation) = if request.scope != "internet" {
+        (
+            "unsupported_scope",
+            "Application policies only apply to internet flows.",
+        )
+    } else if request.application_id == "unknown" || request.application_id.starts_with("protocol:")
+    {
+        (
+            "application_id_unknown_fail_open",
+            "The application is unknown, so application policies fail open.",
+        )
     } else if matches.is_empty() {
-        "No enabled application policy matches this client, application, confidence, and time window.".to_owned()
+        (
+            "no_match",
+            "No enabled application policy matches this client, application, confidence, and time window.",
+        )
     } else if verdict == "unsupported" {
-        "A policy matches, but this gateway has no verified application-flow enforcement capability.".to_owned()
+        (
+            "unsupported_capability",
+            "A policy matches, but this gateway has no verified application-flow enforcement capability.",
+        )
     } else if verdict == "block" {
-        "The selected application policy blocks this identified flow after classification."
-            .to_owned()
+        (
+            "block_selected",
+            "The selected application policy blocks this identified flow after classification.",
+        )
     } else if verdict == "allow" {
-        "The selected application allow rule clears an application-layer block; client blocks and limits still apply.".to_owned()
+        (
+            "allow_selected",
+            "The selected application allow rule clears an application-layer block; client blocks and limits still apply.",
+        )
     } else {
-        "An application policy matches; its action does not select a block or allow verdict."
-            .to_owned()
+        (
+            "limit_only_match",
+            "An application policy matches; its action does not select a block or allow verdict.",
+        )
     };
 
     PolicyPreviewResult {
         matched_policies,
         selected_block_verdict: verdict,
         active_limits,
-        explanation,
+        explanation: explanation.to_owned(),
+        explanation_code: explanation_code.to_owned(),
         unsupported_reasons,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_client_policies(
+    gateway_id: &str,
+    client_mac: &str,
+    scope: &str,
+    at_ms: i64,
+    policies: &[PolicySnapshotEntry],
+    client_block_supported: bool,
+    client_limit_supported: bool,
+    client_total_limit_supported: bool,
+) -> ClientPolicyPreview {
+    let client_mac = client_mac.to_ascii_uppercase();
+    let mut unsupported_reasons = Vec::new();
+    let mut matches = policies
+        .iter()
+        .filter(|policy| policy.spec.gateway_id == gateway_id)
+        .filter(|policy| policy.spec.enabled)
+        .filter(|policy| !is_application_policy(policy))
+        .filter(|policy| policy.spec.network.direction == "both")
+        .filter(|policy| {
+            policy.spec.network.scope == scope
+                || netqmon_protocol::policy::is_client_total_spec(&policy.spec)
+        })
+        .filter(|policy| schedule_active(policy, at_ms))
+        .filter(|policy| {
+            !policy.spec.selectors.clients.is_empty()
+                && policy
+                    .spec
+                    .selectors
+                    .clients
+                    .iter()
+                    .any(|client| client.eq_ignore_ascii_case(&client_mac))
+        })
+        .collect::<Vec<_>>();
+
+    matches.sort_by(|left, right| {
+        left.spec
+            .priority
+            .cmp(&right.spec.priority)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+
+    let winning_verdict = matches.iter().find(|policy| {
+        matches!(
+            policy.spec.action.kind,
+            PolicyActionKind::Block | PolicyActionKind::Allow
+        )
+    });
+    let verdict = winning_verdict.map_or_else(
+        || "none".to_owned(),
+        |policy| match policy.spec.action.kind {
+            PolicyActionKind::Block if client_block_supported => "block".to_owned(),
+            PolicyActionKind::Allow if client_block_supported => "allow".to_owned(),
+            _ => {
+                unsupported_reasons.push("client_block_unsupported".to_owned());
+                "unsupported".to_owned()
+            }
+        },
+    );
+
+    let mut active_limits = Vec::new();
+    for policy in matches
+        .iter()
+        .filter(|policy| policy.spec.action.kind == PolicyActionKind::Limit)
+    {
+        let is_total = netqmon_protocol::policy::is_client_total_spec(&policy.spec);
+        let (status, reason_code) = if is_total {
+            if client_total_limit_supported {
+                ("supported", None)
+            } else {
+                unsupported_reasons.push("priority_backend_required".to_owned());
+                ("unsupported", Some("priority_backend_required".to_owned()))
+            }
+        } else if client_limit_supported {
+            ("supported", None)
+        } else {
+            unsupported_reasons.push("unsupported_topology".to_owned());
+            ("unsupported", Some("unsupported_topology".to_owned()))
+        };
+        active_limits.push(PolicyPreviewLimit {
+            policy_id: policy.id.clone(),
+            name: policy.spec.name.clone(),
+            download_bps: policy.spec.action.download_bps,
+            upload_bps: policy.spec.action.upload_bps,
+            status: status.to_owned(),
+            reason_code,
+        });
+    }
+
+    unsupported_reasons.sort();
+    unsupported_reasons.dedup();
+    let selected_id = winning_verdict.map(|policy| policy.id.as_str());
+    let client_matched_policies = matches
+        .iter()
+        .map(|policy| PolicyPreviewMatch {
+            policy_id: policy.id.clone(),
+            name: policy.spec.name.clone(),
+            action: action_name(policy.spec.action.kind).to_owned(),
+            priority: policy.spec.priority,
+            selected: selected_id == Some(policy.id.as_str()),
+        })
+        .collect();
+
+    ClientPolicyPreview {
+        client_matched_policies,
+        selected_client_verdict: verdict,
+        active_client_limits: active_limits,
+        client_unsupported_reasons: unsupported_reasons,
     }
 }
 
@@ -302,10 +443,29 @@ fn selectors_match(
         && request.application_confidence >= selectors.min_application_confidence
 }
 
-fn specificity(policy: &PolicySnapshotEntry, _request: &PolicyPreviewRequest) -> u8 {
-    u8::from(!policy.spec.selectors.clients.is_empty())
-        .saturating_add(u8::from(!policy.spec.selectors.applications.is_empty()).saturating_mul(2))
-        .saturating_add(u8::from(!policy.spec.selectors.categories.is_empty()))
+fn specificity(policy: &PolicySnapshotEntry, request: &PolicyPreviewRequest) -> u8 {
+    let selectors = &policy.spec.selectors;
+    let client_matched = !selectors.clients.is_empty()
+        && selectors
+            .clients
+            .iter()
+            .any(|client| client.eq_ignore_ascii_case(&request.client_mac));
+    let application_matched = !selectors.applications.is_empty()
+        && selectors
+            .applications
+            .iter()
+            .any(|application| application == &request.application_id);
+    let category_matched = !selectors.categories.is_empty()
+        && selectors
+            .categories
+            .iter()
+            .any(|category| category == &request.category_id);
+    let target_specificity = if application_matched {
+        2
+    } else {
+        u8::from(category_matched)
+    };
+    u8::from(client_matched).saturating_add(target_specificity)
 }
 
 fn schedule_active(policy: &PolicySnapshotEntry, at_ms: i64) -> bool {
@@ -328,17 +488,39 @@ fn schedule_active(policy: &PolicySnapshotEntry, at_ms: i64) -> bool {
         5 => netqmon_protocol::policy::PolicyWeekday::Sat,
         _ => netqmon_protocol::policy::PolicyWeekday::Sun,
     };
+    let previous = previous_weekday(weekday);
     let minute = local.hour() * 60 + local.minute();
     schedule.windows.iter().any(|window| {
-        window.days.contains(&weekday)
-            && parse_minute(&window.start).is_some_and(|start| minute >= start)
-            && parse_minute(&window.end).is_some_and(|end| minute < end)
+        let Some(start) = super::validation::parse_schedule_minute(&window.start, false) else {
+            return false;
+        };
+        let Some(end) = super::validation::parse_schedule_minute(&window.end, true) else {
+            return false;
+        };
+        if start < end {
+            window.days.contains(&weekday) && minute >= start && minute < end
+        } else if start > end {
+            (window.days.contains(&weekday) && minute >= start)
+                || (end > 0 && window.days.contains(&previous) && minute < end)
+        } else {
+            false
+        }
     })
 }
 
-fn parse_minute(value: &str) -> Option<u32> {
-    let (hours, minutes) = value.split_once(':')?;
-    Some(hours.parse::<u32>().ok()?.checked_mul(60)? + minutes.parse::<u32>().ok()?)
+const fn previous_weekday(
+    day: netqmon_protocol::policy::PolicyWeekday,
+) -> netqmon_protocol::policy::PolicyWeekday {
+    use netqmon_protocol::policy::PolicyWeekday;
+    match day {
+        PolicyWeekday::Mon => PolicyWeekday::Sun,
+        PolicyWeekday::Tue => PolicyWeekday::Mon,
+        PolicyWeekday::Wed => PolicyWeekday::Tue,
+        PolicyWeekday::Thu => PolicyWeekday::Wed,
+        PolicyWeekday::Fri => PolicyWeekday::Thu,
+        PolicyWeekday::Sat => PolicyWeekday::Fri,
+        PolicyWeekday::Sun => PolicyWeekday::Sat,
+    }
 }
 
 fn action_name(action: PolicyActionKind) -> &'static str {
@@ -707,5 +889,141 @@ mod tests {
             Some(3_000)
         );
         assert_eq!(flow_verdict_expiry(&frame, &ids, 3_000, 10_000), None);
+    }
+
+    #[test]
+    fn specificity_scores_only_matched_dimensions() {
+        let policies = [
+            policy(
+                "broad-netflix-or-streaming",
+                10,
+                PolicyActionKind::Block,
+                vec!["02:00:00:00:00:01"],
+                vec!["netflix"],
+                vec!["streaming"],
+            ),
+            policy(
+                "exact-youtube",
+                10,
+                PolicyActionKind::Allow,
+                vec!["02:00:00:00:00:01"],
+                vec!["youtube"],
+                vec![],
+            ),
+        ];
+        let result = evaluate_preview(&request("youtube", "streaming"), &policies, true, true);
+        assert_eq!(result.selected_block_verdict, "allow");
+        assert!(
+            result
+                .matched_policies
+                .iter()
+                .any(|item| item.policy_id == "exact-youtube" && item.selected)
+        );
+    }
+
+    #[test]
+    fn overnight_and_end_of_day_schedules_evaluate_without_midnight_gap() {
+        let mut overnight = policy(
+            "overnight",
+            1,
+            PolicyActionKind::Block,
+            vec!["02:00:00:00:00:01"],
+            vec!["youtube"],
+            vec![],
+        );
+        overnight.spec.schedule = Some(PolicySchedule {
+            timezone: "UTC".to_owned(),
+            windows: vec![PolicyScheduleWindow {
+                days: vec![PolicyWeekday::Mon],
+                start: "22:00".to_owned(),
+                end: "07:00".to_owned(),
+            }],
+        });
+
+        // 2026-10-05 is Monday.
+        let mut req = request("youtube", "streaming");
+        req.at_ms = DateTime::parse_from_rfc3339("2026-10-05T23:59:30Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            evaluate_preview(&req, &[overnight.clone()], true, true).selected_block_verdict,
+            "block"
+        );
+        req.at_ms = DateTime::parse_from_rfc3339("2026-10-06T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            evaluate_preview(&req, &[overnight.clone()], true, true).selected_block_verdict,
+            "block"
+        );
+        req.at_ms = DateTime::parse_from_rfc3339("2026-10-06T06:59:59Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            evaluate_preview(&req, &[overnight.clone()], true, true).selected_block_verdict,
+            "block"
+        );
+        req.at_ms = DateTime::parse_from_rfc3339("2026-10-06T07:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            evaluate_preview(&req, &[overnight], true, true).selected_block_verdict,
+            "none"
+        );
+
+        let mut end_of_day = policy(
+            "end-of-day",
+            1,
+            PolicyActionKind::Block,
+            vec!["02:00:00:00:00:01"],
+            vec!["youtube"],
+            vec![],
+        );
+        end_of_day.spec.schedule = Some(PolicySchedule {
+            timezone: "UTC".to_owned(),
+            windows: vec![PolicyScheduleWindow {
+                days: vec![PolicyWeekday::Mon],
+                start: "22:00".to_owned(),
+                end: "24:00".to_owned(),
+            }],
+        });
+        req.at_ms = DateTime::parse_from_rfc3339("2026-10-05T23:59:59Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            evaluate_preview(&req, &[end_of_day.clone()], true, true).selected_block_verdict,
+            "block"
+        );
+        req.at_ms = DateTime::parse_from_rfc3339("2026-10-06T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            evaluate_preview(&req, &[end_of_day], true, true).selected_block_verdict,
+            "none"
+        );
+    }
+
+    #[test]
+    fn protocol_fallback_application_id_fails_open_in_evaluator() {
+        let policies = [policy(
+            "block",
+            1,
+            PolicyActionKind::Block,
+            vec!["02:00:00:00:00:01"],
+            vec!["protocol:quic"],
+            vec!["streaming"],
+        )];
+        let result = evaluate_preview(
+            &request("protocol:quic", "streaming"),
+            &policies,
+            true,
+            true,
+        );
+        assert_eq!(result.selected_block_verdict, "none");
+        assert!(
+            result
+                .unsupported_reasons
+                .contains(&"application_id_unknown_fail_open".to_owned())
+        );
     }
 }

@@ -43,6 +43,7 @@ import {
   formatIdentifier,
   formatTimestamp,
 } from "@/lib/formatters";
+import { extractApiError } from "@/lib/operational-diagnostics";
 import type { ApiEnvelope, FlowSummary } from "@/lib/network-types";
 
 const PAGE_SIZE = 50;
@@ -217,8 +218,11 @@ export function FlowsDashboard(props: Props) {
         const envelope = (await response.json()) as ApiEnvelope<FlowSummary[]>;
         if (!response.ok)
           throw new Error(
-            envelope.error?.message ??
+            extractApiError(
+              envelope,
+              response.status,
               `Flows request failed (${response.status})`,
+            ).message,
           );
         setItems(envelope.data);
         setNextCursor(envelope.pagination?.next_cursor ?? null);

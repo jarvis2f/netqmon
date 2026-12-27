@@ -209,6 +209,10 @@ mod tests {
             validated_path("/api/policies/p-1.2_3"),
             Some(("/internal/policies/p-1.2_3".to_owned(), true))
         );
+        assert_eq!(
+            validated_path("/api/policies/events"),
+            Some(("/internal/policies/events".to_owned(), true))
+        );
         for invalid in [
             "/api/clients/.",
             "/api/clients/..",

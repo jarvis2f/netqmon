@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useRouter } from "@/lib/navigation";
 import { subscribeVisibleEventSource } from "@/lib/visible-event-source";
-import { Network, Search, Pencil, X } from "lucide-react";
+import { Network, Search, Pencil, ShieldCheck, X } from "lucide-react";
 import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
 import { useGatewayStatus } from "@/components/app-shell/gateway-status-provider";
@@ -31,6 +31,12 @@ import {
   formatPackets,
   formatTimestamp,
 } from "@/lib/formatters";
+import { extractApiError } from "@/lib/operational-diagnostics";
+import {
+  buildPolicyCreateHref,
+  countActivePoliciesForClient,
+  useActivePoliciesSummary,
+} from "@/lib/policy-links";
 import type {
   ApiEnvelope,
   ClientSummary,
@@ -102,6 +108,7 @@ export function ClientsDashboard({
   initialSelectedId?: number;
 }) {
   const t = useTranslations("clients");
+  const tPolicies = useTranslations("policies");
   const tNav = useTranslations("navigation");
   const tStatus = useTranslations("common.status");
   const tA11y = useTranslations("accessibility");
@@ -134,6 +141,7 @@ export function ClientsDashboard({
   const [editingClient, setEditingClient] = useState<ClientSummary | null>(
     null,
   );
+  const { policies: activePolicies } = useActivePoliciesSummary();
 
   const selected = items.find((item) => item.id === initialSelectedId) ?? null;
 
@@ -158,8 +166,11 @@ export function ClientsDashboard({
         >;
         if (!clientsRes.ok) {
           throw new Error(
-            envelope.error?.message ??
+            extractApiError(
+              envelope,
+              clientsRes.status,
               `Clients request failed (${clientsRes.status})`,
+            ).message,
           );
         }
         setItems(envelope.data);
@@ -336,14 +347,33 @@ export function ClientsDashboard({
     {
       id: "name",
       header: t("columns.name"),
-      cell: (row) => (
-        <div className="flex min-w-0 items-center gap-2">
-          <ClientDeviceIcon client={row} size="md" />
-          <span className="truncate font-medium">
-            {clientName(row) || tStatus("unknown")}
-          </span>
-        </div>
-      ),
+      cell: (row) => {
+        const policyCount = countActivePoliciesForClient(
+          activePolicies,
+          row.mac,
+        );
+        return (
+          <div className="flex min-w-0 items-center gap-2">
+            <ClientDeviceIcon client={row} size="md" />
+            <span className="truncate font-medium">
+              {clientName(row) || tStatus("unknown")}
+            </span>
+            {policyCount > 0 && (
+              <Link
+                href="/policies"
+                onClick={(event) => event.stopPropagation()}
+                title={tPolicies("crossPage.activePolicies", {
+                  count: policyCount,
+                })}
+                className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-accent/30 bg-accent-soft px-1.5 py-0.5 text-[10px] font-semibold text-accent hover:opacity-80"
+              >
+                <ShieldCheck className="size-3" aria-hidden="true" />
+                {policyCount}
+              </Link>
+            )}
+          </div>
+        );
+      },
     },
     {
       id: "ip",
@@ -535,13 +565,24 @@ export function ClientsDashboard({
         }
         footerActions={
           selected && (
-            <div className="flex items-center gap-2 ml-auto">
+            <div className="ml-auto flex flex-wrap items-center gap-2">
+              <Link
+                href={buildPolicyCreateHref({
+                  client: selected.mac,
+                  action: "limit",
+                  name: `${clientName(selected) || selected.mac} limit`,
+                })}
+                className={buttonVariants({ variant: "outline", size: "sm" })}
+              >
+                <ShieldCheck className="mr-1 size-3.5" />
+                {tPolicies("crossPage.limitOrBlock")}
+              </Link>
               <Button
                 variant="outline"
                 size="sm"
                 onClick={() => setEditingClient(selected)}
               >
-                <Pencil className="size-3.5 mr-1" />
+                <Pencil className="mr-1 size-3.5" />
                 {t("editClient")}
               </Button>
               <Link

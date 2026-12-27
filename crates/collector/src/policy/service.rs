@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,7 +16,7 @@ use super::model::{
     MAX_SPEC_BYTES, PolicyEvent, PolicyRecord, PolicySpecV1,
 };
 use super::repository::PolicyRepository;
-use super::validation::{application_limits_overlap, schedule_projection_cost};
+use super::validation::{application_limits_overlap_with_catalog, schedule_projection_cost};
 
 pub(crate) const DEFAULT_POLICY_DATABASE_PATH: &str = "/data/netqmon-policies.db";
 const PROJECTED_WINDOW_BYTES: u64 = 64;
@@ -124,7 +124,26 @@ pub(crate) struct PolicyDeploymentStatus {
     pub reason_code: Option<String>,
     pub message: Option<String>,
     pub details: Option<PolicyResultDetails>,
-    pub traffic_metrics: Vec<PolicyClientMetrics>,
+    pub traffic_metrics: Vec<PolicyTrafficMetricsView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct PolicyTrafficMetricsView {
+    pub policy_id: String,
+    pub mac: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+    pub sampled_at_ms: i64,
+    pub upload: Option<PolicyDirectionMetrics>,
+    pub download: Option<PolicyDirectionMetrics>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct PolicyEventPage {
+    pub items: Vec<PolicyEvent>,
+    pub total: u64,
+    pub page: u32,
+    pub page_size: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -357,6 +376,12 @@ impl PolicyService {
                  status = CASE WHEN ?8 = 1 THEN 'failed'
                                WHEN (controller_epoch IS NOT ?2 OR agent_boot_id IS NOT ?1) AND desired_revision > 0 THEN 'pending'
                                WHEN desired_revision > reported_revision THEN 'pending'
+                               WHEN last_error_code IN ('emergency_disabled', 'revision_rollback_detected')
+                                    OR status IN ('offline', 'failed')
+                               THEN COALESCE(
+                                   acknowledged_status,
+                                   CASE WHEN desired_revision = 0 THEN 'not_deployed' ELSE 'pending' END
+                               )
                                ELSE status END
                  WHERE gateway_id = ?9
                    AND agent_connection_epoch = ?10 AND agent_connection_id = ?11",
@@ -690,7 +715,7 @@ impl PolicyService {
             .ok_or(PolicyFailure::NotFound)?;
         let mut statement = connection
             .prepare(
-                "SELECT event_id, action, actor_user_id, before_json, after_json, revision, created_at_ms
+                "SELECT event_id, policy_id, action, actor_user_id, before_json, after_json, revision, created_at_ms
                  FROM policy_events WHERE policy_id = ?1
                  ORDER BY event_id DESC LIMIT ?2",
             )
@@ -805,6 +830,54 @@ impl PolicyService {
         })
     }
 
+    pub(crate) fn gateway_events(
+        &self,
+        gateway_id: &str,
+        page: u32,
+        page_size: u32,
+    ) -> Result<PolicyEventPage, PolicyFailure> {
+        let connection = self.repository.lock().map_err(PolicyFailure::Store)?;
+        let offset = u64::from(page.saturating_sub(1)) * u64::from(page_size);
+        let total = connection
+            .query_row(
+                "SELECT COUNT(*) FROM policy_events WHERE gateway_id = ?1",
+                [gateway_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(store_error)?;
+        let mut statement = connection
+            .prepare(
+                "SELECT event_id, policy_id, action, actor_user_id, before_json, after_json, revision, created_at_ms
+                 FROM policy_events WHERE gateway_id = ?1
+                 ORDER BY created_at_ms DESC, event_id DESC LIMIT ?2 OFFSET ?3",
+            )
+            .map_err(store_error)?;
+        let items = statement
+            .query_map(
+                params![gateway_id, i64::from(page_size), to_i64(offset)],
+                map_event,
+            )
+            .map_err(store_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(store_error)?;
+        Ok(PolicyEventPage {
+            items,
+            total: to_u64(total),
+            page,
+            page_size,
+        })
+    }
+
+    pub(crate) fn check_overlap(
+        &self,
+        spec: &PolicySpecV1,
+        exclude_id: Option<&str>,
+        app_categories: Option<&HashMap<String, HashSet<String>>>,
+    ) -> Result<(), PolicyFailure> {
+        let connection = self.repository.lock().map_err(PolicyFailure::Store)?;
+        check_policy_overlap(&connection, spec, exclude_id, app_categories)
+    }
+
     pub(crate) fn gateway_capabilities(
         &self,
         gateway_id: &str,
@@ -817,11 +890,22 @@ impl PolicyService {
         ))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn create(
         &self,
         spec: &PolicySpecV1,
         actor_user_id: &str,
         expected_revision: u64,
+    ) -> Result<MutationResult, PolicyFailure> {
+        self.create_with_catalog(spec, actor_user_id, expected_revision, None)
+    }
+
+    pub(crate) fn create_with_catalog(
+        &self,
+        spec: &PolicySpecV1,
+        actor_user_id: &str,
+        expected_revision: u64,
+        app_categories: Option<&HashMap<String, HashSet<String>>>,
     ) -> Result<MutationResult, PolicyFailure> {
         let spec_json = serialized_spec(spec)?;
         check_one_spec_size(&spec_json)?;
@@ -831,7 +915,7 @@ impl PolicyService {
             .map_err(store_error)?;
         ensure_gateway(&transaction, &spec.gateway_id)?;
         check_revision(&transaction, &spec.gateway_id, expected_revision)?;
-        check_policy_overlap(&transaction, spec, None)?;
+        check_policy_overlap(&transaction, spec, None, app_categories)?;
         check_resource_limits(&transaction, &spec.gateway_id, Some(&spec_json), None)?;
 
         let now = now_ms();
@@ -871,6 +955,7 @@ impl PolicyService {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn update(
         &self,
         id: &str,
@@ -878,6 +963,25 @@ impl PolicyService {
         actor_user_id: &str,
         expected_revision: u64,
         expected_version: u64,
+    ) -> Result<MutationResult, PolicyFailure> {
+        self.update_with_catalog(
+            id,
+            spec,
+            actor_user_id,
+            expected_revision,
+            expected_version,
+            None,
+        )
+    }
+
+    pub(crate) fn update_with_catalog(
+        &self,
+        id: &str,
+        spec: &PolicySpecV1,
+        actor_user_id: &str,
+        expected_revision: u64,
+        expected_version: u64,
+        app_categories: Option<&HashMap<String, HashSet<String>>>,
     ) -> Result<MutationResult, PolicyFailure> {
         let spec_json = serialized_spec(spec)?;
         check_one_spec_size(&spec_json)?;
@@ -912,7 +1016,7 @@ impl PolicyService {
                 changed: false,
             });
         }
-        check_policy_overlap(&transaction, spec, Some(id))?;
+        check_policy_overlap(&transaction, spec, Some(id), app_categories)?;
         check_resource_limits(
             &transaction,
             &current.spec.gateway_id,
@@ -954,6 +1058,7 @@ impl PolicyService {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_enabled(
         &self,
         id: &str,
@@ -961,6 +1066,25 @@ impl PolicyService {
         actor_user_id: &str,
         expected_revision: u64,
         expected_version: u64,
+    ) -> Result<MutationResult, PolicyFailure> {
+        self.set_enabled_with_catalog(
+            id,
+            enabled,
+            actor_user_id,
+            expected_revision,
+            expected_version,
+            None,
+        )
+    }
+
+    pub(crate) fn set_enabled_with_catalog(
+        &self,
+        id: &str,
+        enabled: bool,
+        actor_user_id: &str,
+        expected_revision: u64,
+        expected_version: u64,
+        app_categories: Option<&HashMap<String, HashSet<String>>>,
     ) -> Result<MutationResult, PolicyFailure> {
         let mut connection = self.repository.lock().map_err(PolicyFailure::Store)?;
         let transaction = connection
@@ -988,6 +1112,9 @@ impl PolicyService {
         updated_spec.enabled = enabled;
         let spec_json = serialized_spec(&updated_spec)?;
         check_one_spec_size(&spec_json)?;
+        if enabled {
+            check_policy_overlap(&transaction, &updated_spec, Some(id), app_categories)?;
+        }
         check_resource_limits(
             &transaction,
             &updated_spec.gateway_id,
@@ -1219,12 +1346,13 @@ struct PolicyExecution {
 fn read_traffic_metrics(
     connection: &Connection,
     gateway_id: &str,
-) -> Result<BTreeMap<String, Vec<PolicyClientMetrics>>, PolicyFailure> {
+) -> Result<BTreeMap<String, Vec<PolicyTrafficMetricsView>>, PolicyFailure> {
     let mut statement = connection
         .prepare(
             "SELECT policy_id, mac,
                     upload_interface, upload_bytes, upload_packets, upload_drops, upload_overlimits,
-                    download_interface, download_bytes, download_packets, download_drops, download_overlimits
+                    download_interface, download_bytes, download_packets, download_drops, download_overlimits,
+                    sampled_at_ms
              FROM policy_client_metrics WHERE gateway_id = ?1
              ORDER BY policy_id, mac",
         )
@@ -1243,6 +1371,7 @@ fn read_traffic_metrics(
             let download_packets: Option<i64> = row.get(9)?;
             let download_drops: Option<i64> = row.get(10)?;
             let download_overlimits: Option<i64> = row.get(11)?;
+            let sampled_at_ms: i64 = row.get(12)?;
             let upload = upload_interface.map(|interface| PolicyDirectionMetrics {
                 interface,
                 bytes: upload_bytes.and_then(|value| u64::try_from(value).ok()),
@@ -1259,16 +1388,18 @@ fn read_traffic_metrics(
             });
             Ok((
                 policy_id.clone(),
-                PolicyClientMetrics {
+                PolicyTrafficMetricsView {
                     policy_id,
                     mac,
+                    client_name: None,
+                    sampled_at_ms,
                     upload,
                     download,
                 },
             ))
         })
         .map_err(store_error)?;
-    let mut metrics = BTreeMap::<String, Vec<PolicyClientMetrics>>::new();
+    let mut metrics = BTreeMap::<String, Vec<PolicyTrafficMetricsView>>::new();
     for row in rows {
         let (policy_id, metric) = row.map_err(store_error)?;
         metrics.entry(policy_id).or_default().push(metric);
@@ -1382,17 +1513,40 @@ fn capabilities(row: Option<&DeploymentRow>) -> PolicyCapabilities {
     let application_limit = wire.as_ref().map_or("unsupported", |caps| {
         capability_name(caps.application_limit)
     });
+    let reported = [
+        client_block,
+        client_limit,
+        client_total_limit,
+        application_block,
+        application_limit,
+    ];
+    let any_supported = reported.contains(&"supported");
+    let any_degraded = reported.contains(&"degraded");
     let (status, reason) = if !connected {
         ("unsupported", "agent_offline")
-    } else if client_block == "supported" {
-        ("supported", "client_block_available")
-    } else if client_block == "degraded" {
-        ("degraded", "client_block_has_coverage_gaps")
+    } else if any_supported && !any_degraded {
+        (
+            "supported",
+            if client_block == "supported" {
+                "client_block_available"
+            } else {
+                "enforcement_available"
+            },
+        )
+    } else if any_supported || any_degraded {
+        (
+            "degraded",
+            if client_block == "degraded" {
+                "client_block_has_coverage_gaps"
+            } else {
+                "enforcement_degraded"
+            },
+        )
     } else {
-        ("unsupported", "client_block_unsupported")
+        ("unsupported", "enforcement_unsupported")
     };
     PolicyCapabilities {
-        enforcement_supported: status == "supported",
+        enforcement_supported: connected && (any_supported || any_degraded),
         status: status.to_owned(),
         reason: reason.to_owned(),
         client_block: client_block.to_owned(),
@@ -1430,16 +1584,17 @@ fn map_record(row: &Row<'_>) -> rusqlite::Result<PolicyRecord> {
 }
 
 fn map_event(row: &Row<'_>) -> rusqlite::Result<PolicyEvent> {
-    let before_json: Option<String> = row.get(3)?;
-    let after_json: Option<String> = row.get(4)?;
+    let before_json: Option<String> = row.get(4)?;
+    let after_json: Option<String> = row.get(5)?;
     Ok(PolicyEvent {
         event_id: row.get(0)?,
-        action: row.get(1)?,
-        actor_user_id: row.get(2)?,
+        policy_id: row.get(1)?,
+        action: row.get(2)?,
+        actor_user_id: row.get(3)?,
         before: parse_event_spec(before_json)?,
         after: parse_event_spec(after_json)?,
-        revision: to_u64(row.get(5)?),
-        created_at_ms: row.get(6)?,
+        revision: to_u64(row.get(6)?),
+        created_at_ms: row.get(7)?,
     })
 }
 
@@ -1567,6 +1722,7 @@ fn check_policy_overlap(
     connection: &Connection,
     candidate: &PolicySpecV1,
     exclude_id: Option<&str>,
+    app_categories: Option<&HashMap<String, HashSet<String>>>,
 ) -> Result<(), PolicyFailure> {
     let mut statement = connection
         .prepare("SELECT id, spec_json FROM traffic_policies WHERE gateway_id = ?1")
@@ -1585,7 +1741,7 @@ fn check_policy_overlap(
         let spec: PolicySpecV1 = serde_json::from_str(&spec_json).map_err(|error| {
             PolicyFailure::Store(format!("invalid policy JSON in database: {error}"))
         })?;
-        if application_limits_overlap(candidate, &spec) {
+        if application_limits_overlap_with_catalog(candidate, &spec, app_categories) {
             return Err(PolicyFailure::LimitOverlapUnsupported);
         }
     }
@@ -2938,5 +3094,158 @@ mod tests {
             .unwrap();
         assert_eq!(kept, "old-data");
         assert!(fs::metadata(policy).is_ok());
+    }
+
+    #[test]
+    fn healthy_heartbeat_clears_stale_failed_status_after_emergency_disabled() {
+        let service = PolicyService::open_in_memory().unwrap();
+        let created = service.create(&spec(true), "user-1", 0).unwrap();
+        let policy_id = created.policy.unwrap().id;
+        let session = connect(&service, "gw-1", 1);
+        let caps = WireCapabilities {
+            client_block: netqmon_protocol::policy::PolicyCapability::Supported,
+            client_limit: netqmon_protocol::policy::PolicyCapability::Supported,
+            application_block: netqmon_protocol::policy::PolicyCapability::Unsupported,
+            application_limit: netqmon_protocol::policy::PolicyCapability::Unsupported,
+            client_total_limit: None,
+        };
+        service
+            .record_ack(
+                "gw-1",
+                session,
+                "boot-1",
+                "controller-1",
+                1,
+                1,
+                "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+                PolicyAckStatus::Applied,
+                &caps,
+                &[PolicyResult {
+                    policy_id: policy_id.clone(),
+                    status: netqmon_protocol::policy::PolicyResultStatus::Applied,
+                    reason_code: None,
+                    message: None,
+                    details: None,
+                }],
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(service.deployment("gw-1").unwrap().status, "applied");
+
+        service
+            .record_health(
+                "gw-1",
+                session,
+                "boot-1",
+                "controller-1",
+                1,
+                &caps,
+                true,
+                2_000,
+            )
+            .unwrap();
+        let disabled = service.deployment("gw-1").unwrap();
+        assert_eq!(disabled.status, "failed");
+        assert_eq!(
+            disabled.last_error_code.as_deref(),
+            Some("emergency_disabled")
+        );
+
+        service
+            .record_health(
+                "gw-1",
+                session,
+                "boot-1",
+                "controller-1",
+                1,
+                &caps,
+                false,
+                3_000,
+            )
+            .unwrap();
+        let recovered = service.deployment("gw-1").unwrap();
+        assert_eq!(recovered.status, "applied");
+        assert_eq!(recovered.last_error_code, None);
+        assert_eq!(recovered.policies[0].status, "applied");
+    }
+
+    #[test]
+    fn capabilities_aggregate_across_all_enforcement_dimensions() {
+        use netqmon_protocol::policy::PolicyCapability;
+        let service = PolicyService::open_in_memory().unwrap();
+        let session = connect(&service, "gw-1", 1);
+
+        let mut limit_only = WireCapabilities::unsupported();
+        limit_only.client_total_limit = Some(PolicyCapability::Supported);
+        service
+            .record_health(
+                "gw-1",
+                session,
+                "boot-1",
+                "controller-1",
+                0,
+                &limit_only,
+                false,
+                100,
+            )
+            .unwrap();
+        let caps = service.deployment("gw-1").unwrap().capabilities;
+        assert!(caps.enforcement_supported);
+        assert_eq!(caps.status, "supported");
+
+        let mut app_degraded = WireCapabilities::unsupported();
+        app_degraded.application_block = PolicyCapability::Degraded;
+        service
+            .record_health(
+                "gw-1",
+                session,
+                "boot-1",
+                "controller-1",
+                0,
+                &app_degraded,
+                false,
+                200,
+            )
+            .unwrap();
+        let caps = service.deployment("gw-1").unwrap().capabilities;
+        assert!(caps.enforcement_supported);
+        assert_eq!(caps.status, "degraded");
+
+        let none = WireCapabilities::unsupported();
+        service
+            .record_health(
+                "gw-1",
+                session,
+                "boot-1",
+                "controller-1",
+                0,
+                &none,
+                false,
+                300,
+            )
+            .unwrap();
+        let caps = service.deployment("gw-1").unwrap().capabilities;
+        assert!(!caps.enforcement_supported);
+        assert_eq!(caps.status, "unsupported");
+    }
+
+    #[test]
+    fn gateway_events_include_deleted_policies_and_republish_actions() {
+        let service = PolicyService::open_in_memory().unwrap();
+        let created = service.create(&spec(false), "admin-1", 0).unwrap();
+        let id = created.policy.unwrap().id;
+        service.delete(&id, "admin-1", 1).unwrap();
+        service.republish("gw-1", "admin-1").unwrap();
+
+        let page = service.gateway_events("gw-1", 1, 20).unwrap();
+        assert_eq!(page.total, 3);
+        let actions: Vec<&str> = page.items.iter().map(|e| e.action.as_str()).collect();
+        assert!(actions.contains(&"republish"));
+        assert!(actions.contains(&"delete"));
+        assert!(actions.contains(&"create"));
+        let republish_event = page.items.iter().find(|e| e.action == "republish").unwrap();
+        assert_eq!(republish_event.policy_id, None);
+        let delete_event = page.items.iter().find(|e| e.action == "delete").unwrap();
+        assert_eq!(delete_event.policy_id.as_deref(), Some(id.as_str()));
     }
 }

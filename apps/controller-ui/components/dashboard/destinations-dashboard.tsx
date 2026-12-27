@@ -22,6 +22,7 @@ import {
   type TimeRangeValue,
 } from "@/components/data/time-range-picker";
 import { formatBytes, formatPackets, formatTimestamp } from "@/lib/formatters";
+import { extractApiError } from "@/lib/operational-diagnostics";
 import type {
   ApiEnvelope,
   DestinationSummary,
@@ -190,8 +191,11 @@ export function DestinationsDashboard({
         >;
         if (!response.ok)
           throw new Error(
-            envelope.error?.message ??
+            extractApiError(
+              envelope,
+              response.status,
               `Destinations request failed (${response.status})`,
+            ).message,
           );
         if (controller.signal.aborted) return;
         if (initialView === "map") setMapItems(envelope.data);

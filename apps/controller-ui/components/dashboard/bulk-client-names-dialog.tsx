@@ -19,6 +19,7 @@ import {
   type ClientNameUpdate,
 } from "@/lib/bulk-client-names";
 import type { ApiEnvelope, ClientSummary } from "@/lib/network-types";
+import { extractApiError } from "@/lib/operational-diagnostics";
 
 interface Props {
   open: boolean;
@@ -36,7 +37,10 @@ async function findClients(entries: ClientNameUpdate[]) {
     });
     const result = (await response.json()) as ApiEnvelope<ClientSummary[]>;
     if (!response.ok)
-      throw new Error(result.error?.message ?? String(response.status));
+      throw new Error(
+        extractApiError(result, response.status, String(response.status))
+          .message,
+      );
     for (const client of result.data) {
       const mac = normalizeClientMac(client.mac);
       if (wanted.has(mac)) matches.set(mac, client);

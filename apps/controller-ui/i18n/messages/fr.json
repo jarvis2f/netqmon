@@ -1903,7 +1903,32 @@
       "limits": "Limites correspondantes",
       "selected": "Sélectionnée",
       "noMatches": "Aucune politique applicative activée ne correspond à ces entrées.",
-      "unsupported": "Limites de capacité ou de couverture"
+      "unsupported": "Limites de capacité ou de couverture",
+      "modeLabel": "Mode d'aperçu",
+      "applicationMode": "Flux applicatif",
+      "clientMode": "Niveau client uniquement",
+      "testTime": "Horodatage d'évaluation",
+      "useCurrentTime": "Utiliser l'heure actuelle",
+      "draftBannerTitle": "Aperçu du brouillon non enregistré : {name}",
+      "draftBannerHelp": "Le brouillon est évalué comme activé avec les politiques enregistrées, sans modifier la base.",
+      "unnamedDraft": "Politique sans titre",
+      "draftTag": "Brouillon",
+      "clientVerdict": "Verdict client sélectionné",
+      "clientMatches": "Politiques client correspondantes",
+      "clientLimits": "Limites client correspondantes",
+      "explanations": {
+        "unsupported_scope": "Les politiques applicatives s'appliquent uniquement aux flux Internet.",
+        "application_id_unknown_fail_open": "L'application est inconnue ; les politiques applicatives laissent passer le flux.",
+        "no_match": "Aucune politique applicative active ne correspond à ces paramètres et à cette plage horaire.",
+        "unsupported_capability": "Une politique correspond, mais la passerelle ne dispose pas d'application par flux vérifiée.",
+        "block_selected": "La politique applicative sélectionnée bloque ce flux après identification.",
+        "allow_selected": "La règle d'autorisation lève un blocage applicatif ; les règles client restent actives.",
+        "limit_only_match": "Une politique applicative correspond sans verdict de blocage ni d'autorisation.",
+        "client_only_no_match": "Aucune politique client active ne correspond à ce client et à cette heure.",
+        "client_block_selected": "Une politique de blocage client correspond dans cette plage horaire.",
+        "client_limit_selected": "Une ou plusieurs limites client correspondent dans cette plage horaire.",
+        "client_only_matched": "Des politiques client correspondent à ce client."
+      }
     },
     "capabilities": {
       "client_block": "Blocage client",
@@ -2056,7 +2081,50 @@
       "agent_offline": "Le Collecteur n'est pas connecté à l'Agent.",
       "client_block_available": "Le blocage client est disponible.",
       "client_block_has_coverage_gaps": "Le blocage client présente des lacunes de couverture.",
-      "client_block_unsupported": "Le blocage client n'est pas pris en charge par cet Agent ou cette topologie."
+      "client_block_unsupported": "Le blocage client n'est pas pris en charge par cet Agent ou cette topologie.",
+      "priority_backend_failed": "Le backend dédié de limite totale client n'a pas pu appliquer la politique.",
+      "priority_class_cleanup_failed": "Échec du nettoyage des anciennes classes de priorité sur l'interface.",
+      "priority_class_slots_exhausted": "Plus aucun emplacement de classe de priorité disponible pour d'autres clients.",
+      "priority_gateway_mismatch": "La passerelle de la politique ne correspond pas au backend de priorité.",
+      "priority_identity_invalid": "Une ou plusieurs identités client sont invalides pour le backend de priorité.",
+      "priority_policy_shape_not_verified": "Cette forme de politique n'est pas prise en charge par le backend de priorité.",
+      "priority_snapshot_required": "Un instantané valide est requis avant d'appliquer le shaping prioritaire.",
+      "unsupported_scope": "Cette portée réseau n'est pas prise en charge pour ce type de politique.",
+      "unsupported_selector": "Un ou plusieurs sélecteurs sont invalides ou non pris en charge.",
+      "application_id_unknown_fail_open": "L'application est inconnue ; les politiques applicatives laissent passer.",
+      "invalid_application_confidence": "La confiance applicative doit être comprise entre 0 et 1.",
+      "application_client_selector_required": "Les politiques applicatives nécessitent au moins un client.",
+      "unsupported_application_block": "Cette passerelle ne prend pas en charge le blocage applicatif.",
+      "limit_overlap_unsupported": "Les limites applicatives actives ne peuvent pas se chevaucher pour le même client, cible et horaire.",
+      "revision_conflict": "La révision de la passerelle a été modifiée simultanément.",
+      "policy_limit_exceeded": "La limite maximale de 256 politiques pour cette passerelle est atteinte.",
+      "schedule_complexity_exceeded": "La projection combinée des plages horaires dépasse le budget autorisé.",
+      "enforcement_available": "L'application des politiques est disponible sur cet Agent.",
+      "enforcement_degraded": "L'application est disponible avec une couverture réduite.",
+      "enforcement_unsupported": "Aucune capacité d'application n'est actuellement prise en charge par cet Agent.",
+      "partial_alias_coverage": "Seuls certains alias de flux ont été installés ; nouvelle tentative automatique.",
+      "alias_direction_unknown": "Impossible de déterminer la direction de l'alias de flux.",
+      "alias_tuple_unverified": "Le tuple de flux observé n'a pas pu être vérifié.",
+      "application_class_unresolved": "Aucune classe de shaping applicatif active ne correspond à cette commande.",
+      "application_enforcement_unavailable": "L'application par flux applicatif est actuellement indisponible.",
+      "application_policy_disabled": "La politique applicative référencée est désactivée.",
+      "bpf_map_write_failed": "Échec d'écriture du verdict dans la map BPF du noyau.",
+      "bpf_map_write_failure": "Échec d'écriture du verdict dans la map BPF du noyau.",
+      "classification_or_command_late": "La classification ou la commande est arrivée après la fin du flux.",
+      "flow_command_backpressure": "La file de commandes de flux de l'Agent est pleine.",
+      "flow_command_rejected": "L'Agent a rejeté la commande de flux.",
+      "flow_identity_or_alias_mismatch": "L'identité de la commande ne correspond à aucun alias noyau actif.",
+      "flow_identity_partial": "Seule une partie de l'identité du flux client a été associée dans le noyau.",
+      "flow_identity_unresolved": "Impossible de résoudre l'identité du flux vers une connexion noyau active.",
+      "ifb_filter_conflict": "Les filtres IFB entrants existants entrent en conflit avec le shaping.",
+      "invalid_flow_operation": "L'opération de commande de flux est invalide.",
+      "invalid_flow_ttl": "La durée de vie de la commande de flux est invalide ou expirée.",
+      "invalid_policy_reference": "La commande de flux référence une politique inconnue ou inactive.",
+      "proxy_alias_capacity_exceeded": "La capacité de suivi des alias proxy a été dépassée.",
+      "revision_mismatch": "La révision de la commande ne correspond pas à la révision active de l'Agent.",
+      "stale_flow_command": "La commande de flux a été remplacée par une commande ou révision plus récente.",
+      "stale_flow_command_snapshot": "La commande de flux appartient à un instantané obsolète.",
+      "expired": "La commande de flux a expiré avant son application."
     },
     "weekdays": {
       "mon": "Lun",
@@ -2113,7 +2181,10 @@
       "deleteTitle": "Supprimer la politique ?",
       "deleteRisk": "Supprimer « {name} » ? La configuration mise à jour sera mise en file pour retirer sa règle de l'Agent.",
       "saveRisk": "Enregistrer ces modifications ? La politique mise à jour sera mise en file pour l'Agent et peut affecter l'accès Internet.",
-      "reloadConflict": "Remplacer votre brouillon par la dernière version du serveur ? Vos modifications actuelles seront perdues."
+      "reloadConflict": "Remplacer votre brouillon par la dernière version du serveur ? Vos modifications actuelles seront perdues.",
+      "discardTitle": "Abandonner les modifications non enregistrées ?",
+      "discardDescription": "Vos modifications non enregistrées seront perdues si vous fermez l'éditeur.",
+      "discardAction": "Abandonner"
     },
     "editor": {
       "createTitle": "Créer une politique de trafic",
@@ -2127,7 +2198,9 @@
       "validate": "Valider",
       "working": "Traitement…",
       "notAppliedWarning": "L'enregistrement met cette politique en file pour l'Agent. L'application dépend de la topologie de l'Agent, du déchargement et de la prise en charge actuelle de l'identité client.",
-      "validating": "Vérification de cette politique par rapport aux métadonnées actuelles de la passerelle…"
+      "validating": "Vérification de cette politique par rapport aux métadonnées actuelles de la passerelle…",
+      "previewDraft": "Tester le brouillon",
+      "validateAndSave": "Valider et enregistrer"
     },
     "fields": {
       "name": "Nom de la politique",
@@ -2164,14 +2237,25 @@
       "days": "Jours de la semaine",
       "start": "Heure de début",
       "end": "Heure de fin",
-      "crossMidnightHelp": "Les plages à cheval sur minuit sont rejetées. Divisez-les en plages distinctes par jour dans YAML avancé.",
+      "crossMidnightHelp": "Prend en charge plusieurs plages, la fin de journée (24:00) et les plages de nuit (ex. 22:00–07:00) sans coupure à minuit.",
       "desiredEnabled": "Activer dans la configuration souhaitée",
       "desiredEnabledHelp": "L'enregistrement envoie la configuration activée à l'Agent. Vérifiez l'état d'exécution signalé par l'Agent pour confirmer l'application.",
       "searchOption": "Rechercher {name}",
       "searchOptionPlaceholder": "Rechercher",
       "removeOption": "Retirer {name}",
       "noOptions": "Aucune métadonnée existante correspondante",
-      "optionsCapped": "Affichage de {shown} sur {total}. Recherchez pour affiner la liste."
+      "optionsCapped": "Affichage de {shown} sur {total}. Recherchez pour affiner la liste.",
+      "minApplicationConfidence": "Confiance minimale d'application",
+      "minApplicationConfidenceHelp": "Confiance minimale (0,80–1,00) requise avant qu'une politique d'application ou de catégorie ne s'applique.",
+      "priorityRequired": "Saisissez une priorité entière entre 0 et 1000.",
+      "priorityRangeError": "La priorité doit être un entier entre 0 et 1000.",
+      "rateUnit": "Unité de débit",
+      "kbpsHelp": "1 Kbps = 1 000 bps (64–1 000 000 Kbps). Laissez vide pour aucune limite.",
+      "windowNumber": "Plage {index}",
+      "addWindow": "Ajouter une plage",
+      "removeWindow": "Supprimer",
+      "endOfDay": "Fin de journée (24:00)",
+      "overnightBadge": "De nuit → lendemain {end}"
     },
     "yaml": {
       "title": "YAML PolicySpecV1",
@@ -2182,11 +2266,20 @@
       "lineError": "Ligne {line}, colonne {column} : {message}",
       "visualUnsupported": "Cette politique ne peut pas être représentée en configuration visuelle ({path}). Poursuivez sa modification dans YAML avancé.",
       "invalidShape": "Le YAML ne correspond pas à PolicySpecV1.",
-      "visualOnly": "Cette règle ne peut être modifiée que dans YAML avancé."
+      "visualOnly": "Cette règle ne peut être modifiée que dans YAML avancé.",
+      "errors": {
+        "tooLarge": "L'entrée YAML dépasse la taille maximale autorisée.",
+        "nestingTooDeep": "L'imbrication YAML dépasse 32 niveaux.",
+        "plainOnly": "Seuls les mappages et scalaires YAML simples sont pris en charge.",
+        "unsafeKey": "Clé de mappage non sûre : {key}",
+        "indentationTooDeep": "L'indentation YAML dépasse 64 espaces.",
+        "anchorsUnsupported": "Les ancres YAML ne sont pas prises en charge.",
+        "aliasesUnsupported": "Les alias YAML ne sont pas pris en charge.",
+        "customTagsUnsupported": "Les balises YAML personnalisées ne sont pas prises en charge."
+      }
     },
     "validation": {
-      "validTitle": "La politique est valide",
-      "notEffective": "Les politiques enregistrées restent non déployées dans cette phase."
+      "validTitle": "La politique est valide"
     },
     "conflict": {
       "title": "Modification concurrente détectée",
@@ -2195,7 +2288,9 @@
       "yourDraft": "Votre brouillon",
       "serverVersion": "Version du serveur",
       "reload": "Recharger la version du serveur",
-      "refreshList": "Actualisez la liste et rouvrez cette politique pour comparer les modifications."
+      "refreshList": "Actualisez la liste et rouvrez cette politique pour comparer les modifications.",
+      "createRetryDescription": "La révision de la passerelle a changé pendant votre édition. Votre brouillon est conservé.",
+      "retryCreate": "Réessayer avec la dernière révision"
     },
     "detail": {
       "title": "Détails de la politique",
@@ -2222,14 +2317,94 @@
       "revision": "Révision passerelle {revision}",
       "beforeSnapshot": "Instantané avant",
       "afterSnapshot": "Instantané après",
-      "noAudit": "Aucun événement d'audit pour l'instant."
+      "noAudit": "Aucun événement d'audit pour l'instant.",
+      "executionReason": "Diagnostic d'exécution",
+      "sampledAt": "Échantillonné : {time}"
     },
     "audit": {
       "create": "Politique créée",
       "update": "Politique modifiée",
       "enable": "État souhaité activé",
       "disable": "État souhaité désactivé",
-      "delete": "Politique supprimée"
+      "delete": "Politique supprimée",
+      "republish": "Politiques de passerelle republiées"
+    },
+    "executionFilter": "Filtrer par état d'exécution",
+    "allExecutionStates": "Tous les états",
+    "duplicate": "Dupliquer",
+    "copySuffix": "copie",
+    "banners": {
+      "regionLabel": "Alertes de déploiement des politiques",
+      "emergencyDisabledTitle": "L'application des politiques est désactivée en urgence sur l'Agent",
+      "emergencyDisabledDescription": "L'Agent a détecté son marqueur d'arrêt d'urgence local et a suspendu toute application. Supprimez ce fichier sur la passerelle pour reprendre automatiquement.",
+      "copyCommand": "Copier la commande",
+      "copied": "Copié",
+      "rollbackTitle": "Retour arrière de révision détecté",
+      "rollbackDescription": "L'Agent détient une révision plus récente que la base du Collector. Republiez les politiques pour avancer la révision et resynchroniser.",
+      "capabilityTitle": "Les capacités d'application sont limitées sur cette passerelle",
+      "agentOfflineTitle": "Agent hors ligne — les modifications sont en file d'attente"
+    },
+    "flowEnforcement": {
+      "title": "Application par flux applicatif",
+      "lastAck": "Dernier FlowAck : {time}",
+      "activeFlows": "Flux actifs appliqués",
+      "appliedAcks": "FlowAcks appliqués",
+      "partialAlias": "Couverture d'alias partielle",
+      "failedAcks": "Échecs / non pris en charge",
+      "expiredAcks": "Expirés",
+      "inFlight": "En transit",
+      "failureBreakdown": "Répartition des échecs"
+    },
+    "batch": {
+      "barLabel": "Actions groupées sur les politiques",
+      "selectedCount": "{count} sélectionnée(s)",
+      "selectAll": "Tout sélectionner sur cette page",
+      "selectPolicy": "Sélectionner {name}",
+      "clear": "Effacer",
+      "confirmTitle": {
+        "enable": "Activer {count} politique(s) sélectionnée(s) ?",
+        "disable": "Désactiver {count} politique(s) sélectionnée(s) ?",
+        "delete": "Supprimer {count} politique(s) sélectionnée(s) ?"
+      },
+      "confirmDescription": {
+        "enable": "Les {count} politiques sélectionnées seront activées et envoyées à l'Agent.",
+        "disable": "Les {count} politiques sélectionnées seront désactivées et envoyées à l'Agent.",
+        "delete": "Les {count} politiques sélectionnées seront définitivement supprimées."
+      },
+      "completed": {
+        "enable": "{count} politique(s) activée(s).",
+        "disable": "{count} politique(s) désactivée(s).",
+        "delete": "{count} politique(s) supprimée(s)."
+      }
+    },
+    "gatewayAudit": {
+      "open": "Journal d'audit",
+      "title": "Journal d'audit des politiques de la passerelle",
+      "subtitle": "Toutes les modifications, y compris les suppressions et republications",
+      "totalEvents": "{count} événements"
+    },
+    "importExport": {
+      "import": "Importer YAML",
+      "export": "Exporter YAML",
+      "exportYaml": "Exporter YAML",
+      "importTitle": "Importer des politiques depuis YAML",
+      "importDescription": "Téléversez un fichier .yaml ou collez un ou plusieurs documents PolicySpecV1 séparés par ---.",
+      "chooseFile": "Choisir un fichier YAML",
+      "validateAll": "Valider les documents",
+      "pastePlaceholder": "Collez un ou plusieurs documents YAML PolicySpecV1 (séparez-les par ---)...",
+      "textareaLabel": "Entrée d'import YAML",
+      "emptyInput": "Aucun document YAML trouvé dans l'entrée.",
+      "validBadge": "Valide",
+      "invalidBadge": "Invalide",
+      "importAction": "Importer {count} valide(s)",
+      "imported": "{count} politique(s) importée(s).",
+      "partialFailure": "{imported} politique(s) importée(s) avant une erreur : {reason}"
+    },
+    "crossPage": {
+      "activePolicies": "{count} politique(s) active(s)",
+      "limitOrBlock": "Limiter / Bloquer",
+      "gatewayAnomaly": "{count} alerte(s) d'application des politiques nécessitent votre attention.",
+      "viewPolicies": "Voir les politiques"
     }
   },
   "states": {

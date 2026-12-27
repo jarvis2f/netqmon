@@ -21,6 +21,7 @@ import { OverviewDashboard } from "@/components/dashboard/overview-dashboard";
 import { PoliciesDashboard } from "@/components/dashboard/policies-dashboard";
 import { SettingsDashboard } from "@/components/dashboard/settings-dashboard";
 import { TrafficDashboard } from "@/components/dashboard/traffic-dashboard";
+import type { PolicyActionKind } from "@/lib/network-types";
 import type { TimeRangeValue } from "@/components/data/time-range-picker";
 import { ErrorState } from "@/components/states/error-state";
 import { buttonVariants } from "@/components/ui/button";
@@ -357,7 +358,25 @@ function InsightsRoute() {
 
 function PoliciesRoute() {
   const username = useAuthUser();
-  return <PoliciesDashboard username={username} />;
+  const [searchParams] = useSearchParams();
+  const wantsCreate = searchParams.get("create") === "1";
+  const rawAction = queryValue(searchParams, "action");
+  const action: PolicyActionKind | undefined =
+    rawAction === "block" || rawAction === "allow" || rawAction === "limit"
+      ? rawAction
+      : undefined;
+  const initialCreate = wantsCreate
+    ? {
+        client: queryValue(searchParams, "client"),
+        application: queryValue(searchParams, "application"),
+        category: queryValue(searchParams, "category"),
+        action,
+        name: queryValue(searchParams, "name"),
+      }
+    : undefined;
+  return (
+    <PoliciesDashboard username={username} initialCreate={initialCreate} />
+  );
 }
 
 function SettingsRoute() {

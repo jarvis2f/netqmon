@@ -1786,7 +1786,44 @@ function handlePolicies(request, response, path, params, state) {
   }
   if (path === "policies/republish" && request.method === "POST") {
     state.policyRevision = revision() + 1;
-    json(response, 200, envelope({ desired_revision: revision() }));
+    state.policyEvents.push({
+      event_id: state.policyEvents.length + 1,
+      policy_id: null,
+      action: "republish",
+      actor_user_id: "admin",
+      before: null,
+      after: null,
+      revision: revision(),
+      created_at_ms: Date.now(),
+    });
+    json(
+      response,
+      200,
+      envelope({ desired_revision: revision(), changed: true }),
+    );
+    return true;
+  }
+  if (path === "policies/events" && request.method === "GET") {
+    if (params.get("gateway_id") !== gatewayId) {
+      json(response, 404, {
+        schema_version: 1,
+        error: { code: "not_found", message: "gateway was not found" },
+      });
+      return true;
+    }
+    const pageSize = Number(params.get("page_size") ?? 25);
+    const page = Number(params.get("page") ?? 1);
+    const ordered = [...state.policyEvents].reverse();
+    json(
+      response,
+      200,
+      envelope({
+        items: ordered.slice((page - 1) * pageSize, page * pageSize),
+        total: ordered.length,
+        page,
+        page_size: pageSize,
+      }),
+    );
     return true;
   }
   if (path === "policies/deployment" && request.method === "GET") {
@@ -1810,6 +1847,8 @@ function handlePolicies(request, response, path, params, state) {
         last_error_code: null,
         last_error_message: null,
         last_reported_at_ms: null,
+        last_heartbeat_at_ms: null,
+        agent_connected: false,
         capabilities: {
           enforcement_supported: false,
           status: "unsupported",
@@ -1822,7 +1861,25 @@ function handlePolicies(request, response, path, params, state) {
         policies: state.policies.map((policy) => ({
           policy_id: policy.id,
           status: policy.spec.enabled ? "unsupported" : "not_deployed",
+          reason_code: null,
+          message: null,
+          details: null,
+          traffic_metrics: [],
         })),
+        flow_enforcement: {
+          active_enforced_flows: 0,
+          in_flight_commands: 0,
+          pending_commands: 0,
+          partial_alias_retries: 0,
+          ack_applied: 0,
+          ack_partial: 0,
+          ack_unsupported: 0,
+          ack_failed: 0,
+          ack_expired: 0,
+          partial_alias_coverage_count: 0,
+          failure_breakdown: {},
+          last_flow_ack_at_ms: null,
+        },
       }),
     );
     return true;
@@ -1846,16 +1903,89 @@ function handlePolicies(request, response, path, params, state) {
         });
         return;
       }
+      const candidates = [...state.policies];
+      const draftIncluded = Boolean(body.draft_spec);
+      if (body.draft_spec) {
+        const draftSpec = { ...body.draft_spec, enabled: true };
+        const draftId = body.draft_policy_id || "__draft__";
+        const idx = candidates.findIndex((p) => p.id === draftId);
+        const entry = { id: draftId, spec: draftSpec };
+        if (idx >= 0) candidates[idx] = entry;
+        else candidates.push(entry);
+      }
+      const mac = String(body.client_mac || "").toUpperCase();
+      const appId = String(body.application_id || "");
+      const catId = String(body.category_id || "unknown");
+      const clientMatches = candidates
+        .filter(
+          (p) =>
+            p.spec.enabled &&
+            p.spec.selectors.applications.length === 0 &&
+            p.spec.selectors.categories.length === 0 &&
+            p.spec.selectors.clients.some((c) => c.toUpperCase() === mac),
+        )
+        .map((p, idx) => ({
+          policy_id: p.id,
+          name: p.spec.name,
+          action: p.spec.action.type,
+          priority: p.spec.priority,
+          selected: idx === 0 && p.spec.action.type !== "limit",
+        }));
+      const appMatches = appId
+        ? candidates
+            .filter(
+              (p) =>
+                p.spec.enabled &&
+                (p.spec.selectors.applications.length > 0 ||
+                  p.spec.selectors.categories.length > 0) &&
+                (p.spec.selectors.clients.length === 0 ||
+                  p.spec.selectors.clients.some(
+                    (c) => c.toUpperCase() === mac,
+                  )) &&
+                (p.spec.selectors.applications.includes(appId) ||
+                  p.spec.selectors.categories.includes(catId)),
+            )
+            .map((p, idx) => ({
+              policy_id: p.id,
+              name: p.spec.name,
+              action: p.spec.action.type,
+              priority: p.spec.priority,
+              selected: idx === 0 && p.spec.action.type !== "limit",
+            }))
+        : [];
       json(
         response,
         200,
         envelope({
-          matched_policies: [],
-          selected_block_verdict: "none",
+          matched_policies: appMatches,
+          selected_block_verdict: appMatches.some(
+            (m) => m.selected && m.action === "block",
+          )
+            ? "block"
+            : appMatches.some((m) => m.selected && m.action === "allow")
+              ? "allow"
+              : "none",
           active_limits: [],
-          explanation:
-            "No enabled application policy matches this client, application, confidence, and time window.",
+          explanation: appMatches.length
+            ? "An application policy matches."
+            : "No enabled application policy matches this client, application, confidence, and time window.",
+          explanation_code: appId
+            ? appMatches.length
+              ? "limit_only_match"
+              : "no_match"
+            : clientMatches.length
+              ? "client_only_matched"
+              : "client_only_no_match",
           unsupported_reasons: [],
+          client_matched_policies: clientMatches,
+          selected_client_verdict: clientMatches.some(
+            (m) => m.selected && m.action === "block",
+          )
+            ? "block"
+            : "none",
+          active_client_limits: [],
+          client_unsupported_reasons: [],
+          draft_included: draftIncluded,
         }),
       );
     });
@@ -1897,6 +2027,18 @@ function handlePolicies(request, response, path, params, state) {
           code: "invalid_spec",
           message: "at least one selector is required",
         });
+      for (const [index, app] of (
+        spec?.selectors?.applications ?? []
+      ).entries()) {
+        if (typeof app === "string" && app.startsWith("protocol:")) {
+          errors.push({
+            path: `selectors.applications[${index}]`,
+            code: "unsupported_selector",
+            message:
+              "protocol fallback identifiers (protocol:*) cannot be used as application policy selectors",
+          });
+        }
+      }
       json(
         response,
         200,

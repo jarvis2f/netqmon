@@ -21,6 +21,7 @@ import {
   ExternalLink,
   Network,
   Pencil,
+  ShieldCheck,
 } from "lucide-react";
 import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
@@ -63,6 +64,12 @@ import {
   formatTimestamp,
   splitBitrate,
 } from "@/lib/formatters";
+import { extractApiError } from "@/lib/operational-diagnostics";
+import {
+  buildPolicyCreateHref,
+  countActivePoliciesForClient,
+  useActivePoliciesSummary,
+} from "@/lib/policy-links";
 import type {
   ApiEnvelope,
   ApplicationSummary,
@@ -186,7 +193,9 @@ export function ClientDetailDashboard({
   initialTab: Tab;
 }) {
   const t = useTranslations("clients");
+  const tPolicies = useTranslations("policies");
   const tNav = useTranslations("navigation");
+  const { policies: activePolicies } = useActivePoliciesSummary();
   const tFlows = useTranslations("flows.columns");
   const tStatus = useTranslations("common.status");
   const router = useRouter();
@@ -332,13 +341,19 @@ export function ClientDetailDashboard({
         ])) as [ApiEnvelope<ClientDetailPayload>, ApiEnvelope<TrafficPayload>];
         if (!detailResponse.ok)
           throw new Error(
-            detailEnvelope.error?.message ??
+            extractApiError(
+              detailEnvelope,
+              detailResponse.status,
               `Client detail request failed (${detailResponse.status})`,
+            ).message,
           );
         if (!trafficResponse.ok)
           throw new Error(
-            trafficEnvelope.error?.message ??
+            extractApiError(
+              trafficEnvelope,
+              trafficResponse.status,
               `Client traffic request failed (${trafficResponse.status})`,
+            ).message,
           );
         setDetail(detailEnvelope.data);
         setTraffic(trafficEnvelope.data);
@@ -390,8 +405,11 @@ export function ClientDetailDashboard({
           (await response.json()) as ApiEnvelope<ClientAssociationsPayload>;
         if (!response.ok)
           throw new Error(
-            envelope.error?.message ??
+            extractApiError(
+              envelope,
+              response.status,
               `Client associations request failed (${response.status})`,
+            ).message,
           );
         setAssociations({
           key: queryKey,
@@ -447,8 +465,11 @@ export function ClientDetailDashboard({
           (await response.json()) as ApiEnvelope<ClientFlowsPayload>;
         if (!response.ok)
           throw new Error(
-            envelope.error?.message ??
+            extractApiError(
+              envelope,
+              response.status,
               `Client flows request failed (${response.status})`,
+            ).message,
           );
         setFlows({
           key: queryKey,
@@ -507,11 +528,12 @@ export function ClientDetailDashboard({
           envelope = null;
         }
         if (!response.ok) {
-          const rawError = (envelope as { error?: unknown } | null)?.error;
-          const message =
-            typeof rawError === "string" ? rawError : envelope?.error?.message;
           throw new Error(
-            message ?? `Client behaviors request failed (${response.status})`,
+            extractApiError(
+              envelope,
+              response.status,
+              `Client behaviors request failed (${response.status})`,
+            ).message,
           );
         }
         if (!envelope?.data) {
@@ -591,8 +613,11 @@ export function ClientDetailDashboard({
         }
         if (!response.ok || !envelope?.data) {
           throw new Error(
-            envelope?.error?.message ??
+            extractApiError(
+              envelope,
+              response.status,
               `Behavior history request failed (${response.status})`,
+            ).message,
           );
         }
         setBehaviorHistory({
@@ -1352,14 +1377,42 @@ export function ClientDetailDashboard({
       }
       username={username}
       headerActions={
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {client &&
+            countActivePoliciesForClient(activePolicies, client.mac) > 0 && (
+              <Link
+                href="/policies"
+                className="inline-flex items-center gap-1 rounded-full border border-accent/30 bg-accent-soft px-2.5 py-1 text-xs font-semibold text-accent hover:opacity-80"
+              >
+                <ShieldCheck className="size-3.5" aria-hidden="true" />
+                {tPolicies("crossPage.activePolicies", {
+                  count: countActivePoliciesForClient(
+                    activePolicies,
+                    client.mac,
+                  ),
+                })}
+              </Link>
+            )}
+          {client && (
+            <Link
+              href={buildPolicyCreateHref({
+                client: client.mac,
+                action: "limit",
+                name: `${client.name || client.mac} limit`,
+              })}
+              className={buttonVariants({ variant: "outline", size: "sm" })}
+            >
+              <ShieldCheck className="mr-1 size-3.5" />
+              {tPolicies("crossPage.limitOrBlock")}
+            </Link>
+          )}
           {client && (
             <Button
               variant="outline"
               size="sm"
               onClick={() => setEditOpen(true)}
             >
-              <Pencil className="size-3.5 mr-1" />
+              <Pencil className="mr-1 size-3.5" />
               {t("editClient")}
             </Button>
           )}

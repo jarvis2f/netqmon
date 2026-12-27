@@ -34,12 +34,48 @@ export interface QueryBudgetDetails {
   env_var?: string;
 }
 
+interface ApiErrorObject {
+  code?: string;
+  message?: string;
+  details?: QueryBudgetDetails & Record<string, unknown>;
+}
+
 interface ApiErrorPayload {
-  error?: {
-    code?: string;
-    message?: string;
-    details?: QueryBudgetDetails;
-  };
+  error?: string | ApiErrorObject;
+}
+
+export interface NormalizedApiError {
+  message: string;
+  code?: string;
+  details?: unknown;
+}
+
+export function extractApiError(
+  payload: unknown,
+  status: number,
+  fallback?: string,
+): NormalizedApiError {
+  const defaultMessage = fallback ?? `Request failed (${status})`;
+  if (!payload || typeof payload !== "object") {
+    return { message: defaultMessage };
+  }
+  const rawError = (payload as ApiErrorPayload).error;
+  if (typeof rawError === "string") {
+    const trimmed = rawError.trim();
+    return { message: trimmed || defaultMessage };
+  }
+  if (rawError && typeof rawError === "object") {
+    const message =
+      typeof rawError.message === "string" && rawError.message.trim()
+        ? rawError.message
+        : defaultMessage;
+    return {
+      message,
+      code: typeof rawError.code === "string" ? rawError.code : undefined,
+      details: rawError.details,
+    };
+  }
+  return { message: defaultMessage };
 }
 
 export type DiagnosticsTranslator = (
@@ -149,7 +185,7 @@ export async function readApiErrorMessage(
   try {
     const payload = (await response.json()) as ApiErrorPayload;
     const err = payload?.error;
-    if (!err) return fallback;
+    if (!err || typeof err === "string") return fallback;
     if (err.code === "query_budget_exceeded") {
       const resource = err.details?.resource;
       const limit = err.details?.limit;

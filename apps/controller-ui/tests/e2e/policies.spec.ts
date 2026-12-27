@@ -3,6 +3,7 @@ import type { PolicyRecord } from "../../lib/network-types";
 import { login, setCollectorScenario } from "./support/session";
 
 const gatewayId = "openwrt-dev";
+const PLAYWRIGHT_ORIGIN = `http://127.0.0.1:${process.env.PLAYWRIGHT_PORT ?? "3100"}`;
 
 async function openPolicies(page: Page) {
   await login(page);
@@ -21,7 +22,7 @@ async function createPolicy(page: Page, name: string) {
     .getByRole("group", { name: "Clients" })
     .getByLabel(/Office Laptop/)
     .check();
-  await editor.getByRole("button", { name: "Validate" }).click();
+  await editor.getByRole("button", { name: "Validate", exact: true }).click();
   await expect(editor.getByText("Policy is valid")).toBeVisible();
   await editor.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByText(name, { exact: true })).toBeVisible();
@@ -222,6 +223,10 @@ test.describe("traffic policies", () => {
     await expect(yaml).toHaveValue(/Persistent draft after refresh/);
 
     await page.keyboard.press("Escape");
+    await page
+      .getByRole("dialog", { name: "Discard unsaved changes?" })
+      .getByRole("button", { name: "Discard changes" })
+      .click();
     await expect(editor).toHaveCount(0);
     await expect(trigger).toBeFocused();
   });
@@ -260,6 +265,10 @@ test.describe("traffic policies", () => {
       editor.getByRole("tab", { name: "Advanced YAML" }),
     ).toHaveAttribute("aria-selected", "true");
     await editor.getByRole("button", { name: "Cancel" }).click();
+    await page
+      .getByRole("dialog", { name: "Discard unsaved changes?" })
+      .getByRole("button", { name: "Discard changes" })
+      .click();
 
     await page.getByRole("button", { name: "Switch language" }).first().click();
     await page.getByRole("option", { name: "简体中文" }).click();
@@ -327,7 +336,7 @@ test.describe("traffic policies", () => {
     await expect(yaml).toHaveValue(/upload_bps: 1500000/);
     await expect(yaml).toHaveValue(/min_application_confidence: 0.9/);
     await expect(yaml).toHaveValue(/scope: agent/);
-    await editor.getByRole("button", { name: "Validate" }).click();
+    await editor.getByRole("button", { name: "Validate", exact: true }).click();
     await expect(editor.getByText("Policy is valid")).toBeVisible();
     const creation = page.waitForRequest(
       (request) =>
@@ -344,7 +353,9 @@ test.describe("traffic policies", () => {
       reopened.getByText("Client total · Both directions").first(),
     ).toBeVisible();
     await reopened.getByLabel("Description").fill("Updated client total");
-    await reopened.getByRole("button", { name: "Validate" }).click();
+    await reopened
+      .getByRole("button", { name: "Validate", exact: true })
+      .click();
     await expect(reopened.getByText("Policy is valid")).toBeVisible();
     await reopened.getByRole("button", { name: "Save Changes" }).click();
     const update = page.waitForRequest(
@@ -366,7 +377,7 @@ test.describe("traffic policies", () => {
       .click();
     await expect(repair.getByLabel("Download ceiling")).toHaveValue("7.5");
     await expect(repair.getByLabel("Upload ceiling")).toHaveValue("1.5");
-    await repair.getByRole("button", { name: "Validate" }).click();
+    await repair.getByRole("button", { name: "Validate", exact: true }).click();
     await expect(repair.getByText("Policy is valid")).toBeVisible();
     await repair.getByRole("button", { name: "Save Changes" }).click();
     const repaired = page.waitForRequest(
@@ -408,7 +419,9 @@ test.describe("traffic policies", () => {
           response.request().method() === "POST" &&
           new URL(response.url()).pathname === "/api/policies/validate",
       );
-      await editor.getByRole("button", { name: "Validate" }).click();
+      await editor
+        .getByRole("button", { name: "Validate", exact: true })
+        .click();
       expect((await response).request().postDataJSON().spec.network.scope).toBe(
         scope,
       );
@@ -507,7 +520,9 @@ test.describe("traffic policies", () => {
       { ...base, selectors: { ...base.selectors, categories: ["streaming"] } },
     ]) {
       await yaml.fill(JSON.stringify(spec));
-      await editor.getByRole("button", { name: "Validate" }).click();
+      await editor
+        .getByRole("button", { name: "Validate", exact: true })
+        .click();
       await expect(editor.getByRole("alert")).toContainText(
         "The YAML does not match PolicySpecV1.",
       );
@@ -530,7 +545,7 @@ test.describe("traffic policies", () => {
       .getByRole("group", { name: "Clients" })
       .getByLabel(/Office Laptop/)
       .check();
-    await editor.getByRole("button", { name: "Validate" }).click();
+    await editor.getByRole("button", { name: "Validate", exact: true }).click();
     await expect(editor.getByText("Policy is valid")).toBeVisible();
 
     await page.route("**/api/policies", async (route) => {
@@ -598,7 +613,7 @@ test.describe("traffic policies", () => {
     await page.getByRole("button", { name: "Edit", exact: true }).click();
     const editor = page.getByRole("dialog", { name: "Edit traffic policy" });
     await editor.getByLabel("Description").fill("Evening viewing only");
-    await editor.getByRole("button", { name: "Validate" }).click();
+    await editor.getByRole("button", { name: "Validate", exact: true }).click();
     await expect(editor.getByText("Policy is valid")).toBeVisible();
     await editor.getByRole("button", { name: "Save Changes" }).click();
     await page
@@ -823,7 +838,7 @@ test.describe("traffic policies", () => {
     await openPolicies(page);
     const response = await page
       .context()
-      .request.post("http://127.0.0.1:3100/api/policies/validate", {
+      .request.post(`${PLAYWRIGHT_ORIGIN}/api/policies/validate`, {
         headers: {
           origin: "https://attacker.example",
           "content-type": "application/json",
@@ -841,7 +856,7 @@ test.describe("traffic policies", () => {
     const listResponse = await page
       .context()
       .request.get(
-        "http://127.0.0.1:3100/api/policies?gateway_id=openwrt-dev&page=1&page_size=100",
+        `${PLAYWRIGHT_ORIGIN}/api/policies?gateway_id=openwrt-dev&page=1&page_size=100`,
       );
     const before = await listResponse.json();
 
@@ -860,7 +875,7 @@ test.describe("traffic policies", () => {
     const afterResponse = await page
       .context()
       .request.get(
-        "http://127.0.0.1:3100/api/policies?gateway_id=openwrt-dev&page=1&page_size=100",
+        `${PLAYWRIGHT_ORIGIN}/api/policies?gateway_id=openwrt-dev&page=1&page_size=100`,
       );
     const after = await afterResponse.json();
     expect(after.data.desired_revision).toBe(before.data.desired_revision);
@@ -876,7 +891,7 @@ test.describe("traffic policies", () => {
     const listResponse = await page
       .context()
       .request.get(
-        "http://127.0.0.1:3100/api/policies?gateway_id=openwrt-dev&page=1&page_size=100",
+        `${PLAYWRIGHT_ORIGIN}/api/policies?gateway_id=openwrt-dev&page=1&page_size=100`,
       );
     const list = await listResponse.json();
     const policy = list.data.items[0];
@@ -885,7 +900,7 @@ test.describe("traffic policies", () => {
     await localEditor.click();
     const editor = page.getByRole("dialog", { name: "Edit traffic policy" });
     await editor.getByLabel("Description").fill("local unsaved draft");
-    await editor.getByRole("button", { name: "Validate" }).click();
+    await editor.getByRole("button", { name: "Validate", exact: true }).click();
     await expect(editor.getByText("Policy is valid")).toBeVisible();
 
     const remoteSpec = {
@@ -895,10 +910,10 @@ test.describe("traffic policies", () => {
     const remoteUpdate = await page
       .context()
       .request.put(
-        `http://127.0.0.1:3100/api/policies/${encodeURIComponent(policy.id)}`,
+        `${PLAYWRIGHT_ORIGIN}/api/policies/${encodeURIComponent(policy.id)}`,
         {
           headers: {
-            origin: "http://127.0.0.1:3100",
+            origin: PLAYWRIGHT_ORIGIN,
             "content-type": "application/json",
             "if-match": `"rev:${revision}"`,
             "x-expected-policy-version": String(policy.version),
@@ -934,5 +949,258 @@ test.describe("traffic policies", () => {
     await expect(editor.getByLabel("Description")).toHaveValue(
       "saved by another editor",
     );
+
+    // After reloadRemote, revision and version are refreshed so a subsequent Save succeeds (no 409 loop).
+    await editor.getByLabel("Description").fill("merged after reload");
+    await editor.getByRole("button", { name: "Validate", exact: true }).click();
+    await expect(editor.getByText("Policy is valid")).toBeVisible();
+    await editor.getByRole("button", { name: "Save Changes" }).click();
+    await page
+      .getByRole("dialog", { name: "Save policy changes?" })
+      .getByRole("button", { name: "Save Changes" })
+      .click();
+    await expect(
+      page.getByText("Policy changes saved and queued for Agent delivery."),
+    ).toBeVisible();
+  });
+
+  test("supports multi-window & overnight schedules, preserves picker labels, prevents empty priority zeroing, and removes stale phase warning", async ({
+    page,
+  }) => {
+    await openPolicies(page);
+    await page.getByRole("button", { name: "New policy" }).first().click();
+    const editor = page.getByRole("dialog");
+    await editor.getByLabel("Policy name").fill("Overnight multi-window");
+
+    // Clearing priority must not silently turn into 0.
+    const priorityInput = editor.getByLabel("Priority");
+    await priorityInput.fill("");
+    await expect(priorityInput).toHaveValue("");
+    await editor.getByRole("button", { name: "Validate", exact: true }).click();
+    await expect(editor.getByRole("alert")).toContainText(
+      "Enter an integer priority from 0 through 1000.",
+    );
+    await priorityInput.fill("200");
+
+    // Select client, then search something else: chip must keep human-readable name.
+    const clientsGroup = editor.getByRole("group", { name: "Clients" });
+    await clientsGroup.getByLabel(/Office Laptop/).check();
+    await editor.getByLabel("Search Clients").fill("Living Room");
+    await expect(
+      editor.getByText("Office Laptop · AA:BB:CC:DD:EE:01"),
+    ).toBeVisible();
+
+    // Enable schedule with 2 windows including end-of-day (24:00) and overnight window.
+    await editor.getByLabel("Use schedule").check();
+    await editor.getByLabel("End of day (24:00)").check();
+    await editor.getByRole("button", { name: "Add window" }).click();
+    await expect(editor.getByText("Window 2")).toBeVisible();
+
+    // Round-trip through YAML and back to Visual without visualUnsupportedPath rejection.
+    await editor.getByRole("tab", { name: "Advanced YAML" }).click();
+    const yaml = editor.getByLabel("Advanced policy YAML editor");
+    await expect(yaml).toHaveValue(/end: '24:00'/);
+    await editor.getByRole("tab", { name: "Visual configuration" }).click();
+    await expect(
+      editor.getByRole("tab", { name: "Visual configuration" }),
+    ).toHaveAttribute("aria-selected", "true");
+
+    // Validate succeeds without stale "not deployed in this phase" warning.
+    await editor.getByRole("button", { name: "Validate", exact: true }).click();
+    await expect(editor.getByText("Policy is valid")).toBeVisible();
+    await expect(
+      editor.getByText("Saved policies remain not deployed in this phase."),
+    ).toHaveCount(0);
+
+    await editor.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(
+      page.getByText("Overnight multi-window", { exact: true }),
+    ).toBeVisible();
+  });
+
+  test("distinguishes limit_overlap_unsupported 409 from concurrent edit conflicts", async ({
+    page,
+  }) => {
+    await openPolicies(page);
+    await page.getByRole("button", { name: "New policy" }).first().click();
+    const editor = page.getByRole("dialog");
+    await editor.getByLabel("Policy name").fill("Overlapping app limit");
+    await editor
+      .getByRole("group", { name: "Clients" })
+      .getByLabel(/Office Laptop/)
+      .check();
+    await editor.getByRole("button", { name: "Validate", exact: true }).click();
+    await expect(editor.getByText("Policy is valid")).toBeVisible();
+
+    await page.route("**/api/policies", async (route) => {
+      if (route.request().method() !== "POST") {
+        await route.continue();
+        return;
+      }
+      await route.fulfill({
+        status: 409,
+        contentType: "application/json",
+        body: JSON.stringify({
+          schema_version: 1,
+          error: {
+            code: "limit_overlap_unsupported",
+            message:
+              "application-level limits must not overlap for the same client",
+          },
+        }),
+      });
+    });
+
+    await editor.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(editor.getByText("Concurrent edit detected")).toHaveCount(0);
+    await expect(editor.getByRole("alert")).toContainText(
+      "limit_overlap_unsupported",
+    );
+  });
+
+  test("merges live deployment poll into table, detail drawer diagnostics, anomaly banner, flow stats, and gateway audit log", async ({
+    page,
+  }) => {
+    let pollPhase = 0;
+    await openPolicies(page);
+    await createPolicy(page, "Live status policy");
+
+    await page.route("**/api/policies/deployment?*", async (route) => {
+      const response = await route.fetch();
+      const payload = await response.json();
+      pollPhase += 1;
+      payload.data.agent_connected = true;
+      payload.data.status = pollPhase >= 2 ? "failed" : "applied";
+      payload.data.last_error_code =
+        pollPhase >= 2 ? "emergency_disabled" : null;
+      payload.data.last_error_message =
+        pollPhase >= 2
+          ? "policies are locally disabled by the emergency marker"
+          : null;
+      payload.data.capabilities = {
+        enforcement_supported: true,
+        status: "supported",
+        reason: "client_block_available",
+        client_block: "supported",
+        client_limit: "supported",
+        client_total_limit: "supported",
+        application_block: "supported",
+        application_limit: "supported",
+      };
+      payload.data.policies = payload.data.policies.map(
+        (policy: { policy_id: string; [key: string]: unknown }) => ({
+          ...policy,
+          status: pollPhase >= 2 ? "failed" : "applied",
+          reason_code: pollPhase >= 2 ? "emergency_disabled" : null,
+          message:
+            pollPhase >= 2
+              ? "policies are locally disabled by the emergency marker"
+              : null,
+          traffic_metrics: [
+            {
+              policy_id: policy.policy_id,
+              mac: "AA:BB:CC:DD:EE:01",
+              client_name: "Office Laptop",
+              sampled_at_ms: Date.now(),
+              upload: {
+                interface: "policy-block",
+                bytes: 2048,
+                packets: 5,
+                drops: 5,
+                overlimits: null,
+              },
+              download: null,
+            },
+          ],
+        }),
+      );
+      payload.data.flow_enforcement = {
+        active_enforced_flows: 3,
+        in_flight_commands: 1,
+        pending_commands: 0,
+        partial_alias_retries: 0,
+        ack_applied: 12,
+        ack_partial: 2,
+        ack_unsupported: 0,
+        ack_failed: 1,
+        ack_expired: 0,
+        partial_alias_coverage_count: 2,
+        failure_breakdown: {
+          partial_alias_coverage: 2,
+          bpf_map_write_failed: 1,
+        },
+        last_flow_ack_at_ms: Date.now(),
+      };
+      await route.fulfill({ response, body: JSON.stringify(payload) });
+    });
+
+    // Enable policy so execution status renders
+    await page.getByRole("button", { name: "Enable", exact: true }).click();
+    await page
+      .getByRole("dialog", { name: "Enable policy?" })
+      .getByRole("button", { name: "Enable", exact: true })
+      .click();
+
+    await expect(
+      page.getByTestId("policy-flow-enforcement-stats"),
+    ).toBeVisible();
+    await expect(
+      page.getByTestId("policy-flow-enforcement-stats"),
+    ).toContainText("partial_alias_coverage: 2");
+
+    // Wait for next 5s poll to transition to emergency_disabled banner & failed row without manual refresh
+    await expect(page.getByTestId("policy-anomaly-banner")).toBeVisible({
+      timeout: 10_000,
+    });
+    await expect(page.getByTestId("policy-anomaly-banner")).toContainText(
+      "rm -f /etc/netqmon/policy.disabled",
+    );
+
+    // Detail drawer prominently shows execution diagnostic + client name + sampled timestamp
+    await page.getByRole("button", { name: "Live status policy" }).click();
+    const detail = page.getByRole("dialog");
+    await expect(detail.getByTestId("policy-detail-diagnostic")).toContainText(
+      "emergency_disabled",
+    );
+    await expect(detail.getByTestId("policy-block-metric-row")).toContainText(
+      "Office Laptop",
+    );
+    await detail.getByRole("button", { name: "Close property panel" }).click();
+
+    // Gateway audit log lists events including republish
+    await page.getByRole("button", { name: "Republish after restore" }).click();
+    await page
+      .getByRole("dialog", { name: "Republish policies?" })
+      .getByRole("button", { name: "Republish", exact: true })
+      .click();
+    await page.getByRole("button", { name: "Audit log" }).click();
+    const audit = page.getByRole("dialog", {
+      name: "Gateway policy audit log",
+    });
+    await expect(audit.getByText("Gateway policies republished")).toBeVisible();
+    await audit.getByRole("button", { name: "Close property panel" }).click();
+  });
+
+  test("previews unsaved drafts and supports cross-page limit/block deep-link", async ({
+    page,
+  }) => {
+    await openPolicies(page);
+    await page.goto(
+      "/policies?create=1&client=AA:BB:CC:DD:EE:01&application=youtube&action=limit&name=YouTube+cap",
+    );
+    const editor = page.getByRole("dialog", { name: "Create traffic policy" });
+    await expect(editor.getByLabel("Policy name")).toHaveValue("YouTube cap");
+    await expect(
+      editor.getByLabel("Minimum application confidence"),
+    ).toBeVisible();
+    await editor.getByRole("button", { name: "Preview draft" }).click();
+    const preview = page.getByRole("dialog", {
+      name: "Application policy preview",
+    });
+    await expect(
+      preview.getByText(/Previewing unsaved draft: YouTube cap/),
+    ).toBeVisible();
+    await preview.getByRole("button", { name: "Run preview" }).click();
+    await expect(preview.getByText(/YouTube cap \(Draft\)/)).toBeVisible();
   });
 });

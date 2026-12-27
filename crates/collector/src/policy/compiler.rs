@@ -38,7 +38,7 @@ pub(crate) fn compile_snapshot(
     )
 }
 
-fn expand_schedule(
+pub(crate) fn expand_schedule(
     spec: &PolicySpecV1,
     from_ms: i64,
     until_ms: i64,
@@ -61,21 +61,42 @@ fn expand_schedule(
         .date_naive();
 
     let mut intervals = Vec::new();
-    let mut date = local_start;
+    // Start one day earlier so an overnight window beginning on the previous local date
+    // contributes its [00:00, end) carry-over interval on `local_start`.
+    let mut date = local_start.pred_opt().unwrap_or(local_start);
     while date <= local_end {
         for window in &schedule.windows {
             if !window.days.iter().any(|day| weekday_matches(*day, date)) {
                 continue;
             }
-            let start = NaiveTime::parse_from_str(&window.start, "%H:%M")
-                .map_err(|error| format!("invalid schedule start: {error}"))?;
-            let end = NaiveTime::parse_from_str(&window.end, "%H:%M")
-                .map_err(|error| format!("invalid schedule end: {error}"))?;
-            if start >= end {
-                return Err("schedule windows must end after they start".to_owned());
+            let start_min = super::validation::parse_schedule_minute(&window.start, false)
+                .ok_or_else(|| format!("invalid schedule start: {}", window.start))?;
+            let end_min = super::validation::parse_schedule_minute(&window.end, true)
+                .ok_or_else(|| format!("invalid schedule end: {}", window.end))?;
+            if start_min == end_min {
+                return Err("schedule windows must have distinct start and end times".to_owned());
             }
-            let start = resolve_local(timezone, date.and_time(start), true)?;
-            let end = resolve_local(timezone, date.and_time(end), false)?;
+            let start_time = NaiveTime::from_hms_opt(start_min / 60, start_min % 60, 0)
+                .ok_or_else(|| format!("invalid schedule start: {}", window.start))?;
+            let end_local = if end_min == 24 * 60 || (start_min > end_min && end_min == 0) {
+                let next_date = date
+                    .succ_opt()
+                    .ok_or_else(|| "schedule date overflow".to_owned())?;
+                next_date.and_time(NaiveTime::MIN)
+            } else if start_min < end_min {
+                let end_time = NaiveTime::from_hms_opt(end_min / 60, end_min % 60, 0)
+                    .ok_or_else(|| format!("invalid schedule end: {}", window.end))?;
+                date.and_time(end_time)
+            } else {
+                let next_date = date
+                    .succ_opt()
+                    .ok_or_else(|| "schedule date overflow".to_owned())?;
+                let end_time = NaiveTime::from_hms_opt(end_min / 60, end_min % 60, 0)
+                    .ok_or_else(|| format!("invalid schedule end: {}", window.end))?;
+                next_date.and_time(end_time)
+            };
+            let start = resolve_local(timezone, date.and_time(start_time), true)?;
+            let end = resolve_local(timezone, end_local, false)?;
             if start >= end {
                 continue;
             }
@@ -219,6 +240,64 @@ mod tests {
             intervals
                 .windows(2)
                 .all(|pair| pair[0].end_ms < pair[1].start_ms)
+        );
+    }
+
+    #[test]
+    fn overnight_and_end_of_day_windows_have_zero_midnight_gap() {
+        // 22:00-24:00 Mon + 00:00-07:00 Tue merges seamlessly with zero gap at 23:59:00-23:59:59.
+        let mut split = scheduled_spec("UTC", "22:00", "24:00", PolicyWeekday::Mon);
+        split
+            .schedule
+            .as_mut()
+            .unwrap()
+            .windows
+            .push(PolicyScheduleWindow {
+                days: vec![PolicyWeekday::Tue],
+                start: "00:00".to_owned(),
+                end: "07:00".to_owned(),
+            });
+        let from = Utc
+            .with_ymd_and_hms(2026, 10, 5, 21, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let until = Utc
+            .with_ymd_and_hms(2026, 10, 6, 8, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let split_intervals = expand_schedule(&split, from, until).unwrap();
+        assert_eq!(split_intervals.len(), 1);
+        assert_eq!(
+            split_intervals[0].start_ms,
+            Utc.with_ymd_and_hms(2026, 10, 5, 22, 0, 0)
+                .unwrap()
+                .timestamp_millis()
+        );
+        assert_eq!(
+            split_intervals[0].end_ms,
+            Utc.with_ymd_and_hms(2026, 10, 6, 7, 0, 0)
+                .unwrap()
+                .timestamp_millis()
+        );
+
+        // Native overnight window 22:00-07:00 on Mon produces the exact same interval.
+        let native = scheduled_spec("UTC", "22:00", "07:00", PolicyWeekday::Mon);
+        let native_intervals = expand_schedule(&native, from, until).unwrap();
+        assert_eq!(native_intervals, split_intervals);
+
+        // Starting snapshot expansion at 02:00 Tue still captures the overnight tail from Mon.
+        let tuesday_morning = Utc
+            .with_ymd_and_hms(2026, 10, 6, 2, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let carry_over = expand_schedule(&native, tuesday_morning, until).unwrap();
+        assert_eq!(carry_over.len(), 1);
+        assert_eq!(carry_over[0].start_ms, tuesday_morning);
+        assert_eq!(
+            carry_over[0].end_ms,
+            Utc.with_ymd_and_hms(2026, 10, 6, 7, 0, 0)
+                .unwrap()
+                .timestamp_millis()
         );
     }
 }
