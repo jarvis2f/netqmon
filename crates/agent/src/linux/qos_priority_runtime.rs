@@ -6150,7 +6150,7 @@ mod priority_recovery_gate_tests {
             "spec": {
                 "schema_version": 1, "gateway_id": "gw-test", "name": "app-a",
                 "enabled": true, "priority": 100,
-                "selectors": {"clients": ["02:00:00:00:aa:01"], "applications": ["youtube"]},
+                "selectors": {"clients": ["02:00:00:00:AA:01"], "applications": ["youtube"]},
                 "network": {"scope": "internet", "direction": "both"},
                 "action": {"type": "limit", "upload_bps": 2_000_000, "download_bps": 4_000_000}
             }
@@ -6161,7 +6161,7 @@ mod priority_recovery_gate_tests {
             "spec": {
                 "schema_version": 1, "gateway_id": "gw-test", "name": "app-b",
                 "enabled": true, "priority": 100,
-                "selectors": {"clients": ["02:00:00:00:aa:02"], "applications": ["gaming"]},
+                "selectors": {"clients": ["02:00:00:00:AA:02"], "applications": ["gaming"]},
                 "network": {"scope": "internet", "direction": "both"},
                 "action": {"type": "block"},
                 "schedule": {"timezone": "UTC", "windows": [{"days": ["mon"], "start": "09:00", "end": "10:00"}]}
