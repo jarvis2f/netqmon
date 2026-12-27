@@ -66,7 +66,7 @@ for page in status general advanced update; do
     assert_contains "$MENU_JSON" "netqmon/${page}"
 done
 
-for method in status doctor service update_status update_check update_apply; do
+for method in status doctor service policy_status policy_action update_status update_check update_apply; do
     assert_contains "$ACL_JSON" "\"${method}\""
     assert_contains "$RPC_PLUGIN" "${method}"
 done
@@ -83,6 +83,7 @@ assert_contains "$INIT_SCRIPT" "config_list_foreach main interfaces"
 assert_contains "$INIT_SCRIPT" "NETQMON_INTERFACES="
 assert_env_bridge controller_url NETQMON_CONTROLLER_URL
 assert_env_bridge policy_ws_url NETQMON_POLICY_WS_URL
+assert_env_bridge policy_interface_capacity_bps NETQMON_POLICY_INTERFACE_CAPACITY_BPS
 assert_env_bridge allow_insecure_policy_ws NETQMON_ALLOW_INSECURE_POLICY_WS
 assert_env_bridge policy_client_total_enabled NETQMON_POLICY_CLIENT_TOTAL_ENABLED
 assert_env_bridge policy_application_endpoint_cache_enabled NETQMON_POLICY_APPLICATION_ENDPOINT_CACHE_ENABLED
@@ -114,7 +115,17 @@ assert_contains "$GENERAL_JS" "interfaces.length < 1 \|\| interfaces.length > 32
 assert_contains "$GENERAL_JS" "o.isValid.*function"
 assert_contains "$RPC_PLUGIN" "config_list_foreach main interfaces"
 assert_contains "$RPC_PLUGIN" '"interfaces":\['
+assert_contains "$RPC_PLUGIN" '"policy_backend":'
+assert_contains "$RPC_PLUGIN" '"priority_installed":'
+assert_contains "$RPC_PLUGIN" '"priority_version_match":'
+assert_contains "$RPC_PLUGIN" '"policy_emergency_disabled":'
 assert_contains "$STATUS_JS" "formatInterfaces"
+assert_contains "$STATUS_JS" "formatPolicyBackend"
+assert_contains "$STATUS_JS" "formatPriorityPackage"
+assert_contains "$STATUS_JS" "callPolicyAction"
+assert_contains "$STATUS_JS" '"unlock"'
+assert_contains "$STATUS_JS" '"resume"'
+assert_contains "$ADVANCED_JS" 'policy_interface_capacity_bps'
 assert_contains "$ACL_JSON" '"luci-rpc"'
 assert_contains "$INIT_SCRIPT" 'quality_option handshake_timeout_seconds HANDSHAKE_TIMEOUT_SECONDS'
 assert_contains "$RPC_PLUGIN" 'quality_option handshake_timeout_seconds HANDSHAKE_TIMEOUT_SECONDS'
@@ -151,7 +162,12 @@ trap 'rm -rf "$work_dir"' EXIT
 
 cat > "${work_dir}/mock-agent" <<'SH'
 #!/bin/sh
+if [ "$1" = "--version" ]; then
+    echo "netqmon-agent ${MOCK_BASE_VERSION:-1.2.2}"
+    exit 0
+fi
 {
+    printf 'binary=base\n'
     printf 'args=%s\n' "$*"
     printf 'NETQMON_INTERFACE=%s\n' "${NETQMON_INTERFACE:-}"
     printf 'NETQMON_INTERFACES=%s\n' "${NETQMON_INTERFACES:-}"
@@ -161,10 +177,30 @@ cat > "${work_dir}/mock-agent" <<'SH'
     printf 'NETQMON_SAMPLE_MAX_BYTES_PER_PACKET=%s\n' "${NETQMON_SAMPLE_MAX_BYTES_PER_PACKET:-}"
     printf 'NETQMON_SAMPLE_MAX_BYTES_PER_FLOW=%s\n' "${NETQMON_SAMPLE_MAX_BYTES_PER_FLOW:-}"
     printf 'NETQMON_QUALITY_HANDSHAKE_TIMEOUT_SECONDS=%s\n' "${NETQMON_QUALITY_HANDSHAKE_TIMEOUT_SECONDS:-}"
+    printf 'NETQMON_POLICY_INTERFACE_CAPACITY_BPS=%s\n' "${NETQMON_POLICY_INTERFACE_CAPACITY_BPS:-}"
+    printf 'NETQMON_POLICY_CLIENT_TOTAL_ENABLED=%s\n' "${NETQMON_POLICY_CLIENT_TOTAL_ENABLED:-}"
 } > "$MOCK_ENV_FILE"
 cat "$MOCK_ENV_FILE"
 SH
 chmod +x "${work_dir}/mock-agent"
+
+cat > "${work_dir}/mock-priority-agent" <<'SH'
+#!/bin/sh
+if [ "$1" = "--version" ]; then
+    echo "netqmon-agent ${MOCK_PRIORITY_VERSION:-1.2.2}"
+    exit 0
+fi
+{
+    printf 'binary=priority\n'
+    printf 'args=%s\n' "$*"
+    printf 'NETQMON_INTERFACE=%s\n' "${NETQMON_INTERFACE:-}"
+    printf 'NETQMON_INTERFACES=%s\n' "${NETQMON_INTERFACES:-}"
+    printf 'NETQMON_POLICY_INTERFACE_CAPACITY_BPS=%s\n' "${NETQMON_POLICY_INTERFACE_CAPACITY_BPS:-}"
+    printf 'NETQMON_POLICY_CLIENT_TOTAL_ENABLED=%s\n' "${NETQMON_POLICY_CLIENT_TOTAL_ENABLED:-}"
+} > "$MOCK_ENV_FILE"
+cat "$MOCK_ENV_FILE"
+SH
+chmod +x "${work_dir}/mock-priority-agent"
 
 assert_exact_line() {
     local file="$1"
@@ -364,6 +400,160 @@ assert_exact_line "${work_dir}/public-address-disabled.env" 'NETQMON_PUBLIC_ADDR
 
 assert_sparse_init_public_address "${work_dir}/public-address-custom.env" "1" "https://a.example/ip, https://b.example/ip"
 assert_exact_line "${work_dir}/public-address-custom.env" 'NETQMON_PUBLIC_ADDRESS_URL=https://a.example/ip, https://b.example/ip'
+
+# Verify policy_interface_capacity_bps bridging in init.d/netqmon
+assert_init_policy_capacity() {
+    local capture="$1"
+    local capacity="$2"
+    : > "$capture"
+    CAPTURE="$capture" TEST_POLICY_CAPACITY="$capacity" sh -c '
+        . "$1"
+        config_load() { :; }
+        config_get_bool() {
+            local value="${4:-0}"
+            case "$3" in
+                enabled) value="1" ;;
+            esac
+            eval "$1=\"\$value\""
+        }
+        config_get() {
+            local name="$1" value="${4:-}"
+            case "$3" in
+                token) value="sparse-token" ;;
+                policy_interface_capacity_bps) value="${TEST_POLICY_CAPACITY:-}" ;;
+            esac
+            eval "$name=\"\$value\""
+        }
+        config_list_foreach() { :; }
+        logger() { :; }
+        procd_open_instance() { :; }
+        procd_close_instance() { :; }
+        procd_set_param() {
+            if [ "$1" = "env" ]; then
+                shift
+                for item in "$@"; do printf "%s\n" "$item" >> "$CAPTURE"; done
+            fi
+        }
+        procd_append_param() {
+            if [ "$1" = "env" ]; then printf "%s\n" "$2" >> "$CAPTURE"; fi
+        }
+        start_service
+    ' -- "$INIT_SCRIPT"
+}
+
+assert_init_policy_capacity "${work_dir}/capacity-empty.env" "   "
+if grep -Fq 'NETQMON_POLICY_INTERFACE_CAPACITY_BPS' "${work_dir}/capacity-empty.env"; then
+    fail "blank policy_interface_capacity_bps should not export NETQMON_POLICY_INTERFACE_CAPACITY_BPS"
+fi
+assert_init_policy_capacity "${work_dir}/capacity-set.env" '{"br-lan":1000000000,"phy0-ap0":300000000}'
+assert_exact_line "${work_dir}/capacity-set.env" 'NETQMON_POLICY_INTERFACE_CAPACITY_BPS={"br-lan":1000000000,"phy0-ap0":300000000}'
+
+# Verify rpcd doctor selects priority binary when enabled + version-matched, and passes capacity
+doctor_priority_output="$(
+    MOCK_ENV_FILE="${work_dir}/doctor-priority.env" sh -c '
+        . "$1"
+        AGENT="$2"
+        PRIORITY_AGENT="$3"
+        config_load() { :; }
+        config_get_bool() {
+            case "$3" in
+                policy_client_total_enabled) eval "$1=1" ;;
+                *) eval "$1=\"${4:-0}\"" ;;
+            esac
+        }
+        config_get() {
+            case "$3" in
+                policy_interface_capacity_bps) eval "$1='\''{\"br-lan\":1000000000,\"phy0-ap0\":300000000}'\''" ;;
+                *) eval "$1=\"${4:-}\"" ;;
+            esac
+        }
+        config_list_foreach() { :; }
+        doctor_call
+    ' -- "$RPC_PLUGIN" "${work_dir}/mock-agent" "${work_dir}/mock-priority-agent"
+)"
+grep -Fq '"ok":true,"exit_code":0,"output":' <<<"$doctor_priority_output" ||
+    fail "priority doctor_call failed: $doctor_priority_output"
+assert_exact_line "${work_dir}/doctor-priority.env" 'binary=priority'
+assert_exact_line "${work_dir}/doctor-priority.env" 'args=doctor'
+assert_exact_line "${work_dir}/doctor-priority.env" 'NETQMON_POLICY_CLIENT_TOTAL_ENABLED=1'
+assert_exact_line "${work_dir}/doctor-priority.env" 'NETQMON_POLICY_INTERFACE_CAPACITY_BPS={"br-lan":1000000000,"phy0-ap0":300000000}'
+
+# Verify rpcd doctor falls back to base binary on priority version mismatch
+doctor_mismatch_output="$(
+    MOCK_ENV_FILE="${work_dir}/doctor-mismatch.env" MOCK_PRIORITY_VERSION="9.9.9" sh -c '
+        . "$1"
+        AGENT="$2"
+        PRIORITY_AGENT="$3"
+        config_load() { :; }
+        config_get_bool() {
+            case "$3" in
+                policy_client_total_enabled) eval "$1=1" ;;
+                *) eval "$1=\"${4:-0}\"" ;;
+            esac
+        }
+        config_get() { eval "$1=\"${4:-}\""; }
+        config_list_foreach() { :; }
+        doctor_call
+    ' -- "$RPC_PLUGIN" "${work_dir}/mock-agent" "${work_dir}/mock-priority-agent"
+)"
+grep -Fq '"ok":true,"exit_code":0,"output":' <<<"$doctor_mismatch_output" ||
+    fail "mismatch doctor_call failed: $doctor_mismatch_output"
+assert_exact_line "${work_dir}/doctor-mismatch.env" 'binary=base'
+
+# Verify rpcd status reports priority installation, version match, backend, and emergency disable state
+touch "${work_dir}/policies-disabled"
+status_priority_json="$(
+    sh -c '
+        . "$1"
+        AGENT="$2"
+        PRIORITY_AGENT="$3"
+        POLICY_DISABLED_PATH="$4"
+        running_agent_info() { :; }
+        last_error() { :; }
+        config_load() { :; }
+        config_get_bool() {
+            case "$3" in
+                policy_client_total_enabled) eval "$1=1" ;;
+                enabled) eval "$1=1" ;;
+                *) eval "$1=\"${4:-0}\"" ;;
+            esac
+        }
+        config_get() { eval "$1=\"${4:-}\""; }
+        config_list_foreach() { :; }
+        status_call
+    ' -- "$RPC_PLUGIN" "${work_dir}/mock-agent" "${work_dir}/mock-priority-agent" "${work_dir}/policies-disabled"
+)"
+grep -Fq '"priority_installed":true' <<<"$status_priority_json" || fail "missing priority_installed:true in $status_priority_json"
+grep -Fq '"priority_version":"1.2.2"' <<<"$status_priority_json" || fail "missing priority_version in $status_priority_json"
+grep -Fq '"priority_version_match":true' <<<"$status_priority_json" || fail "missing priority_version_match:true in $status_priority_json"
+grep -Fq '"policy_backend":"priority"' <<<"$status_priority_json" || fail "missing policy_backend:priority in $status_priority_json"
+grep -Fq '"policy_emergency_disabled":true' <<<"$status_priority_json" || fail "missing policy_emergency_disabled:true in $status_priority_json"
+
+# Verify rpcd policy_action dispatches unlock/resume and rejects invalid actions
+policy_unlock_output="$(
+    MOCK_ENV_FILE="${work_dir}/policy-unlock.env" sh -c '
+        . "$1"
+        AGENT="$2"
+        PRIORITY_AGENT="$3"
+        read_action() { printf "%s" "$1"; }
+        config_load() { :; }
+        config_get_bool() { eval "$1=\"${4:-0}\""; }
+        config_get() { eval "$1=\"${4:-}\""; }
+        config_list_foreach() { :; }
+        policy_action_call unlock
+    ' -- "$RPC_PLUGIN" "${work_dir}/mock-agent" "${work_dir}/mock-priority-agent"
+)"
+grep -Fq '"ok":true,"exit_code":0,"output":' <<<"$policy_unlock_output" || fail "policy unlock failed: $policy_unlock_output"
+assert_exact_line "${work_dir}/policy-unlock.env" 'args=policies unlock'
+
+policy_invalid_output="$(
+    sh -c '
+        . "$1"
+        read_action() { printf "%s" "$1"; }
+        policy_action_call bogus
+    ' -- "$RPC_PLUGIN"
+)"
+grep -Fq '"ok":false,"error":"invalid action"' <<<"$policy_invalid_output" || fail "invalid policy action was not rejected: $policy_invalid_output"
 
 diff -u "${ROOT_DIR}/packaging/openwrt/files/etc/config/netqmon" "${ROOT_DIR}/packaging/openwrt/netqmon/files/etc/config/netqmon" ||
     fail "OpenWrt UCI config copies drifted"

@@ -72,3 +72,42 @@ Agent 在执行 `netqmon-agent run` 启动时，以及 `netqmon-agent doctor` �
 - [#6](https://github.com/jarvis2f/netqmon/issues/6)：部分 MIPS32 内核的 JIT 不支持 BPF-to-BPF 子函数调用，加载成功后会退回解释器，并记录 `unknown opcode 85`。当前源码为 MIPS32 自动选择全内联的尾调用阶段，分别处理策略、观测、采样和 QoS 收尾，保留采样与识别能力，同时限制单个程序的校验复杂度。其他架构保留原有子函数布局。
 
 集成测试会检查 MIPS32 变体不含 `BPF_PSEUDO_CALL`，并在 Linux 内核上验证无上下文 BTF 的加载及 IPv4/IPv6 策略行为。通用 Linux 内核测试和 QEMU 用户态启动不能替代目标路由器上的 JIT、吞吐量及 CPU 占用测量；MIPS32 支持层级仍为 Experimental。
+
+---
+
+## 4. 流量策略与 QoS 运行时依赖矩阵
+
+在基础流量遥测之上启用流量策略与带宽限速时，网关需要额外的用户态工具与内核子系统支持。详见 [流量策略与 QoS 使用指南](traffic-policies.zh-CN.md)。
+
+### 4.1 用户态工具与 OpenWrt / Linux 包映射
+
+| 依赖能力 | 用途说明 | OpenWrt 软件包 | Linux / Docker 软件包 (`Dockerfile.agent`) | 适用模式 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`tc`**（支持 `-j` JSON 输出） | 配置 HTB、`fq_codel`、`fw`/`matchall` 过滤器与 `mirred` IFB 重定向 | `tc-full` | `iproute2` / `iproute2-tc` | Legacy 限速、Priority 后端 |
+| **`ip`**（支持 `veth` / `ifb` / JSON） | 限速隔离自检（`veth`）、创建与管理受管 IFB 设备 | `ip-full` | `iproute2` | Legacy 限速、Priority 后端 |
+| **`nft`**（支持 `-j` JSON 规则集） | 管理 `inet netqmon_policy` 客户端阻断/标记表并检测 flowtable 卸载 | `nftables-json` | `nftables` | Legacy 后端、Priority 预检与阻断 |
+| **`ethtool`** | 校验网卡 TC 硬件卸载状态（`hw-tc-offload`） | `ethtool`（`netqmon-agent-priority` 依赖） | `ethtool` | Priority 后端 |
+| **`jsonfilter`** | OpenWrt `init.d/netqmon` 切换 Priority 前安全校验 `policy-state.json` 及 `rpcd` 参数解析 | OpenWrt 基础包 / `luci-app-netqmon` 依赖 | — | OpenWrt 服务与 LuCI |
+
+### 4.2 内核模块与特性要求
+
+| 内核特性 / Config | OpenWrt 内核模块 | 作用说明 | 适用模式 |
+| :--- | :--- | :--- | :--- |
+| `CONFIG_NET_CLS_ACT`, `CONFIG_NET_SCH_INGRESS` | `kmod-sched-core` | `clsact` / `ingress` 队列与 TC 过滤框架 | 遥测 + 全部策略模式 |
+| `CONFIG_NET_CLS_BPF` | `kmod-sched-bpf` | TC eBPF 采集与 `flow_verdict_map` 应用阻断/标记 | 遥测 + 全部策略模式 |
+| `CONFIG_NET_SCH_HTB`, `CONFIG_NET_SCH_FQ_CODEL`, `CONFIG_NET_CLS_FW`, `CONFIG_NET_CLS_MATCHALL`, `CONFIG_NET_ACT_MIRRED` | `kmod-sched`, `kmod-sched-core` | HTB 分层限速、`fq_codel` 叶队列、fwmark 分类与 `matchall`/`mirred` 镜像重定向（不使用 CAKE） | Legacy 限速、Priority 后端 |
+| `CONFIG_IFB` | `kmod-ifb` | 在保留现有 root qdisc 时进行出口重定向（Legacy）或承载上行总限速队列（Priority） | Legacy IFB 回退、Priority 后端 |
+| `CONFIG_VETH` | `kmod-veth` | `doctor` / 启动期隔离限速能力自检 | Legacy 限速、Priority 后端 |
+| `CONFIG_NF_TABLES`, `CONFIG_NFT_CT`, `CONFIG_NFT_FIB` | OpenWrt 24.10+ `fw4` 默认内置 | `inet netqmon_policy` 表与流卸载冲突检查（必须关闭软/硬件流卸载） | 全部策略模式 |
+
+### 4.3 后端能力与前置条件对比
+
+| 维度 | 仅遥测 | Legacy 策略后端（默认） | Priority 策略后端（可选） |
+| :--- | :--- | :--- | :--- |
+| **二进制** | `netqmon-agent` | `netqmon-agent` | `netqmon-agent-priority`（`--features qos-client-priority`，版本须与基础包一致） |
+| **TC 挂载模式** | `auto`（TCX 或 Netlink） | `auto`（TCX 或 Netlink） | 仅 Netlink TC（不支持 `attach_backend = "tcx"`） |
+| **软件 / 硬件流卸载** | 推荐关闭以保障计数准确 | 必须确认关闭（否则拒绝执行） | 必须确认关闭（含网卡 `hw-tc-offload`） |
+| **接口链路容量** | 无需配置 | 限速接口无自动速率时需配置 `policy_interface_capacity_bps`（如多端口 `br-lan`） | `br-lan` 下所有出口端口（含 Wi-Fi VAP）均需可测或显式配置 `policy_interface_capacity_bps` |
+| **支持范围** | 仅观测 | 客户端互联网阻断/限速、应用/分类阻断/放行/限速 | 客户端整机总限速（`scope: "agent"`）、客户端阻断、应用/分类阻断/放行/限速 |
+
+> 注：以上策略与 QoS 依赖矩阵在 OpenWrt 24.10+ 的 `x86_64` 与 `aarch64` 平台上经过主要测试；`riscv64` 与 `mipsel` 架构的 Priority / 高吞吐 QoS 表现尚未完成全面实机验证，仍按各自支持层级对待。

@@ -1,6 +1,6 @@
 # NetQmon Agent CLI & Configuration Reference
 
-For unprivileged Incus/LXC containers, see [BPF token delegation](bpf-token-containers.md).
+For unprivileged Incus/LXC containers, see [BPF token delegation](bpf-token-containers.md). For traffic policy architecture, backends, and recovery workflows, see the [Traffic Policies & QoS Guide](traffic-policies.md).
 
 `netqmon-agent` is a lightweight network telemetry daemon designed for OpenWrt routers and Linux gateways. Leveraging the kernel **TC eBPF** subsystem, it captures flow metrics, DNS query events, connection lifecycles, and bounded packet samples without modifying or intercepting user payloads, streaming batches reliably to the NetQmon Controller.
 
@@ -319,6 +319,11 @@ Every configuration option can be overridden via environment variables:
 | `NETQMON_TOKEN` | `token` | `secret-token` |
 | `NETQMON_POLICY_WS_URL` | `policy_ws_url` | `wss://controller.example.net:8090/v1/agent/policies/stream` |
 | `NETQMON_ALLOW_INSECURE_POLICY_WS` | `allow_insecure_policy_ws` | `true` (only loopback or RFC 1918/ULA IP hosts may use `ws://`) |
+| `NETQMON_POLICY_INTERFACE_CAPACITY_BPS` | `policy_interface_capacity_bps` | `'{"br-lan":1000000000,"phy0-ap0":300000000}'` (JSON object mapping interface names to link capacity in bit/s, `64000`–`9007199254740991`) |
+| `NETQMON_POLICY_CLIENT_TOTAL_ENABLED` | `policy_client_total_enabled` | `false` (set `1`/`true` with `netqmon-agent-priority` to enable the opt-in client-total Priority backend) |
+| `NETQMON_POLICY_APPLICATION_ENDPOINT_CACHE_ENABLED` | `policy_application_endpoint_cache_enabled` | `false` (opt-in endpoint cache to block reconnects before re-identification; may affect other apps on the same IP:port) |
+| `NETQMON_POLICY_STATE_PATH` | `policy_state_path` | `/etc/netqmon/policy-state.json` |
+| `NETQMON_POLICY_DISABLED_PATH` | `policy_disabled_path` | `/etc/netqmon/policies-disabled` (emergency unlock marker path) |
 | `NETQMON_POLL_INTERVAL_MS` | `poll_interval_ms` | `1000` |
 | `NETQMON_BATCH_INTERVAL_MS`| `batch_interval_ms` | `1000` |
 | `NETQMON_TELEMETRY_TIMEOUT_MS` | `telemetry_timeout_ms` | `30000` |
@@ -382,6 +387,17 @@ uci commit netqmon
 # Restart agent service
 /etc/init.d/netqmon restart
 ```
+
+### Traffic policy UCI options
+
+`/etc/config/netqmon` and the LuCI **Advanced → Policy** tab expose the policy options mapped by `/etc/init.d/netqmon` and `rpcd`:
+
+- `policy_ws_url` / `allow_insecure_policy_ws`: Policy WebSocket override and plain `ws://` intranet opt-in.
+- `policy_interface_capacity_bps`: JSON object string mapping interface names to explicit link capacities in bit/s (e.g. `'{"br-lan":1000000000,"phy0-ap0":300000000}'`), required for multi-port `br-lan` bridges and Wi-Fi VAPs whose speed cannot be auto-detected. Left unset/empty in the Agent environment when blank.
+- `policy_client_total_enabled`: Set to `'1'` with the matching `netqmon-agent-priority` package installed to run the Priority backend. When switching from Legacy to Priority, `/etc/init.d/netqmon` archives stale empty `/etc/netqmon/policy-state.json` files to `policy-state.json.legacy-migrated` while preserving active legacy rules or shaping journals.
+- `policy_application_endpoint_cache_enabled`: Opt-in (`'1'`) to cache blocked application destination IP:port endpoints.
+
+In LuCI **Status**, operators can inspect the active policy backend (`Legacy` vs `Priority`), `netqmon-agent-priority` installation and version-match state, and trigger `policies unlock` (**Emergency Unlock**) or `policies resume` (**Resume Policies**). `/etc/init.d/netqmon` does not attach a `firewall` reload trigger and uses `procd` parameter diffing on `reload` so routine firewall reloads do not restart the Agent or flush hot flow maps.
 
 ### Network quality UCI options
 

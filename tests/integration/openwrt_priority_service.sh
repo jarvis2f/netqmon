@@ -105,11 +105,102 @@ rm "$PRIORITY_PROG"
 chosen=
 start_service
 [[ "$chosen" == "$PROG" ]]
+
+# Verify reload_service uses start (procd diffing) without stop, and service_triggers excludes firewall
+reload_calls=()
+stop() { reload_calls+=("stop"); }
+start() { reload_calls+=("start"); }
+reload_service
+[[ "${#reload_calls[@]}" -eq 1 && "${reload_calls[0]}" == "start" ]]
+
+triggers=()
+procd_add_reload_trigger() { triggers+=("$1"); }
+service_triggers
+[[ "${#triggers[@]}" -eq 1 && "${triggers[0]}" == "netqmon" ]]
+
+# Verify prepare_priority_backend_state archives stale empty legacy state and preserves active/journaled state
+cp "$PROG" "$PRIORITY_PROG"
+cat > "$work/bin/jsonfilter" <<'SH'
+#!/bin/sh
+file=""
+expr=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -i) file="$2"; shift 2 ;;
+        -e) expr="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+python3 - "$file" "$expr" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+expr = sys.argv[2]
+if expr == "@.schema_version":
+    v = data.get("schema_version")
+    if v is not None:
+        print(v)
+elif expr == "@.shaping_state":
+    v = data.get("shaping_state")
+    if v is not None:
+        print(json.dumps(v))
+elif expr == "@.shaping_marks[0]":
+    arr = data.get("shaping_marks") or []
+    if arr:
+        print(json.dumps(arr[0]))
+elif expr == "@.blocked_clients_v4[0]":
+    arr = data.get("blocked_clients_v4") or []
+    if arr:
+        print(arr[0])
+elif expr == "@.blocked_clients_v6[0]":
+    arr = data.get("blocked_clients_v6") or []
+    if arr:
+        print(arr[0])
+elif expr == "@.snapshot.policies[*].spec.enabled":
+    for p in (data.get("snapshot") or {}).get("policies") or []:
+        val = (p.get("spec") or {}).get("enabled")
+        if isinstance(val, bool):
+            print("true" if val else "false")
+PY
+SH
+chmod +x "$work/bin/jsonfilter"
+
+POLICY_STATE_PATH="$work/policy-state.json"
+# 1. Stale empty legacy state -> archived to .legacy-migrated
+cat > "$POLICY_STATE_PATH" <<'JSON'
+{"schema_version":1,"shaping_state":null,"shaping_marks":[],"blocked_clients_v4":[],"blocked_clients_v6":[],"snapshot":{"policies":[{"id":"p1","spec":{"enabled":false}}]}}
+JSON
+logged_message=
+prepare_priority_backend_state
+[[ ! -e "$POLICY_STATE_PATH" ]]
+[[ -f "${POLICY_STATE_PATH}.legacy-migrated" ]]
+[[ "$logged_message" == *"archived stale empty legacy policy state"* ]]
+
+# 2. Active legacy state (enabled policy) -> left intact
+rm -f "${POLICY_STATE_PATH}.legacy-migrated"
+cat > "$POLICY_STATE_PATH" <<'JSON'
+{"schema_version":1,"shaping_state":null,"shaping_marks":[],"blocked_clients_v4":[],"blocked_clients_v6":[],"snapshot":{"policies":[{"id":"p1","spec":{"enabled":true}}]}}
+JSON
+logged_message=
+prepare_priority_backend_state
+[[ -f "$POLICY_STATE_PATH" ]]
+[[ ! -e "${POLICY_STATE_PATH}.legacy-migrated" ]]
+[[ "$logged_message" == *"contains active rules or shaping"* ]]
+
+# 3. Shaping journal present -> left intact even when state is empty
+cat > "$POLICY_STATE_PATH" <<'JSON'
+{"schema_version":1,"shaping_state":null,"shaping_marks":[],"blocked_clients_v4":[],"blocked_clients_v6":[],"snapshot":{"policies":[]}}
+JSON
+touch "${POLICY_STATE_PATH%.json}.shaping-journal.json"
+logged_message=
+prepare_priority_backend_state
+[[ -f "$POLICY_STATE_PATH" ]]
+[[ "$logged_message" == *"legacy shaping journal exists"* ]]
+rm -f "${POLICY_STATE_PATH%.json}.shaping-journal.json" "$POLICY_STATE_PATH"
+
 cmp "$root_dir/packaging/openwrt/files/etc/init.d/netqmon" \
     "$root_dir/packaging/openwrt/netqmon/files/etc/init.d/netqmon"
 cmp "$root_dir/packaging/openwrt/files/etc/netqmon/topology.toml" \
     "$root_dir/packaging/openwrt/netqmon/files/etc/netqmon/topology.toml"
-cp "$PROG" "$PRIORITY_PROG"
 NETQMON_PRIORITY_BINARY_PATH="$PRIORITY_PROG" \
     bash "$root_dir/packaging/openwrt/build-ipk.sh" "$PROG" x86_64 1.2.3 "$work/packages" >/dev/null
 python3 - "$work/packages" <<'PY'

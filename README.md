@@ -45,7 +45,7 @@ A lightweight Agent runs on the gateway, leveraging TC eBPF for zero-overhead fl
 | **Destinations**           | Understand where traffic goes with domain, country/region, ASN/ISP, and geographic views.                            |
 | **Network Quality**        | Local-only passive DNS/TCP/interface health, opt-in active probes, and Pro-gated deep congestion analysis.           |
 | **Realtime + history**     | Follow current activity and query historical ranges from the same interface.                                         |
-| **Simulation & Tracking**  | Dry-run policy evaluation against sample traffic before deployment, with real-time 4-stage synchronization tracking. |
+| **Simulation & Tracking**  | Real-time policy validation, saved-policy verdict preview against sample traffic, and 4-stage synchronization tracking. |
 | **OpenWrt-native**         | TC eBPF data plane, native `procd` service, UCI configuration, emergency CLI controls, and optional LuCI app.        |
 | **Self-hosted Controller** | Docker deployment with local journal/Parquet traffic storage and optional ClickHouse for larger datasets.                                |
 
@@ -74,30 +74,30 @@ The Agent stays focused on capture, lightweight enrichment, and kernel-level pol
 
 ## Traffic Policies & QoS
 
-NetQmon includes a declarative traffic policy engine that bridges high-level application classification with kernel-level traffic control:
+NetQmon includes a declarative traffic policy engine that bridges high-level application classification with kernel-level traffic control (see the [Traffic Policies & QoS Guide](docs/traffic-policies.md)):
 
 - **Targeted Selection**:
-  - **Clients**: Apply rules to specific devices by MAC address, IP, or hostname, or apply global gateway-wide limits.
+  - **Clients**: Apply rules to specific devices by canonical **MAC address** (up to 32 MACs per policy; the Controller UI lets you search by discovered IP, hostname, or device name and resolves them to MAC addresses). Every client and application policy requires at least one client MAC selector.
   - **Applications & Categories**: Target identified services (e.g., video streaming, gaming, P2P/downloads, social media) or entire application categories.
-  - **Confidence Threshold**: Set a minimum application identification confidence (`min_application_confidence`) to prevent false positives on early or ambiguous flows.
+  - **Confidence Threshold**: Set a minimum application identification confidence (`min_application_confidence`, `0.80`–`1.00`) to prevent false positives on early or ambiguous flows.
 
 - **Granular Actions**:
-  - **Block**: Fast-path packet dropping via TC eBPF maps (`flow_verdict_map` and dynamic `endpoint_blocks` with DNS lease correlation). Drops unwanted traffic at wire speed with minimal gateway CPU usage.
-  - **Limit (Traffic Shaping)**: Independent upload and download bandwidth caps (in bps/Mbps) implemented through Linux Traffic Control (`tc` / HTB / CAKE / FQ-CoDel / IFB). Supports both per-client total bandwidth limits and fine-grained per-application shaping.
-  - **Allow / Priority**: Whitelist mission-critical traffic or assign policy priorities (0–1000) to override broader restrictions.
+  - **Block**: Client Internet blocking is enforced via managed **nftables** rules (`inet netqmon_policy`), while application and category blocking drops identified flows in **TC eBPF** (`flow_verdict_map`). Optional endpoint caching (`policy_application_endpoint_cache_enabled`, off by default) can also block reconnects before re-identification.
+  - **Limit (Traffic Shaping)**: Independent upload and download bandwidth caps (in bit/s, `64 kbps`–`1 Gbps`) implemented through Linux Traffic Control (**HTB + `fq_codel`**, with optional **IFB** redirection). The standard (`Legacy`) backend shapes Internet-scoped client and application traffic; the opt-in `Priority` backend (`netqmon-agent-priority`) adds whole-client total bandwidth caps (`scope: "agent"`).
+  - **Allow & Priority**: Add explicit application `allow` rules and assign policy priorities (`0`–`1000`, lower number wins) to override broader application blocks.
 
 - **Time Windows & Scheduling**:
   - Define timezone-aware schedules with recurring active windows (e.g., limit streaming bandwidth during work hours 09:00–18:00, block gaming on school nights).
 
 - **Visual Management & Simulation**:
-  - **Dual Editor**: Seamlessly switch between the intuitive visual form editor and the declarative YAML specification editor with real-time validation.
-  - **Policy Verdict Preview**: Interactive dry-run simulator to test and verify how policies evaluate a sample client MAC, application, and category before applying changes to the network.
+  - **Dual Editor & Validation**: Switch between the visual form editor and the YAML specification editor with real-time schema and selector validation.
+  - **Policy Verdict Preview**: Interactive simulator to evaluate a gateway's saved enabled application policies against a sample client MAC, application, category, confidence, and timestamp.
   - **4-Stage Deployment Tracking**: Full visibility into the sync lifecycle: `Desired` (Controller) → `Delivered` (WebSocket) → `Acknowledged` (Agent received) → `Applied` (Active on kernel/interfaces), with transparent reporting of degraded or unsupported states.
 
 - **Reliability & Fail-Safe Protection**:
-  - **Hardware & Link Probing**: Automatically negotiates physical interface speeds (including multi-gigabit links) or accepts explicit interface capacity overrides.
-  - **Zero-Disruption Fallback**: Non-disruptive rollbacks and capability checks ensure your router never hangs.
-  - **Local Emergency Unlock**: If a misconfiguration occurs, run `netqmon-agent policies unlock` directly on the router CLI to instantly tear down active policy rules and qdiscs without needing Controller connectivity.
+  - **Hardware & Link Probing**: Automatically detects physical interface link speeds (including multi-gigabit links) or accepts explicit `policy_interface_capacity_bps` overrides for multi-port bridges and Wi-Fi VAPs.
+  - **Zero-Disruption Fallback**: Non-disruptive rollbacks, qdisc ownership checks, and capability checks protect existing router rules and prevent partial breakage.
+  - **Local Emergency Unlock**: If a misconfiguration occurs, run `netqmon-agent policies unlock` on the router CLI (or click **Emergency Unlock** in LuCI) to immediately disable and remove NetQmon policy rules and qdiscs without needing Controller connectivity.
 
 ## Network Quality
 
