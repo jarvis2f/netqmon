@@ -833,6 +833,7 @@ fn rollback_changed(
     }
     let journal = ShapingJournal {
         schema_version: 1,
+        boot_id: super::state::current_boot_id(),
         previous: previous.cloned(),
         next: (!desired.is_empty()).then(|| desired.clone()),
         interfaces: interfaces.into_values().collect(),
@@ -1666,10 +1667,35 @@ fn filter_non_observation_egress_filters(filters: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// Priority for Legacy IFB egress `matchall` redirect.
+/// Must stay strictly higher (runs later) than NetQmon's netlink TC observation
+/// hook (`DEFAULT_TC_PRIORITY = 49152`) so `netqmon_egress` marks/observes
+/// packets before `mirred egress redirect` (`TC_ACT_STOLEN`) steals them to IFB.
+const IFB_REDIRECT_PREF: u64 = 49200;
+const IFB_REDIRECT_PREF_STR: &str = "49200";
+
+fn verify_ifb_redirect_order(filters: &[Value], name: &str) -> Result<(), String> {
+    for entry in filters {
+        if is_netqmon_egress_bpf_detail(entry) {
+            let Some(pref) = entry.get("pref").and_then(Value::as_u64) else {
+                return Err(format!(
+                    "ifb_filter_conflict: observation egress filter on {name} has no priority"
+                ));
+            };
+            if pref >= IFB_REDIRECT_PREF {
+                return Err(format!(
+                    "ifb_filter_conflict: netqmon_egress pref {pref} on {name} is not before IFB redirect pref {IFB_REDIRECT_PREF}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn non_observation_egress_filters(name: &str) -> Result<Vec<Value>, String> {
-    Ok(filter_non_observation_egress_filters(&egress_filters(
-        name,
-    )?))
+    let raw = egress_filters(name)?;
+    verify_ifb_redirect_order(&raw, name)?;
+    Ok(filter_non_observation_egress_filters(&raw))
 }
 
 fn inspect_ifb_candidate(name: &str) -> Result<(), String> {
@@ -1771,7 +1797,10 @@ fn verify_ifb_redirect(interface: &ManagedInterface) -> Result<(), String> {
     let filters = non_observation_egress_filters(&interface.name)?;
     let mut actual = 0;
     for filter in &filters {
-        if filter["kind"] != "matchall" || filter["pref"] != 49100 || filter["protocol"] != "all" {
+        if filter["kind"] != "matchall"
+            || filter["pref"] != IFB_REDIRECT_PREF
+            || filter["protocol"] != "all"
+        {
             return Err(format!(
                 "ifb_filter_conflict: unexpected egress filter on {}",
                 interface.name
@@ -1854,7 +1883,7 @@ fn apply_ifb(
         &interface.name,
         "egress",
         "pref",
-        "49100",
+        IFB_REDIRECT_PREF_STR,
         "handle",
         "0x4e510001",
         "matchall",
@@ -1880,7 +1909,7 @@ fn remove_ifb(interface: &ManagedInterface) -> Result<(), String> {
         &interface.name,
         "egress",
         "pref",
-        "49100",
+        IFB_REDIRECT_PREF_STR,
         "handle",
         "0x4e510001",
         "matchall",
@@ -1966,6 +1995,11 @@ fn recover_ifb(interface: &ManagedInterface, journal: &ShapingJournal) -> Result
         }
     }
     if !filters.is_empty() {
+        let pref = filters
+            .iter()
+            .find_map(|entry| entry.get("pref").and_then(Value::as_u64))
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| IFB_REDIRECT_PREF_STR.to_owned());
         run_tc(&[
             "filter",
             "del",
@@ -1973,7 +2007,7 @@ fn recover_ifb(interface: &ManagedInterface, journal: &ShapingJournal) -> Result
             &interface.name,
             "egress",
             "pref",
-            "49100",
+            &pref,
             "handle",
             "0x4e510001",
             "matchall",
@@ -4548,5 +4582,43 @@ exec "${NETQMON_SHARED_TEST_TC_BIN:-/usr/sbin/tc}" "$@"
         assert_eq!(resolved.packets, Some(100));
         assert_eq!(resolved.drops, Some(4));
         assert_eq!(resolved.overlimits, Some(11));
+    }
+
+    #[test]
+    fn ifb_redirect_priority_requires_netqmon_egress_before_redirect() {
+        let valid = serde_json::json!([
+            {"protocol": "all", "pref": 49152, "kind": "bpf", "chain": 0},
+            {
+                "protocol": "all",
+                "pref": 49152,
+                "kind": "bpf",
+                "chain": 0,
+                "options": {
+                    "handle": "0x2",
+                    "bpf_name": "netqmon_egress",
+                    "prog": {"id": 7, "name": "netqmon_egress"}
+                }
+            }
+        ]);
+        verify_ifb_redirect_order(valid.as_array().unwrap(), "wan0")
+            .expect("netqmon_egress at default pref 49152 must run before IFB redirect pref 49200");
+
+        let inverted = serde_json::json!([
+            {
+                "protocol": "all",
+                "pref": 49200,
+                "kind": "bpf",
+                "chain": 0,
+                "options": {
+                    "handle": "0x2",
+                    "bpf_name": "netqmon_egress",
+                    "prog": {"id": 7, "name": "netqmon_egress"}
+                }
+            }
+        ]);
+        assert!(
+            verify_ifb_redirect_order(inverted.as_array().unwrap(), "wan0").is_err(),
+            "netqmon_egress at or after IFB redirect pref must be rejected"
+        );
     }
 }

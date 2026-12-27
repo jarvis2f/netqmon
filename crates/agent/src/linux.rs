@@ -973,19 +973,25 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                             // Preserve unmanaged IFB entries inserted by QoS runtimes
                             // so bridge hotplug / Wi-Fi reload never double-counts upload.
                             for stale in stale_ifindices {
-                                if let Err(error) = skeleton
+                                match skeleton
                                     .maps
                                     .observed_ifindexes
                                     .delete(&stale.to_ne_bytes())
                                 {
-                                    observed_map_ready = false;
-                                    let detail = format!(
-                                        "could not remove stale observed interface index {stale}: {error}"
-                                    );
-                                    if last_interface_reconcile_error.as_ref() != Some(&detail) {
-                                        log_warn(log_level, format_args!("{detail}"));
+                                    Ok(()) => {}
+                                    Err(error)
+                                        if error.kind() == libbpf_rs::ErrorKind::NotFound => {}
+                                    Err(error) => {
+                                        observed_map_ready = false;
+                                        let detail = format!(
+                                            "could not remove stale observed interface index {stale}: {error}"
+                                        );
+                                        if last_interface_reconcile_error.as_ref() != Some(&detail)
+                                        {
+                                            log_warn(log_level, format_args!("{detail}"));
+                                        }
+                                        last_interface_reconcile_error = Some(detail);
                                     }
-                                    last_interface_reconcile_error = Some(detail);
                                 }
                             }
                             for (target_ifindex, kind) in upsert_ifindices {

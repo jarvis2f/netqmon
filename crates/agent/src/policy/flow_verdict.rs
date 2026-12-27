@@ -471,15 +471,38 @@ impl FlowVerdictWriter {
             .lock()
             .map_err(|_| "block ownership lock poisoned".to_owned())?;
         for alias in aliases {
-            let has_surviving_owner = registry.aliases.get(alias).is_some_and(|claims| {
-                claims.iter().any(|claim| {
-                    claim.expires_monotonic_ns > now && claim.identity.flow_hash != expected_hash
+            let key = endpoint_block::key(alias, client_mac);
+            let surviving_owner = registry.aliases.iter().find_map(|(other_alias, claims)| {
+                if endpoint_block::key(other_alias, client_mac) != key {
+                    return None;
+                }
+                claims.iter().find(|claim| {
+                    claim.expires_monotonic_ns > now
+                        && (active_generation == 0 || claim.generation == active_generation)
+                        && claim.identity.client_mac == client_mac
+                        && claim.identity.flow_hash != expected_hash
                 })
             });
-            if has_surviving_owner {
+            if let Some(survivor) = surviving_owner {
+                // Preserve endpoint block under a surviving sibling flow (NQM-004)
+                // and transfer ownership if the revoked flow previously wrote the map entry.
+                if let Some(value) = map
+                    .lookup(&key, MapFlags::ANY)
+                    .map_err(|error| format!("read BPF endpoint block: {error}"))?
+                    && value.get(16..32) == Some(expected_hash.as_slice())
+                {
+                    let updated = encode_verdict(
+                        survivor.expires_monotonic_ns,
+                        survivor.generation,
+                        survivor.identity,
+                        0,
+                        VERDICT_BLOCK,
+                    );
+                    map.update(&key, &updated, MapFlags::ANY)
+                        .map_err(|error| format!("transfer BPF endpoint block: {error}"))?;
+                }
                 continue;
             }
-            let key = endpoint_block::key(alias, client_mac);
             let Some(value) = map
                 .lookup(&key, MapFlags::ANY)
                 .map_err(|error| format!("read BPF endpoint block: {error}"))?
@@ -490,6 +513,7 @@ impl FlowVerdictWriter {
             let owner_alive_elsewhere = value.get(16..32).is_some_and(|owner_hash| {
                 registry.aliases.values().flatten().any(|claim| {
                     claim.expires_monotonic_ns > now
+                        && (active_generation == 0 || claim.generation == active_generation)
                         && claim.identity.client_mac == client_mac
                         && claim.identity.flow_hash.as_slice() == owner_hash
                 })
@@ -534,6 +558,9 @@ impl FlowVerdictWriter {
         let Ok(mut cursor_guard) = self.gc_cursor.lock() else {
             return 0;
         };
+        if max_scan >= MAX_VERDICT_ENTRIES {
+            *cursor_guard = None;
+        }
         let mut value_buf = [0_u8; VERDICT_VALUE_SIZE];
         if let Some(cursor) = cursor_guard.as_deref()
             && !verdict_map

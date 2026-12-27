@@ -815,7 +815,13 @@ fn reconcile_saved_with(
         return None;
     }
     if let Some((policies, intervals, valid_until_ms)) = snapshot_parts(&saved.snapshot) {
-        if topology.supported || !policies.iter().any(is_supported_client_policy) {
+        if !topology.neighbor_discovery_failed
+            && (topology.supported
+                || !policies.iter().any(|policy| {
+                    is_supported_client_policy(policy)
+                        || (policy.spec.enabled && is_application_policy(policy))
+                }))
+        {
             let mut plan = build_plan(policies, intervals, valid_until_ms, now_ms(), topology);
             let live_previous_shape = nft_runner.live_shaping_state(&saved);
             let previous_shape = live_previous_shape.as_ref();
@@ -865,18 +871,6 @@ fn reconcile_saved_with(
         nft_runner,
         persist,
     ))
-}
-
-pub(crate) fn traffic_metrics_frames(
-    config: &AgentConfig,
-    gateway_id: &str,
-    boot_id: &str,
-    flow_verdict_writer: &FlowVerdictWriter,
-) -> Vec<PolicyWireFrame> {
-    let bpf_drop_counters = flow_verdict_writer
-        .ready()
-        .then(|| flow_verdict_writer.policy_drop_counters());
-    traffic_metrics_frames_with_drop_counters(config, gateway_id, boot_id, bpf_drop_counters)
 }
 
 pub(crate) fn traffic_metrics_frames_with_drop_counters(
@@ -1049,6 +1043,7 @@ fn append_priority_class_metrics(
     }
 }
 
+#[cfg(feature = "qos-client-priority")]
 fn append_block_policy_metrics(
     metrics: &mut BTreeMap<(String, String), PolicyClientMetrics>,
     policies: &[PolicySnapshotEntry],
@@ -1460,7 +1455,8 @@ fn rollback_runtime(
 ) -> Result<(), String> {
     let mut errors = Vec::new();
     if rollback_shape {
-        let previous_shape = previous.and_then(|saved| saved.shaping_state.as_ref());
+        let live_previous = previous.and_then(|saved| nft_runner.live_shaping_state(saved));
+        let previous_shape = live_previous.as_ref();
         match nft_runner.recover_shaping_journal(state_path, previous_shape) {
             Ok(true) => {}
             Ok(false) => {
@@ -2966,6 +2962,7 @@ mod tests {
         let mut plan = BuiltPlan {
             blocked_v4: BTreeSet::new(),
             blocked_v6: BTreeSet::new(),
+            blocked_client_bindings: Vec::new(),
             results: Vec::new(),
             ack_status: PolicyAckStatus::Applied,
             has_supported_policy: true,

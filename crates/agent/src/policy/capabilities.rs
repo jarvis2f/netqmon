@@ -472,7 +472,7 @@ fn one_arm_ipv6_default_gateway_verified(
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 fn offload_reason(
     software: Option<bool>,
     hardware: Option<bool>,
@@ -846,6 +846,13 @@ mod tests {
             }],
             segments: vec![
                 NetworkSegment {
+                    subnet: "192.168.1.0/24".parse().unwrap(),
+                    interface: Some("br-lan".to_owned()),
+                    role: SegmentRole::Lan,
+                    source: SegmentSource::InterfaceAddress,
+                    confidence: 100,
+                },
+                NetworkSegment {
                     subnet: "0.0.0.0/1".parse().unwrap(),
                     interface: Some("tun0".to_owned()),
                     role: SegmentRole::Tunnel,
@@ -877,7 +884,7 @@ mod tests {
             ..TopologySnapshot::default()
         };
         let report = super::inspect_snapshot(&config, &snapshot);
-        assert!(!report.supported);
-        assert!(report.internal_networks.is_empty());
+        assert!(report.supported, "reason: {:?}", report.reason);
+        assert_eq!(report.internal_networks, vec!["192.168.1.0/24".to_owned()]);
     }
 }

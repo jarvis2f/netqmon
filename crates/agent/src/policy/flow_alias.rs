@@ -807,6 +807,7 @@ fn wan_upload_tuple(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn client_side_tuple(
     tracked: &crate::conntrack::ConntrackEntry,
     direction: crate::normalization::Direction,
