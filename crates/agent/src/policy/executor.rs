@@ -815,7 +815,7 @@ fn reconcile_saved_with(
         return None;
     }
     if let Some((policies, intervals, valid_until_ms)) = snapshot_parts(&saved.snapshot) {
-        if !topology.neighbor_discovery_failed
+        if topology.reason_code.as_deref() != Some("neighbor_discovery_failed")
             && (topology.supported
                 || !policies.iter().any(|policy| {
                     is_supported_client_policy(policy)

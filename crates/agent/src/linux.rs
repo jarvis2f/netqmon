@@ -3100,14 +3100,22 @@ fn classify_tc_error(interface: &str, error: libbpf_rs::Error) -> AgentError {
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentError, BpfStage, ConntrackRefreshBudget, CounterSanityStatus, PendingSampleEvents,
+        AgentError, BpfStage, ConntrackRefreshBudget, CounterSanityStatus,
+        OBSERVED_IFINDEX_BRIDGE_MASTER, OBSERVED_IFINDEX_NORMAL, PendingSampleEvents,
         SAMPLE_EVENT_HEADER_SIZE, SAMPLE_EVENT_MAX_PAYLOAD_SIZE, classify_bpf_error,
         classify_map_error, classify_tc_error, counter_sanity_status,
-        firewall_hw_flow_offload_enabled, flow_is_idle, hook_description, observation_hooks,
+        firewall_hw_flow_offload_enabled, flow_is_idle, hook_description, is_l3_link_type,
+        merge_bridge_observation_interfaces, observation_hooks, reconcile_observed_ifindex_diff,
+        register_sample_flow_alias, resolve_flow_egress_ifindexes,
     };
+    use crate::conntrack::ConntrackContext;
     use crate::flow::{FlowCounters, FlowKey};
+    use crate::policy::flow_alias::PolicyFlowAliasCache;
     use libbpf_rs::Error as LibbpfError;
     use nix::libc::{EINVAL, ENOSYS, EPERM};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::time::Instant;
 
     #[test]
     fn all_observation_points_attach_deduplicating_egress() {
