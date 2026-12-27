@@ -114,6 +114,9 @@ pub(super) fn inspect_ownership(topology: &PolicyTopology, state_path: &Path) ->
         Ok(saved) => saved,
         Err(error) => return FeatureSupport::unsupported("invalid_local_state", error),
     };
+    let saved_from_previous_boot = saved
+        .as_ref()
+        .is_some_and(super::state::PolicyState::is_from_previous_boot);
     for name in topology
         .lan_interfaces
         .iter()
@@ -121,16 +124,64 @@ pub(super) fn inspect_ownership(topology: &PolicyTopology, state_path: &Path) ->
         .chain(topology.shaping_wan())
         .collect::<BTreeSet<_>>()
     {
-        let owned = saved
-            .as_ref()
+        let owned = (!saved_from_previous_boot)
+            .then_some(saved.as_ref())
+            .flatten()
             .and_then(|state| state.shaping_state.as_ref())
             .and_then(|state| state.interfaces().find(|interface| interface.name == name));
-        let result = owned.map_or_else(|| inspect_shaping_backend(name).map(|_| ()), verify_owned);
+        let result = match owned {
+            Some(interface) => match verify_owned(interface) {
+                Ok(()) => Ok(()),
+                Err(_) if is_cleanly_vanished(interface) => {
+                    inspect_shaping_backend(name).map(|_| ())
+                }
+                Err(error) => Err(error),
+            },
+            None => inspect_shaping_backend(name).map(|_| ()),
+        };
         if let Err(error) = result {
             return FeatureSupport::unsupported("qdisc_ownership_conflict", error);
         }
     }
     FeatureSupport::supported()
+}
+
+pub(super) fn retain_live_state(state: &ShapingState) -> Option<ShapingState> {
+    let retained = ShapingState {
+        schema_version: state.schema_version,
+        upload_interface: state
+            .upload_interface
+            .as_ref()
+            .filter(|interface| !is_cleanly_vanished(interface))
+            .cloned(),
+        download_interface: state
+            .download_interface
+            .as_ref()
+            .filter(|interface| !is_cleanly_vanished(interface))
+            .cloned(),
+        shared_egress: state
+            .shared_egress
+            .as_ref()
+            .filter(|interface| !is_cleanly_vanished(interface))
+            .cloned(),
+    };
+    (!retained.is_empty()).then_some(retained)
+}
+
+pub(super) fn is_cleanly_vanished(interface: &ManagedInterface) -> bool {
+    let same_ifindex = nix::net::if_::if_nametoindex(interface.name.as_str())
+        .is_ok_and(|actual| actual == interface.ifindex);
+    if !same_ifindex {
+        return interface.original_root_kind != "ifb"
+            || nix::net::if_::if_nametoindex(ifb_name(interface.ifindex).as_str()).is_err();
+    }
+    if interface.original_root_kind == "ifb" {
+        nix::net::if_::if_nametoindex(ifb_name(interface.ifindex).as_str()).is_err()
+            && non_observation_egress_filters(&interface.name)
+                .is_ok_and(|filters| filters.is_empty())
+    } else {
+        inspect_default_root(&interface.name).is_ok()
+    }
 }
 
 pub(super) fn prepare_state(
@@ -152,11 +203,13 @@ pub(super) fn prepare_state(
     .into_iter()
     .flatten()
     {
-        let prior = previous.and_then(|state| {
-            state
-                .interfaces()
-                .find(|interface| interface.name == desired_interface.name)
-        });
+        let prior = previous
+            .and_then(|state| {
+                state
+                    .interfaces()
+                    .find(|interface| interface.name == desired_interface.name)
+            })
+            .filter(|prior| !is_cleanly_vanished(prior));
         if let Some(prior) = prior {
             if prior.shared_egress != desired_interface.shared_egress {
                 return Err("degraded_ownership_conflict: remove the old shaping layout before changing physical root roles".to_owned());
@@ -177,7 +230,7 @@ pub(super) fn prepare_state(
     if let Some(previous) = previous {
         for old in previous.interfaces() {
             let retained = prepared.interfaces().any(|next| next.name == old.name);
-            if !retained {
+            if !retained && !is_cleanly_vanished(old) {
                 verify_owned(old)?;
             }
         }
@@ -208,8 +261,9 @@ pub(super) fn apply(desired: &ShapingState, previous: Option<&ShapingState>) -> 
     let mut changed = Vec::<(ManagedInterface, Option<ManagedInterface>)>::new();
     let desired_interfaces = desired.interfaces().collect::<Vec<_>>();
     for interface in desired_interfaces.iter().copied() {
-        let prior =
-            previous.and_then(|state| state.interfaces().find(|item| item.name == interface.name));
+        let prior = previous
+            .and_then(|state| state.interfaces().find(|item| item.name == interface.name))
+            .filter(|old| !is_cleanly_vanished(old));
         changed.push((interface.clone(), prior.cloned()));
         if let Err(error) = apply_interface(interface, prior) {
             rollback_changed(&changed, previous, desired);
@@ -219,7 +273,7 @@ pub(super) fn apply(desired: &ShapingState, previous: Option<&ShapingState>) -> 
     if let Some(previous) = previous {
         for old in previous.interfaces() {
             let retained = desired_interfaces.iter().any(|next| next.name == old.name);
-            if !retained {
+            if !retained && !is_cleanly_vanished(old) {
                 changed.push((old.clone(), Some(old.clone())));
                 if let Err(error) = restore_interface(old) {
                     rollback_changed(&changed, Some(previous), desired);
@@ -235,6 +289,9 @@ pub(super) fn restore(state: &ShapingState) -> Result<(), String> {
     state.validate()?;
     let mut errors = Vec::new();
     for interface in state.interfaces() {
+        if is_cleanly_vanished(interface) {
+            continue;
+        }
         if let Err(error) = restore_interface(interface) {
             errors.push(error);
         }
@@ -258,23 +315,22 @@ pub(super) fn read_metrics(state: &ShapingState) -> Result<Vec<ClassCounters>, S
         let output = run_capture("tc", &["-s", "class", "show", "dev", &queue_name])?;
         let counters = parse_class_counters(&output);
         for client in &interface.clients {
-            let class_id = format!("51:{}", client.class_minor);
-            let value = counters.get(&class_id);
+            let value = resolve_client_counters(interface, client, &counters);
             metrics.push(ClassCounters {
                 client: client.clone(),
                 application: None,
                 interface: interface.name.clone(),
                 bytes: value
-                    .and_then(|value| value.bytes)
+                    .bytes
                     .filter(|count| *count <= netqmon_protocol::policy::MAX_SAFE_JSON_INTEGER),
                 packets: value
-                    .and_then(|value| value.packets)
+                    .packets
                     .filter(|count| *count <= netqmon_protocol::policy::MAX_SAFE_JSON_INTEGER),
                 drops: value
-                    .and_then(|value| value.drops)
+                    .drops
                     .filter(|count| *count <= netqmon_protocol::policy::MAX_SAFE_JSON_INTEGER),
                 overlimits: value
-                    .and_then(|value| value.overlimits)
+                    .overlimits
                     .filter(|count| *count <= netqmon_protocol::policy::MAX_SAFE_JSON_INTEGER),
             });
         }
@@ -316,6 +372,55 @@ struct ParsedClassCounters {
     packets: Option<u64>,
     drops: Option<u64>,
     overlimits: Option<u64>,
+}
+
+fn sum_counter(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// In Linux HTB, inner parent classes report 0 sent bytes/packets; aggregate
+/// their leaf default and application child classes for the client total.
+fn resolve_client_counters(
+    interface: &ManagedInterface,
+    client: &ClientClass,
+    counters: &HashMap<String, ParsedClassCounters>,
+) -> ParsedClassCounters {
+    let parent_id = format!("51:{}", client.class_minor);
+    let parent = counters.get(&parent_id).copied().unwrap_or_default();
+    let child_apps = interface
+        .application_classes
+        .iter()
+        .filter(|app| app.parent_class_minor == client.class_minor)
+        .collect::<Vec<_>>();
+    if child_apps.is_empty() {
+        return parent;
+    }
+    let mut aggregate = ParsedClassCounters {
+        bytes: None,
+        packets: None,
+        drops: None,
+        overlimits: parent.overlimits,
+    };
+    let leaf_ids = std::iter::once(format!("51:{}", default_class_minor(client.tag))).chain(
+        child_apps
+            .iter()
+            .map(|app| format!("51:{}", app.class_minor)),
+    );
+    for leaf_id in leaf_ids {
+        let Some(leaf) = counters.get(&leaf_id) else {
+            continue;
+        };
+        aggregate.bytes = sum_counter(aggregate.bytes, leaf.bytes);
+        aggregate.packets = sum_counter(aggregate.packets, leaf.packets);
+        aggregate.drops = sum_counter(aggregate.drops, leaf.drops);
+        aggregate.overlimits = sum_counter(aggregate.overlimits, leaf.overlimits);
+    }
+    aggregate
 }
 
 fn parse_class_counters(output: &str) -> HashMap<String, ParsedClassCounters> {
@@ -383,6 +488,7 @@ pub(super) fn write_journal(
     }
     let journal = ShapingJournal {
         schema_version: 1,
+        boot_id: super::state::current_boot_id(),
         previous: previous.cloned(),
         next: next.cloned(),
         interfaces: interfaces.into_values().collect(),
@@ -424,6 +530,16 @@ pub(super) fn recover_journal(
         .map_err(|error| format!("decode shaping recovery journal: {error}"))?;
     if journal.schema_version != 1 {
         return Err("unsupported shaping recovery journal schema".to_owned());
+    }
+    if matches!(
+        (
+            journal.boot_id.as_deref(),
+            super::state::current_boot_id().as_deref()
+        ),
+        (Some(saved), Some(current)) if saved != current
+    ) {
+        clear_journal(state_path)?;
+        return Ok(false);
     }
     if let Some(state) = &journal.previous {
         state.validate()?;
@@ -695,6 +811,8 @@ fn sync_parent(path: &Path) -> Result<(), String> {
 #[serde(deny_unknown_fields)]
 struct ShapingJournal {
     schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_id: Option<String>,
     previous: Option<ShapingState>,
     next: Option<ShapingState>,
     interfaces: Vec<ManagedInterface>,
@@ -1484,6 +1602,76 @@ fn egress_filters(name: &str) -> Result<Vec<Value>, String> {
         .ok_or_else(|| format!("ifb_filter_conflict: invalid egress filter list on {name}"))
 }
 
+fn filter_bpf_program_name(entry: &Value) -> Option<&str> {
+    let raw = entry
+        .get("options")
+        .and_then(|options| options.get("prog"))
+        .or_else(|| entry.get("prog"))
+        .and_then(|prog| prog.get("name"))
+        .or_else(|| {
+            entry
+                .get("options")
+                .and_then(|options| options.get("bpf_name"))
+                .or_else(|| entry.get("bpf_name"))
+        })
+        .and_then(Value::as_str)?;
+    Some(raw.split_once(":[").map_or(raw, |(name, _)| name))
+}
+
+fn is_netqmon_egress_bpf_detail(entry: &Value) -> bool {
+    entry.get("kind").and_then(Value::as_str) == Some("bpf")
+        && entry.get("options").is_some()
+        && filter_bpf_program_name(entry) == Some("netqmon_egress")
+}
+
+fn filter_non_observation_egress_filters(filters: &[Value]) -> Vec<Value> {
+    let mut owned_bpf_heads = BTreeSet::<(Option<u64>, Option<u64>)>::new();
+    let mut foreign_bpf_heads = BTreeSet::<(Option<u64>, Option<u64>)>::new();
+    for entry in filters {
+        if entry.get("kind").and_then(Value::as_str) != Some("bpf")
+            || entry.get("options").is_none()
+        {
+            continue;
+        }
+        let key = (
+            entry.get("pref").and_then(Value::as_u64),
+            entry.get("chain").and_then(Value::as_u64),
+        );
+        if is_netqmon_egress_bpf_detail(entry) {
+            owned_bpf_heads.insert(key);
+        } else {
+            foreign_bpf_heads.insert(key);
+        }
+    }
+    filters
+        .iter()
+        .filter(|entry| {
+            if is_netqmon_egress_bpf_detail(entry) {
+                return false;
+            }
+            if entry.get("kind").and_then(Value::as_str) == Some("bpf")
+                && entry.get("options").is_none()
+            {
+                let key = (
+                    entry.get("pref").and_then(Value::as_u64),
+                    entry.get("chain").and_then(Value::as_u64),
+                );
+                if owned_bpf_heads.contains(&key) && !foreign_bpf_heads.contains(&key) {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect()
+}
+
+fn non_observation_egress_filters(name: &str) -> Result<Vec<Value>, String> {
+    Ok(filter_non_observation_egress_filters(&egress_filters(
+        name,
+    )?))
+}
+
 fn inspect_ifb_candidate(name: &str) -> Result<(), String> {
     let index = nix::net::if_::if_nametoindex(name)
         .map_err(|error| format!("ifb_ownership_conflict: {name}: {error}"))?;
@@ -1491,7 +1679,7 @@ fn inspect_ifb_candidate(name: &str) -> Result<(), String> {
     if nix::net::if_::if_nametoindex(target.as_str()).is_ok() {
         return Err(format!("ifb_ownership_conflict: {target} already exists"));
     }
-    if !egress_filters(name)?.is_empty() {
+    if !non_observation_egress_filters(name)?.is_empty() {
         return Err(format!(
             "ifb_filter_conflict: {name} has existing egress filters"
         ));
@@ -1580,7 +1768,7 @@ fn inspect_shaping_backend(name: &str) -> Result<String, String> {
 fn verify_ifb_redirect(interface: &ManagedInterface) -> Result<(), String> {
     let shadow = ifb_shadow(interface)?;
     verify_tcx_compatibility(interface.ifindex)?;
-    let filters = egress_filters(&interface.name)?;
+    let filters = non_observation_egress_filters(&interface.name)?;
     let mut actual = 0;
     for filter in &filters {
         if filter["kind"] != "matchall" || filter["pref"] != 49100 || filter["protocol"] != "all" {
@@ -1646,7 +1834,7 @@ fn apply_ifb(
     run_ip(&["link", "set", "dev", &name, "up"])?;
     let shadow = ifb_shadow(interface)?;
     apply_interface_tree(&shadow, None, true)?;
-    if !egress_filters(&interface.name)?.is_empty() {
+    if !non_observation_egress_filters(&interface.name)?.is_empty() {
         return Err(format!(
             "ifb_filter_conflict: egress filters appeared on {}",
             interface.name
@@ -1728,7 +1916,7 @@ fn recover_ifb(interface: &ManagedInterface, journal: &ShapingJournal) -> Result
     physical_identity(interface)?;
     let name = ifb_name(interface.ifindex);
     let exists = nix::net::if_::if_nametoindex(name.as_str()).is_ok();
-    let filters = egress_filters(&interface.name)?;
+    let filters = non_observation_egress_filters(&interface.name)?;
     if !filters.is_empty() {
         if !exists {
             return Err("manual_cleanup_required: IFB redirect target disappeared".to_owned());
@@ -4248,5 +4436,117 @@ exec "${NETQMON_SHARED_TEST_TC_BIN:-/usr/sbin/tc}" "$@"
             "options": {}
         });
         assert!(!is_observation_clsact(&foreign));
+    }
+
+    #[test]
+    fn ifb_filter_check_ignores_owned_netlink_netqmon_egress_and_rejects_foreign_filters() {
+        let filters = serde_json::json!([
+            {"protocol": "all", "pref": 49152, "kind": "bpf", "chain": 0},
+            {
+                "protocol": "all",
+                "pref": 49152,
+                "kind": "bpf",
+                "chain": 0,
+                "options": {
+                    "handle": "0x4e514d01",
+                    "bpf_name": "netqmon_egress:[*fsobj]",
+                    "prog": {"id": 42, "name": "netqmon_egress"}
+                }
+            }
+        ]);
+        assert!(filter_non_observation_egress_filters(filters.as_array().unwrap()).is_empty());
+
+        let with_foreign = serde_json::json!([
+            {"protocol": "all", "pref": 49152, "kind": "bpf", "chain": 0},
+            {
+                "protocol": "all",
+                "pref": 49152,
+                "kind": "bpf",
+                "chain": 0,
+                "options": {"handle": "0x4e514d01", "bpf_name": "netqmon_egress"}
+            },
+            {
+                "protocol": "all",
+                "pref": 100,
+                "kind": "bpf",
+                "chain": 0,
+                "options": {"handle": "0x1", "bpf_name": "foreign_prog"}
+            }
+        ]);
+        let remaining = filter_non_observation_egress_filters(with_foreign.as_array().unwrap());
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["pref"], 100);
+    }
+
+    #[test]
+    fn client_metrics_aggregate_leaf_default_and_application_child_classes() {
+        use super::super::shaper::{ApplicationClass, ClientClass, Direction};
+        let client = ClientClass {
+            gateway_id: "gw".to_owned(),
+            mac: "aa:bb:cc:dd:ee:ff".to_owned(),
+            direction: Direction::Download,
+            interface: "br-lan".to_owned(),
+            ifindex: 5,
+            tag: 1,
+            class_minor: 101,
+            leaf_minor: 1001,
+            rate_bps: 10_000_000,
+            has_total_budget: true,
+        };
+        let app = ApplicationClass {
+            policy_id: "app-1".to_owned(),
+            gateway_id: "gw".to_owned(),
+            mac: "aa:bb:cc:dd:ee:ff".to_owned(),
+            direction: Direction::Download,
+            interface: "br-lan".to_owned(),
+            ifindex: 5,
+            tag: 1,
+            class_minor: 2000,
+            parent_class_minor: 101,
+            rate_bps: 2_000_000,
+        };
+        let interface = ManagedInterface {
+            shared_egress: false,
+            name: "br-lan".to_owned(),
+            ifindex: 5,
+            capacity_bps: 100_000_000,
+            original_root_kind: "noqueue".to_owned(),
+            clients: vec![client.clone()],
+            application_classes: vec![app],
+        };
+        let counters = HashMap::from([
+            (
+                "51:101".to_owned(),
+                ParsedClassCounters {
+                    bytes: Some(0),
+                    packets: Some(0),
+                    drops: Some(0),
+                    overlimits: Some(4),
+                },
+            ),
+            (
+                format!("51:{}", default_class_minor(1)),
+                ParsedClassCounters {
+                    bytes: Some(3000),
+                    packets: Some(30),
+                    drops: Some(1),
+                    overlimits: Some(2),
+                },
+            ),
+            (
+                "51:2000".to_owned(),
+                ParsedClassCounters {
+                    bytes: Some(7000),
+                    packets: Some(70),
+                    drops: Some(3),
+                    overlimits: Some(5),
+                },
+            ),
+        ]);
+        let resolved = resolve_client_counters(&interface, &client, &counters);
+        assert_eq!(resolved.bytes, Some(10_000));
+        assert_eq!(resolved.packets, Some(100));
+        assert_eq!(resolved.drops, Some(4));
+        assert_eq!(resolved.overlimits, Some(11));
     }
 }

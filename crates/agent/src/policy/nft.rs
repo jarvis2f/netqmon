@@ -1,7 +1,8 @@
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::Write as _;
-use std::net::{Ipv4Addr, Ipv6Addr};
-use std::process::{Command, Stdio};
+use std::io::{Read as _, Write as _};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,10 +12,20 @@ use super::capabilities::PolicyTopology;
 
 pub(super) const TABLE_NAME: &str = "netqmon_policy";
 const TABLE_MARKER: &str = "netqmon:managed-policy:v1";
-pub(super) const RULESET_VERSION: u8 = 3;
+pub(super) const RULESET_VERSION: u8 = 4;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BLOCKED_ADDRESSES_PER_FAMILY: usize = 16_384;
+const MAX_PER_CLIENT_BLOCK_COUNTER_RULES: usize = 256;
 const MAX_NFT_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CAPTURED_STREAM_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClientBlockCounters {
+    pub upload_packets: u64,
+    pub upload_bytes: u64,
+    pub download_packets: u64,
+    pub download_bytes: u64,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct NftPlan {
@@ -86,6 +97,69 @@ pub(crate) fn is_installed() -> Result<bool, String> {
     table_exists_and_owned()
 }
 
+pub(crate) fn read_client_block_counters() -> Result<BTreeMap<IpAddr, ClientBlockCounters>, String>
+{
+    if !table_exists_and_owned()? {
+        return Ok(BTreeMap::new());
+    }
+    let table = run_nft_capture(&["list", "table", "inet", TABLE_NAME])?;
+    Ok(parse_client_block_counters(&String::from_utf8_lossy(
+        &table,
+    )))
+}
+
+fn parse_client_block_counters(table_output: &str) -> BTreeMap<IpAddr, ClientBlockCounters> {
+    const PREFIX: &str = "comment \"netqmon:client-block:";
+    let mut totals = BTreeMap::<IpAddr, ClientBlockCounters>::new();
+    for line in table_output.lines() {
+        let Some(comment_start) = line.find(PREFIX) else {
+            continue;
+        };
+        let rest = &line[comment_start + PREFIX.len()..];
+        let Some(comment_end) = rest.find('"') else {
+            continue;
+        };
+        let Some((direction, address_text)) = rest[..comment_end].split_once(':') else {
+            continue;
+        };
+        let Ok(address) = address_text.parse::<IpAddr>() else {
+            continue;
+        };
+        let fields = line[..comment_start].split_whitespace().collect::<Vec<_>>();
+        let Some(counter_idx) = fields.iter().position(|field| *field == "counter") else {
+            continue;
+        };
+        if fields.get(counter_idx + 1) != Some(&"packets")
+            || fields.get(counter_idx + 3) != Some(&"bytes")
+        {
+            continue;
+        }
+        let (Some(packets), Some(bytes)) = (
+            fields
+                .get(counter_idx + 2)
+                .and_then(|value| value.parse::<u64>().ok()),
+            fields
+                .get(counter_idx + 4)
+                .and_then(|value| value.parse::<u64>().ok()),
+        ) else {
+            continue;
+        };
+        let entry = totals.entry(address).or_default();
+        match direction {
+            "upload" => {
+                entry.upload_packets = entry.upload_packets.saturating_add(packets);
+                entry.upload_bytes = entry.upload_bytes.saturating_add(bytes);
+            }
+            "download" => {
+                entry.download_packets = entry.download_packets.saturating_add(packets);
+                entry.download_bytes = entry.download_bytes.saturating_add(bytes);
+            }
+            _ => {}
+        }
+    }
+    totals
+}
+
 fn table_exists_and_owned() -> Result<bool, String> {
     let tables = run_nft_capture(&["list", "tables"])?;
     let exists = String::from_utf8_lossy(&tables)
@@ -140,6 +214,7 @@ fn validate_interfaces(topology: &PolicyTopology) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn render(topology: &PolicyTopology, plan: &NftPlan, delete_previous: bool) -> String {
     let mut output = String::new();
     if delete_previous {
@@ -182,6 +257,8 @@ fn render(topology: &PolicyTopology, plan: &NftPlan, delete_previous: bool) -> S
         "ipv6_addr",
         plan.blocked_v6.iter().map(ToString::to_string),
     );
+    let emit_per_client_counters = plan.blocked_v4.len().saturating_add(plan.blocked_v6.len())
+        <= MAX_PER_CLIENT_BLOCK_COUNTER_RULES;
     // Before conntrack/NAT and transparent-proxy mangle hooks: evaluate the
     // client's original Internet destination, not the redirected local socket.
     output.push_str(concat!(
@@ -192,9 +269,27 @@ fn render(topology: &PolicyTopology, plan: &NftPlan, delete_previous: bool) -> S
         "    iifname @managed_lan fib daddr type local return comment \"netqmon preserves router services\"\n",
         "    iifname @managed_lan ip daddr { 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } return comment \"netqmon preserves IPv4 link traffic\"\n",
         "    iifname @managed_lan ip6 daddr { fe80::/10, ff00::/8 } return comment \"netqmon preserves IPv6 link traffic\"\n",
-        "    iifname @managed_lan ip saddr @blocked_clients_v4 ip daddr != @internal_v4 counter drop comment \"netqmon pre-proxy client Internet block\"\n",
     ));
+    if emit_per_client_counters {
+        for address in &plan.blocked_v4 {
+            let _ = writeln!(
+                output,
+                "    iifname @managed_lan ip saddr {address} ip daddr != @internal_v4 counter comment \"netqmon:client-block:upload:{address}\""
+            );
+        }
+    }
+    output.push_str(
+        "    iifname @managed_lan ip saddr @blocked_clients_v4 ip daddr != @internal_v4 counter drop comment \"netqmon pre-proxy client Internet block\"\n",
+    );
     if topology.ipv6_coverage {
+        if emit_per_client_counters {
+            for address in &plan.blocked_v6 {
+                let _ = writeln!(
+                    output,
+                    "    iifname @managed_lan ip6 saddr {address} ip6 daddr != @internal_v6 counter comment \"netqmon:client-block:upload:{address}\""
+                );
+            }
+        }
         output.push_str(
             "    iifname @managed_lan ip6 saddr @blocked_clients_v6 ip6 daddr != @internal_v6 counter drop comment \"netqmon pre-proxy IPv6 client Internet block\"\n",
         );
@@ -217,6 +312,18 @@ fn render(topology: &PolicyTopology, plan: &NftPlan, delete_previous: bool) -> S
     output.push_str(
         "    icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept comment \"netqmon preserves IPv6 neighbor discovery\"\n",
     );
+    if emit_per_client_counters {
+        for address in &plan.blocked_v4 {
+            let _ = writeln!(
+                output,
+                "    iifname @managed_lan oifname @wan_egress ip saddr {address} ip daddr != @internal_v4 counter comment \"netqmon:client-block:upload:{address}\""
+            );
+            let _ = writeln!(
+                output,
+                "    iifname @wan_egress oifname @managed_lan ip daddr {address} ip saddr != @internal_v4 counter comment \"netqmon:client-block:download:{address}\""
+            );
+        }
+    }
     output.push_str(
         "    iifname @managed_lan oifname @wan_egress ip saddr @blocked_clients_v4 ip daddr != @internal_v4 counter drop comment \"netqmon outbound client Internet block\"\n",
     );
@@ -224,6 +331,18 @@ fn render(topology: &PolicyTopology, plan: &NftPlan, delete_previous: bool) -> S
         "    iifname @wan_egress oifname @managed_lan ip daddr @blocked_clients_v4 ip saddr != @internal_v4 counter drop comment \"netqmon inbound client Internet block\"\n",
     );
     if topology.ipv6_coverage {
+        if emit_per_client_counters {
+            for address in &plan.blocked_v6 {
+                let _ = writeln!(
+                    output,
+                    "    iifname @managed_lan oifname @wan_egress ip6 saddr {address} ip6 daddr != @internal_v6 ip6 daddr != fe80::/10 counter comment \"netqmon:client-block:upload:{address}\""
+                );
+                let _ = writeln!(
+                    output,
+                    "    iifname @wan_egress oifname @managed_lan ip6 daddr {address} ip6 saddr != @internal_v6 ip6 saddr != fe80::/10 counter comment \"netqmon:client-block:download:{address}\""
+                );
+            }
+        }
         output.push_str(
             "    iifname @managed_lan oifname @wan_egress ip6 saddr @blocked_clients_v6 ip6 daddr != @internal_v6 ip6 daddr != fe80::/10 counter drop comment \"netqmon outbound IPv6 client Internet block\"\n",
         );
@@ -243,9 +362,27 @@ fn render(topology: &PolicyTopology, plan: &NftPlan, delete_previous: bool) -> S
         "    oifname @managed_lan fib saddr type local return comment \"netqmon preserves router replies\"\n",
         "    oifname @managed_lan ip saddr 169.254.0.0/16 return comment \"netqmon preserves IPv4 link replies\"\n",
         "    oifname @managed_lan ip6 saddr fe80::/10 return comment \"netqmon preserves IPv6 link replies\"\n",
-        "    oifname @managed_lan ip daddr @blocked_clients_v4 ip saddr != @internal_v4 counter drop comment \"netqmon post-proxy client Internet block\"\n",
     ));
+    if emit_per_client_counters {
+        for address in &plan.blocked_v4 {
+            let _ = writeln!(
+                output,
+                "    oifname @managed_lan ip daddr {address} ip saddr != @internal_v4 counter comment \"netqmon:client-block:download:{address}\""
+            );
+        }
+    }
+    output.push_str(
+        "    oifname @managed_lan ip daddr @blocked_clients_v4 ip saddr != @internal_v4 counter drop comment \"netqmon post-proxy client Internet block\"\n",
+    );
     if topology.ipv6_coverage {
+        if emit_per_client_counters {
+            for address in &plan.blocked_v6 {
+                let _ = writeln!(
+                    output,
+                    "    oifname @managed_lan ip6 daddr {address} ip6 saddr != @internal_v6 counter comment \"netqmon:client-block:download:{address}\""
+                );
+            }
+        }
         output.push_str(
             "    oifname @managed_lan ip6 daddr @blocked_clients_v6 ip6 saddr != @internal_v6 counter drop comment \"netqmon post-proxy IPv6 client Internet block\"\n",
         );
@@ -339,89 +476,138 @@ fn set_addresses(
     output.push_str("  }\n");
 }
 
-fn run_nft(args: &[&str], input: &[u8]) -> Result<(), String> {
-    let mut child = Command::new("nft")
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("start nft: {error}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(input)
-            .map_err(|error| format!("send nft transaction: {error}"))?;
-    }
-    let started = Instant::now();
+fn drain_stream(mut reader: impl std::io::Read) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut chunk = [0_u8; 8192];
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success() {
-                    return Ok(());
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                if captured.len() < MAX_CAPTURED_STREAM_BYTES {
+                    let keep = read.min(MAX_CAPTURED_STREAM_BYTES - captured.len());
+                    captured.extend_from_slice(&chunk[..keep]);
                 }
-                let output = child
-                    .wait_with_output()
-                    .map_err(|error| format!("read nft result: {error}"))?;
-                return Err(format!(
-                    "nft {} failed: {}",
-                    args.join(" "),
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ));
             }
-            Ok(None) if started.elapsed() < COMMAND_TIMEOUT => {
-                thread::sleep(Duration::from_millis(25))
-            }
+        }
+    }
+    captured
+}
+
+fn run_command_with_timeout(
+    binary: &str,
+    args: &[&str],
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Output, String> {
+    let mut command = Command::new(binary);
+    command
+        .args(args)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("start {binary}: {error}"))?;
+    let stdout_reader = child
+        .stdout
+        .take()
+        .map(|stdout| thread::spawn(move || drain_stream(stdout)));
+    let stderr_reader = child
+        .stderr
+        .take()
+        .map(|stderr| thread::spawn(move || drain_stream(stderr)));
+    let stdin_writer = match (input, child.stdin.take()) {
+        (Some(bytes), Some(mut stdin)) => {
+            let owned = bytes.to_vec();
+            Some(thread::spawn(move || stdin.write_all(&owned)))
+        }
+        _ => None,
+    };
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < timeout => thread::sleep(Duration::from_millis(25)),
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(writer) = stdin_writer {
+                    let _ = writer.join();
+                }
+                if let Some(reader) = stdout_reader {
+                    let _ = reader.join();
+                }
+                if let Some(reader) = stderr_reader {
+                    let _ = reader.join();
+                }
                 return Err(format!(
-                    "nft {} exceeded the five-second timeout",
+                    "{binary} {} exceeded the five-second timeout",
                     args.join(" ")
                 ));
             }
-            Err(error) => return Err(format!("wait for nft: {error}")),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(writer) = stdin_writer {
+                    let _ = writer.join();
+                }
+                if let Some(reader) = stdout_reader {
+                    let _ = reader.join();
+                }
+                if let Some(reader) = stderr_reader {
+                    let _ = reader.join();
+                }
+                return Err(format!("wait for {binary}: {error}"));
+            }
         }
+    };
+
+    let stdin_result = stdin_writer.and_then(|writer| writer.join().ok());
+    let stdout = stdout_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    if status.success()
+        && let Some(Err(error)) = stdin_result
+    {
+        return Err(format!("send {binary} transaction: {error}"));
     }
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn run_nft(args: &[&str], input: &[u8]) -> Result<(), String> {
+    let output = run_command_with_timeout("nft", args, Some(input), COMMAND_TIMEOUT)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "nft {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
 }
 
 fn run_nft_capture(args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut child = Command::new("nft")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("start nft: {error}"))?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let output = child
-                    .wait_with_output()
-                    .map_err(|error| format!("read nft result: {error}"))?;
-                if status.success() {
-                    return Ok(output.stdout);
-                }
-                return Err(format!(
-                    "nft {} failed: {}",
-                    args.join(" "),
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ));
-            }
-            Ok(None) if started.elapsed() < COMMAND_TIMEOUT => {
-                thread::sleep(Duration::from_millis(25))
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "nft {} exceeded the five-second timeout",
-                    args.join(" ")
-                ));
-            }
-            Err(error) => return Err(format!("wait for nft: {error}")),
-        }
+    let output = run_command_with_timeout("nft", args, None, COMMAND_TIMEOUT)?;
+    if output.status.success() {
+        return Ok(output.stdout);
     }
+    Err(format!(
+        "nft {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
 }
 
 #[cfg(test)]
@@ -606,5 +792,63 @@ mod tests {
         no_internal.internal_networks.clear();
         let err = validate_interfaces(&no_internal).unwrap_err();
         assert!(err.contains("internal networks"), "got: {err}");
+    }
+
+    #[test]
+    fn command_runner_drains_large_stdout_and_stderr_without_pipe_deadlock() {
+        let output = run_command_with_timeout(
+            "sh",
+            &[
+                "-c",
+                "head -c 131072 /dev/zero | tr '\\0' 'a'; head -c 131072 /dev/zero | tr '\\0' 'b' >&2",
+            ],
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("large stdout and stderr must not deadlock");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 131_072);
+        assert_eq!(output.stderr.len(), 131_072);
+    }
+
+    #[test]
+    fn parses_and_aggregates_per_client_block_drop_counters() {
+        let sample = r#"
+table inet netqmon_policy {
+    comment "netqmon:managed-policy:v1"
+    chain prerouting_guard {
+        iifname @managed_lan ip saddr 192.168.1.42 ip daddr != @internal_v4 counter packets 10 bytes 1200 comment "netqmon:client-block:upload:192.168.1.42"
+        iifname @managed_lan ip6 saddr fd00::42 ip6 daddr != @internal_v6 counter packets 3 bytes 300 comment "netqmon:client-block:upload:fd00::42"
+    }
+    chain forward_guard {
+        iifname @managed_lan oifname @wan_egress ip saddr 192.168.1.42 ip daddr != @internal_v4 counter packets 2 bytes 240 comment "netqmon:client-block:upload:192.168.1.42"
+        iifname @wan_egress oifname @managed_lan ip daddr 192.168.1.42 ip saddr != @internal_v4 counter packets 5 bytes 500 comment "netqmon:client-block:download:192.168.1.42"
+    }
+    chain postrouting_guard {
+        oifname @managed_lan ip daddr 192.168.1.42 ip saddr != @internal_v4 counter packets 4 bytes 400 comment "netqmon:client-block:download:192.168.1.42"
+    }
+}
+"#;
+        let parsed = parse_client_block_counters(sample);
+        let v4 = parsed[&"192.168.1.42".parse::<IpAddr>().unwrap()];
+        assert_eq!(
+            v4,
+            ClientBlockCounters {
+                upload_packets: 12,
+                upload_bytes: 1_440,
+                download_packets: 9,
+                download_bytes: 900,
+            }
+        );
+        let v6 = parsed[&"fd00::42".parse::<IpAddr>().unwrap()];
+        assert_eq!(
+            v6,
+            ClientBlockCounters {
+                upload_packets: 3,
+                upload_bytes: 300,
+                download_packets: 0,
+                download_bytes: 0,
+            }
+        );
     }
 }

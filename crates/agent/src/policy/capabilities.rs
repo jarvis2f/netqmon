@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
 #[cfg(target_os = "linux")]
+use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
 use netqmon_protocol::policy::{PolicyCapabilities, PolicyCapability};
@@ -139,9 +141,11 @@ fn inspect_snapshot(
             "IPv4 forwarding and a default WAN route are both required".to_owned(),
         );
     }
-    if let Some((reason_code, reason)) =
-        offload_reason(snapshot.flow_offloading, snapshot.flow_offloading_hw)
-    {
+    if let Some((reason_code, reason)) = offload_reason_with_uci_firewall(
+        snapshot.flow_offloading,
+        snapshot.flow_offloading_hw,
+        Path::new("/etc/config/firewall").exists(),
+    ) {
         return unsupported(reason_code, reason.to_owned());
     }
     if lan_interfaces.is_empty() || wan_interfaces.is_empty() {
@@ -189,7 +193,7 @@ fn inspect_snapshot(
             matches!(
                 segment.role,
                 SegmentRole::Lan | SegmentRole::RoutedLan | SegmentRole::Tunnel
-            )
+            ) && segment.subnet.prefix_length > 1
         })
         .map(|segment| segment.subnet.to_string())
         .collect::<BTreeSet<_>>();
@@ -228,9 +232,17 @@ fn inspect_snapshot(
             "managed LAN interface indexes could not be resolved".to_owned(),
         );
     }
-    let neighbor_bindings = crate::linux::neighbor::discover_all()
-        .unwrap_or_default()
-        .into_iter()
+    let raw_neighbors = match crate::linux::neighbor::discover_all() {
+        Ok(entries) => entries,
+        Err(error) => {
+            return unsupported(
+                "neighbor_discovery_failed",
+                format!("could not read current LAN neighbor bindings: {error}"),
+            );
+        }
+    };
+    let neighbor_bindings = raw_neighbors
+        .iter()
         .filter(|entry| {
             lan_ifindices.iter().any(|(interface, ifindex)| {
                 *ifindex == entry.ifindex
@@ -348,18 +360,12 @@ fn inspect_snapshot(
             return report;
         }
         if v6_default
-            && !snapshot.routes.iter().any(|route| {
-                route.destination.prefix_length == 0
-                    && route.destination.network.is_ipv6()
-                    && route.interface == config.interface
-                    && route.gateway.is_some_and(|gateway| {
-                        snapshot.segments.iter().any(|segment| {
-                            segment.role == SegmentRole::Lan
-                                && segment.interface.as_deref() == Some(config.interface.as_str())
-                                && segment.subnet.contains(gateway)
-                        })
-                    })
-            })
+            && !one_arm_ipv6_default_gateway_verified(
+                snapshot,
+                &config.interface,
+                report.lan_ifindex,
+                &raw_neighbors,
+            )
         {
             report.client_limit_reason_code = Some("one_arm_ipv6_path_unverified".to_owned());
             report.client_limit_reason =
@@ -440,16 +446,57 @@ fn one_arm_client_block_reason(
 }
 
 #[cfg(target_os = "linux")]
+fn one_arm_ipv6_default_gateway_verified(
+    snapshot: &crate::topology::TopologySnapshot,
+    capture_interface: &str,
+    lan_ifindex: Option<u32>,
+    neighbors: &[crate::linux::neighbor::NeighborEntry],
+) -> bool {
+    snapshot.routes.iter().any(|route| {
+        route.destination.prefix_length == 0
+            && route.destination.network.is_ipv6()
+            && route.interface == capture_interface
+            && route.gateway.is_some_and(|gateway| {
+                let in_lan_segment = snapshot.segments.iter().any(|segment| {
+                    segment.role == SegmentRole::Lan
+                        && segment.interface.as_deref() == Some(capture_interface)
+                        && segment.subnet.contains(gateway)
+                });
+                let resolvable_link_local = matches!(gateway, std::net::IpAddr::V6(v6) if v6.is_unicast_link_local())
+                    && (neighbors.iter().any(|entry| {
+                        lan_ifindex.is_none_or(|ifindex| entry.ifindex == ifindex)
+                            && entry.ip == gateway
+                    }) || snapshot.neighbors.contains(&gateway));
+                in_lan_segment || resolvable_link_local
+            })
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn offload_reason(
     software: Option<bool>,
     hardware: Option<bool>,
+) -> Option<(&'static str, &'static str)> {
+    offload_reason_with_uci_firewall(software, hardware, true)
+}
+
+#[cfg(target_os = "linux")]
+fn offload_reason_with_uci_firewall(
+    software: Option<bool>,
+    hardware: Option<bool>,
+    uci_firewall_present: bool,
 ) -> Option<(&'static str, &'static str)> {
     if software == Some(true) || hardware == Some(true) {
         Some((
             "unsupported_offload",
             "software or hardware flow offloading is enabled and may bypass nftables policy enforcement",
         ))
-    } else if software != Some(false) || hardware != Some(false) {
+    } else if uci_firewall_present && (software != Some(false) || hardware != Some(false)) {
+        Some((
+            "offload_unknown",
+            "software and hardware flow offloading must both be confirmed disabled before policy enforcement",
+        ))
+    } else if !uci_firewall_present && (software.is_some() != hardware.is_some()) {
         Some((
             "offload_unknown",
             "software and hardware flow offloading must both be confirmed disabled before policy enforcement",
@@ -696,5 +743,141 @@ mod tests {
         assert_eq!(host_report.lan_interfaces, Vec::<String>::new());
         assert_eq!(host_report.wan_interfaces, Vec::<String>::new());
         assert!(super::format_report(&host_report).contains("LAN interfaces: none\n"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_openwrt_linux_without_uci_firewall_defers_offload_check_to_nft_flowtable() {
+        assert!(super::offload_reason_with_uci_firewall(None, None, false).is_none());
+        assert_eq!(
+            super::offload_reason_with_uci_firewall(Some(true), None, false)
+                .unwrap()
+                .0,
+            "unsupported_offload"
+        );
+        assert_eq!(
+            super::offload_reason_with_uci_firewall(None, None, true)
+                .unwrap()
+                .0,
+            "offload_unknown"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_arm_ipv6_accepts_resolvable_link_local_default_gateway() {
+        use crate::identity::MacAddress;
+        use crate::linux::neighbor::NeighborEntry;
+        use crate::topology::{
+            NetworkSegment, RouteInfo, SegmentRole, SegmentSource, TopologyMode, TopologySnapshot,
+        };
+
+        let gateway: std::net::IpAddr = "fe80::1".parse().unwrap();
+        let snapshot = TopologySnapshot {
+            mode: TopologyMode::OneArmRouter,
+            ipv6_default_route: true,
+            routes: vec![RouteInfo {
+                destination: "::/0".parse().unwrap(),
+                gateway: Some(gateway),
+                interface: "br-lan".to_owned(),
+            }],
+            segments: vec![NetworkSegment {
+                subnet: "2001:db8::/64".parse().unwrap(),
+                interface: Some("br-lan".to_owned()),
+                role: SegmentRole::Lan,
+                source: SegmentSource::InterfaceAddress,
+                confidence: 70,
+            }],
+            ..TopologySnapshot::default()
+        };
+        assert!(!super::one_arm_ipv6_default_gateway_verified(
+            &snapshot,
+            "br-lan",
+            Some(5),
+            &[],
+        ));
+        let wrong_ifindex = vec![NeighborEntry {
+            ifindex: 9,
+            ip: gateway,
+            mac: MacAddress::from_bytes(&[0x02, 0, 0, 0, 0, 1]).unwrap(),
+        }];
+        assert!(!super::one_arm_ipv6_default_gateway_verified(
+            &snapshot,
+            "br-lan",
+            Some(5),
+            &wrong_ifindex,
+        ));
+        let matching = vec![NeighborEntry {
+            ifindex: 5,
+            ip: gateway,
+            mac: MacAddress::from_bytes(&[0x02, 0, 0, 0, 0, 1]).unwrap(),
+        }];
+        assert!(super::one_arm_ipv6_default_gateway_verified(
+            &snapshot,
+            "br-lan",
+            Some(5),
+            &matching,
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vpn_half_default_routes_are_excluded_from_internal_networks() {
+        use crate::config::AgentConfig;
+        use crate::topology::{
+            NetworkSegment, RouteInfo, SegmentRole, SegmentSource, TopologyMode, TopologySnapshot,
+        };
+
+        let config = AgentConfig {
+            interface: "br-lan".to_owned(),
+            interfaces: vec!["br-lan".to_owned()],
+            ..AgentConfig::default()
+        };
+        let snapshot = TopologySnapshot {
+            mode: TopologyMode::Router,
+            ipv4_forwarding: true,
+            ipv4_default_route: true,
+            flow_offloading: Some(false),
+            flow_offloading_hw: Some(false),
+            routes: vec![RouteInfo {
+                destination: "0.0.0.0/0".parse().unwrap(),
+                gateway: Some("203.0.113.1".parse().unwrap()),
+                interface: "wan0".to_owned(),
+            }],
+            segments: vec![
+                NetworkSegment {
+                    subnet: "0.0.0.0/1".parse().unwrap(),
+                    interface: Some("tun0".to_owned()),
+                    role: SegmentRole::Tunnel,
+                    source: SegmentSource::KernelRoute,
+                    confidence: 85,
+                },
+                NetworkSegment {
+                    subnet: "128.0.0.0/1".parse().unwrap(),
+                    interface: Some("tun0".to_owned()),
+                    role: SegmentRole::Tunnel,
+                    source: SegmentSource::KernelRoute,
+                    confidence: 85,
+                },
+                NetworkSegment {
+                    subnet: "::/1".parse().unwrap(),
+                    interface: Some("tun0".to_owned()),
+                    role: SegmentRole::Tunnel,
+                    source: SegmentSource::KernelRoute,
+                    confidence: 85,
+                },
+                NetworkSegment {
+                    subnet: "8000::/1".parse().unwrap(),
+                    interface: Some("tun0".to_owned()),
+                    role: SegmentRole::Tunnel,
+                    source: SegmentSource::KernelRoute,
+                    confidence: 85,
+                },
+            ],
+            ..TopologySnapshot::default()
+        };
+        let report = super::inspect_snapshot(&config, &snapshot);
+        assert!(!report.supported);
+        assert!(report.internal_networks.is_empty());
     }
 }

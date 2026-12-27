@@ -1217,6 +1217,12 @@ static __always_inline int finish_ingress(struct __sk_buff *skb, int action)
     return action;
 }
 
+static __always_inline int is_observed_bridge_master(__u32 ifindex)
+{
+    __u8 *kind = bpf_map_lookup_elem(&observed_ifindexes, &ifindex);
+    return kind && *kind == 2;
+}
+
 SEC("tc")
 int netqmon_ingress(struct __sk_buff *skb)
 {
@@ -1224,19 +1230,33 @@ int netqmon_ingress(struct __sk_buff *skb)
 #ifdef NETQMON_QOS_PATH_PROBE
     qos_path_observe(skb, NETQMON_HOOK_INGRESS);
 #endif
+    int policy_only = is_observed_bridge_master(skb->ifindex);
+    if (policy_only && !flow_policy_state.enabled) {
+#ifdef NETQMON_BPF_NO_SUBPROGRAMS
+        return tail_call_or_drop(skb, TC_ACT_OK, STAGE_FINISH_INGRESS);
+#else
+        return finish_ingress(skb, TC_ACT_OK);
+#endif
+    }
     void *data = (void *)(long)skb->data;
     void *data_end = (void *)(long)skb->data_end;
 
 #ifdef NETQMON_BPF_NO_SUBPROGRAMS
+    __u32 zero = 0;
+    struct packet_stage_context *ctx = bpf_map_lookup_elem(&packet_context, &zero);
+    if (!ctx)
+        return TC_ACT_SHOT;
+    ctx->policy_only = policy_only;
     int action = parse_packet(skb, data, data_end, skb->ifindex, skb->len,
                               NETQMON_HOOK_INGRESS, NETQMON_PARSE_POLICY);
-    if (action == TC_ACT_OK)
+    if (action == TC_ACT_OK && !ctx->policy_only)
         bpf_tail_call(skb, &packet_stages, STAGE_OBSERVE_INGRESS);
     return tail_call_or_drop(skb, action, STAGE_FINISH_INGRESS);
 #else
     int action = parse_packet(skb, data, data_end, skb->ifindex, skb->len,
-                              NETQMON_HOOK_INGRESS, 0);
-    quality_dispatch(skb, action, STAGE_QUALITY_INGRESS);
+                              NETQMON_HOOK_INGRESS, policy_only);
+    if (!policy_only)
+        quality_dispatch(skb, action, STAGE_QUALITY_INGRESS);
     return finish_ingress(skb, action);
 #endif
 }
@@ -1268,7 +1288,7 @@ int netqmon_egress(struct __sk_buff *skb)
      * ifindex and possibly NAT, so a second entry would not carry the
      * accounted direction's lifecycle evidence and would double count. */
     quality_reset();
-    int policy_only = !should_account_egress(skb);
+    int policy_only = !should_account_egress(skb) || is_observed_bridge_master(skb->ifindex);
     if (policy_only) {
         if (!flow_policy_state.enabled)
             return TC_ACT_OK;

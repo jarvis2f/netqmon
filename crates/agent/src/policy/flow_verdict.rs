@@ -1,5 +1,6 @@
 use crate::flow::{FLOW_KEY_SIZE, FlowKey};
 use libbpf_rs::{MapCore, MapFlags, MapHandle};
+use portable_atomic::{AtomicU64, Ordering};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -9,6 +10,7 @@ use super::endpoint_block;
 const VERDICT_VALUE_SIZE: usize = 64;
 const POLICY_STATE_VALUE_SIZE: usize = 16;
 const MAX_VERDICT_ENTRIES: usize = 16_384;
+const VERDICT_GC_MAX_ENTRIES: usize = 2_048;
 const MAX_POLICY_DROP_ENTRIES: usize = 4096;
 const VERDICT_BLOCK: u8 = 1;
 const VERDICT_SHAPE: u8 = 2;
@@ -124,6 +126,8 @@ pub(crate) struct FlowVerdictWriter {
     policy_drop_map: Option<MapHandle>,
     policy_drop_map_ready: bool,
     ready: bool,
+    current_generation: AtomicU64,
+    gc_cursor: Mutex<Option<Vec<u8>>>,
     block_claims: Mutex<BlockClaims>,
 }
 
@@ -157,6 +161,8 @@ impl FlowVerdictWriter {
             policy_drop_map,
             policy_drop_map_ready,
             ready,
+            current_generation: AtomicU64::new(0),
+            gc_cursor: Mutex::new(None),
             block_claims: Mutex::new(BlockClaims::default()),
         }
     }
@@ -169,6 +175,8 @@ impl FlowVerdictWriter {
             policy_drop_map: None,
             policy_drop_map_ready: false,
             ready: false,
+            current_generation: AtomicU64::new(0),
+            gc_cursor: Mutex::new(None),
             block_claims: Mutex::new(BlockClaims::default()),
         }
     }
@@ -203,6 +211,9 @@ impl FlowVerdictWriter {
         claims.aliases.clear();
         claims.count = 0;
         claims.next_expired_sweep_ns = 0;
+        if let Ok(mut cursor) = self.gc_cursor.lock() {
+            *cursor = None;
+        }
         if let Some(map) = &self.endpoint_map {
             for key in map.keys().collect::<Vec<_>>() {
                 if let Err(error) = map.delete(&key) {
@@ -345,7 +356,13 @@ impl FlowVerdictWriter {
             .iter()
             .map(|(_, key, previous, _, next)| (*key, previous.clone(), Some(next.to_vec())))
             .collect::<Vec<_>>();
-        apply_verdict_updates(map, &updates)?;
+        if let Err(error) = apply_verdict_updates(map, &updates) {
+            if self.gc_verdict_map_entries(now, MAX_VERDICT_ENTRIES) > 0 {
+                apply_verdict_updates(map, &updates)?;
+            } else {
+                return Err(error);
+            }
+        }
         for (alias, _, _, claims, _) in staged {
             registry.aliases.insert(alias, claims);
         }
@@ -430,6 +447,143 @@ impl FlowVerdictWriter {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn forget_endpoint_blocks_for_revoke(
+        &self,
+        aliases: &[FlowKey],
+        client_mac: &str,
+        expected_flow_id: &str,
+    ) -> Result<(), String> {
+        if !self.ready || aliases.is_empty() {
+            return Ok(());
+        }
+        let map = self
+            .endpoint_map
+            .as_ref()
+            .ok_or_else(|| "BPF endpoint block map is unavailable".to_owned())?;
+        let client_mac = client_mac_identity(client_mac)?;
+        let expected_hash = flow_identity_hash(expected_flow_id)?;
+        let now = crate::linux::monotonic_ns();
+        let active_generation = self.current_generation.load(Ordering::Acquire);
+        let registry = self
+            .block_claims
+            .lock()
+            .map_err(|_| "block ownership lock poisoned".to_owned())?;
+        for alias in aliases {
+            let has_surviving_owner = registry.aliases.get(alias).is_some_and(|claims| {
+                claims.iter().any(|claim| {
+                    claim.expires_monotonic_ns > now && claim.identity.flow_hash != expected_hash
+                })
+            });
+            if has_surviving_owner {
+                continue;
+            }
+            let key = endpoint_block::key(alias, client_mac);
+            let Some(value) = map
+                .lookup(&key, MapFlags::ANY)
+                .map_err(|error| format!("read BPF endpoint block: {error}"))?
+            else {
+                continue;
+            };
+            let matches_expected = value.get(16..32) == Some(expected_hash.as_slice());
+            let owner_alive_elsewhere = value.get(16..32).is_some_and(|owner_hash| {
+                registry.aliases.values().flatten().any(|claim| {
+                    claim.expires_monotonic_ns > now
+                        && claim.identity.client_mac == client_mac
+                        && claim.identity.flow_hash.as_slice() == owner_hash
+                })
+            });
+            if matches_expected
+                || is_verdict_expired(&value, now, active_generation)
+                || !owner_alive_elsewhere
+            {
+                map.delete(&key)
+                    .map_err(|error| format!("delete BPF endpoint block: {error}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn gc_expired(&self, now_monotonic_ns: u64) -> usize {
+        let removed = self.gc_verdict_map_entries(now_monotonic_ns, VERDICT_GC_MAX_ENTRIES);
+        let active_generation = self.current_generation.load(Ordering::Acquire);
+        if let Ok(mut registry) = self.block_claims.lock() {
+            for claims in registry.aliases.values_mut() {
+                claims.retain(|claim| {
+                    claim.expires_monotonic_ns > now_monotonic_ns
+                        && (active_generation == 0 || claim.generation == active_generation)
+                });
+            }
+            registry.aliases.retain(|_, claims| !claims.is_empty());
+            registry.count = registry.aliases.values().map(Vec::len).sum();
+        }
+        removed
+    }
+
+    /// Scans up to `max_scan` entries in `flow_verdict_map` and removes expired
+    /// or stale-generation entries without locking `block_claims`.
+    fn gc_verdict_map_entries(&self, now_monotonic_ns: u64, max_scan: usize) -> usize {
+        if !self.ready || max_scan == 0 {
+            return 0;
+        }
+        let Some(verdict_map) = self.verdict_map.as_ref() else {
+            return 0;
+        };
+        let active_generation = self.current_generation.load(Ordering::Acquire);
+        let Ok(mut cursor_guard) = self.gc_cursor.lock() else {
+            return 0;
+        };
+        let mut value_buf = [0_u8; VERDICT_VALUE_SIZE];
+        if let Some(cursor) = cursor_guard.as_deref()
+            && !verdict_map
+                .lookup_into(cursor, &mut value_buf, MapFlags::ANY)
+                .unwrap_or(false)
+        {
+            *cursor_guard = None;
+        }
+        let mut current =
+            match crate::linux::next_map_key(verdict_map, cursor_guard.as_deref(), FLOW_KEY_SIZE) {
+                Ok(Some(key)) => key,
+                Ok(None) => {
+                    *cursor_guard = None;
+                    return 0;
+                }
+                Err(_) => return 0,
+            };
+        let mut scanned = 0_usize;
+        let mut removed = 0_usize;
+        let mut last_live = cursor_guard.clone();
+        loop {
+            let successor = crate::linux::next_map_key(verdict_map, Some(&current), FLOW_KEY_SIZE);
+            let found = verdict_map
+                .lookup_into(&current, &mut value_buf, MapFlags::ANY)
+                .unwrap_or(false);
+            if found && is_verdict_expired(&value_buf, now_monotonic_ns, active_generation) {
+                if verdict_map.delete(&current).is_ok() {
+                    removed = removed.saturating_add(1);
+                }
+            } else if found {
+                last_live = Some(current.clone());
+            }
+            scanned += 1;
+            match successor {
+                Ok(Some(next)) if scanned < max_scan => current = next,
+                Ok(Some(_)) => {
+                    *cursor_guard = last_live;
+                    break;
+                }
+                Ok(None) => {
+                    *cursor_guard = None;
+                    break;
+                }
+                Err(_) => {
+                    *cursor_guard = last_live;
+                    break;
+                }
+            }
+        }
+        removed
     }
 
     pub(crate) fn install_shape(
@@ -546,35 +700,45 @@ impl FlowVerdictWriter {
                 }
             };
             if let Err(error) = verdict_map.update(&key, &value, MapFlags::ANY) {
-                let mut rollback_errors = Vec::new();
-                for (rollback_key, previous_value) in previous_values.into_iter().rev() {
-                    let rollback = match previous_value {
-                        Some(previous_value) => {
-                            verdict_map.update(&rollback_key, &previous_value, MapFlags::ANY)
-                        }
-                        None => verdict_map.delete(&rollback_key),
-                    };
-                    if let Err(rollback_error) = rollback {
-                        rollback_errors.push(rollback_error.to_string());
-                    }
-                }
-                let rollback_detail = if rollback_errors.is_empty() {
-                    String::new()
+                let retried = if self
+                    .gc_verdict_map_entries(crate::linux::monotonic_ns(), MAX_VERDICT_ENTRIES)
+                    > 0
+                {
+                    verdict_map.update(&key, &value, MapFlags::ANY)
                 } else {
-                    format!("; rollback failed: {}", rollback_errors.join("; "))
+                    Err(error)
                 };
-                tracing::warn!(
-                    target: "netqmon_agent::policy::flow_trace",
-                    command_id,
-                    policy_flow_id,
-                    revision = generation,
-                    hook = alias.hook,
-                    ifindex = alias.ifindex,
-                    error = %error,
-                    rollback_failed = !rollback_errors.is_empty(),
-                    "BPF verdict map update failed"
-                );
-                return Err(format!("write BPF flow verdict: {error}{rollback_detail}"));
+                if let Err(error) = retried {
+                    let mut rollback_errors = Vec::new();
+                    for (rollback_key, previous_value) in previous_values.into_iter().rev() {
+                        let rollback = match previous_value {
+                            Some(previous_value) => {
+                                verdict_map.update(&rollback_key, &previous_value, MapFlags::ANY)
+                            }
+                            None => verdict_map.delete(&rollback_key),
+                        };
+                        if let Err(rollback_error) = rollback {
+                            rollback_errors.push(rollback_error.to_string());
+                        }
+                    }
+                    let rollback_detail = if rollback_errors.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; rollback failed: {}", rollback_errors.join("; "))
+                    };
+                    tracing::warn!(
+                        target: "netqmon_agent::policy::flow_trace",
+                        command_id,
+                        policy_flow_id,
+                        revision = generation,
+                        hook = alias.hook,
+                        ifindex = alias.ifindex,
+                        error = %error,
+                        rollback_failed = !rollback_errors.is_empty(),
+                        "BPF verdict map update failed"
+                    );
+                    return Err(format!("write BPF flow verdict: {error}{rollback_detail}"));
+                }
             }
             previous_values.push((key, previous));
         }
@@ -728,8 +892,20 @@ impl FlowVerdictWriter {
             .as_ref()
             .ok_or_else(|| "BPF policy state map is unavailable".to_owned())?
             .update(&key, &value, MapFlags::ANY)
-            .map_err(|error| format!("update BPF policy state: {error}"))
+            .map_err(|error| format!("update BPF policy state: {error}"))?;
+        self.current_generation.store(generation, Ordering::Release);
+        Ok(())
     }
+}
+
+fn is_verdict_expired(value: &[u8], now_monotonic_ns: u64, active_generation: u64) -> bool {
+    if value.len() != VERDICT_VALUE_SIZE {
+        return false;
+    }
+    let expires_monotonic_ns = u64::from_ne_bytes(value[0..8].try_into().expect("checked slice"));
+    let policy_generation = u64::from_ne_bytes(value[8..16].try_into().expect("checked slice"));
+    expires_monotonic_ns <= now_monotonic_ns
+        || (active_generation != 0 && policy_generation != active_generation)
 }
 
 fn policy_drop_map_abi_matches(key_size: usize, value_size: usize, max_entries: usize) -> bool {
@@ -1569,5 +1745,20 @@ mod tests {
             16,
             MAX_POLICY_DROP_ENTRIES + 1
         ));
+    }
+
+    #[test]
+    fn verdict_expiry_checks_deadline_and_generation() {
+        let identity = VerdictIdentity {
+            flow_hash: [1; 16],
+            policy_hash: [2; 16],
+            client_mac: [0xaa; 6],
+        };
+        let value = encode_verdict(1_000, 7, identity, 0, VERDICT_BLOCK);
+        assert!(!is_verdict_expired(&value, 999, 7));
+        assert!(is_verdict_expired(&value, 1_000, 7));
+        assert!(is_verdict_expired(&value, 1_001, 7));
+        assert!(is_verdict_expired(&value, 500, 8));
+        assert!(!is_verdict_expired(&value, 500, 0));
     }
 }

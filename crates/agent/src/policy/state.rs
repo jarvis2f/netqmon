@@ -12,6 +12,7 @@ use super::shaper::ShapingState;
 
 const MAX_POLICY_STATE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_BLOCKED_ADDRESSES_PER_FAMILY: usize = 16_384;
+pub(crate) const MAX_SHAPING_MARKS: usize = 4_096;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,13 +25,31 @@ pub(crate) struct PolicyState {
     pub checksum: String,
     #[serde(default)]
     pub topology_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
     pub snapshot: PolicyWireFrame,
     pub blocked_clients_v4: Vec<IpAddr>,
     pub blocked_clients_v6: Vec<IpAddr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_client_bindings: Vec<(String, IpAddr)>,
     #[serde(default)]
     pub shaping_state: Option<ShapingState>,
     #[serde(default)]
     pub shaping_marks: Vec<MarkRule>,
+}
+
+pub(crate) fn current_boot_id() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 impl PolicyState {
@@ -56,12 +75,32 @@ impl PolicyState {
             bundle_generation,
             checksum: checksum.to_owned(),
             topology_fingerprint,
+            boot_id: current_boot_id(),
             snapshot,
             blocked_clients_v4,
             blocked_clients_v6,
+            blocked_client_bindings: Vec::new(),
             shaping_state,
             shaping_marks,
         })
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn with_blocked_client_bindings(mut self, bindings: Vec<(String, IpAddr)>) -> Self {
+        self.blocked_client_bindings = bindings;
+        self
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn is_from_previous_boot(&self) -> bool {
+        self.is_from_previous_boot_against(current_boot_id().as_deref())
+    }
+
+    pub(crate) fn is_from_previous_boot_against(&self, current: Option<&str>) -> bool {
+        matches!(
+            (self.boot_id.as_deref(), current),
+            (Some(saved), Some(active)) if saved != active
+        )
     }
 
     pub(crate) fn validate(&self, expected_gateway: &str) -> Result<(), String> {
@@ -110,10 +149,23 @@ impl PolicyState {
         {
             return Err("local policy state exceeds the blocked-address limit".to_owned());
         }
+        if self.boot_id.as_deref().is_some_and(|boot_id| {
+            boot_id.is_empty() || boot_id.len() > 128 || boot_id.chars().any(char::is_control)
+        }) {
+            return Err("local policy state has an invalid boot_id".to_owned());
+        }
+        if self.blocked_client_bindings.len() > MAX_BLOCKED_ADDRESSES_PER_FAMILY * 2
+            || self
+                .blocked_client_bindings
+                .iter()
+                .any(|(mac, _)| mac.len() != 17 || mac.chars().any(char::is_control))
+        {
+            return Err("local policy state contains invalid blocked client bindings".to_owned());
+        }
         if let Some(shaping) = &self.shaping_state {
             shaping.validate()?;
         }
-        if self.shaping_marks.len() > 512 {
+        if self.shaping_marks.len() > MAX_SHAPING_MARKS {
             return Err("local policy state has too many traffic-shaping marks".to_owned());
         }
         Ok(())
@@ -305,5 +357,63 @@ mod tests {
         assert!(marker_path.exists());
         remove_disabled_marker(&marker_path).unwrap();
         assert!(!marker_path.exists());
+    }
+
+    #[test]
+    fn legacy_state_without_boot_id_deserializes_and_boot_change_is_detected() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("policy-state.json");
+        let mut state = PolicyState::from_snapshot(
+            snapshot(),
+            String::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        state.boot_id = None;
+        let json = serde_json::to_value(&state).unwrap();
+        assert!(json.get("boot_id").is_none());
+        assert!(json.get("blocked_client_bindings").is_none());
+        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        let loaded = load(&path, "gw-state").unwrap().unwrap();
+        assert_eq!(loaded.boot_id, None);
+        assert!(!loaded.is_from_previous_boot_against(Some("boot-new")));
+
+        let mut booted = loaded;
+        booted.boot_id = Some("boot-old".to_owned());
+        assert!(booted.is_from_previous_boot_against(Some("boot-new")));
+        assert!(!booted.is_from_previous_boot_against(Some("boot-old")));
+        assert!(!booted.is_from_previous_boot_against(None));
+    }
+
+    #[test]
+    fn shaping_mark_limit_supports_dual_stack_addresses_and_rejects_overflow() {
+        let make_rule = |index: usize| MarkRule {
+            interface_in: "br-lan".to_owned(),
+            interface_out: "eth0".to_owned(),
+            address: IpAddr::V4(Ipv4Addr::new(
+                10,
+                0,
+                u8::try_from((index >> 8) & 0xff).unwrap(),
+                u8::try_from(index & 0xff).unwrap(),
+            )),
+            direction: super::super::shaper::Direction::Upload,
+            tag: 1,
+        };
+        let mut state = PolicyState::from_snapshot(
+            snapshot(),
+            String::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            (0..600).map(make_rule).collect(),
+        )
+        .unwrap();
+        assert!(state.validate("gw-state").is_ok());
+
+        state.shaping_marks = (0..=MAX_SHAPING_MARKS).map(make_rule).collect();
+        assert!(state.validate("gw-state").is_err());
     }
 }

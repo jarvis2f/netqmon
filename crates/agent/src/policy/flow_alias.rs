@@ -44,6 +44,7 @@ struct AliasEntry {
     client_mac: Option<String>,
     client_ip: Option<std::net::IpAddr>,
     default_client_ifindex: Option<u32>,
+    default_upload_ifindex: Option<u32>,
     client_identity_conflict: bool,
     last_seen: Instant,
     ended: bool,
@@ -169,6 +170,7 @@ impl PolicyFlowAliasCache {
                 client_mac,
                 client_ip: None,
                 default_client_ifindex: None,
+                default_upload_ifindex: None,
                 client_identity_conflict: false,
                 last_seen: now,
                 ended: false,
@@ -255,12 +257,12 @@ impl PolicyFlowAliasCache {
         &mut self,
         id: &str,
         key: &FlowKey,
-        direction: crate::normalization::Direction,
+        raw_direction: crate::normalization::Direction,
         client_ip: Option<std::net::IpAddr>,
         egress_ifindexes: Option<(u32, u32)>,
         tracked: Option<crate::conntrack::ConntrackEntry>,
     ) {
-        let direction = match direction {
+        let direction = match raw_direction {
             crate::normalization::Direction::Upload => AliasDirection::Upload,
             crate::normalization::Direction::Download => AliasDirection::Download,
             crate::normalization::Direction::Internal
@@ -286,28 +288,26 @@ impl PolicyFlowAliasCache {
             entry.client_ip = Some(ip);
         }
         entry.unresolved.retain(|pending| pending != key);
-        let Some((_, client_ifindex)) = egress_ifindexes else {
+        let Some((upload_ifindex, client_ifindex)) = egress_ifindexes else {
             return;
         };
         entry.default_client_ifindex = Some(client_ifindex);
+        entry.default_upload_ifindex = Some(upload_ifindex);
         let client_hook = match direction {
             AliasDirection::Upload => 1,
             AliasDirection::Download => 2,
             AliasDirection::Unshaped => return,
         };
+        let inbound_dnat = tracked.as_ref().is_some_and(|entry_ct| {
+            is_inbound_dnat(entry_ct, entry.client_ip, Some(key), Some(raw_direction))
+        });
         let observed_client_side = key.hook == client_hook && key.ifindex == client_ifindex;
         let client_tuple = if observed_client_side {
             key_tuple(key)
         } else if let Some(tracked) = tracked.as_ref() {
-            Some(client_side_tuple(
-                tracked,
-                match direction {
-                    AliasDirection::Upload => crate::normalization::Direction::Upload,
-                    _ => crate::normalization::Direction::Download,
-                },
-            ))
+            Some(client_side_tuple_for(tracked, raw_direction, inbound_dnat))
         } else {
-            direct_client_tuple(key, direction, client_ip)
+            direct_client_tuple(key, direction, entry.client_ip)
         };
         let Some(client_tuple) = client_tuple else {
             record_unresolved(entry, key.clone());
@@ -322,12 +322,13 @@ impl PolicyFlowAliasCache {
             AliasDirection::Unshaped => return,
         };
         if let Some(tracked) = tracked {
-            let opposite_tuple = client_side_tuple(
+            let opposite_tuple = client_side_tuple_for(
                 &tracked,
                 match opposite {
                     AliasDirection::Upload => crate::normalization::Direction::Upload,
                     _ => crate::normalization::Direction::Download,
                 },
+                inbound_dnat,
             );
             let opposite_hook = if opposite == AliasDirection::Upload {
                 1
@@ -337,6 +338,17 @@ impl PolicyFlowAliasCache {
             let opposite_alias =
                 key_with_tuple(key, opposite_hook, client_ifindex, &opposite_tuple);
             insert_alias(entry, opposite_alias, opposite);
+
+            // On a standard 2-port router (e.g. lan0/br-lan + wan0), BPF
+            // suppresses WAN egress insertion into flow_map to avoid double
+            // accounting (NQM-001). Synthesize the verified (hook=2, wan)
+            // upload egress alias from conntrack so Legacy application upload
+            // shaping marks packets before the WAN HTB qdisc.
+            if upload_ifindex != client_ifindex {
+                let wan_tuple = wan_upload_tuple(&tracked, inbound_dnat);
+                let wan_alias = key_with_tuple(key, 2, upload_ifindex, &wan_tuple);
+                insert_alias(entry, wan_alias, AliasDirection::Upload);
+            }
         } else {
             let mut pending = key.clone();
             pending.hook = if opposite == AliasDirection::Upload {
@@ -360,12 +372,13 @@ impl PolicyFlowAliasCache {
         client_ifindex: Option<u32>,
         conntrack: &ConntrackContext,
     ) {
-        let Some((observations, client_ip, resolved_ifindex)) =
+        let Some((observations, client_ip, upload_ifindex, resolved_ifindex)) =
             self.entries.get_mut(id).and_then(|entry| {
                 if entry.ended {
                     return None;
                 }
                 let ifindex = client_ifindex.or(entry.default_client_ifindex)?;
+                let upload_ifindex = entry.default_upload_ifindex.unwrap_or(ifindex);
                 let has_client_side_upload = entry
                     .keys
                     .iter()
@@ -374,7 +387,15 @@ impl PolicyFlowAliasCache {
                     .keys
                     .iter()
                     .any(|key| key.hook == 2 && key.ifindex == ifindex);
-                if entry.unresolved.is_empty() && has_client_side_upload && has_client_side_download
+                let has_wan_upload = upload_ifindex == ifindex
+                    || entry
+                        .keys
+                        .iter()
+                        .any(|key| key.hook == 2 && key.ifindex == upload_ifindex);
+                if entry.unresolved.is_empty()
+                    && has_client_side_upload
+                    && has_client_side_download
+                    && has_wan_upload
                 {
                     return None;
                 }
@@ -395,7 +416,7 @@ impl PolicyFlowAliasCache {
                     return None;
                 }
                 entry.unresolved.clear();
-                Some((observations, entry.client_ip, ifindex))
+                Some((observations, entry.client_ip, upload_ifindex, ifindex))
             })
         else {
             return;
@@ -407,7 +428,7 @@ impl PolicyFlowAliasCache {
                 &key,
                 direction,
                 client_ip,
-                Some((resolved_ifindex, resolved_ifindex)),
+                Some((upload_ifindex, resolved_ifindex)),
                 tracked,
             );
         }
@@ -717,20 +738,80 @@ fn tuple_endpoints(key: &FlowKey) -> Option<(std::net::IpAddr, u16, std::net::Ip
     Some((source, key.source_port, destination, key.destination_port))
 }
 
+fn is_inbound_dnat(
+    tracked: &crate::conntrack::ConntrackEntry,
+    client_ip: Option<std::net::IpAddr>,
+    observed_key: Option<&FlowKey>,
+    observed_direction: Option<crate::normalization::Direction>,
+) -> bool {
+    if !tracked.destination_nat {
+        return false;
+    }
+    if let Some(client) = client_ip {
+        if tracked.reply.source == client && tracked.original.source != client {
+            return true;
+        }
+        if tracked.original.source == client {
+            return false;
+        }
+    }
+    if let (Some(tuple), Some(direction)) = (observed_key.and_then(key_tuple), observed_direction) {
+        match direction {
+            crate::normalization::Direction::Upload => {
+                if tuple == tracked.reply
+                    || tuple == crate::normalization::reverse_tuple(&tracked.original)
+                {
+                    return true;
+                }
+            }
+            crate::normalization::Direction::Download => {
+                if tuple == tracked.original
+                    || tuple == crate::normalization::reverse_tuple(&tracked.reply)
+                {
+                    return true;
+                }
+            }
+            crate::normalization::Direction::Internal
+            | crate::normalization::Direction::Unknown => {}
+        }
+    }
+    false
+}
+
+fn client_side_tuple_for(
+    tracked: &crate::conntrack::ConntrackEntry,
+    direction: crate::normalization::Direction,
+    inbound_dnat: bool,
+) -> crate::conntrack::FlowTuple {
+    if inbound_dnat {
+        match direction {
+            crate::normalization::Direction::Upload => tracked.reply,
+            _ => crate::normalization::reverse_tuple(&tracked.reply),
+        }
+    } else {
+        match direction {
+            crate::normalization::Direction::Upload => tracked.original,
+            _ => crate::normalization::reverse_tuple(&tracked.original),
+        }
+    }
+}
+
+fn wan_upload_tuple(
+    tracked: &crate::conntrack::ConntrackEntry,
+    inbound_dnat: bool,
+) -> crate::conntrack::FlowTuple {
+    if inbound_dnat {
+        crate::normalization::reverse_tuple(&tracked.original)
+    } else {
+        crate::normalization::reverse_tuple(&tracked.reply)
+    }
+}
+
 pub(crate) fn client_side_tuple(
     tracked: &crate::conntrack::ConntrackEntry,
     direction: crate::normalization::Direction,
 ) -> crate::conntrack::FlowTuple {
-    match direction {
-        crate::normalization::Direction::Upload => tracked.original,
-        _ => {
-            if tracked.destination_nat {
-                tracked.reply
-            } else {
-                crate::normalization::reverse_tuple(&tracked.original)
-            }
-        }
-    }
+    client_side_tuple_for(tracked, direction, false)
 }
 
 fn direct_client_tuple(
@@ -1260,7 +1341,11 @@ mod tests {
         let delivery = &aliases[1];
         assert_eq!(
             delivery.addresses(),
-            Some((reply.source, reply.destination))
+            Some((original.destination, original.source))
+        );
+        assert_eq!(
+            (delivery.source_port, delivery.destination_port),
+            (original.destination_port, original.source_port)
         );
         assert_eq!(
             cache.shape_direction("redirect", delivery),
@@ -1758,8 +1843,16 @@ mod tests {
                 destination_nat: true,
             };
             for (tuple, expected, direction) in [
-                (original, reply, crate::normalization::Direction::Upload),
-                (reply, original, crate::normalization::Direction::Download),
+                (
+                    original,
+                    crate::normalization::reverse_tuple(&original),
+                    crate::normalization::Direction::Upload,
+                ),
+                (
+                    crate::normalization::reverse_tuple(&original),
+                    original,
+                    crate::normalization::Direction::Download,
+                ),
             ] {
                 let mut observed = key(1, 2);
                 observed.ip_version = version;
@@ -1957,6 +2050,150 @@ mod tests {
             aliases
                 .iter()
                 .any(|alias| alias.hook == 2 && alias.ifindex == 2)
+        );
+    }
+
+    #[test]
+    fn two_port_router_synthesizes_wan_upload_egress_alias_for_snat() {
+        let mut cache = PolicyFlowAliasCache::default();
+        let observed = key(1, 2);
+        let tracked = crate::conntrack::ConntrackEntry {
+            original: crate::conntrack::FlowTuple {
+                protocol: 6,
+                source: "192.0.2.1".parse().unwrap(),
+                source_port: 50_000,
+                destination: "198.51.100.1".parse().unwrap(),
+                destination_port: 443,
+            },
+            reply: crate::conntrack::FlowTuple {
+                protocol: 6,
+                source: "198.51.100.1".parse().unwrap(),
+                source_port: 443,
+                destination: "203.0.113.5".parse().unwrap(),
+                destination_port: 60_000,
+            },
+            source_nat: true,
+            destination_nat: false,
+        };
+        cache
+            .observe_with_client(
+                "two-port",
+                observed.clone(),
+                Some("aa:bb:cc:dd:ee:ff"),
+                Instant::now(),
+            )
+            .unwrap();
+        cache.observe_direction(
+            "two-port",
+            &observed,
+            crate::normalization::Direction::Upload,
+            Some("192.0.2.1".parse().unwrap()),
+            Some((3, 2)),
+            Some(tracked),
+        );
+        let aliases = cache.aliases("two-port").unwrap();
+        let wan_upload = aliases
+            .iter()
+            .find(|alias| alias.hook == 2 && alias.ifindex == 3)
+            .expect("must synthesize (hook=2, wan) upload alias for 2-port router");
+        assert_eq!(
+            wan_upload.addresses(),
+            Some((
+                "203.0.113.5".parse().unwrap(),
+                "198.51.100.1".parse().unwrap()
+            ))
+        );
+        assert_eq!(
+            (wan_upload.source_port, wan_upload.destination_port),
+            (60_000, 443)
+        );
+        assert_eq!(
+            cache.direction("two-port", wan_upload),
+            Some(super::super::shaper::Direction::Upload)
+        );
+    }
+
+    #[test]
+    fn inbound_dnat_uses_reply_for_client_upload_and_reverse_reply_for_client_download() {
+        let client: std::net::IpAddr = "192.168.1.10".parse().unwrap();
+        let remote: std::net::IpAddr = "198.51.100.8".parse().unwrap();
+        let wan: std::net::IpAddr = "203.0.113.5".parse().unwrap();
+        let tracked = crate::conntrack::ConntrackEntry {
+            original: crate::conntrack::FlowTuple {
+                protocol: 6,
+                source: remote,
+                source_port: 54_321,
+                destination: wan,
+                destination_port: 443,
+            },
+            reply: crate::conntrack::FlowTuple {
+                protocol: 6,
+                source: client,
+                source_port: 443,
+                destination: remote,
+                destination_port: 54_321,
+            },
+            source_nat: false,
+            destination_nat: true,
+        };
+        let mut wan_ingress = key(1, 3);
+        wan_ingress.source_address = ip_bytes(remote);
+        wan_ingress.destination_address = ip_bytes(wan);
+        wan_ingress.source_port = 54_321;
+        wan_ingress.destination_port = 443;
+
+        let mut cache = PolicyFlowAliasCache::default();
+        cache
+            .observe_with_client(
+                "inbound-dnat",
+                wan_ingress.clone(),
+                Some("aa:bb:cc:dd:ee:ff"),
+                Instant::now(),
+            )
+            .unwrap();
+        cache.observe_direction(
+            "inbound-dnat",
+            &wan_ingress,
+            crate::normalization::Direction::Download,
+            Some(client),
+            Some((3, 2)),
+            Some(tracked),
+        );
+        let aliases = cache.aliases("inbound-dnat").unwrap();
+        let lan_download = aliases
+            .iter()
+            .find(|alias| alias.hook == 2 && alias.ifindex == 2)
+            .expect("client-side download alias");
+        assert_eq!(lan_download.addresses(), Some((remote, client)));
+        assert_eq!(
+            (lan_download.source_port, lan_download.destination_port),
+            (54_321, 443)
+        );
+        assert_eq!(
+            cache.shape_direction("inbound-dnat", lan_download),
+            Some(AliasDirection::Download)
+        );
+        let lan_upload = aliases
+            .iter()
+            .find(|alias| alias.hook == 1 && alias.ifindex == 2)
+            .expect("client-side upload alias");
+        assert_eq!(lan_upload.addresses(), Some((client, remote)));
+        assert_eq!(
+            (lan_upload.source_port, lan_upload.destination_port),
+            (443, 54_321)
+        );
+        assert_eq!(
+            cache.shape_direction("inbound-dnat", lan_upload),
+            Some(AliasDirection::Upload)
+        );
+        let wan_upload = aliases
+            .iter()
+            .find(|alias| alias.hook == 2 && alias.ifindex == 3)
+            .expect("wan-side upload alias");
+        assert_eq!(wan_upload.addresses(), Some((wan, remote)));
+        assert_eq!(
+            (wan_upload.source_port, wan_upload.destination_port),
+            (443, 54_321)
         );
     }
 }
