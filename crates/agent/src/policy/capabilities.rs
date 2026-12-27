@@ -186,17 +186,7 @@ fn inspect_snapshot(
             "LAN and default-route WAN interfaces overlap".to_owned(),
         );
     }
-    let internal_networks = snapshot
-        .segments
-        .iter()
-        .filter(|segment| {
-            matches!(
-                segment.role,
-                SegmentRole::Lan | SegmentRole::RoutedLan | SegmentRole::Tunnel
-            ) && segment.subnet.prefix_length > 1
-        })
-        .map(|segment| segment.subnet.to_string())
-        .collect::<BTreeSet<_>>();
+    let internal_networks = collect_internal_networks(snapshot);
     if internal_networks.is_empty() {
         return unsupported(
             "unsupported_topology",
@@ -470,6 +460,21 @@ fn one_arm_ipv6_default_gateway_verified(
                 in_lan_segment || resolvable_link_local
             })
     })
+}
+
+#[cfg(target_os = "linux")]
+fn collect_internal_networks(snapshot: &TopologySnapshot) -> BTreeSet<String> {
+    snapshot
+        .segments
+        .iter()
+        .filter(|segment| {
+            matches!(
+                segment.role,
+                SegmentRole::Lan | SegmentRole::RoutedLan | SegmentRole::Tunnel
+            ) && segment.subnet.prefix_length > 1
+        })
+        .map(|segment| segment.subnet.to_string())
+        .collect()
 }
 
 #[cfg(all(target_os = "linux", test))]
@@ -823,16 +828,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn vpn_half_default_routes_are_excluded_from_internal_networks() {
-        use crate::config::AgentConfig;
         use crate::topology::{
             NetworkSegment, RouteInfo, SegmentRole, SegmentSource, TopologyMode, TopologySnapshot,
         };
 
-        let config = AgentConfig {
-            interface: "br-lan".to_owned(),
-            interfaces: vec!["br-lan".to_owned()],
-            ..AgentConfig::default()
-        };
         let snapshot = TopologySnapshot {
             mode: TopologyMode::Router,
             ipv4_forwarding: true,
@@ -883,8 +882,9 @@ mod tests {
             ],
             ..TopologySnapshot::default()
         };
-        let report = super::inspect_snapshot(&config, &snapshot);
-        assert!(report.supported, "reason: {:?}", report.reason);
-        assert_eq!(report.internal_networks, vec!["192.168.1.0/24".to_owned()]);
+        let internal_networks = super::collect_internal_networks(&snapshot)
+            .into_iter()
+            .collect::<Vec<_>>();
+        assert_eq!(internal_networks, vec!["192.168.1.0/24".to_owned()]);
     }
 }

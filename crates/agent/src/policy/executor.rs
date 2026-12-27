@@ -4525,13 +4525,14 @@ exec "$NETQMON_TC_REAL" "$@"
             .unwrap();
         saved.boot_id = Some("another-previous-boot-id".to_owned());
         state::persist(&config.policy_state_path, &saved).unwrap();
+        let now = now_ms().unwrap();
         let empty = PolicyWireFrame::snapshot(
             "gw-test".to_owned(),
             "00000000-0000-4000-8000-000000000001".to_owned(),
-            2,
+            13,
             1,
-            1_800_000_000_000,
-            1_802_592_000_000,
+            now,
+            now + 86_400_000,
             Vec::new(),
             Vec::new(),
         )
