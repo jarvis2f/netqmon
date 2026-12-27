@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 import { useTranslations } from "use-intl";
 import {
@@ -71,6 +71,7 @@ import {
   methods,
   QualityError,
   tabs,
+  type CachedGateway,
   type QualityData,
   type Scope,
   type Tab,
@@ -116,6 +117,8 @@ function qualityBadgeStatus(status: string): EntityStatus {
   }
 }
 
+const GATEWAY_CACHE_TTL_MS = 15_000;
+
 function useQuality(scope: Scope, defaultUser?: string) {
   const { demoEdition } = useRuntimeMode();
   const [attempt, retry] = useState(0);
@@ -126,6 +129,11 @@ function useQuality(scope: Scope, defaultUser?: string) {
     defaultUser,
     demoEdition,
   });
+  const gatewayCacheRef = useRef<{
+    edition: string;
+    attempt: number;
+    value: CachedGateway;
+  } | null>(null);
   const [result, setResult] = useState<{
     key: string;
     data?: QualityData;
@@ -134,23 +142,47 @@ function useQuality(scope: Scope, defaultUser?: string) {
   useEffect(() => {
     let timer: number | undefined;
     let active: AbortController | undefined;
-    async function refresh() {
+    async function refresh(allowGatewayCache: boolean) {
       window.clearTimeout(timer);
       active?.abort();
       if (document.hidden) return;
       const controller = new AbortController();
       active = controller;
       const { signal } = controller;
+      const cached =
+        allowGatewayCache &&
+        gatewayCacheRef.current &&
+        gatewayCacheRef.current.edition === demoEdition &&
+        gatewayCacheRef.current.attempt === attempt &&
+        Date.now() - gatewayCacheRef.current.value.fetchedAt <
+          GATEWAY_CACHE_TTL_MS
+          ? gatewayCacheRef.current.value
+          : undefined;
       try {
         const data = await loadQuality(
           JSON.parse(key).scope,
           signal,
           preferredSource,
           defaultUser,
+          cached,
         );
-        if (!signal.aborted) setResult({ key, data });
+        if (!signal.aborted) {
+          if (!cached) {
+            gatewayCacheRef.current = {
+              edition: demoEdition,
+              attempt,
+              value: {
+                status: data.status,
+                config: data.config,
+                fetchedAt: Date.now(),
+              },
+            };
+          }
+          setResult({ key, data });
+        }
       } catch (error) {
         if (!signal.aborted) {
+          gatewayCacheRef.current = null;
           const status = error instanceof QualityError ? error.status : 0;
           setResult((previous) => ({
             key,
@@ -169,17 +201,19 @@ function useQuality(scope: Scope, defaultUser?: string) {
           }));
         }
       } finally {
-        if (!signal.aborted) timer = window.setTimeout(refresh, 20000);
+        if (!signal.aborted)
+          timer = window.setTimeout(() => void refresh(false), 20000);
       }
     }
-    void refresh();
-    document.addEventListener("visibilitychange", refresh);
+    void refresh(true);
+    const onVisibility = () => void refresh(false);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       active?.abort();
       window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", refresh);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [key, attempt, preferredSource, defaultUser]);
+  }, [key, attempt, preferredSource, defaultUser, demoEdition]);
   return {
     ...(result?.key === key ? result : {}),
     // Gateway metadata is shared across tabs. Keep observations scoped to the current request.
@@ -188,7 +222,10 @@ function useQuality(scope: Scope, defaultUser?: string) {
       config: result.data.config,
     },
     chooseSource,
-    reload: () => retry((n) => n + 1),
+    reload: () => {
+      gatewayCacheRef.current = null;
+      retry((n) => n + 1);
+    },
   };
 }
 

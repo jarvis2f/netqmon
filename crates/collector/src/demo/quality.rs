@@ -388,7 +388,8 @@ fn build_batch_for_timestamp(
         ..Default::default()
     });
 
-    // 2. WAN & LAN Interface / Qdisc metrics
+    // 2. WAN & LAN Interface link + qdisc metrics.
+    // Link summary rows use empty kind + handle=0 + parent=0 (matching query.rs `--0-0` path aggregation).
     let rx_util =
         (0.14 + cong * 0.74 + smooth_noise(seed ^ 5, t_sec, 120.0) * 0.08).clamp(0.05, 0.96);
     let tx_util =
@@ -421,18 +422,34 @@ fn build_batch_for_timestamp(
             tx_bps: Some(wan_tx_bps),
             drops: Some(qdisc_drops),
             errors: Some(0),
+            kind: String::new(),
+            handle: 0,
+            parent: 0,
+            rx_bytes: Some(wan_rx_bps * 10 / 8),
+            tx_bytes: Some(wan_tx_bps * 10 / 8),
+            rx_packets: Some((wan_rx_bps / 9_000).max(10)),
+            tx_packets: Some((wan_tx_bps / 7_500).max(10)),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    observations.push(QualityObservation {
+        observed_at_ms: ts_ms,
+        path: "wan".to_owned(),
+        family: String::new(),
+        detail: Some(Detail::Interface(InterfaceWindow {
+            ifindex: 2,
+            generation: 1,
+            drops: Some(qdisc_drops),
             backlog_bytes: Some(backlog),
             qlen: Some(qlen),
             qdisc_drops: Some(qdisc_drops),
             kind: "fq_codel".to_owned(),
             handle: 0x0001_0000,
             parent: u32::MAX,
-            rx_bytes: Some(wan_rx_bps * 10 / 8),
-            tx_bytes: Some(wan_tx_bps * 10 / 8),
-            rx_packets: Some((wan_rx_bps / 9_000).max(10)),
-            tx_packets: Some((wan_tx_bps / 7_500).max(10)),
             requeues: Some(0),
             overlimits: Some(if cong > 0.65 { 3 } else { 0 }),
+            ..Default::default()
         })),
         ..Default::default()
     });
@@ -448,18 +465,34 @@ fn build_batch_for_timestamp(
             tx_bps: Some(wan_rx_bps + 12_000_000),
             drops: Some(0),
             errors: Some(0),
+            kind: String::new(),
+            handle: 0,
+            parent: 0,
+            rx_bytes: Some((wan_tx_bps + 8_500_000) * 10 / 8),
+            tx_bytes: Some((wan_rx_bps + 12_000_000) * 10 / 8),
+            rx_packets: Some(1_200),
+            tx_packets: Some(2_400),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    observations.push(QualityObservation {
+        observed_at_ms: ts_ms,
+        path: "lan".to_owned(),
+        family: String::new(),
+        detail: Some(Detail::Interface(InterfaceWindow {
+            ifindex: 3,
+            generation: 1,
+            drops: Some(0),
             backlog_bytes: Some(512),
             qlen: Some(0),
             qdisc_drops: Some(0),
             kind: "noqueue".to_owned(),
             handle: 0x0002_0000,
             parent: u32::MAX,
-            rx_bytes: Some((wan_tx_bps + 8_500_000) * 10 / 8),
-            tx_bytes: Some((wan_rx_bps + 12_000_000) * 10 / 8),
-            rx_packets: Some(1_200),
-            tx_packets: Some(2_400),
             requeues: Some(0),
             overlimits: Some(0),
+            ..Default::default()
         })),
         ..Default::default()
     });
@@ -569,7 +602,8 @@ fn build_batch_for_timestamp(
             });
         }
 
-        // Passive DNS for first 2 clients per tick
+        // Passive DNS for first 2 clients per tick (gateway & client level;
+        // keep application attribution on passive_tcp so per-app latency isn't mixed).
         if idx < 2 {
             let scope = if idx == 0 {
                 "forwarded_dns"
@@ -581,22 +615,11 @@ fn build_batch_for_timestamp(
             } else {
                 2_400 + (cong * 3_500.0) as u64
             };
-            let flow_id = if pro {
-                format!("demo-qdns-{sequence}-{idx}")
-            } else {
-                String::new()
-            };
             observations.push(QualityObservation {
                 observed_at_ms: ts_ms,
                 path: "wan".to_owned(),
                 family: "ipv4".to_owned(),
                 client_id: client_id.clone(),
-                quality_flow_id: flow_id.clone(),
-                grant_id: if pro {
-                    DEMO_PRO_GRANT_ID.to_owned()
-                } else {
-                    String::new()
-                },
                 metrics: Some(build_metrics(
                     8,
                     0,
@@ -609,10 +632,8 @@ fn build_batch_for_timestamp(
                     scope: scope.to_owned(),
                     rcode: 0,
                 })),
+                ..Default::default()
             });
-            if pro {
-                attributions.push((flow_id, client_id.clone(), app.id.to_owned()));
-            }
         }
     }
 
@@ -695,7 +716,7 @@ fn upsert_config_and_health(
 
 fn seed_congestion_events(conn: &rusqlite::Connection, now_ms: u64) -> Result<(), String> {
     let now_sec = (now_ms / 1000) as i64;
-    let mac = |idx: usize| DEMO_DEVICES[idx % DEMO_DEVICES.len()].mac;
+    let mac = |idx: usize| crate::realtime::format_mac(&DEMO_DEVICES[idx % DEMO_DEVICES.len()].mac);
 
     let events = [
         (
@@ -989,6 +1010,11 @@ pub(crate) fn spawn_demo_quality_task(
                             let _ = store
                                 .connection()
                                 .execute("DELETE FROM quality_attribution_pending", []);
+                            let now_sec = (now_ms / 1000) as i64;
+                            let _ = store.connection().execute(
+                                "UPDATE congestion_event SET updated = ?1, refreshed = ?1 WHERE gateway = ?2 AND id = 'demo-cong-1'",
+                                params![now_sec, DEMO_GATEWAY_ID],
+                            );
                         }
                         if run_maintain {
                             let _ = store.maintain(now_ms);
@@ -1115,12 +1141,36 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let apps_body = read_json(res).await;
+        let apps_items = apps_body["data"]["items"].as_array().expect("apps array");
         assert!(
-            !apps_body["data"]["items"]
-                .as_array()
-                .expect("apps array")
-                .is_empty(),
+            !apps_items.is_empty(),
             "Pro demo should expose attributed application quality rows"
+        );
+        assert!(
+            apps_items[0]["latency_ms"].as_f64().is_some(),
+            "Pro demo application rows should report passive TCP latency"
+        );
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/quality/interfaces?group_by=path")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let iface_body = read_json(res).await;
+        let wan = iface_body["data"]["items"]
+            .as_array()
+            .expect("interfaces array")
+            .iter()
+            .find(|row| row["path"] == "wan")
+            .expect("wan interface");
+        assert!(
+            wan["rx_bps"].as_f64().is_some() && wan["tx_bps"].as_f64().is_some(),
+            "WAN interface health should report rx_bps and tx_bps"
         );
 
         let res = app
@@ -1134,12 +1184,13 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let events_body = read_json(res).await;
-        assert_eq!(
-            events_body["data"]["items"]
-                .as_array()
-                .expect("events")
-                .len(),
-            4
+        let events = events_body["data"]["items"].as_array().expect("events");
+        assert_eq!(events.len(), 4);
+        assert!(
+            events[0]["contributors"]["clients"][0]["id"]
+                .as_str()
+                .is_some_and(|s| s.contains(':')),
+            "Congestion event client contributor IDs must be formatted MAC strings"
         );
 
         // 2. Community status succeeds with pro=false, while Pro-only endpoints return 403

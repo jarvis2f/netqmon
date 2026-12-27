@@ -207,12 +207,19 @@ export function readTargetPreference(key: string) {
   }
 }
 
+export interface CachedGateway {
+  status: Status;
+  config: Config;
+  fetchedAt: number;
+}
+
 const minutes = { "15m": 15, "1h": 60, "24h": 1440, "7d": 10080, "30d": 43200 };
 export async function loadQuality(
   scope: Scope,
   signal: AbortSignal,
   preferredSource = "",
   defaultUser?: string,
+  cachedGateway?: CachedGateway,
 ) {
   const { tab, range, from, to, measurements: requested, ...filters } = scope;
   let measurements = requested;
@@ -221,9 +228,27 @@ export async function loadQuality(
     range === "custom" ? Date.parse(from ?? "") : end - minutes[range] * 60000;
   if (!(end > start && end - start <= 90 * 86400000))
     throw new QualityError(422);
-  const status = await qualityRequest<Status>("status", new URLSearchParams(), {
-    signal,
-  });
+  let status: Status;
+  let config: Config;
+  if (cachedGateway) {
+    status = cachedGateway.status;
+    config = cachedGateway.config;
+  } else {
+    const empty = new URLSearchParams();
+    const [fetchedStatus, fetchedConfig] = await Promise.all([
+      qualityRequest<Status>("status", empty, { signal }),
+      qualityRequest<Config>("config", empty, { signal }).catch(() => null),
+    ]);
+    if (fetchedStatus.status === "unavailable") throw new QualityError(503);
+    status = fetchedStatus;
+    config =
+      fetchedConfig ??
+      (await qualityRequest<Config>(
+        "config",
+        new URLSearchParams({ gateway_id: status.gateway_id }),
+        { signal },
+      ));
+  }
   if (status.status === "unavailable") throw new QualityError(503);
   const gateway = new URLSearchParams({ gateway_id: status.gateway_id });
   const query = new URLSearchParams(gateway);
@@ -231,7 +256,6 @@ export async function loadQuality(
   query.set("to_ms", String(end));
   const get = <T>(resource: string, params = query) =>
     qualityRequest<T>(resource, params, { signal });
-  const config = await get<Config>("config", gateway);
   const { effective } = config;
   // Resolve the preference against the current gateway before fetching metrics.
   let defaultTarget = "";
@@ -293,9 +317,22 @@ export async function loadQuality(
   const probes = new URLSearchParams(query);
   probes.set("group_by", "latest");
   if (tab !== "connectivity") probes.delete("page");
-  const targets = active
-    ? await get<{ items: Row[]; has_more?: boolean }>("targets", probes)
-    : null;
+  const needInterfaces = tab === "overview" || (show && tab === "congestion");
+  const interfacesPromise = needInterfaces
+    ? get<{ items: Row[]; has_more?: boolean }>("interfaces", interfaceQuery)
+    : Promise.resolve(null);
+  const speculativeSeries =
+    summary && !active && !preferredSource
+      ? get<{ points: Point[]; step_ms?: number }>("series", summaryQuery)
+      : null;
+  const [targets, initial] = await Promise.all([
+    active
+      ? get<{ items: Row[]; has_more?: boolean }>("targets", probes)
+      : Promise.resolve(null),
+    summary && !active
+      ? get<Summary | null>("overview", summaryQuery)
+      : Promise.resolve(null),
+  ]);
   const focus = targets?.items.find(
     (row) =>
       (!filters.target_id || row.id === filters.target_id) &&
@@ -309,10 +346,6 @@ export async function loadQuality(
   }
   // A mixed passive or WAN window can span IP families, interfaces or DNS scopes.
   // Resolve it once for the whole period so the chart never switches mid-line.
-  const initial =
-    summary && !active
-      ? await get<Summary | null>("overview", summaryQuery)
-      : null;
   const sources = initial?.source_options ?? [];
   const selectedSource =
     sources.find((item) => observationKey(item) === preferredSource) ??
@@ -326,19 +359,19 @@ export async function loadQuality(
       ? get<Summary | null>("overview", summaryQuery)
       : initial,
     summary || (show && tab === "congestion")
-      ? get<{ points: Point[]; step_ms?: number }>(
-          tab === "congestion" ? "congestion" : "series",
-          summaryQuery,
-        )
+      ? speculativeSeries && !selectedSource
+        ? speculativeSeries
+        : get<{ points: Point[]; step_ms?: number }>(
+            tab === "congestion" ? "congestion" : "series",
+            summaryQuery,
+          )
       : null,
     list === "targets"
       ? targets
       : loadRows
         ? get<{ items: Row[]; has_more?: boolean }>(list, listQuery)
         : null,
-    tab === "overview" || (show && tab === "congestion")
-      ? get<{ items: Row[]; has_more?: boolean }>("interfaces", interfaceQuery)
-      : null,
+    interfacesPromise,
     show && tab === "events"
       ? get<{ items: QualityEvent[]; next_cursor?: string | null }>("events")
       : null,
