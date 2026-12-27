@@ -555,6 +555,93 @@ policy_invalid_output="$(
 )"
 grep -Fq '"ok":false,"error":"invalid action"' <<<"$policy_invalid_output" || fail "invalid policy action was not rejected: $policy_invalid_output"
 
+# Verify policy_action resume clears emergency disable marker when no legacy local snapshot exists
+cat >"${work_dir}/mock-no-snapshot-agent" <<'EOF'
+#!/bin/sh
+if [ "$1" = "--version" ]; then
+    echo "netqmon-agent 1.2.2"
+    exit 0
+fi
+if [ "$1" = "policies" ] && [ "$2" = "resume" ]; then
+    echo "no valid local policy snapshot is available" >&2
+    exit 1
+fi
+exit 0
+EOF
+chmod +x "${work_dir}/mock-no-snapshot-agent"
+touch "${work_dir}/resume-disabled-marker"
+policy_resume_fallback="$(
+    sh -c '
+        . "$1"
+        AGENT="$2"
+        PRIORITY_AGENT="$2"
+        POLICY_DISABLED_PATH="$3"
+        read_action() { printf "%s" "$1"; }
+        config_load() { :; }
+        config_get_bool() {
+            case "$3" in
+                policy_client_total_enabled) eval "$1=1" ;;
+                *) eval "$1=\"${4:-0}\"" ;;
+            esac
+        }
+        config_get() { eval "$1=\"${4:-}\""; }
+        config_list_foreach() { :; }
+        policy_action_call resume
+    ' -- "$RPC_PLUGIN" "${work_dir}/mock-no-snapshot-agent" "${work_dir}/resume-disabled-marker"
+)"
+grep -Fq '"ok":true,"exit_code":0,"output":' <<<"$policy_resume_fallback" ||
+    fail "policy resume fallback failed: $policy_resume_fallback"
+[[ ! -e "${work_dir}/resume-disabled-marker" ]] ||
+    fail "policy resume fallback should have removed emergency disable marker"
+
+# Verify stale/unreadable config_file is not exported as NETQMON_CONFIG in doctor or policy_action
+stale_doctor_output="$(
+    MOCK_ENV_FILE="${work_dir}/stale-doctor.env" sh -c '
+        . "$1"
+        AGENT="$2"
+        PRIORITY_AGENT="$3"
+        config_load() { :; }
+        config_get_bool() { eval "$1=\"${4:-0}\""; }
+        config_get() {
+            case "$3" in
+                config_file) eval "$1='\''/nonexistent/netqmon-agent.toml'\''" ;;
+                *) eval "$1=\"${4:-}\"" ;;
+            esac
+        }
+        config_list_foreach() { :; }
+        doctor_call
+    ' -- "$RPC_PLUGIN" "${work_dir}/mock-agent" "${work_dir}/mock-priority-agent"
+)"
+grep -Fq '"ok":true,"exit_code":0,"output":' <<<"$stale_doctor_output" ||
+    fail "stale config doctor_call failed: $stale_doctor_output"
+if grep -Fq 'NETQMON_CONFIG=' "${work_dir}/stale-doctor.env"; then
+    fail "stale config_file should not export NETQMON_CONFIG in doctor_call"
+fi
+
+stale_unlock_output="$(
+    MOCK_ENV_FILE="${work_dir}/stale-unlock.env" sh -c '
+        . "$1"
+        AGENT="$2"
+        PRIORITY_AGENT="$3"
+        read_action() { printf "%s" "$1"; }
+        config_load() { :; }
+        config_get_bool() { eval "$1=\"${4:-0}\""; }
+        config_get() {
+            case "$3" in
+                config_file) eval "$1='\''/nonexistent/netqmon-agent.toml'\''" ;;
+                *) eval "$1=\"${4:-}\"" ;;
+            esac
+        }
+        config_list_foreach() { :; }
+        policy_action_call unlock
+    ' -- "$RPC_PLUGIN" "${work_dir}/mock-agent" "${work_dir}/mock-priority-agent"
+)"
+grep -Fq '"ok":true,"exit_code":0,"output":' <<<"$stale_unlock_output" ||
+    fail "stale config policy unlock failed: $stale_unlock_output"
+if grep -Fq 'NETQMON_CONFIG=' "${work_dir}/stale-unlock.env"; then
+    fail "stale config_file should not export NETQMON_CONFIG in policy_action_call"
+fi
+
 diff -u "${ROOT_DIR}/packaging/openwrt/files/etc/config/netqmon" "${ROOT_DIR}/packaging/openwrt/netqmon/files/etc/config/netqmon" ||
     fail "OpenWrt UCI config copies drifted"
 diff -u "${ROOT_DIR}/packaging/openwrt/files/etc/init.d/netqmon" "${ROOT_DIR}/packaging/openwrt/netqmon/files/etc/init.d/netqmon" ||

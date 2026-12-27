@@ -46,7 +46,7 @@ Agent 提供两种互斥的策略执行后端：
 - **客户端（`selectors.clients`）**：标准 6 字节冒号分隔 **MAC 地址**（单条策略最多 `32` 个 MAC）。Controller 界面支持按已发现设备的 IP、主机名或备注名搜索并解析为对应 MAC。所有客户端策略与应用策略都至少需要指定一个客户端 MAC，不支持不指定客户端的网关全局限速。
 - **应用（`selectors.applications`）**：最多 `32` 个来自 Collector 元数据的已知应用 ID。
 - **分类（`selectors.categories`）**：最多 `16` 个已知应用分类 ID。
-- **最低置信度（`selectors.min_application_confidence`）**：`0.80`–`1.00` 之间的浮点数（默认 `0.85`）。流在识别结果仍为 `unknown` 或低于门限时默认放行（fail open）。
+- **最低置信度（`selectors.min_application_confidence`）**：`0.80`–`1.00` 之间的浮点数（默认 `0.80`）。流在识别结果仍为 `unknown` 或低于门限时默认放行（fail open）。
 
 ### 2.2 网络范围与方向
 

@@ -28,7 +28,9 @@ append_capture_interface() {
 }
 
 prepare_priority_backend_state() {
-    local state_path shaping_journal schema_version shaping_state shaping_marks blocked_v4 blocked_v6 enabled_values
+    local state_path shaping_journal nft_tables schema_version snapshot_type
+    local blocked_v4_type blocked_v6_type policies_type shaping_marks_type shaping_state_type
+    local shaping_state shaping_marks blocked_v4 blocked_v6 first_policy enabled_values
     state_path="${POLICY_STATE_PATH:-/etc/netqmon/policy-state.json}"
     shaping_journal="${state_path%.json}.shaping-journal.json"
 
@@ -39,7 +41,15 @@ prepare_priority_backend_state() {
         logger -t netqmon "priority backend transition deferred: legacy shaping journal exists at $shaping_journal; leaving legacy state intact for recovery"
         return 0
     fi
-    if command -v nft >/dev/null 2>&1 && nft list table inet netqmon_policy >/dev/null 2>&1; then
+    if ! command -v nft >/dev/null 2>&1; then
+        logger -t netqmon "priority backend transition deferred: nft is unavailable to verify whether table inet netqmon_policy is active"
+        return 0
+    fi
+    if ! nft_tables="$(nft list tables 2>/dev/null)"; then
+        logger -t netqmon "priority backend transition deferred: failed to query nftables tables; leaving legacy state intact"
+        return 0
+    fi
+    if printf '%s\n' "$nft_tables" | grep -qx 'table inet netqmon_policy'; then
         logger -t netqmon "priority backend transition deferred: active legacy nftables table inet netqmon_policy exists; disable legacy policies or run 'netqmon-agent policies unlock' before switching"
         return 0
     fi
@@ -51,23 +61,50 @@ prepare_priority_backend_state() {
         logger -t netqmon "priority backend transition deferred: jsonfilter is unavailable to inspect $state_path safely"
         return 0
     fi
-    schema_version="$(jsonfilter -i "$state_path" -e '@.schema_version' 2>/dev/null || true)"
-    if [ "$schema_version" != "1" ]; then
+    if ! schema_version="$(jsonfilter -i "$state_path" -e '@.schema_version' 2>/dev/null)" || [ "$schema_version" != "1" ]; then
         logger -t netqmon "priority backend transition deferred: unrecognized legacy policy state format at $state_path"
+        return 0
+    fi
+    if ! snapshot_type="$(jsonfilter -i "$state_path" -e '@.snapshot.type' 2>/dev/null)" || [ "$snapshot_type" != "policy_snapshot" ]; then
+        logger -t netqmon "priority backend transition deferred: missing or unexpected snapshot type in $state_path"
+        return 0
+    fi
+    blocked_v4_type="$(jsonfilter -i "$state_path" -t '@.blocked_clients_v4' 2>/dev/null || true)"
+    blocked_v6_type="$(jsonfilter -i "$state_path" -t '@.blocked_clients_v6' 2>/dev/null || true)"
+    policies_type="$(jsonfilter -i "$state_path" -t '@.snapshot.policies' 2>/dev/null || true)"
+    if [ "$blocked_v4_type" != "array" ] || [ "$blocked_v6_type" != "array" ] || [ "$policies_type" != "array" ]; then
+        logger -t netqmon "priority backend transition deferred: incomplete or malformed legacy state arrays in $state_path"
+        return 0
+    fi
+    shaping_state_type="$(jsonfilter -i "$state_path" -t '@.shaping_state' 2>/dev/null || true)"
+    if [ -n "$shaping_state_type" ] && [ "$shaping_state_type" != "null" ]; then
+        logger -t netqmon "priority backend transition deferred: legacy policy state $state_path contains active rules or shaping; disable legacy policies or run 'netqmon-agent policies unlock' and clear $state_path before switching"
+        return 0
+    fi
+    shaping_marks_type="$(jsonfilter -i "$state_path" -t '@.shaping_marks' 2>/dev/null || true)"
+    if [ -n "$shaping_marks_type" ] && [ "$shaping_marks_type" != "array" ]; then
+        logger -t netqmon "priority backend transition deferred: malformed shaping_marks field in $state_path"
         return 0
     fi
     shaping_state="$(jsonfilter -i "$state_path" -e '@.shaping_state' 2>/dev/null || true)"
     shaping_marks="$(jsonfilter -i "$state_path" -e '@.shaping_marks[0]' 2>/dev/null || true)"
     blocked_v4="$(jsonfilter -i "$state_path" -e '@.blocked_clients_v4[0]' 2>/dev/null || true)"
     blocked_v6="$(jsonfilter -i "$state_path" -e '@.blocked_clients_v6[0]' 2>/dev/null || true)"
-    enabled_values="$(jsonfilter -i "$state_path" -e '@.snapshot.policies[*].spec.enabled' 2>/dev/null || true)"
+    first_policy="$(jsonfilter -i "$state_path" -e '@.snapshot.policies[0]' 2>/dev/null || true)"
     if { [ -n "$shaping_state" ] && [ "$shaping_state" != "null" ]; } \
         || [ -n "$shaping_marks" ] \
         || [ -n "$blocked_v4" ] \
-        || [ -n "$blocked_v6" ] \
-        || printf '%s\n' "$enabled_values" | grep -qx 'true'; then
+        || [ -n "$blocked_v6" ]; then
         logger -t netqmon "priority backend transition deferred: legacy policy state $state_path contains active rules or shaping; disable legacy policies or run 'netqmon-agent policies unlock' and clear $state_path before switching"
         return 0
+    fi
+    if [ -n "$first_policy" ]; then
+        if ! enabled_values="$(jsonfilter -i "$state_path" -e '@.snapshot.policies[*].spec.enabled' 2>/dev/null)" \
+            || [ -z "$enabled_values" ] \
+            || printf '%s\n' "$enabled_values" | grep -vxq 'false'; then
+            logger -t netqmon "priority backend transition deferred: legacy policy state $state_path contains active rules or shaping; disable legacy policies or run 'netqmon-agent policies unlock' and clear $state_path before switching"
+            return 0
+        fi
     fi
     if mv -f "$state_path" "${state_path}.legacy-migrated"; then
         logger -t netqmon "archived stale empty legacy policy state $state_path to ${state_path}.legacy-migrated before starting priority backend"
@@ -103,7 +140,6 @@ start_service() {
             priority_version="$("$PRIORITY_PROG" --version 2>/dev/null)"
             if [ -n "$base_version" ] && [ "$base_version" = "$priority_version" ] && priority_package_versions_match; then
                 agent_prog="$PRIORITY_PROG"
-                prepare_priority_backend_state
             else
                 logger -t netqmon "client-total backend unavailable: priority package does not match the installed Agent version"
             fi
@@ -162,6 +198,8 @@ start_service() {
         0|false|FALSE|off|OFF|no|NO) allow_insecure_policy_ws_bool=false ;;
         *) allow_insecure_policy_ws_bool="$allow_insecure_policy_ws" ;;
     esac
+
+    [ "$agent_prog" = "$PRIORITY_PROG" ] && prepare_priority_backend_state
 
     procd_open_instance
     procd_set_param command "$agent_prog" run
@@ -238,7 +276,7 @@ start_service() {
 # Use procd parameter diffing on reload so unchanged config does not disrupt
 # hot eBPF flow maps or QoS queues. Explicit 'restart' still performs stop+start.
 reload_service() {
-    start "$@"
+    start
 }
 
 # Do not add a 'firewall' reload trigger: OpenWrt fw4 reload does not remove

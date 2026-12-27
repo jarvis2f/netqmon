@@ -9,7 +9,18 @@ UPDATE_HELPER=/usr/libexec/netqmon/update-agent
 [ -r /lib/functions.sh ] && . /lib/functions.sh
 
 json_escape() {
-    printf '%s' "$1" | sed ':a;N;$!ba;s/\\/\\\\/g; s/"/\\"/g; s/	/\\t/g; s/\r/\\r/g; s/\n/\\n/g'
+    printf '%s' "$1" | awk '
+        BEGIN { first = 1 }
+        {
+            gsub(/\\/, "\\\\")
+            gsub(/"/, "\\\"")
+            gsub(/\t/, "\\t")
+            gsub(/\r/, "\\r")
+            if (!first) printf "\\n"
+            printf "%s", $0
+            first = 0
+        }
+    '
 }
 
 json_string() {
@@ -292,7 +303,9 @@ doctor_call() {
     output="$(
         if command -v config_get >/dev/null 2>&1; then
             config_get config_file main config_file ""
-            [ -z "$config_file" ] || export NETQMON_CONFIG="$config_file"
+            if [ -n "$config_file" ] && [ -f "$config_file" ] && [ -r "$config_file" ]; then
+                export NETQMON_CONFIG="$config_file"
+            fi
             local quality_value
             quality_option() {
                 config_get quality_value main "quality_$1" ""
@@ -383,7 +396,9 @@ run_policy_subcommand() {
     output="$(
         if command -v config_get >/dev/null 2>&1; then
             config_get config_file main config_file ""
-            [ -z "$config_file" ] || export NETQMON_CONFIG="$config_file"
+            if [ -n "$config_file" ] && [ -f "$config_file" ] && [ -r "$config_file" ]; then
+                export NETQMON_CONFIG="$config_file"
+            fi
         fi
         if [ -n "$(printf '%s' "$policy_interface_capacity_bps" | tr -d '[:space:]')" ]; then
             export NETQMON_POLICY_INTERFACE_CAPACITY_BPS="$policy_interface_capacity_bps"
@@ -400,6 +415,13 @@ run_policy_subcommand() {
         fi
     )"
     rc=$?
+    if [ "$subcmd" = "resume" ] && [ "$rc" -ne 0 ] && [ -f "$POLICY_DISABLED_PATH" ] \
+        && printf '%s' "$output" | grep -Fq 'no valid local policy snapshot is available'; then
+        if rm -f "$POLICY_DISABLED_PATH" 2>/dev/null; then
+            rc=0
+            output="Removed emergency disable marker ($POLICY_DISABLED_PATH); no legacy local snapshot was present. Republish policies from the Controller or restart the service to reapply enforcement."
+        fi
+    fi
     printf '{"ok":%s,"exit_code":%s,"output":' "$([ "$rc" -eq 0 ] && echo true || echo false)" "$rc"
     json_string "$output"
     printf '}\n'
@@ -430,6 +452,13 @@ service_call() {
     esac
     output="$("$SERVICE" "$action" 2>&1)"
     rc=$?
+    if [ "$subcmd" = "resume" ] && [ "$rc" -ne 0 ] && [ -f "$POLICY_DISABLED_PATH" ] \
+        && printf '%s' "$output" | grep -Fq 'no valid local policy snapshot is available'; then
+        if rm -f "$POLICY_DISABLED_PATH" 2>/dev/null; then
+            rc=0
+            output="Removed emergency disable marker ($POLICY_DISABLED_PATH); no legacy local snapshot was present. Republish policies from the Controller or restart the service to reapply enforcement."
+        fi
+    fi
     printf '{"ok":%s,"exit_code":%s,"output":' "$([ "$rc" -eq 0 ] && echo true || echo false)" "$rc"
     json_string "$output"
     printf '}\n'

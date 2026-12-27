@@ -46,7 +46,7 @@ Policies are authored in the Controller UI using either the visual form editor o
 - **Clients (`selectors.clients`)**: Canonical 6-octet colon-separated **MAC addresses** (up to `32` MACs per policy). The Controller UI lets you search discovered devices by IP, hostname, or display name and resolves them to their MAC addresses. At least one client MAC selector is required for every client and application policy; global gateway-wide rate limits without client selectors are not supported.
 - **Applications (`selectors.applications`)**: Up to `32` known application IDs from Collector metadata.
 - **Categories (`selectors.categories`)**: Up to `16` known category IDs.
-- **Minimum Confidence (`selectors.min_application_confidence`)**: Float in `0.80`–`1.00` (default `0.85`). Application rules fail open while a flow is `unknown` or below the threshold.
+- **Minimum Confidence (`selectors.min_application_confidence`)**: Float in `0.80`–`1.00` (default `0.80`). Application rules fail open while a flow is `unknown` or below the threshold.
 
 ### 2.2 Network Scope & Direction
 
