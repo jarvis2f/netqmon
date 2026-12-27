@@ -463,7 +463,7 @@ fn one_arm_ipv6_default_gateway_verified(
 }
 
 #[cfg(target_os = "linux")]
-fn collect_internal_networks(snapshot: &TopologySnapshot) -> BTreeSet<String> {
+fn collect_internal_networks(snapshot: &crate::topology::TopologySnapshot) -> BTreeSet<String> {
     snapshot
         .segments
         .iter()
