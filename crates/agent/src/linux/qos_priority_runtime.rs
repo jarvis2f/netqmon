@@ -4,7 +4,10 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -23,7 +26,10 @@ use crate::{
         classid,
         priority_cleanup::{parse_classid_text, unused_priority_classes},
         priority_delivery::{self, DeliveryLayout, QueuePort},
-        priority_plan::{ApplicationBudget, ClientBudget, PriorityPlan, QueueTree},
+        priority_plan::{
+            ApplicationBudget, BudgetClass, ClientBudget, HTB_R2Q, PriorityPlan, QueueTree,
+            htb_burst_bytes, htb_quantum_bytes,
+        },
         priority_selection::PrioritySelection,
         priority_slots::{self, ClientSlotLease},
     },
@@ -40,7 +46,43 @@ const MATCHER_PROGRAM: &str = "netqmon_qos_priority_match";
 const IFB_OBSERVER_PROGRAM: &str = "netqmon_qos_priority_ifb";
 const PRIORITY_PIN_PREFIX: &str = "nqp-priority-";
 const AGENT_COMM: &str = "netqmon-agent";
+const AGENT_PRIORITY_COMM: &str = "netqmon-agent-p";
 const MAX_STATE_BYTES: usize = 2 * 1024 * 1024;
+
+pub(crate) type DeliverySnapshot = (BTreeMap<String, i32>, Option<i32>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PriorityHealthState {
+    pub last_applied_revision: u64,
+    pub controller_epoch: Option<String>,
+    pub bundle_generation: Option<u64>,
+    pub checksum: Option<String>,
+    pub client_block: PolicyCapability,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PriorityStateSummary {
+    pub gateway_id: String,
+    pub config_revision: u64,
+    pub bundle_generation: u64,
+    pub checksum: String,
+    pub active_leases: usize,
+    pub journal_pending: bool,
+}
+
+fn is_agent_comm(comm: &str) -> bool {
+    let trimmed = comm.trim();
+    trimmed == AGENT_COMM || trimmed == AGENT_PRIORITY_COMM
+}
+
+fn recovery_interfaces(agent_interfaces: &[String], layout: &DeliveryLayout) -> Vec<String> {
+    let mut interfaces = agent_interfaces.to_vec();
+    interfaces.extend(layout.ingress_ports.iter().map(|port| port.name.clone()));
+    interfaces.extend(layout.egress_ports.iter().map(|port| port.name.clone()));
+    interfaces.sort();
+    interfaces.dedup();
+    interfaces
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -121,10 +163,7 @@ pub(super) fn safe_preflight_fallback(agent: &AgentConfig) -> Result<bool> {
     }
     let layout = priority_delivery::inspect(&agent.interface, &BTreeSet::new())
         .map_err(anyhow::Error::msg)?;
-    let mut interfaces = agent.interfaces.clone();
-    interfaces.extend(layout.egress_ports.iter().map(|port| port.name.clone()));
-    interfaces.sort();
-    interfaces.dedup();
+    let interfaces = recovery_interfaces(&agent.interfaces, &layout);
     Ok(inspect_owned_priority_resources(
         &layout,
         &config.ifb,
@@ -234,6 +273,9 @@ pub(crate) struct PriorityRuntime {
     clsact_created: BTreeSet<String>,
     active: Option<PriorityState>,
     active_plan: Option<PriorityPlan>,
+    delivery_snapshot: Arc<Mutex<DeliverySnapshot>>,
+    ifb_ifindex_atomic: Arc<AtomicU32>,
+    expired_snapshot_identity: Option<(String, u64, u64, String)>,
     is_one_arm_router: bool,
     force_reapply: bool,
     emergency_disabled: bool,
@@ -431,6 +473,11 @@ fn capture_original_root(qdiscs: &Value) -> Result<OriginalQueueRoot> {
     let options = root.get("options").cloned().unwrap_or(Value::Null);
     match kind {
         "noqueue" => Ok(OriginalQueueRoot::noqueue()),
+        "pfifo_fast" => Ok(OriginalQueueRoot {
+            kind: kind.to_owned(),
+            options: Value::Null,
+            mq_leaves: Vec::new(),
+        }),
         "fq_codel" => Ok(OriginalQueueRoot {
             kind: kind.to_owned(),
             options: {
@@ -475,14 +522,18 @@ fn capture_original_root(qdiscs: &Value) -> Result<OriginalQueueRoot> {
                 let leaf_kind = entry["kind"]
                     .as_str()
                     .context("priority_qdisc_conflict: mq leaf kind is missing")?;
-                if leaf_kind != "fq_codel" {
-                    bail!("priority_qdisc_conflict: unsupported mq leaf qdisc {leaf_kind}");
-                }
-                let leaf_options = entry
-                    .get("options")
-                    .cloned()
-                    .context("priority_qdisc_conflict: mq leaf options are missing")?;
-                let _ = fq_codel_options(&leaf_options)?;
+                let leaf_options = match leaf_kind {
+                    "fq_codel" => {
+                        let leaf_options = entry
+                            .get("options")
+                            .cloned()
+                            .context("priority_qdisc_conflict: mq leaf options are missing")?;
+                        let _ = fq_codel_options(&leaf_options)?;
+                        leaf_options
+                    }
+                    "pfifo_fast" => Value::Null,
+                    _ => bail!("priority_qdisc_conflict: unsupported mq leaf qdisc {leaf_kind}"),
+                };
                 leaves.push(OriginalMqLeaf {
                     minor: minor.to_owned(),
                     kind: leaf_kind.to_owned(),
@@ -553,18 +604,26 @@ fn fq_codel_options(options: &Value) -> Result<Vec<String>> {
         "memory_limit".to_owned(),
         format!("{}b", required_number("memory_limit")?),
     ]);
-    args.push(match options.get("ecn").and_then(Value::as_bool) {
-        Some(true) => "ecn".to_owned(),
-        Some(false) => "noecn".to_owned(),
-        None => bail!("priority_qdisc_snapshot_incomplete: fq_codel ecn"),
+    // iproute2 omits the `ecn` JSON field when `noecn` is configured.
+    args.push(match options.get("ecn") {
+        Some(Value::Bool(true)) => "ecn".to_owned(),
+        Some(Value::Bool(false)) | None => "noecn".to_owned(),
+        Some(_) => bail!("priority_qdisc_snapshot_incomplete: fq_codel ecn"),
     });
-    args.extend(["drop_batch".to_owned(), required_number("drop_batch")?]);
+    if let Some(value) = options.get("drop_batch") {
+        let drop_batch = value
+            .as_u64()
+            .context("priority_qdisc_snapshot_incomplete: fq_codel drop_batch")?;
+        args.extend(["drop_batch".to_owned(), drop_batch.to_string()]);
+    }
     Ok(args)
 }
 
 fn restore_original_root(dev: &str, original: &OriginalQueueRoot) -> Result<()> {
     match original.kind.as_str() {
-        "noqueue" => {}
+        // Deleting the root HTB qdisc automatically reverts to kernel default
+        // (`noqueue` or `pfifo_fast`); `pfifo_fast` cannot be added explicitly.
+        "noqueue" | "pfifo_fast" => {}
         "fq_codel" => {
             let mut args = vec![
                 "qdisc".to_owned(),
@@ -601,21 +660,24 @@ fn restore_original_root(dev: &str, original: &OriginalQueueRoot) -> Result<()> 
                 format!("{major}:")
             };
             for leaf in &original.mq_leaves {
-                if leaf.kind != "fq_codel" {
-                    bail!("priority_qdisc_restore_failed: unsupported saved mq leaf");
+                match leaf.kind.as_str() {
+                    "pfifo_fast" => {}
+                    "fq_codel" => {
+                        let parent = format!("{prefix}{}", leaf.minor);
+                        let mut args = vec![
+                            "qdisc".to_owned(),
+                            "replace".to_owned(),
+                            "dev".to_owned(),
+                            dev.to_owned(),
+                            "parent".to_owned(),
+                            parent,
+                            "fq_codel".to_owned(),
+                        ];
+                        args.extend(fq_codel_options(&leaf.options)?);
+                        tc(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+                    }
+                    _ => bail!("priority_qdisc_restore_failed: unsupported saved mq leaf"),
                 }
-                let parent = format!("{prefix}{}", leaf.minor);
-                let mut args = vec![
-                    "qdisc".to_owned(),
-                    "replace".to_owned(),
-                    "dev".to_owned(),
-                    dev.to_owned(),
-                    "parent".to_owned(),
-                    parent,
-                    "fq_codel".to_owned(),
-                ];
-                args.extend(fq_codel_options(&leaf.options)?);
-                tc(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
             }
         }
         kind => bail!("priority_qdisc_restore_failed: unsupported saved root {kind}"),
@@ -1126,7 +1188,7 @@ fn classify_pin_owner(
     if pid == current_pid {
         return PinOwnerState::Stale;
     }
-    if !comm.is_some_and(|comm| comm.trim() == AGENT_COMM) {
+    if !comm.is_some_and(is_agent_comm) {
         return PinOwnerState::Stale;
     }
     if let Some(owner) = owner
@@ -1373,13 +1435,16 @@ fn collect_program_ids(ports: &[String], ifb: &str) -> BTreeMap<String, u32> {
 
 fn valid_original_root(root: &OriginalQueueRoot) -> bool {
     match root.kind.as_str() {
-        "noqueue" => root.options.is_null() && root.mq_leaves.is_empty(),
+        "noqueue" | "pfifo_fast" => root.options.is_null() && root.mq_leaves.is_empty(),
         "fq_codel" => root.mq_leaves.is_empty() && fq_codel_options(&root.options).is_ok(),
         "mq" => root.mq_leaves.iter().all(|leaf| {
-            leaf.kind == "fq_codel"
-                && !leaf.minor.is_empty()
+            !leaf.minor.is_empty()
                 && leaf.minor.bytes().all(|byte| byte.is_ascii_hexdigit())
-                && fq_codel_options(&leaf.options).is_ok()
+                && match leaf.kind.as_str() {
+                    "fq_codel" => fq_codel_options(&leaf.options).is_ok(),
+                    "pfifo_fast" => leaf.options.is_null(),
+                    _ => false,
+                }
         }),
         _ => false,
     }
@@ -1726,6 +1791,51 @@ fn execute_recovery_plan(
     })
 }
 
+fn is_valid_priority_journal(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    if bytes.len() > MAX_STATE_BYTES {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    value.get("schema_version").and_then(Value::as_u64) == Some(1)
+        && value.get("next").is_some_and(Value::is_object)
+        && value.get("interfaces").is_some_and(Value::is_array)
+}
+
+fn reconcile_clean_kernel_journal(
+    journal_path: &Path,
+    recovery_path: &Path,
+    boot_id: Option<&str>,
+    owner: Option<&RecoveryOwner>,
+    reboot_detected: bool,
+) -> Result<bool> {
+    if !journal_path.exists() || !is_valid_priority_journal(journal_path) {
+        return Ok(false);
+    }
+    remove_recovered_journal(journal_path)?;
+    write_recovery_record(
+        recovery_path,
+        serde_json::json!({
+            "kind":"client_priority_recovery",
+            "schema_version":1,
+            "phase":"completed",
+            "clean_kernel_journal_reconciled":true,
+            "reboot_detected":reboot_detected,
+            "boot_id":boot_id,
+            "owner":owner,
+            "journal_removed":true,
+            "degraded":false,
+            "degraded_reason":Value::Null,
+            "original_root_unavailable":[],
+        }),
+    );
+    Ok(true)
+}
+
 fn recover_stale_priority_resources(
     layout: &DeliveryLayout,
     ifb_name: &str,
@@ -1739,6 +1849,35 @@ fn recover_stale_priority_resources(
     let boot_id = current_boot_id();
     let netns = current_netns();
     if !recovery_scope_matches(&evidence, boot_id.as_deref(), netns.as_deref()) {
+        // After a reboot (boot_id changed), kernel TC/BPF state is gone while a
+        // persisted priority-journal.json on flash can remain from power loss.
+        let reboot_detected = evidence
+            .boot_id
+            .as_deref()
+            .is_some_and(|previous| boot_id.as_deref() != Some(previous));
+        if reboot_detected {
+            let current_resources = inspect_owned_priority_resources(
+                layout,
+                ifb_name,
+                interfaces,
+                agent_hook_handle,
+                &RecoveryEvidence::default(),
+            )?;
+            if current_resources.is_empty()
+                && reconcile_clean_kernel_journal(
+                    journal_path,
+                    recovery_path,
+                    boot_id.as_deref(),
+                    evidence.owner.as_ref(),
+                    true,
+                )?
+            {
+                return Ok(RecoveryOutcome {
+                    performed: true,
+                    ..RecoveryOutcome::default()
+                });
+            }
+        }
         return Ok(RecoveryOutcome::default());
     }
     ensure_recovery_owner_exited(&evidence)?;
@@ -1750,48 +1889,59 @@ fn recover_stale_priority_resources(
         &evidence,
     )?;
     if resources.is_empty() {
-        let Some(boot_id) = boot_id else {
-            return Ok(RecoveryOutcome::default());
-        };
-        let Some(marker) = recovery_marker(recovery_path, &boot_id) else {
-            return Ok(RecoveryOutcome::default());
-        };
-        if marker
-            .get("journal_path")
-            .and_then(Value::as_str)
-            .is_some_and(|path| path != journal_path.display().to_string())
+        if let Some(boot_id_str) = boot_id.as_deref()
+            && let Some(marker) = recovery_marker(recovery_path, boot_id_str)
+            && marker
+                .get("journal_path")
+                .and_then(Value::as_str)
+                .is_none_or(|path| path == journal_path.display().to_string())
         {
-            return Ok(RecoveryOutcome::default());
-        }
-        recover_resumed_ifb(&marker, ifb_name)?;
-        remove_recovered_journal(journal_path)?;
-        let unavailable = marker
-            .get("original_root_unavailable")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!([]));
-        write_recovery_record(
-            recovery_path,
-            serde_json::json!({
-                "kind":"client_priority_recovery",
-                "schema_version":1,
-                "phase":"completed",
-                "resumed":true,
-                "boot_id":boot_id,
-                "owner":evidence.owner.clone(),
-                "journal_removed":true,
-                "degraded":!unavailable.as_array().is_none_or(Vec::is_empty),
-                "degraded_reason":if unavailable.as_array().is_none_or(Vec::is_empty) { Value::Null } else { Value::String("original_root_unavailable".to_owned()) },
-                "original_root_unavailable":unavailable,
-            }),
-        );
-        return Ok(RecoveryOutcome {
-            performed: true,
-            degraded: !marker
+            recover_resumed_ifb(&marker, ifb_name)?;
+            remove_recovered_journal(journal_path)?;
+            let unavailable = marker
                 .get("original_root_unavailable")
-                .and_then(Value::as_array)
-                .is_none_or(Vec::is_empty),
-            ..RecoveryOutcome::default()
-        });
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([]));
+            write_recovery_record(
+                recovery_path,
+                serde_json::json!({
+                    "kind":"client_priority_recovery",
+                    "schema_version":1,
+                    "phase":"completed",
+                    "resumed":true,
+                    "boot_id":boot_id_str,
+                    "owner":evidence.owner.clone(),
+                    "journal_removed":true,
+                    "degraded":!unavailable.as_array().is_none_or(Vec::is_empty),
+                    "degraded_reason":if unavailable.as_array().is_none_or(Vec::is_empty) { Value::Null } else { Value::String("original_root_unavailable".to_owned()) },
+                    "original_root_unavailable":unavailable,
+                }),
+            );
+            return Ok(RecoveryOutcome {
+                performed: true,
+                degraded: !marker
+                    .get("original_root_unavailable")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty),
+                ..RecoveryOutcome::default()
+            });
+        }
+        // No owned kernel resources exist and no live owner process is running
+        // (e.g. crash right after writing journal, or /tmp wiped across power
+        // loss). Reconcile a valid leftover priority-journal.json cleanly.
+        if reconcile_clean_kernel_journal(
+            journal_path,
+            recovery_path,
+            boot_id.as_deref(),
+            evidence.owner.as_ref(),
+            false,
+        )? {
+            return Ok(RecoveryOutcome {
+                performed: true,
+                ..RecoveryOutcome::default()
+            });
+        }
+        return Ok(RecoveryOutcome::default());
     }
     let plan = plan_recovery(&resources, &evidence);
     write_recovery_record(
@@ -1909,7 +2059,7 @@ fn recovery_owner_is_live(owner: &RecoveryOwner) -> bool {
     }
     match (process_comm(owner.pid), owner.comm.as_deref()) {
         (Some(actual), Some(expected)) => actual == expected.trim(),
-        (Some(actual), None) => actual == AGENT_COMM,
+        (Some(actual), None) => is_agent_comm(&actual),
         (None, _) => false,
     }
 }
@@ -2232,10 +2382,11 @@ impl PriorityRuntime {
         })().map_err(|error| PriorityPreflightError(format!("{error:#}")))?;
         let policy_state_path = Path::new(&agent.policy_state_path);
         let evidence_path = config.output.with_extension("priority-runtime.json");
+        let recovery_ifaces = recovery_interfaces(&agent.interfaces, &layout);
         let recovery = recover_stale_priority_resources(
             &layout,
             &config.ifb,
-            &agent.interfaces,
+            &recovery_ifaces,
             agent.attach_order.tc_handle,
             &evidence_path,
             &policy_state_path.with_extension("priority-journal.json"),
@@ -2286,13 +2437,15 @@ impl PriorityRuntime {
                 original_root,
             });
         }
+        let topology = super::network::discover(agent).ok();
         maps.lock()
             .map_err(|_| anyhow!("priority map lock poisoned"))?
-            .configure_internal_networks(agent)?;
-        let is_one_arm_router = super::network::discover(agent)
-            .map(|ctx| ctx.snapshot.mode == crate::topology::TopologyMode::OneArmRouter)
-            .unwrap_or(false);
+            .configure_internal_networks(agent, topology.as_ref().map(|ctx| &ctx.snapshot))?;
+        let is_one_arm_router = topology
+            .as_ref()
+            .is_some_and(|ctx| ctx.snapshot.mode == crate::topology::TopologyMode::OneArmRouter);
         let ifb_ifindex = 0;
+        let initial_delivery_snapshot = delivery_snapshot_for_layout(&layout);
         let runtime = Self {
             agent: agent.clone(),
             output: config.output.with_extension("priority-runtime.json"),
@@ -2318,6 +2471,9 @@ impl PriorityRuntime {
             clsact_created: BTreeSet::new(),
             active: None,
             active_plan: None,
+            delivery_snapshot: Arc::new(Mutex::new(initial_delivery_snapshot)),
+            ifb_ifindex_atomic: Arc::new(AtomicU32::new(0)),
+            expired_snapshot_identity: None,
             is_one_arm_router,
             force_reapply: false,
             emergency_disabled: false,
@@ -2376,8 +2532,7 @@ impl PriorityRuntime {
                 let Some(rates) = selection.totals.get(&client.mac) else {
                     continue;
                 };
-                let classid = format!("{:x}:{:x}", tree.major, client.default_minor);
-                let value = counters.get(&classid).copied().unwrap_or_default();
+                let value = aggregate_client_class_metrics(tree, client, &counters);
                 for policy_id in &rates.policy_ids {
                     metrics.push(PriorityClassMetrics {
                         policy_id: policy_id.clone(),
@@ -2426,16 +2581,90 @@ impl PriorityRuntime {
             })
     }
 
-    pub(crate) fn client_delivery_map(&self) -> (BTreeMap<String, i32>, Option<i32>) {
-        let map = self
-            .layout
-            .client_delivery
-            .iter()
-            .map(|(mac, port)| (mac.clone(), port.ifindex as i32))
-            .collect();
-        let single_port_fallback = (!self.layout.bridge && self.layout.egress_ports.len() == 1)
-            .then(|| self.layout.egress_ports[0].ifindex as i32);
-        (map, single_port_fallback)
+    pub(crate) fn client_delivery_map(&self) -> DeliverySnapshot {
+        delivery_snapshot_for_layout(&self.layout)
+    }
+
+    pub(crate) fn delivery_snapshot_handle(&self) -> Arc<Mutex<DeliverySnapshot>> {
+        Arc::clone(&self.delivery_snapshot)
+    }
+
+    pub(crate) fn ifb_ifindex_handle(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.ifb_ifindex_atomic)
+    }
+
+    fn refresh_delivery_snapshot(&self) {
+        if let Ok(mut guard) = self.delivery_snapshot.lock() {
+            *guard = delivery_snapshot_for_layout(&self.layout);
+        }
+    }
+
+    pub(crate) fn health_state(&self, gateway_id: &str) -> PriorityHealthState {
+        let state = self
+            .active
+            .as_ref()
+            .filter(|state| state.gateway_id == gateway_id)
+            .cloned()
+            .or_else(|| self.load_state(gateway_id).ok().flatten());
+        let networks_ready = self
+            .maps
+            .lock()
+            .is_ok_and(|maps| maps.client_block_networks_ready());
+        let client_block = if !networks_ready {
+            PolicyCapability::Unsupported
+        } else {
+            self.client_block_capability()
+        };
+        let (last_applied_revision, controller_epoch, bundle_generation, checksum) =
+            state.map_or((0, None, None, None), |state| {
+                (
+                    state.config_revision,
+                    Some(state.controller_epoch),
+                    Some(state.bundle_generation),
+                    Some(state.checksum),
+                )
+            });
+        PriorityHealthState {
+            last_applied_revision,
+            controller_epoch,
+            bundle_generation,
+            checksum,
+            client_block,
+        }
+    }
+
+    pub(crate) fn invalidate_gateway_mismatch(&mut self, gateway: &str) -> Result<()> {
+        let Some(state) = self.load_state_any()? else {
+            return Ok(());
+        };
+        if state.gateway_id == gateway {
+            return Ok(());
+        }
+        eprintln!(
+            "ignoring and clearing persisted priority policy state for previous gateway {} (current gateway {})",
+            state.gateway_id, gateway
+        );
+        self.maps
+            .lock()
+            .map_err(|_| anyhow!("priority map lock poisoned"))?
+            .publish_empty()?;
+        if let Some(plan) = self.active_plan.take() {
+            let empty = empty_priority_plan(&plan);
+            let mut changed = Vec::new();
+            let _ = self.install_plan(&empty, &mut changed);
+            self.active_plan = Some(empty);
+            let _ = self.prune_unused_classes_after_flow_reset();
+        }
+        self.active = None;
+        self.expired_snapshot_identity = None;
+        self.force_reapply = false;
+        match fs::remove_file(&self.state_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        self.refresh_delivery_snapshot();
+        Ok(())
     }
 
     pub(crate) fn client_block_capability(&self) -> PolicyCapability {
@@ -2558,69 +2787,27 @@ impl PriorityRuntime {
         issued_at_ms: i64,
         expires_at_ms: i64,
     ) -> bool {
-        use netqmon_protocol::policy::{FlowVerdict, PolicyActionKind};
-
         let Some(active) = self.active.as_ref() else {
             return false;
         };
-        let Some((gateway, epoch, revision, _, _)) = active.snapshot.snapshot_identity() else {
+        if self.emergency_disabled {
             return false;
-        };
-        let PolicyWireFrame::PolicySnapshot {
-            policies,
-            schedule_intervals,
-            valid_until_ms,
-            ..
-        } = &active.snapshot
-        else {
-            return false;
-        };
-        !self.emergency_disabled
-            && gateway == active.gateway_id
-            && epoch == controller_epoch
-            && revision == config_revision
-            && issued_at_ms < expires_at_ms
-            && expires_at_ms <= active.expires_at_ms
-            && expires_at_ms <= *valid_until_ms
-            && !policy_ids.is_empty()
-            && policy_ids.iter().all(|policy_id| {
-                policies.iter().any(|policy| {
-                    policy.id == *policy_id
-                        && policy.spec.enabled
-                        && (!policy.spec.selectors.applications.is_empty()
-                            || !policy.spec.selectors.categories.is_empty())
-                        && policy
-                            .spec
-                            .selectors
-                            .clients
-                            .iter()
-                            .any(|mac| mac.eq_ignore_ascii_case(client_mac))
-                        && crate::policy::schedule::evaluate(
-                            policy,
-                            schedule_intervals,
-                            SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .ok()
-                                .and_then(|duration| i64::try_from(duration.as_millis()).ok()),
-                            *valid_until_ms,
-                        ) == crate::policy::schedule::ScheduleState::Active
-                        && match verdict {
-                            FlowVerdict::Shape => {
-                                policy.spec.action.kind == PolicyActionKind::Limit
-                                    && active.application_classes.iter().any(|application| {
-                                        application.policy_id == *policy_id
-                                            && application.mac.eq_ignore_ascii_case(client_mac)
-                                    })
-                            }
-                            FlowVerdict::Block => {
-                                policy.spec.action.kind == PolicyActionKind::Block
-                            }
-                            FlowVerdict::Allow => {
-                                policy.spec.action.kind == PolicyActionKind::Allow
-                            }
-                        }
-                })
-            })
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| i64::try_from(duration.as_millis()).ok());
+        validate_application_policy_references(
+            active,
+            controller_epoch,
+            config_revision,
+            policy_ids,
+            client_mac,
+            verdict,
+            issued_at_ms,
+            expires_at_ms,
+            now_ms,
+        )
     }
 
     pub(crate) fn endpoint_block_expiry(
@@ -2641,7 +2828,6 @@ impl PriorityRuntime {
             issued_at_ms,
             now_ms,
         )
-        .map(|expiry| expiry.min(active.expires_at_ms))
         .filter(|expiry| *expiry > now_ms)
     }
 
@@ -2831,6 +3017,8 @@ impl PriorityRuntime {
         ip(&["link", "add", &self.config.ifb, "type", "ifb"])?;
         self.ifb_created = true;
         self.ifb_ifindex = nix::net::if_::if_nametoindex(self.config.ifb.as_str())?;
+        self.ifb_ifindex_atomic
+            .store(self.ifb_ifindex, Ordering::Release);
         let ifb_ipv6 = PathBuf::from(format!(
             "/proc/sys/net/ipv6/conf/{}/disable_ipv6",
             self.config.ifb
@@ -2880,8 +3068,10 @@ impl PriorityRuntime {
             bail!("priority_qdisc_conflict: {name} queue tree changed before replacement");
         }
         let root = format!("{major:x}:");
+        let r2q = HTB_R2Q.to_string();
         tc(&[
             "qdisc", "replace", "dev", name, "root", "handle", &root, "htb", "default", "fffe",
+            "r2q", &r2q,
         ])?;
         self.owned_roots.insert((name.to_owned(), major));
         self.install_tree_base(name, major)?;
@@ -2892,6 +3082,8 @@ impl PriorityRuntime {
         let root = format!("{major:x}:");
         let parent = format!("{major:x}:1");
         let bypass = format!("{major:x}:fffe");
+        let burst = format!("{}b", htb_burst_bytes(STRUCTURAL_CAPACITY_BPS));
+        let quantum = htb_quantum_bytes(STRUCTURAL_CAPACITY_BPS).to_string();
         for (class, ancestor, rate) in [
             (parent.as_str(), root.as_str(), STRUCTURAL_CAPACITY_BPS),
             (bypass.as_str(), parent.as_str(), STRUCTURAL_CAPACITY_BPS),
@@ -2910,6 +3102,12 @@ impl PriorityRuntime {
                 &format!("{rate}bit"),
                 "ceil",
                 &format!("{rate}bit"),
+                "burst",
+                &burst,
+                "cburst",
+                &burst,
+                "quantum",
+                &quantum,
             ])?;
         }
         self.ensure_leaf_qdisc(name, major, classid::BYPASS_MINOR)?;
@@ -3327,7 +3525,7 @@ impl PriorityRuntime {
             .duration_since(UNIX_EPOCH)
             .ok()
             .and_then(|duration| i64::try_from(duration.as_millis()).ok());
-        let selection = PrioritySelection::from_snapshot(snapshot, gateway, now_ms)
+        let mut selection = PrioritySelection::from_snapshot(snapshot, gateway, now_ms)
             .map_err(anyhow::Error::msg)?;
         if !selection.blocked_macs.is_empty()
             && !self
@@ -3337,47 +3535,48 @@ impl PriorityRuntime {
                 .client_block_networks_ready()
         {
             bail!(
-                "priority_client_block_networks_unknown: client Internet blocks require configured IPv4 and IPv6 LAN, routed-LAN or tunnel prefixes"
+                "priority_client_block_networks_unknown: client Internet blocks require configured or discovered LAN, routed-LAN or tunnel prefixes"
             );
         }
         let now = now_ms.ok_or_else(|| anyhow!("clock_invalid"))?;
-        if let Some(old) = &old
-            && old.controller_epoch == identity.1
-            && old.config_revision == identity.2
-            && old.bundle_generation == identity.3
-            && old.checksum == identity.4
-            && now < old.expires_at_ms
-            && !self.force_reapply
-        {
-            self.active = Some(old.clone());
+        let valid_until_ms = match snapshot {
+            PolicyWireFrame::PolicySnapshot { valid_until_ms, .. } => *valid_until_ms,
+            _ => 0,
+        };
+        let snapshot_identity = (
+            identity.1.to_owned(),
+            identity.2,
+            identity.3,
+            identity.4.to_owned(),
+        );
+        if now >= valid_until_ms {
+            mark_expired_snapshot_results(&mut selection);
+            if self.expired_snapshot_identity.as_ref() == Some(&snapshot_identity)
+                && !self.force_reapply
+            {
+                return Ok(selection);
+            }
+            self.maps
+                .lock()
+                .map_err(|_| anyhow!("priority map lock poisoned"))?
+                .publish_empty()?;
+            if let Some(plan) = self.active_plan.take() {
+                let empty = empty_priority_plan(&plan);
+                self.active_plan = Some(empty);
+                let _ = self.prune_unused_classes_after_flow_reset();
+            }
+            if let Some(old) = old {
+                self.active = Some(old);
+            }
+            self.expired_snapshot_identity = Some(snapshot_identity);
+            self.force_reapply = false;
+            let _ = self.write_evidence("expired");
             return Ok(selection);
         }
+        self.expired_snapshot_identity = None;
+
         let selected = selection.clients.clone();
-        let previous_leases = old
-            .as_ref()
-            .map_or(&[][..], |state| state.leases.as_slice());
-        let leases =
-            priority_slots::allocate(&selected, previous_leases).map_err(anyhow::Error::msg)?;
-        let active_leases = leases
-            .iter()
-            .filter(|lease| lease.active)
-            .cloned()
-            .collect::<Vec<_>>();
-        let application_classes = allocate_application_classes(&selection, &active_leases)?;
-        let application_budgets = application_classes
-            .iter()
-            .map(|application| ApplicationBudget {
-                lease: ClientSlotLease {
-                    mac: application.mac.clone(),
-                    slot: application.slot,
-                    active: true,
-                },
-                policy_id: application.policy_id.clone(),
-                minor: application.minor,
-                upload_bps: application.upload_bps,
-                download_bps: application.download_bps,
-            })
-            .collect::<Vec<_>>();
+        let download_clients = clients_needing_download_delivery(&selection);
         let layout = priority_delivery::inspect(&self.agent.interface, &selected)
             .map_err(anyhow::Error::msg)?;
         if layout.egress_ports != self.layout.egress_ports
@@ -3385,30 +3584,108 @@ impl PriorityRuntime {
         {
             bail!("priority_delivery_unknown: LAN membership changed while QoS is active");
         }
-        let capacities = self
-            .ports
+        let pending_download_clients = download_clients
             .iter()
-            .map(|owned| {
-                crate::policy::capacity::effective(
-                    &owned.port.name,
-                    self.agent
-                        .policy_interface_capacity_bps
-                        .get(&owned.port.name)
-                        .copied(),
-                )
-                .map(|capacity| (owned.port.ifindex, capacity.bps))
-                .map_err(|reason| {
-                    anyhow!("priority_capacity_unknown: {}: {reason}", owned.port.name)
+            .filter(|mac| !layout.client_delivery.contains_key(mac.as_str()))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        mark_pending_download_delivery_results(snapshot, &mut selection, &pending_download_clients);
+
+        let delivery_changed = layout.client_delivery != self.layout.client_delivery
+            || layout.unresolved_clients != self.layout.unresolved_clients;
+        if let Some(old) = &old
+            && old.controller_epoch == identity.1
+            && old.config_revision == identity.2
+            && old.bundle_generation == identity.3
+            && old.checksum == identity.4
+            && now < old.expires_at_ms
+            && !self.force_reapply
+            && !delivery_changed
+            && self.active_plan.is_some()
+        {
+            self.active = Some(old.clone());
+            return Ok(selection);
+        }
+
+        let previous_leases = old
+            .as_ref()
+            .map_or(&[][..], |state| state.leases.as_slice());
+        let reclaimed_previous = self.reclaim_drained_inactive_leases(previous_leases);
+        let leases = match priority_slots::allocate(&selected, &reclaimed_previous) {
+            Ok(leases) => leases,
+            Err(error) if error.contains("priority_class_slots_exhausted") => {
+                // Drain and remove unused HTB classes for retired clients, then retry allocation.
+                if let Some(plan) = self.active_plan.clone() {
+                    let mut all_pruned = true;
+                    for tree in std::iter::once(&plan.upload).chain(plan.downloads.iter()) {
+                        if self.remove_unused_priority_classes(tree).is_err() {
+                            all_pruned = false;
+                        }
+                    }
+                    if all_pruned {
+                        let drained = reclaimed_previous
+                            .iter()
+                            .filter(|lease| !lease.active)
+                            .map(|lease| lease.slot)
+                            .collect::<BTreeSet<_>>();
+                        let freed = priority_slots::reclaim_drained(&reclaimed_previous, &drained);
+                        priority_slots::allocate(&selected, &freed).map_err(anyhow::Error::msg)?
+                    } else {
+                        return Err(anyhow::Error::msg(error));
+                    }
+                } else {
+                    return Err(anyhow::Error::msg(error));
+                }
+            }
+            Err(error) => return Err(anyhow::Error::msg(error)),
+        };
+        let active_leases = leases
+            .iter()
+            .filter(|lease| lease.active)
+            .cloned()
+            .collect::<Vec<_>>();
+        let previous_app_classes = old
+            .as_ref()
+            .map_or(&[][..], |state| state.application_classes.as_slice());
+        let application_classes =
+            allocate_application_classes(&selection, &active_leases, previous_app_classes)?;
+        let application_budgets = application_classes
+            .iter()
+            .filter_map(|application| {
+                let download_bps = application
+                    .download_bps
+                    .filter(|_| layout.client_delivery.contains_key(&application.mac));
+                if application.upload_bps.is_none() && download_bps.is_none() {
+                    return None;
+                }
+                Some(ApplicationBudget {
+                    lease: ClientSlotLease {
+                        mac: application.mac.clone(),
+                        slot: application.slot,
+                        active: true,
+                    },
+                    policy_id: application.policy_id.clone(),
+                    minor: application.minor,
+                    upload_bps: application.upload_bps,
+                    download_bps,
                 })
             })
-            .collect::<Result<BTreeMap<_, _>>>()?;
+            .collect::<Vec<_>>();
+        let capacities = self.port_capacities()?;
         let budgets = active_leases
             .iter()
             .filter_map(|lease| {
-                selection.totals.get(&lease.mac).map(|rates| ClientBudget {
+                let rates = selection.totals.get(&lease.mac)?;
+                let download_bps = rates
+                    .download_bps
+                    .filter(|_| layout.client_delivery.contains_key(&lease.mac));
+                if rates.upload_bps.is_none() && download_bps.is_none() {
+                    return None;
+                }
+                Some(ClientBudget {
                     lease: lease.clone(),
                     upload_bps: rates.upload_bps,
-                    download_bps: rates.download_bps,
+                    download_bps,
                 })
             })
             .collect::<Vec<_>>();
@@ -3429,29 +3706,25 @@ impl PriorityRuntime {
             .checked_add(1)
             .filter(|value| *value != 0)
             .ok_or_else(|| anyhow!("priority_generation_exhausted"))?;
-        let valid_until_ms = match snapshot {
-            PolicyWireFrame::PolicySnapshot { valid_until_ms, .. } => *valid_until_ms,
-            _ => 0,
-        };
         let expiry_ms = selection
             .next_transition_ms
             .map_or(valid_until_ms, |transition| transition.min(valid_until_ms));
-        let remaining_ms = expiry_ms.saturating_sub(now);
+        let remaining_ms = expiry_ms.saturating_sub(now).max(1);
         let expires_ns = super::monotonic_ns()
-            .checked_add(u64::try_from(remaining_ms.max(1))?.saturating_mul(1_000_000))
+            .checked_add(u64::try_from(remaining_ms)?.saturating_mul(1_000_000))
             .ok_or_else(|| anyhow!("priority_expiry_overflow"))?;
         let mut map_entries = Vec::new();
         for lease in &active_leases {
             let rates = selection.totals.get(&lease.mac);
-            let has_application_download = application_classes.iter().any(|application| {
-                application.mac == lease.mac && application.download_bps.is_some()
-            });
-            let delivery_ifindex = if rates.is_some_and(|rates| rates.download_bps.is_some())
-                || has_application_download
-            {
-                layout
-                    .client_delivery
-                    .get(&lease.mac)
+            let resolved_delivery = layout.client_delivery.get(&lease.mac);
+            let has_resolved_app_download = resolved_delivery.is_some()
+                && application_classes.iter().any(|application| {
+                    application.mac == lease.mac && application.download_bps.is_some()
+                });
+            let has_download_total = resolved_delivery.is_some()
+                && rates.is_some_and(|rates| rates.download_bps.is_some());
+            let delivery_ifindex = if has_download_total || has_resolved_app_download {
+                resolved_delivery
                     .ok_or_else(|| anyhow!("priority_delivery_unknown: missing client port"))?
                     .ifindex
             } else {
@@ -3461,7 +3734,7 @@ impl PriorityRuntime {
                 lease,
                 delivery_ifindex,
                 rates.is_some_and(|rates| rates.upload_bps.is_some()),
-                rates.is_some_and(|rates| rates.download_bps.is_some()),
+                has_download_total,
                 selection.blocked_macs.contains(&lease.mac),
                 generation,
                 expires_ns,
@@ -3536,6 +3809,11 @@ impl PriorityRuntime {
         self.active_plan = Some(plan);
         self.layout = layout;
         self.force_reapply = false;
+        self.refresh_delivery_snapshot();
+        if delivery_changed {
+            // Reclaim stale classes left on a previous bridge port after client roaming.
+            let _ = self.prune_unused_classes_after_flow_reset();
+        }
         if let Err(error) = fs::remove_file(&self.journal_path) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 eprintln!("priority journal remains after committed policy: {error}");
@@ -3543,6 +3821,89 @@ impl PriorityRuntime {
         }
         self.write_evidence("applied")?;
         Ok(selection)
+    }
+
+    fn port_capacities(&self) -> Result<BTreeMap<u32, u64>> {
+        self.ports
+            .iter()
+            .map(|owned| {
+                crate::policy::capacity::effective(
+                    &owned.port.name,
+                    self.agent
+                        .policy_interface_capacity_bps
+                        .get(&owned.port.name)
+                        .copied(),
+                )
+                .map(|capacity| (owned.port.ifindex, capacity.bps))
+                .map_err(|reason| {
+                    anyhow!("priority_capacity_unknown: {}: {reason}", owned.port.name)
+                })
+            })
+            .collect()
+    }
+
+    fn reclaim_drained_inactive_leases(&self, leases: &[ClientSlotLease]) -> Vec<ClientSlotLease> {
+        let inactive_slots = leases
+            .iter()
+            .filter(|lease| !lease.active)
+            .map(|lease| lease.slot)
+            .collect::<BTreeSet<_>>();
+        if inactive_slots.is_empty() {
+            return leases.to_vec();
+        }
+        let mut present_slots = BTreeSet::new();
+        for (dev, major) in std::iter::once((self.config.ifb.as_str(), classid::UPLOAD_MAJOR))
+            .chain(
+                self.ports
+                    .iter()
+                    .map(|port| (port.port.name.as_str(), classid::DOWNLOAD_MAJOR)),
+            )
+        {
+            let Ok(output) = tc(&["-j", "class", "show", "dev", dev]) else {
+                return leases.to_vec();
+            };
+            let Ok(dump) = parse_class_dump(&output, "priority slot reclaim class dump") else {
+                return leases.to_vec();
+            };
+            let Some(entries) = dump.as_array() else {
+                return leases.to_vec();
+            };
+            for entry in entries {
+                let Some(raw) = entry
+                    .get("handle")
+                    .and_then(Value::as_str)
+                    .and_then(parse_classid_text)
+                else {
+                    continue;
+                };
+                if raw >> 16 != major {
+                    continue;
+                }
+                let minor = raw & 0xffff;
+                let slot = if (classid::CLIENT_FIRST..=classid::CLIENT_LAST).contains(&minor) {
+                    Some(minor - classid::CLIENT_FIRST)
+                } else if (classid::DEFAULT_FIRST..=classid::DEFAULT_LAST).contains(&minor) {
+                    Some(minor - classid::DEFAULT_FIRST)
+                } else if (classid::APPLICATION_FIRST..=classid::APPLICATION_LAST).contains(&minor)
+                {
+                    Some((minor - classid::APPLICATION_FIRST) / classid::APPLICATIONS_PER_CLIENT)
+                } else {
+                    None
+                };
+                if let Some(slot) = slot.and_then(|value| u16::try_from(value).ok()) {
+                    present_slots.insert(slot);
+                }
+            }
+        }
+        let drained = inactive_slots
+            .into_iter()
+            .filter(|slot| !present_slots.contains(slot))
+            .collect::<BTreeSet<_>>();
+        if drained.is_empty() {
+            leases.to_vec()
+        } else {
+            priority_slots::reclaim_drained(leases, &drained)
+        }
     }
 
     fn install_plan(&self, plan: &PriorityPlan, changed: &mut Vec<QueueTree>) -> Result<()> {
@@ -3553,20 +3914,15 @@ impl PriorityRuntime {
             for class in tree.classes().map_err(anyhow::Error::msg)? {
                 let classid = classid_text(class.classid);
                 let parent = classid_text(class.parent);
+                let rate = format!("{}bit", class.rate_bps);
+                let ceil = format!("{}bit", class.ceil_bps);
+                let burst = format!("{}b", class.burst_bytes);
+                let cburst = format!("{}b", class.cburst_bytes);
+                let quantum = class.quantum_bytes.to_string();
                 tc(&[
-                    "class",
-                    "replace",
-                    "dev",
-                    dev,
-                    "parent",
-                    &parent,
-                    "classid",
-                    &classid,
-                    "htb",
-                    "rate",
-                    &format!("{}bit", class.rate_bps),
-                    "ceil",
-                    &format!("{}bit", class.rate_bps),
+                    "class", "replace", "dev", dev, "parent", &parent, "classid", &classid, "htb",
+                    "rate", &rate, "ceil", &ceil, "burst", &burst, "cburst", &cburst, "quantum",
+                    &quantum,
                 ])?;
             }
             for client in &tree.clients {
@@ -3710,12 +4066,32 @@ impl PriorityRuntime {
         Ok(())
     }
 
-    pub(crate) fn prune_unused_classes_after_flow_reset(&self) -> Result<()> {
+    pub(crate) fn prune_unused_classes_after_flow_reset(&mut self) -> Result<()> {
         let Some(plan) = self.active_plan.as_ref() else {
             return Ok(());
         };
         for tree in std::iter::once(&plan.upload).chain(plan.downloads.iter()) {
             self.remove_unused_priority_classes(tree)?;
+        }
+        if let Some(active) = self.active.as_mut() {
+            let drained = active
+                .leases
+                .iter()
+                .filter(|lease| !lease.active)
+                .map(|lease| lease.slot)
+                .collect::<BTreeSet<_>>();
+            if !drained.is_empty() {
+                let reclaimed = priority_slots::reclaim_drained(&active.leases, &drained);
+                if reclaimed.len() != active.leases.len() {
+                    active.leases = reclaimed;
+                    let updated = active.clone();
+                    if let Err(error) = self.persist_state(&updated) {
+                        eprintln!(
+                            "priority state persist after slot reclamation failed: {error:#}"
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -3740,25 +4116,21 @@ impl PriorityRuntime {
             .collect::<Vec<_>>();
         let layout = priority_delivery::inspect(&self.agent.interface, &selected.clients)
             .map_err(anyhow::Error::msg)?;
-        let capacities = self
-            .ports
-            .iter()
-            .map(|owned| {
-                self.agent
-                    .policy_interface_capacity_bps
-                    .get(&owned.port.name)
-                    .copied()
-                    .map(|capacity| (owned.port.ifindex, capacity))
-                    .ok_or_else(|| anyhow!("priority_capacity_unknown"))
-            })
-            .collect::<Result<BTreeMap<_, _>>>()?;
+        let capacities = self.port_capacities()?;
         let budgets = leases
             .iter()
             .filter_map(|lease| {
-                selected.totals.get(&lease.mac).map(|rates| ClientBudget {
+                let rates = selected.totals.get(&lease.mac)?;
+                let download_bps = rates
+                    .download_bps
+                    .filter(|_| layout.client_delivery.contains_key(&lease.mac));
+                if rates.upload_bps.is_none() && download_bps.is_none() {
+                    return None;
+                }
+                Some(ClientBudget {
                     lease: lease.clone(),
                     upload_bps: rates.upload_bps,
-                    download_bps: rates.download_bps,
+                    download_bps,
                 })
             })
             .collect::<Vec<_>>();
@@ -3769,17 +4141,28 @@ impl PriorityRuntime {
         let application_budgets = old
             .application_classes
             .iter()
-            .map(|application| {
-                let lease = lease_by_mac
-                    .get(application.mac.as_str())
-                    .ok_or_else(|| anyhow!("priority_state_invalid: missing app client lease"))?;
-                Ok(ApplicationBudget {
-                    lease: (*lease).clone(),
+            .filter_map(|application| {
+                let download_bps = application
+                    .download_bps
+                    .filter(|_| layout.client_delivery.contains_key(&application.mac));
+                if application.upload_bps.is_none() && download_bps.is_none() {
+                    return None;
+                }
+                let lease = match lease_by_mac.get(application.mac.as_str()) {
+                    Some(lease) => *lease,
+                    None => {
+                        return Some(Err(anyhow!(
+                            "priority_state_invalid: missing app client lease"
+                        )));
+                    }
+                };
+                Some(Ok(ApplicationBudget {
+                    lease: lease.clone(),
                     policy_id: application.policy_id.clone(),
                     minor: application.minor,
                     upload_bps: application.upload_bps,
-                    download_bps: application.download_bps,
-                })
+                    download_bps,
+                }))
             })
             .collect::<Result<Vec<_>>>()?;
         let plan = PriorityPlan::build(
@@ -3814,58 +4197,7 @@ impl PriorityRuntime {
     }
 
     fn load_state_any(&self) -> Result<Option<PriorityState>> {
-        let bytes = match fs::read(&self.state_path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        if bytes.len() > MAX_STATE_BYTES {
-            bail!("priority_state_too_large");
-        }
-        let state: PriorityState = serde_json::from_slice(&bytes)?;
-        let identity = state
-            .snapshot
-            .snapshot_identity()
-            .context("priority_state_invalid")?;
-        if state.schema_version != 1
-            || identity.0 != state.gateway_id
-            || identity.1 != state.controller_epoch
-            || identity.2 != state.config_revision
-            || identity.3 != state.bundle_generation
-            || identity.4 != state.checksum
-            || state.generation == 0
-            || state.expires_at_ms < 0
-        {
-            bail!("priority_state_invalid: gateway or snapshot identity mismatch");
-        }
-        for lease in &state.leases {
-            lease.validate().map_err(anyhow::Error::msg)?;
-        }
-        let leases = state
-            .leases
-            .iter()
-            .filter(|lease| lease.active)
-            .map(|lease| (lease.mac.as_str(), lease.slot))
-            .collect::<BTreeMap<_, _>>();
-        let mut app_policies = BTreeSet::new();
-        let mut app_minors = BTreeSet::new();
-        for application in &state.application_classes {
-            let first = classid::APPLICATION_FIRST
-                + u32::from(application.slot) * classid::APPLICATIONS_PER_CLIENT;
-            if application.policy_id.is_empty()
-                || !leases
-                    .get(application.mac.as_str())
-                    .is_some_and(|slot| *slot == application.slot)
-                || application.minor < first
-                || application.minor >= first + classid::APPLICATIONS_PER_CLIENT
-                || (application.upload_bps.is_none() && application.download_bps.is_none())
-                || !app_policies.insert((application.mac.as_str(), application.policy_id.as_str()))
-                || !app_minors.insert((application.mac.as_str(), application.minor))
-            {
-                bail!("priority_state_invalid: application class mapping is inconsistent");
-            }
-        }
-        Ok(Some(state))
+        load_priority_state_from_path(&self.state_path)
     }
 
     fn write_journal(&self, previous: Option<&PriorityState>, next: &PriorityState) -> Result<()> {
@@ -3894,13 +4226,17 @@ impl PriorityRuntime {
         };
         if state.gateway_id != gateway {
             eprintln!(
-                "restoring stale local policy state for gateway {} while waiting for {}",
+                "refusing to restore persisted priority policy state for previous gateway {} while running as {}",
                 state.gateway_id, gateway
             );
+            if let Err(error) = self.invalidate_gateway_mismatch(gateway) {
+                eprintln!("could not clear mismatched priority gateway state: {error:#}");
+            }
+            return None;
         }
         self.force_reapply = true;
         self.active = Some(state.clone());
-        let ack = self.apply_snapshot(&state.snapshot, &state.gateway_id, boot_id, flow_bpf_ready);
+        let ack = self.apply_snapshot(&state.snapshot, gateway, boot_id, flow_bpf_ready);
         if matches!(
             ack,
             PolicyWireFrame::PolicyAck {
@@ -3912,6 +4248,202 @@ impl PriorityRuntime {
         } else {
             None
         }
+    }
+
+    pub(crate) fn reconcile_bridge_membership(
+        &mut self,
+        observation_interfaces: &[(String, i32)],
+    ) -> Result<()> {
+        if self.shutdown_done {
+            return Ok(());
+        }
+        let refreshed = priority_delivery::inspect(&self.agent.interface, &BTreeSet::new())
+            .map_err(anyhow::Error::msg)?;
+        if refreshed.egress_ports.is_empty()
+            || refreshed.egress_ports.len() > 32
+            || refreshed.ingress_ports != refreshed.egress_ports
+        {
+            bail!("priority_delivery_unknown: refreshed LAN layout is invalid");
+        }
+        if refreshed.egress_ports.iter().any(|port| {
+            !observation_interfaces
+                .iter()
+                .any(|(name, ifindex)| name == &port.name && *ifindex as u32 == port.ifindex)
+        }) {
+            bail!(
+                "priority_delivery_unknown: observation hooks do not cover all refreshed LAN ports"
+            );
+        }
+        if refreshed.egress_ports == self.layout.egress_ports
+            && refreshed.ingress_ports == self.layout.ingress_ports
+        {
+            return Ok(());
+        }
+
+        let new_ports_by_ifindex = refreshed
+            .egress_ports
+            .iter()
+            .map(|port| (port.ifindex, port))
+            .collect::<BTreeMap<_, _>>();
+        let old_ports_by_ifindex = self
+            .ports
+            .iter()
+            .map(|owned| (owned.port.ifindex, owned.clone()))
+            .collect::<BTreeMap<_, _>>();
+
+        // 1. Clean up removed ports (and ports whose ifindex changed).
+        for (ifindex, owned) in &old_ports_by_ifindex {
+            let still_present = new_ports_by_ifindex
+                .get(ifindex)
+                .is_some_and(|port| port.name == owned.port.name);
+            if still_present {
+                continue;
+            }
+            {
+                let maps = self
+                    .maps
+                    .lock()
+                    .map_err(|_| anyhow!("priority map lock poisoned"))?;
+                let _ = maps.ingress_ports.delete(&ifindex.to_ne_bytes());
+                let _ = maps.roots.delete(&ifindex.to_ne_bytes());
+            }
+            let dev = owned.port.name.as_str();
+            let exists = nix::net::if_::if_nametoindex(dev).ok() == Some(*ifindex);
+            if exists {
+                let _ = remove_owned_filter_filtered(dev, "ingress", MATCHER_HANDLE_ID, None);
+                if self.clsact_created.contains(dev) {
+                    let ingress_empty = dump_filters(dev, "ingress")
+                        .ok()
+                        .flatten()
+                        .and_then(|value| value.as_array().map(Vec::is_empty))
+                        .unwrap_or(true);
+                    let egress_empty = dump_filters(dev, "egress")
+                        .ok()
+                        .flatten()
+                        .and_then(|value| value.as_array().map(Vec::is_empty))
+                        .unwrap_or(true);
+                    if ingress_empty && egress_empty {
+                        let _ = tc(&["qdisc", "del", "dev", dev, "clsact"]);
+                        self.clsact_created.remove(dev);
+                    }
+                }
+                let _ = self.remove_owned_root(dev, classid::DOWNLOAD_MAJOR, &owned.original_root);
+            }
+            self.owned_roots
+                .remove(&(owned.port.name.clone(), classid::DOWNLOAD_MAJOR));
+            self.matcher_attached
+                .retain(|port| port.ifindex != *ifindex);
+            self.ports.retain(|port| port.port.ifindex != *ifindex);
+        }
+
+        // 2. Attach newly added bridge member ports (preserving foreign filters/qdiscs).
+        let matcher_pin = self.pin_dir.join("matcher");
+        let matcher_pin_str = matcher_pin
+            .to_str()
+            .context("invalid priority matcher pin path")?
+            .to_owned();
+        let priority_str = self.priority.to_string();
+        for port in &refreshed.egress_ports {
+            let already_owned = self
+                .ports
+                .iter()
+                .any(|owned| owned.port.ifindex == port.ifindex && owned.port.name == port.name);
+            if already_owned {
+                continue;
+            }
+            if !valid_runtime_name(&port.name, self.config.allow_initial_namespace) {
+                bail!(
+                    "priority_private_interface_required: added port {} is not allowed",
+                    port.name
+                );
+            }
+            if has_tcx_attachment(port.ifindex) {
+                bail!(
+                    "priority_attach_order_unverified: a TCX program is attached to {}",
+                    port.name
+                );
+            }
+            crate::policy::capacity::effective(
+                &port.name,
+                self.agent
+                    .policy_interface_capacity_bps
+                    .get(&port.name)
+                    .copied(),
+            )
+            .map_err(|reason| anyhow!("priority_capacity_unknown: {}: {reason}", port.name))?;
+            ensure_no_hw_tc_offload(&port.name, false)?;
+            verify_no_foreign_filters_on_hotplug_port(
+                &port.name,
+                self.agent.attach_order.tc_handle,
+            )?;
+            let qdiscs = parse_json(
+                &tc(&["-j", "qdisc", "show", "dev", &port.name])?,
+                "hotplug LAN qdisc",
+            )?;
+            let original_root = capture_original_root(&qdiscs)?;
+            self.add_root(&port.name, classid::DOWNLOAD_MAJOR, &original_root)?;
+            self.ensure_clsact(&port.name)?;
+            if let Err(error) = tc(&[
+                "filter",
+                "add",
+                "dev",
+                &port.name,
+                "ingress",
+                "protocol",
+                "all",
+                "prio",
+                &priority_str,
+                "handle",
+                MATCHER_HANDLE,
+                "bpf",
+                "pinned",
+                &matcher_pin_str,
+                "action",
+                "mirred",
+                "egress",
+                "redirect",
+                "dev",
+                &self.config.ifb,
+            ]) {
+                let _ = self.remove_owned_root(&port.name, classid::DOWNLOAD_MAJOR, &original_root);
+                self.owned_roots
+                    .remove(&(port.name.clone(), classid::DOWNLOAD_MAJOR));
+                return Err(error).with_context(|| {
+                    format!("attach priority matcher on hotplugged {}", port.name)
+                });
+            }
+            self.matcher_attached.push(port.clone());
+            {
+                let maps = self
+                    .maps
+                    .lock()
+                    .map_err(|_| anyhow!("priority map lock poisoned"))?;
+                maps.ingress_ports
+                    .update(&port.ifindex.to_ne_bytes(), &[1], MapFlags::ANY)?;
+                maps.roots
+                    .update(&port.ifindex.to_ne_bytes(), &[1], MapFlags::ANY)?;
+            }
+            self.ports.push(OwnedPort {
+                port: port.clone(),
+                original_root,
+            });
+        }
+
+        self.layout.ingress_ports = refreshed.ingress_ports;
+        self.layout.egress_ports = refreshed.egress_ports;
+        self.layout.client_delivery.retain(|_, port| {
+            self.layout
+                .egress_ports
+                .iter()
+                .any(|current| current.ifindex == port.ifindex && current.name == port.name)
+        });
+        self.force_reapply = true;
+        self.refresh_delivery_snapshot();
+        if let Some(active) = self.active.clone() {
+            let _ = self.apply(&active.snapshot, &active.gateway_id);
+        }
+        let _ = self.write_evidence("reconciled-membership");
+        Ok(())
     }
 
     pub(crate) fn reconcile_saved(
@@ -4008,23 +4540,23 @@ impl PriorityRuntime {
                 "priority_classifier_state_preserved: TC attachments remain, so classifier maps and pins were left in place".to_owned(),
             );
         }
-        if let Ok(classes) = self.wait_for_queue_drain() {
-            if !classes {
-                errors.push(
-                    "HTB leaf queue still has backlog; owned roots and IFB were left in place"
-                        .to_owned(),
+        let drain_timed_out = match self.wait_for_queue_drain() {
+            Ok(true) => false,
+            Ok(false) => {
+                eprintln!(
+                    "priority shutdown: HTB leaf queue drain timed out after 2s; proceeding with owned qdisc and IFB cleanup"
                 );
+                true
             }
-        } else {
-            errors.push(
-                "could not verify HTB queue drain; owned roots and IFB were left in place"
-                    .to_owned(),
-            );
-        }
-        if errors.is_empty()
-            && let Err(error) = self.write_evidence("shutdown")
-        {
-            errors.push(format!("record final queue and BPF counters: {error:#}"));
+            Err(error) => {
+                eprintln!(
+                    "priority shutdown: could not verify HTB queue drain ({error:#}); proceeding with owned qdisc and IFB cleanup"
+                );
+                true
+            }
+        };
+        if let Err(error) = self.write_evidence("shutdown") {
+            eprintln!("priority shutdown: could not record final evidence: {error:#}");
         }
         for name in self.clsact_created.clone() {
             let remaining_filters = ["ingress", "egress"]
@@ -4039,47 +4571,68 @@ impl PriorityRuntime {
                 .iter()
                 .all(|(_, filters)| filters.trim().is_empty());
             if empty {
-                if let Err(error) = tc(&["qdisc", "del", "dev", &name, "clsact"]) {
-                    errors.push(error.to_string());
+                match tc(&["qdisc", "del", "dev", &name, "clsact"]) {
+                    Ok(_) => {
+                        self.clsact_created.remove(&name);
+                    }
+                    Err(error) => errors.push(error.to_string()),
                 }
             } else {
-                errors.push(format!(
-                    "clsact ownership changed on {name}; left it in place; remaining filters: {remaining_filters:?}"
-                ));
+                // Preserve clsact when foreign filters exist (NQM-005).
+                eprintln!(
+                    "priority shutdown: preserved clsact on {name} because filters remain: {remaining_filters:?}"
+                );
             }
         }
-        if errors.is_empty() {
-            let ifb_original_root = self
-                .ifb_original_root
-                .clone()
-                .unwrap_or_else(OriginalQueueRoot::noqueue);
-            for port in &self.ports {
-                if let Err(error) = self.remove_owned_root(
-                    &port.port.name,
-                    classid::DOWNLOAD_MAJOR,
-                    &port.original_root,
-                ) {
-                    errors.push(error.to_string());
-                }
+        let ifb_original_root = self
+            .ifb_original_root
+            .clone()
+            .unwrap_or_else(OriginalQueueRoot::noqueue);
+        for port in self.ports.clone() {
+            if let Err(error) = self.remove_owned_root(
+                &port.port.name,
+                classid::DOWNLOAD_MAJOR,
+                &port.original_root,
+            ) {
+                errors.push(error.to_string());
+            } else {
+                self.owned_roots
+                    .remove(&(port.port.name, classid::DOWNLOAD_MAJOR));
             }
+        }
+        let ifb_name = self.config.ifb.clone();
+        if self
+            .owned_roots
+            .contains(&(ifb_name.clone(), classid::UPLOAD_MAJOR))
+        {
             if let Err(error) =
-                self.remove_owned_root(&self.config.ifb, classid::UPLOAD_MAJOR, &ifb_original_root)
+                self.remove_owned_root(&ifb_name, classid::UPLOAD_MAJOR, &ifb_original_root)
             {
                 errors.push(error.to_string());
+            } else {
+                self.owned_roots
+                    .remove(&(ifb_name.clone(), classid::UPLOAD_MAJOR));
             }
-            if errors.is_empty()
-                && nix::net::if_::if_nametoindex(self.config.ifb.as_str()).ok()
-                    == Some(self.ifb_ifindex)
-            {
-                if let Err(error) = ip(&["link", "del", &self.config.ifb]) {
-                    errors.push(error.to_string());
-                } else {
-                    let _ = observed_ifindexes.delete(&self.ifb_ifindex.to_ne_bytes());
-                }
+        }
+        if self.matcher_attached.is_empty()
+            && !self.ifb_observer_attached
+            && nix::net::if_::if_nametoindex(self.config.ifb.as_str()).ok()
+                == Some(self.ifb_ifindex)
+        {
+            if let Err(error) = ip(&["link", "del", &self.config.ifb]) {
+                errors.push(error.to_string());
+            } else {
+                self.ifb_created = false;
+                self.ifb_ifindex_atomic.store(0, Ordering::Release);
+                let _ = observed_ifindexes.delete(&self.ifb_ifindex.to_ne_bytes());
             }
         }
         let cleanup_path = self.output.with_extension("priority-cleanup.json");
-        let cleanup_record = serde_json::json!({"cleanup_ok":errors.is_empty(),"errors":&errors});
+        let cleanup_record = serde_json::json!({
+            "cleanup_ok": errors.is_empty(),
+            "drain_timed_out": drain_timed_out,
+            "errors": &errors
+        });
         match serde_json::to_vec_pretty(&cleanup_record) {
             Ok(bytes) => {
                 if let Err(error) = fs::write(&cleanup_path, bytes) {
@@ -4142,24 +4695,33 @@ impl PriorityRuntime {
 
     fn queue_backlogs(&self) -> Result<Vec<Value>> {
         let mut result = Vec::new();
-        for dev in std::iter::once(self.config.ifb.as_str())
-            .chain(self.ports.iter().map(|port| port.port.name.as_str()))
-        {
+        for (dev, is_lan_port) in std::iter::once((self.config.ifb.as_str(), false)).chain(
+            self.ports
+                .iter()
+                .map(|port| (port.port.name.as_str(), true)),
+        ) {
             let qdiscs = parse_json(
                 &tc(&["-s", "-j", "qdisc", "show", "dev", dev])?,
                 "qdisc stats",
             )?;
             let entries = qdiscs.as_array().context("qdisc stats not array")?;
             for entry in entries {
-                if entry.get("parent").is_some()
-                    && entry.get("kind").and_then(Value::as_str) == Some("fq_codel")
-                {
-                    result.push(entry.clone());
+                if entry.get("kind").and_then(Value::as_str) != Some("fq_codel") {
+                    continue;
                 }
+                let Some(parent) = entry.get("parent").and_then(Value::as_str) else {
+                    continue;
+                };
+                // On a live router, 51:fffe continuously carries non-policy LAN
+                // bypass traffic; do not block drain on the bypass leaf.
+                if is_lan_port
+                    && parse_classid_text(parent)
+                        == Some((classid::DOWNLOAD_MAJOR << 16) | classid::BYPASS_MINOR)
+                {
+                    continue;
+                }
+                result.push(entry.clone());
             }
-        }
-        if result.is_empty() {
-            bail!("priority_queue_drain_unknown: no owned HTB leaf qdisc stats were returned");
         }
         Ok(result)
     }
@@ -4204,28 +4766,86 @@ impl PriorityRuntime {
 fn allocate_application_classes(
     selection: &PrioritySelection,
     leases: &[ClientSlotLease],
+    previous: &[ActiveApplicationClass],
 ) -> Result<Vec<ActiveApplicationClass>> {
     let leases = leases
         .iter()
         .filter(|lease| lease.active)
         .map(|lease| (lease.mac.as_str(), lease))
         .collect::<BTreeMap<_, _>>();
-    let mut indices = BTreeMap::<String, u32>::new();
-    let mut classes = Vec::with_capacity(selection.application_limits.len());
-    for application in &selection.application_limits {
+    let previous_by_key = previous
+        .iter()
+        .map(|entry| ((entry.mac.as_str(), entry.policy_id.as_str()), entry))
+        .collect::<BTreeMap<_, _>>();
+    let mut previous_minors_by_slot = BTreeMap::<u16, BTreeSet<u32>>::new();
+    for entry in previous {
+        previous_minors_by_slot
+            .entry(entry.slot)
+            .or_default()
+            .insert(entry.minor);
+    }
+
+    let mut assigned_minors = BTreeMap::<u16, BTreeSet<u32>>::new();
+    let mut retained = BTreeMap::<usize, u32>::new();
+    // Pass 1: preserve existing minor IDs for every still-active (mac, policy_id)
+    // so adding or removing unrelated app policies never renumbers live classes.
+    for (idx, application) in selection.application_limits.iter().enumerate() {
         let lease = leases
             .get(application.mac.as_str())
             .ok_or_else(|| anyhow!("priority_application_identity_unresolved"))?;
-        let index = indices.entry(application.mac.clone()).or_default();
-        if *index >= classid::APPLICATIONS_PER_CLIENT {
-            bail!("priority_application_class_capacity: client exceeds 16 active app policies");
-        }
-        let minor = classid::APPLICATION_FIRST
+        let first = classid::APPLICATION_FIRST
             .checked_add(u32::from(lease.slot) * classid::APPLICATIONS_PER_CLIENT)
-            .and_then(|first| first.checked_add(*index))
+            .ok_or_else(|| anyhow!("priority_application_class_capacity"))?;
+        let last = first
+            .checked_add(classid::APPLICATIONS_PER_CLIENT - 1)
             .filter(|minor| *minor <= classid::APPLICATION_LAST)
             .ok_or_else(|| anyhow!("priority_application_class_capacity"))?;
-        *index += 1;
+        if let Some(prev) =
+            previous_by_key.get(&(application.mac.as_str(), application.policy_id.as_str()))
+            && prev.slot == lease.slot
+            && (first..=last).contains(&prev.minor)
+            && assigned_minors
+                .entry(lease.slot)
+                .or_default()
+                .insert(prev.minor)
+        {
+            retained.insert(idx, prev.minor);
+        }
+    }
+
+    // Pass 2: assign free minors to newly added applications, preferring minors
+    // not occupied in the immediately preceding revision to avoid transient
+    // counter carry-over while still reclaiming freed slots when needed.
+    let mut classes = Vec::with_capacity(selection.application_limits.len());
+    for (idx, application) in selection.application_limits.iter().enumerate() {
+        let lease = leases
+            .get(application.mac.as_str())
+            .ok_or_else(|| anyhow!("priority_application_identity_unresolved"))?;
+        let first = classid::APPLICATION_FIRST
+            .checked_add(u32::from(lease.slot) * classid::APPLICATIONS_PER_CLIENT)
+            .ok_or_else(|| anyhow!("priority_application_class_capacity"))?;
+        let last = first
+            .checked_add(classid::APPLICATIONS_PER_CLIENT - 1)
+            .filter(|minor| *minor <= classid::APPLICATION_LAST)
+            .ok_or_else(|| anyhow!("priority_application_class_capacity"))?;
+        let minor = if let Some(&minor) = retained.get(&idx) {
+            minor
+        } else {
+            let occupied = assigned_minors.entry(lease.slot).or_default();
+            let prev_used = previous_minors_by_slot.get(&lease.slot);
+            let candidate = (first..=last)
+                .find(|minor| {
+                    !occupied.contains(minor) && !prev_used.is_some_and(|used| used.contains(minor))
+                })
+                .or_else(|| (first..=last).find(|minor| !occupied.contains(minor)))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "priority_application_class_capacity: client exceeds 16 active app policies"
+                    )
+                })?;
+            occupied.insert(candidate);
+            candidate
+        };
         classes.push(ActiveApplicationClass {
             policy_id: application.policy_id.clone(),
             mac: application.mac.clone(),
@@ -4235,7 +4855,342 @@ fn allocate_application_classes(
             download_bps: application.download_bps,
         });
     }
+    classes.sort_by_key(|class| (class.slot, class.minor));
     Ok(classes)
+}
+
+fn delivery_snapshot_for_layout(layout: &DeliveryLayout) -> DeliverySnapshot {
+    let map = layout
+        .client_delivery
+        .iter()
+        .map(|(mac, port)| (mac.clone(), port.ifindex as i32))
+        .collect();
+    let single_port_fallback = (!layout.bridge && layout.egress_ports.len() == 1)
+        .then(|| layout.egress_ports[0].ifindex as i32);
+    (map, single_port_fallback)
+}
+
+fn sum_metric_opt(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
+fn aggregate_client_class_metrics(
+    tree: &QueueTree,
+    client: &BudgetClass,
+    counters: &BTreeMap<String, ParsedPriorityClassMetrics>,
+) -> ParsedPriorityClassMetrics {
+    let mut total = ParsedPriorityClassMetrics::default();
+    let minors = std::iter::once(client.default_minor).chain(
+        tree.applications
+            .iter()
+            .filter(|app| app.slot == client.slot && app.mac == client.mac)
+            .map(|app| app.minor),
+    );
+    for minor in minors {
+        let classid = format!("{:x}:{:x}", tree.major, minor);
+        let Some(value) = counters.get(&classid) else {
+            continue;
+        };
+        total.bytes = sum_metric_opt(total.bytes, value.bytes);
+        total.packets = sum_metric_opt(total.packets, value.packets);
+        total.drops = sum_metric_opt(total.drops, value.drops);
+        total.overlimits = sum_metric_opt(total.overlimits, value.overlimits);
+    }
+    total
+}
+
+fn clients_needing_download_delivery(selection: &PrioritySelection) -> BTreeSet<String> {
+    let mut clients = BTreeSet::new();
+    for (mac, rates) in &selection.totals {
+        if rates.download_bps.is_some() {
+            clients.insert(mac.clone());
+        }
+    }
+    for application in &selection.application_limits {
+        if application.download_bps.is_some() {
+            clients.insert(application.mac.clone());
+        }
+    }
+    clients
+}
+
+fn mark_pending_download_delivery_results(
+    snapshot: &PolicyWireFrame,
+    selection: &mut PrioritySelection,
+    pending_download_clients: &BTreeSet<String>,
+) {
+    if pending_download_clients.is_empty() {
+        return;
+    }
+    let PolicyWireFrame::PolicySnapshot { policies, .. } = snapshot else {
+        return;
+    };
+    for result in &mut selection.results {
+        if result.status != PolicyResultStatus::Applied {
+            continue;
+        }
+        let affected = policies
+            .iter()
+            .find(|policy| policy.id == result.policy_id)
+            .is_some_and(|policy| {
+                policy.spec.enabled
+                    && policy.spec.action.download_bps.is_some()
+                    && policy
+                        .spec
+                        .selectors
+                        .clients
+                        .iter()
+                        .any(|mac| pending_download_clients.contains(&mac.to_ascii_lowercase()))
+            });
+        if affected {
+            result.status = PolicyResultStatus::Degraded;
+            result.reason_code = Some("priority_delivery_pending".to_owned());
+            result.message = Some(
+                "one or more clients have no resolved bridge delivery port in FDB; download shaping will activate automatically when observed".to_owned(),
+            );
+        }
+    }
+}
+
+fn mark_expired_snapshot_results(selection: &mut PrioritySelection) {
+    for result in &mut selection.results {
+        if result.status == PolicyResultStatus::Applied {
+            result.status = PolicyResultStatus::Failed;
+            result.reason_code = Some("snapshot_expired".to_owned());
+            result.message = Some("the Collector policy snapshot has expired".to_owned());
+        }
+    }
+}
+
+fn validate_application_policy_references(
+    active: &PriorityState,
+    controller_epoch: &str,
+    config_revision: u64,
+    policy_ids: &[String],
+    client_mac: &str,
+    verdict: netqmon_protocol::policy::FlowVerdict,
+    issued_at_ms: i64,
+    expires_at_ms: i64,
+    now_ms: Option<i64>,
+) -> bool {
+    use netqmon_protocol::policy::{FlowVerdict, PolicyActionKind};
+
+    let Some((gateway, epoch, revision, _, _)) = active.snapshot.snapshot_identity() else {
+        return false;
+    };
+    let PolicyWireFrame::PolicySnapshot {
+        policies,
+        schedule_intervals,
+        valid_until_ms,
+        ..
+    } = &active.snapshot
+    else {
+        return false;
+    };
+    if gateway != active.gateway_id
+        || epoch != controller_epoch
+        || revision != config_revision
+        || issued_at_ms >= expires_at_ms
+        || expires_at_ms > *valid_until_ms
+        || policy_ids.is_empty()
+    {
+        return false;
+    }
+    policy_ids.iter().all(|policy_id| {
+        policies.iter().any(|policy| {
+            let schedule_ok = if policy.spec.schedule.is_some() {
+                now_ms.is_some_and(|now| {
+                    crate::policy::schedule::evaluate(
+                        policy,
+                        schedule_intervals,
+                        Some(now),
+                        *valid_until_ms,
+                    ) == crate::policy::schedule::ScheduleState::Active
+                        && schedule_intervals
+                            .iter()
+                            .find(|entry| entry.policy_id == policy.id)
+                            .and_then(|entry| {
+                                entry.intervals.iter().find(|interval| {
+                                    interval.start_ms <= now && now < interval.end_ms
+                                })
+                            })
+                            .is_some_and(|interval| expires_at_ms <= interval.end_ms)
+                })
+            } else {
+                true
+            };
+            policy.id == *policy_id
+                && policy.spec.enabled
+                && schedule_ok
+                && (!policy.spec.selectors.applications.is_empty()
+                    || !policy.spec.selectors.categories.is_empty())
+                && policy
+                    .spec
+                    .selectors
+                    .clients
+                    .iter()
+                    .any(|mac| mac.eq_ignore_ascii_case(client_mac))
+                && match verdict {
+                    FlowVerdict::Shape => {
+                        policy.spec.action.kind == PolicyActionKind::Limit
+                            && active.application_classes.iter().any(|application| {
+                                application.policy_id == *policy_id
+                                    && application.mac.eq_ignore_ascii_case(client_mac)
+                            })
+                    }
+                    FlowVerdict::Block => policy.spec.action.kind == PolicyActionKind::Block,
+                    FlowVerdict::Allow => policy.spec.action.kind == PolicyActionKind::Allow,
+                }
+        })
+    })
+}
+
+fn verify_no_foreign_filters_on_hotplug_port(dev: &str, agent_hook_handle: u32) -> Result<()> {
+    for (hook, expected_program) in [("ingress", "netqmon_ingress"), ("egress", "netqmon_egress")] {
+        let Some(dump) = dump_filters(dev, hook)? else {
+            continue;
+        };
+        let Some(entries) = dump.as_array() else {
+            bail!("priority_tc_conflict: invalid filter dump on {dev} {hook}");
+        };
+        for entry in entries {
+            let is_owned_agent_hook = filter_handle(entry) == Some(agent_hook_handle)
+                && entry.get("kind").and_then(Value::as_str) == Some("bpf")
+                && filter_program_name(entry)
+                    .is_some_and(|name| program_name_matches(name, expected_program));
+            if !is_owned_agent_hook {
+                bail!("priority_tc_conflict: foreign filter exists on {dev} {hook}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_priority_state_from_path(path: &Path) -> Result<Option<PriorityState>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if bytes.len() > MAX_STATE_BYTES {
+        bail!("priority_state_too_large");
+    }
+    let state: PriorityState = serde_json::from_slice(&bytes)?;
+    let identity = state
+        .snapshot
+        .snapshot_identity()
+        .context("priority_state_invalid")?;
+    if state.schema_version != 1
+        || identity.0 != state.gateway_id
+        || identity.1 != state.controller_epoch
+        || identity.2 != state.config_revision
+        || identity.3 != state.bundle_generation
+        || identity.4 != state.checksum
+        || state.generation == 0
+        || state.expires_at_ms < 0
+    {
+        bail!("priority_state_invalid: gateway or snapshot identity mismatch");
+    }
+    for lease in &state.leases {
+        lease.validate().map_err(anyhow::Error::msg)?;
+    }
+    let leases = state
+        .leases
+        .iter()
+        .filter(|lease| lease.active)
+        .map(|lease| (lease.mac.as_str(), lease.slot))
+        .collect::<BTreeMap<_, _>>();
+    let mut app_policies = BTreeSet::new();
+    let mut app_minors = BTreeSet::new();
+    for application in &state.application_classes {
+        let first = classid::APPLICATION_FIRST
+            + u32::from(application.slot) * classid::APPLICATIONS_PER_CLIENT;
+        if application.policy_id.is_empty()
+            || !leases
+                .get(application.mac.as_str())
+                .is_some_and(|slot| *slot == application.slot)
+            || application.minor < first
+            || application.minor >= first + classid::APPLICATIONS_PER_CLIENT
+            || (application.upload_bps.is_none() && application.download_bps.is_none())
+            || !app_policies.insert((application.mac.as_str(), application.policy_id.as_str()))
+            || !app_minors.insert((application.mac.as_str(), application.minor))
+        {
+            bail!("priority_state_invalid: application class mapping is inconsistent");
+        }
+    }
+    Ok(Some(state))
+}
+
+pub(crate) fn load_priority_state_summary(
+    policy_state_path: &Path,
+) -> Option<PriorityStateSummary> {
+    let state_path = policy_state_path.with_extension("priority-state.json");
+    let journal_path = policy_state_path.with_extension("priority-journal.json");
+    let state = load_priority_state_from_path(&state_path).ok().flatten()?;
+    Some(PriorityStateSummary {
+        gateway_id: state.gateway_id,
+        config_revision: state.config_revision,
+        bundle_generation: state.bundle_generation,
+        checksum: state.checksum,
+        active_leases: state.leases.iter().filter(|lease| lease.active).count(),
+        journal_pending: journal_path.exists(),
+    })
+}
+
+pub(crate) fn has_valid_priority_state(policy_state_path: &Path) -> bool {
+    let state_path = policy_state_path.with_extension("priority-state.json");
+    load_priority_state_from_path(&state_path)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+pub(crate) fn unlock_priority_cleanup(agent: &AgentConfig) -> Result<(), String> {
+    let journal_path = agent
+        .policy_state_path
+        .with_extension("priority-journal.json");
+    let config = (|| -> Result<RuntimeConfig> {
+        if let Some(path) =
+            std::env::var_os("NETQMON_QOS_PRIORITY_CONFIG").filter(|value| !value.is_empty())
+        {
+            return Ok(serde_json::from_slice(&fs::read(path)?)?);
+        }
+        let ifindex = nix::net::if_::if_nametoindex(agent.interface.as_str())?;
+        let namespace = fs::read_link("/proc/self/ns/net")?;
+        RuntimeConfig::automatic(ifindex, &namespace.to_string_lossy())
+    })();
+
+    if let Ok(config) = config {
+        let evidence_path = config.output.with_extension("priority-runtime.json");
+        let evidence = read_recovery_evidence(&evidence_path);
+        // If a live agent process currently owns the priority runtime, it watches
+        // policy_disabled_path and bypasses enforcement within 1s; do not tear
+        // down live kernel qdiscs out from under it.
+        if ensure_recovery_owner_exited(&evidence).is_ok() {
+            if let Ok(layout) = priority_delivery::inspect(&agent.interface, &BTreeSet::new()) {
+                let ifaces = recovery_interfaces(&agent.interfaces, &layout);
+                let _ = recover_stale_priority_resources(
+                    &layout,
+                    &config.ifb,
+                    &ifaces,
+                    agent.attach_order.tc_handle,
+                    &evidence_path,
+                    &journal_path,
+                    &config.output.with_extension("priority-recovery.json"),
+                );
+            }
+            // Explicit operator unlock removes any remaining priority journal so
+            // recovery/startup is unblocked even if the journal was corrupted.
+            remove_recovered_journal(&journal_path).map_err(|error| format!("{error:#}"))?;
+        }
+    } else if journal_path.exists() {
+        remove_recovered_journal(&journal_path).map_err(|error| format!("{error:#}"))?;
+    }
+    Ok(())
 }
 
 impl Drop for PriorityRuntime {
@@ -4971,5 +5926,434 @@ mod priority_recovery_gate_tests {
         assert!(has_legacy_netqmon_policy(&old_block_only));
         let other_table = serde_json::json!({"table":{"family":"ip","name":"netqmon_policy"}});
         assert!(!has_legacy_netqmon_policy(&other_table));
+    }
+
+    #[test]
+    fn truncated_priority_agent_comm_is_recognized_as_live_owner() {
+        assert_eq!(
+            classify_pin_owner(4242, 7, Some("netqmon-agent\n"), None),
+            PinOwnerState::Live
+        );
+        assert_eq!(
+            classify_pin_owner(4242, 7, Some("netqmon-agent-p\n"), None),
+            PinOwnerState::Live
+        );
+        assert_eq!(
+            classify_pin_owner(4242, 7, Some("netqmon-agent-x\n"), None),
+            PinOwnerState::Stale
+        );
+    }
+
+    #[test]
+    fn recovery_interfaces_include_bridge_member_ports() {
+        let layout = super::DeliveryLayout {
+            capture_interface: "br-lan".to_owned(),
+            bridge: true,
+            ingress_ports: vec![
+                super::QueuePort {
+                    name: "lan1".to_owned(),
+                    ifindex: 10,
+                },
+                super::QueuePort {
+                    name: "wlan0".to_owned(),
+                    ifindex: 11,
+                },
+            ],
+            egress_ports: vec![
+                super::QueuePort {
+                    name: "lan1".to_owned(),
+                    ifindex: 10,
+                },
+                super::QueuePort {
+                    name: "wlan0".to_owned(),
+                    ifindex: 11,
+                },
+            ],
+            client_delivery: std::collections::BTreeMap::new(),
+            unresolved_clients: std::collections::BTreeMap::new(),
+        };
+        let interfaces = super::recovery_interfaces(&["br-lan".to_owned()], &layout);
+        assert_eq!(interfaces, vec!["br-lan", "lan1", "wlan0"]);
+    }
+
+    #[test]
+    fn fq_codel_omitted_ecn_parses_as_noecn_and_pfifo_fast_is_supported() {
+        let noecn_options = serde_json::json!({
+            "limit": 10240,
+            "flows": 1024,
+            "quantum": 1514,
+            "target": 4999,
+            "interval": 99999,
+            "memory_limit": 33_554_432,
+            "drop_batch": 64
+        });
+        let args = fq_codel_options(&noecn_options).expect("omitted ecn means noecn");
+        assert!(args.iter().any(|arg| arg == "noecn"));
+
+        let pfifo_root = serde_json::json!([
+            {"kind":"pfifo_fast","handle":"0:","root":true,"options":{"bands":3,"priomap":[1,2,2,2]}}
+        ]);
+        let captured = capture_original_root(&pfifo_root).expect("pfifo_fast root accepted");
+        assert_eq!(captured.kind, "pfifo_fast");
+        assert!(captured.options.is_null());
+        assert!(super::valid_original_root(&captured));
+
+        let mq_pfifo = serde_json::json!([
+            {"kind":"mq","handle":"0:","root":true,"options":{}},
+            {"kind":"pfifo_fast","handle":"0:","parent":":1","options":{"bands":3}},
+            {"kind":"pfifo_fast","handle":"0:","parent":":2","options":{"bands":3}}
+        ]);
+        let captured_mq = capture_original_root(&mq_pfifo).expect("mq with pfifo_fast leaves");
+        assert_eq!(captured_mq.kind, "mq");
+        assert_eq!(captured_mq.mq_leaves.len(), 2);
+        assert!(super::valid_original_root(&captured_mq));
+    }
+
+    #[test]
+    fn valid_journal_reconciles_when_kernel_is_clean_but_corrupt_journal_is_preserved() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let journal = directory.path().join("policy-state.priority-journal.json");
+        let recovery = directory.path().join("evidence.priority-recovery.json");
+
+        std::fs::write(&journal, b"corrupt-non-json").unwrap();
+        assert!(
+            !super::reconcile_clean_kernel_journal(
+                &journal,
+                &recovery,
+                Some("boot-a"),
+                None,
+                false
+            )
+            .unwrap()
+        );
+        assert!(journal.exists());
+
+        std::fs::write(
+            &journal,
+            br#"{"schema_version":1,"previous":null,"next":{"config_revision":1},"interfaces":["nqt1","eth0"]}"#,
+        )
+        .unwrap();
+        assert!(
+            super::reconcile_clean_kernel_journal(&journal, &recovery, Some("boot-a"), None, true)
+                .unwrap()
+        );
+        assert!(!journal.exists());
+        assert!(recovery.exists());
+    }
+
+    #[test]
+    fn unrelated_scheduled_policy_does_not_reject_flow_command_for_another_app() {
+        use netqmon_protocol::policy::{
+            FlowVerdict, PolicyScheduleInterval, PolicyScheduleIntervals, PolicySnapshotEntry,
+            PolicyWireFrame,
+        };
+        const NOW: i64 = 1_800_000_000_000;
+        let app_a: PolicySnapshotEntry = serde_json::from_value(serde_json::json!({
+            "id": "app-a",
+            "spec": {
+                "schema_version": 1, "gateway_id": "gw-test", "name": "app-a",
+                "enabled": true, "priority": 100,
+                "selectors": {"clients": ["02:00:00:00:aa:01"], "applications": ["youtube"]},
+                "network": {"scope": "internet", "direction": "both"},
+                "action": {"type": "limit", "upload_bps": 2_000_000, "download_bps": 4_000_000}
+            }
+        }))
+        .unwrap();
+        let app_b: PolicySnapshotEntry = serde_json::from_value(serde_json::json!({
+            "id": "app-b",
+            "spec": {
+                "schema_version": 1, "gateway_id": "gw-test", "name": "app-b",
+                "enabled": true, "priority": 100,
+                "selectors": {"clients": ["02:00:00:00:aa:02"], "applications": ["gaming"]},
+                "network": {"scope": "internet", "direction": "both"},
+                "action": {"type": "block"},
+                "schedule": {"timezone": "UTC", "windows": [{"days": ["mon"], "start": "09:00", "end": "10:00"}]}
+            }
+        }))
+        .unwrap();
+        let snapshot = PolicyWireFrame::snapshot(
+            "gw-test".to_owned(),
+            "00000000-0000-4000-8000-000000000001".to_owned(),
+            5,
+            1,
+            NOW,
+            NOW + 600_000,
+            vec![app_a, app_b],
+            vec![PolicyScheduleIntervals {
+                policy_id: "app-b".to_owned(),
+                intervals: vec![PolicyScheduleInterval {
+                    start_ms: NOW - 10_000,
+                    end_ms: NOW + 5_000,
+                }],
+            }],
+        )
+        .unwrap();
+        let (_, epoch, rev, gen_id, checksum) = snapshot.snapshot_identity().unwrap();
+        let active = super::PriorityState {
+            schema_version: 1,
+            gateway_id: "gw-test".to_owned(),
+            controller_epoch: epoch.to_owned(),
+            config_revision: rev,
+            bundle_generation: gen_id,
+            checksum: checksum.to_owned(),
+            snapshot: snapshot.clone(),
+            leases: vec![super::ClientSlotLease {
+                mac: "02:00:00:00:aa:01".to_owned(),
+                slot: 0,
+                active: true,
+            }],
+            application_classes: vec![super::ActiveApplicationClass {
+                policy_id: "app-a".to_owned(),
+                mac: "02:00:00:00:aa:01".to_owned(),
+                slot: 0,
+                minor: crate::policy::classid::APPLICATION_FIRST,
+                upload_bps: Some(2_000_000),
+                download_bps: Some(4_000_000),
+            }],
+            generation: 1,
+            // Global transition is in 5s because of unrelated policy app-b!
+            expires_at_ms: NOW + 5_000,
+        };
+
+        // FlowCommand for unscheduled app-a has 30s TTL (> 5s global boundary) and MUST succeed.
+        assert!(super::validate_application_policy_references(
+            &active,
+            epoch,
+            rev,
+            &["app-a".to_owned()],
+            "02:00:00:00:aa:01",
+            FlowVerdict::Shape,
+            NOW,
+            NOW + 30_000,
+            Some(NOW),
+        ));
+        // FlowCommand for scheduled app-b beyond app-b's own 5s interval end MUST fail.
+        assert!(!super::validate_application_policy_references(
+            &active,
+            epoch,
+            rev,
+            &["app-b".to_owned()],
+            "02:00:00:00:aa:02",
+            FlowVerdict::Block,
+            NOW,
+            NOW + 30_000,
+            Some(NOW),
+        ));
+        // FlowCommand for scheduled app-b within app-b's own 5s interval end succeeds.
+        assert!(super::validate_application_policy_references(
+            &active,
+            epoch,
+            rev,
+            &["app-b".to_owned()],
+            "02:00:00:00:aa:02",
+            FlowVerdict::Block,
+            NOW,
+            NOW + 5_000,
+            Some(NOW),
+        ));
+        // FlowCommand exceeding valid_until_ms still fails.
+        assert!(!super::validate_application_policy_references(
+            &active,
+            epoch,
+            rev,
+            &["app-a".to_owned()],
+            "02:00:00:00:aa:01",
+            FlowVerdict::Shape,
+            NOW,
+            NOW + 600_001,
+            Some(NOW),
+        ));
+    }
+
+    #[test]
+    fn application_class_minors_stay_stable_across_add_and_remove() {
+        use crate::policy::priority_selection::{ApplicationRates, PrioritySelection};
+        let lease = super::ClientSlotLease {
+            mac: "02:00:00:00:aa:01".to_owned(),
+            slot: 2,
+            active: true,
+        };
+        let make_selection = |ids: &[&str]| PrioritySelection {
+            totals: std::collections::BTreeMap::new(),
+            application_limits: ids
+                .iter()
+                .map(|id| ApplicationRates {
+                    mac: lease.mac.clone(),
+                    policy_id: (*id).to_owned(),
+                    upload_bps: Some(2_000_000),
+                    download_bps: Some(4_000_000),
+                })
+                .collect(),
+            clients: std::collections::BTreeSet::from([lease.mac.clone()]),
+            blocked_macs: std::collections::BTreeSet::new(),
+            results: Vec::new(),
+            next_transition_ms: None,
+        };
+
+        let first = super::allocate_application_classes(
+            &make_selection(&["app-b", "app-c"]),
+            std::slice::from_ref(&lease),
+            &[],
+        )
+        .unwrap();
+        let b_minor = first.iter().find(|c| c.policy_id == "app-b").unwrap().minor;
+        let c_minor = first.iter().find(|c| c.policy_id == "app-c").unwrap().minor;
+
+        // Inserting alphabetically earlier "app-a" and removing "app-b" must keep "app-c" at c_minor!
+        let second = super::allocate_application_classes(
+            &make_selection(&["app-a", "app-c"]),
+            std::slice::from_ref(&lease),
+            &first,
+        )
+        .unwrap();
+        assert_eq!(
+            second
+                .iter()
+                .find(|c| c.policy_id == "app-c")
+                .unwrap()
+                .minor,
+            c_minor
+        );
+        let a_minor = second
+            .iter()
+            .find(|c| c.policy_id == "app-a")
+            .unwrap()
+            .minor;
+        assert_ne!(a_minor, c_minor);
+        assert_ne!(a_minor, b_minor);
+    }
+
+    #[test]
+    fn client_total_metrics_aggregate_default_and_application_child_classes() {
+        let tree = super::QueueTree {
+            port: super::QueuePort {
+                name: "lan1".to_owned(),
+                ifindex: 10,
+            },
+            major: crate::policy::classid::DOWNLOAD_MAJOR,
+            capacity_bps: 100_000_000,
+            clients: vec![
+                super::BudgetClass {
+                    mac: "02:00:00:00:aa:01".to_owned(),
+                    slot: 0,
+                    parent_minor: 0x100,
+                    default_minor: 0x200,
+                    rate_bps: 10_000_000,
+                },
+                super::BudgetClass {
+                    mac: "02:00:00:00:aa:02".to_owned(),
+                    slot: 1,
+                    parent_minor: 0x101,
+                    default_minor: 0x201,
+                    rate_bps: 10_000_000,
+                },
+            ],
+            applications: vec![
+                crate::policy::priority_plan::ApplicationClass {
+                    mac: "02:00:00:00:aa:01".to_owned(),
+                    slot: 0,
+                    policy_id: "app-video".to_owned(),
+                    minor: 0x1000,
+                    rate_bps: 4_000_000,
+                },
+                crate::policy::priority_plan::ApplicationClass {
+                    mac: "02:00:00:00:aa:01".to_owned(),
+                    slot: 0,
+                    policy_id: "app-game".to_owned(),
+                    minor: 0x1001,
+                    rate_bps: 2_000_000,
+                },
+                crate::policy::priority_plan::ApplicationClass {
+                    mac: "02:00:00:00:aa:02".to_owned(),
+                    slot: 1,
+                    policy_id: "app-other".to_owned(),
+                    minor: 0x1010,
+                    rate_bps: 2_000_000,
+                },
+            ],
+        };
+        let counters = std::collections::BTreeMap::from([
+            (
+                "51:200".to_owned(),
+                super::ParsedPriorityClassMetrics {
+                    bytes: Some(1000),
+                    packets: Some(10),
+                    drops: Some(1),
+                    overlimits: Some(2),
+                },
+            ),
+            (
+                "51:1000".to_owned(),
+                super::ParsedPriorityClassMetrics {
+                    bytes: Some(2500),
+                    packets: Some(25),
+                    drops: Some(3),
+                    overlimits: Some(4),
+                },
+            ),
+            (
+                "51:1001".to_owned(),
+                super::ParsedPriorityClassMetrics {
+                    bytes: Some(500),
+                    packets: Some(5),
+                    drops: Some(0),
+                    overlimits: Some(1),
+                },
+            ),
+            (
+                "51:1010".to_owned(),
+                super::ParsedPriorityClassMetrics {
+                    bytes: Some(99_999),
+                    packets: Some(999),
+                    drops: Some(99),
+                    overlimits: Some(99),
+                },
+            ),
+        ]);
+
+        let agg = super::aggregate_client_class_metrics(&tree, &tree.clients[0], &counters);
+        assert_eq!(agg.bytes, Some(4000));
+        assert_eq!(agg.packets, Some(40));
+        assert_eq!(agg.drops, Some(4));
+        assert_eq!(agg.overlimits, Some(7));
+    }
+
+    #[test]
+    fn upload_only_and_block_only_clients_do_not_require_download_delivery() {
+        use crate::policy::priority_selection::{PrioritySelection, TotalRates};
+        let selection = PrioritySelection {
+            totals: std::collections::BTreeMap::from([
+                (
+                    "02:00:00:00:aa:01".to_owned(),
+                    TotalRates {
+                        upload_bps: Some(5_000_000),
+                        download_bps: None,
+                        policy_ids: std::collections::BTreeSet::from(["up-only".to_owned()]),
+                    },
+                ),
+                (
+                    "02:00:00:00:aa:02".to_owned(),
+                    TotalRates {
+                        upload_bps: None,
+                        download_bps: Some(10_000_000),
+                        policy_ids: std::collections::BTreeSet::from(["down-only".to_owned()]),
+                    },
+                ),
+            ]),
+            application_limits: Vec::new(),
+            clients: std::collections::BTreeSet::from([
+                "02:00:00:00:aa:01".to_owned(),
+                "02:00:00:00:aa:02".to_owned(),
+                "02:00:00:00:aa:03".to_owned(),
+            ]),
+            blocked_macs: std::collections::BTreeSet::from(["02:00:00:00:aa:03".to_owned()]),
+            results: Vec::new(),
+            next_transition_ms: None,
+        };
+        let download_clients = super::clients_needing_download_delivery(&selection);
+        assert_eq!(
+            download_clients,
+            std::collections::BTreeSet::from(["02:00:00:00:aa:02".to_owned()])
+        );
     }
 }

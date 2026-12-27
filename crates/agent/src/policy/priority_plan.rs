@@ -13,6 +13,26 @@ use super::{
 };
 
 const STRUCTURAL_CAPACITY_BPS: u64 = 100_000_000_000;
+const MIN_HTB_BURST_BYTES: u64 = 2_000;
+const MAX_HTB_BURST_BYTES: u64 = 16 * 1024 * 1024;
+const MIN_HTB_QUANTUM_BYTES: u32 = 1_600;
+const MAX_HTB_QUANTUM_BYTES: u32 = 60_000;
+pub(crate) const HTB_R2Q: u32 = 10;
+
+pub(crate) fn htb_burst_bytes(rate_bps: u64) -> u64 {
+    // HTB receives a 100 ms token budget, clamped above an Ethernet frame
+    // and capped at 16 MiB so 100 Gbps structural roots never overflow to 0b.
+    (rate_bps / 80).clamp(MIN_HTB_BURST_BYTES, MAX_HTB_BURST_BYTES)
+}
+
+pub(crate) fn htb_quantum_bytes(rate_bps: u64) -> u32 {
+    // Keep HTB quantum within Linux sch_htb's [MTU, 60000] warning-free range.
+    u32::try_from((rate_bps / 80).clamp(
+        u64::from(MIN_HTB_QUANTUM_BYTES),
+        u64::from(MAX_HTB_QUANTUM_BYTES),
+    ))
+    .unwrap_or(MAX_HTB_QUANTUM_BYTES)
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct ClientBudget {
@@ -62,6 +82,168 @@ pub(crate) struct ClassSpec {
     pub classid: u32,
     pub parent: u32,
     pub rate_bps: u64,
+    pub ceil_bps: u64,
+    pub burst_bytes: u64,
+    pub cburst_bytes: u64,
+    pub quantum_bytes: u32,
+}
+
+impl ClassSpec {
+    fn new(classid: u32, parent: u32, rate_bps: u64, ceil_bps: u64) -> Self {
+        let rate_bps = rate_bps.min(ceil_bps);
+        let burst_bytes = htb_burst_bytes(rate_bps);
+        let cburst_bytes = htb_burst_bytes(ceil_bps).max(burst_bytes);
+        let quantum_bytes = htb_quantum_bytes(rate_bps);
+        Self {
+            classid,
+            parent,
+            rate_bps,
+            ceil_bps,
+            burst_bytes,
+            cburst_bytes,
+            quantum_bytes,
+        }
+    }
+}
+
+fn split_root_children_rates(
+    capacity_bps: u64,
+    clients: &[BudgetClass],
+) -> (u64, BTreeMap<u16, u64>) {
+    let mut client_rates = BTreeMap::new();
+    if clients.is_empty() {
+        return (capacity_bps, client_rates);
+    }
+    let capacity_bytes = capacity_bps / 8;
+    let bypass_reserve_bytes = (capacity_bytes / 32)
+        .clamp(1, 125_000)
+        .min(capacity_bytes / 2);
+    let client_pool_bytes = capacity_bytes.saturating_sub(bypass_reserve_bytes);
+    let total_client_bytes = clients
+        .iter()
+        .map(|client| u128::from(client.rate_bps / 8))
+        .sum::<u128>();
+    if total_client_bytes <= u128::from(client_pool_bytes) {
+        let mut used_bytes = 0_u64;
+        for client in clients {
+            let bytes = client.rate_bps / 8;
+            client_rates.insert(client.slot, bytes * 8);
+            used_bytes = used_bytes.saturating_add(bytes);
+        }
+        let bypass_bytes = capacity_bytes.saturating_sub(used_bytes).max(1);
+        return (bypass_bytes * 8, client_rates);
+    }
+
+    let count = clients.len() as u64;
+    let distributable = client_pool_bytes.saturating_sub(count);
+    let mut allocated = 0_u64;
+    let mut remainders = Vec::with_capacity(clients.len());
+    for client in clients {
+        let max_bytes = (client.rate_bps / 8).max(1);
+        let weighted = u128::from(distributable) * u128::from(max_bytes);
+        let extra = u64::try_from(weighted / total_client_bytes).unwrap_or(0);
+        let remainder = weighted % total_client_bytes;
+        let bytes = 1_u64.saturating_add(extra).min(max_bytes);
+        client_rates.insert(client.slot, bytes * 8);
+        allocated = allocated.saturating_add(bytes);
+        remainders.push((remainder, client.slot, max_bytes));
+    }
+    remainders.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    let mut leftover = client_pool_bytes.saturating_sub(allocated);
+    for (_, slot, max_bytes) in remainders {
+        if leftover == 0 {
+            break;
+        }
+        if let Some(rate) = client_rates.get_mut(&slot)
+            && *rate / 8 < max_bytes
+        {
+            *rate += 8;
+            allocated = allocated.saturating_add(1);
+            leftover -= 1;
+        }
+    }
+    let bypass_bytes = capacity_bytes.saturating_sub(allocated).max(1);
+    (bypass_bytes * 8, client_rates)
+}
+
+fn split_client_leaf_rates(
+    parent_rate_bps: u64,
+    parent_ceil_bps: u64,
+    default_minor: u32,
+    applications: &[&ApplicationClass],
+) -> (u64, BTreeMap<u32, u64>) {
+    let mut app_rates = BTreeMap::new();
+    if applications.is_empty() {
+        return (parent_rate_bps, app_rates);
+    }
+
+    let parent_bytes = (parent_rate_bps / 8).max(1);
+    let total_app_bytes = applications
+        .iter()
+        .map(|application| u128::from(application.rate_bps / 8))
+        .sum::<u128>();
+    if total_app_bytes < u128::from(parent_bytes) {
+        let mut used_bytes = 0_u64;
+        for application in applications {
+            let bytes = (application.rate_bps / 8).max(1);
+            app_rates.insert(application.minor, bytes * 8);
+            used_bytes = used_bytes.saturating_add(bytes);
+        }
+        let default_bytes = parent_bytes.saturating_sub(used_bytes).max(1);
+        return (default_bytes * 8, app_rates);
+    }
+
+    // In Linux sch_htb, leaf classes transmit up to their own `rate` without
+    // borrowing from their parent. Keep default + application guaranteed rates
+    // within `parent_rate_bps <= parent_ceil_bps` while preserving each leaf's
+    // own `ceil_bps`.
+    let leaf_count = (applications.len() + 1) as u64;
+    let default_max_bytes = (parent_ceil_bps / 8).max(1);
+    let total_weight = u128::from(default_max_bytes) + total_app_bytes;
+    let distributable = parent_bytes.saturating_sub(leaf_count);
+    let mut allocated = 0_u64;
+    let mut remainders = Vec::with_capacity(applications.len() + 1);
+
+    let default_weighted = u128::from(distributable) * u128::from(default_max_bytes);
+    let default_extra = u64::try_from(default_weighted / total_weight).unwrap_or(0);
+    let mut default_bytes = 1_u64.saturating_add(default_extra).min(default_max_bytes);
+    allocated = allocated.saturating_add(default_bytes);
+    remainders.push((
+        default_weighted % total_weight,
+        default_minor,
+        default_max_bytes,
+    ));
+
+    for application in applications {
+        let max_bytes = (application.rate_bps / 8).max(1);
+        let weighted = u128::from(distributable) * u128::from(max_bytes);
+        let extra = u64::try_from(weighted / total_weight).unwrap_or(0);
+        let bytes = 1_u64.saturating_add(extra).min(max_bytes);
+        app_rates.insert(application.minor, bytes * 8);
+        allocated = allocated.saturating_add(bytes);
+        remainders.push((weighted % total_weight, application.minor, max_bytes));
+    }
+
+    remainders.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    let mut leftover = parent_bytes.saturating_sub(allocated);
+    for (_, minor, max_bytes) in remainders {
+        if leftover == 0 {
+            break;
+        }
+        if minor == default_minor {
+            if default_bytes < max_bytes {
+                default_bytes += 1;
+                leftover -= 1;
+            }
+        } else if let Some(rate) = app_rates.get_mut(&minor)
+            && *rate / 8 < max_bytes
+        {
+            *rate += 8;
+            leftover -= 1;
+        }
+    }
+
+    (default_bytes * 8, app_rates)
 }
 
 impl QueueTree {
@@ -73,22 +255,6 @@ impl QueueTree {
         {
             return Err("priority_tree_invalid: root metadata".to_owned());
         }
-        let root = self.major << 16;
-        let ancestor = root | classid::ROOT_MINOR;
-        let mut result = vec![
-            ClassSpec {
-                classid: ancestor,
-                parent: root,
-                rate_bps: self.capacity_bps,
-            },
-            ClassSpec {
-                classid: ClassId::leaf(self.major, classid::BYPASS_MINOR)
-                    .map_err(str::to_owned)?
-                    .raw(),
-                parent: ancestor,
-                rate_bps: self.capacity_bps,
-            },
-        ];
         let mut macs = BTreeSet::new();
         let mut slots = BTreeSet::new();
         let mut application_minors = BTreeSet::new();
@@ -107,19 +273,6 @@ impl QueueTree {
             {
                 return Err("priority_tree_invalid: client budget or class ancestry".to_owned());
             }
-            let parent = root | client.parent_minor;
-            result.push(ClassSpec {
-                classid: parent,
-                parent: ancestor,
-                rate_bps: client.rate_bps,
-            });
-            result.push(ClassSpec {
-                classid: ClassId::leaf(self.major, client.default_minor)
-                    .map_err(str::to_owned)?
-                    .raw(),
-                parent,
-                rate_bps: client.rate_bps,
-            });
         }
         for application in &self.applications {
             let client = self
@@ -135,13 +288,70 @@ impl QueueTree {
             {
                 return Err("priority_tree_invalid: application leaf or parent rate".to_owned());
             }
-            result.push(ClassSpec {
-                classid: ClassId::leaf(self.major, application.minor)
+        }
+
+        let root = self.major << 16;
+        let ancestor = root | classid::ROOT_MINOR;
+        let (bypass_rate_bps, client_parent_rates) =
+            split_root_children_rates(self.capacity_bps, &self.clients);
+        let mut result = vec![
+            ClassSpec::new(ancestor, root, self.capacity_bps, self.capacity_bps),
+            ClassSpec::new(
+                ClassId::leaf(self.major, classid::BYPASS_MINOR)
                     .map_err(str::to_owned)?
                     .raw(),
-                parent: root | client.parent_minor,
-                rate_bps: application.rate_bps,
-            });
+                ancestor,
+                bypass_rate_bps,
+                self.capacity_bps,
+            ),
+        ];
+        for client in &self.clients {
+            let parent = root | client.parent_minor;
+            let parent_rate_bps = client_parent_rates
+                .get(&client.slot)
+                .copied()
+                .unwrap_or(client.rate_bps);
+            let client_apps = self
+                .applications
+                .iter()
+                .filter(|application| {
+                    application.mac == client.mac && application.slot == client.slot
+                })
+                .collect::<Vec<_>>();
+            let (default_rate_bps, app_leaf_rates) = split_client_leaf_rates(
+                parent_rate_bps,
+                client.rate_bps,
+                client.default_minor,
+                &client_apps,
+            );
+            result.push(ClassSpec::new(
+                parent,
+                ancestor,
+                parent_rate_bps,
+                client.rate_bps,
+            ));
+            result.push(ClassSpec::new(
+                ClassId::leaf(self.major, client.default_minor)
+                    .map_err(str::to_owned)?
+                    .raw(),
+                parent,
+                default_rate_bps,
+                client.rate_bps,
+            ));
+            for application in client_apps {
+                let app_rate_bps = app_leaf_rates
+                    .get(&application.minor)
+                    .copied()
+                    .unwrap_or(application.rate_bps);
+                result.push(ClassSpec::new(
+                    ClassId::leaf(self.major, application.minor)
+                        .map_err(str::to_owned)?
+                        .raw(),
+                    parent,
+                    app_rate_bps,
+                    application.rate_bps,
+                ));
+            }
         }
         Ok(result)
     }
@@ -417,6 +627,7 @@ mod tests {
                 (budgets[0].lease.mac.clone(), a),
                 (budgets[1].lease.mac.clone(), b),
             ]),
+            unresolved_clients: BTreeMap::new(),
         };
         (
             layout,
@@ -446,8 +657,12 @@ mod tests {
                 .unwrap();
             assert_eq!(bypass.parent, 0x00510001);
             assert_eq!(leaf.parent, 0x00510100 + slot as u32);
-            assert_eq!(bypass.rate_bps, 100_000_000);
-            assert_eq!(leaf.rate_bps, 16_000_000);
+            assert_eq!(bypass.ceil_bps, 100_000_000);
+            assert_eq!(leaf.ceil_bps, 16_000_000);
+            assert_eq!(bypass.rate_bps + leaf.rate_bps, 100_000_000);
+            assert!(bypass.burst_bytes >= MIN_HTB_BURST_BYTES);
+            assert!(leaf.cburst_bytes >= leaf.burst_bytes);
+            assert!((MIN_HTB_QUANTUM_BYTES..=MAX_HTB_QUANTUM_BYTES).contains(&leaf.quantum_bytes));
             assert!(!classes.iter().any(|c| c.parent == bypass.classid));
         }
     }
@@ -556,15 +771,130 @@ mod tests {
             .unwrap();
         assert_eq!(upload_app.parent, upload_parent.classid);
         assert_eq!(upload_default.parent, upload_parent.classid);
-        assert_eq!(upload_app.rate_bps, 4_000_000);
-        assert_eq!(upload_default.rate_bps, upload_parent.rate_bps);
+        assert_eq!(upload_app.ceil_bps, 4_000_000);
+        assert_eq!(upload_default.ceil_bps, upload_parent.ceil_bps);
+        assert_eq!(
+            upload_app.rate_bps + upload_default.rate_bps,
+            upload_parent.rate_bps
+        );
+        assert!(upload_app.rate_bps + upload_default.rate_bps <= upload_parent.ceil_bps);
 
         let download = plan.downloads[0].classes().unwrap();
+        let download_parent = download
+            .iter()
+            .find(|class| class.classid == 0x0051_0100 + u32::from(lease.slot))
+            .unwrap();
         let download_app = download
             .iter()
             .find(|class| class.classid == 0x0051_0000 + app_minor)
             .unwrap();
-        assert_eq!(download_app.rate_bps, 6_000_000);
+        let download_default = download
+            .iter()
+            .find(|class| class.classid == 0x0051_0200 + u32::from(lease.slot))
+            .unwrap();
+        assert_eq!(download_app.ceil_bps, 6_000_000);
+        assert_eq!(download_default.ceil_bps, download_parent.ceil_bps);
         assert_eq!(download_app.parent, 0x0051_0100 + u32::from(lease.slot));
+        assert!(download_app.rate_bps + download_default.rate_bps <= download_parent.ceil_bps);
+    }
+
+    #[test]
+    fn leaf_guaranteed_rates_never_exceed_parent_ceil_even_when_apps_oversubscribe() {
+        let (layout, ifb, mut budgets, capacities) = fixture();
+        budgets[0].upload_bps = Some(10_000_000);
+        budgets[0].download_bps = Some(10_000_000);
+        let lease = budgets[0].lease.clone();
+        let base_minor = classid::APPLICATION_FIRST + u32::from(lease.slot) * 16;
+        let apps = vec![
+            ApplicationBudget {
+                lease: lease.clone(),
+                policy_id: "app-a".to_owned(),
+                minor: base_minor,
+                upload_bps: Some(6_000_000),
+                download_bps: Some(6_000_000),
+            },
+            ApplicationBudget {
+                lease: lease.clone(),
+                policy_id: "app-b".to_owned(),
+                minor: base_minor + 1,
+                upload_bps: Some(6_000_000),
+                download_bps: Some(6_000_000),
+            },
+        ];
+        let plan = PriorityPlan::build(
+            &layout,
+            ifb,
+            STRUCTURAL_CAPACITY_BPS,
+            &capacities,
+            &budgets[..1],
+            &apps,
+        )
+        .unwrap();
+
+        for classes in [
+            plan.upload.classes().unwrap(),
+            plan.downloads[0].classes().unwrap(),
+        ] {
+            let root = &classes[0];
+            assert_eq!(root.rate_bps, root.ceil_bps);
+            assert!(root.burst_bytes >= MIN_HTB_BURST_BYTES);
+            assert!(root.burst_bytes <= MAX_HTB_BURST_BYTES);
+            assert!(root.cburst_bytes >= root.burst_bytes);
+            assert!((MIN_HTB_QUANTUM_BYTES..=MAX_HTB_QUANTUM_BYTES).contains(&root.quantum_bytes));
+
+            let level2_sum: u64 = classes
+                .iter()
+                .filter(|class| class.parent == root.classid)
+                .map(|class| class.rate_bps)
+                .sum();
+            assert!(level2_sum <= root.ceil_bps);
+
+            let client_parent = classes
+                .iter()
+                .find(|class| class.classid & 0xffff == 0x0100 + u32::from(lease.slot))
+                .unwrap();
+            let leaf_specs = classes
+                .iter()
+                .filter(|class| class.parent == client_parent.classid)
+                .collect::<Vec<_>>();
+            assert_eq!(leaf_specs.len(), 3);
+            let leaf_rate_sum: u64 = leaf_specs.iter().map(|class| class.rate_bps).sum();
+            assert!(
+                leaf_rate_sum <= client_parent.ceil_bps,
+                "leaf rate sum {leaf_rate_sum} exceeded parent ceil {}",
+                client_parent.ceil_bps
+            );
+            assert!(leaf_rate_sum <= client_parent.rate_bps);
+            for leaf in leaf_specs {
+                assert!(leaf.rate_bps > 0);
+                assert!(leaf.rate_bps <= leaf.ceil_bps);
+                assert!(leaf.burst_bytes >= MIN_HTB_BURST_BYTES);
+                assert!(leaf.cburst_bytes >= leaf.burst_bytes);
+                assert!(
+                    (MIN_HTB_QUANTUM_BYTES..=MAX_HTB_QUANTUM_BYTES).contains(&leaf.quantum_bytes)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn burst_and_quantum_stay_sane_from_minimum_rate_to_100g_structural_root() {
+        for rate in [
+            8,
+            MIN_POLICY_CAPACITY_BPS,
+            1_000_000,
+            10_000_000,
+            1_000_000_000,
+            STRUCTURAL_CAPACITY_BPS,
+        ] {
+            let burst = htb_burst_bytes(rate);
+            let quantum = htb_quantum_bytes(rate);
+            assert!((MIN_HTB_BURST_BYTES..=MAX_HTB_BURST_BYTES).contains(&burst));
+            assert!((MIN_HTB_QUANTUM_BYTES..=MAX_HTB_QUANTUM_BYTES).contains(&quantum));
+        }
+        assert_eq!(
+            htb_burst_bytes(STRUCTURAL_CAPACITY_BPS),
+            MAX_HTB_BURST_BYTES
+        );
     }
 }

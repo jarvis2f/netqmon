@@ -24,6 +24,7 @@ pub(crate) struct DeliveryLayout {
     pub ingress_ports: Vec<QueuePort>,
     pub egress_ports: Vec<QueuePort>,
     pub client_delivery: BTreeMap<String, QueuePort>,
+    pub unresolved_clients: BTreeMap<String, usize>,
 }
 
 pub(crate) fn inspect(lan: &str, selected: &BTreeSet<String>) -> Result<DeliveryLayout, String> {
@@ -101,6 +102,7 @@ fn inspect_at(
     }
     let bindings = if bridge { fdb()? } else { Vec::new() };
     let mut deliveries = BTreeMap::new();
+    let mut unresolved_clients = BTreeMap::new();
     for (text, mac) in selected {
         let matching = if bridge {
             bindings
@@ -112,10 +114,8 @@ fn inspect_at(
             BTreeSet::from([ports[0].ifindex])
         };
         if matching.len() != 1 {
-            return Err(format!(
-                "priority_delivery_unknown: client {text} has {} verified LAN delivery ports",
-                matching.len()
-            ));
+            unresolved_clients.insert(text, matching.len());
+            continue;
         }
         let ifindex = *matching.first().unwrap();
         deliveries.insert(
@@ -129,6 +129,7 @@ fn inspect_at(
         ingress_ports: ports.clone(),
         egress_ports: ports,
         client_delivery: deliveries,
+        unresolved_clients,
     })
 }
 
@@ -186,17 +187,56 @@ mod tests {
     #[test]
     fn unresolved_multiport_or_unreadable_fdb_cannot_duplicate_a_budget() {
         let root = fixture();
-        let mac = "02:00:00:00:00:01".parse::<MacAddress>().unwrap();
-        let selected = BTreeSet::from([mac.to_string()]);
-        for entries in [
-            vec![],
-            vec![
-                BridgeFdbEntry { mac, ifindex: 10 },
-                BridgeFdbEntry { mac, ifindex: 11 },
-            ],
-        ] {
-            assert!(inspect_at(root.path(), "lan", &selected, || Ok(entries)).is_err());
-        }
+        let online = "02:00:00:00:00:01".parse::<MacAddress>().unwrap();
+        let offline = "02:00:00:00:00:02".parse::<MacAddress>().unwrap();
+        let selected = BTreeSet::from([online.to_string(), offline.to_string()]);
+
+        // Offline/aged-out client is recorded as unresolved without failing online clients.
+        let partial = inspect_at(root.path(), "lan", &selected, || {
+            Ok(vec![BridgeFdbEntry {
+                mac: online,
+                ifindex: 10,
+            }])
+        })
+        .unwrap();
+        assert_eq!(partial.client_delivery[&online.to_string()].ifindex, 10);
+        assert!(!partial.client_delivery.contains_key(&offline.to_string()));
+        assert_eq!(
+            partial.unresolved_clients.get(&offline.to_string()),
+            Some(&0)
+        );
+
+        // Ambiguous multi-port client never enters client_delivery and never duplicates a budget.
+        let ambiguous = inspect_at(root.path(), "lan", &selected, || {
+            Ok(vec![
+                BridgeFdbEntry {
+                    mac: online,
+                    ifindex: 10,
+                },
+                BridgeFdbEntry {
+                    mac: offline,
+                    ifindex: 10,
+                },
+                BridgeFdbEntry {
+                    mac: offline,
+                    ifindex: 11,
+                },
+            ])
+        })
+        .unwrap();
+        assert_eq!(ambiguous.client_delivery[&online.to_string()].ifindex, 10);
+        assert!(!ambiguous.client_delivery.contains_key(&offline.to_string()));
+        assert_eq!(
+            ambiguous.unresolved_clients.get(&offline.to_string()),
+            Some(&2)
+        );
+
+        // Empty selected set (e.g. upload-only or block-only snapshot) succeeds with empty FDB.
+        let empty = inspect_at(root.path(), "lan", &BTreeSet::new(), || Ok(Vec::new())).unwrap();
+        assert!(empty.client_delivery.is_empty());
+        assert!(empty.unresolved_clients.is_empty());
+
+        // Unreadable FDB still fails closed.
         assert!(
             inspect_at(root.path(), "lan", &selected, || Err(
                 "FDB read failed".to_owned()

@@ -48,11 +48,15 @@ struct {
     __type(key, __u32);
     __type(value, __u8);
 } qos_priority_roots SEC(".maps");
+struct qos_priority_counter {
+    __u64 packets;
+    __u64 bytes;
+};
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 8);
     __type(key, __u32);
-    __type(value, struct qos_path_value);
+    __type(value, struct qos_priority_counter);
 } qos_priority_counters SEC(".maps");
 
 struct qos_internal_prefix_key {
@@ -87,7 +91,7 @@ enum qos_packet_kind {
 
 static __always_inline void qos_priority_count(struct __sk_buff *skb, __u32 slot)
 {
-    struct qos_path_value *counter = bpf_map_lookup_elem(&qos_priority_counters, &slot);
+    struct qos_priority_counter *counter = bpf_map_lookup_elem(&qos_priority_counters, &slot);
     if (counter) {
         __sync_fetch_and_add(&counter->packets, 1);
         __sync_fetch_and_add(&counter->bytes, skb->len);
@@ -252,7 +256,9 @@ static NETQMON_BPF_SUBPROGRAM int qos_priority_egress(struct __sk_buff *skb)
     __u32 ifindex = skb->ifindex;
     if (!bpf_map_lookup_elem(&qos_priority_roots, &ifindex))
         return TC_ACT_OK;
+#ifdef NETQMON_QOS_PATH_PROBE
     qos_path_observe(skb, NETQMON_HOOK_QOS_EGRESS_PRE);
+#endif
     struct qos_client_assignment *client = qos_priority_client(skb, 0);
     __u64 now = client ? bpf_ktime_get_ns() : 0;
     int client_valid = client ? qos_priority_assignment_valid(client) : 0;
@@ -286,8 +292,11 @@ static NETQMON_BPF_SUBPROGRAM int qos_priority_egress(struct __sk_buff *skb)
         return TC_ACT_SHOT;
     }
     if (client->delivery_ifindex != ifindex) {
+        /* Client roamed to another bridge port or frame exited before FDB
+         * reconcile updated delivery_ifindex. Keep bypass priority 51:fffe
+         * and record the mismatch instead of blackholing client traffic. */
         qos_priority_count(skb, 5);
-        return TC_ACT_SHOT;
+        return TC_ACT_OK;
     }
     skb->priority = client->download_classid;
     qos_priority_count(skb, 2);
@@ -326,7 +335,9 @@ int netqmon_qos_priority_match(struct __sk_buff *skb)
 SEC("tc")
 int netqmon_qos_priority_ifb(struct __sk_buff *skb)
 {
+#ifdef NETQMON_QOS_PATH_PROBE
     qos_path_observe(skb, NETQMON_HOOK_EGRESS);
+#endif
     return -1;
 }
 #endif

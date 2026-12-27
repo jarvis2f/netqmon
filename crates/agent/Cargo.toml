@@ -13,7 +13,7 @@ qos-compatibility-poc = []
 # Stage 2 read-only packet-path evidence, never a policy capability.
 qos-client-path-probe = []
 # Opt-in client backend; runtime activation requires an explicit runtime config.
-qos-client-priority = ["qos-client-path-probe"]
+qos-client-priority = []
 
 [dependencies]
 anyhow = "1.0.104"

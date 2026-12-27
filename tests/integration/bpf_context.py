@@ -23,7 +23,8 @@ VARIANTS = {
     "default": [],
     "path": ["NETQMON_QOS_PATH_PROBE"],
     "poc": ["NETQMON_QOS_POC"],
-    "priority": ["NETQMON_QOS_PATH_PROBE", "NETQMON_QOS_PRIORITY"],
+    "priority": ["NETQMON_QOS_PRIORITY"],
+    "priority-path": ["NETQMON_QOS_PATH_PROBE", "NETQMON_QOS_PRIORITY"],
     "all": ["NETQMON_QOS_PATH_PROBE", "NETQMON_QOS_PRIORITY", "NETQMON_QOS_POC"],
 }
 CLIENT_MAC = bytes.fromhex("020000000001")
@@ -352,7 +353,7 @@ def check_client_priority_packets(pins, work):
     bypass_class = 0x0051fffe
     for delivery, flags, incoming, action, outgoing in (
         (1, 2, upload_class, 0, download_class),
-        (2, 2, upload_class, 2, bypass_class),
+        (2, 2, upload_class, 0, bypass_class),
         (1, 0, application_class, 0, application_class),
         (1, 0, upload_class, 0, bypass_class),
     ):

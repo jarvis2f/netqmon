@@ -380,7 +380,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         )
     })()
     .map_err(|error| AgentError::Runtime(format!("QoS client path probe: {error:#}")))?;
-    #[cfg(feature = "qos-client-priority")]
+    #[cfg(all(feature = "qos-client-priority", feature = "qos-client-path-probe"))]
     if let Some(probe) = &qos_path_probe {
         priority_maps
             .lock()
@@ -561,6 +561,23 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         );
     }
     let shared_network = Arc::new(network.clone());
+    #[cfg(feature = "qos-client-priority")]
+    let (priority_delivery_handle, priority_ifb_ifindex) = qos_priority_runtime
+        .as_ref()
+        .and_then(|runtime| runtime.lock().ok())
+        .map_or((None, None), |runtime| {
+            (
+                Some(runtime.delivery_snapshot_handle()),
+                Some(runtime.ifb_ifindex_handle()),
+            )
+        });
+    #[cfg(feature = "qos-client-priority")]
+    let (priority_membership_tx, priority_membership_rx) = if qos_priority_runtime.is_some() {
+        let (tx, rx) = tokio::sync::watch::channel::<Option<Vec<(String, i32)>>>(None);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let policy_receiver = crate::policy::receiver::PolicyReceiver::spawn(
         config.clone(),
         session_boot_id.clone(),
@@ -575,6 +592,8 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         Arc::clone(&shutdown),
         #[cfg(feature = "qos-client-priority")]
         qos_priority_runtime.clone(),
+        #[cfg(feature = "qos-client-priority")]
+        priority_membership_rx,
     );
     let observation_names = observation_interfaces
         .iter()
@@ -998,6 +1017,26 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                                 }
                                 last_interface_reconcile_error = Some(detail);
                             }
+                            #[cfg(feature = "qos-client-priority")]
+                            if let Some(ifb_atomic) = &priority_ifb_ifindex {
+                                let ifb_ifindex = ifb_atomic.load(Ordering::Acquire);
+                                if ifb_ifindex != 0
+                                    && let Err(error) = skeleton.maps.observed_ifindexes.update(
+                                        &ifb_ifindex.to_ne_bytes(),
+                                        &[1],
+                                        MapFlags::ANY,
+                                    )
+                                {
+                                    observed_map_ready = false;
+                                    let detail = format!(
+                                        "could not restore Priority IFB observed index {ifb_ifindex}: {error}"
+                                    );
+                                    if last_interface_reconcile_error.as_ref() != Some(&detail) {
+                                        log_warn(log_level, format_args!("{detail}"));
+                                    }
+                                    last_interface_reconcile_error = Some(detail);
+                                }
+                            }
                             if observed_map_ready {
                                 let attached = match active_backend {
                                     tc::ActiveBackend::Tcx => {
@@ -1049,6 +1088,13 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                                                     "reattached {active_backend} observation hooks to {names} after interface change"
                                                 ),
                                             );
+                                            #[cfg(feature = "qos-client-priority")]
+                                            if interfaces_changed
+                                                && let Some(tx) = &priority_membership_tx
+                                            {
+                                                let _ =
+                                                    tx.send(Some(observation_interfaces.clone()));
+                                            }
                                         }
                                     }
                                     Err(error) => {
@@ -1284,10 +1330,10 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                         .filter(|event| event.state == FlowState::End)
                         .count() as u64;
                     #[cfg(feature = "qos-client-priority")]
-                    let priority_delivery_snapshot = qos_priority_runtime
+                    let priority_delivery_snapshot = priority_delivery_handle
                         .as_ref()
-                        .and_then(|runtime| runtime.lock().ok())
-                        .map(|runtime| runtime.client_delivery_map());
+                        .and_then(|handle| handle.lock().ok())
+                        .map(|snapshot| snapshot.clone());
                     for mut delta in runtime_update.deltas {
                         if let Some(flow) = normalize_with_current_conntrack(
                             &delta.key,
@@ -1698,7 +1744,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
             })
             .err()
     });
-    #[cfg(feature = "qos-client-priority")]
+    #[cfg(all(feature = "qos-client-priority", feature = "qos-client-path-probe"))]
     if let Some(probe) = &qos_path_probe {
         priority_maps
             .lock()

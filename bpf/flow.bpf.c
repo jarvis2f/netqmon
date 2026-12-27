@@ -1186,7 +1186,9 @@ static NETQMON_BPF_SUBPROGRAM int qos_priority_finish_egress(struct __sk_buff *s
 #endif
         action = qos_priority_egress(skb);
     }
+#ifdef NETQMON_QOS_PATH_PROBE
     qos_path_observe(skb, NETQMON_HOOK_EGRESS);
+#endif
     return action;
 }
 #endif
