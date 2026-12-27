@@ -4497,12 +4497,13 @@ exec "$NETQMON_TC_REAL" "$@"
         let (_directory, config, mut topology) = executor_context();
         topology.capabilities.client_limit = PolicyCapability::Supported;
         let mut runner = FakeNftRunner::default();
+        let initial = limit_snapshot(1);
         assert_eq!(
             ack_status(&process_with_fake(
                 &config,
                 &topology,
                 &mut runner,
-                &limit_snapshot(1)
+                &initial
             )),
             PolicyAckStatus::Applied
         );
@@ -4514,8 +4515,8 @@ exec "$NETQMON_TC_REAL" "$@"
         saved.boot_id = Some("previous-boot-id".to_owned());
         state::persist(&config.policy_state_path, &saved).unwrap();
 
-        // Re-applying after reboot treats previous shaping as absent and succeeds.
-        let restore_ack = process_with_fake(&config, &topology, &mut runner, &limit_snapshot(1));
+        // Re-applying the same persisted snapshot after reboot treats previous shaping as absent and succeeds.
+        let restore_ack = process_with_fake(&config, &topology, &mut runner, &initial);
         assert_eq!(ack_status(&restore_ack), PolicyAckStatus::Applied);
         assert!(restore_ack.validate().is_ok());
 
