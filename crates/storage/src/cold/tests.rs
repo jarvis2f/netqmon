@@ -1135,6 +1135,101 @@ fn failed_directory_sync_invalidates_the_generation_hint() {
 }
 
 #[test]
+fn session_compact_merges_bounded_batch_of_busy_hour_exceeding_working_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _) = SessionArchive::open(dir.path()).unwrap();
+    let archive = archive.with_cow_threshold(0); // force COW delta so supersession is exercised
+    let hour = 9 * HOUR_MS;
+
+    let mut generation = None;
+    let mut batches: Vec<Vec<ColdSessionRow>> = Vec::new();
+    for part_idx in 0..3u64 {
+        let rows: Vec<ColdSessionRow> = (0..6_000u64)
+            .map(|i| {
+                let seq_id = part_idx * 6_000 + i;
+                let started = hour + seq_id as i64;
+                make_session(1, started, started + 60_000, seq_id)
+            })
+            .collect();
+        let manifest = archive
+            .cow_replace(
+                generation,
+                &rows,
+                &BTreeSet::new(),
+                SessionArchiveState::default(),
+            )
+            .unwrap();
+        generation = Some(manifest.generation);
+        batches.push(rows);
+    }
+
+    // Supersede a session in the first part via COW delta.
+    let mut updated = batches[0][42].clone();
+    updated.upload_bytes = 999_999;
+    updated.revision = 2;
+    let manifest = archive
+        .cow_replace(
+            generation,
+            std::slice::from_ref(&updated),
+            &BTreeSet::new(),
+            SessionArchiveState::default(),
+        )
+        .unwrap();
+    assert_eq!(manifest.entries.len(), 4);
+    assert!(manifest.total_rows > super::session::MAX_COMPACTION_WORKING_SET_ROWS);
+    assert!(!manifest.superseded_sessions.is_empty());
+
+    let untouched_id = batches[2][7].session_id.clone();
+    let before_updated = archive
+        .lookup_session(&updated.session_id)
+        .unwrap()
+        .unwrap();
+    let before_untouched = archive.lookup_session(&untouched_id).unwrap().unwrap();
+
+    // First compaction merges a bounded subset (<= MAX_COMPACTION_WORKING_SET_ROWS).
+    assert!(archive.compact().unwrap());
+    let after_first = archive.pin_for_query().unwrap().unwrap();
+    assert_eq!(after_first.manifest.entries.len(), 2);
+    assert!(
+        after_first
+            .manifest
+            .entries
+            .iter()
+            .all(|e| e.row_count <= super::session::MAX_COMPACTION_WORKING_SET_ROWS)
+    );
+    drop(after_first);
+    assert_eq!(
+        archive
+            .lookup_session(&updated.session_id)
+            .unwrap()
+            .unwrap(),
+        before_updated
+    );
+    assert_eq!(
+        archive.lookup_session(&untouched_id).unwrap().unwrap(),
+        before_untouched
+    );
+
+    // Remaining parts no longer fit together; compaction terminates cleanly.
+    assert!(!archive.compact().unwrap());
+
+    // Reopen and verify exact rows are preserved.
+    drop(archive);
+    let (reopened, _) = SessionArchive::open(dir.path()).unwrap();
+    assert_eq!(
+        reopened
+            .lookup_session(&updated.session_id)
+            .unwrap()
+            .unwrap(),
+        before_updated
+    );
+    assert_eq!(
+        reopened.lookup_session(&untouched_id).unwrap().unwrap(),
+        before_untouched
+    );
+}
+
+#[test]
 fn contrib_compact_reduces_busy_hour_exceeding_working_set_and_preserves_supersession() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _) = ContribArchive::open(dir.path()).unwrap();

@@ -444,16 +444,25 @@ fn memsim_override_intervals_control_prune_and_checkpoint() {
 
 #[test]
 fn compaction_trigger_matches_part_count_safety_limit() {
-    assert!(!super::compaction_parts_exceeded(4, 25, 25, 512));
-    assert!(super::compaction_parts_exceeded(513, 0, 0, 512));
-    assert!(super::compaction_parts_exceeded(0, 513, 0, 512));
-    assert!(super::compaction_parts_exceeded(0, 0, 513, 512));
-    assert!(!super::compaction_parts_exceeded(
-        usize::MAX,
-        usize::MAX,
-        usize::MAX,
-        0
-    ));
+    assert!(!super::compaction_needs_for_counts(4, 25, 25, 512).any());
+    assert!(super::compaction_needs_for_counts(513, 0, 0, 512).any());
+    assert!(super::compaction_needs_for_counts(0, 513, 0, 512).any());
+    assert!(super::compaction_needs_for_counts(0, 0, 513, 512).any());
+    assert!(!super::compaction_needs_for_counts(usize::MAX, usize::MAX, usize::MAX, 0).any());
+
+    // Per-archive view: only the archive over the threshold needs early compaction.
+    let needs = super::compaction_needs_for_counts(4, 513, 25, 512);
+    assert!(needs.sessions && !needs.traffic && !needs.contrib && needs.any());
+    let all = super::compaction_needs_for_counts(600, 600, 600, 512);
+    assert_eq!(
+        all,
+        super::ArchiveCompactionNeeds {
+            traffic: true,
+            sessions: true,
+            contrib: true,
+        }
+    );
+    assert!(!super::compaction_needs_for_counts(4, 513, 25, 0).any());
 }
 
 #[test]

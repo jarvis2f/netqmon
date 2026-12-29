@@ -532,6 +532,34 @@ struct SupersededPartitionCache {
 
 const SESSION_METADATA_CACHE_CAPACITY: usize = 128;
 
+/// Picks the parts of one hour bucket to merge within `MAX_COMPACTION_WORKING_SET_ROWS`.
+///
+/// Mirrors the contribution archive: merge the whole bucket when it fits, otherwise the
+/// smallest parts that fit, so a busy bucket larger than the bound still converges.
+fn select_compaction_batch(parts: &[ColdPartEntry]) -> Option<Vec<ColdPartEntry>> {
+    let has_delta = parts.iter().any(|p| p.is_cow_delta);
+    let total_rows: u64 = parts.iter().map(|p| p.row_count).sum();
+    if (parts.len() > 1 || has_delta) && total_rows <= MAX_COMPACTION_WORKING_SET_ROWS {
+        return Some(parts.to_vec());
+    }
+
+    let mut ordered: Vec<&ColdPartEntry> = parts.iter().collect();
+    ordered.sort_by_key(|p| (p.row_count, p.seq));
+    let mut selected = Vec::new();
+    let mut selected_rows = 0u64;
+    for part in ordered {
+        if selected_rows.saturating_add(part.row_count) <= MAX_COMPACTION_WORKING_SET_ROWS {
+            selected_rows = selected_rows.saturating_add(part.row_count);
+            selected.push(part.clone());
+        }
+    }
+    if selected.len() > 1 || selected.first().is_some_and(|p| p.is_cow_delta) {
+        Some(selected)
+    } else {
+        None
+    }
+}
+
 pub(crate) struct SessionArchive {
     store: ColdManifestStore<SessionArchiveState>,
     cow_threshold: std::sync::atomic::AtomicUsize,
@@ -973,6 +1001,7 @@ impl SessionArchive {
     }
 
     /// Merges multi-part / COW-delta partitions within the compaction working-set bound.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn compact(&self) -> io::Result<bool> {
         let Some(snapshot) = self.store.pin_for_query()? else {
             return Ok(false);
@@ -986,16 +1015,25 @@ impl SessionArchive {
                 .push(entry.clone());
         }
 
-        let target = by_part.into_iter().find(|(_, parts)| {
-            let has_delta = parts.iter().any(|p| p.is_cow_delta);
-            let total_rows: u64 = parts.iter().map(|p| p.row_count).sum();
-            (parts.len() > 1 || has_delta) && total_rows <= MAX_COMPACTION_WORKING_SET_ROWS
-        });
+        let target = by_part
+            .into_iter()
+            .filter_map(|(key, parts)| {
+                let selected = select_compaction_batch(&parts)?;
+                Some((key, parts.len(), selected))
+            })
+            .max_by(|(key_a, total_a, sel_a), (key_b, total_b, sel_b)| {
+                sel_a
+                    .len()
+                    .cmp(&sel_b.len())
+                    .then_with(|| total_a.cmp(total_b))
+                    .then_with(|| key_b.cmp(key_a))
+            });
 
-        let Some(((gw, hour), mut parts)) = target else {
+        let Some(((gw, hour), _, mut parts)) = target else {
             return Ok(false);
         };
         parts.sort_by_key(|p| p.seq);
+        let selected_seqs: BTreeSet<u64> = parts.iter().map(|p| p.seq).collect();
 
         let mut merged: BTreeMap<String, (u64, ColdSessionRow)> = BTreeMap::new();
         for part in &parts {
@@ -1026,7 +1064,9 @@ impl SessionArchive {
         let mut next_entries: Vec<ColdPartEntry> = manifest
             .entries
             .iter()
-            .filter(|e| !(e.gateway_id == gw && e.hour_bucket_ms == hour))
+            .filter(|e| {
+                !(e.gateway_id == gw && e.hour_bucket_ms == hour && selected_seqs.contains(&e.seq))
+            })
             .cloned()
             .collect();
 
