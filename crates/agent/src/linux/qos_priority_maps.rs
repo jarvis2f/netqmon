@@ -13,6 +13,7 @@ use serde::Serialize;
 use crate::{
     identity::MacAddress,
     policy::{classid, priority_slots::ClientSlotLease},
+    topology::{NetworkPrefix, SegmentRole, TopologySnapshot},
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -185,75 +186,21 @@ impl PriorityMaps {
     pub(super) fn configure_internal_networks(
         &mut self,
         config: &crate::config::AgentConfig,
+        topology: Option<&TopologySnapshot>,
     ) -> Result<()> {
         if self.configured_internal_v4 || self.configured_internal_v6 {
             bail!("priority_internal_networks_already_configured");
         }
-        let configured = config
-            .topology_networks
-            .iter()
-            .filter(|network| matches!(network.role.as_str(), "lan" | "routed_lan" | "tunnel"))
-            .map(|network| network.subnet.as_str())
-            .collect::<Vec<_>>();
-        let mut v4 = BTreeSet::new();
-        let mut v6 = BTreeSet::new();
-        for prefix in [
-            "0.0.0.0/8",
-            "10.0.0.0/8",
-            "100.64.0.0/10",
-            "127.0.0.0/8",
-            "169.254.0.0/16",
-            "172.16.0.0/12",
-            "192.168.0.0/16",
-            "224.0.0.0/4",
-            "255.255.255.255/32",
-        ]
-        .into_iter()
-        .chain(configured.iter().copied())
-        {
-            let (address, prefix) = parse_network_prefix(prefix)?;
-            if let IpAddr::V4(address) = address {
-                let mut key = [0_u8; 20];
-                key[..4].copy_from_slice(&u32::from(prefix).to_ne_bytes());
-                key[4..8].copy_from_slice(&address.octets());
-                v4.insert(key);
-            }
-        }
-        for prefix in ["::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8"]
-            .into_iter()
-            .chain(configured.iter().copied())
-        {
-            let (address, prefix) = parse_network_prefix(prefix)?;
-            if let IpAddr::V6(address) = address {
-                let mut key = [0_u8; 20];
-                key[..4].copy_from_slice(&u32::from(prefix).to_ne_bytes());
-                key[4..20].copy_from_slice(&address.octets());
-                v6.insert(key);
-            }
-        }
-        self.configured_internal_v4 = configured.iter().any(|prefix| {
-            prefix
-                .parse::<IpAddr>()
-                .is_ok_and(|address| address.is_ipv4())
-                || prefix.split_once('/').is_some_and(|(address, _)| {
-                    address.parse::<IpAddr>().is_ok_and(|a| a.is_ipv4())
-                })
-        });
-        self.configured_internal_v6 = configured.iter().any(|prefix| {
-            prefix
-                .split_once('/')
-                .is_some_and(|(address, _)| address.parse::<IpAddr>().is_ok_and(|a| a.is_ipv6()))
-        });
-        if v4.len() > 256 || v6.len() > 256 {
-            bail!("priority_internal_networks_limit_exceeded");
-        }
-        publish_prefixes(&self.internal_v4, &v4)?;
-        publish_prefixes(&self.internal_v6, &v6)?;
+        let plan = collect_internal_networks(config, topology)?;
+        self.configured_internal_v4 = plan.has_internal_v4;
+        self.configured_internal_v6 = plan.has_internal_v6;
+        publish_prefixes(&self.internal_v4, &plan.v4)?;
+        publish_prefixes(&self.internal_v6, &plan.v6)?;
         Ok(())
     }
 
     pub(super) fn client_block_networks_ready(&self) -> bool {
-        self.configured_internal_v4 && self.configured_internal_v6
+        self.configured_internal_v4 || self.configured_internal_v6
     }
 
     pub(super) fn prepare(&self, entries: Vec<ClientMapEntry>) -> Result<PreparedClients> {
@@ -498,6 +445,160 @@ fn internal_prefix_map_abi(map: &MapHandle) -> bool {
             .is_ok_and(|info| info.info.map_flags & libbpf_rs::libbpf_sys::BPF_F_NO_PREALLOC != 0)
 }
 
+struct InternalNetworkPlan {
+    v4: BTreeSet<[u8; 20]>,
+    v6: BTreeSet<[u8; 20]>,
+    has_internal_v4: bool,
+    has_internal_v6: bool,
+}
+
+impl InternalNetworkPlan {
+    fn ready(&self) -> bool {
+        self.has_internal_v4 || self.has_internal_v6
+    }
+}
+
+fn lpm_prefix_key(prefix: NetworkPrefix) -> [u8; 20] {
+    let mut key = [0_u8; 20];
+    key[..4].copy_from_slice(&u32::from(prefix.prefix_length).to_ne_bytes());
+    match prefix.network {
+        IpAddr::V4(address) => key[4..8].copy_from_slice(&address.octets()),
+        IpAddr::V6(address) => key[4..20].copy_from_slice(&address.octets()),
+    }
+    key
+}
+
+fn is_link_local(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+fn collect_internal_networks(
+    config: &crate::config::AgentConfig,
+    topology: Option<&TopologySnapshot>,
+) -> Result<InternalNetworkPlan> {
+    let mut v4 = BTreeSet::new();
+    let mut v6 = BTreeSet::new();
+    for baseline in [
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "224.0.0.0/4",
+        "255.255.255.255/32",
+    ] {
+        let (address, prefix_len) = parse_network_prefix(baseline)?;
+        let prefix = NetworkPrefix::new(address, prefix_len).map_err(anyhow::Error::msg)?;
+        v4.insert(lpm_prefix_key(prefix));
+    }
+    for baseline in ["::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8"] {
+        let (address, prefix_len) = parse_network_prefix(baseline)?;
+        let prefix = NetworkPrefix::new(address, prefix_len).map_err(anyhow::Error::msg)?;
+        v6.insert(lpm_prefix_key(prefix));
+    }
+
+    let mut has_internal_v4 = false;
+    let mut has_internal_v6 = false;
+    let mut insert_discovered = |prefix: NetworkPrefix| {
+        let key = lpm_prefix_key(prefix);
+        match prefix.network {
+            IpAddr::V4(_) => {
+                v4.insert(key);
+                has_internal_v4 = true;
+            }
+            IpAddr::V6(_) => {
+                v6.insert(key);
+                has_internal_v6 = true;
+            }
+        }
+    };
+
+    let mut excluded_prefixes = Vec::new();
+    for network in config
+        .topology_networks
+        .iter()
+        .filter(|network| matches!(network.role.as_str(), "wan" | "ignore"))
+    {
+        let (address, prefix_len) = parse_network_prefix(&network.subnet)?;
+        if let Ok(prefix) = NetworkPrefix::new(address, prefix_len) {
+            excluded_prefixes.push(prefix);
+        }
+    }
+
+    for network in config
+        .topology_networks
+        .iter()
+        .filter(|network| matches!(network.role.as_str(), "lan" | "routed_lan" | "tunnel"))
+    {
+        let (address, prefix_len) = parse_network_prefix(&network.subnet)?;
+        let prefix = NetworkPrefix::new(address, prefix_len).map_err(anyhow::Error::msg)?;
+        if prefix.prefix_length > 0 {
+            insert_discovered(prefix);
+        }
+    }
+
+    if let Some(snapshot) = topology {
+        for segment in &snapshot.segments {
+            if matches!(segment.role, SegmentRole::Wan | SegmentRole::Ignore) {
+                excluded_prefixes.push(segment.subnet);
+            }
+        }
+        for segment in snapshot.segments.iter().filter(|segment| {
+            matches!(
+                segment.role,
+                SegmentRole::Lan | SegmentRole::RoutedLan | SegmentRole::Tunnel
+            )
+        }) {
+            if segment.subnet.prefix_length > 0 {
+                insert_discovered(segment.subnet);
+            }
+        }
+        // Include primary LAN interface addresses (e.g. DHCPv6 delegated prefixes or
+        // directly configured subnets) even when no explicit TOML override exists,
+        // while excluding /0 and any prefix assigned to a WAN/ignore segment.
+        for iface in snapshot
+            .interfaces
+            .iter()
+            .filter(|iface| iface.name == config.interface)
+        {
+            for &(address, prefix_len) in &iface.addresses {
+                if prefix_len == 0
+                    || address.is_loopback()
+                    || address.is_unspecified()
+                    || is_link_local(address)
+                {
+                    continue;
+                }
+                if let Ok(prefix) = NetworkPrefix::new(address, prefix_len) {
+                    let is_excluded = excluded_prefixes.iter().any(|excluded| {
+                        *excluded == prefix
+                            || (excluded.prefix_length <= prefix.prefix_length
+                                && excluded.contains(prefix.network))
+                    });
+                    if !is_excluded {
+                        insert_discovered(prefix);
+                    }
+                }
+            }
+        }
+    }
+
+    if v4.len() > 256 || v6.len() > 256 {
+        bail!("priority_internal_networks_limit_exceeded");
+    }
+    Ok(InternalNetworkPlan {
+        v4,
+        v6,
+        has_internal_v4,
+        has_internal_v6,
+    })
+}
+
 fn parse_network_prefix(value: &str) -> Result<(IpAddr, u8)> {
     let (address, prefix) = value
         .split_once('/')
@@ -587,5 +688,72 @@ mod tests {
         assert!(parse_network_prefix("192.0.2.0/33").is_err());
         assert!(parse_network_prefix("fd42:1::/129").is_err());
         assert!(parse_network_prefix("192.0.2.0").is_err());
+    }
+
+    #[test]
+    fn auto_discovered_ipv4_only_and_dual_stack_lan_networks_enable_client_block() {
+        use crate::config::AgentConfig;
+        use crate::topology::{InterfaceInfo, NetworkSegment, SegmentSource};
+
+        let mut config = AgentConfig::default();
+        config.interface = "br-lan".to_owned();
+        config.interfaces = vec!["br-lan".to_owned()];
+
+        // Empty config and no topology fails closed.
+        let empty = collect_internal_networks(&config, None).unwrap();
+        assert!(!empty.ready());
+
+        // IPv4-only OpenWrt router with auto-discovered LAN subnet works without manual TOML or IPv6.
+        let ipv4_only_topology = TopologySnapshot {
+            segments: vec![NetworkSegment {
+                subnet: "192.168.1.0/24".parse().unwrap(),
+                interface: Some("br-lan".to_owned()),
+                role: SegmentRole::Lan,
+                source: SegmentSource::InterfaceAddress,
+                confidence: 70,
+            }],
+            ..TopologySnapshot::default()
+        };
+        let ipv4_plan = collect_internal_networks(&config, Some(&ipv4_only_topology)).unwrap();
+        assert!(ipv4_plan.has_internal_v4);
+        assert!(!ipv4_plan.has_internal_v6);
+        assert!(ipv4_plan.ready());
+
+        // Dual-stack router with DHCPv6 global prefix on br-lan captures both families.
+        let dual_stack_topology = TopologySnapshot {
+            interfaces: vec![InterfaceInfo {
+                name: "br-lan".to_owned(),
+                addresses: vec![
+                    ("192.168.1.1".parse().unwrap(), 24),
+                    ("2001:db8:abcd::1".parse().unwrap(), 64),
+                    ("fe80::1".parse().unwrap(), 64),
+                ],
+                is_bridge: true,
+                is_tunnel: false,
+            }],
+            ..TopologySnapshot::default()
+        };
+        let dual_plan = collect_internal_networks(&config, Some(&dual_stack_topology)).unwrap();
+        assert!(dual_plan.has_internal_v4);
+        assert!(dual_plan.has_internal_v6);
+        assert!(dual_plan.ready());
+        let delegated_key = lpm_prefix_key("2001:db8:abcd::/64".parse().unwrap());
+        assert!(dual_plan.v6.contains(&delegated_key));
+
+        // IPv6-only router also works without requiring IPv4.
+        let ipv6_only_topology = TopologySnapshot {
+            segments: vec![NetworkSegment {
+                subnet: "2001:db8:1::/64".parse().unwrap(),
+                interface: Some("br-lan".to_owned()),
+                role: SegmentRole::Lan,
+                source: SegmentSource::KernelRoute,
+                confidence: 85,
+            }],
+            ..TopologySnapshot::default()
+        };
+        let ipv6_plan = collect_internal_networks(&config, Some(&ipv6_only_topology)).unwrap();
+        assert!(!ipv6_plan.has_internal_v4);
+        assert!(ipv6_plan.has_internal_v6);
+        assert!(ipv6_plan.ready());
     }
 }
