@@ -3,12 +3,22 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
+use netlink_packet_core::{
+    NLM_F_DUMP, NLM_F_REQUEST, NetlinkHeader, NetlinkMessage, NetlinkPayload,
+};
+use netlink_packet_route::{
+    AddressFamily, RouteNetlinkMessage,
+    route::{RouteAddress, RouteAttribute, RouteMessage, RouteType},
+};
+use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};
 use nix::ifaddrs::getifaddrs;
+use nix::net::if_::if_indextoname;
 
 use super::neighbor;
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, PlatformConfig};
+use crate::platform;
 use crate::topology::{
-    InterfaceInfo, NatStatus, NetworkPrefix, NetworkSegment, RouteInfo, SegmentRole, SegmentSource,
+    InterfaceInfo, NetworkPrefix, NetworkSegment, RouteInfo, SegmentRole, SegmentSource,
     TopologyContext, TopologyMode, TopologySnapshot,
 };
 
@@ -30,18 +40,10 @@ pub(crate) fn discover(config: &AgentConfig) -> Result<TopologyContext, String> 
         .iter()
         .filter_map(|route| route.gateway)
         .collect::<Vec<_>>();
-    let firewall = fs::read_to_string("/etc/config/firewall").ok();
-    let (flow_offloading, flow_offloading_hw) = firewall
-        .as_deref()
-        .map(parse_offloading)
-        .unwrap_or((None, None));
-    let nat = firewall.as_deref().map_or(NatStatus::Unknown, |contents| {
-        if contains_enabled_option(contents, "masq") {
-            NatStatus::Masquerade
-        } else {
-            NatStatus::Disabled
-        }
-    });
+    let offload = platform::detect_offload(&config.platform);
+    let flow_offloading = offload.software;
+    let flow_offloading_hw = offload.hardware;
+    let nat = offload.nat;
     let mut snapshot = TopologySnapshot {
         ipv4_forwarding: read_bool("/proc/sys/net/ipv4/ip_forward").unwrap_or(false),
         ipv6_forwarding: read_bool("/proc/sys/net/ipv6/conf/all/forwarding").unwrap_or(false),
@@ -69,11 +71,268 @@ pub(crate) fn discover(config: &AgentConfig) -> Result<TopologyContext, String> 
 }
 
 pub(crate) fn discover_routes() -> Vec<RouteInfo> {
+    match discover_routes_netlink() {
+        Ok(routes) if !routes.is_empty() => routes,
+        _ => discover_routes_procfs(),
+    }
+}
+
+fn discover_routes_procfs() -> Vec<RouteInfo> {
     let mut routes = parse_ipv4_routes(&fs::read_to_string("/proc/net/route").unwrap_or_default());
     routes.extend(parse_ipv6_routes(
         &fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default(),
     ));
     routes
+}
+
+fn discover_routes_netlink() -> Result<Vec<RouteInfo>, String> {
+    collect_netlink_routes(dump_netlink_routes, |ifindex| {
+        if_indextoname(ifindex)
+            .ok()
+            .and_then(|name| name.into_string().ok())
+    })
+}
+
+fn collect_netlink_routes<D, L>(mut dump: D, mut ifname_lookup: L) -> Result<Vec<RouteInfo>, String>
+where
+    D: FnMut(AddressFamily) -> Result<Vec<RouteMessage>, String>,
+    L: FnMut(u32) -> Option<String>,
+{
+    let mut routes = Vec::new();
+    let mut succeeded = false;
+    let mut last_error = None;
+    for family in [AddressFamily::Inet, AddressFamily::Inet6] {
+        match dump(family) {
+            Ok(messages) => {
+                succeeded = true;
+                for message in messages {
+                    routes.extend(parse_netlink_route_message(&message, &mut ifname_lookup));
+                }
+            }
+            Err(error) => {
+                last_error = Some(error);
+            }
+        }
+    }
+    if !succeeded {
+        return Err(last_error.unwrap_or_else(|| "netlink route dump failed".to_owned()));
+    }
+    routes.sort_by(|left, right| {
+        (
+            left.interface.as_str(),
+            left.destination.to_string(),
+            left.gateway.map(|ip| ip.to_string()),
+        )
+            .cmp(&(
+                right.interface.as_str(),
+                right.destination.to_string(),
+                right.gateway.map(|ip| ip.to_string()),
+            ))
+    });
+    routes.dedup();
+    Ok(routes)
+}
+
+fn dump_netlink_routes(family: AddressFamily) -> Result<Vec<RouteMessage>, String> {
+    let mut socket = Socket::new(NETLINK_ROUTE).map_err(|error| error.to_string())?;
+    socket.bind_auto().map_err(|error| error.to_string())?;
+    socket
+        .connect(&SocketAddr::new(0, 0))
+        .map_err(|error| error.to_string())?;
+
+    let mut header = NetlinkHeader::default();
+    header.flags = NLM_F_DUMP | NLM_F_REQUEST;
+    header.sequence_number = 1;
+    let mut message = RouteMessage::default();
+    message.header.address_family = family;
+    let mut request = NetlinkMessage::new(
+        header,
+        NetlinkPayload::from(RouteNetlinkMessage::GetRoute(message)),
+    );
+    request.finalize();
+    let mut bytes = vec![0; request.header.length as usize];
+    request.serialize(&mut bytes);
+    socket.send(&bytes, 0).map_err(|error| error.to_string())?;
+
+    let mut entries = Vec::new();
+    'responses: loop {
+        let (datagram, _) = socket.recv_from_full().map_err(|error| error.to_string())?;
+        let mut offset = 0;
+        while offset < datagram.len() {
+            let message: NetlinkMessage<RouteNetlinkMessage> =
+                NetlinkMessage::deserialize(&datagram[offset..])
+                    .map_err(|error| error.to_string())?;
+            let length = message.header.length as usize;
+            if length == 0 || offset + length > datagram.len() {
+                return Err("kernel returned an invalid netlink route message length".to_owned());
+            }
+            match message.payload {
+                NetlinkPayload::Done(_) => break 'responses,
+                NetlinkPayload::Error(error) if error.raw_code() != 0 => {
+                    return Err(format!("kernel rejected route dump: {error}"));
+                }
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route)) => {
+                    if entries.len() >= 65_536 {
+                        return Err("route dump exceeds entry limit".to_owned());
+                    }
+                    entries.push(route);
+                }
+                _ => {}
+            }
+            offset += (length + 3) & !3;
+        }
+    }
+    Ok(entries)
+}
+
+fn route_address_to_ip(address: &RouteAddress) -> Option<IpAddr> {
+    match address {
+        RouteAddress::Inet(ip) => Some(IpAddr::V4(*ip)),
+        RouteAddress::Inet6(ip) => Some(IpAddr::V6(*ip)),
+        _ => None,
+    }
+}
+
+fn parse_netlink_route_message(
+    message: &RouteMessage,
+    mut ifname_lookup: impl FnMut(u32) -> Option<String>,
+) -> Vec<RouteInfo> {
+    if message.header.kind != RouteType::Unicast {
+        return Vec::new();
+    }
+    let table_id = message
+        .attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            RouteAttribute::Table(table) => Some(*table),
+            _ => None,
+        })
+        .unwrap_or_else(|| u32::from(message.header.table));
+    // Skip RT_TABLE_LOCAL (255).
+    if table_id == 255 {
+        return Vec::new();
+    }
+
+    let destination_ip = message
+        .attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            RouteAttribute::Destination(address) => route_address_to_ip(address),
+            _ => None,
+        })
+        .or_else(|| {
+            if message.header.destination_prefix_length != 0 {
+                return None;
+            }
+            match message.header.address_family {
+                AddressFamily::Inet => Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+                AddressFamily::Inet6 => Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+                _ => None,
+            }
+        });
+    let Some(destination_ip) = destination_ip else {
+        return Vec::new();
+    };
+    let Ok(destination) =
+        NetworkPrefix::new(destination_ip, message.header.destination_prefix_length)
+    else {
+        return Vec::new();
+    };
+
+    let mut routes = Vec::new();
+    let multipath = message
+        .attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            RouteAttribute::MultiPath(hops) => Some(hops),
+            _ => None,
+        });
+    if let Some(hops) = multipath {
+        for hop in hops {
+            let Some(interface) = ifname_lookup(hop.interface_index) else {
+                continue;
+            };
+            if interface == "lo" {
+                continue;
+            }
+            let gateway = hop
+                .attributes
+                .iter()
+                .find_map(|attribute| match attribute {
+                    RouteAttribute::Gateway(address) => route_address_to_ip(address),
+                    _ => None,
+                })
+                .filter(|address| !address.is_unspecified());
+            routes.push(RouteInfo {
+                destination,
+                gateway,
+                interface,
+            });
+        }
+        return routes;
+    }
+
+    let oif = message
+        .attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            RouteAttribute::Oif(index) => Some(*index),
+            _ => None,
+        });
+    let Some(interface) = oif.and_then(ifname_lookup) else {
+        return Vec::new();
+    };
+    if interface == "lo" {
+        return Vec::new();
+    }
+    let gateway = message
+        .attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            RouteAttribute::Gateway(address) => route_address_to_ip(address),
+            _ => None,
+        })
+        .filter(|address| !address.is_unspecified());
+    routes.push(RouteInfo {
+        destination,
+        gateway,
+        interface,
+    });
+    routes
+}
+
+pub(crate) fn candidate_capture_interfaces() -> Vec<String> {
+    let Ok(interfaces) = discover_interfaces() else {
+        return Vec::new();
+    };
+    let mut candidates = interfaces
+        .into_iter()
+        .filter(|interface| interface.name != "lo")
+        .map(|interface| {
+            let kind = if interface.is_bridge {
+                "bridge"
+            } else if interface.is_tunnel {
+                "tunnel"
+            } else if interface.name.contains('.') {
+                "vlan"
+            } else {
+                "nic"
+            };
+            let addrs = interface
+                .addresses
+                .iter()
+                .filter(|(ip, _)| !ip.is_loopback() && !is_link_local(*ip))
+                .map(|(ip, prefix)| format!("{ip}/{prefix}"))
+                .collect::<Vec<_>>();
+            if addrs.is_empty() {
+                format!("{} ({kind})", interface.name)
+            } else {
+                format!("{} ({kind}: {})", interface.name, addrs.join(", "))
+            }
+        })
+        .collect::<Vec<_>>();
+    candidates.sort();
+    candidates
 }
 
 fn discover_interfaces() -> Result<Vec<InterfaceInfo>, String> {
@@ -551,64 +810,14 @@ fn effective_send_redirects(all: Option<bool>, interface: Option<bool>) -> Optio
     }
 }
 
-pub(crate) fn flow_offloading_disabled() -> bool {
-    fs::read_to_string(super::FIREWALL_CONFIG_PATH).is_ok_and(|contents| {
-        !contents.trim().is_empty() && parse_offloading(&contents) == (Some(false), Some(false))
-    })
+pub(crate) fn flow_offloading_disabled(platform_config: &PlatformConfig) -> bool {
+    let offload = platform::detect_offload_only(platform_config);
+    offload.software == Some(false) && offload.hardware == Some(false)
 }
 
+#[cfg(test)]
 fn parse_offloading(contents: &str) -> (Option<bool>, Option<bool>) {
-    (
-        openwrt_boolean_option_or_default(contents, "flow_offloading"),
-        openwrt_boolean_option_or_default(contents, "flow_offloading_hw"),
-    )
-}
-
-fn openwrt_boolean_option_or_default(contents: &str, name: &str) -> Option<bool> {
-    match option_value(contents, name) {
-        Some(value) => Some(value),
-        None if has_option(contents, name) => None,
-        // OpenWrt firewall4 defaults both flow-offload options to disabled.
-        // Policy capability discovery separately rejects an active nft flowtable.
-        None => Some(false),
-    }
-}
-
-fn contains_enabled_option(contents: &str, name: &str) -> bool {
-    option_value(contents, name) == Some(true)
-}
-
-fn option_value(contents: &str, name: &str) -> Option<bool> {
-    contents
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with('#'))
-        .find_map(|line| {
-            let fields = line.split_whitespace().collect::<Vec<_>>();
-            if fields.len() < 3 || fields[0] != "option" || fields[1] != name {
-                return None;
-            }
-            match fields[2]
-                .trim_matches(['\'', '"'])
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "1" | "on" | "true" | "yes" | "enabled" => Some(true),
-                "0" | "off" | "false" | "no" | "disabled" => Some(false),
-                _ => None,
-            }
-        })
-}
-
-fn has_option(contents: &str, name: &str) -> bool {
-    contents
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with('#'))
-        .any(|line| {
-            let mut fields = line.split_whitespace();
-            matches!((fields.next(), fields.next()), (Some("option"), Some(key)) if key == name)
-        })
+    platform::parse_openwrt_offloading(contents)
 }
 
 fn is_tunnel_name(name: &str) -> bool {
@@ -1351,5 +1560,211 @@ config interface 'corp_wan'
         assert_eq!(wg_wan.len(), 1);
         assert_eq!(wg_wan[0].role, SegmentRole::Tunnel);
         assert_eq!(wg_wan[0].interface.as_deref(), Some("corp_wan"));
+    }
+
+    #[test]
+    fn parses_netlink_routes_across_policy_tables_ipv6_and_ecmp() {
+        use netlink_packet_route::route::RouteNextHop;
+
+        let names = |ifindex: u32| -> Option<String> {
+            match ifindex {
+                1 => Some("lo".to_owned()),
+                2 => Some("eth0".to_owned()),
+                3 => Some("eth1".to_owned()),
+                4 => Some("br0".to_owned()),
+                _ => None,
+            }
+        };
+
+        // Main table IPv4 default route via eth0
+        let mut main_v4 = RouteMessage::default();
+        main_v4.header.address_family = AddressFamily::Inet;
+        main_v4.header.kind = RouteType::Unicast;
+        main_v4.header.table = 254;
+        main_v4.header.destination_prefix_length = 0;
+        main_v4.attributes = vec![
+            RouteAttribute::Gateway(RouteAddress::Inet(Ipv4Addr::new(203, 0, 113, 1))),
+            RouteAttribute::Oif(2),
+        ];
+        let parsed = parse_netlink_route_message(&main_v4, names);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].destination.to_string(), "0.0.0.0/0");
+        assert_eq!(parsed[0].interface, "eth0");
+        assert_eq!(parsed[0].gateway, Some("203.0.113.1".parse().unwrap()));
+
+        // Secondary policy table (table 100) default route via eth1 (multi-WAN)
+        let mut wan2_v4 = RouteMessage::default();
+        wan2_v4.header.address_family = AddressFamily::Inet;
+        wan2_v4.header.kind = RouteType::Unicast;
+        wan2_v4.header.destination_prefix_length = 0;
+        wan2_v4.attributes = vec![
+            RouteAttribute::Table(100),
+            RouteAttribute::Gateway(RouteAddress::Inet(Ipv4Addr::new(198, 51, 100, 1))),
+            RouteAttribute::Oif(3),
+        ];
+        let parsed_wan2 = parse_netlink_route_message(&wan2_v4, names);
+        assert_eq!(parsed_wan2.len(), 1);
+        assert_eq!(parsed_wan2[0].interface, "eth1");
+
+        // ECMP multipath IPv4 default route across eth0 + eth1
+        let mut hop1 = RouteNextHop::default();
+        hop1.interface_index = 2;
+        hop1.attributes = vec![RouteAttribute::Gateway(RouteAddress::Inet(Ipv4Addr::new(
+            203, 0, 113, 1,
+        )))];
+        let mut hop2 = RouteNextHop::default();
+        hop2.interface_index = 3;
+        hop2.attributes = vec![RouteAttribute::Gateway(RouteAddress::Inet(Ipv4Addr::new(
+            198, 51, 100, 1,
+        )))];
+        let mut ecmp = RouteMessage::default();
+        ecmp.header.address_family = AddressFamily::Inet;
+        ecmp.header.kind = RouteType::Unicast;
+        ecmp.header.table = 254;
+        ecmp.header.destination_prefix_length = 0;
+        ecmp.attributes = vec![RouteAttribute::MultiPath(vec![hop1, hop2])];
+        let parsed_ecmp = parse_netlink_route_message(&ecmp, names);
+        assert_eq!(parsed_ecmp.len(), 2);
+        assert_eq!(parsed_ecmp[0].interface, "eth0");
+        assert_eq!(parsed_ecmp[1].interface, "eth1");
+
+        // IPv6 default route via eth0
+        let mut v6 = RouteMessage::default();
+        v6.header.address_family = AddressFamily::Inet6;
+        v6.header.kind = RouteType::Unicast;
+        v6.header.table = 254;
+        v6.header.destination_prefix_length = 0;
+        v6.attributes = vec![
+            RouteAttribute::Gateway(RouteAddress::Inet6(
+                "2001:db8::1".parse::<Ipv6Addr>().unwrap(),
+            )),
+            RouteAttribute::Oif(2),
+        ];
+        let parsed_v6 = parse_netlink_route_message(&v6, names);
+        assert_eq!(parsed_v6.len(), 1);
+        assert_eq!(parsed_v6[0].destination.to_string(), "::/0");
+
+        // Local table (255) is skipped
+        let mut local = RouteMessage::default();
+        local.header.address_family = AddressFamily::Inet;
+        local.header.kind = RouteType::Local;
+        local.header.table = 255;
+        local.attributes = vec![RouteAttribute::Oif(4)];
+        assert!(parse_netlink_route_message(&local, names).is_empty());
+
+        // Verify multi-WAN routes mark both eth0 and eth1 as WAN and TOML config still overrides
+        let mut config = AgentConfig {
+            interface: "br0".to_owned(),
+            interfaces: vec!["br0".to_owned()],
+            ..AgentConfig::default()
+        };
+        config
+            .topology_networks
+            .push(crate::config::ConfiguredNetwork {
+                subnet: "198.51.100.0/24".to_owned(),
+                role: "ignore".to_owned(),
+                interface: Some("eth1".to_owned()),
+            });
+        let snapshot = TopologySnapshot {
+            mode: TopologyMode::Router,
+            interfaces: vec![
+                InterfaceInfo {
+                    name: "br0".to_owned(),
+                    addresses: vec![("10.0.0.1".parse().unwrap(), 24)],
+                    is_bridge: true,
+                    is_tunnel: false,
+                },
+                InterfaceInfo {
+                    name: "eth0".to_owned(),
+                    addresses: vec![("203.0.113.2".parse().unwrap(), 24)],
+                    is_bridge: false,
+                    is_tunnel: false,
+                },
+                InterfaceInfo {
+                    name: "eth1".to_owned(),
+                    addresses: vec![("198.51.100.2".parse().unwrap(), 24)],
+                    is_bridge: false,
+                    is_tunnel: false,
+                },
+            ],
+            routes: vec![parsed[0].clone(), parsed_wan2[0].clone()],
+            ..TopologySnapshot::default()
+        };
+        let segments = infer_segments_with_openwrt(&config, &snapshot, None).unwrap();
+        assert_eq!(
+            segments
+                .iter()
+                .find(|s| s.subnet.to_string() == "203.0.113.0/24")
+                .unwrap()
+                .role,
+            SegmentRole::Wan
+        );
+        assert_eq!(
+            segments
+                .iter()
+                .find(|s| s.subnet.to_string() == "198.51.100.0/24")
+                .unwrap()
+                .role,
+            SegmentRole::Ignore
+        );
+    }
+
+    #[test]
+    fn netlink_route_parser_rejects_missing_dst_for_nonzero_prefix_and_tolerates_ipv6_disabled() {
+        let names = |ifindex: u32| match ifindex {
+            2 => Some("eth0".to_owned()),
+            _ => None,
+        };
+
+        let mut malformed = RouteMessage::default();
+        malformed.header.address_family = AddressFamily::Inet;
+        malformed.header.kind = RouteType::Unicast;
+        malformed.header.table = 254;
+        malformed.header.destination_prefix_length = 24;
+        malformed.attributes = vec![RouteAttribute::Oif(2)];
+        assert!(parse_netlink_route_message(&malformed, names).is_empty());
+
+        let mut v4_default = RouteMessage::default();
+        v4_default.header.address_family = AddressFamily::Inet;
+        v4_default.header.kind = RouteType::Unicast;
+        v4_default.header.table = 100;
+        v4_default.header.destination_prefix_length = 0;
+        v4_default.attributes = vec![
+            RouteAttribute::Gateway(RouteAddress::Inet(Ipv4Addr::new(203, 0, 113, 1))),
+            RouteAttribute::Oif(2),
+        ];
+
+        let routes = collect_netlink_routes(
+            |family| match family {
+                AddressFamily::Inet => Ok(vec![v4_default.clone()]),
+                AddressFamily::Inet6 => Err("EAFNOSUPPORT".to_owned()),
+                _ => Ok(Vec::new()),
+            },
+            names,
+        )
+        .expect("ipv4 routes survive ipv6.disable=1");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].interface, "eth0");
+        assert_eq!(routes[0].destination.to_string(), "0.0.0.0/0");
+
+        let both_failed = collect_netlink_routes(|_| Err("netlink unavailable".to_owned()), names);
+        assert!(both_failed.is_err());
+    }
+
+    #[test]
+    fn flow_offloading_disabled_honors_explicit_platform_overrides() {
+        let disabled = PlatformConfig {
+            flow_offloading: Some(false),
+            flow_offloading_hw: Some(false),
+            nat: crate::config::NatOverride::Auto,
+        };
+        assert!(flow_offloading_disabled(&disabled));
+
+        let hw_enabled = PlatformConfig {
+            flow_offloading: Some(false),
+            flow_offloading_hw: Some(true),
+            nat: crate::config::NatOverride::Auto,
+        };
+        assert!(!flow_offloading_disabled(&hw_enabled));
     }
 }

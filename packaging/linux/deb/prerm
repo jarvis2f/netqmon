@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+case "${1:-}" in
+    remove|deconfigure)
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            # Stop gracefully so SIGTERM detaches only NetQMon TC/TCX hooks without
+            # disturbing pre-existing firewall or QoS rules.
+            systemctl stop netqmon-agent.service >/dev/null 2>&1 || true
+            systemctl disable netqmon-agent.service >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
+
+exit 0

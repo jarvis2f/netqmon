@@ -11,6 +11,9 @@ use super::network;
 use super::tc::{self, NetlinkHooks, TcxLinks};
 use crate::bpf::FlowSkelBuilder;
 use crate::config::AgentConfig;
+use crate::conntrack::{self, ConntrackAvailability};
+use crate::dhcp::{self, DhcpLeaseSource};
+use crate::platform::{self, PlatformInfo, PlatformKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
@@ -148,9 +151,11 @@ impl fmt::Display for CapabilityReport {
 }
 
 pub(super) fn probe(config: &AgentConfig) -> CapabilityReport {
+    let platform = platform::detect();
     let interface = interfaces_check(&config.interfaces);
     let interface_available = interface.status == Status::Ok;
     let mut checks = vec![
+        os_check(&platform),
         architecture_check(),
         kernel_check(),
         kernel_btf_check(),
@@ -197,7 +202,7 @@ pub(super) fn probe(config: &AgentConfig) -> CapabilityReport {
     }
     checks.push(program_load_check(config));
     let (attach_check, attach_backend, attach_detail) = if interface_available {
-        attach_check(config)
+        attach_check(config, platform.kind)
     } else {
         (
             Check {
@@ -211,7 +216,9 @@ pub(super) fn probe(config: &AgentConfig) -> CapabilityReport {
         )
     };
     checks.push(attach_check);
-    checks.push(hfo_check());
+    checks.push(hfo_check(config));
+    checks.push(conntrack_check());
+    checks.push(dhcp_check(config, platform.kind));
     CapabilityReport {
         checks,
         topology: network::discover(config).ok(),
@@ -252,7 +259,10 @@ fn option_status(value: Option<bool>) -> &'static str {
     }
 }
 
-fn attach_check(config: &AgentConfig) -> (Check, Option<tc::ActiveBackend>, String) {
+fn attach_check(
+    config: &AgentConfig,
+    platform_kind: PlatformKind,
+) -> (Check, Option<tc::ActiveBackend>, String) {
     let tcx = if config.attach_backend == crate::config::AttachBackend::Netlink {
         None
     } else {
@@ -287,8 +297,16 @@ fn attach_check(config: &AgentConfig) -> (Check, Option<tc::ActiveBackend>, Stri
             } else {
                 "unknown"
             };
+            let hint = match platform_kind {
+                PlatformKind::OpenWrt => {
+                    "ensure kmod-sched-core and kmod-sched-bpf are installed (opkg install kmod-sched-core kmod-sched-bpf)"
+                }
+                PlatformKind::GenericLinux => {
+                    "ensure cls_bpf/sch_clsact kernel modules are available (modprobe cls_bpf sch_clsact or install linux-modules-extra) and the agent has CAP_BPF + CAP_NET_ADMIN"
+                }
+            };
             let detail = format!(
-                "backend={backend}; attach=failed; order={}; conflict={conflict}; error={error:#}",
+                "backend={backend}; attach=failed; order={}; conflict={conflict}; error={error:#}; hint: {hint}",
                 attach_order(config, backend)
             );
             (
@@ -383,6 +401,15 @@ fn resolve_ifindices(interfaces: &[String]) -> libbpf_rs::Result<Vec<i32>> {
                 .map_err(|_| libbpf_rs::Error::from_raw_os_error(nix::libc::EOVERFLOW))
         })
         .collect()
+}
+
+fn os_check(platform: &PlatformInfo) -> Check {
+    Check {
+        name: "Platform",
+        status: Status::Ok,
+        detail: platform.summary(),
+        required: false,
+    }
 }
 
 fn architecture_check() -> Check {
@@ -482,7 +509,12 @@ fn interfaces_check(interfaces: &[String]) -> Check {
     let resolved = interfaces
         .iter()
         .map(|interface| match if_nametoindex(interface.as_str()) {
-            Ok(index) => Ok(format!("{interface} (ifindex {index})")),
+            Ok(index) => {
+                let l3_note = is_l3_interface(interface)
+                    .then_some(", L3/TUN mode (IP-only attribution, no source MAC)")
+                    .unwrap_or("");
+                Ok(format!("{interface} (ifindex {index}{l3_note})"))
+            }
             Err(error) => Err(format!("{interface} ({error})")),
         })
         .collect::<Result<Vec<_>, _>>();
@@ -493,13 +525,34 @@ fn interfaces_check(interfaces: &[String]) -> Check {
             detail: values.join(", "),
             required: true,
         },
-        Err(detail) => Check {
-            name: "Interfaces",
-            status: Status::Fail,
-            detail,
-            required: true,
-        },
+        Err(detail) => {
+            let candidates = network::candidate_capture_interfaces();
+            let detail = if candidates.is_empty() {
+                format!(
+                    "{detail}; configure capture interfaces with --interface <name> or interfaces = [\"...\"] in /etc/netqmon/agent.toml"
+                )
+            } else {
+                format!(
+                    "{detail}; available interfaces: {}; configure with --interface <name> or interfaces = [\"...\"] in /etc/netqmon/agent.toml",
+                    candidates.join(", ")
+                )
+            };
+            Check {
+                name: "Interfaces",
+                status: Status::Fail,
+                detail,
+                required: true,
+            }
+        }
     }
+}
+
+fn is_l3_interface(interface: &str) -> bool {
+    let path = format!("/sys/class/net/{interface}/type");
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|value| value.trim().parse::<u16>().ok())
+        == Some(65534)
 }
 
 fn map_check(
@@ -543,29 +596,85 @@ fn map_check(
     }
 }
 
-fn hfo_check() -> Check {
-    let Ok(firewall) = fs::read_to_string("/etc/config/firewall") else {
-        return Check {
-            name: "HFO",
-            status: Status::Unknown,
-            detail: "OpenWrt firewall config unavailable".into(),
-            required: false,
-        };
+fn hfo_check(config: &AgentConfig) -> Check {
+    let offload = platform::detect_offload(&config.platform);
+    let (status, label) = match (offload.software, offload.hardware) {
+        (_, Some(true)) => (
+            Status::Warn,
+            "HW ON; traffic accounting and policy enforcement may be bypassed",
+        ),
+        (Some(true), _) => (
+            Status::Warn,
+            "SW ON; traffic accounting and policy enforcement may be bypassed",
+        ),
+        (Some(false), Some(false)) => (Status::Ok, "OFF"),
+        _ => (Status::Unknown, "UNKNOWN"),
     };
-    let enabled = firewall_hw_flow_offload_enabled(&firewall);
     Check {
         name: "HFO",
-        status: if enabled { Status::Warn } else { Status::Ok },
-        detail: if enabled {
-            "ON; traffic accounting may be incomplete"
-        } else {
-            "OFF"
-        }
-        .into(),
+        status,
+        detail: format!("{label} (source={}; {})", offload.source, offload.detail),
         required: false,
     }
 }
 
+fn conntrack_check() -> Check {
+    match conntrack::probe_availability() {
+        ConntrackAvailability::Available { path, entries } => Check {
+            name: "Conntrack",
+            status: Status::Ok,
+            detail: format!("{path} readable ({entries} entries)"),
+            required: false,
+        },
+        ConntrackAvailability::Unavailable { reason } => Check {
+            name: "Conntrack",
+            status: Status::Warn,
+            detail: reason,
+            required: false,
+        },
+    }
+}
+
+fn dhcp_check(config: &AgentConfig, platform_kind: PlatformKind) -> Check {
+    match dhcp::discover_lease_source(config, platform_kind) {
+        DhcpLeaseSource::File {
+            path,
+            format,
+            configured,
+        } => {
+            let origin = if configured { "config" } else { "auto" };
+            match dhcp::read_leases_with_format(&path, format) {
+                Ok(leases) => Check {
+                    name: "DHCP leases",
+                    status: Status::Ok,
+                    detail: format!(
+                        "{} (format={format}, source={origin}, entries={})",
+                        path.display(),
+                        leases.len()
+                    ),
+                    required: false,
+                },
+                Err(error) => Check {
+                    name: "DHCP leases",
+                    status: Status::Warn,
+                    detail: format!(
+                        "{} (format={format}, source={origin}): {error}",
+                        path.display()
+                    ),
+                    required: false,
+                },
+            }
+        }
+        DhcpLeaseSource::PassiveOnly => Check {
+            name: "DHCP leases",
+            status: Status::Ok,
+            detail: "passive-only (no lease file found; using BPF DHCP + Netlink neighbors)".into(),
+            required: false,
+        },
+    }
+}
+
+#[cfg(test)]
 fn firewall_hw_flow_offload_enabled(firewall: &str) -> bool {
     firewall
         .lines()

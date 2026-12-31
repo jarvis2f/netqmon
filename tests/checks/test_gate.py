@@ -17,6 +17,11 @@ class ImpactTests(unittest.TestCase):
         self.assertEqual(packages, ["netqmon-agent"])
         self.assertIn("openwrt", areas)
 
+    def test_linux_packaging_selects_release_checks(self):
+        packages, areas = gate.impact(["packaging/linux/systemd/netqmon-agent.service"])
+        self.assertEqual(packages, [])
+        self.assertEqual(areas, {"openwrt"})
+
     def test_migrations_cross_storage_boundary(self):
         packages, areas = gate.impact(["migrations/sqlite/example.sql"])
         self.assertIn("netqmon-storage", packages)

@@ -4,7 +4,7 @@ use super::{
     transport::{Queue, Session},
 };
 use crate::{
-    config::AgentConfig,
+    config::{AgentConfig, PlatformConfig},
     transport::{Credentials, wait_for_shutdown},
 };
 use netqmon_protocol::v1::{QualityObservation, QualitySettings};
@@ -48,6 +48,7 @@ pub(crate) fn spawn(
     if local.enabled == Some(false) {
         return None;
     }
+    let platform = config.platform.clone();
     crate::quality_passive::set_handshake_timeout(local.handshake_timeout_seconds.unwrap_or(10));
     let url = config.controller_url.trim_end_matches('/').to_owned();
     std::thread::Builder::new()
@@ -62,7 +63,7 @@ pub(crate) fn spawn(
             rt.block_on(async {
                 tokio::select! {
                     () = wait_for_shutdown(&shutdown) => {},
-                    () = run(&local, &url, &boot_id, credentials) => {}
+                    () = run(&local, &platform, &url, &boot_id, credentials) => {}
                 }
             });
             rt.shutdown_background();
@@ -73,6 +74,7 @@ pub(crate) fn spawn(
 
 async fn run(
     local: &NetworkQualityLocalConfig,
+    platform: &PlatformConfig,
     url: &str,
     boot_id: &str,
     mut credentials: watch::Receiver<Option<Credentials>>,
@@ -118,7 +120,7 @@ async fn run(
                 if changed.is_err() { return; }
             }
             () = session.send(&queue, boot_id) => return,
-            () = config_sync::run(&session, local, tx) => return,
+            () = config_sync::run(&session, local, platform, tx) => return,
             () = scheduler::run(local, rx, &queue) => return,
         }
     }

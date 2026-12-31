@@ -33,6 +33,7 @@ mod identity;
 mod lifecycle;
 #[cfg(any(target_os = "linux", test, target_family = "unix"))]
 mod normalization;
+pub(crate) mod platform;
 mod policy;
 #[cfg(any(target_os = "linux", test, target_family = "unix"))]
 mod probe;
@@ -100,7 +101,11 @@ fn main() {
     let command = cli.command.unwrap_or_default();
     match command {
         config::Command::Diagnostics(args) => {
-            diagnostics::handle_command(args);
+            let config_path = cli
+                .config
+                .clone()
+                .or_else(|| std::env::var_os("NETQMON_CONFIG").map(std::path::PathBuf::from));
+            diagnostics::handle_command(args, config_path.as_deref());
         }
         config::Command::Run => {
             let config = match config::AgentConfig::load(&cli) {
@@ -149,7 +154,11 @@ fn main() {
 
     let cli = config::Cli::parse();
     if let Some(config::Command::Diagnostics(args)) = cli.command {
-        diagnostics::handle_command(args);
+        let config_path = cli
+            .config
+            .clone()
+            .or_else(|| std::env::var_os("NETQMON_CONFIG").map(std::path::PathBuf::from));
+        diagnostics::handle_command(args, config_path.as_deref());
         return;
     }
     if let Some(config::Command::Policies(args)) = cli.command {

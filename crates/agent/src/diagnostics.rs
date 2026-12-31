@@ -19,6 +19,7 @@ use crate::conntrack::ConntrackStats;
 use crate::transport::TransportStats;
 
 pub const DEFAULT_SOCKET_PATH: &str = "/var/run/netqmon-agent.sock";
+pub const SYSTEMD_SOCKET_PATH: &str = "/run/netqmon/agent.sock";
 
 fn rate_ppm(numerator: u64, denominator: u64) -> u64 {
     if denominator == 0 {
@@ -34,6 +35,10 @@ pub fn default_socket_path() -> PathBuf {
         if !path.is_empty() {
             return PathBuf::from(path);
         }
+    }
+    let systemd_socket = Path::new(SYSTEMD_SOCKET_PATH);
+    if systemd_socket.exists() {
+        return systemd_socket.to_path_buf();
     }
     PathBuf::from(DEFAULT_SOCKET_PATH)
 }
@@ -814,21 +819,278 @@ pub fn persist_uci(enabled: bool) -> Result<(), String> {
     }
 }
 
-pub fn handle_command(args: DiagnosticsArgs) {
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn create_unique_temp_file(
+    parent: &Path,
+    mode: u32,
+) -> Result<(std::fs::File, TempFileGuard), std::io::Error> {
+    let pid = std::process::id();
+    for attempt in 0..32u32 {
+        let mut rand = [0u8; 8];
+        let _ = getrandom::fill(&mut rand);
+        let suffix = u64::from_le_bytes(rand);
+        let candidate = parent.join(format!(".netqmon-agent-{pid}-{attempt}-{suffix:016x}.tmp"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        match options.open(&candidate) {
+            Ok(file) => return Ok((file, TempFileGuard::new(candidate))),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary file",
+    ))
+}
+
+pub fn persist_toml(path: &Path, enabled: bool) -> Result<(), String> {
+    let existing_meta = std::fs::metadata(path).ok();
+    let existing = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(format!("failed to read {}: {error}", path.display()));
+        }
+    };
+    let updated = upsert_toml_diagnostics_enabled(&existing, enabled);
+    if let Err(error) = toml::from_str::<toml::Value>(&updated) {
+        return Err(format!(
+            "refusing to write invalid TOML to {}: {error}",
+            path.display()
+        ));
+    }
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
+            parent
+        }
+        _ => Path::new("."),
+    };
+    #[cfg(unix)]
+    let target_mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        existing_meta
+            .as_ref()
+            .map_or(0o640, |meta| meta.permissions().mode() & 0o777)
+    };
+    #[cfg(not(unix))]
+    let target_mode = 0o640;
+
+    let (mut file, mut guard) = create_unique_temp_file(parent, target_mode).map_err(|error| {
+        format!(
+            "failed to create temp file in {}: {error}",
+            parent.display()
+        )
+    })?;
+    file.write_all(updated.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|error| {
+            format!(
+                "failed to write temp config for {}: {error}",
+                path.display()
+            )
+        })?;
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let _ = std::fs::set_permissions(&guard.path, std::fs::Permissions::from_mode(target_mode));
+        if let Some(meta) = existing_meta.as_ref() {
+            let _ = std::os::unix::fs::chown(&guard.path, Some(meta.uid()), Some(meta.gid()));
+        }
+    }
+
+    std::fs::rename(&guard.path, path)
+        .map_err(|error| format!("failed to commit {}: {error}", path.display()))?;
+    guard.disarm();
+    Ok(())
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &line[..idx],
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
+fn update_bracket_depth(code: &str, depth: &mut usize) {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in code.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '[' => *depth = depth.saturating_add(1),
+                ']' => *depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn upsert_toml_diagnostics_enabled(contents: &str, enabled: bool) -> String {
+    let replacement = format!("diagnostics_enabled = {enabled}");
+    let mut lines = Vec::new();
+    let mut in_top_level = true;
+    let mut replaced = false;
+    let mut insert_at = None;
+    let mut bracket_depth: usize = 0;
+    let mut pending_value = false;
+
+    for line in contents.lines() {
+        let code = strip_toml_comment(line).trim();
+        let is_table_header =
+            bracket_depth == 0 && !pending_value && code.starts_with('[') && code.ends_with(']');
+        if is_table_header {
+            if in_top_level && insert_at.is_none() {
+                insert_at = Some(lines.len());
+            }
+            in_top_level = false;
+        }
+
+        if in_top_level && bracket_depth == 0 && !pending_value {
+            if let Some((key, value)) = code.split_once('=') {
+                if key.trim() == "diagnostics_enabled" {
+                    lines.push(replacement.clone());
+                    replaced = true;
+                    continue;
+                }
+                let rhs = value.trim();
+                if rhs.is_empty() {
+                    pending_value = true;
+                } else {
+                    update_bracket_depth(rhs, &mut bracket_depth);
+                }
+            }
+        } else if in_top_level {
+            if !code.is_empty() {
+                pending_value = false;
+                update_bracket_depth(code, &mut bracket_depth);
+            }
+        }
+
+        lines.push(line.to_owned());
+    }
+
+    if !replaced {
+        match insert_at {
+            Some(index) => lines.insert(index, replacement),
+            None => lines.push(replacement),
+        }
+    }
+    let mut output = lines.join("\n");
+    output.push('\n');
+    output
+}
+
+pub fn persist_diagnostics_config(
+    enabled: bool,
+    config_path: Option<&Path>,
+) -> Result<String, String> {
+    if let Some(path) = config_path {
+        persist_toml(path, enabled)?;
+        return Ok(format!("toml:{}", path.display()));
+    }
+    let platform = crate::platform::detect();
+    if platform.kind == crate::platform::PlatformKind::OpenWrt {
+        persist_uci(enabled)?;
+        return Ok("uci".to_owned());
+    }
+    let default_toml = Path::new(crate::config::DEFAULT_CONFIG_PATH);
+    if default_toml.exists() {
+        persist_toml(default_toml, enabled)?;
+        return Ok(format!("toml:{}", default_toml.display()));
+    }
+    Err(format!(
+        "no config file found at {}; pass --config <path> or set diagnostics_enabled = {enabled} in your TOML config",
+        default_toml.display()
+    ))
+}
+
+pub fn handle_command(args: DiagnosticsArgs, config_path: Option<&Path>) {
     let socket = default_socket_path();
 
     match args.action {
         Some(DiagnosticsAction::Enable) => {
             let ipc_result = send_ipc_command(&socket, "ENABLE");
-            let uci_result = persist_uci(true);
+            let persist_result = persist_diagnostics_config(true, config_path);
 
             if args.json {
                 let obj = serde_json::json!({
                     "action": "enable",
                     "runtime_updated": ipc_result.is_ok(),
                     "runtime_message": ipc_result.as_deref().unwrap_or("agent not running"),
-                    "persisted": uci_result.is_ok(),
-                    "persist_error": uci_result.err(),
+                    "persisted": persist_result.is_ok(),
+                    "persist_backend": persist_result.as_deref().ok(),
+                    "persist_error": persist_result.err(),
                 });
                 println!("{obj}");
             } else {
@@ -836,24 +1098,24 @@ pub fn handle_command(args: DiagnosticsArgs) {
                     Ok(_) => println!("Diagnostics enabled (runtime updated)."),
                     Err(e) => println!("Note: {e}"),
                 }
-                if let Err(e) = uci_result {
-                    eprintln!("Warning: failed to persist configuration via uci: {e}");
-                } else {
-                    println!("Diagnostics configuration committed.");
+                match persist_result {
+                    Ok(backend) => println!("Diagnostics configuration committed ({backend})."),
+                    Err(e) => eprintln!("Warning: failed to persist configuration: {e}"),
                 }
             }
         }
         Some(DiagnosticsAction::Disable) => {
             let ipc_result = send_ipc_command(&socket, "DISABLE");
-            let uci_result = persist_uci(false);
+            let persist_result = persist_diagnostics_config(false, config_path);
 
             if args.json {
                 let obj = serde_json::json!({
                     "action": "disable",
                     "runtime_updated": ipc_result.is_ok(),
                     "runtime_message": ipc_result.as_deref().unwrap_or("agent not running"),
-                    "persisted": uci_result.is_ok(),
-                    "persist_error": uci_result.err(),
+                    "persisted": persist_result.is_ok(),
+                    "persist_backend": persist_result.as_deref().ok(),
+                    "persist_error": persist_result.err(),
                 });
                 println!("{obj}");
             } else {
@@ -861,10 +1123,9 @@ pub fn handle_command(args: DiagnosticsArgs) {
                     Ok(_) => println!("Diagnostics disabled (runtime updated)."),
                     Err(e) => println!("Note: {e}"),
                 }
-                if let Err(e) = uci_result {
-                    eprintln!("Warning: failed to persist configuration via uci: {e}");
-                } else {
-                    println!("Diagnostics configuration committed.");
+                match persist_result {
+                    Ok(backend) => println!("Diagnostics configuration committed ({backend})."),
+                    Err(e) => eprintln!("Warning: failed to persist configuration: {e}"),
                 }
             }
         }
@@ -1140,5 +1401,52 @@ mod tests {
                 json: false,
             }))
         );
+    }
+
+    #[test]
+    fn persists_diagnostics_enabled_in_toml_before_table_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        std::fs::write(&path, "interface = \"br0\"\n\n[bpf]\nbackend = \"auto\"\n").unwrap();
+
+        persist_toml(&path, true).unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("diagnostics_enabled = true\n[bpf]"));
+
+        persist_toml(&path, false).unwrap();
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("diagnostics_enabled = false"));
+        assert!(!updated.contains("diagnostics_enabled = true"));
+    }
+
+    #[test]
+    fn persist_toml_preserves_multiline_arrays_and_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        std::fs::write(
+            &path,
+            "interfaces = [\n  \"br0\",\n  \"eth1\",\n]\n\n[platform]\nflow_offloading = false\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+
+        persist_toml(&path, true).unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let parsed: toml::Value = toml::from_str(&contents).expect("valid TOML after persist");
+        assert_eq!(parsed["diagnostics_enabled"].as_bool(), Some(true));
+        assert_eq!(parsed["interfaces"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["platform"]["flow_offloading"].as_bool(), Some(false));
+        assert!(!path.with_extension("toml.tmp").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o640);
+        }
     }
 }

@@ -55,9 +55,24 @@ NetQmon Agent 采用完全静态编译 (Fully Static ELF)，运行时不依赖�
 - **Traffic Control (TC) BPF Subsystem**:
   - 内核配置 `CONFIG_NET_CLS_ACT=y`, `CONFIG_NET_CLS_BPF=m/y`, `CONFIG_NET_SCH_INGRESS=m/y`
   - OpenWrt 依赖内核模块: `kmod-sched-core`, `kmod-sched-bpf`
+  - Debian / Ubuntu 依赖内核模块: `cls_bpf`, `sch_clsact`（通常随发行版默认内核或 `linux-modules-extra` 提供）
   - 若使用 TCX 模式，需要 Linux >= 6.6；低版本内核自动 fallback 至 Netlink TC 模式
+- **BPF Token（可选）**：通过 `LIBBPF_BPF_TOKEN_PATH` 支持委托 bpffs 场景，要求 Linux >= 6.9。
 
-### 3.2 运行前检测诊断机制 (Doctor & Self-Probe)
+### 3.2 通用 Linux 网关支持边界（Debian / Ubuntu）
+
+通用 Linux 网关（Debian 12/13、Ubuntu 24.04/26.04 LTS，`x86_64` / `aarch64`）复用同一全静态 musl ELF（无 glibc 版本绑定），通过 `/etc/os-release`、Netlink `RTM_GETROUTE`、`nft list ruleset` 与可配置 DHCP 租约路径适配系统环境，不依赖 OpenWrt `/etc/config/firewall` 或 `uci`：
+
+| 边界项 | 支持与降级语义 |
+| :--- | :--- |
+| **软件 / 硬件 Flow Offload** | 检测到 nftables `flowtable` 或硬件 offload 时，`doctor` 输出 `WARN`，被动 TCP 重传与策略执行显式降级/拒绝；无 flowtable 时正常启用。可通过 `[platform]` 配置显式覆盖探测结果。 |
+| **TUN / WireGuard（L3 接口）** | `ARPHRD_NONE` (`65534`) 接口自动进入 L3 解析模式，支持 IPv4/IPv6 流量归因，但无源 MAC（仅按 IP 归因）；`doctor` 会显式标注 L3/TUN 模式。 |
+| **802.1Q VLAN 与 Linux Bridge** | 支持挂载在 VLAN 子接口（如 `eth0.10`）、带 802.1Q tag 的 trunk 口或 Linux bridge（`br0`）；多 LAN 接口同时观测时通过 `observed_ifindexes` 防止 LAN↔LAN 双倍计数。 |
+| **多 WAN 策略路由与 ECMP** | 通过 Netlink `RTM_GETROUTE` 读取主表及策略路由表（跳过 `RT_TABLE_LOCAL`）与多路径下一跳，识别多 WAN 出口；`[[topology.networks]]` 始终优先于自动探测。 |
+| **Conntrack NAT 归因** | NAT 网关需可读 `/proc/net/nf_conntrack`（加载 `nf_conntrack` 且具备读取权限）以将 SNAT 后流量归因回真实 LAN 客户端；不可读时 `doctor` 输出告警。 |
+| **既有防火墙 / TC 共存** | 默认仅观测、不接管网络；仅操作 NetQMon 自有 TC handle/TCX link 与 `inet netqmon_policy` 表，停止或卸载不破坏既有规则。 |
+
+### 3.3 运行前检测诊断机制 (Doctor & Self-Probe)
 Agent 在执行 `netqmon-agent run` 启动时，以及 `netqmon-agent doctor` 诊断时，会自动执行**非破坏性探测**：
 1. 探测 `BPF syscall`、`Hash`、`LRU Hash`、`Array`、`Ringbuf` map 创建与即时销毁。
 2. `doctor` 报告 `/sys/kernel/btf/vmlinux` 是否可读。缺少内核 BTF 只显示警告：静态 skb 子函数可在无内核 BTF 的固件上工作，不应仅因此拒绝启动。
@@ -65,7 +80,7 @@ Agent 在执行 `netqmon-agent run` 启动时，以及 `netqmon-agent doctor` �
 4. 探测 TC clsact 与 BPF hook 挂载（使用高优先级 `0x7ffe` 与独立 handle `0x4e514d44`，探测结束立即安全卸载）。
 5. 遇到缺少特性时输出精确报错（例如提示缺少 `kmod-sched-core` 或 Ringbuf 不支持），避免静默崩溃。
 
-### 3.3 MIPS32 与无内核 BTF 固件的兼容性
+### 3.4 MIPS32 与无内核 BTF 固件的兼容性
 
 - [#1](https://github.com/jarvis2f/netqmon/issues/1)：skb 参数必须保留上下文类型。采样和 HTTP/DNS 等 skb 辅助函数采用静态声明，避免依赖固件可能缺失的内核 BTF。原始加载故障已在 v1.0.1 修复，issue 中有 iStoreOS 启动成功及 MT7621 无内核 BTF 的实机反馈。
 - [#4](https://github.com/jarvis2f/netqmon/issues/4)：`bpf_map_create_opts.sz` 使用最后一个有效字段的末端，排除 Rust 结构体尾部填充，避免 libbpf 将填充字节误判为非零扩展字段。现有 ABI 回归断言覆盖 MIPS/ARM32 的 64 字节及 64 位架构的 68 字节边界；原始问题已有 MT7621 实机确认。
