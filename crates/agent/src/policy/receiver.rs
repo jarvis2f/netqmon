@@ -322,14 +322,26 @@ async fn run(
             continue;
         };
         if !startup_restore_checked {
-            if let Some((gateway_id, _)) = restore_local(
-                &config,
-                &credential.gateway_id,
-                &boot_id,
-                flow_bpf_ready.load(Ordering::Acquire),
-                #[cfg(feature = "qos-client-priority")]
-                priority_runtime.as_ref(),
-            ) {
+            let restore_config = config.clone();
+            let restore_gateway = credential.gateway_id.clone();
+            let restore_boot_id = boot_id.clone();
+            let restore_bpf_ready = flow_bpf_ready.load(Ordering::Acquire);
+            #[cfg(feature = "qos-client-priority")]
+            let restore_priority = priority_runtime.clone();
+            let restored = tokio::task::spawn_blocking(move || {
+                restore_local(
+                    &restore_config,
+                    &restore_gateway,
+                    &restore_boot_id,
+                    restore_bpf_ready,
+                    #[cfg(feature = "qos-client-priority")]
+                    restore_priority.as_ref(),
+                )
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some((gateway_id, _)) = restored {
                 tracing::info!(gateway_id, "restored last persisted policy snapshot");
             }
             startup_restore_checked = true;
@@ -386,6 +398,7 @@ async fn run(
                     ) {
                         tracing::warn!(%error, "could not clear application verdicts after emergency policy disable");
                     }
+                    let _ = flow_verdict_writer.gc_expired(crate::linux::monotonic_ns());
                     #[cfg(feature = "qos-client-priority")]
                     if let Err(error) =
                         synchronize_priority_emergency_disable(&config, priority_runtime.as_ref())
@@ -422,27 +435,46 @@ async fn connect_and_run(
     #[cfg(feature = "qos-client-priority")] priority_runtime: Option<Arc<Mutex<PriorityRuntime>>>,
 ) -> Result<()> {
     #[cfg(feature = "qos-client-priority")]
-    if let Some(runtime) = priority_runtime.as_ref() {
-        runtime
-            .lock()
-            .map_err(|_| anyhow!("priority runtime lock poisoned"))?
-            .invalidate_gateway_mismatch(&credentials.gateway_id)
-            .context(
-                "local priority policy state belongs to another gateway and could not be cleared",
-            )?;
+    if let Some(runtime) = priority_runtime.clone() {
+        let mismatch_gateway = credentials.gateway_id.clone();
+        tokio::task::spawn_blocking(move || {
+            runtime
+                .lock()
+                .map_err(|_| anyhow!("priority runtime lock poisoned"))?
+                .invalidate_gateway_mismatch(&mismatch_gateway)
+        })
+        .await
+        .context("priority gateway mismatch check task failed")?
+        .context(
+            "local priority policy state belongs to another gateway and could not be cleared",
+        )?;
     } else {
-        executor::invalidate_gateway_mismatch(config, &credentials.gateway_id)
-            .map_err(anyhow::Error::msg)
-            .context(
-                "local policy state belongs to another gateway and could not be safely quarantined",
-            )?;
-    }
-    #[cfg(not(feature = "qos-client-priority"))]
-    executor::invalidate_gateway_mismatch(config, &credentials.gateway_id)
+        let mismatch_config = config.clone();
+        let mismatch_gateway = credentials.gateway_id.clone();
+        tokio::task::spawn_blocking(move || {
+            executor::invalidate_gateway_mismatch(&mismatch_config, &mismatch_gateway)
+        })
+        .await
+        .context("gateway mismatch check task failed")?
         .map_err(anyhow::Error::msg)
         .context(
             "local policy state belongs to another gateway and could not be safely quarantined",
         )?;
+    }
+    #[cfg(not(feature = "qos-client-priority"))]
+    {
+        let mismatch_config = config.clone();
+        let mismatch_gateway = credentials.gateway_id.clone();
+        tokio::task::spawn_blocking(move || {
+            executor::invalidate_gateway_mismatch(&mismatch_config, &mismatch_gateway)
+        })
+        .await
+        .context("gateway mismatch check task failed")?
+        .map_err(anyhow::Error::msg)
+        .context(
+            "local policy state belongs to another gateway and could not be safely quarantined",
+        )?;
+    }
     let mut request = url
         .into_client_request()
         .context("build policy WebSocket request")?;
@@ -477,14 +509,26 @@ async fn connect_and_run(
         },
         "policy execution backend selected"
     );
-    let initial_health = health_frame_for_runtime(
-        config,
-        &credentials.gateway_id,
-        boot_id,
-        flow_bpf_ready.load(Ordering::Acquire),
+    let initial_health = {
+        let health_config = config.clone();
+        let health_gateway = credentials.gateway_id.clone();
+        let health_boot_id = boot_id.to_owned();
+        let health_bpf_ready = flow_bpf_ready.load(Ordering::Acquire);
         #[cfg(feature = "qos-client-priority")]
-        priority_runtime.as_ref(),
-    );
+        let health_priority = priority_runtime.clone();
+        tokio::task::spawn_blocking(move || {
+            health_frame_for_runtime(
+                &health_config,
+                &health_gateway,
+                &health_boot_id,
+                health_bpf_ready,
+                #[cfg(feature = "qos-client-priority")]
+                health_priority.as_ref(),
+            )
+        })
+        .await
+        .context("initial policy health probe task failed")?
+    };
     if !send_frame_with_shutdown(
         &mut socket,
         &initial_health,
@@ -517,14 +561,26 @@ async fn connect_and_run(
                 }
             }
             _ = heartbeat.tick() => {
-                let frame = health_frame_for_runtime(
-                    config,
-                    &credentials.gateway_id,
-                    boot_id,
-                    flow_bpf_ready.load(Ordering::Acquire),
+                let frame = {
+                    let health_config = config.clone();
+                    let health_gateway = credentials.gateway_id.clone();
+                    let health_boot_id = boot_id.to_owned();
+                    let health_bpf_ready = flow_bpf_ready.load(Ordering::Acquire);
                     #[cfg(feature = "qos-client-priority")]
-                    priority_runtime.as_ref(),
-                );
+                    let health_priority = priority_runtime.clone();
+                    tokio::task::spawn_blocking(move || {
+                        health_frame_for_runtime(
+                            &health_config,
+                            &health_gateway,
+                            &health_boot_id,
+                            health_bpf_ready,
+                            #[cfg(feature = "qos-client-priority")]
+                            health_priority.as_ref(),
+                        )
+                    })
+                    .await
+                    .context("policy heartbeat probe task failed")?
+                };
                 if !send_frame_with_shutdown(
                     &mut socket,
                     &frame,
@@ -537,14 +593,28 @@ async fn connect_and_run(
                 }
             }
             _ = policy_tick.tick() => {
-                if let Some(acknowledgement) = reconcile_saved(
-                    config,
-                    &credentials.gateway_id,
-                    boot_id,
-                    flow_bpf_ready.load(Ordering::Acquire),
+                let _ = flow_verdict_writer.gc_expired(crate::linux::monotonic_ns());
+                let reconciled = {
+                    let reconcile_config = config.clone();
+                    let reconcile_gateway = credentials.gateway_id.clone();
+                    let reconcile_boot_id = boot_id.to_owned();
+                    let reconcile_bpf_ready = flow_bpf_ready.load(Ordering::Acquire);
                     #[cfg(feature = "qos-client-priority")]
-                    priority_runtime.as_ref(),
-                ) {
+                    let reconcile_priority = priority_runtime.clone();
+                    tokio::task::spawn_blocking(move || {
+                        reconcile_saved(
+                            &reconcile_config,
+                            &reconcile_gateway,
+                            &reconcile_boot_id,
+                            reconcile_bpf_ready,
+                            #[cfg(feature = "qos-client-priority")]
+                            reconcile_priority.as_ref(),
+                        )
+                    })
+                    .await
+                    .context("policy reconciliation task failed")?
+                };
+                if let Some(acknowledgement) = reconciled {
                     if let PolicyWireFrame::PolicyAck {
                         status,
                         capabilities,
@@ -621,20 +691,42 @@ async fn connect_and_run(
                         runtime,
                     )
                 } else {
-                    executor::traffic_metrics_frames(
-                        config,
-                        &credentials.gateway_id,
-                        boot_id,
-                        flow_verdict_writer,
-                    )
+                    let bpf_drop_counters = flow_verdict_writer
+                        .ready()
+                        .then(|| flow_verdict_writer.policy_drop_counters());
+                    let metrics_config = config.clone();
+                    let metrics_gateway = credentials.gateway_id.clone();
+                    let metrics_boot_id = boot_id.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        executor::traffic_metrics_frames_with_drop_counters(
+                            &metrics_config,
+                            &metrics_gateway,
+                            &metrics_boot_id,
+                            bpf_drop_counters,
+                        )
+                    })
+                    .await
+                    .unwrap_or_default()
                 };
                 #[cfg(not(feature = "qos-client-priority"))]
-                let metric_frames = executor::traffic_metrics_frames(
-                    config,
-                    &credentials.gateway_id,
-                    boot_id,
-                    flow_verdict_writer,
-                );
+                let metric_frames = {
+                    let bpf_drop_counters = flow_verdict_writer
+                        .ready()
+                        .then(|| flow_verdict_writer.policy_drop_counters());
+                    let metrics_config = config.clone();
+                    let metrics_gateway = credentials.gateway_id.clone();
+                    let metrics_boot_id = boot_id.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        executor::traffic_metrics_frames_with_drop_counters(
+                            &metrics_config,
+                            &metrics_gateway,
+                            &metrics_boot_id,
+                            bpf_drop_counters,
+                        )
+                    })
+                    .await
+                    .unwrap_or_default()
+                };
                 for metrics in metric_frames {
                     if !send_frame_with_shutdown(
                         &mut socket,
@@ -839,22 +931,40 @@ async fn handle_frame(
                     .map_err(|_| anyhow!("priority runtime lock poisoned"))?;
                 runtime.apply_snapshot(&snapshot, &credentials.gateway_id, boot_id, flow_bpf_ready)
             } else {
-                executor::process_snapshot_with_flow_capability(
-                    config,
-                    &credentials.gateway_id,
-                    boot_id,
-                    &snapshot,
-                    flow_bpf_ready,
-                )
+                let apply_config = config.clone();
+                let apply_gateway = credentials.gateway_id.clone();
+                let apply_boot_id = boot_id.to_owned();
+                let apply_snapshot = snapshot.clone();
+                tokio::task::spawn_blocking(move || {
+                    executor::process_snapshot_with_flow_capability(
+                        &apply_config,
+                        &apply_gateway,
+                        &apply_boot_id,
+                        &apply_snapshot,
+                        flow_bpf_ready,
+                    )
+                })
+                .await
+                .context("policy snapshot apply task failed")?
             };
             #[cfg(not(feature = "qos-client-priority"))]
-            let mut acknowledgement = executor::process_snapshot_with_flow_capability(
-                config,
-                &credentials.gateway_id,
-                boot_id,
-                &snapshot,
-                flow_bpf_ready,
-            );
+            let mut acknowledgement = {
+                let apply_config = config.clone();
+                let apply_gateway = credentials.gateway_id.clone();
+                let apply_boot_id = boot_id.to_owned();
+                let apply_snapshot = snapshot.clone();
+                tokio::task::spawn_blocking(move || {
+                    executor::process_snapshot_with_flow_capability(
+                        &apply_config,
+                        &apply_gateway,
+                        &apply_boot_id,
+                        &apply_snapshot,
+                        flow_bpf_ready,
+                    )
+                })
+                .await
+                .context("policy snapshot apply task failed")?
+            };
             let needs_flow_block = matches!(
                 &snapshot,
                 PolicyWireFrame::PolicySnapshot { policies, .. }
@@ -1638,11 +1748,18 @@ fn apply_flow_command(
                 }
                 (FlowCommandOperation::Revoke, None) => {
                     let installed_aliases = block_aliases_for_both_directions_and_hooks(&aliases);
-                    match flow_verdict_writer.clear_aliases(
-                        &installed_aliases,
-                        Some(&policy_flow_id),
-                        &command_id,
-                    ) {
+                    match flow_verdict_writer
+                        .clear_aliases(&installed_aliases, Some(&policy_flow_id), &command_id)
+                        .and_then(|count| {
+                            if let Some(client_mac) = client_mac.as_deref() {
+                                flow_verdict_writer.forget_endpoint_blocks_for_revoke(
+                                    &endpoint_aliases,
+                                    client_mac,
+                                    &policy_flow_id,
+                                )?;
+                            }
+                            Ok(count)
+                        }) {
                         Ok(_) => {
                             if let Ok(mut cache) = flow_alias_cache.lock() {
                                 cache.record_command(&policy_flow_id, issued_at_ms);
@@ -2160,20 +2277,55 @@ async fn reconcile_loop(
                         ));
                     priority_ack
                 } else {
-                    let Ok(Some(saved)) = super::state::load_any(&config.policy_state_path) else { continue; };
-                    if credential.gateway_id != saved.gateway_id { continue; }
-                    executor::reconcile_saved_with_flow_capability(
-                        &config,
-                        &saved.gateway_id,
-                        &boot_id,
-                        flow_bpf_ready.load(Ordering::Acquire),
-                    )
+                    let reconcile_config = config.clone();
+                    let reconcile_gateway = credential.gateway_id.clone();
+                    let reconcile_boot_id = boot_id.clone();
+                    let reconcile_bpf_ready = flow_bpf_ready.load(Ordering::Acquire);
+                    tokio::task::spawn_blocking(move || {
+                        let Ok(Some(saved)) =
+                            super::state::load_any(&reconcile_config.policy_state_path)
+                        else {
+                            return None;
+                        };
+                        if reconcile_gateway != saved.gateway_id {
+                            return None;
+                        }
+                        executor::reconcile_saved_with_flow_capability(
+                            &reconcile_config,
+                            &saved.gateway_id,
+                            &reconcile_boot_id,
+                            reconcile_bpf_ready,
+                        )
+                    })
+                    .await
+                    .ok()
+                    .flatten()
                 };
                 #[cfg(not(feature = "qos-client-priority"))]
                 let ack = {
-                    let Ok(Some(saved)) = super::state::load_any(&config.policy_state_path) else { continue; };
-                    if credential.gateway_id != saved.gateway_id { continue; }
-                    executor::reconcile_saved_with_flow_capability(&config, &saved.gateway_id, &boot_id, flow_bpf_ready.load(Ordering::Acquire))
+                    let reconcile_config = config.clone();
+                    let reconcile_gateway = credential.gateway_id.clone();
+                    let reconcile_boot_id = boot_id.clone();
+                    let reconcile_bpf_ready = flow_bpf_ready.load(Ordering::Acquire);
+                    tokio::task::spawn_blocking(move || {
+                        let Ok(Some(saved)) =
+                            super::state::load_any(&reconcile_config.policy_state_path)
+                        else {
+                            return None;
+                        };
+                        if reconcile_gateway != saved.gateway_id {
+                            return None;
+                        }
+                        executor::reconcile_saved_with_flow_capability(
+                            &reconcile_config,
+                            &saved.gateway_id,
+                            &reconcile_boot_id,
+                            reconcile_bpf_ready,
+                        )
+                    })
+                    .await
+                    .ok()
+                    .flatten()
                 };
                 if let Some(ack) = ack {
                     if matches!(ack, PolicyWireFrame::PolicyAck { status: netqmon_protocol::policy::PolicyAckStatus::Failed, .. }) {
@@ -2824,5 +2976,95 @@ mod tests {
                 .unwrap()
         });
         assert!(!result);
+    }
+
+    #[test]
+    fn application_shape_tags_match_bridge_download_and_two_port_wan_upload_aliases() {
+        use super::super::shaper::{ApplicationClass, ClientClass, Direction, ManagedInterface};
+
+        let make_app = |direction, interface: &str, ifindex, tag| ApplicationClass {
+            policy_id: "app-policy".to_owned(),
+            gateway_id: "gw".to_owned(),
+            mac: "aa:bb:cc:dd:ee:ff".to_owned(),
+            direction,
+            interface: interface.to_owned(),
+            ifindex,
+            tag,
+            class_minor: 2000,
+            parent_class_minor: 101,
+            rate_bps: 2_000_000,
+        };
+        let make_client = |direction, interface: &str, ifindex| ClientClass {
+            gateway_id: "gw".to_owned(),
+            mac: "aa:bb:cc:dd:ee:ff".to_owned(),
+            direction,
+            interface: interface.to_owned(),
+            ifindex,
+            tag: 1,
+            class_minor: 101,
+            leaf_minor: 1001,
+            rate_bps: 10_000_000,
+            has_total_budget: true,
+        };
+        let shaping = ShapingState {
+            schema_version: 1,
+            upload_interface: Some(ManagedInterface {
+                shared_egress: false,
+                name: "wan0".to_owned(),
+                ifindex: 4,
+                capacity_bps: 100_000_000,
+                original_root_kind: "fq_codel".to_owned(),
+                clients: vec![make_client(Direction::Upload, "wan0", 4)],
+                application_classes: vec![make_app(Direction::Upload, "wan0", 4, 7)],
+            }),
+            download_interface: Some(ManagedInterface {
+                shared_egress: false,
+                name: "br-lan".to_owned(),
+                ifindex: 5,
+                capacity_bps: 100_000_000,
+                original_root_kind: "noqueue".to_owned(),
+                clients: vec![make_client(Direction::Download, "br-lan", 5)],
+                application_classes: vec![make_app(Direction::Download, "br-lan", 5, 9)],
+            }),
+            shared_egress: None,
+        };
+        let br_download = crate::flow::FlowKey {
+            ip_version: 4,
+            protocol: 6,
+            direction: 0,
+            hook: 2,
+            ifindex: 5,
+            source_address: [198, 51, 100, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            destination_address: [192, 168, 1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            source_port: 443,
+            destination_port: 50_000,
+        };
+        let wan_upload = crate::flow::FlowKey {
+            ip_version: 4,
+            protocol: 6,
+            direction: 0,
+            hook: 2,
+            ifindex: 4,
+            source_address: [203, 0, 113, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            destination_address: [198, 51, 100, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            source_port: 60_000,
+            destination_port: 443,
+        };
+        let tags = application_shape_tags(
+            &shaping,
+            &[br_download.clone(), wan_upload.clone()],
+            "aa:bb:cc:dd:ee:ff",
+            &["app-policy".to_owned()],
+            &|alias| {
+                if alias.ifindex == 4 {
+                    Some(Direction::Upload)
+                } else {
+                    Some(Direction::Download)
+                }
+            },
+            &[],
+        )
+        .expect("both br-lan download and wan0 upload aliases must match");
+        assert_eq!(tags, vec![(br_download, 9), (wan_upload, 7)]);
     }
 }

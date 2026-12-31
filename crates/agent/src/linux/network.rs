@@ -458,7 +458,8 @@ fn infer_segments_with_openwrt(
             }
             continue;
         }
-        if route.destination.network.is_loopback()
+        if route.destination.prefix_length <= 1
+            || route.destination.network.is_loopback()
             || route.destination.network.is_multicast()
             || is_link_local(route.destination.network)
         {
@@ -1766,5 +1767,80 @@ config interface 'corp_wan'
             nat: crate::config::NatOverride::Auto,
         };
         assert!(!flow_offloading_disabled(&hw_enabled));
+    }
+
+    #[test]
+    fn vpn_split_default_routes_are_not_classified_as_internal_tunnel_segments() {
+        let config = AgentConfig {
+            interface: "br-lan".to_owned(),
+            interfaces: vec!["br-lan".to_owned()],
+            ..AgentConfig::default()
+        };
+        let snapshot = TopologySnapshot {
+            mode: TopologyMode::Router,
+            ipv4_forwarding: true,
+            ipv4_default_route: true,
+            ipv6_forwarding: true,
+            ipv6_default_route: true,
+            interfaces: vec![
+                InterfaceInfo {
+                    name: "br-lan".to_owned(),
+                    addresses: vec![("192.168.1.1".parse().unwrap(), 24)],
+                    is_bridge: true,
+                    is_tunnel: false,
+                },
+                InterfaceInfo {
+                    name: "tun0".to_owned(),
+                    addresses: vec![("10.9.0.1".parse().unwrap(), 24)],
+                    is_bridge: false,
+                    is_tunnel: true,
+                },
+            ],
+            routes: vec![
+                RouteInfo {
+                    destination: "0.0.0.0/0".parse().unwrap(),
+                    gateway: Some("203.0.113.1".parse().unwrap()),
+                    interface: "wan0".to_owned(),
+                },
+                RouteInfo {
+                    destination: "0.0.0.0/1".parse().unwrap(),
+                    gateway: None,
+                    interface: "tun0".to_owned(),
+                },
+                RouteInfo {
+                    destination: "128.0.0.0/1".parse().unwrap(),
+                    gateway: None,
+                    interface: "tun0".to_owned(),
+                },
+                RouteInfo {
+                    destination: "::/1".parse().unwrap(),
+                    gateway: None,
+                    interface: "tun0".to_owned(),
+                },
+                RouteInfo {
+                    destination: "8000::/1".parse().unwrap(),
+                    gateway: None,
+                    interface: "tun0".to_owned(),
+                },
+                RouteInfo {
+                    destination: "10.9.0.0/24".parse().unwrap(),
+                    gateway: None,
+                    interface: "tun0".to_owned(),
+                },
+            ],
+            ..TopologySnapshot::default()
+        };
+        let segments = infer_segments_with_openwrt(&config, &snapshot, None).unwrap();
+        assert!(
+            segments
+                .iter()
+                .all(|segment| segment.subnet.prefix_length > 1)
+        );
+        assert!(
+            segments
+                .iter()
+                .any(|segment| segment.subnet.to_string() == "10.9.0.0/24"
+                    && segment.role == SegmentRole::Tunnel)
+        );
     }
 }

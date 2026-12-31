@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::fs;
@@ -74,6 +74,8 @@ const SAMPLE_COUNTER_SAMPLE_DROPS: u32 = 2;
 const SAMPLE_COUNTER_DROPPED_SAMPLE_BYTES: u32 = 3;
 const SAMPLE_COUNTER_SUBMITTED_EVENTS: u32 = 4;
 const SAMPLE_EVENT_MAX_PAYLOAD_SIZE: usize = 4096;
+const OBSERVED_IFINDEX_NORMAL: u8 = 1;
+const OBSERVED_IFINDEX_BRIDGE_MASTER: u8 = 2;
 
 struct PendingSampleEvents {
     events: Mutex<VecDeque<Vec<u8>>>,
@@ -294,8 +296,11 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
     let (attach_ingress, attach_egress) = observation_hooks();
     let mut observation_interfaces =
         resolve_observation_interfaces(&configured_interfaces, capture_is_bridge)?;
-    let observed_ingress_ifindices =
-        compute_observed_ingress_ifindices(&config.interfaces, &observation_interfaces);
+    let mut managed_observed_ifindices = compute_observed_ifindex_entries(
+        &config.interfaces,
+        &observation_interfaces,
+        capture_is_bridge,
+    );
     let mut open_object = MaybeUninit::uninit();
     let mut fallback = MaybeUninit::uninit();
     let enabled = config.network_quality.enabled.unwrap_or(true);
@@ -399,14 +404,12 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         )
     })()
     .map_err(|error| AgentError::Runtime(format!("QoS compatibility gate: {error:#}")))?;
-    for target_ifindex in &observed_ingress_ifindices {
-        let key = u32::try_from(*target_ifindex)
-            .map_err(|_| AgentError::Runtime("interface index overflow".to_owned()))?
-            .to_ne_bytes();
+    for (&target_ifindex, &kind) in &managed_observed_ifindices {
+        let key = target_ifindex.to_ne_bytes();
         skeleton
             .maps
             .observed_ifindexes
-            .update(&key, &[1], MapFlags::ANY)
+            .update(&key, &[kind], MapFlags::ANY)
             .map_err(|error| AgentError::Runtime(error.to_string()))?;
     }
     publish_l3_ifindices(&skeleton.maps.l3_ifindexes, &observation_interfaces)?;
@@ -961,14 +964,9 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                                     }
                                 }
                             }
-                            for map in [
-                                &skeleton.maps.observed_ifindexes,
-                                &skeleton.maps.l3_ifindexes,
-                            ] {
-                                for key in map.keys().collect::<Vec<_>>() {
-                                    if let Err(error) = map.delete(&key) {
-                                        cleanup_errors.push(error.to_string());
-                                    }
+                            for key in skeleton.maps.l3_ifindexes.keys().collect::<Vec<_>>() {
+                                if let Err(error) = skeleton.maps.l3_ifindexes.delete(&key) {
+                                    cleanup_errors.push(error.to_string());
                                 }
                             }
                             if !cleanup_errors.is_empty() {
@@ -987,18 +985,45 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                         if !refreshed_observation.is_empty() {
                             observation_interfaces = refreshed_observation;
                             let mut observed_map_ready = true;
-                            for target_ifindex in compute_observed_ingress_ifindices(
+                            let next_observed = compute_observed_ifindex_entries(
                                 &config.interfaces,
                                 &observation_interfaces,
-                            ) {
-                                let key = u32::try_from(target_ifindex)
-                                    .map_err(|_| {
-                                        AgentError::Runtime("interface index overflow".to_owned())
-                                    })?
-                                    .to_ne_bytes();
+                                refreshed_capture_is_bridge,
+                            );
+                            let (stale_ifindices, upsert_ifindices) =
+                                reconcile_observed_ifindex_diff(
+                                    &managed_observed_ifindices,
+                                    &next_observed,
+                                );
+                            // Preserve unmanaged IFB entries inserted by QoS runtimes
+                            // so bridge hotplug / Wi-Fi reload never double-counts upload.
+                            for stale in stale_ifindices {
+                                match skeleton
+                                    .maps
+                                    .observed_ifindexes
+                                    .delete(&stale.to_ne_bytes())
+                                {
+                                    Ok(()) => {}
+                                    Err(error)
+                                        if error.kind() == libbpf_rs::ErrorKind::NotFound => {}
+                                    Err(error) => {
+                                        observed_map_ready = false;
+                                        let detail = format!(
+                                            "could not remove stale observed interface index {stale}: {error}"
+                                        );
+                                        if last_interface_reconcile_error.as_ref() != Some(&detail)
+                                        {
+                                            log_warn(log_level, format_args!("{detail}"));
+                                        }
+                                        last_interface_reconcile_error = Some(detail);
+                                    }
+                                }
+                            }
+                            for (target_ifindex, kind) in upsert_ifindices {
+                                let key = target_ifindex.to_ne_bytes();
                                 if let Err(error) = skeleton.maps.observed_ifindexes.update(
                                     &key,
-                                    &[1],
+                                    &[kind],
                                     MapFlags::ANY,
                                 ) {
                                     observed_map_ready = false;
@@ -1010,6 +1035,9 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                                     }
                                     last_interface_reconcile_error = Some(detail);
                                 }
+                            }
+                            if observed_map_ready {
+                                managed_observed_ifindices = next_observed;
                             }
                             if let Err(error) = publish_l3_ifindices(
                                 &skeleton.maps.l3_ifindexes,
@@ -1190,6 +1218,13 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
             next_sample_conntrack_refresh = now + SAMPLE_CONNTRACK_REFRESH_INTERVAL;
         }
         if config.sample_enabled {
+            #[cfg(feature = "qos-client-priority")]
+            let sample_priority_delivery = priority_delivery_handle
+                .as_ref()
+                .and_then(|handle| handle.lock().ok())
+                .map(|snapshot| snapshot.clone());
+            #[cfg(not(feature = "qos-client-priority"))]
+            let sample_priority_delivery: Option<(BTreeMap<String, i32>, Option<i32>)> = None;
             process_pending_sample_events(
                 pending_sample_events.drain(),
                 &mut deferred_sample_events,
@@ -1202,6 +1237,13 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                 sample_boot_epoch,
                 &flow_policy_boot_id,
                 policy_flows_enabled.load(Ordering::Acquire),
+                &flow_alias_cache,
+                &devices,
+                &config.interface,
+                &observation_interfaces,
+                sample_priority_delivery.as_ref(),
+                &mut policy_flow_cache_full,
+                &mut policy_flow_partial_coverage,
                 now,
                 &mut next_sample_conntrack_refresh,
                 &mut conntrack_refreshed_this_iteration,
@@ -1433,58 +1475,14 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                                         }
                                     }
                                     if let Some(id) = delta.policy_flow_id.as_deref() {
-                                        let client_delivery_ifindex = priority_delivery_ifindex
-                                            .or_else(|| {
-                                                observation_interfaces
-                                                    .iter()
-                                                    .find(|(name, _)| name == &config.interface)
-                                                    .map(|(_, ifindex)| *ifindex)
-                                            });
-                                        let egress_ifindexes = client_delivery_ifindex
-                                            .map(|ifindex| (ifindex as u32, ifindex as u32))
-                                            .or_else(|| {
-                                                if flow.path_type
-                                                    == crate::normalization::PathType::Forwarded
-                                                {
-                                                    network
-                                                        .snapshot
-                                                        .routes
-                                                        .iter()
-                                                        .find(|route| {
-                                                            route.destination.prefix_length == 0
-                                                                && route
-                                                                    .destination
-                                                                    .network
-                                                                    .is_ipv4()
-                                                                    == (delta.key.ip_version == 4)
-                                                        })
-                                                        .and_then(|route| {
-                                                            let upload = observation_interfaces
-                                                                .iter()
-                                                                .find(|(name, _)| {
-                                                                    name == &route.interface
-                                                                })?
-                                                                .1;
-                                                            let download =
-                                                                priority_delivery_ifindex.or_else(
-                                                                    || {
-                                                                        observation_interfaces
-                                                                            .iter()
-                                                                            .find(|(name, _)| {
-                                                                                name == &config
-                                                                                    .interface
-                                                                            })
-                                                                            .map(|(_, ifindex)| {
-                                                                                *ifindex
-                                                                            })
-                                                                    },
-                                                                )?;
-                                                            Some((upload as u32, download as u32))
-                                                        })
-                                                } else {
-                                                    None
-                                                }
-                                            });
+                                        let egress_ifindexes = resolve_flow_egress_ifindexes(
+                                            &config.interface,
+                                            &observation_interfaces,
+                                            &network,
+                                            flow.path_type,
+                                            delta.key.ip_version,
+                                            priority_delivery_ifindex,
+                                        );
                                         aliases.observe_direction(
                                             id,
                                             &delta.key,
@@ -1798,14 +1796,19 @@ fn observation_hooks() -> (bool, bool) {
     (true, true)
 }
 
-fn publish_l3_ifindices<M: MapCore>(map: &M, targets: &[(String, i32)]) -> Result<(), AgentError> {
+fn is_l3_link_type(kind: &str) -> bool {
+    // ARPHRD_PPP (512) covers PPP / PPPoE L3 devices;
     // ARPHRD_NONE (65534) covers TUN and WireGuard RAW IP interfaces.
+    matches!(kind.trim(), "512" | "65534")
+}
+
+fn publish_l3_ifindices<M: MapCore>(map: &M, targets: &[(String, i32)]) -> Result<(), AgentError> {
     for (name, ifindex) in targets {
         let path = Path::new("/sys/class/net").join(name).join("type");
         let kind = fs::read_to_string(&path).map_err(|error| {
             AgentError::MissingInterface(format!("could not read link type for {name}: {error}"))
         })?;
-        if kind.trim() != "65534" {
+        if !is_l3_link_type(&kind) {
             continue;
         }
         let key = u32::try_from(*ifindex)
@@ -1818,6 +1821,22 @@ fn publish_l3_ifindices<M: MapCore>(map: &M, targets: &[(String, i32)]) -> Resul
     Ok(())
 }
 
+fn merge_bridge_observation_interfaces(
+    configured: &[(String, i32)],
+    members: Vec<(String, i32)>,
+    include_bridge_master: bool,
+) -> Vec<(String, i32)> {
+    let mut targets = members;
+    if include_bridge_master {
+        targets.extend_from_slice(configured);
+    } else if configured.len() > 1 {
+        targets.extend_from_slice(&configured[1..]);
+    }
+    targets.sort_by(|left, right| left.0.cmp(&right.0));
+    targets.dedup_by(|left, right| left.1 == right.1);
+    targets
+}
+
 fn resolve_observation_interfaces(
     configured: &[(String, i32)],
     capture_is_bridge: bool,
@@ -1826,8 +1845,9 @@ fn resolve_observation_interfaces(
         return Ok(configured.to_vec());
     }
     // QoS queues and client MACs live on actual bridge ports, including on a
-    // routed LAN. Keep the bridge master in the observation set as well: a
-    // routed packet can acquire the bridge as skb_iif after member ingress.
+    // routed LAN. Keep the bridge master in the observation set as well so
+    // Legacy download HTB on the bridge master and egress_ifindexes resolution
+    // work, while BPF marks the bridge master policy-only to preserve NQM-001.
     let primary = &configured[0].0;
     let directory = Path::new("/sys/class/net").join(primary).join("brif");
     let mut members = fs::read_dir(&directory)
@@ -1845,14 +1865,92 @@ fn resolve_observation_interfaces(
             "one-arm bridge {primary:?} has no member interfaces"
         )));
     }
-    let mut targets = members
+    let resolved_members = members
         .into_iter()
         .map(|name| resolve_interface(&name).map(|ifindex| (name, ifindex)))
         .collect::<Result<Vec<_>, _>>()?;
-    targets.extend_from_slice(&configured[1..]);
-    targets.sort_by(|left, right| left.0.cmp(&right.0));
-    targets.dedup_by(|left, right| left.1 == right.1);
-    Ok(targets)
+    let include_bridge_master = !(cfg!(feature = "qos-compatibility-poc")
+        && std::env::var_os("NETQMON_QOS_POC_CONFIG").is_some());
+    Ok(merge_bridge_observation_interfaces(
+        configured,
+        resolved_members,
+        include_bridge_master,
+    ))
+}
+
+fn compute_observed_ifindex_entries(
+    configured: &[String],
+    targets: &[(String, i32)],
+    capture_is_bridge: bool,
+) -> BTreeMap<u32, u8> {
+    let mut entries = BTreeMap::new();
+    for ifindex in compute_observed_ingress_ifindices(configured, targets) {
+        if let Ok(key) = u32::try_from(ifindex) {
+            entries.insert(key, OBSERVED_IFINDEX_NORMAL);
+        }
+    }
+    if capture_is_bridge
+        && let Some(primary) = configured.first()
+        && let Some((_, bridge_ifindex)) = targets.iter().find(|(name, _)| name == primary)
+        && let Ok(key) = u32::try_from(*bridge_ifindex)
+    {
+        // Bridge members are observed directly; mark the bridge master as
+        // policy-only in BPF so forwarded packets are never double-counted.
+        entries.insert(key, OBSERVED_IFINDEX_BRIDGE_MASTER);
+    }
+    entries
+}
+
+fn reconcile_observed_ifindex_diff(
+    previous: &BTreeMap<u32, u8>,
+    next: &BTreeMap<u32, u8>,
+) -> (Vec<u32>, Vec<(u32, u8)>) {
+    let stale = previous
+        .keys()
+        .filter(|key| !next.contains_key(*key))
+        .copied()
+        .collect();
+    let upserts = next.iter().map(|(&key, &kind)| (key, kind)).collect();
+    (stale, upserts)
+}
+
+fn resolve_flow_egress_ifindexes(
+    primary_interface: &str,
+    observation_interfaces: &[(String, i32)],
+    network: &crate::normalization::NetworkContext,
+    path_type: crate::normalization::PathType,
+    ip_version: u8,
+    priority_delivery_ifindex: Option<i32>,
+) -> Option<(u32, u32)> {
+    let download = priority_delivery_ifindex.or_else(|| {
+        observation_interfaces
+            .iter()
+            .find(|(name, _)| name == primary_interface)
+            .map(|(_, ifindex)| *ifindex)
+    })?;
+    let download = u32::try_from(download).ok()?;
+    if priority_delivery_ifindex.is_some() {
+        return Some((download, download));
+    }
+    if path_type == crate::normalization::PathType::Forwarded
+        && let Some(upload) = network
+            .snapshot
+            .routes
+            .iter()
+            .find(|route| {
+                route.destination.prefix_length == 0
+                    && route.destination.network.is_ipv4() == (ip_version == 4)
+            })
+            .and_then(|route| {
+                observation_interfaces
+                    .iter()
+                    .find(|(name, _)| name == &route.interface)
+                    .and_then(|(_, ifindex)| u32::try_from(*ifindex).ok())
+            })
+    {
+        return Some((upload, download));
+    }
+    Some((download, download))
 }
 
 fn compute_observed_ingress_ifindices(
@@ -2143,6 +2241,13 @@ fn process_pending_sample_events(
     boot_epoch_ms: u64,
     policy_flow_boot_id: &str,
     policy_ids_enabled: bool,
+    flow_alias_cache: &Mutex<PolicyFlowAliasCache>,
+    devices: &Mutex<DeviceObservationCache>,
+    primary_interface: &str,
+    observation_interfaces: &[(String, i32)],
+    priority_delivery_snapshot: Option<&(BTreeMap<String, i32>, Option<i32>)>,
+    policy_flow_cache_full: &mut u64,
+    policy_flow_partial_coverage: &mut u64,
     now: Instant,
     next_refresh: &mut Instant,
     refreshed_this_iteration: &mut bool,
@@ -2150,6 +2255,14 @@ fn process_pending_sample_events(
     if received.is_empty() && deferred.is_empty() {
         return;
     }
+    let device_snapshot = if policy_ids_enabled {
+        devices
+            .lock()
+            .map(|devices| devices.resolver_snapshot())
+            .unwrap_or_default()
+    } else {
+        Arc::new(std::collections::HashMap::new())
+    };
     let current = conntrack
         .read()
         .map(|value| Arc::clone(&value))
@@ -2168,6 +2281,14 @@ fn process_pending_sample_events(
                 policy_flow_boot_id,
                 policy_ids_enabled,
                 &current,
+                flow_alias_cache,
+                &device_snapshot,
+                primary_interface,
+                observation_interfaces,
+                priority_delivery_snapshot,
+                policy_flow_cache_full,
+                policy_flow_partial_coverage,
+                now,
             );
         }
     }
@@ -2209,6 +2330,14 @@ fn process_pending_sample_events(
             policy_flow_boot_id,
             policy_ids_enabled,
             &refreshed,
+            flow_alias_cache,
+            &device_snapshot,
+            primary_interface,
+            observation_interfaces,
+            priority_delivery_snapshot,
+            policy_flow_cache_full,
+            policy_flow_partial_coverage,
+            now,
         );
     }
 }
@@ -2230,6 +2359,81 @@ fn sample_needs_conntrack_refresh(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn register_sample_flow_alias(
+    sample: &mut netqmon_protocol::v1::FlowSample,
+    key: &FlowKey,
+    network: &crate::normalization::NetworkContext,
+    conntrack: &ConntrackContext,
+    flow_alias_cache: &Mutex<PolicyFlowAliasCache>,
+    device_snapshot: &std::collections::HashMap<std::net::IpAddr, crate::identity::MacAddress>,
+    primary_interface: &str,
+    observation_interfaces: &[(String, i32)],
+    priority_delivery_snapshot: Option<&(BTreeMap<String, i32>, Option<i32>)>,
+    policy_flow_cache_full: &mut u64,
+    policy_flow_partial_coverage: &mut u64,
+    now: Instant,
+) {
+    if sample.policy_flow_id.is_empty() {
+        return;
+    }
+    let Some(flow) = crate::normalization::normalize(key, network, conntrack) else {
+        return;
+    };
+    let resolved_mac = device_snapshot.get(&flow.client_addr).copied();
+    let client_mac = resolved_mac.map(|mac| mac.to_string());
+    let priority_delivery_ifindex = priority_delivery_snapshot.and_then(|(map, fallback)| {
+        client_mac
+            .as_deref()
+            .and_then(|mac| map.get(mac).copied())
+            .or(*fallback)
+    });
+    let Ok(mut aliases) = flow_alias_cache.lock() else {
+        return;
+    };
+    let was_partial = aliases.is_partial(&sample.policy_flow_id);
+    if let Err(error) = aliases.observe_with_client(
+        &sample.policy_flow_id,
+        key.clone(),
+        client_mac.as_deref(),
+        now,
+    ) {
+        match error {
+            FlowAliasError::CapacityFull => {
+                *policy_flow_cache_full = policy_flow_cache_full.saturating_add(1);
+                sample.policy_flow_id.clear();
+                return;
+            }
+            FlowAliasError::AliasLimitReached => {
+                if !was_partial {
+                    *policy_flow_partial_coverage = policy_flow_partial_coverage.saturating_add(1);
+                }
+            }
+            FlowAliasError::FlowEnded => {
+                sample.policy_flow_id.clear();
+                return;
+            }
+        }
+    }
+    let egress_ifindexes = resolve_flow_egress_ifindexes(
+        primary_interface,
+        observation_interfaces,
+        network,
+        flow.path_type,
+        key.ip_version,
+        priority_delivery_ifindex,
+    );
+    aliases.observe_direction(
+        &sample.policy_flow_id,
+        key,
+        flow.direction,
+        Some(flow.client_addr),
+        egress_ifindexes,
+        conntrack.resolve(key),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn decode_and_submit_sample(
     bytes: &[u8],
     sender: &SampleQueue,
@@ -2239,8 +2443,16 @@ fn decode_and_submit_sample(
     policy_flow_boot_id: &str,
     policy_ids_enabled: bool,
     conntrack: &ConntrackContext,
+    flow_alias_cache: &Mutex<PolicyFlowAliasCache>,
+    device_snapshot: &std::collections::HashMap<std::net::IpAddr, crate::identity::MacAddress>,
+    primary_interface: &str,
+    observation_interfaces: &[(String, i32)],
+    priority_delivery_snapshot: Option<&(BTreeMap<String, i32>, Option<i32>)>,
+    policy_flow_cache_full: &mut u64,
+    policy_flow_partial_coverage: &mut u64,
+    now: Instant,
 ) {
-    if let Some(sample) = sample::decode_sample(
+    if let Some(mut sample) = sample::decode_sample(
         bytes,
         network,
         boot_epoch_ms,
@@ -2250,6 +2462,22 @@ fn decode_and_submit_sample(
         policy_flow_boot_id,
         policy_ids_enabled,
     ) {
+        if policy_ids_enabled && let Some(key) = sample_event_key(bytes) {
+            register_sample_flow_alias(
+                &mut sample,
+                &key,
+                network,
+                conntrack,
+                flow_alias_cache,
+                device_snapshot,
+                primary_interface,
+                observation_interfaces,
+                priority_delivery_snapshot,
+                policy_flow_cache_full,
+                policy_flow_partial_coverage,
+                now,
+            );
+        }
         sender.submit(sample);
     }
 }
@@ -2477,7 +2705,7 @@ impl SampleBudgetGc {
 }
 
 #[allow(unsafe_code)]
-fn next_map_key<M: MapCore + ?Sized>(
+pub(crate) fn next_map_key<M: MapCore + ?Sized>(
     map: &M,
     previous: Option<&[u8]>,
     key_size: usize,
@@ -2934,14 +3162,22 @@ fn classify_tc_error(interface: &str, error: libbpf_rs::Error) -> AgentError {
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentError, BpfStage, ConntrackRefreshBudget, CounterSanityStatus, PendingSampleEvents,
+        AgentError, BpfStage, ConntrackRefreshBudget, CounterSanityStatus,
+        OBSERVED_IFINDEX_BRIDGE_MASTER, OBSERVED_IFINDEX_NORMAL, PendingSampleEvents,
         SAMPLE_EVENT_HEADER_SIZE, SAMPLE_EVENT_MAX_PAYLOAD_SIZE, classify_bpf_error,
         classify_map_error, classify_tc_error, counter_sanity_status,
-        firewall_hw_flow_offload_enabled, flow_is_idle, hook_description, observation_hooks,
+        firewall_hw_flow_offload_enabled, flow_is_idle, hook_description, is_l3_link_type,
+        merge_bridge_observation_interfaces, observation_hooks, reconcile_observed_ifindex_diff,
+        register_sample_flow_alias, resolve_flow_egress_ifindexes,
     };
+    use crate::conntrack::ConntrackContext;
     use crate::flow::{FlowCounters, FlowKey};
+    use crate::policy::flow_alias::PolicyFlowAliasCache;
     use libbpf_rs::Error as LibbpfError;
     use nix::libc::{EINVAL, ENOSYS, EPERM};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::time::Instant;
 
     #[test]
     fn all_observation_points_attach_deduplicating_egress() {
@@ -3122,6 +3358,178 @@ config defaults
         assert_eq!(
             super::disabled_sample_ringbuf_size(None, DEFAULT_RINGBUF),
             None
+        );
+    }
+
+    #[test]
+    fn bridge_observation_retains_bridge_master_alongside_members_and_secondary_interfaces() {
+        let configured = vec![("br-lan".to_owned(), 5), ("wan0".to_owned(), 4)];
+        let members = vec![("eth0".to_owned(), 2), ("wlan0".to_owned(), 3)];
+        let merged = merge_bridge_observation_interfaces(&configured, members, true);
+        assert_eq!(
+            merged,
+            vec![
+                ("br-lan".to_owned(), 5),
+                ("eth0".to_owned(), 2),
+                ("wan0".to_owned(), 4),
+                ("wlan0".to_owned(), 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn l3_link_type_recognizes_ppp_and_raw_ip_interfaces() {
+        assert!(is_l3_link_type("512"));
+        assert!(is_l3_link_type("512\n"));
+        assert!(is_l3_link_type("65534"));
+        assert!(!is_l3_link_type("1"));
+        assert!(!is_l3_link_type("772"));
+        assert!(!is_l3_link_type(""));
+    }
+
+    #[test]
+    fn observed_ifindex_diff_removes_only_stale_managed_ports_and_preserves_unmanaged_ifb() {
+        let previous = BTreeMap::from([
+            (2, OBSERVED_IFINDEX_NORMAL),
+            (3, OBSERVED_IFINDEX_NORMAL),
+            (5, OBSERVED_IFINDEX_BRIDGE_MASTER),
+        ]);
+        let next = BTreeMap::from([
+            (2, OBSERVED_IFINDEX_NORMAL),
+            (7, OBSERVED_IFINDEX_NORMAL),
+            (5, OBSERVED_IFINDEX_BRIDGE_MASTER),
+        ]);
+        let (stale, upserts) = reconcile_observed_ifindex_diff(&previous, &next);
+        assert_eq!(stale, vec![3]);
+        assert_eq!(
+            upserts,
+            vec![
+                (2, OBSERVED_IFINDEX_NORMAL),
+                (5, OBSERVED_IFINDEX_BRIDGE_MASTER),
+                (7, OBSERVED_IFINDEX_NORMAL),
+            ]
+        );
+        // An external IFB ifindex (e.g. 99) is not in `stale`, so hotplug leaves it intact.
+        assert!(!stale.contains(&99));
+    }
+
+    #[test]
+    fn two_port_router_resolves_distinct_upload_and_download_egress_ifindexes() {
+        let mut network = crate::normalization::NetworkContext::default();
+        network.snapshot.routes.push(crate::topology::RouteInfo {
+            destination: "0.0.0.0/0".parse().unwrap(),
+            gateway: Some("203.0.113.1".parse().unwrap()),
+            interface: "wan0".to_owned(),
+        });
+        let observation = vec![
+            ("br-lan".to_owned(), 5),
+            ("eth0".to_owned(), 2),
+            ("wan0".to_owned(), 4),
+        ];
+        assert_eq!(
+            resolve_flow_egress_ifindexes(
+                "br-lan",
+                &observation,
+                &network,
+                crate::normalization::PathType::Forwarded,
+                4,
+                None,
+            ),
+            Some((4, 5))
+        );
+        assert_eq!(
+            resolve_flow_egress_ifindexes(
+                "br-lan",
+                &observation,
+                &network,
+                crate::normalization::PathType::Forwarded,
+                4,
+                Some(2),
+            ),
+            Some((2, 2))
+        );
+    }
+
+    #[test]
+    fn sample_event_eagerly_populates_flow_alias_cache_before_poll_tick() {
+        let mut network = crate::normalization::NetworkContext::default();
+        network
+            .add_interface_address("192.168.1.1".parse().unwrap(), 24)
+            .unwrap();
+        network.snapshot.routes.push(crate::topology::RouteInfo {
+            destination: "0.0.0.0/0".parse().unwrap(),
+            gateway: Some("203.0.113.1".parse().unwrap()),
+            interface: "wan0".to_owned(),
+        });
+        let key = FlowKey {
+            ip_version: 4,
+            protocol: 6,
+            direction: 0,
+            hook: 1,
+            ifindex: 2,
+            source_address: [192, 168, 1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            destination_address: [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            source_port: 50_000,
+            destination_port: 443,
+        };
+        let conntrack = ConntrackContext::parse(
+            "ipv4 2 tcp 6 100 ESTABLISHED src=192.168.1.10 dst=1.1.1.1 sport=50000 dport=443 src=1.1.1.1 dst=203.0.113.5 sport=443 dport=60000",
+        );
+        let mut sample = netqmon_protocol::v1::FlowSample {
+            flow_id: "flow".to_owned(),
+            policy_flow_id: "00112233445566778899aabbccddeeff".to_owned(),
+            key: None,
+            packets: Vec::new(),
+            total_captured_bytes: 0,
+        };
+        let cache = Mutex::new(PolicyFlowAliasCache::default());
+        let devices = std::collections::HashMap::from([(
+            "192.168.1.10".parse().unwrap(),
+            crate::identity::MacAddress::from_bytes(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]).unwrap(),
+        )]);
+        let observation = vec![
+            ("br-lan".to_owned(), 5),
+            ("eth0".to_owned(), 2),
+            ("wan0".to_owned(), 4),
+        ];
+        let mut cache_full = 0;
+        let mut partial = 0;
+        register_sample_flow_alias(
+            &mut sample,
+            &key,
+            &network,
+            &conntrack,
+            &cache,
+            &devices,
+            "br-lan",
+            &observation,
+            None,
+            &mut cache_full,
+            &mut partial,
+            Instant::now(),
+        );
+        let guard = cache.lock().unwrap();
+        assert_eq!(
+            guard.client_mac("00112233445566778899aabbccddeeff"),
+            Some("aa:bb:cc:dd:ee:ff")
+        );
+        let aliases = guard
+            .aliases("00112233445566778899aabbccddeeff")
+            .expect("aliases populated eagerly");
+        assert!(
+            aliases
+                .iter()
+                .any(|alias| alias.hook == 1 && alias.ifindex == 5)
+        );
+        assert!(
+            aliases
+                .iter()
+                .any(|alias| alias.hook == 2 && alias.ifindex == 5)
+        );
+        assert!(
+            aliases
+                .iter()
+                .any(|alias| alias.hook == 2 && alias.ifindex == 4)
         );
     }
 }

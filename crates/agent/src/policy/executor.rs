@@ -82,8 +82,10 @@ pub(crate) fn invalidate_gateway_mismatch(
     }
     nft::clear_owned()?;
     if let Some(shaping) = &saved.shaping_state {
-        qdisc::write_journal(&config.policy_state_path, Some(shaping), None)?;
-        qdisc::restore(shaping)?;
+        if !saved.is_from_previous_boot() {
+            qdisc::write_journal(&config.policy_state_path, Some(shaping), None)?;
+            qdisc::restore(shaping)?;
+        }
         let mut cleared = saved;
         cleared.shaping_state = None;
         cleared.shaping_marks.clear();
@@ -171,6 +173,13 @@ trait NftRunner {
     fn clear_owned(&mut self) -> Result<(), String>;
     fn is_installed(&mut self) -> Result<bool, String>;
     fn replace(&mut self, topology: &PolicyTopology, plan: &NftPlan) -> Result<(), String>;
+    fn live_shaping_state(&mut self, saved: &PolicyState) -> Option<ShapingState> {
+        if saved.is_from_previous_boot() {
+            None
+        } else {
+            saved.shaping_state.clone()
+        }
+    }
     fn inspect_mark_conflicts(
         &mut self,
         _topology: &PolicyTopology,
@@ -232,6 +241,16 @@ impl NftRunner for SystemNftRunner {
 
     fn replace(&mut self, topology: &PolicyTopology, plan: &NftPlan) -> Result<(), String> {
         nft::replace(topology, plan)
+    }
+
+    fn live_shaping_state(&mut self, saved: &PolicyState) -> Option<ShapingState> {
+        if saved.is_from_previous_boot() {
+            return None;
+        }
+        saved
+            .shaping_state
+            .as_ref()
+            .and_then(qdisc::retain_live_state)
     }
 
     fn inspect_mark_conflicts(
@@ -369,10 +388,12 @@ fn process_snapshot_with(
             );
         }
     };
-    if let Err(error) = nft_runner.recover_shaping_journal(
-        &config.policy_state_path,
-        old.as_ref().and_then(|saved| saved.shaping_state.as_ref()),
-    ) {
+    let live_previous_shape = old
+        .as_ref()
+        .and_then(|saved| nft_runner.live_shaping_state(saved));
+    if let Err(error) =
+        nft_runner.recover_shaping_journal(&config.policy_state_path, live_previous_shape.as_ref())
+    {
         return failure_ack(
             snapshot,
             boot_id,
@@ -426,7 +447,25 @@ fn process_snapshot_with(
     let (policies, intervals, valid_until_ms) =
         snapshot_parts(snapshot).expect("snapshot checked above");
     let now = now_ms();
-    if !topology.supported && policies.iter().any(is_supported_client_policy) {
+    if topology.reason_code.as_deref() == Some("neighbor_discovery_failed") {
+        return failure_ack(
+            snapshot,
+            boot_id,
+            &topology.capabilities,
+            "neighbor_discovery_failed",
+            topology
+                .reason
+                .as_deref()
+                .unwrap_or("could not read current LAN neighbor bindings"),
+            PolicyAckStatus::Failed,
+        );
+    }
+    if !topology.supported
+        && policies.iter().any(|policy| {
+            is_supported_client_policy(policy)
+                || (policy.spec.enabled && is_application_policy(policy))
+        })
+    {
         let results = unsupported_topology_results(policies, topology);
         return policy_ack(
             snapshot,
@@ -438,7 +477,7 @@ fn process_snapshot_with(
     }
 
     let mut runtime_topology = topology.clone();
-    let previous_shape = old.as_ref().and_then(|saved| saved.shaping_state.as_ref());
+    let previous_shape = live_previous_shape.as_ref();
     let mut plan = build_plan(policies, intervals, valid_until_ms, now, &runtime_topology);
     let mut preflight_error = None;
     let has_shaping_rates = !plan.client_rates.is_empty() || !plan.application_rates.is_empty();
@@ -529,7 +568,8 @@ fn process_snapshot_with(
         .as_ref()
         .map_or(&[][..], |saved| saved.shaping_marks.as_slice());
     let same_configuration = old.as_ref().is_some_and(|previous| {
-        previous.checksum == checksum
+        !previous.is_from_previous_boot()
+            && previous.checksum == checksum
             && previous.topology_fingerprint == topology_fingerprint
             && previous.blocked_clients_v4
                 == nft_plan
@@ -545,12 +585,13 @@ fn process_snapshot_with(
                     .copied()
                     .map(IpAddr::V6)
                     .collect::<Vec<_>>()
+            && previous.blocked_client_bindings == plan.blocked_client_bindings
             && previous_mark_rules == nft_plan.mark_rules.as_slice()
-            && previous.shaping_state == saved_shape
+            && previous_shape == saved_shape.as_ref()
     });
     let mut journal_written = false;
     if shape_prepared && shape_changed {
-        let previous_saved_shape = old.as_ref().and_then(|saved| saved.shaping_state.as_ref());
+        let previous_saved_shape = previous_shape;
         let next_saved_shape = saved_shape.as_ref();
         if previous_saved_shape.is_some() || next_saved_shape.is_some() {
             if let Err(error) = nft_runner.write_shaping_journal(
@@ -671,7 +712,9 @@ fn process_snapshot_with(
         plan.blocked_v6.iter().copied().map(IpAddr::V6).collect(),
         saved_shape,
         plan.mark_rules.clone(),
-    ) {
+    )
+    .map(|state| state.with_blocked_client_bindings(plan.blocked_client_bindings.clone()))
+    {
         Ok(state) => state,
         Err(error) => {
             let rollback = rollback_runtime(
@@ -746,6 +789,25 @@ pub(crate) fn reconcile_saved_with_flow_capability(
     boot_id: &str,
     flow_bpf_ready: bool,
 ) -> Option<PolicyWireFrame> {
+    let topology = runtime_topology(config, flow_bpf_ready);
+    reconcile_saved_with(
+        config,
+        gateway_id,
+        boot_id,
+        &topology,
+        &mut SystemNftRunner,
+        state::persist,
+    )
+}
+
+fn reconcile_saved_with(
+    config: &AgentConfig,
+    gateway_id: &str,
+    boot_id: &str,
+    topology: &PolicyTopology,
+    nft_runner: &mut impl NftRunner,
+    persist: impl Fn(&Path, &PolicyState) -> Result<(), String>,
+) -> Option<PolicyWireFrame> {
     let saved = state::load(&config.policy_state_path, gateway_id)
         .ok()
         .flatten()?;
@@ -753,16 +815,25 @@ pub(crate) fn reconcile_saved_with_flow_capability(
         return None;
     }
     if let Some((policies, intervals, valid_until_ms)) = snapshot_parts(&saved.snapshot) {
-        let topology = runtime_topology(config, flow_bpf_ready);
-        if topology.supported || !policies.iter().any(is_supported_client_policy) {
-            let mut plan = build_plan(policies, intervals, valid_until_ms, now_ms(), &topology);
-            let previous_shape = saved.shaping_state.as_ref();
+        if topology.reason_code.as_deref() != Some("neighbor_discovery_failed")
+            && (topology.supported
+                || !policies.iter().any(|policy| {
+                    is_supported_client_policy(policy)
+                        || (policy.spec.enabled && is_application_policy(policy))
+                }))
+        {
+            let mut plan = build_plan(policies, intervals, valid_until_ms, now_ms(), topology);
+            let live_previous_shape = nft_runner.live_shaping_state(&saved);
+            let previous_shape = live_previous_shape.as_ref();
             let has_shaping_rates =
                 !plan.client_rates.is_empty() || !plan.application_rates.is_empty();
             let shape_ok = !has_shaping_rates
-                || compile_shaping_plan(gateway_id, &topology, previous_shape, &mut plan).is_ok();
+                || compile_shaping_plan(gateway_id, topology, previous_shape, &mut plan).is_ok();
+            let nft_ok = !plan.has_supported_policy || nft_runner.is_installed().unwrap_or(false);
             if shape_ok
-                && saved.topology_fingerprint == topology_fingerprint(&topology)
+                && nft_ok
+                && !saved.is_from_previous_boot()
+                && saved.topology_fingerprint == topology_fingerprint(topology)
                 && saved.blocked_clients_v4
                     == plan
                         .blocked_v4
@@ -777,33 +848,36 @@ pub(crate) fn reconcile_saved_with_flow_capability(
                         .copied()
                         .map(IpAddr::V6)
                         .collect::<Vec<_>>()
+                && saved.blocked_client_bindings == plan.blocked_client_bindings
                 && saved.shaping_marks == plan.mark_rules
-                && saved.shaping_state == plan.shaping_state
+                && previous_shape == plan.shaping_state.as_ref()
             {
                 return Some(policy_ack(
                     &saved.snapshot,
                     boot_id,
-                    topology.capabilities,
+                    topology.capabilities.clone(),
                     plan.ack_status,
                     plan.results,
                 ));
             }
         }
     }
-    Some(process_snapshot_with_flow_capability(
+    Some(process_snapshot_with(
         config,
         gateway_id,
         boot_id,
         &saved.snapshot,
-        flow_bpf_ready,
+        topology,
+        nft_runner,
+        persist,
     ))
 }
 
-pub(crate) fn traffic_metrics_frames(
+pub(crate) fn traffic_metrics_frames_with_drop_counters(
     config: &AgentConfig,
     gateway_id: &str,
     boot_id: &str,
-    flow_verdict_writer: &FlowVerdictWriter,
+    bpf_drop_counters: Option<Result<flow_verdict::PolicyDropCounters, String>>,
 ) -> Vec<PolicyWireFrame> {
     let Ok(Some(saved)) = state::load(&config.policy_state_path, gateway_id) else {
         return Vec::new();
@@ -815,14 +889,33 @@ pub(crate) fn traffic_metrics_frames(
         return Vec::new();
     };
     let mut metrics = BTreeMap::<(String, String), PolicyClientMetrics>::new();
-    append_block_policy_metrics(
-        &mut metrics,
-        policies,
-        intervals,
-        valid_until_ms,
-        sampled_at_ms,
-        flow_verdict_writer,
-    );
+    if let Some(result) = bpf_drop_counters {
+        match result {
+            Ok(counters) => append_block_policy_metrics_from_counters(
+                &mut metrics,
+                policies,
+                intervals,
+                valid_until_ms,
+                sampled_at_ms,
+                counters,
+            ),
+            Err(error) => eprintln!("could not read BPF policy drop counters: {error}"),
+        }
+    }
+    if !saved.blocked_client_bindings.is_empty() {
+        match nft::read_client_block_counters() {
+            Ok(counters) => append_client_block_policy_metrics(
+                &mut metrics,
+                policies,
+                intervals,
+                valid_until_ms,
+                sampled_at_ms,
+                &saved.blocked_client_bindings,
+                &counters,
+            ),
+            Err(error) => eprintln!("could not read nftables client block counters: {error}"),
+        }
+    }
     let classes = saved
         .shaping_state
         .as_ref()
@@ -950,6 +1043,7 @@ fn append_priority_class_metrics(
     }
 }
 
+#[cfg(feature = "qos-client-priority")]
 fn append_block_policy_metrics(
     metrics: &mut BTreeMap<(String, String), PolicyClientMetrics>,
     policies: &[PolicySnapshotEntry],
@@ -968,6 +1062,24 @@ fn append_block_policy_metrics(
             return;
         }
     };
+    append_block_policy_metrics_from_counters(
+        metrics,
+        policies,
+        intervals,
+        valid_until_ms,
+        sampled_at_ms,
+        block_counters,
+    );
+}
+
+fn append_block_policy_metrics_from_counters(
+    metrics: &mut BTreeMap<(String, String), PolicyClientMetrics>,
+    policies: &[PolicySnapshotEntry],
+    intervals: &[netqmon_protocol::policy::PolicyScheduleIntervals],
+    valid_until_ms: i64,
+    sampled_at_ms: i64,
+    block_counters: flow_verdict::PolicyDropCounters,
+) {
     let active_block_policies = policies
         .iter()
         .filter(|policy| {
@@ -993,6 +1105,96 @@ fn append_block_policy_metrics(
             ((*policy_id).to_owned(), mac.clone()),
             policy_block_metric(policy_id, mac, packets, bytes),
         );
+    }
+}
+
+fn append_client_block_policy_metrics(
+    metrics: &mut BTreeMap<(String, String), PolicyClientMetrics>,
+    policies: &[PolicySnapshotEntry],
+    intervals: &[netqmon_protocol::policy::PolicyScheduleIntervals],
+    valid_until_ms: i64,
+    sampled_at_ms: i64,
+    blocked_client_bindings: &[(String, IpAddr)],
+    counters: &BTreeMap<IpAddr, nft::ClientBlockCounters>,
+) {
+    if counters.is_empty() || blocked_client_bindings.is_empty() {
+        return;
+    }
+    let mut active_client_rules = policies
+        .iter()
+        .filter(|policy| {
+            policy.spec.enabled
+                && is_client_policy_shape(policy)
+                && matches!(
+                    policy.spec.action.kind,
+                    PolicyActionKind::Block | PolicyActionKind::Allow
+                )
+                && schedule::evaluate(policy, intervals, Some(sampled_at_ms), valid_until_ms)
+                    == ScheduleState::Active
+        })
+        .collect::<Vec<_>>();
+    active_client_rules.sort_by(|left, right| {
+        left.spec
+            .priority
+            .cmp(&right.spec.priority)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    let mut decided = BTreeSet::<String>::new();
+    for policy in active_client_rules {
+        for mac in &policy.spec.selectors.clients {
+            let normalized = mac.to_ascii_uppercase();
+            if !decided.insert(normalized.clone())
+                || policy.spec.action.kind != PolicyActionKind::Block
+            {
+                continue;
+            }
+            let mut matched_any = false;
+            let mut upload_packets = 0_u64;
+            let mut upload_bytes = 0_u64;
+            let mut download_packets = 0_u64;
+            let mut download_bytes = 0_u64;
+            for (bound_mac, address) in blocked_client_bindings {
+                if !bound_mac.eq_ignore_ascii_case(&normalized) {
+                    continue;
+                }
+                let Some(entry) = counters.get(address) else {
+                    continue;
+                };
+                matched_any = true;
+                upload_packets = upload_packets.saturating_add(entry.upload_packets);
+                upload_bytes = upload_bytes.saturating_add(entry.upload_bytes);
+                download_packets = download_packets.saturating_add(entry.download_packets);
+                download_bytes = download_bytes.saturating_add(entry.download_bytes);
+            }
+            if !matched_any {
+                continue;
+            }
+            let upload = Some(PolicyDirectionMetrics {
+                interface: POLICY_BLOCK_METRICS_INTERFACE.to_owned(),
+                bytes: (upload_bytes <= MAX_SAFE_JSON_INTEGER).then_some(upload_bytes),
+                packets: (upload_packets <= MAX_SAFE_JSON_INTEGER).then_some(upload_packets),
+                drops: (upload_packets <= MAX_SAFE_JSON_INTEGER).then_some(upload_packets),
+                overlimits: None,
+            });
+            let download =
+                (download_packets > 0 || download_bytes > 0).then(|| PolicyDirectionMetrics {
+                    interface: POLICY_BLOCK_METRICS_INTERFACE.to_owned(),
+                    bytes: (download_bytes <= MAX_SAFE_JSON_INTEGER).then_some(download_bytes),
+                    packets: (download_packets <= MAX_SAFE_JSON_INTEGER)
+                        .then_some(download_packets),
+                    drops: (download_packets <= MAX_SAFE_JSON_INTEGER).then_some(download_packets),
+                    overlimits: None,
+                });
+            metrics.insert(
+                (policy.id.clone(), normalized.clone()),
+                PolicyClientMetrics {
+                    policy_id: policy.id.clone(),
+                    mac: normalized,
+                    upload,
+                    download,
+                },
+            );
+        }
     }
 }
 
@@ -1327,12 +1529,16 @@ pub(crate) fn unlock_command(config: &AgentConfig) -> Result<(), String> {
         nft::clear_owned()?;
         return Ok(());
     };
-    if let Some(shaping) = &saved.shaping_state {
+    if let Some(shaping) = &saved.shaping_state
+        && !saved.is_from_previous_boot()
+    {
         qdisc::write_journal(&config.policy_state_path, Some(shaping), None)?;
     }
     nft::clear_owned()?;
     if let Some(shaping) = &saved.shaping_state {
-        qdisc::restore(shaping)?;
+        if !saved.is_from_previous_boot() {
+            qdisc::restore(shaping)?;
+        }
         saved.shaping_state = None;
         saved.shaping_marks.clear();
         state::persist(&config.policy_state_path, &saved)?;
@@ -1351,7 +1557,8 @@ fn rollback_runtime(
 ) -> Result<(), String> {
     let mut errors = Vec::new();
     if rollback_shape {
-        let previous_shape = previous.and_then(|saved| saved.shaping_state.as_ref());
+        let live_previous = previous.and_then(|saved| nft_runner.live_shaping_state(saved));
+        let previous_shape = live_previous.as_ref();
         match nft_runner.recover_shaping_journal(state_path, previous_shape) {
             Ok(true) => {}
             Ok(false) => {
@@ -1483,6 +1690,7 @@ fn mark_limit_results_degraded(
 struct BuiltPlan {
     blocked_v4: BTreeSet<Ipv4Addr>,
     blocked_v6: BTreeSet<Ipv6Addr>,
+    blocked_client_bindings: Vec<(String, IpAddr)>,
     results: Vec<PolicyResult>,
     ack_status: PolicyAckStatus,
     has_supported_policy: bool,
@@ -1511,48 +1719,40 @@ fn build_plan(
                 );
                 return None;
             }
-            if !is_client_policy_shape(policy) {
-                if is_application_policy(policy)
-                    && policy.spec.action.kind == PolicyActionKind::Limit
-                    && !policy.spec.selectors.clients.is_empty()
-                    && policy.spec.network.scope == "internet"
-                    && policy.spec.network.direction == "both"
-                    && topology.capabilities.application_limit != PolicyCapability::Unsupported
+            let emit_candidate = if is_client_policy_shape(policy) {
+                if policy.spec.action.kind == PolicyActionKind::Limit
+                    && topology.capabilities.client_limit == PolicyCapability::Unsupported
                 {
+                    let (code, message) = unsupported_reason(policy, topology);
                     results.insert(
                         policy.id.clone(),
-                        result(&policy.id, PolicyResultStatus::Applied, None, None),
-                    );
-                    return Some(policy);
-                }
-                if is_application_policy(policy)
-                    && matches!(
-                        policy.spec.action.kind,
-                        PolicyActionKind::Block | PolicyActionKind::Allow
-                    )
-                    && topology.capabilities.application_block != PolicyCapability::Unsupported
-                {
-                    results.insert(
-                        policy.id.clone(),
-                        result(&policy.id, PolicyResultStatus::Applied, None, None),
+                        result(
+                            &policy.id,
+                            PolicyResultStatus::Unsupported,
+                            Some(&code),
+                            Some(&message),
+                        ),
                     );
                     return None;
                 }
-                let (code, message) = unsupported_reason(policy, topology);
-                results.insert(
-                    policy.id.clone(),
-                    result(
-                        &policy.id,
-                        PolicyResultStatus::Unsupported,
-                        Some(&code),
-                        Some(&message),
-                    ),
-                );
-                return None;
-            }
-            if policy.spec.action.kind == PolicyActionKind::Limit
-                && topology.capabilities.client_limit == PolicyCapability::Unsupported
+                true
+            } else if is_application_policy(policy)
+                && policy.spec.action.kind == PolicyActionKind::Limit
+                && !policy.spec.selectors.clients.is_empty()
+                && policy.spec.network.scope == "internet"
+                && policy.spec.network.direction == "both"
+                && topology.capabilities.application_limit != PolicyCapability::Unsupported
             {
+                true
+            } else if is_application_policy(policy)
+                && matches!(
+                    policy.spec.action.kind,
+                    PolicyActionKind::Block | PolicyActionKind::Allow
+                )
+                && topology.capabilities.application_block != PolicyCapability::Unsupported
+            {
+                false
+            } else {
                 let (code, message) = unsupported_reason(policy, topology);
                 results.insert(
                     policy.id.clone(),
@@ -1564,7 +1764,7 @@ fn build_plan(
                     ),
                 );
                 return None;
-            }
+            };
             if policy.spec.schedule.is_some()
                 && intervals.iter().all(|entry| entry.policy_id != policy.id)
             {
@@ -1616,7 +1816,7 @@ fn build_plan(
                         policy.id.clone(),
                         result(&policy.id, PolicyResultStatus::Applied, None, None),
                     );
-                    Some(policy)
+                    emit_candidate.then_some(policy)
                 }
             }
         })
@@ -1631,6 +1831,7 @@ fn build_plan(
     let identities = ClientAddresses::from_neighbors(topology.neighbor_bindings.clone());
     let mut blocked_v4 = BTreeSet::new();
     let mut blocked_v6 = BTreeSet::new();
+    let mut blocked_client_bindings = Vec::<(String, IpAddr)>::new();
     let mut client_rates = BTreeMap::<String, ClientRates>::new();
     let mut application_rates = BTreeMap::<(String, String), ClientRates>::new();
     let mut client_addresses = Vec::<(String, IpAddr)>::new();
@@ -1659,28 +1860,37 @@ fn build_plan(
                         .or_default()
                         .insert(normalized.clone());
                     for address in addresses {
+                        let routable = match address {
+                            IpAddr::V4(address) => {
+                                !address.is_unspecified()
+                                    && !address.is_loopback()
+                                    && !address.is_multicast()
+                                    && !address.is_link_local()
+                            }
+                            IpAddr::V6(address) => {
+                                topology.ipv6_coverage
+                                    && !address.is_unspecified()
+                                    && !address.is_loopback()
+                                    && !address.is_multicast()
+                                    && !address.is_unicast_link_local()
+                            }
+                        };
+                        if !routable {
+                            continue;
+                        }
                         client_addresses.push((normalized.clone(), *address));
                         if apply_client_rule && policy.spec.action.kind == PolicyActionKind::Block {
                             match address {
-                                IpAddr::V4(address)
-                                    if !address.is_unspecified()
-                                        && !address.is_loopback()
-                                        && !address.is_multicast()
-                                        && !address.is_link_local() =>
-                                {
-                                    blocked_v4.insert(*address);
+                                IpAddr::V4(v4) => {
+                                    blocked_v4.insert(*v4);
+                                    blocked_client_bindings
+                                        .push((normalized.to_ascii_uppercase(), IpAddr::V4(*v4)));
                                 }
-                                IpAddr::V6(address)
-                                    if !address.is_unspecified()
-                                        && !address.is_loopback()
-                                        && !address.is_multicast()
-                                        && !address.is_unicast_link_local() =>
-                                {
-                                    if topology.ipv6_coverage {
-                                        blocked_v6.insert(*address);
-                                    }
+                                IpAddr::V6(v6) => {
+                                    blocked_v6.insert(*v6);
+                                    blocked_client_bindings
+                                        .push((normalized.to_ascii_uppercase(), IpAddr::V6(*v6)));
                                 }
-                                _ => {}
                             }
                         }
                     }
@@ -1739,6 +1949,8 @@ fn build_plan(
     }
     client_addresses.sort();
     client_addresses.dedup();
+    blocked_client_bindings.sort();
+    blocked_client_bindings.dedup();
     for policy in policies
         .iter()
         .filter(|policy| policy.spec.action.kind == PolicyActionKind::Limit)
@@ -1799,7 +2011,7 @@ fn build_plan(
                     if is_application_policy(policy) {
                         let rates = application_rates.get(&(policy.id.clone(), mac.clone()))?;
                         Some(PolicyClientRate {
-                            mac: mac.clone(),
+                            mac: mac.to_ascii_uppercase(),
                             effective_upload_bps: rates.upload_bps.map(|rate| {
                                 rate.min(
                                     client_rates
@@ -1824,7 +2036,7 @@ fn build_plan(
                     } else {
                         let rates = client_rates.get(mac)?;
                         Some(PolicyClientRate {
-                            mac: mac.clone(),
+                            mac: mac.to_ascii_uppercase(),
                             effective_upload_bps: rates.upload_bps,
                             effective_download_bps: rates.download_bps,
                         })
@@ -1897,6 +2109,7 @@ fn build_plan(
     BuiltPlan {
         blocked_v4,
         blocked_v6,
+        blocked_client_bindings,
         results,
         ack_status,
         has_supported_policy,
@@ -2209,6 +2422,13 @@ fn compile_shaping_plan(
                 mark::rules_for_clients(&upload, &download, &plan.client_addresses, lan, wan)
             })
             .collect();
+    }
+    if plan.mark_rules.len() > state::MAX_SHAPING_MARKS {
+        return Err(format!(
+            "shaping_mark_limit_exceeded: {} traffic-shaping marks exceed the safe limit of {}",
+            plan.mark_rules.len(),
+            state::MAX_SHAPING_MARKS
+        ));
     }
     plan.shaping_state = Some(state);
     Ok(())
@@ -2844,6 +3064,7 @@ mod tests {
         let mut plan = BuiltPlan {
             blocked_v4: BTreeSet::new(),
             blocked_v6: BTreeSet::new(),
+            blocked_client_bindings: Vec::new(),
             results: Vec::new(),
             ack_status: PolicyAckStatus::Applied,
             has_supported_policy: true,
@@ -4166,6 +4387,266 @@ exec "$NETQMON_TC_REAL" "$@"
         assert!(
             state::load(&config.policy_state_path, "gw-test")
                 .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn limit_ack_details_emit_canonical_uppercase_macs_and_validate_on_wire() {
+        let (_directory, config, mut topology) = executor_context();
+        topology.capabilities.client_limit = PolicyCapability::Supported;
+        topology.capabilities.application_limit = PolicyCapability::Supported;
+        let mut runner = FakeNftRunner::default();
+
+        let ack = process_with_fake(&config, &topology, &mut runner, &limit_snapshot(1));
+        assert_eq!(ack_status(&ack), PolicyAckStatus::Applied);
+        assert!(ack.validate().is_ok(), "PolicyAck must validate on wire");
+        assert!(ack.encode().is_ok(), "PolicyAck must encode on wire");
+        let PolicyWireFrame::PolicyAck { results, .. } = &ack else {
+            unreachable!()
+        };
+        let clients = &results[0].details.as_ref().unwrap().clients;
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0].mac, "AA:BB:CC:DD:EE:FF");
+    }
+
+    #[test]
+    fn application_policies_evaluate_schedule_windows_in_build_plan() {
+        let (_directory, _config, mut topology) = executor_context();
+        topology.capabilities.client_limit = PolicyCapability::Supported;
+        topology.capabilities.application_limit = PolicyCapability::Supported;
+        topology.capabilities.application_block = PolicyCapability::Supported;
+        let now = 1_800_000_000_000_i64;
+        let make_app_policy = |id: &str, kind: PolicyActionKind| {
+            let mut spec: netqmon_protocol::policy::PolicySpecV1 =
+                serde_json::from_value(serde_json::json!({
+                    "schema_version": 1,
+                    "gateway_id": "gw-test",
+                    "name": id,
+                    "enabled": true,
+                    "selectors": {
+                        "clients": ["AA:BB:CC:DD:EE:FF"],
+                        "applications": ["youtube"],
+                        "categories": []
+                    },
+                    "network": {"scope": "internet", "direction": "both"},
+                    "action": if kind == PolicyActionKind::Limit {
+                        serde_json::json!({"type": "limit", "download_bps": 2_000_000})
+                    } else {
+                        serde_json::json!({"type": "block"})
+                    },
+                    "schedule": {
+                        "timezone": "UTC",
+                        "windows": [{"days": ["mon"], "start": "09:00", "end": "10:00"}]
+                    }
+                }))
+                .unwrap();
+            spec.action.kind = kind;
+            PolicySnapshotEntry {
+                id: id.to_owned(),
+                spec,
+            }
+        };
+
+        let policies = vec![
+            make_app_policy("app-limit-inactive", PolicyActionKind::Limit),
+            make_app_policy("app-block-missing", PolicyActionKind::Block),
+        ];
+        let intervals = vec![netqmon_protocol::policy::PolicyScheduleIntervals {
+            policy_id: "app-limit-inactive".to_owned(),
+            intervals: vec![netqmon_protocol::policy::PolicyScheduleInterval {
+                start_ms: now + 60_000,
+                end_ms: now + 120_000,
+            }],
+        }];
+        let plan = build_plan(&policies, &intervals, now + 300_000, Some(now), &topology);
+        assert!(plan.application_rates.is_empty());
+        assert_eq!(plan.results[0].status, PolicyResultStatus::Applied);
+        assert_eq!(plan.results[1].status, PolicyResultStatus::Failed);
+        assert_eq!(
+            plan.results[1].reason_code.as_deref(),
+            Some("schedule_window_missing")
+        );
+    }
+
+    #[test]
+    fn reconcile_reapplies_nftables_when_table_disappears_after_firewall_reload() {
+        let (_directory, config, topology) = executor_context();
+        let mut runner = FakeNftRunner::default();
+        assert_eq!(
+            ack_status(&process_with_fake(
+                &config,
+                &topology,
+                &mut runner,
+                &snapshot(1)
+            )),
+            PolicyAckStatus::Applied
+        );
+        assert_eq!(runner.replace_calls, 1);
+
+        // Simulate firewall reload wiping the owned nftables table.
+        runner.installed = None;
+        let ack = reconcile_saved_with(
+            &config,
+            "gw-test",
+            "boot-test",
+            &topology,
+            &mut runner,
+            state::persist,
+        )
+        .expect("reconcile returns ack");
+        assert_eq!(ack_status(&ack), PolicyAckStatus::Applied);
+        assert_eq!(runner.replace_calls, 2);
+        assert!(runner.installed.is_some());
+    }
+
+    #[test]
+    fn neighbor_discovery_failure_preserves_existing_live_enforcement() {
+        let (_directory, config, topology) = executor_context();
+        let mut runner = FakeNftRunner::default();
+        assert_eq!(
+            ack_status(&process_with_fake(
+                &config,
+                &topology,
+                &mut runner,
+                &snapshot(1)
+            )),
+            PolicyAckStatus::Applied
+        );
+        let installed_before = runner.installed.clone();
+        let clear_before = runner.clear_calls;
+
+        let failed_topology = PolicyTopology::unsupported(
+            "neighbor_discovery_failed",
+            "could not read current LAN neighbor bindings",
+        );
+        let ack = process_with_fake(&config, &failed_topology, &mut runner, &snapshot(2));
+        assert_eq!(ack_status(&ack), PolicyAckStatus::Failed);
+        assert_eq!(failure_code(&ack), Some("neighbor_discovery_failed"));
+        assert_eq!(runner.installed, installed_before);
+        assert_eq!(runner.clear_calls, clear_before);
+    }
+
+    #[test]
+    fn shaping_mark_limit_fails_preflight_before_mutating_nft_or_tc() {
+        let (_directory, config, mut topology) = executor_context();
+        topology.capabilities.client_limit = PolicyCapability::Supported;
+        topology.ipv6_coverage = true;
+        topology.neighbor_bindings.clear();
+        // Add > MAX_SHAPING_MARKS / 2 addresses for one client so upload+download exceeds the limit.
+        for index in 0..=(state::MAX_SHAPING_MARKS / 2) {
+            let ip = IpAddr::V6(Ipv6Addr::new(
+                0x2001,
+                0x0db8,
+                0,
+                0,
+                0,
+                0,
+                u16::try_from(index >> 16).unwrap_or(0),
+                u16::try_from(index & 0xffff).unwrap_or(0) + 1,
+            ));
+            topology
+                .neighbor_bindings
+                .push(("aa:bb:cc:dd:ee:ff".to_owned(), ip));
+        }
+        let mut runner = FakeNftRunner::default();
+        let ack = process_with_fake(&config, &topology, &mut runner, &limit_snapshot(1));
+        assert_eq!(ack_status(&ack), PolicyAckStatus::Failed);
+        assert_eq!(failure_code(&ack), Some("shaping_mark_limit_exceeded"));
+        assert_eq!(runner.replace_calls, 0);
+        assert!(runner.installed.is_none());
+    }
+
+    #[test]
+    fn client_block_drop_counters_emit_valid_policy_metrics() {
+        let now = 1_800_000_000_000_i64;
+        let snap = snapshot(1);
+        let (policies, intervals, valid_until_ms) = snapshot_parts(&snap).unwrap();
+        let ip: IpAddr = "192.168.1.42".parse().unwrap();
+        let counters = BTreeMap::from([(
+            ip,
+            nft::ClientBlockCounters {
+                upload_packets: 12,
+                upload_bytes: 1_440,
+                download_packets: 4,
+                download_bytes: 400,
+            },
+        )]);
+        let mut metrics = BTreeMap::new();
+        append_client_block_policy_metrics(
+            &mut metrics,
+            policies,
+            intervals,
+            valid_until_ms,
+            now,
+            &[("AA:BB:CC:DD:EE:FF".to_owned(), ip)],
+            &counters,
+        );
+        let frames = metrics_frames("gw-test", "boot-test", now, metrics.into_values().collect());
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].validate().is_ok());
+        let PolicyWireFrame::PolicyMetrics { metrics, .. } = &frames[0] else {
+            unreachable!()
+        };
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].mac, "AA:BB:CC:DD:EE:FF");
+        assert_eq!(metrics[0].upload.as_ref().unwrap().drops, Some(12));
+        assert_eq!(metrics[0].download.as_ref().unwrap().drops, Some(4));
+    }
+
+    #[test]
+    fn reboot_recovery_reapplies_and_clears_stale_shaping_state_without_ownership_conflict() {
+        let (_directory, config, mut topology) = executor_context();
+        topology.capabilities.client_limit = PolicyCapability::Supported;
+        let mut runner = FakeNftRunner::default();
+        let initial = limit_snapshot(1);
+        assert_eq!(
+            ack_status(&process_with_fake(
+                &config,
+                &topology,
+                &mut runner,
+                &initial
+            )),
+            PolicyAckStatus::Applied
+        );
+        // Simulate a persisted state from a previous boot whose kernel HTB qdiscs vanished.
+        let mut saved = state::load(&config.policy_state_path, "gw-test")
+            .unwrap()
+            .unwrap();
+        assert!(saved.shaping_state.is_some());
+        saved.boot_id = Some("previous-boot-id".to_owned());
+        state::persist(&config.policy_state_path, &saved).unwrap();
+
+        // Re-applying the same persisted snapshot after reboot treats previous shaping as absent and succeeds.
+        let restore_ack = process_with_fake(&config, &topology, &mut runner, &initial);
+        assert_eq!(ack_status(&restore_ack), PolicyAckStatus::Applied);
+        assert!(restore_ack.validate().is_ok());
+
+        // Clearing all policies after another reboot also succeeds without ownership conflict.
+        let mut saved = state::load(&config.policy_state_path, "gw-test")
+            .unwrap()
+            .unwrap();
+        saved.boot_id = Some("another-previous-boot-id".to_owned());
+        state::persist(&config.policy_state_path, &saved).unwrap();
+        let now = now_ms().unwrap();
+        let empty = PolicyWireFrame::snapshot(
+            "gw-test".to_owned(),
+            "00000000-0000-4000-8000-000000000001".to_owned(),
+            13,
+            1,
+            now,
+            now + 86_400_000,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let clear_ack = process_with_fake(&config, &topology, &mut runner, &empty);
+        assert_eq!(ack_status(&clear_ack), PolicyAckStatus::Applied);
+        assert!(
+            state::load(&config.policy_state_path, "gw-test")
+                .unwrap()
+                .unwrap()
+                .shaping_state
                 .is_none()
         );
     }
