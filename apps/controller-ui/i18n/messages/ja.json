@@ -1903,7 +1903,32 @@
       "limits": "一致した制限",
       "selected": "選択済み",
       "noMatches": "これらの入力に一致する有効なアプリケーションポリシーはありませんでした。",
-      "unsupported": "機能またはカバレッジの制限"
+      "unsupported": "機能またはカバレッジの制限",
+      "modeLabel": "プレビューモード",
+      "applicationMode": "アプリフロー",
+      "clientMode": "クライアント単位のみ",
+      "testTime": "評価日時",
+      "useCurrentTime": "現在時刻を使用",
+      "draftBannerTitle": "未保存の下書きをプレビュー中: {name}",
+      "draftBannerHelp": "未保存の下書きは有効状態として既存ポリシーと一緒に評価されます（保存はされません）。",
+      "unnamedDraft": "無題のポリシー",
+      "draftTag": "下書き",
+      "clientVerdict": "選択されたクライアント判定",
+      "clientMatches": "一致したクライアントポリシー",
+      "clientLimits": "一致したクライアント制限",
+      "explanations": {
+        "unsupported_scope": "アプリケーションポリシーはインターネットフローのみに適用されます。",
+        "application_id_unknown_fail_open": "アプリケーションが不明なため、アプリポリシーはフェイルオープンになります。",
+        "no_match": "このクライアント・アプリ・信頼度・時間帯に一致する有効なアプリポリシーはありません。",
+        "unsupported_capability": "ポリシーは一致しましたが、このゲートウェイには検証済みのアプリフロー適用機能がありません。",
+        "block_selected": "選択されたアプリポリシーにより、識別後にこのフローがブロックされます。",
+        "allow_selected": "選択されたアプリ許可ルールがアプリ層のブロックを解除します（クライアント単位の制限は継続します）。",
+        "limit_only_match": "アプリポリシーが一致しましたが、ブロック/許可の判定は選択されません。",
+        "client_only_no_match": "このクライアントと時間帯に一致する有効なクライアントポリシーはありません。",
+        "client_block_selected": "評価された時間帯にクライアントブロックポリシーが一致しました。",
+        "client_limit_selected": "評価された時間帯に 1 つ以上のクライアント帯域制限が一致しました。",
+        "client_only_matched": "クライアントレベルのポリシーが一致しました。"
+      }
     },
     "capabilities": {
       "client_block": "クライアントブロック",
@@ -2056,7 +2081,50 @@
       "agent_offline": "Collector が Agent に接続されていません。",
       "client_block_available": "クライアントブロックは利用可能です。",
       "client_block_has_coverage_gaps": "クライアントブロックにカバレッジの欠落があります。",
-      "client_block_unsupported": "この Agent またはトポロジーではクライアントブロックに対応していません。"
+      "client_block_unsupported": "この Agent またはトポロジーではクライアントブロックに対応していません。",
+      "priority_backend_failed": "クライアント総帯域制限の専用バックエンドでの適用に失敗しました。",
+      "priority_class_cleanup_failed": "インターフェース上の古い優先度クラスのクリーンアップに失敗しました。",
+      "priority_class_slots_exhausted": "追加クライアント用の優先度シェーピングスロットが残っていません。",
+      "priority_gateway_mismatch": "ポリシーのゲートウェイが優先度バックエンドと一致しません。",
+      "priority_identity_invalid": "優先度バックエンドで無効なクライアント識別子が含まれています。",
+      "priority_policy_shape_not_verified": "このポリシー形式は検証済み優先度バックエンドでサポートされていません。",
+      "priority_snapshot_required": "優先度シェーピングの適用には有効なポリシースナップショットが必要です。",
+      "unsupported_scope": "このポリシー種別ではこのネットワークスコープはサポートされていません。",
+      "unsupported_selector": "1 つ以上のセレクタが無効または非対応です。",
+      "application_id_unknown_fail_open": "アプリケーションが不明なため、アプリポリシーはフェイルオープンになります。",
+      "invalid_application_confidence": "アプリ信頼度は 0〜1 の範囲で指定してください。",
+      "application_client_selector_required": "アプリポリシーには少なくとも 1 つのクライアント指定が必要です。",
+      "unsupported_application_block": "このゲートウェイはアプリ単位のフローブロックに対応していません。",
+      "limit_overlap_unsupported": "有効なアプリ帯域制限は同一クライアント・対象・時間帯で重複できません。",
+      "revision_conflict": "ゲートウェイのポリシーリビジョンが同時に変更されました。",
+      "policy_limit_exceeded": "このゲートウェイの最大ポリシー数（256 件）に達しました。",
+      "schedule_complexity_exceeded": "スケジュール展開がゲートウェイの複雑度上限を超えました。",
+      "enforcement_available": "この Agent でポリシー適用を利用できます。",
+      "enforcement_degraded": "ポリシー適用は利用可能ですが、一部機能またはカバレッジが制限されています。",
+      "enforcement_unsupported": "この Agent は現在ポリシー適用機能に対応していません。",
+      "partial_alias_coverage": "一部のフローエイリアスのみ適用されました。Collector が自動的に再試行します。",
+      "alias_direction_unknown": "正確な適用のためのフローエイリアス方向を特定できませんでした。",
+      "alias_tuple_unverified": "観測されたフロータプルをアクティブ接続と検証できませんでした。",
+      "application_class_unresolved": "このフローコマンドに一致するアクティブなアプリ帯域クラスがありません。",
+      "application_enforcement_unavailable": "Agent でアプリフロー適用が一時的に利用できません。",
+      "application_policy_disabled": "参照されたアプリポリシーは現在無効です。",
+      "bpf_map_write_failed": "カーネル BPF マップへのフロー判定の書き込みに失敗しました。",
+      "bpf_map_write_failure": "カーネル BPF マップへのフロー判定の書き込みに失敗しました。",
+      "classification_or_command_late": "識別またはコマンド配信がフロー終了後に到着しました。",
+      "flow_command_backpressure": "バックプレッシャにより Agent のフローコマンドキューが満杯です。",
+      "flow_command_rejected": "Agent がフロー適用コマンドを拒否しました。",
+      "flow_identity_or_alias_mismatch": "フローコマンドの識別子がカーネル内の有効なエイリアスと一致しません。",
+      "flow_identity_partial": "クライアントフロー識別子の一部のみカーネルで一致しました。",
+      "flow_identity_unresolved": "フロー識別子をアクティブなカーネル接続に解決できませんでした。",
+      "ifb_filter_conflict": "既存の IFB 入力フィルタがポリシーシェーピングと競合しています。",
+      "invalid_flow_operation": "フローコマンドの操作が無効です。",
+      "invalid_flow_ttl": "フローコマンドの有効期限が無効または期限切れです。",
+      "invalid_policy_reference": "フローコマンドが不明または無効なポリシーを参照しています。",
+      "proxy_alias_capacity_exceeded": "このゲートウェイでプロキシエイリアス追跡容量を超過しました。",
+      "revision_mismatch": "フローコマンドのリビジョンが Agent の有効なリビジョンと一致しません。",
+      "stale_flow_command": "このフローコマンドは新しいコマンドまたはリビジョンで置き換えられました。",
+      "stale_flow_command_snapshot": "このフローコマンドは古いポリシースナップショットに属しています。",
+      "expired": "フローコマンドは適用前に期限切れになりました。"
     },
     "weekdays": {
       "mon": "月",
@@ -2113,7 +2181,10 @@
       "deleteTitle": "ポリシーを削除しますか？",
       "deleteRisk": "「{name}」を削除しますか？Agent からルールを削除するため、更新された設定がキュー投入されます。",
       "saveRisk": "これらの変更を保存しますか？更新されたポリシーは Agent へキュー投入され、インターネットアクセスに影響する可能性があります。",
-      "reloadConflict": "下書きをサーバーの最新バージョンで置き換えますか？現在の編集内容は破棄されます。"
+      "reloadConflict": "下書きをサーバーの最新バージョンで置き換えますか？現在の編集内容は破棄されます。",
+      "discardTitle": "未保存の変更を破棄しますか？",
+      "discardDescription": "このままエディタを閉じると未保存の変更が失われます。",
+      "discardAction": "変更を破棄"
     },
     "editor": {
       "createTitle": "トラフィックポリシーの作成",
@@ -2127,7 +2198,9 @@
       "validate": "検証",
       "working": "処理中…",
       "notAppliedWarning": "保存するとこのポリシーは Agent へキュー投入されます。実際の適用は Agent のトポロジー、オフロード設定、現在のクライアント識別対応状況に依存します。",
-      "validating": "現在のゲートウェイメタデータに対してこのポリシーを検証中…"
+      "validating": "現在のゲートウェイメタデータに対してこのポリシーを検証中…",
+      "previewDraft": "下書きをプレビュー",
+      "validateAndSave": "検証して保存"
     },
     "fields": {
       "name": "ポリシー名",
@@ -2164,14 +2237,26 @@
       "days": "曜日",
       "start": "開始時刻",
       "end": "終了時刻",
-      "crossMidnightHelp": "日をまたぐ時間帯は指定できません。「詳細 YAML」で曜日ごとに分割して設定してください。",
+      "crossMidnightHelp": "複数ウィンドウ、24:00 終了、および日付をまたぐ夜間ウィンドウ（例: 22:00–07:00）を隙間なく設定できます。",
       "desiredEnabled": "目標設定で有効にする",
       "desiredEnabledHelp": "保存すると有効な設定が Agent に送信されます。適用を確認するには Agent が報告する実行状態を確認してください。",
       "searchOption": "{name} を検索",
       "searchOptionPlaceholder": "検索",
       "removeOption": "{name} を削除",
       "noOptions": "一致する既存メタデータがありません",
-      "optionsCapped": "全 {total} 件中 {shown} 件を表示しています。検索して絞り込んでください。"
+      "optionsCapped": "全 {total} 件中 {shown} 件を表示しています。検索して絞り込んでください。",
+      "minApplicationConfidence": "最小アプリ識別信頼度",
+      "minApplicationConfidenceHelp": "アプリまたはカテゴリポリシーが一致するために必要な最小信頼度（0.80–1.00）。",
+      "confidenceRangeError": "0.80 から 1.00 の間の信頼度を入力してください。",
+      "priorityRequired": "0〜1000 の整数で優先度を入力してください。",
+      "priorityRangeError": "優先度は 0〜1000 の整数である必要があります。",
+      "rateUnit": "帯域単位",
+      "kbpsHelp": "1 Kbps = 1,000 bps（64–1,000,000 Kbps）。空欄の場合は無制限です。",
+      "windowNumber": "時間枠 {index}",
+      "addWindow": "時間枠を追加",
+      "removeWindow": "削除",
+      "endOfDay": "終日終了 (24:00)",
+      "overnightBadge": "夜間またぎ → 翌日 {end}"
     },
     "yaml": {
       "title": "PolicySpecV1 YAML",
@@ -2182,11 +2267,20 @@
       "lineError": "{line} 行目 {column} 列目: {message}",
       "visualUnsupported": "このポリシーはビジュアル設定で表現できません（{path}）。「詳細 YAML」で編集を続けてください。",
       "invalidShape": "YAML が PolicySpecV1 形式に一致しません。",
-      "visualOnly": "このルールは「詳細 YAML」でのみ編集できます。"
+      "visualOnly": "このルールは「詳細 YAML」でのみ編集できます。",
+      "errors": {
+        "tooLarge": "YAML 入力が最大サイズを超えています。",
+        "nestingTooDeep": "YAML のネストが 32 階層を超えています。",
+        "plainOnly": "プレーンな YAML マッピングとスカラー値のみ対応しています。",
+        "unsafeKey": "安全でないマッピングキー: {key}",
+        "indentationTooDeep": "YAML のインデントが 64 スペースを超えています。",
+        "anchorsUnsupported": "YAML アンカーはサポートされていません。",
+        "aliasesUnsupported": "YAML エイリアスはサポートされていません。",
+        "customTagsUnsupported": "カスタム YAML タグはサポートされていません。"
+      }
     },
     "validation": {
-      "validTitle": "ポリシーは有効です",
-      "notEffective": "このフェーズでは保存されたポリシーは未配信のままです。"
+      "validTitle": "ポリシーは有効です"
     },
     "conflict": {
       "title": "同時編集を検出しました",
@@ -2195,7 +2289,9 @@
       "yourDraft": "あなたの下書き",
       "serverVersion": "サーバーバージョン",
       "reload": "サーバーバージョンを再読み込み",
-      "refreshList": "一覧を更新してこのポリシーを再度開き、変更を比較してください。"
+      "refreshList": "一覧を更新してこのポリシーを再度開き、変更を比較してください。",
+      "createRetryDescription": "編集中にゲートウェイのリビジョンが更新されました。下書きは保持されています。",
+      "retryCreate": "最新リビジョンで再保存"
     },
     "detail": {
       "title": "ポリシー詳細",
@@ -2222,14 +2318,94 @@
       "revision": "ゲートウェイリビジョン {revision}",
       "beforeSnapshot": "変更前スナップショット",
       "afterSnapshot": "変更後スナップショット",
-      "noAudit": "監査イベントはまだありません。"
+      "noAudit": "監査イベントはまだありません。",
+      "executionReason": "実行診断",
+      "sampledAt": "計測時刻: {time}"
     },
     "audit": {
       "create": "ポリシーを作成",
       "update": "ポリシーを更新",
       "enable": "目標状態を有効化",
       "disable": "目標状態を無効化",
-      "delete": "ポリシーを削除"
+      "delete": "ポリシーを削除",
+      "republish": "ゲートウェイポリシーを再配信"
+    },
+    "executionFilter": "実行状態で絞り込み",
+    "allExecutionStates": "すべての実行状態",
+    "duplicate": "複製",
+    "copySuffix": "コピー",
+    "banners": {
+      "regionLabel": "ポリシー実行アラート",
+      "emergencyDisabledTitle": "Agent で緊急無効化が有効になっており、ポリシー適用が一時停止しています",
+      "emergencyDisabledDescription": "Agent がローカル緊急無効化マーカーを検出し、すべてのポリシー適用を停止しました。ゲートウェイ上のマーカーファイルを削除すると自動的に再開します。",
+      "copyCommand": "コマンドをコピー",
+      "copied": "コピーしました",
+      "rollbackTitle": "ポリシーリビジョンのロールバックを検出",
+      "rollbackDescription": "Agent に保存されたリビジョンが Collector データベースより新しいため同期が停止しています。ポリシーを再配信してリビジョンを進めてください。",
+      "capabilityTitle": "このゲートウェイではポリシー適用機能が制限されています",
+      "agentOfflineTitle": "Agent オフライン — 変更はキューに保留されています"
+    },
+    "flowEnforcement": {
+      "title": "アプリフロー適用診断",
+      "lastAck": "最終 FlowAck: {time}",
+      "activeFlows": "適用中フロー",
+      "appliedAcks": "適用済み FlowAck",
+      "partialAlias": "一部エイリアス適用",
+      "failedAcks": "失敗 / 非対応",
+      "expiredAcks": "期限切れ",
+      "inFlight": "送信中",
+      "failureBreakdown": "未適用理由の内訳"
+    },
+    "batch": {
+      "barLabel": "一括ポリシー操作",
+      "selectedCount": "{count} 件選択中",
+      "selectAll": "このページのポリシーをすべて選択",
+      "selectPolicy": "{name} を選択",
+      "clear": "解除",
+      "confirmTitle": {
+        "enable": "選択した {count} 件のポリシーを有効にしますか？",
+        "disable": "選択した {count} 件のポリシーを無効にしますか？",
+        "delete": "選択した {count} 件のポリシーを削除しますか？"
+      },
+      "confirmDescription": {
+        "enable": "選択した {count} 件のポリシーが有効化され、Agent への配信キューに追加されます。",
+        "disable": "選択した {count} 件のポリシーが無効化され、Agent への配信キューに追加されます。",
+        "delete": "選択した {count} 件のポリシーは希望設定から完全に削除されます。"
+      },
+      "completed": {
+        "enable": "{count} 件のポリシーを有効化しました。",
+        "disable": "{count} 件のポリシーを無効化しました。",
+        "delete": "{count} 件のポリシーを削除しました。"
+      }
+    },
+    "gatewayAudit": {
+      "open": "監査ログ",
+      "title": "ゲートウェイポリシー監査ログ",
+      "subtitle": "削除されたポリシーや再配信イベントを含む全変更履歴",
+      "totalEvents": "{count} 件のイベント"
+    },
+    "importExport": {
+      "import": "YAML インポート",
+      "export": "YAML エクスポート",
+      "exportYaml": "YAML エクスポート",
+      "importTitle": "YAML からポリシーをインポート",
+      "importDescription": ".yaml ファイルをアップロードするか、--- で区切った 1 つ以上の PolicySpecV1 ドキュメントを貼り付けてください。",
+      "chooseFile": "YAML ファイルを選択",
+      "validateAll": "ドキュメントを検証",
+      "pastePlaceholder": "1 つ以上の PolicySpecV1 YAML ドキュメントを貼り付け（複数ある場合は --- で区切り）...",
+      "textareaLabel": "YAML インポート入力",
+      "emptyInput": "YAML ドキュメントが見つかりません。",
+      "validBadge": "有効",
+      "invalidBadge": "無効",
+      "importAction": "有効な {count} 件をインポート",
+      "imported": "{count} 件のポリシーをインポートしました。",
+      "partialFailure": "{imported} 件インポート後にエラーが発生しました: {reason}"
+    },
+    "crossPage": {
+      "activePolicies": "{count} 件の有効なポリシー",
+      "limitOrBlock": "制限 / ブロック",
+      "gatewayAnomaly": "{count} 件のポリシー適用アラートを確認してください。",
+      "viewPolicies": "ポリシーを表示"
     }
   },
   "states": {

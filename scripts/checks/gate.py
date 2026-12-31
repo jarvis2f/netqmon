@@ -46,7 +46,7 @@ def impact(paths):
             rust.update(["netqmon-collector", "netqmon-storage"])
         elif path.startswith(("apps/", "pnpm-", "package.json")):
             areas.add("ui")
-        elif path.startswith(("packaging/openwrt/", "scripts/release/")):
+        elif path.startswith(("packaging/openwrt/", "packaging/linux/", "scripts/release/")):
             areas.add("openwrt")
         else:
             areas.add("full")

@@ -13,7 +13,7 @@ NetQmon Controller 是整个网络监控系统的核心服务端，通常通过 
 | 端口号 | 协议 | 暴露范围 | 用途说明 |
 | :--- | :--- | :--- | :--- |
 | **`3000`** | TCP (HTTP) | 公开 / 局域网 | **Web 控制台与鉴权 API 端口**。由 `netqmon-collector` 内置 UI 监听器直接提供（可通过 `NETQMON_UI_ADDR` 配置），管理员通过浏览器访问此端口进入 NetQmon 管理界面，包括 `/network-quality` 路由和 `/api/quality/*` 接口。 |
-| **`8090`** | TCP (HTTP/Protobuf) | 局域网 / 路由可达 | **Agent 遥测数据上报端口**。部署在 OpenWrt 路由器上的 `netqmon-agent` 通过此端口完成初始注册并持续推送流遥测 Batch，包括可选的 `/v1/ingest/quality` 与 `/v1/agent/quality/config/sync` 路由。 |
+| **`8090`** | TCP (HTTP/Protobuf/WS) | 局域网 / 路由可达 | **Agent 遥测上报与策略推送端口**。部署在 OpenWrt 路由器上的 `netqmon-agent` 通过此端口完成初始注册、持续推送流遥测 Batch、建立 `/v1/agent/policies/stream` 策略 WebSocket 连接，以及可选的 `/v1/ingest/quality` 与 `/v1/agent/quality/config/sync` 路由。 |
 | **`8091`** | TCP (HTTP/JSON) | 仅容器内部 (`127.0.0.1`) | **内部 Collector 查询 API**。供容器健康检查、内部诊断与测试脚本调用，**禁止直接暴露给公网**。 |
 | **`8123`** | TCP (HTTP) | 可选（ClickHouse Profile） | ClickHouse HTTP 查询端口（仅在使用 ClickHouse 存储模式时启用）。 |
 | **`9000`** | TCP (Native) | 可选（ClickHouse Profile） | ClickHouse TCP 原生协议端口（仅在使用 ClickHouse 存储模式时启用）。 |
@@ -224,6 +224,21 @@ netqmon-migrate --from /data/netqmon.db --to /data/netqmon-1.2.db
 | 默认值与同意 | 受支持的 Linux Agent 在质量启用时默认开启基础被动观测。主动探测与深度/重传/拥塞默认关闭；主动目标（包括 `.invalid` 预设）必须确认；Pro 特性需要有效的 Pro 授权。 |
 
 仓库自带的 `docker-compose.yml` 只透传其中列出的变量；如需覆盖 `/data` 下的默认质量数据库路径，请在 `controller` 服务的 `environment:` 列表中补充 `NETQMON_QUALITY_DB_PATH`。
+
+### 2.10 流量策略
+
+流量策略使用独立的 SQLite 数据库持久化，与 `netqmon.db`、流量存储和 `quality.sqlite3` 相互隔离，并通过鉴权 WebSocket 长连接向已接入网关推送策略快照。架构说明、策略类型、数据面后端、前置条件与紧急恢复见 [流量策略与 QoS 使用指南](traffic-policies.zh-CN.md)。
+
+| 环境变量 | 默认值 | 作用说明 |
+| :--- | :--- | :--- |
+| `NETQMON_COLLECTOR_POLICY_DB_PATH` | `/data/netqmon-policies.db` | 独立策略 SQLite 数据库路径，保存流量策略定义、修订号、审计事件、网关部署状态与策略流量指标。`local` 与 `clickhouse` 存储后端均使用此路径；请保留在持久化卷中，避免重建容器后丢失策略。 |
+
+关键运维契约与内置上限：
+
+- **Agent 策略 WebSocket**：Agent 使用网关 bearer token 连接 `NETQMON_COLLECTOR_PUBLIC_ADDR`（默认 `8090` 端口）上的 `/v1/agent/policies/stream`。若将 `8090` 端口置于反向代理（Caddy、Nginx、Traefik）之后，请确保透传 HTTP/1.1 `Upgrade` 与 `Connection` 头以支持 `wss://` 升级。
+- **Controller 路由**：Web 控制台在 `3000` 端口提供 `/api/policies/*`；仅限回环访问的内部路由位于 `8091` 端口的 `/internal/policies/*`。
+- **内置边界**：单网关最多 `256` 条策略、单条策略规格最大 `8 KiB`、单网关规格总计最大 `192 KiB`、单次推送包最大 `768 KiB`、API 请求体最大 `64 KiB`，单条策略详情最多返回 `100` 条审计事件。
+- **Compose 变量透传**：仓库自带的 `docker-compose.yml` 只透传其中列出的变量；如需覆盖 `/data` 下的默认策略数据库路径，请在 `controller` 服务的 `environment:` 列表中补充 `NETQMON_COLLECTOR_POLICY_DB_PATH`。
 
 ---
 

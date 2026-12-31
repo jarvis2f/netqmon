@@ -13,7 +13,7 @@ In a standard deployment (such as via `docker-compose.yml`), the Controller cont
 | Port | Protocol | Scope | Description |
 | :--- | :--- | :--- | :--- |
 | **`3000`** | TCP (HTTP) | Public / LAN | **Web Console & API Port**. Served directly by `netqmon-collector` (configurable via `NETQMON_UI_ADDR`). Network administrators access this port in a web browser to view the NetQmon dashboard, including the `/network-quality` route and `/api/quality/*` endpoints. |
-| **`8090`** | TCP (HTTP/Protobuf) | LAN / Routable | **Agent Telemetry Ingestion Port**. OpenWrt routers running `netqmon-agent` connect to this port for initial gateway enrollment and ongoing telemetry batch streaming, including the optional `/v1/ingest/quality` and `/v1/agent/quality/config/sync` routes. |
+| **`8090`** | TCP (HTTP/Protobuf/WS) | LAN / Routable | **Agent Telemetry & Policy Stream Port**. OpenWrt routers running `netqmon-agent` connect to this port for initial gateway enrollment, telemetry batch streaming, the `/v1/agent/policies/stream` policy WebSocket, and the optional `/v1/ingest/quality` and `/v1/agent/quality/config/sync` routes. |
 | **`8091`** | TCP (HTTP/JSON) | Container Internal (`127.0.0.1`) | **Internal Collector Query API**. Used by internal healthchecks, diagnostics, and test tooling. **Must not be exposed directly to untrusted networks**. |
 | **`8123`** | TCP (HTTP) | Optional (ClickHouse Profile) | ClickHouse HTTP query port (only utilized when running with the ClickHouse storage backend). |
 | **`9000`** | TCP (Native) | Optional (ClickHouse Profile) | ClickHouse native TCP port (only utilized when running with the ClickHouse storage backend). |
@@ -227,6 +227,21 @@ Optional local-only network quality observations, active probes and Pro-gated de
 | Defaults and consent | Basic passive observation is on by default for supported Linux agents when quality is enabled. Active probes and deep/retransmission/congestion are off by default; active targets must be confirmed, including `.invalid` presets, and Pro features require an active Pro license. |
 
 The stock `docker-compose.yml` forwards only its listed variables; add `NETQMON_QUALITY_DB_PATH` to the `controller` service `environment:` list if overriding the default under `/data`.
+
+### 2.10 Traffic Policies
+
+Traffic policies are stored in a dedicated SQLite database independent of `netqmon.db`, traffic storage, and `quality.sqlite3`, and pushed to connected gateways over an authenticated WebSocket stream. See [Traffic Policies & QoS Guide](traffic-policies.md) for architecture, policy types, dataplane backends, prerequisites, and recovery.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `NETQMON_COLLECTOR_POLICY_DB_PATH` | `/data/netqmon-policies.db` | Path to the dedicated SQLite database storing traffic policy definitions, revisions, audit events, gateway deployment states, and policy traffic metrics. Used by both `local` and `clickhouse` storage backends. Keep this file on persistent storage so policy rules survive container replacement. |
+
+Key operational contracts and limits:
+
+- **Agent policy WebSocket**: Agents connect to `/v1/agent/policies/stream` on `NETQMON_COLLECTOR_PUBLIC_ADDR` (default port `8090`) using their gateway bearer token. When placing port `8090` behind a reverse proxy (Caddy, Nginx, Traefik), ensure HTTP/1.1 `Upgrade` and `Connection` headers are forwarded for WebSocket upgrades (`wss://`).
+- **Controller routes**: The web console serves policy management on port `3000` (`/api/policies/*`); loopback-only internal routes live on port `8091` (`/internal/policies/*`).
+- **Built-in bounds**: At most `256` policies per gateway, `8 KiB` per policy specification, `192 KiB` total policy specs per gateway, `768 KiB` maximum push bundle size, `64 KiB` maximum API request body, and up to `100` audit events returned per policy detail view.
+- **Compose forwarding**: The stock `docker-compose.yml` forwards only its listed variables; add `NETQMON_COLLECTOR_POLICY_DB_PATH` to the `controller` service `environment:` list if overriding the default under `/data`.
 
 ---
 

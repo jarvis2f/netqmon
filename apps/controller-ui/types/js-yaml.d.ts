@@ -15,6 +15,12 @@ declare module "js-yaml" {
     options?: { schema?: unknown; json?: boolean },
   ): unknown;
 
+  export function loadAll(
+    source: string,
+    iterator?: ((doc: unknown) => void) | null,
+    options?: { schema?: unknown; json?: boolean },
+  ): unknown[];
+
   export function dump(
     value: unknown,
     options?: {

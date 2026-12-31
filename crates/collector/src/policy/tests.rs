@@ -1109,3 +1109,553 @@ async fn policy_api_rejects_oversized_payloads() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
+
+#[tokio::test]
+async fn policy_options_expose_catalog_metadata_and_categories_before_traffic() {
+    let state = state_with_gateway();
+    let app = internal_router(state);
+
+    // Categories include standard NetQmon categories even with zero traffic.
+    let categories = app
+        .clone()
+        .oneshot(request(
+            "/internal/policies/options?gateway_id=gw-1&kind=categories&q=stream",
+            "GET",
+            Some("valid-session"),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(categories.status(), StatusCode::OK);
+    let body = to_bytes(categories.into_body(), 1024 * 1024).await.unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        value["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == "streaming")
+    );
+
+    // Probing a catalog application slug discovers classifier metadata before traffic is seen.
+    let apps = app
+        .oneshot(request(
+            "/internal/policies/options?gateway_id=gw-1&kind=applications&q=xiaohongshu",
+            "GET",
+            Some("valid-session"),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(apps.status(), StatusCode::OK);
+    let body = to_bytes(apps.into_body(), 1024 * 1024).await.unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["data"]["items"][0]["id"], "xiaohongshu");
+    assert_eq!(value["data"]["items"][0]["name"], "Xiaohongshu");
+}
+
+#[tokio::test]
+async fn validate_and_save_share_overlap_checks_and_reject_protocol_fallbacks() {
+    let state = state_with_gateway();
+    let app = internal_router(state);
+
+    // Reject protocol:* fallback application selector.
+    let mut proto_spec = policy_spec("internet");
+    proto_spec["selectors"]["clients"] = serde_json::json!(["AA:BB:CC:DD:EE:FF"]);
+    proto_spec["selectors"]["applications"] = serde_json::json!(["protocol:quic"]);
+    let proto_resp = app
+        .clone()
+        .oneshot(request(
+            "/internal/policies/validate",
+            "POST",
+            Some("valid-session"),
+            Body::from(serde_json::to_vec(&serde_json::json!({ "spec": proto_spec })).unwrap()),
+        ))
+        .await
+        .unwrap();
+    let proto_body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(proto_resp.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(proto_body["data"]["valid"], false);
+    assert!(
+        proto_body["data"]["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["code"] == "unsupported_selector")
+    );
+
+    // Create an enabled streaming category limit.
+    let mut limit_a = policy_spec("internet");
+    limit_a["name"] = serde_json::json!("Streaming Limit A");
+    limit_a["enabled"] = serde_json::json!(true);
+    limit_a["selectors"]["clients"] = serde_json::json!(["AA:BB:CC:DD:EE:FF"]);
+    limit_a["selectors"]["categories"] = serde_json::json!(["streaming"]);
+    limit_a["action"] =
+        serde_json::json!({ "type": "limit", "download_bps": 5_000_000, "upload_bps": null });
+    let create_req = Request::builder()
+        .uri("/internal/policies")
+        .method("POST")
+        .header("authorization", "Bearer valid-session")
+        .header("if-match", "\"rev:0\"")
+        .body(Body::from(serde_json::to_vec(&limit_a).unwrap()))
+        .unwrap();
+    let created = app.clone().oneshot(create_req).await.unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(created.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let first_policy_id = created_body["data"]["policy"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Validate catches the overlap for a second enabled streaming limit (validate/save parity).
+    let mut limit_b = limit_a.clone();
+    limit_b["name"] = serde_json::json!("Streaming Limit B");
+    let validate_overlap = app
+        .clone()
+        .oneshot(request(
+            "/internal/policies/validate",
+            "POST",
+            Some("valid-session"),
+            Body::from(serde_json::to_vec(&serde_json::json!({ "spec": limit_b })).unwrap()),
+        ))
+        .await
+        .unwrap();
+    let overlap_body: serde_json::Value = serde_json::from_slice(
+        &to_bytes(validate_overlap.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(overlap_body["data"]["valid"], false);
+    assert!(
+        overlap_body["data"]["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["code"] == "limit_overlap_unsupported")
+    );
+
+    // Validating edits to policy A itself excludes first_policy_id and succeeds.
+    let validate_self = app
+        .clone()
+        .oneshot(request(
+            "/internal/policies/validate",
+            "POST",
+            Some("valid-session"),
+            Body::from(
+                serde_json::to_vec(
+                    &serde_json::json!({ "spec": limit_a, "policy_id": first_policy_id }),
+                )
+                .unwrap(),
+            ),
+        ))
+        .await
+        .unwrap();
+    let self_body: serde_json::Value = serde_json::from_slice(
+        &to_bytes(validate_self.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(self_body["data"]["valid"], true);
+
+    // Disabled overlapping limit is allowed to validate and create, then rejected on PATCH /enabled.
+    limit_b["enabled"] = serde_json::json!(false);
+    let create_disabled = Request::builder()
+        .uri("/internal/policies")
+        .method("POST")
+        .header("authorization", "Bearer valid-session")
+        .header("if-match", "\"rev:1\"")
+        .body(Body::from(serde_json::to_vec(&limit_b).unwrap()))
+        .unwrap();
+    let disabled_resp = app.clone().oneshot(create_disabled).await.unwrap();
+    assert_eq!(disabled_resp.status(), StatusCode::CREATED);
+    let disabled_body: serde_json::Value = serde_json::from_slice(
+        &to_bytes(disabled_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let second_policy_id = disabled_body["data"]["policy"]["id"].as_str().unwrap();
+
+    let enable_req = Request::builder()
+        .uri(format!("/internal/policies/{second_policy_id}/enabled"))
+        .method("PATCH")
+        .header("authorization", "Bearer valid-session")
+        .header("if-match", "\"rev:2\"")
+        .header("x-expected-policy-version", "1")
+        .body(Body::from(
+            serde_json::to_vec(&serde_json::json!({ "enabled": true })).unwrap(),
+        ))
+        .unwrap();
+    let enable_resp = app.oneshot(enable_req).await.unwrap();
+    assert_eq!(enable_resp.status(), StatusCode::CONFLICT);
+    let enable_body: serde_json::Value = serde_json::from_slice(
+        &to_bytes(enable_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(enable_body["error"]["code"], "limit_overlap_unsupported");
+}
+
+#[tokio::test]
+async fn preview_supports_client_only_and_unsaved_draft_evaluation() {
+    let state = state_with_gateway();
+    let app = internal_router(state);
+
+    let mut draft = policy_spec("internet");
+    draft["name"] = serde_json::json!("Draft Client Block");
+    draft["enabled"] = serde_json::json!(false);
+    draft["selectors"]["clients"] = serde_json::json!(["AA:BB:CC:DD:EE:FF"]);
+    draft["action"] =
+        serde_json::json!({ "type": "block", "download_bps": null, "upload_bps": null });
+
+    let response = app
+        .oneshot(request(
+            "/internal/policies/preview",
+            "POST",
+            Some("valid-session"),
+            Body::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "gateway_id": "gw-1",
+                    "client_mac": "aa:bb:cc:dd:ee:ff",
+                    "application_id": "",
+                    "category_id": "unknown",
+                    "application_confidence": 1.0,
+                    "scope": "internet",
+                    "at_ms": 1_800_000_000_000_i64,
+                    "draft_spec": draft
+                }))
+                .unwrap(),
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(body["data"]["draft_included"], true);
+    assert_eq!(
+        body["data"]["client_matched_policies"][0]["policy_id"],
+        "__draft__"
+    );
+    assert_eq!(
+        body["data"]["client_matched_policies"][0]["name"],
+        "Draft Client Block"
+    );
+}
+
+#[tokio::test]
+async fn deployment_enriches_metrics_with_client_name_and_flow_stats_and_events_lists_history() {
+    use crate::policy::service::SessionIdentity;
+
+    let state = state_with_gateway();
+    let app = internal_router(state.clone());
+
+    let mut spec = policy_spec("internet");
+    spec["name"] = serde_json::json!("Tracked policy");
+    spec["enabled"] = serde_json::json!(true);
+    spec["selectors"]["clients"] = serde_json::json!(["AA:BB:CC:DD:EE:FF"]);
+    let create_req = Request::builder()
+        .uri("/internal/policies")
+        .method("POST")
+        .header("authorization", "Bearer valid-session")
+        .header("if-match", "\"rev:0\"")
+        .body(Body::from(serde_json::to_vec(&spec).unwrap()))
+        .unwrap();
+    let created = app.clone().oneshot(create_req).await.unwrap();
+    let created_body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(created.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let policy_id = created_body["data"]["policy"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    state
+        .policy_service
+        .mark_agent_connected("gw-1", "epoch-1", 1)
+        .unwrap();
+    let caps = PolicyCapabilities::unsupported();
+    state
+        .policy_service
+        .record_health(
+            "gw-1",
+            SessionIdentity::new("epoch-1", 1),
+            "boot-1",
+            "00000000-0000-4000-8000-000000000001",
+            1,
+            &caps,
+            false,
+            1_000,
+        )
+        .unwrap();
+    let sampled_at = i64::try_from(unix_time_ms()).unwrap();
+    state
+        .policy_service
+        .record_metrics(
+            "gw-1",
+            SessionIdentity::new("epoch-1", 1),
+            "boot-1",
+            sampled_at,
+            &[netqmon_protocol::policy::PolicyClientMetrics {
+                policy_id: policy_id.clone(),
+                mac: "AA:BB:CC:DD:EE:FF".to_owned(),
+                upload: Some(netqmon_protocol::policy::PolicyDirectionMetrics {
+                    interface: "policy-block".to_owned(),
+                    bytes: Some(2048),
+                    packets: Some(4),
+                    drops: Some(4),
+                    overlimits: None,
+                }),
+                download: None,
+            }],
+        )
+        .unwrap();
+
+    let deployment = app
+        .clone()
+        .oneshot(request(
+            "/internal/policies/deployment?gateway_id=gw-1",
+            "GET",
+            Some("valid-session"),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(deployment.status(), StatusCode::OK);
+    let deployment_body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(deployment.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(
+        deployment_body["data"]["policies"][0]["traffic_metrics"][0]["client_name"],
+        "Office Laptop"
+    );
+    assert_eq!(
+        deployment_body["data"]["policies"][0]["traffic_metrics"][0]["sampled_at_ms"],
+        sampled_at
+    );
+    assert_eq!(
+        deployment_body["data"]["flow_enforcement"]["active_enforced_flows"],
+        0
+    );
+
+    // Gateway events endpoint returns audit history.
+    let events_resp = app
+        .oneshot(request(
+            "/internal/policies/events?gateway_id=gw-1&page=1&page_size=20",
+            "GET",
+            Some("valid-session"),
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(events_resp.status(), StatusCode::OK);
+    let events_body: serde_json::Value = serde_json::from_slice(
+        &to_bytes(events_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(events_body["data"]["total"], 1);
+    assert_eq!(events_body["data"]["items"][0]["action"], "create");
+    assert_eq!(events_body["data"]["items"][0]["policy_id"], policy_id);
+}
+
+#[tokio::test]
+async fn read_only_policy_endpoints_do_not_block_on_writer_state_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().canonicalize().unwrap().join("policy-async.db");
+    let state = CollectorState::open("enrollment-token", &db_path).unwrap();
+    let now = unix_time_ms();
+    {
+        let mut inner = state.lock();
+        inner
+            .storage
+            .create_admin("admin-1", "admin", "test-password-hash", now)
+            .unwrap();
+        inner
+            .storage
+            .save_gateway("gw-1", "Test gateway", "test", &[7; 32], now)
+            .unwrap();
+        inner
+            .storage
+            .create_session("admin-1", &hash_token("valid-session"), now, now + 60_000)
+            .unwrap();
+    }
+
+    // Hold the writer mutex across read-only policy HTTP requests.
+    let writer_guard = state.lock();
+    let app = internal_router(state.clone());
+
+    for uri in [
+        "/internal/policies?gateway_id=gw-1",
+        "/internal/policies/deployment?gateway_id=gw-1",
+        "/internal/policies/events?gateway_id=gw-1",
+    ] {
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            app.clone()
+                .oneshot(request(uri, "GET", Some("valid-session"), Body::empty())),
+        )
+        .await
+        .expect("read-only policy endpoint must not wait for writer lock")
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "failed for {uri}");
+    }
+    drop(writer_guard);
+}
+
+#[tokio::test]
+async fn set_enabled_skips_catalog_for_non_app_limits_and_returns_503_on_catalog_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().canonicalize().unwrap().join("policy-toggle.db");
+    let state = CollectorState::open("enrollment-token", &db_path).unwrap();
+    let now = unix_time_ms();
+    {
+        let mut inner = state.lock();
+        inner
+            .storage
+            .create_admin("admin-1", "admin", "test-password-hash", now)
+            .unwrap();
+        inner
+            .storage
+            .save_gateway("gw-1", "Test gateway", "test", &[7; 32], now)
+            .unwrap();
+        inner
+            .storage
+            .create_session("admin-1", &hash_token("valid-session"), now, now + 60_000)
+            .unwrap();
+    }
+
+    // Create three disabled policies directly via PolicyService:
+    // 1. Client-only block
+    // 2. Client-only rate limit
+    // 3. Application-targeted rate limit
+    let mut client_block: crate::policy::model::PolicySpecV1 =
+        serde_json::from_value(policy_spec("internet")).unwrap();
+    client_block.name = "Client block".to_owned();
+    client_block.enabled = false;
+    let block_record = state
+        .policy_service
+        .create(&client_block, "admin-1", 0)
+        .unwrap()
+        .policy
+        .unwrap();
+
+    let mut client_limit: crate::policy::model::PolicySpecV1 =
+        serde_json::from_value(policy_spec("internet")).unwrap();
+    client_limit.name = "Client limit".to_owned();
+    client_limit.enabled = false;
+    client_limit.action = crate::policy::model::PolicyAction {
+        kind: crate::policy::model::ActionKind::Limit,
+        download_bps: Some(10_000_000),
+        upload_bps: None,
+    };
+    let client_limit_record = state
+        .policy_service
+        .create(&client_limit, "admin-1", 1)
+        .unwrap()
+        .policy
+        .unwrap();
+
+    let mut app_limit: crate::policy::model::PolicySpecV1 =
+        serde_json::from_value(policy_spec("internet")).unwrap();
+    app_limit.name = "App limit".to_owned();
+    app_limit.enabled = false;
+    app_limit.selectors.applications = vec!["youtube".to_owned()];
+    app_limit.action = crate::policy::model::PolicyAction {
+        kind: crate::policy::model::ActionKind::Limit,
+        download_bps: Some(5_000_000),
+        upload_bps: None,
+    };
+    let app_limit_record = state
+        .policy_service
+        .create(&app_limit, "admin-1", 2)
+        .unwrap()
+        .policy
+        .unwrap();
+
+    // Poison the local traffic query mutex so any application_categories_catalog lookup fails.
+    let traffic = Arc::clone(state.traffic_queries.as_ref().unwrap());
+    let _ = std::thread::spawn(move || {
+        let _guard = traffic.lock().unwrap();
+        panic!("simulate broken traffic query engine");
+    })
+    .join();
+
+    let app = internal_router(state.clone());
+
+    // 1. Enabling a client-only Block must skip catalog lookup and succeed (200).
+    let block_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/internal/policies/{}/enabled", block_record.id))
+                .method("PATCH")
+                .header("authorization", "Bearer valid-session")
+                .header("content-type", "application/json")
+                .header("if-match", "\"rev:3\"")
+                .header(
+                    "x-expected-policy-version",
+                    block_record.version.to_string(),
+                )
+                .body(Body::from(r#"{"enabled":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(block_resp.status(), StatusCode::OK);
+
+    // 2. Enabling a client-only Limit must skip catalog lookup and succeed (200).
+    let client_limit_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/internal/policies/{}/enabled",
+                    client_limit_record.id
+                ))
+                .method("PATCH")
+                .header("authorization", "Bearer valid-session")
+                .header("content-type", "application/json")
+                .header("if-match", "\"rev:4\"")
+                .header(
+                    "x-expected-policy-version",
+                    client_limit_record.version.to_string(),
+                )
+                .body(Body::from(r#"{"enabled":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(client_limit_resp.status(), StatusCode::OK);
+
+    // 3. Enabling an application Limit must return 503 when catalog lookup fails (not swallow
+    // the error into a false-positive 409 or 200).
+    let app_limit_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/internal/policies/{}/enabled",
+                    app_limit_record.id
+                ))
+                .method("PATCH")
+                .header("authorization", "Bearer valid-session")
+                .header("content-type", "application/json")
+                .header("if-match", "\"rev:5\"")
+                .header(
+                    "x-expected-policy-version",
+                    app_limit_record.version.to_string(),
+                )
+                .body(Body::from(r#"{"enabled":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(app_limit_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+}

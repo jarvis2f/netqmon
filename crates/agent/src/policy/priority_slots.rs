@@ -103,6 +103,21 @@ pub(crate) fn allocate(
     Ok(result)
 }
 
+/// Reclaim inactive client slots whose HTB classes have been verified drained
+/// and deleted from every managed queue tree. Active leases are never removed.
+pub(crate) fn reclaim_drained(
+    leases: &[ClientSlotLease],
+    drained_slots: &BTreeSet<u16>,
+) -> Vec<ClientSlotLease> {
+    let mut retained = leases
+        .iter()
+        .filter(|lease| lease.active || !drained_slots.contains(&lease.slot))
+        .cloned()
+        .collect::<Vec<_>>();
+    retained.sort_by_key(|lease| lease.slot);
+    retained
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,5 +223,62 @@ mod tests {
         let error = allocate(&clients(&["02:00:00:00:01:00"]), &previous).unwrap_err();
         assert!(error.contains("verified drain"));
         assert_eq!(allocate(&BTreeSet::new(), &previous).unwrap(), previous);
+    }
+
+    #[test]
+    fn drained_inactive_slots_are_reclaimed_and_reused_without_exhausting_table() {
+        let mut leases = Vec::new();
+        for wave in 0..4_u8 {
+            let macs = (0..128_u8)
+                .map(|idx| format!("02:00:00:00:{wave:02x}:{idx:02x}"))
+                .collect::<BTreeSet<_>>();
+            leases = allocate(&macs, &leases).unwrap();
+            assert_eq!(leases.iter().filter(|lease| lease.active).count(), 128);
+
+            // Remove all clients in this wave -> marked inactive, still reserved until drained.
+            let retired = allocate(&BTreeSet::new(), &leases).unwrap();
+            assert!(retired.iter().all(|lease| !lease.active));
+            let drained = retired
+                .iter()
+                .map(|lease| lease.slot)
+                .collect::<BTreeSet<_>>();
+            leases = reclaim_drained(&retired, &drained);
+            assert!(leases.is_empty());
+        }
+    }
+
+    #[test]
+    fn reclaim_drained_preserves_active_and_undrained_inactive_slots() {
+        let first = allocate(
+            &clients(&[
+                "02:00:00:00:00:01",
+                "02:00:00:00:00:02",
+                "02:00:00:00:00:03",
+            ]),
+            &[],
+        )
+        .unwrap();
+        // Keep only slot 0 active; slots 1 and 2 become inactive.
+        let second = allocate(&clients(&["02:00:00:00:00:01"]), &first).unwrap();
+        // Mark slots 0 and 1 as drained (slot 0 is active so it must stay; slot 2 is undrained so it must stay).
+        let reclaimed = reclaim_drained(&second, &BTreeSet::from([0_u16, 1_u16]));
+        assert_eq!(reclaimed.len(), 2);
+        assert_eq!(reclaimed[0].slot, 0);
+        assert!(reclaimed[0].active);
+        assert_eq!(reclaimed[1].slot, 2);
+        assert!(!reclaimed[1].active);
+
+        // Next new client reuses reclaimed slot 1.
+        let third = allocate(
+            &clients(&["02:00:00:00:00:01", "02:00:00:00:00:04"]),
+            &reclaimed,
+        )
+        .unwrap();
+        let new_client = third
+            .iter()
+            .find(|lease| lease.mac == "02:00:00:00:00:04")
+            .unwrap();
+        assert_eq!(new_client.slot, 1);
+        assert!(new_client.active);
     }
 }

@@ -1,0 +1,41 @@
+#!/bin/sh
+set -eu
+
+case "${1:-}" in
+    configure)
+        if ! getent group netqmon >/dev/null 2>&1; then
+            if command -v addgroup >/dev/null 2>&1; then
+                addgroup --system netqmon >/dev/null
+            elif command -v groupadd >/dev/null 2>&1; then
+                groupadd --system netqmon
+            fi
+        fi
+        if ! id -u netqmon >/dev/null 2>&1; then
+            if command -v adduser >/dev/null 2>&1; then
+                adduser --system --ingroup netqmon --no-create-home --home /var/lib/netqmon --shell /usr/sbin/nologin netqmon >/dev/null
+            elif command -v useradd >/dev/null 2>&1; then
+                useradd --system --gid netqmon --no-create-home --home-dir /var/lib/netqmon --shell /usr/sbin/nologin netqmon
+            fi
+        fi
+
+        install -d -m 0750 -o netqmon -g netqmon /var/lib/netqmon
+        install -d -m 0750 -o root -g netqmon /etc/netqmon
+        if [ -f /etc/netqmon/agent.toml ]; then
+            chown root:netqmon /etc/netqmon/agent.toml
+            chmod 0640 /etc/netqmon/agent.toml
+        fi
+        if [ -f /etc/netqmon/agent.env ]; then
+            chown root:root /etc/netqmon/agent.env
+            chmod 0600 /etc/netqmon/agent.env
+        fi
+
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            if [ -n "${2:-}" ] && systemctl is-active --quiet netqmon-agent.service; then
+                systemctl try-restart netqmon-agent.service >/dev/null 2>&1 || true
+            fi
+        fi
+        ;;
+esac
+
+exit 0

@@ -146,19 +146,28 @@ impl State {
         .unwrap_or(now + Duration::from_secs(86_400))
     }
 }
-fn offload_unsafe() -> bool {
-    !crate::quality_passive::RETRANSMISSION_AVAILABLE.load(std::sync::atomic::Ordering::Acquire)
-        || !crate::linux::network::flow_offloading_disabled()
+async fn offload_unsafe(platform: &crate::config::PlatformConfig) -> bool {
+    if !crate::quality_passive::RETRANSMISSION_AVAILABLE.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return true;
+    }
+    let platform = platform.clone();
+    tokio::task::spawn_blocking(move || !crate::linux::network::flow_offloading_disabled(&platform))
+        .await
+        .unwrap_or(true)
 }
 
 async fn monitor_offload(
     state: &mut State,
     local: &NetworkQualityLocalConfig,
+    platform: &crate::config::PlatformConfig,
     tx: &watch::Sender<Applied>,
 ) {
     loop {
         tokio::time::sleep(Duration::from_secs(10)).await;
-        if !state.offload_unsafe && tx.borrow().settings.retransmission_enabled && offload_unsafe()
+        if !state.offload_unsafe
+            && tx.borrow().settings.retransmission_enabled
+            && offload_unsafe(platform).await
         {
             state.offload_unsafe = true;
             state.apply(local, tx);
@@ -169,12 +178,13 @@ async fn monitor_offload(
 pub(super) async fn run(
     session: &Session<'_>,
     local: &NetworkQualityLocalConfig,
+    platform: &crate::config::PlatformConfig,
     tx: watch::Sender<Applied>,
 ) {
     let mut state = State::default();
     let mut delay = 30;
     loop {
-        state.offload_unsafe = offload_unsafe();
+        state.offload_unsafe = offload_unsafe(platform).await;
         let mut capabilities = vec![
             "tcp".to_owned(),
             "dns".into(),
@@ -219,7 +229,7 @@ pub(super) async fn run(
         let result = tokio::select! {
             r = session.post("/v1/agent/quality/config/sync", &bytes, None, false) => r,
             () = tokio::time::sleep_until(expires.into()) => continue,
-            () = monitor_offload(&mut state, local, &tx) => unreachable!(),
+            () = monitor_offload(&mut state, local, platform, &tx) => unreachable!(),
         };
         let mut sleep = match result {
             Ok(body) => {
@@ -241,13 +251,13 @@ pub(super) async fn run(
                 jitter(delay)
             }
         };
-        state.offload_unsafe = offload_unsafe();
+        state.offload_unsafe = offload_unsafe(platform).await;
         state.apply(local, &tx);
         sleep = sleep.min(Duration::from_secs(900));
         let wake = (Instant::now() + sleep).min(state.expiry());
         tokio::select! {
             () = tokio::time::sleep_until(wake.into()) => {},
-            () = monitor_offload(&mut state, local, &tx) => unreachable!(),
+            () = monitor_offload(&mut state, local, platform, &tx) => unreachable!(),
         }
     }
 }

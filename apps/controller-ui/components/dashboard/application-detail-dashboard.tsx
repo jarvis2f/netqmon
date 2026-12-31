@@ -8,6 +8,7 @@ import {
   ArrowUp,
   Info,
   Network,
+  ShieldCheck,
   Users,
 } from "lucide-react";
 import { useTranslations } from "use-intl";
@@ -42,6 +43,13 @@ import {
   formatPercent,
   formatTimestamp,
 } from "@/lib/formatters";
+import { extractApiError } from "@/lib/operational-diagnostics";
+import {
+  buildPolicyCreateHref,
+  countActivePoliciesForApplication,
+  isPolicyTargetableApplication,
+  useActivePoliciesSummary,
+} from "@/lib/policy-links";
 import type {
   ApiEnvelope,
   ApplicationSummary,
@@ -111,7 +119,9 @@ export function ApplicationDetailDashboard({
   initialTab: Tab;
 }) {
   const t = useTranslations("applications");
+  const tPolicies = useTranslations("policies");
   const tNav = useTranslations("navigation");
+  const { policies: activePolicies } = useActivePoliciesSummary();
   const tTime = useTranslations("common.timeRange");
   const tFlows = useTranslations("flows.columns");
   const tStatus = useTranslations("common.status");
@@ -221,8 +231,11 @@ export function ApplicationDetailDashboard({
         const failedIndex = responses.findIndex((response) => !response.ok);
         if (failedIndex >= 0)
           throw new Error(
-            envelopes[failedIndex].error?.message ??
+            extractApiError(
+              envelopes[failedIndex],
+              responses[failedIndex].status,
               `Application detail request failed (${responses[failedIndex].status})`,
+            ).message,
           );
         setData({
           application: envelopes[0].data as ApplicationSummary,
@@ -623,12 +636,47 @@ export function ApplicationDetailDashboard({
       }
       username={username}
       headerActions={
-        <Link
-          href={applicationsHref}
-          className={buttonVariants({ variant: "outline", size: "sm" })}
-        >
-          <ArrowLeft /> {tNav("applications")}
-        </Link>
+        <div className="flex flex-wrap items-center gap-2">
+          {isPolicyTargetableApplication(applicationId) &&
+            countActivePoliciesForApplication(
+              activePolicies,
+              applicationId,
+              app?.category_id ?? categoryId,
+            ) > 0 && (
+              <Link
+                href="/policies"
+                className="inline-flex items-center gap-1 rounded-full border border-accent/30 bg-accent-soft px-2.5 py-1 text-xs font-semibold text-accent hover:opacity-80"
+              >
+                <ShieldCheck className="size-3.5" aria-hidden="true" />
+                {tPolicies("crossPage.activePolicies", {
+                  count: countActivePoliciesForApplication(
+                    activePolicies,
+                    applicationId,
+                    app?.category_id ?? categoryId,
+                  ),
+                })}
+              </Link>
+            )}
+          {isPolicyTargetableApplication(applicationId) && (
+            <Link
+              href={buildPolicyCreateHref({
+                application: applicationId,
+                action: "limit",
+                name: `${app?.name || formatIdentifier(applicationId)} limit`,
+              })}
+              className={buttonVariants({ variant: "outline", size: "sm" })}
+            >
+              <ShieldCheck className="mr-1 size-3.5" />
+              {tPolicies("crossPage.limitOrBlock")}
+            </Link>
+          )}
+          <Link
+            href={applicationsHref}
+            className={buttonVariants({ variant: "outline", size: "sm" })}
+          >
+            <ArrowLeft /> {tNav("applications")}
+          </Link>
+        </div>
       }
       toolbar={
         <div className="flex min-w-max flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">

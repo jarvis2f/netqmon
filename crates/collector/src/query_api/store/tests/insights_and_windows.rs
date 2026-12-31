@@ -197,18 +197,9 @@ async fn policy_options_use_traffic_store() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(apps_p1["data"]["total"], 2);
+    // Protocol fallback identifiers (e.g. protocol:quic) are excluded from application policy options.
+    assert_eq!(apps_p1["data"]["total"], 1);
     assert_eq!(apps_p1["data"]["items"][0]["id"], "fixture-app");
-
-    let (status, apps_p2) = get_auth(
-        &traffic,
-        "/internal/policies/options?gateway_id=fixture-gateway&kind=applications&page=2&page_size=1",
-        "test-session",
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(apps_p2["data"]["total"], 2);
-    assert_eq!(apps_p2["data"]["items"][0]["id"], "protocol:quic");
 
     let (status, apps_empty) = get_auth(
         &traffic,
@@ -217,12 +208,12 @@ async fn policy_options_use_traffic_store() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(apps_empty["data"]["total"], 2);
+    assert_eq!(apps_empty["data"]["total"], 1);
     assert_eq!(apps_empty["data"]["items"], json!([]));
 
     let (status, cats) = get_auth(
         &traffic,
-        "/internal/policies/options?gateway_id=fixture-gateway&kind=categories",
+        "/internal/policies/options?gateway_id=fixture-gateway&kind=categories&q=streaming",
         "test-session",
     )
     .await;
@@ -244,13 +235,13 @@ async fn policy_options_use_traffic_store() {
         "spec": {
             "schema_version": 1,
             "gateway_id": "fixture-gateway",
-            "name": "Limit QUIC & Streaming",
+            "name": "Limit App & Streaming",
             "description": "",
             "enabled": false,
             "priority": 10,
             "selectors": {
                 "clients": ["02:00:00:00:00:01"],
-                "applications": ["fixture-app", "protocol:quic"],
+                "applications": ["fixture-app"],
                 "categories": ["streaming"],
                 "min_application_confidence": 0.85
             },
@@ -273,6 +264,22 @@ async fn policy_options_use_traffic_store() {
     assert_eq!(
         validated["data"]["normalized_spec"]["selectors"],
         payload["spec"]["selectors"]
+    );
+
+    let mut proto_fallback = payload.clone();
+    proto_fallback["spec"]["selectors"]["applications"] = json!(["protocol:quic"]);
+    let (status, rejected_proto) = post_json(
+        &traffic,
+        "/internal/policies/validate",
+        Some("test-session"),
+        proto_fallback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rejected_proto["data"]["valid"], false);
+    assert_eq!(
+        rejected_proto["data"]["errors"][0]["code"],
+        "unsupported_selector"
     );
 
     for kind in ["applications", "categories"] {

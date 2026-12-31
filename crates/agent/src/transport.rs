@@ -239,7 +239,7 @@ impl TelemetryQueue {
         let settings = SenderSettings {
             controller_url: config.controller_url.clone(),
             enrollment_token: config.token.clone(),
-            credential_path: PathBuf::from(DEFAULT_CREDENTIAL_PATH),
+            credential_path: config.credential_path.clone(),
             boot_id,
             gateway_name: gateway_name(),
             telemetry_timeout: Duration::from_millis(config.telemetry_timeout_ms),

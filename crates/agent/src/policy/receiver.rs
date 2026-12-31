@@ -102,15 +102,31 @@ fn health_frame_for_runtime(
     gateway_id: &str,
     boot_id: &str,
     flow_bpf_ready: bool,
-    priority_runtime_active: bool,
+    #[cfg(feature = "qos-client-priority")] priority_runtime: Option<&Arc<Mutex<PriorityRuntime>>>,
 ) -> PolicyWireFrame {
     let mut frame =
         executor::health_frame_with_flow_capability(config, gateway_id, boot_id, flow_bpf_ready);
-    if priority_runtime_active
-        && let PolicyWireFrame::PolicyHealth { capabilities, .. } = &mut frame
+    #[cfg(feature = "qos-client-priority")]
+    if let Some(priority_runtime) = priority_runtime
+        && let Ok(runtime) = priority_runtime.lock()
     {
-        *capabilities =
-            executor::priority_runtime_capabilities(flow_bpf_ready, capabilities.client_block);
+        let health = runtime.health_state(gateway_id);
+        if let PolicyWireFrame::PolicyHealth {
+            last_applied_revision,
+            controller_epoch,
+            bundle_generation,
+            checksum,
+            capabilities,
+            ..
+        } = &mut frame
+        {
+            *last_applied_revision = health.last_applied_revision;
+            *controller_epoch = health.controller_epoch;
+            *bundle_generation = health.bundle_generation;
+            *checksum = health.checksum;
+            *capabilities =
+                executor::priority_runtime_capabilities(flow_bpf_ready, health.client_block);
+        }
     }
     frame
 }
@@ -163,6 +179,9 @@ impl PolicyReceiver {
         #[cfg(feature = "qos-client-priority")] priority_runtime: Option<
             Arc<Mutex<PriorityRuntime>>,
         >,
+        #[cfg(feature = "qos-client-priority")] priority_membership_rx: Option<
+            watch::Receiver<Option<Vec<(String, i32)>>>,
+        >,
     ) -> Self {
         let worker_shutdown = Arc::clone(&shutdown);
         let worker = thread::Builder::new()
@@ -192,6 +211,8 @@ impl PolicyReceiver {
                     worker_shutdown,
                     #[cfg(feature = "qos-client-priority")]
                     priority_runtime,
+                    #[cfg(feature = "qos-client-priority")]
+                    priority_membership_rx,
                 ));
                 // Avoid blocking shutdown indefinitely on in-flight blocking tasks
                 // such as DNS resolution started during a cancelled WebSocket connect.
@@ -234,6 +255,9 @@ async fn run(
     flow_bpf_ready: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     #[cfg(feature = "qos-client-priority")] priority_runtime: Option<Arc<Mutex<PriorityRuntime>>>,
+    #[cfg(feature = "qos-client-priority")] priority_membership_rx: Option<
+        watch::Receiver<Option<Vec<(String, i32)>>>,
+    >,
 ) {
     let stream_connected = Arc::new(AtomicBool::new(false));
     tokio::spawn(reconcile_loop(
@@ -245,6 +269,8 @@ async fn run(
         Arc::clone(&shutdown),
         #[cfg(feature = "qos-client-priority")]
         priority_runtime.clone(),
+        #[cfg(feature = "qos-client-priority")]
+        priority_membership_rx,
     ));
 
     let url = match config.effective_policy_ws_url() {
@@ -409,10 +435,34 @@ async fn connect_and_run(
     #[cfg(feature = "qos-client-priority")] priority_runtime: Option<Arc<Mutex<PriorityRuntime>>>,
 ) -> Result<()> {
     #[cfg(feature = "qos-client-priority")]
-    let run_legacy_mismatch_check = priority_runtime.is_none();
+    if let Some(runtime) = priority_runtime.clone() {
+        let mismatch_gateway = credentials.gateway_id.clone();
+        tokio::task::spawn_blocking(move || {
+            runtime
+                .lock()
+                .map_err(|_| anyhow!("priority runtime lock poisoned"))?
+                .invalidate_gateway_mismatch(&mismatch_gateway)
+        })
+        .await
+        .context("priority gateway mismatch check task failed")?
+        .context(
+            "local priority policy state belongs to another gateway and could not be cleared",
+        )?;
+    } else {
+        let mismatch_config = config.clone();
+        let mismatch_gateway = credentials.gateway_id.clone();
+        tokio::task::spawn_blocking(move || {
+            executor::invalidate_gateway_mismatch(&mismatch_config, &mismatch_gateway)
+        })
+        .await
+        .context("gateway mismatch check task failed")?
+        .map_err(anyhow::Error::msg)
+        .context(
+            "local policy state belongs to another gateway and could not be safely quarantined",
+        )?;
+    }
     #[cfg(not(feature = "qos-client-priority"))]
-    let run_legacy_mismatch_check = true;
-    if run_legacy_mismatch_check {
+    {
         let mismatch_config = config.clone();
         let mismatch_gateway = credentials.gateway_id.clone();
         tokio::task::spawn_blocking(move || {
@@ -464,13 +514,16 @@ async fn connect_and_run(
         let health_gateway = credentials.gateway_id.clone();
         let health_boot_id = boot_id.to_owned();
         let health_bpf_ready = flow_bpf_ready.load(Ordering::Acquire);
+        #[cfg(feature = "qos-client-priority")]
+        let health_priority = priority_runtime.clone();
         tokio::task::spawn_blocking(move || {
             health_frame_for_runtime(
                 &health_config,
                 &health_gateway,
                 &health_boot_id,
                 health_bpf_ready,
-                priority_runtime_active,
+                #[cfg(feature = "qos-client-priority")]
+                health_priority.as_ref(),
             )
         })
         .await
@@ -513,13 +566,16 @@ async fn connect_and_run(
                     let health_gateway = credentials.gateway_id.clone();
                     let health_boot_id = boot_id.to_owned();
                     let health_bpf_ready = flow_bpf_ready.load(Ordering::Acquire);
+                    #[cfg(feature = "qos-client-priority")]
+                    let health_priority = priority_runtime.clone();
                     tokio::task::spawn_blocking(move || {
                         health_frame_for_runtime(
                             &health_config,
                             &health_gateway,
                             &health_boot_id,
                             health_bpf_ready,
-                            priority_runtime_active,
+                            #[cfg(feature = "qos-client-priority")]
+                            health_priority.as_ref(),
                         )
                     })
                     .await
@@ -966,7 +1022,9 @@ async fn handle_frame(
                         let cleanup_result = priority_runtime
                             .lock()
                             .map_err(|_| anyhow!("priority runtime lock poisoned"))
-                            .and_then(|runtime| runtime.prune_unused_classes_after_flow_reset());
+                            .and_then(|mut runtime| {
+                                runtime.prune_unused_classes_after_flow_reset()
+                            });
                         if let Err(error) = cleanup_result {
                             tracing::warn!(
                                 gateway_id = credentials.gateway_id,
@@ -2150,6 +2208,25 @@ async fn send_frame(
         .context("send policy frame")
 }
 
+#[cfg(feature = "qos-client-priority")]
+async fn wait_priority_membership_change(
+    rx: &mut Option<watch::Receiver<Option<Vec<(String, i32)>>>>,
+) -> Option<Vec<(String, i32)>> {
+    let Some(rx) = rx.as_mut() else {
+        return std::future::pending().await;
+    };
+    if rx.changed().await.is_ok() {
+        rx.borrow().clone()
+    } else {
+        std::future::pending().await
+    }
+}
+
+#[cfg(not(feature = "qos-client-priority"))]
+async fn wait_priority_membership_change() -> Option<Vec<(String, i32)>> {
+    std::future::pending().await
+}
+
 async fn reconcile_loop(
     config: AgentConfig,
     boot_id: String,
@@ -2158,11 +2235,31 @@ async fn reconcile_loop(
     stream_connected: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     #[cfg(feature = "qos-client-priority")] priority_runtime: Option<Arc<Mutex<PriorityRuntime>>>,
+    #[cfg(feature = "qos-client-priority")] mut priority_membership_rx: Option<
+        watch::Receiver<Option<Vec<(String, i32)>>>,
+    >,
 ) {
     let mut interval = tokio::time::interval(RECONCILE_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        #[cfg(feature = "qos-client-priority")]
+        let next_membership = wait_priority_membership_change(&mut priority_membership_rx);
+        #[cfg(not(feature = "qos-client-priority"))]
+        let next_membership = wait_priority_membership_change();
         tokio::select! {
+            observation = next_membership => {
+                if shutdown.load(Ordering::Relaxed) { return; }
+                #[cfg(feature = "qos-client-priority")]
+                if let Some(observation) = observation
+                    && let Some(runtime) = priority_runtime.as_ref()
+                    && let Ok(mut runtime) = runtime.lock()
+                    && let Err(error) = runtime.reconcile_bridge_membership(&observation)
+                {
+                    tracing::warn!(%error, "could not reconcile Priority QoS bridge membership after interface change");
+                }
+                #[cfg(not(feature = "qos-client-priority"))]
+                let _ = observation;
+            }
             _ = interval.tick() => {
                 if shutdown.load(Ordering::Relaxed) { return; }
                 if stream_connected.load(Ordering::Acquire) { continue; }
@@ -2823,6 +2920,8 @@ mod tests {
             FlowVerdictWriter::unavailable(),
             Arc::new(AtomicBool::new(false)),
             Arc::clone(&shutdown),
+            #[cfg(feature = "qos-client-priority")]
+            None,
             #[cfg(feature = "qos-client-priority")]
             None,
         );

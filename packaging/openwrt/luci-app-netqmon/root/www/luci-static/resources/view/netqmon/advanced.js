@@ -88,6 +88,11 @@ var zh = {
   "Allow unencrypted policy WebSocket": "允许未加密的策略 WebSocket",
   "Allow ws:// only for loopback or private IP addresses. Disable this when the Controller provides wss://.":
     "仅允许回环或私有 IP 地址使用 ws://。Controller 提供 wss:// 时可关闭。",
+  "Interface capacity overrides (JSON)": "接口链路容量覆盖（JSON）",
+  "Optional JSON object mapping interface names to link capacity in bit/s (64000–9007199254740991). Required for multi-port br-lan bridges or Wi-Fi VAPs (such as phy0-ap0) whose physical link speed cannot be auto-detected.":
+    "可选的 JSON 对象，将接口名映射为链路容量（单位 bit/s，范围 64000–9007199254740991）。用于多端口 br-lan 网桥或 Wi-Fi VAP（如 phy0-ap0）等无法自动探测物理速率的接口。",
+  "Enter a JSON object mapping valid interface names (1–15 chars, no slash) to integer capacities between 64000 and 9007199254740991 bit/s.":
+    "请输入有效的 JSON 对象，键为合法接口名（1–15 字符且不含斜杠），值为 64000 到 9007199254740991 之间的整数 bit/s。",
   "Client total limit backend": "客户端总限速后端",
   "Cache blocked application endpoints": "缓存被阻止的应用端点",
   "Blocks reconnects before identification, but may also block other applications using the same destination IP and port.":
@@ -358,6 +363,50 @@ return view.extend({
     o.description = t(
       "Allow ws:// only for loopback or private IP addresses. Disable this when the Controller provides wss://.",
     );
+
+    o = s.taboption(
+      "policy",
+      form.Value,
+      "policy_interface_capacity_bps",
+      t("Interface capacity overrides (JSON)"),
+    );
+    o.rmempty = true;
+    o.placeholder = '{"br-lan":1000000000,"phy0-ap0":300000000}';
+    o.description = t(
+      "Optional JSON object mapping interface names to link capacity in bit/s (64000–9007199254740991). Required for multi-port br-lan bridges or Wi-Fi VAPs (such as phy0-ap0) whose physical link speed cannot be auto-detected.",
+    );
+    o.validate = function (section, value) {
+      if (!value || !value.trim()) return true;
+      try {
+        var parsed = JSON.parse(value);
+        if (
+          parsed !== null &&
+          typeof parsed === "object" &&
+          !Array.isArray(parsed)
+        ) {
+          var keys = Object.keys(parsed);
+          var valid = keys.every(function (iface) {
+            var cap = parsed[iface];
+            return (
+              iface.length >= 1 &&
+              iface.length <= 15 &&
+              iface.indexOf("/") === -1 &&
+              iface.indexOf("\0") === -1 &&
+              typeof cap === "number" &&
+              Number.isInteger(cap) &&
+              cap >= 64000 &&
+              cap <= 9007199254740991
+            );
+          });
+          if (valid) return true;
+        }
+      } catch (e) {
+        // Fall through to localized validation error.
+      }
+      return t(
+        "Enter a JSON object mapping valid interface names (1–15 chars, no slash) to integer capacities between 64000 and 9007199254740991 bit/s.",
+      );
+    };
 
     o = s.taboption(
       "policy",

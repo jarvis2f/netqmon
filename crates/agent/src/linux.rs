@@ -29,7 +29,7 @@ use crate::bpf::FlowSkelBuilder;
 use crate::config::{AgentConfig, AttachOrder, LogLevel, TcxOrder};
 use crate::conntrack::{ConntrackContext, ConntrackStats, SharedConntrack};
 use crate::device::DeviceObservationCache;
-use crate::dhcp::{DEFAULT_LEASE_PATH, parse_packet, read_leases};
+use crate::dhcp::{DhcpLeaseSource, discover_lease_source, parse_packet, read_leases_with_format};
 use crate::dhcp_event::DhcpEvent;
 use crate::discovery;
 use crate::dns_event::{DNS_MAX_PAYLOAD_LENGTH, DnsEvent};
@@ -74,7 +74,6 @@ const SAMPLE_COUNTER_SAMPLE_DROPS: u32 = 2;
 const SAMPLE_COUNTER_DROPPED_SAMPLE_BYTES: u32 = 3;
 const SAMPLE_COUNTER_SUBMITTED_EVENTS: u32 = 4;
 const SAMPLE_EVENT_MAX_PAYLOAD_SIZE: usize = 4096;
-const FIREWALL_CONFIG_PATH: &str = "/etc/config/firewall";
 const OBSERVED_IFINDEX_NORMAL: u8 = 1;
 const OBSERVED_IFINDEX_BRIDGE_MASTER: u8 = 2;
 
@@ -385,7 +384,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         )
     })()
     .map_err(|error| AgentError::Runtime(format!("QoS client path probe: {error:#}")))?;
-    #[cfg(feature = "qos-client-priority")]
+    #[cfg(all(feature = "qos-client-priority", feature = "qos-client-path-probe"))]
     if let Some(probe) = &qos_path_probe {
         priority_maps
             .lock()
@@ -564,6 +563,23 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         );
     }
     let shared_network = Arc::new(network.clone());
+    #[cfg(feature = "qos-client-priority")]
+    let (priority_delivery_handle, priority_ifb_ifindex) = qos_priority_runtime
+        .as_ref()
+        .and_then(|runtime| runtime.lock().ok())
+        .map_or((None, None), |runtime| {
+            (
+                Some(runtime.delivery_snapshot_handle()),
+                Some(runtime.ifb_ifindex_handle()),
+            )
+        });
+    #[cfg(feature = "qos-client-priority")]
+    let (priority_membership_tx, priority_membership_rx) = if qos_priority_runtime.is_some() {
+        let (tx, rx) = tokio::sync::watch::channel::<Option<Vec<(String, i32)>>>(None);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let policy_receiver = crate::policy::receiver::PolicyReceiver::spawn(
         config.clone(),
         session_boot_id.clone(),
@@ -578,6 +594,8 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         Arc::clone(&shutdown),
         #[cfg(feature = "qos-client-priority")]
         qos_priority_runtime.clone(),
+        #[cfg(feature = "qos-client-priority")]
+        priority_membership_rx,
     );
     let observation_names = observation_interfaces
         .iter()
@@ -858,14 +876,17 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
     let mut last_neighbor_refresh_duration_us = 0_u64;
     let mut last_dhcp_lease_refresh_duration_us = 0_u64;
     let kernel_version = read_trimmed("/proc/sys/kernel/osrelease");
-    let openwrt_version = openwrt_version();
-    let offload_status = hardware_flow_offload_status();
+    let platform = crate::platform::detect();
+    let openwrt_version = platform.openwrt_version.clone();
+    let offload_status = hardware_flow_offload_status_with_config(&config.platform);
     let mut interface_counter = InterfaceCounterSanity::new(
         &interface,
         config.interface_counter_sanity_enabled,
         config.interface_counter_min_bytes,
         config.interface_counter_max_unaccounted_ratio,
     );
+    #[cfg(feature = "qos-client-priority")]
+    let mut pending_priority_membership_sync = false;
 
     log_info(
         log_level,
@@ -914,6 +935,10 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                 Ok(refreshed_observation) => {
                     let refreshed_is_empty = refreshed_observation.is_empty();
                     let interfaces_changed = refreshed_observation != observation_interfaces;
+                    #[cfg(feature = "qos-client-priority")]
+                    if interfaces_changed {
+                        pending_priority_membership_sync = true;
+                    }
                     if interfaces_changed || !hooks_attached {
                         #[cfg(feature = "qos-client-path-probe")]
                         if let Some(probe) = &mut qos_path_probe {
@@ -1026,6 +1051,26 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                                 }
                                 last_interface_reconcile_error = Some(detail);
                             }
+                            #[cfg(feature = "qos-client-priority")]
+                            if let Some(ifb_atomic) = &priority_ifb_ifindex {
+                                let ifb_ifindex = ifb_atomic.load(Ordering::Acquire);
+                                if ifb_ifindex != 0
+                                    && let Err(error) = skeleton.maps.observed_ifindexes.update(
+                                        &ifb_ifindex.to_ne_bytes(),
+                                        &[1],
+                                        MapFlags::ANY,
+                                    )
+                                {
+                                    observed_map_ready = false;
+                                    let detail = format!(
+                                        "could not restore Priority IFB observed index {ifb_ifindex}: {error}"
+                                    );
+                                    if last_interface_reconcile_error.as_ref() != Some(&detail) {
+                                        log_warn(log_level, format_args!("{detail}"));
+                                    }
+                                    last_interface_reconcile_error = Some(detail);
+                                }
+                            }
                             if observed_map_ready {
                                 let attached = match active_backend {
                                     tc::ActiveBackend::Tcx => {
@@ -1077,6 +1122,14 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                                                     "reattached {active_backend} observation hooks to {names} after interface change"
                                                 ),
                                             );
+                                            #[cfg(feature = "qos-client-priority")]
+                                            if pending_priority_membership_sync
+                                                && let Some(tx) = &priority_membership_tx
+                                            {
+                                                let _ =
+                                                    tx.send(Some(observation_interfaces.clone()));
+                                                pending_priority_membership_sync = false;
+                                            }
                                         }
                                     }
                                     Err(error) => {
@@ -1166,10 +1219,10 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         }
         if config.sample_enabled {
             #[cfg(feature = "qos-client-priority")]
-            let sample_priority_delivery = qos_priority_runtime
+            let sample_priority_delivery = priority_delivery_handle
                 .as_ref()
-                .and_then(|runtime| runtime.lock().ok())
-                .map(|runtime| runtime.client_delivery_map());
+                .and_then(|handle| handle.lock().ok())
+                .map(|snapshot| snapshot.clone());
             #[cfg(not(feature = "qos-client-priority"))]
             let sample_priority_delivery: Option<(BTreeMap<String, i32>, Option<i32>)> = None;
             process_pending_sample_events(
@@ -1263,7 +1316,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
         if now >= next_dhcp_lease_refresh {
             let refresh_started = Instant::now();
             if let Ok(mut devices) = devices.lock() {
-                refresh_dhcp_leases(&mut devices, &network, log_level);
+                refresh_dhcp_leases(&mut devices, &network, &config, platform.kind, log_level);
             }
             last_dhcp_lease_refresh_duration_us = refresh_started.elapsed().as_micros() as u64;
             diagnostics_hub.update_refresh_durations(
@@ -1326,10 +1379,10 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
                         .filter(|event| event.state == FlowState::End)
                         .count() as u64;
                     #[cfg(feature = "qos-client-priority")]
-                    let priority_delivery_snapshot = qos_priority_runtime
+                    let priority_delivery_snapshot = priority_delivery_handle
                         .as_ref()
-                        .and_then(|runtime| runtime.lock().ok())
-                        .map(|runtime| runtime.client_delivery_map());
+                        .and_then(|handle| handle.lock().ok())
+                        .map(|snapshot| snapshot.clone());
                     for mut delta in runtime_update.deltas {
                         if let Some(flow) = normalize_with_current_conntrack(
                             &delta.key,
@@ -1696,7 +1749,7 @@ pub(super) fn run(config: AgentConfig) -> Result<(), AgentError> {
             })
             .err()
     });
-    #[cfg(feature = "qos-client-priority")]
+    #[cfg(all(feature = "qos-client-priority", feature = "qos-client-path-probe"))]
     if let Some(probe) = &qos_path_probe {
         priority_maps
             .lock()
@@ -2073,23 +2126,13 @@ fn read_trimmed(path: &str) -> String {
         .unwrap_or_default()
 }
 
-fn openwrt_version() -> String {
-    fs::read_to_string("/etc/openwrt_release")
-        .ok()
-        .and_then(|release| {
-            release.lines().find_map(|line| {
-                line.strip_prefix("DISTRIB_RELEASE=")
-                    .map(|value| value.trim_matches('\'').to_owned())
-            })
-        })
-        .unwrap_or_default()
-}
-
-fn hardware_flow_offload_status() -> OffloadStatus {
-    match fs::read_to_string(FIREWALL_CONFIG_PATH) {
-        Ok(firewall) if firewall_hw_flow_offload_enabled(&firewall) => OffloadStatus::Enabled,
-        Ok(_) => OffloadStatus::Disabled,
-        Err(_) => OffloadStatus::Unspecified,
+fn hardware_flow_offload_status_with_config(
+    config: &crate::config::PlatformConfig,
+) -> OffloadStatus {
+    match crate::platform::detect_offload_only(config).hardware {
+        Some(true) => OffloadStatus::Enabled,
+        Some(false) => OffloadStatus::Disabled,
+        None => OffloadStatus::Unspecified,
     }
 }
 
@@ -2138,9 +2181,15 @@ fn refresh_neighbors(
 fn refresh_dhcp_leases(
     cache: &mut DeviceObservationCache,
     network: &TopologyContext,
+    config: &AgentConfig,
+    platform_kind: crate::platform::PlatformKind,
     log_level: LogLevel,
 ) {
-    match read_leases(Path::new(DEFAULT_LEASE_PATH)) {
+    let DhcpLeaseSource::File { path, format, .. } = discover_lease_source(config, platform_kind)
+    else {
+        return;
+    };
+    match read_leases_with_format(&path, format) {
         Ok(leases) => {
             let leases = leases
                 .into_iter()
@@ -2152,7 +2201,7 @@ fn refresh_dhcp_leases(
             if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => log_warn(
             log_level,
-            format_args!("DHCP lease discovery failed: {error}"),
+            format_args!("DHCP lease discovery failed ({}): {error}", path.display()),
         ),
     }
 }
@@ -2986,6 +3035,7 @@ fn read_counter_file(path: &Path) -> std::io::Result<u64> {
     })
 }
 
+#[cfg(test)]
 fn firewall_hw_flow_offload_enabled(firewall: &str) -> bool {
     firewall
         .lines()
@@ -3000,6 +3050,7 @@ fn firewall_hw_flow_offload_enabled(firewall: &str) -> bool {
         })
 }
 
+#[cfg(test)]
 fn truthy_uci_value(value: &str) -> bool {
     matches!(
         value
@@ -3011,8 +3062,19 @@ fn truthy_uci_value(value: &str) -> bool {
 }
 
 fn resolve_interface(interface: &str) -> Result<i32, AgentError> {
-    let ifindex = if_nametoindex(interface)
-        .map_err(|error| AgentError::MissingInterface(format!("{interface:?} ({error})")))?;
+    let ifindex = if_nametoindex(interface).map_err(|error| {
+        let candidates = network::candidate_capture_interfaces();
+        if candidates.is_empty() {
+            AgentError::MissingInterface(format!(
+                "{interface:?} ({error}); configure capture interfaces with --interface <name> or interfaces = [\"...\"] in /etc/netqmon/agent.toml"
+            ))
+        } else {
+            AgentError::MissingInterface(format!(
+                "{interface:?} ({error}); available interfaces: {}; configure with --interface <name> or interfaces = [\"...\"] in /etc/netqmon/agent.toml",
+                candidates.join(", ")
+            ))
+        }
+    })?;
     i32::try_from(ifindex).map_err(|error| {
         AgentError::MissingInterface(format!("{interface:?} has an invalid index ({error})"))
     })

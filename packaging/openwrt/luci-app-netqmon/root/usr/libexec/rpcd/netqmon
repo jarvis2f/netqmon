@@ -2,12 +2,25 @@
 
 SERVICE=/etc/init.d/netqmon
 AGENT=/usr/bin/netqmon-agent
+PRIORITY_AGENT=/usr/bin/netqmon-agent-priority
+POLICY_DISABLED_PATH=/etc/netqmon/policies-disabled
 UPDATE_HELPER=/usr/libexec/netqmon/update-agent
 
 [ -r /lib/functions.sh ] && . /lib/functions.sh
 
 json_escape() {
-    printf '%s' "$1" | sed ':a;N;$!ba;s/\\/\\\\/g; s/"/\\"/g; s/	/\\t/g; s/\r/\\r/g; s/\n/\\n/g'
+    printf '%s' "$1" | awk '
+        BEGIN { first = 1 }
+        {
+            gsub(/\\/, "\\\\")
+            gsub(/"/, "\\\"")
+            gsub(/\t/, "\\t")
+            gsub(/\r/, "\\r")
+            if (!first) printf "\\n"
+            printf "%s", $0
+            first = 0
+        }
+    '
 }
 
 json_string() {
@@ -34,20 +47,81 @@ agent_version() {
     fi
 }
 
-service_pid() {
-    local pid
+priority_package_versions_match() {
+    local base_package priority_package
+    if command -v opkg >/dev/null 2>&1; then
+        base_package="$(opkg list-installed netqmon-agent 2>/dev/null | awk '$1 == "netqmon-agent" {print $3; exit}')"
+        priority_package="$(opkg list-installed netqmon-agent-priority 2>/dev/null | awk '$1 == "netqmon-agent-priority" {print $3; exit}')"
+    elif command -v apk >/dev/null 2>&1; then
+        base_package="$(apk info -v netqmon-agent 2>/dev/null | awk 'NR == 1 {sub(/^netqmon-agent-/, ""); print; exit}')"
+        priority_package="$(apk info -v netqmon-agent-priority 2>/dev/null | awk 'NR == 1 {sub(/^netqmon-agent-priority-/, ""); print; exit}')"
+    else
+        return 0
+    fi
+    [ -n "$base_package" ] && [ "$base_package" = "$priority_package" ]
+}
+
+resolve_priority_state() {
+    local base_full priority_full
+    PRIORITY_ENABLED=0
+    PRIORITY_INSTALLED=0
+    PRIORITY_VERSION=
+    PRIORITY_VERSION_MATCH=0
+    SELECTED_AGENT="$AGENT"
+    POLICY_BACKEND_REASON=
+
+    if command -v config_get_bool >/dev/null 2>&1; then
+        config_get_bool PRIORITY_ENABLED main policy_client_total_enabled 0
+    elif command -v config_get >/dev/null 2>&1; then
+        local raw_enabled
+        config_get raw_enabled main policy_client_total_enabled 0
+        case "$raw_enabled" in
+            1|true|TRUE|on|ON|yes|YES) PRIORITY_ENABLED=1 ;;
+            *) PRIORITY_ENABLED=0 ;;
+        esac
+    fi
+
+    if [ -x "$PRIORITY_AGENT" ]; then
+        PRIORITY_INSTALLED=1
+        priority_full="$("$PRIORITY_AGENT" --version 2>/dev/null || true)"
+        PRIORITY_VERSION="$(printf '%s' "$priority_full" | awk '{print $2; exit}')"
+        if [ -x "$AGENT" ]; then
+            base_full="$("$AGENT" --version 2>/dev/null || true)"
+            if [ -n "$base_full" ] && [ "$base_full" = "$priority_full" ] && priority_package_versions_match; then
+                PRIORITY_VERSION_MATCH=1
+            fi
+        fi
+    fi
+
+    if [ "$PRIORITY_ENABLED" -eq 1 ]; then
+        if [ "$PRIORITY_INSTALLED" -eq 0 ]; then
+            POLICY_BACKEND_REASON="priority_package_missing"
+        elif [ "$PRIORITY_VERSION_MATCH" -eq 0 ]; then
+            POLICY_BACKEND_REASON="priority_version_mismatch"
+        else
+            SELECTED_AGENT="$PRIORITY_AGENT"
+        fi
+    fi
+}
+
+running_agent_info() {
+    local pid name
     for name in netqmon-agent-priority netqmon-agent; do
         pid="$(pidof "$name" 2>/dev/null | awk '{print $1; exit}')"
         if [ -n "$pid" ]; then
-            printf '%s' "$pid"
+            printf '%s %s' "$pid" "$name"
             return 0
         fi
         pid="$(pgrep -x "$name" 2>/dev/null | head -n 1)"
         if [ -n "$pid" ]; then
-            printf '%s' "$pid"
+            printf '%s %s' "$pid" "$name"
             return 0
         fi
     done
+}
+
+service_pid() {
+    running_agent_info | awk '{print $1}'
 }
 
 service_uptime() {
@@ -86,17 +160,46 @@ last_error() {
 }
 
 status_call() {
-    local pid state version uptime enabled interface controller_url log_level error
-    config_load netqmon 2>/dev/null || true
-    config_get_bool enabled main enabled 1
-    config_get interface main interface br-lan
-    config_get controller_url main controller_url http://127.0.0.1:8090
-    config_get log_level main log_level info
-    pid="$(service_pid)"
+    local proc_info pid running_name state version uptime enabled interface controller_url log_level error policy_backend emergency_disabled
+    if command -v config_load >/dev/null 2>&1; then
+        config_load netqmon 2>/dev/null || true
+    fi
+    enabled=1
+    interface="br-lan"
+    controller_url="http://127.0.0.1:8090"
+    log_level="info"
+    if command -v config_get_bool >/dev/null 2>&1; then
+        config_get_bool enabled main enabled 1
+    fi
+    if command -v config_get >/dev/null 2>&1; then
+        config_get interface main interface br-lan
+        config_get controller_url main controller_url http://127.0.0.1:8090
+        config_get log_level main log_level info
+    fi
+    resolve_priority_state
+    proc_info="$(running_agent_info)"
+    pid="$(printf '%s' "$proc_info" | awk '{print $1}')"
+    running_name="$(printf '%s' "$proc_info" | awk '{print $2}')"
     state="$(service_state "$pid" "$enabled")"
     version="$(agent_version)"
     uptime="$(service_uptime "$pid")"
     error="$(last_error)"
+    if [ "$state" = running ]; then
+        if [ "$running_name" = "netqmon-agent-priority" ] && [ "$PRIORITY_ENABLED" -eq 1 ]; then
+            policy_backend="priority"
+        else
+            policy_backend="legacy"
+        fi
+    elif [ "$SELECTED_AGENT" = "$PRIORITY_AGENT" ]; then
+        policy_backend="priority"
+    else
+        policy_backend="legacy"
+    fi
+    if [ -f "$POLICY_DISABLED_PATH" ]; then
+        emergency_disabled="true"
+    else
+        emergency_disabled="false"
+    fi
 
     printf '{'
     printf '"running":%s,' "$([ "$state" = running ] && echo true || echo false)"
@@ -114,7 +217,9 @@ status_call() {
         json_string "$1"
         STATUS_INTERFACES_FIRST=0
     }
-    config_list_foreach main interfaces status_interface_json_item
+    if command -v config_list_foreach >/dev/null 2>&1; then
+        config_list_foreach main interfaces status_interface_json_item
+    fi
     if [ "$STATUS_INTERFACES_FIRST" -eq 1 ]; then
         status_interface_json_item "$interface"
     fi
@@ -122,6 +227,13 @@ status_call() {
     printf '],'
     printf '"controller_url":'; json_string "$controller_url"; printf ','
     printf '"log_level":'; json_string "$log_level"; printf ','
+    printf '"priority_installed":%s,' "$([ "$PRIORITY_INSTALLED" -eq 1 ] && echo true || echo false)"
+    printf '"priority_version":'; json_string "$PRIORITY_VERSION"; printf ','
+    printf '"priority_version_match":%s,' "$([ "$PRIORITY_VERSION_MATCH" -eq 1 ] && echo true || echo false)"
+    printf '"priority_enabled":%s,' "$([ "$PRIORITY_ENABLED" -eq 1 ] && echo true || echo false)"
+    printf '"policy_backend":'; json_string "$policy_backend"; printf ','
+    printf '"policy_backend_reason":'; json_string "$POLICY_BACKEND_REASON"; printf ','
+    printf '"policy_emergency_disabled":%s,' "$emergency_disabled"
     printf '"last_error":'; json_string "$error"
     printf '}\n'
 }
@@ -141,7 +253,7 @@ uci_bool_value() {
 }
 
 doctor_call() {
-    local interface primary_interface interfaces max_flows sample_enabled sample_bool sample_max_packets_per_direction sample_max_bytes_per_packet sample_max_bytes_per_flow output rc
+    local interface primary_interface interfaces max_flows sample_enabled sample_bool sample_max_packets_per_direction sample_max_bytes_per_packet sample_max_bytes_per_flow policy_interface_capacity_bps endpoint_cache_enabled agent_prog output rc
     interface="br-lan"
     interfaces=
     max_flows=65536
@@ -149,6 +261,8 @@ doctor_call() {
     sample_max_packets_per_direction=4
     sample_max_bytes_per_packet=1024
     sample_max_bytes_per_flow=4096
+    policy_interface_capacity_bps=
+    endpoint_cache_enabled=0
     if command -v config_load >/dev/null 2>&1 && command -v config_get >/dev/null 2>&1; then
         config_load netqmon 2>/dev/null || true
         config_get interface main interface "br-lan"
@@ -163,7 +277,15 @@ doctor_call() {
         config_get sample_max_packets_per_direction main sample_max_packets_per_direction 4
         config_get sample_max_bytes_per_packet main sample_max_bytes_per_packet 1024
         config_get sample_max_bytes_per_flow main sample_max_bytes_per_flow 4096
+        config_get policy_interface_capacity_bps main policy_interface_capacity_bps ""
+        if command -v config_get_bool >/dev/null 2>&1; then
+            config_get_bool endpoint_cache_enabled main policy_application_endpoint_cache_enabled 0
+        else
+            config_get endpoint_cache_enabled main policy_application_endpoint_cache_enabled 0
+        fi
     fi
+    resolve_priority_state
+    agent_prog="$SELECTED_AGENT"
     [ -n "$interface" ] || interface="br-lan"
     if [ -n "$interfaces" ]; then
         primary_interface="${interfaces%%,*}"
@@ -181,7 +303,9 @@ doctor_call() {
     output="$(
         if command -v config_get >/dev/null 2>&1; then
             config_get config_file main config_file ""
-            [ -z "$config_file" ] || export NETQMON_CONFIG="$config_file"
+            if [ -n "$config_file" ] && [ -f "$config_file" ] && [ -r "$config_file" ]; then
+                export NETQMON_CONFIG="$config_file"
+            fi
             local quality_value
             quality_option() {
                 config_get quality_value main "quality_$1" ""
@@ -213,14 +337,20 @@ doctor_call() {
             quality_option denylist DENYLIST
             quality_option locked_fields LOCKED_FIELDS
         fi
+        if [ -n "$(printf '%s' "$policy_interface_capacity_bps" | tr -d '[:space:]')" ]; then
+            export NETQMON_POLICY_INTERFACE_CAPACITY_BPS="$policy_interface_capacity_bps"
+        fi
         NETQMON_INTERFACE="$primary_interface" \
         NETQMON_INTERFACES="$interfaces" \
+        NETQMON_POLICY_CLIENT_TOTAL_ENABLED="$PRIORITY_ENABLED" \
+        NETQMON_POLICY_APPLICATION_ENDPOINT_CACHE_ENABLED="$endpoint_cache_enabled" \
+        NETQMON_POLICY_DISABLED_PATH="$POLICY_DISABLED_PATH" \
         NETQMON_MAX_FLOWS="$max_flows" \
         NETQMON_SAMPLE_ENABLED="$sample_bool" \
         NETQMON_SAMPLE_MAX_PACKETS_PER_DIRECTION="$sample_max_packets_per_direction" \
         NETQMON_SAMPLE_MAX_BYTES_PER_PACKET="$sample_max_bytes_per_packet" \
         NETQMON_SAMPLE_MAX_BYTES_PER_FLOW="$sample_max_bytes_per_flow" \
-        "$AGENT" doctor 2>&1
+        "$agent_prog" doctor 2>&1
     )"
     rc=$?
     if [ "$rc" -eq 0 ]; then
@@ -229,6 +359,87 @@ doctor_call() {
     printf '{"ok":%s,"exit_code":%s,"output":' "$([ "$rc" -eq 0 ] && echo true || echo false)" "$rc"
     json_string "$output"
     printf '}\n'
+}
+
+run_policy_subcommand() {
+    local subcmd="$1" extra_arg="${2:-}" interface primary_interface interfaces policy_interface_capacity_bps endpoint_cache_enabled agent_prog output rc
+    interface="br-lan"
+    interfaces=
+    policy_interface_capacity_bps=
+    endpoint_cache_enabled=0
+    if command -v config_load >/dev/null 2>&1 && command -v config_get >/dev/null 2>&1; then
+        config_load netqmon 2>/dev/null || true
+        config_get interface main interface "br-lan"
+        if command -v config_list_foreach >/dev/null 2>&1; then
+            DOCTOR_INTERFACES=
+            config_list_foreach main interfaces doctor_append_interface
+            interfaces="$DOCTOR_INTERFACES"
+            unset DOCTOR_INTERFACES
+        fi
+        config_get policy_interface_capacity_bps main policy_interface_capacity_bps ""
+        if command -v config_get_bool >/dev/null 2>&1; then
+            config_get_bool endpoint_cache_enabled main policy_application_endpoint_cache_enabled 0
+        else
+            config_get endpoint_cache_enabled main policy_application_endpoint_cache_enabled 0
+        fi
+    fi
+    resolve_priority_state
+    agent_prog="$SELECTED_AGENT"
+    [ -n "$interface" ] || interface="br-lan"
+    if [ -n "$interfaces" ]; then
+        primary_interface="${interfaces%%,*}"
+    else
+        interfaces="$interface"
+        primary_interface="$interface"
+    fi
+
+    output="$(
+        if command -v config_get >/dev/null 2>&1; then
+            config_get config_file main config_file ""
+            if [ -n "$config_file" ] && [ -f "$config_file" ] && [ -r "$config_file" ]; then
+                export NETQMON_CONFIG="$config_file"
+            fi
+        fi
+        if [ -n "$(printf '%s' "$policy_interface_capacity_bps" | tr -d '[:space:]')" ]; then
+            export NETQMON_POLICY_INTERFACE_CAPACITY_BPS="$policy_interface_capacity_bps"
+        fi
+        export NETQMON_INTERFACE="$primary_interface" \
+            NETQMON_INTERFACES="$interfaces" \
+            NETQMON_POLICY_CLIENT_TOTAL_ENABLED="$PRIORITY_ENABLED" \
+            NETQMON_POLICY_APPLICATION_ENDPOINT_CACHE_ENABLED="$endpoint_cache_enabled" \
+            NETQMON_POLICY_DISABLED_PATH="$POLICY_DISABLED_PATH"
+        if [ -n "$extra_arg" ]; then
+            "$agent_prog" policies "$subcmd" "$extra_arg" 2>&1
+        else
+            "$agent_prog" policies "$subcmd" 2>&1
+        fi
+    )"
+    rc=$?
+    if [ "$subcmd" = "resume" ] && [ "$rc" -ne 0 ] && [ -f "$POLICY_DISABLED_PATH" ] \
+        && printf '%s' "$output" | grep -Fq 'no valid local policy snapshot is available'; then
+        if rm -f "$POLICY_DISABLED_PATH" 2>/dev/null; then
+            rc=0
+            output="Removed emergency disable marker ($POLICY_DISABLED_PATH); no legacy local snapshot was present. Republish policies from the Controller or restart the service to reapply enforcement."
+        fi
+    fi
+    printf '{"ok":%s,"exit_code":%s,"output":' "$([ "$rc" -eq 0 ] && echo true || echo false)" "$rc"
+    json_string "$output"
+    printf '}\n'
+}
+
+policy_status_call() {
+    run_policy_subcommand status --json
+}
+
+policy_action_call() {
+    local payload action
+    payload="${1:-$(read_stdin)}"
+    action="$(read_action "$payload")"
+    case "$action" in
+        unlock|resume) ;;
+        *) printf '{"ok":false,"error":"invalid action"}\n'; return 0 ;;
+    esac
+    run_policy_subcommand "$action"
 }
 
 service_call() {
@@ -241,6 +452,13 @@ service_call() {
     esac
     output="$("$SERVICE" "$action" 2>&1)"
     rc=$?
+    if [ "$subcmd" = "resume" ] && [ "$rc" -ne 0 ] && [ -f "$POLICY_DISABLED_PATH" ] \
+        && printf '%s' "$output" | grep -Fq 'no valid local policy snapshot is available'; then
+        if rm -f "$POLICY_DISABLED_PATH" 2>/dev/null; then
+            rc=0
+            output="Removed emergency disable marker ($POLICY_DISABLED_PATH); no legacy local snapshot was present. Republish policies from the Controller or restart the service to reapply enforcement."
+        fi
+    fi
     printf '{"ok":%s,"exit_code":%s,"output":' "$([ "$rc" -eq 0 ] && echo true || echo false)" "$rc"
     json_string "$output"
     printf '}\n'
@@ -260,13 +478,15 @@ update_apply_call() {
 
 case "$1" in
     list)
-        printf '{"status":{},"doctor":{},"service":{"action":"start"},"update_status":{},"update_check":{},"update_apply":{}}\n'
+        printf '{"status":{},"doctor":{},"service":{"action":"start"},"policy_status":{},"policy_action":{"action":"unlock"},"update_status":{},"update_check":{},"update_apply":{}}\n'
         ;;
     call)
         case "$2" in
             status) status_call ;;
             doctor) doctor_call ;;
             service) service_call "$3" ;;
+            policy_status) policy_status_call ;;
+            policy_action) policy_action_call "$3" ;;
             update_status) update_status_call ;;
             update_check) update_check_call ;;
             update_apply) update_apply_call ;;

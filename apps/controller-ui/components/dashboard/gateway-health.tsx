@@ -14,6 +14,8 @@ import {
   type IngestRejectionInfo,
 } from "@/lib/operational-diagnostics";
 
+import type { PolicyDeployment } from "@/lib/network-types";
+
 export interface GatewayHealthData {
   id: string;
   name: string;
@@ -36,13 +38,16 @@ export function GatewayHealth({
   gateway,
   ingestRejection = null,
   compactionHealth = null,
+  policyDeployment = null,
 }: {
   gateway: GatewayHealthData | null;
   ingestRejection?: IngestRejectionInfo | null;
   compactionHealth?: ArchiveCompactionHealth | null;
+  policyDeployment?: PolicyDeployment | null;
 }) {
   const t = useTranslations("overview");
   const tDiag = useTranslations("overview.diagnosticsAlerts");
+  const tPolicies = useTranslations("policies");
   const tStatus = useTranslations("common.status");
 
   const valueOrUnknown = (value: string) => value || tStatus("unknown");
@@ -56,8 +61,33 @@ export function GatewayHealth({
     ingestMessage && gateway?.status === "offline"
       ? null
       : gateway?.capture_warning || null;
+  const policyAnomalyCount =
+    policyDeployment?.policies?.filter((item) =>
+      ["failed", "degraded", "unsupported", "partial"].includes(item.status),
+    ).length ?? 0;
+  const policyAnomalyMessage = (() => {
+    if (!policyDeployment) return null;
+    if (policyDeployment.last_error_code === "emergency_disabled") {
+      return tPolicies("banners.emergencyDisabledTitle");
+    }
+    if (policyDeployment.last_error_code === "revision_rollback_detected") {
+      return tPolicies("banners.rollbackTitle");
+    }
+    if (
+      ["failed", "partial", "degraded"].includes(policyDeployment.status) ||
+      policyAnomalyCount > 0
+    ) {
+      return tPolicies("crossPage.gatewayAnomaly", {
+        count: Math.max(1, policyAnomalyCount),
+      });
+    }
+    return null;
+  })();
   const hasAnyWarning = Boolean(
-    ingestMessage || compactionMessage || captureMessage,
+    ingestMessage ||
+    compactionMessage ||
+    captureMessage ||
+    policyAnomalyMessage,
   );
 
   return (
@@ -201,6 +231,26 @@ export function GatewayHealth({
                   aria-hidden="true"
                 />
                 <span className="text-warning">{captureMessage}</span>
+              </div>
+            )}
+            {policyAnomalyMessage && (
+              <div
+                className="flex items-start gap-2"
+                data-testid="policy-health-warning"
+              >
+                <AlertTriangle
+                  className="mt-0.5 size-3.5 shrink-0 text-warning"
+                  aria-hidden="true"
+                />
+                <span className="text-warning">
+                  {policyAnomalyMessage}{" "}
+                  <Link
+                    href="/policies"
+                    className="underline underline-offset-2 hover:opacity-80"
+                  >
+                    {tPolicies("crossPage.viewPolicies")}
+                  </Link>
+                </span>
               </div>
             )}
           </>

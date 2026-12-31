@@ -1,6 +1,6 @@
 # NetQmon Agent 命令与配置参考
 
-非特权 Incus/LXC 容器的配置与验证步骤见 [BPF token 容器部署指南](bpf-token-containers.md)。网络质量（未发布候选）的配置、主动确认与使用边界见 [网络质量使用指南](network-quality.zh-CN.md)。
+非特权 Incus/LXC 容器的配置与验证步骤见 [BPF token 容器部署指南](bpf-token-containers.md)。网络质量（未发布候选）的配置、主动确认与使用边界见 [网络质量使用指南](network-quality.zh-CN.md)。流量策略架构、后端差异与紧急恢复见 [流量策略与 QoS 使用指南](traffic-policies.zh-CN.md)。
 
 `netqmon-agent` 是安装在 OpenWrt 路由器或 Linux 网关上的轻量级网络遥测采集代理。它利用 Linux 内核的 **TC eBPF** 数据面挂载点，无感知地捕获进出流量的元数据、DNS 解析事件、流生命周期与报文样本，并高效批量推送至 NetQmon Controller。
 
@@ -44,29 +44,6 @@ netqmon-agent run -i br-lan -i eth1
 /etc/init.d/netqmon status
 ```
 
-客户端总限速后端仅在使用 `--features qos-client-priority` 构建的 Agent 中可用，
-默认关闭。OpenWrt 可安装与 `netqmon-agent` 版本匹配的可选软件包
-`netqmon-agent-priority`，再通过 LuCI 高级设置或同名 UCI 选项启用。服务会核对两个
-可执行文件的版本；软件包缺失或版本不匹配时继续启动普通 Agent。页面更新会在可选
-软件包已安装时一起更新并校验两个包；通过其他方式更新时需保持版本一致。自行编译时
-也可在 TOML 设置 `policy_client_total_enabled = true` 或设置环境变量
-`NETQMON_POLICY_CLIENT_TOTAL_ENABLED=1`。
-启用时会检查实际 LAN 端口、队列归属、链路容量、硬件卸载及过滤顺序。如果检查失败且
-能确认没有该后端的残留资源，Agent 会保留旧后端；若存在未完成事务或无法确认安全，
-可能拒绝启动。当前后端不支持在同一策略快照中执行互联网范围的客户端限速，也不会自动
-迁移旧版策略、保存的状态或未完成事务。应用限速的双向流关联仍需在目标网络验证；
-别名覆盖不完整时会报告部分应用。请确认 Agent 日志和策略能力状态；交换机直接转发、
-未经过 Agent 挂载点的流量无法控制。
-
-排查应用限速的部分覆盖时，可临时设置 `log_level = "debug"`；Agent 日志中的
-`application shape coverage incomplete` 会区分方向、队列类、未验证元组和别名覆盖问题。
-
-应用阻止默认只作用于已识别的连接。识别完成前，新连接可能先通过少量数据；这样可以
-避免把使用相同目标 IP 和端口的其他应用一并阻止。如需在识别前阻止向已知端点的重连，
-可在 LuCI 高级设置、TOML 的 `policy_application_endpoint_cache_enabled = true` 或
-环境变量 `NETQMON_POLICY_APPLICATION_ENDPOINT_CACHE_ENABLED=1` 中显式开启端点缓存；
-开启后同一客户端访问相同目标 IP 和端口的其他应用也可能被阻止。
-
 ---
 
 ### 2.2 `doctor`（环境与内核自检）
@@ -90,9 +67,11 @@ netqmon-agent doctor
 
 ---
 
+诊断报告还包含策略执行资格检查。只有当 Agent 验证了 LAN/WAN 路径、链路容量、qdisc 归属、数据包标记可用性以及流卸载已关闭时，才会将客户端聚合限速报告为可用。隔离的限速特性探针需要支持 veth 设备的 `ip` 工具与内核；在 OpenWrt 上若 veth 创建失败，请检查是否安装了 `ip-full` 和 `kmod-veth`。安装缺失的探针依赖后必须重启运行中的 Agent，因为探针结果会在进程生命周期内缓存。当现有出口 root qdisc 无法安全接管时，Agent 可通过自建 IFB 整形队列重定向出口流量，而不替换原有 root qdisc。该模式需要 IFB、`matchall` 与 `mirred` 支持（OpenWrt 上为 `kmod-ifb` 与 `tc-full`）。已存在的出口分类器或未验证的 TCX 程序会被视为冲突。IFB 资源会写入日志以便在中断后恢复；Agent 仅清理能验证归属权的资源。
+
 ### 2.3 `policies`（本地策略状态与紧急恢复）
 
-在不依赖 Controller 连接的情况下检查策略版本与本地执行能力，或管理本地紧急禁用标记：
+在不依赖 Controller 连接的情况下检查策略修订号与本地执行能力，或管理本地紧急禁用标记：
 
 ```bash
 netqmon-agent policies status
@@ -101,7 +80,31 @@ netqmon-agent policies unlock
 netqmon-agent policies resume
 ```
 
-`unlock` 会禁用后续远程策略快照并仅清理经验证由 NetQmon 创建的规则与 qdisc 队列；`resume` 会移除本地禁用标记并重新应用最近一次有效的本地策略快照。链路容量可通过 `[policy_interface_capacity_bps]` 或 `NETQMON_POLICY_INTERFACE_CAPACITY_BPS` 显式配置（详见英文参考文档第 2.3 节）。
+`unlock` 会禁用后续远端策略快照并仅移除经验证属于 NetQmon 的规则与 qdisc 队列；`resume` 会移除本地禁用标记并重新应用最近一次有效的本地策略快照。包含应用规则的快照由运行中的 Agent 在下一个对账周期（eBPF 写入器可用时）恢复。`status --json` 会输出聚合限速能力、原因码，以及已保存的整形接口列表与客户端队列类数量。
+
+出口链路容量默认根据物理网卡协商速率自动探测（支持多千兆网卡）。对于带默认网关的网桥，Agent 会通过网关邻居表与网桥转发表（FDB）定位物理端口，不会使用网桥或虚拟成员的合成速率；单底层链路（如 VLAN 父接口）会递归追踪到物理设备。不带默认网关的网桥仅在存在唯一物理端口时自动探测，多端口或无法唯一解析的路径需要显式配置容量。
+
+当无法自动探测时，请显式配置接口链路容量（至少 `64000` bit/s，且在 JSON 安全整数范围内）：
+
+```toml
+[policy_interface_capacity_bps]
+eth1 = 100000000
+eth2 = 100000000
+```
+
+对应的环境变量为 `NETQMON_POLICY_INTERFACE_CAPACITY_BPS='{"eth1":100000000,"eth2":100000000}'`。当显式容量与物理探测速率同时可用时，取两者中的较小值。`policies status --json` 会报告接口容量、来源与底层物理接口。链路容量与策略中配置的应用/客户端限速值是不同概念，也不是互联网宽带测速值。
+
+客户端总限速后端仅在使用 `--features qos-client-priority` 构建的 Agent 中可用，默认关闭。OpenWrt 可安装与 `netqmon-agent` 版本匹配的可选软件包 `netqmon-agent-priority`，再通过 LuCI 高级设置或同名 UCI 选项启用。服务会核对两个可执行文件与软件包的版本；软件包缺失或版本不匹配时继续启动普通 Agent。页面更新会在可选软件包已安装时一起更新并校验两个包；通过其他方式更新时需保持版本一致。自行编译时也可在 TOML 设置 `policy_client_total_enabled = true` 或设置环境变量 `NETQMON_POLICY_CLIENT_TOTAL_ENABLED=1`。启用时会检查实际 LAN 端口、队列归属、链路容量、硬件卸载及过滤顺序。如果预检失败且能确认没有该后端的残留资源，Agent 会保留旧后端；若存在未完成事务或归属不确定，可能阻止启动。当前后端不支持在同一策略快照中执行互联网范围的客户端限速，也不会自动迁移旧版策略、保存的状态或未完成事务。应用限速的双向流关联仍需在目标网络验证；别名覆盖不完整时会报告部分应用（`partial`）。请检查 Agent 日志和策略能力状态；交换机直接转发、未经过 Agent 挂载点的流量无法控制。
+
+排查应用限速的部分覆盖时，可临时设置 `log_level = "debug"`；Agent 日志中的 `application shape coverage incomplete` 会区分缺失方向、队列类、未验证元组和别名覆盖问题。
+
+应用阻止默认只作用于已识别的连接。识别完成前，新连接可能先通过少量数据，以避免把使用相同目标 IP 和端口的其他应用一并阻止。如需在识别前阻止向已知端点的重连，可在 LuCI 高级设置、TOML 的 `policy_application_endpoint_cache_enabled = true` 或环境变量 `NETQMON_POLICY_APPLICATION_ENDPOINT_CACHE_ENABLED=1` 中显式开启端点缓存；开启后同一客户端访问相同目标 IP 和端口的其他应用也可能被阻止。
+
+旁路由（One-arm）策略执行默认开启，前提是所有启用地址族的双向流量均经过 Agent。该路由需在外部配置并验证，Agent 无法在本地独立验证上游回程路径。若不具备对称回程路由，请在 TOML 中设置 `policy_one_arm_return_path_verified = false` 显式关闭旁路由限速（该选项无环境变量覆盖）。旁路由限速同时要求关闭 ICMP 重定向与流卸载；Agent 不负责配置 NAT 或上游路由。共享物理 HTB root 包含独立的上下行分支、客户端预算和应用子类；应用预算按客户端、策略和方向汇总连接，IPv4 与 IPv6 共享同一预算；未识别应用走默认类并受客户端预算约束。OpenWrt 需要 `tc-full`、HTB、`fw` 分类器与 `fq_codel` 支持。
+
+主路由（Router）模式下进行应用限速时，请在 `interfaces` 中同时包含 LAN 与 WAN，使 Agent 能在双向精准标记出口元组；若限速接口未被观测，能力检查会拒绝应用限速。
+
+对于客户端聚合限速，多个路由 WAN 接口在 Agent 验证它们最终指向同一以太网物理接口时可共享同一个上行队列（包括 VLAN 底层链路，以及活跃 `ubus` 状态与内核 PPPoE 会话指向同一底层设备的 OpenWrt PPPoE 会话）。Agent 为每个路由 WAN 标记流量并在公共队列上统一整形；公共队列不能同时属于受管 LAN，且其容量与 qdisc 归属必须可验证，`policies status --json` 中以 `wan_shaping_interface` 报告。应用上行限速在封装前基于已验证的 LAN 入向流元组标记，并在转发至公共 WAN 队列过程中保留；下行应用限速作用于受管 LAN 出向。本机透明代理重定向的流可能绕过 WAN 队列，检测到时会报告为 `partial`。指向不同物理网卡的多 WAN 队列目前不支持聚合限速。
 
 ---
 
@@ -238,6 +241,11 @@ TOML/UCI 目标条目可用 `methods = ["icmp", "tcp"]` 分组（以及可选的
 | `NETQMON_TOKEN` | `token` | `secret-token` |
 | `NETQMON_POLICY_WS_URL` | `policy_ws_url` | `wss://controller.example.net:8090/v1/agent/policies/stream` |
 | `NETQMON_ALLOW_INSECURE_POLICY_WS` | `allow_insecure_policy_ws` | `true`（仅回环或 RFC 1918/ULA IP 地址允许使用 `ws://`） |
+| `NETQMON_POLICY_INTERFACE_CAPACITY_BPS` | `policy_interface_capacity_bps` | `'{"br-lan":1000000000,"phy0-ap0":300000000}'`（JSON 对象，接口名映射到链路容量 bit/s，范围 `64000`–`9007199254740991`） |
+| `NETQMON_POLICY_CLIENT_TOTAL_ENABLED` | `policy_client_total_enabled` | `false`（配合 `netqmon-agent-priority` 设为 `1`/`true` 以启用客户端总限速 Priority 后端） |
+| `NETQMON_POLICY_APPLICATION_ENDPOINT_CACHE_ENABLED` | `policy_application_endpoint_cache_enabled` | `false`（显式开启端点缓存以在重连识别前阻断；可能影响共用同一 IP:端口的其他应用） |
+| `NETQMON_POLICY_STATE_PATH` | `policy_state_path` | `/etc/netqmon/policy-state.json` |
+| `NETQMON_POLICY_DISABLED_PATH` | `policy_disabled_path` | `/etc/netqmon/policies-disabled`（紧急解锁标记文件路径） |
 | `NETQMON_POLL_INTERVAL_MS` | `poll_interval_ms` | `1000` |
 | `NETQMON_BATCH_INTERVAL_MS`| `batch_interval_ms` | `1000` |
 | `NETQMON_TELEMETRY_TIMEOUT_MS` | `telemetry_timeout_ms` | `30000` |
@@ -299,6 +307,17 @@ uci set netqmon.main.controller_url=http://192.168.1.100:8090
 uci commit netqmon
 /etc/init.d/netqmon restart
 ```
+
+### 流量策略 UCI 选项
+
+`/etc/config/netqmon` 与 LuCI **高级 → 策略控制** 标签页提供以下策略配置，由 `/etc/init.d/netqmon` 与 `rpcd` 映射给 Agent：
+
+- `policy_ws_url` / `allow_insecure_policy_ws`：策略 WebSocket 地址覆盖及内网明文 `ws://` 开关。
+- `policy_interface_capacity_bps`：JSON 对象字符串，将接口名映射为显式链路容量（单位 bit/s，例如 `'{"br-lan":1000000000,"phy0-ap0":300000000}'`），适用于多端口 `br-lan` 网桥及 Wi-Fi VAP 等无法自动探测物理速率的接口。留空时不会导出到 Agent 环境变量。
+- `policy_client_total_enabled`：配合版本匹配的 `netqmon-agent-priority` 软件包设为 `'1'` 时启用 Priority 后端。从 Legacy 切换到 Priority 时，`/etc/init.d/netqmon` 会将无生效规则的陈旧空 `/etc/netqmon/policy-state.json` 归档为 `policy-state.json.legacy-migrated`，同时保留包含活跃规则或未完成整形日志的状态。
+- `policy_application_endpoint_cache_enabled`：显式设为 `'1'` 时缓存被阻断应用的目标 IP:端口。
+
+在 LuCI **状态** 页面可直接查看当前活跃策略后端（`Legacy` 或 `Priority`）、`netqmon-agent-priority` 安装及版本匹配状态，并一键执行 `policies unlock`（**紧急解锁策略**）或 `policies resume`（**恢复策略执行**）。`/etc/init.d/netqmon` 不挂载 `firewall` 重载触发器，且 `reload` 采用 `procd` 参数差异对比，避免常规防火墙重载导致 Agent 重启或清空热态流表。
 
 ### 网络质量 UCI 选项
 

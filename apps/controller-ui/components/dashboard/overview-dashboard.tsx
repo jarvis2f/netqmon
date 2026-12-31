@@ -33,6 +33,7 @@ import {
   type TrafficDataPoint,
 } from "@/components/data/traffic-chart";
 import { formatIdentifier, splitBitrate } from "@/lib/formatters";
+import { useActivePoliciesSummary } from "@/lib/policy-links";
 import type {
   IconMetadata,
   InsightsBehaviorsSummaryPayload,
@@ -168,6 +169,7 @@ export function OverviewDashboard({ username }: { username: string }) {
     Partial<Record<RankingResource, string>>
   >({});
   const [gateway, setGateway] = useState<GatewayHealthData | null>(null);
+  const { deployment: policyDeployment } = useActivePoliciesSummary();
   const [behaviorSummary, setBehaviorSummary] =
     useState<InsightsBehaviorsSummaryPayload | null>(null);
   const mounted = useRef(true);
@@ -754,6 +756,7 @@ export function OverviewDashboard({ username }: { username: string }) {
         gateway={gateway}
         ingestRejection={ingestRejection}
         compactionHealth={compactionHealth}
+        policyDeployment={policyDeployment}
       />
     </AppLayout>
   );
