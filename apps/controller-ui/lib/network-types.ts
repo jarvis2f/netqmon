@@ -524,7 +524,7 @@ export interface ApiEnvelope<T> {
     sort?: string;
     order?: string;
   } | null;
-  error?: { code?: string; message?: string };
+  error?: string | { code?: string; message?: string; details?: unknown };
 }
 
 export interface LicenseStatus {
@@ -604,18 +604,43 @@ export interface PolicyTrafficDirectionMetrics {
 export interface PolicyTrafficMetrics {
   policy_id: string;
   mac: string;
+  client_name?: string | null;
+  sampled_at_ms?: number | null;
   upload: PolicyTrafficDirectionMetrics | null;
   download: PolicyTrafficDirectionMetrics | null;
 }
 
 export interface PolicyEvent {
   event_id: number;
+  policy_id?: string | null;
   action: string;
   actor_user_id: string;
   before: PolicySpecV1 | null;
   after: PolicySpecV1 | null;
   revision: number;
   created_at_ms: number;
+}
+
+export interface PolicyEventPage {
+  items: PolicyEvent[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface PolicyFlowEnforcementStats {
+  active_enforced_flows: number;
+  in_flight_commands: number;
+  pending_commands: number;
+  partial_alias_retries: number;
+  ack_applied: number;
+  ack_partial: number;
+  ack_unsupported: number;
+  ack_failed: number;
+  ack_expired: number;
+  partial_alias_coverage_count: number;
+  failure_breakdown: Record<string, number>;
+  last_flow_ack_at_ms: number | null;
 }
 
 export interface PolicyOption {
@@ -664,6 +689,7 @@ export interface PolicyDeployment {
   last_reported_at_ms: number | null;
   last_heartbeat_at_ms: number | null;
   agent_connected: boolean;
+  flow_enforcement?: PolicyFlowEnforcementStats | null;
 }
 
 export interface PolicyCapabilities {
@@ -685,6 +711,8 @@ export interface PolicyPreviewRequest {
   application_confidence: number;
   scope: "internet";
   at_ms: number;
+  draft_spec?: PolicySpecV1 | null;
+  draft_policy_id?: string | null;
 }
 
 export interface PolicyPreviewMatch {
@@ -709,7 +737,13 @@ export interface PolicyPreviewResult {
   selected_block_verdict: string;
   active_limits: PolicyPreviewLimit[];
   explanation: string;
+  explanation_code?: string;
   unsupported_reasons: string[];
+  client_matched_policies?: PolicyPreviewMatch[];
+  selected_client_verdict?: string;
+  active_client_limits?: PolicyPreviewLimit[];
+  client_unsupported_reasons?: string[];
+  draft_included?: boolean;
 }
 
 export interface PolicyValidation {

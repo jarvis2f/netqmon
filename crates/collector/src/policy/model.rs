@@ -33,6 +33,8 @@ pub(crate) struct PolicyRecord {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct PolicyEvent {
     pub event_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_id: Option<String>,
     pub action: String,
     pub actor_user_id: String,
     pub before: Option<PolicySpecV1>,

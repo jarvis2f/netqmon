@@ -1903,7 +1903,32 @@
       "limits": "Matching limits",
       "selected": "Selected",
       "noMatches": "No enabled application policy matched these inputs.",
-      "unsupported": "Capability or coverage limits"
+      "unsupported": "Capability or coverage limits",
+      "modeLabel": "Preview mode",
+      "applicationMode": "Application flow",
+      "clientMode": "Client-level only",
+      "testTime": "Evaluation timestamp",
+      "useCurrentTime": "Use current time",
+      "draftBannerTitle": "Previewing unsaved draft: {name}",
+      "draftBannerHelp": "The unsaved draft is evaluated as enabled alongside existing saved policies without writing to the database.",
+      "unnamedDraft": "Untitled policy",
+      "draftTag": "Draft",
+      "clientVerdict": "Selected client-level verdict",
+      "clientMatches": "Matching client-level policies",
+      "clientLimits": "Matching client-level limits",
+      "explanations": {
+        "unsupported_scope": "Application policies only apply to internet flows.",
+        "application_id_unknown_fail_open": "The application is unknown, so application policies fail open.",
+        "no_match": "No enabled application policy matches this client, application, confidence, and time window.",
+        "unsupported_capability": "A policy matches, but this gateway has no verified application-flow enforcement capability.",
+        "block_selected": "The selected application policy blocks this identified flow after classification.",
+        "allow_selected": "The selected application allow rule clears an application-layer block; client blocks and limits still apply.",
+        "limit_only_match": "An application policy matches; its action does not select a block or allow verdict.",
+        "client_only_no_match": "No enabled client-level policy matches this client and time window.",
+        "client_block_selected": "A client-level block policy matches this client in the evaluated time window.",
+        "client_limit_selected": "One or more client-level rate limits match this client in the evaluated time window.",
+        "client_only_matched": "Client-level policies matched this client."
+      }
     },
     "capabilities": {
       "client_block": "Client block",
@@ -2056,7 +2081,50 @@
       "agent_offline": "The Collector is not connected to the Agent.",
       "client_block_available": "Client blocking is available.",
       "client_block_has_coverage_gaps": "Client blocking has coverage gaps.",
-      "client_block_unsupported": "Client blocking is not supported by this Agent or topology."
+      "client_block_unsupported": "Client blocking is not supported by this Agent or topology.",
+      "priority_backend_failed": "The dedicated client-total shaping backend failed to apply the policy.",
+      "priority_class_cleanup_failed": "Failed to clean up stale priority shaping classes on the interface.",
+      "priority_class_slots_exhausted": "No free priority shaping class slots remain for additional clients.",
+      "priority_gateway_mismatch": "The policy gateway does not match the priority backend gateway.",
+      "priority_identity_invalid": "One or more client identities are invalid for the priority backend.",
+      "priority_policy_shape_not_verified": "This policy shape is not supported by the verified priority backend.",
+      "priority_snapshot_required": "A valid policy snapshot is required before priority shaping can be applied.",
+      "unsupported_scope": "This network scope is not supported for this policy type.",
+      "unsupported_selector": "One or more selectors are invalid or unsupported.",
+      "application_id_unknown_fail_open": "The application is unknown, so application-level policies fail open.",
+      "invalid_application_confidence": "Application confidence must be between 0 and 1.",
+      "application_client_selector_required": "Application policies require at least one client selector.",
+      "unsupported_application_block": "This gateway does not support application-level flow blocking.",
+      "limit_overlap_unsupported": "Enabled application-level limits cannot overlap for the same client, target, and schedule.",
+      "revision_conflict": "The gateway policy revision changed concurrently.",
+      "policy_limit_exceeded": "This gateway has reached its maximum of 256 policies.",
+      "schedule_complexity_exceeded": "The combined schedule window projection exceeds the gateway complexity budget.",
+      "enforcement_available": "Policy enforcement is available on this Agent.",
+      "enforcement_degraded": "Policy enforcement is available with reduced coverage or capability gaps.",
+      "enforcement_unsupported": "No policy enforcement capabilities are currently supported by this Agent.",
+      "partial_alias_coverage": "Only some observed flow aliases were installed; the Collector will retry automatically.",
+      "alias_direction_unknown": "Flow alias direction could not be determined for exact enforcement.",
+      "alias_tuple_unverified": "The observed flow tuple could not be verified against the active connection.",
+      "application_class_unresolved": "No active application shaping class matched this flow command.",
+      "application_enforcement_unavailable": "Application flow enforcement is currently unavailable on the Agent.",
+      "application_policy_disabled": "The referenced application policy is currently disabled.",
+      "bpf_map_write_failed": "Writing the flow verdict to the kernel BPF map failed.",
+      "bpf_map_write_failure": "Writing the flow verdict to the kernel BPF map failed.",
+      "classification_or_command_late": "Flow classification or command delivery arrived after the flow had already ended.",
+      "flow_command_backpressure": "The Agent flow command queue is full due to backpressure.",
+      "flow_command_rejected": "The Agent rejected the flow enforcement command.",
+      "flow_identity_or_alias_mismatch": "The flow command identity did not match any active kernel flow alias.",
+      "flow_identity_partial": "Only part of the client flow identity could be matched in the kernel.",
+      "flow_identity_unresolved": "The flow identity could not be resolved to an active kernel connection.",
+      "ifb_filter_conflict": "Existing IFB ingress filters conflict with policy shaping.",
+      "invalid_flow_operation": "The flow command operation is invalid.",
+      "invalid_flow_ttl": "The flow command lifetime is invalid or already expired.",
+      "invalid_policy_reference": "The flow command references an unknown or inactive policy.",
+      "proxy_alias_capacity_exceeded": "Proxy alias tracking capacity was exceeded on this gateway.",
+      "revision_mismatch": "The flow command revision does not match the Agent's active policy revision.",
+      "stale_flow_command": "The flow command was superseded by a newer command or revision.",
+      "stale_flow_command_snapshot": "The flow command belongs to an older policy snapshot.",
+      "expired": "The flow command expired before it could be applied."
     },
     "weekdays": {
       "mon": "Mon",
@@ -2113,7 +2181,10 @@
       "deleteTitle": "Delete policy?",
       "deleteRisk": "Delete “{name}”? The updated configuration will be queued to remove its rule from the Agent.",
       "saveRisk": "Save these changes? The updated policy will be queued for the Agent and may affect Internet access.",
-      "reloadConflict": "Replace your draft with the latest server version? Your current edits will be discarded."
+      "reloadConflict": "Replace your draft with the latest server version? Your current edits will be discarded.",
+      "discardTitle": "Discard unsaved changes?",
+      "discardDescription": "Your unsaved edits will be lost if you close the editor now.",
+      "discardAction": "Discard changes"
     },
     "editor": {
       "createTitle": "Create traffic policy",
@@ -2127,7 +2198,9 @@
       "validate": "Validate",
       "working": "Working…",
       "notAppliedWarning": "Saving queues this policy for the Agent. Enforcement depends on Agent topology, offload and current client identity support.",
-      "validating": "Checking this policy against current gateway metadata…"
+      "validating": "Checking this policy against current gateway metadata…",
+      "previewDraft": "Preview draft",
+      "validateAndSave": "Validate & Save"
     },
     "fields": {
       "name": "Policy name",
@@ -2164,14 +2237,26 @@
       "days": "Days of week",
       "start": "Start time",
       "end": "End time",
-      "crossMidnightHelp": "Cross-midnight windows are rejected. Split them into separate weekday windows in Advanced YAML.",
+      "crossMidnightHelp": "Supports multiple windows, end-of-day (24:00), and overnight windows (e.g. 22:00–07:00) with zero gap at midnight.",
       "desiredEnabled": "Enable in desired configuration",
       "desiredEnabledHelp": "Saving sends the enabled configuration to the Agent. Check the Agent-reported execution status to confirm enforcement.",
       "searchOption": "Search {name}",
       "searchOptionPlaceholder": "Search",
       "removeOption": "Remove {name}",
       "noOptions": "No matching existing metadata",
-      "optionsCapped": "Showing {shown} of {total}. Search to narrow the list."
+      "optionsCapped": "Showing {shown} of {total}. Search to narrow the list.",
+      "minApplicationConfidence": "Minimum application confidence",
+      "minApplicationConfidenceHelp": "Minimum classification confidence (0.80–1.00) required before an application or category policy matches.",
+      "confidenceRangeError": "Enter a confidence value between 0.80 and 1.00.",
+      "priorityRequired": "Enter an integer priority from 0 through 1000.",
+      "priorityRangeError": "Priority must be an integer between 0 and 1000.",
+      "rateUnit": "Rate unit",
+      "kbpsHelp": "1 Kbps = 1,000 bps (64–1,000,000 Kbps). Leave blank for no ceiling.",
+      "windowNumber": "Window {index}",
+      "addWindow": "Add window",
+      "removeWindow": "Remove",
+      "endOfDay": "End of day (24:00)",
+      "overnightBadge": "Overnight → next day {end}"
     },
     "yaml": {
       "title": "PolicySpecV1 YAML",
@@ -2182,11 +2267,20 @@
       "lineError": "Line {line}, column {column}: {message}",
       "visualUnsupported": "This policy cannot be represented in visual configuration ({path}). Keep editing it in Advanced YAML.",
       "invalidShape": "The YAML does not match PolicySpecV1.",
-      "visualOnly": "This rule can only be edited in Advanced YAML."
+      "visualOnly": "This rule can only be edited in Advanced YAML.",
+      "errors": {
+        "tooLarge": "YAML input exceeds the maximum allowed size.",
+        "nestingTooDeep": "YAML nesting exceeds 32 levels.",
+        "plainOnly": "Only plain YAML mappings and scalar values are supported.",
+        "unsafeKey": "Unsafe mapping key: {key}",
+        "indentationTooDeep": "YAML indentation exceeds 64 spaces.",
+        "anchorsUnsupported": "YAML anchors are not supported.",
+        "aliasesUnsupported": "YAML aliases are not supported.",
+        "customTagsUnsupported": "YAML custom tags are not supported."
+      }
     },
     "validation": {
-      "validTitle": "Policy is valid",
-      "notEffective": "Saved policies remain not deployed in this phase."
+      "validTitle": "Policy is valid"
     },
     "conflict": {
       "title": "Concurrent edit detected",
@@ -2195,7 +2289,9 @@
       "yourDraft": "Your draft",
       "serverVersion": "Server version",
       "reload": "Reload server version",
-      "refreshList": "Refresh the list and reopen this policy to compare changes."
+      "refreshList": "Refresh the list and reopen this policy to compare changes.",
+      "createRetryDescription": "Another policy change updated the gateway revision while you were editing. Your draft is preserved.",
+      "retryCreate": "Retry save with latest revision"
     },
     "detail": {
       "title": "Policy details",
@@ -2222,14 +2318,94 @@
       "revision": "Gateway revision {revision}",
       "beforeSnapshot": "Before snapshot",
       "afterSnapshot": "After snapshot",
-      "noAudit": "No audit events yet."
+      "noAudit": "No audit events yet.",
+      "executionReason": "Execution diagnostic",
+      "sampledAt": "Sampled: {time}"
     },
     "audit": {
       "create": "Policy created",
       "update": "Policy updated",
       "enable": "Desired state enabled",
       "disable": "Desired state disabled",
-      "delete": "Policy deleted"
+      "delete": "Policy deleted",
+      "republish": "Gateway policies republished"
+    },
+    "executionFilter": "Filter by execution status",
+    "allExecutionStates": "All statuses",
+    "duplicate": "Duplicate",
+    "copySuffix": "copy",
+    "banners": {
+      "regionLabel": "Policy deployment alerts",
+      "emergencyDisabledTitle": "Policy enforcement is emergency-disabled on the Agent",
+      "emergencyDisabledDescription": "The Agent detected its local emergency disable marker and paused all policy enforcement. Remove the marker file on the gateway to resume enforcement automatically.",
+      "copyCommand": "Copy command",
+      "copied": "Copied",
+      "rollbackTitle": "Policy revision rollback detected",
+      "rollbackDescription": "The Agent has a newer persisted policy revision than the Collector database (for example after restoring a backup). Republish policies to advance the revision and resync the Agent.",
+      "capabilityTitle": "Policy enforcement capability is limited on this gateway",
+      "agentOfflineTitle": "Agent is offline — desired policy changes are queued"
+    },
+    "flowEnforcement": {
+      "title": "Application flow enforcement",
+      "lastAck": "Last FlowAck: {time}",
+      "activeFlows": "Active enforced flows",
+      "appliedAcks": "Applied FlowAcks",
+      "partialAlias": "Partial alias coverage",
+      "failedAcks": "Failed / unsupported",
+      "expiredAcks": "Expired",
+      "inFlight": "In flight",
+      "failureBreakdown": "Non-applied breakdown"
+    },
+    "batch": {
+      "barLabel": "Batch policy actions",
+      "selectedCount": "{count} selected",
+      "selectAll": "Select all policies on this page",
+      "selectPolicy": "Select {name}",
+      "clear": "Clear",
+      "confirmTitle": {
+        "enable": "Enable {count} selected policies?",
+        "disable": "Disable {count} selected policies?",
+        "delete": "Delete {count} selected policies?"
+      },
+      "confirmDescription": {
+        "enable": "All {count} selected policies will be enabled and queued for delivery to the Agent.",
+        "disable": "All {count} selected policies will be disabled and queued for delivery to the Agent.",
+        "delete": "All {count} selected policies will be permanently removed from desired configuration."
+      },
+      "completed": {
+        "enable": "Enabled {count} policy(ies).",
+        "disable": "Disabled {count} policy(ies).",
+        "delete": "Deleted {count} policy(ies)."
+      }
+    },
+    "gatewayAudit": {
+      "open": "Audit log",
+      "title": "Gateway policy audit log",
+      "subtitle": "All policy changes for this gateway, including deletions and republish events",
+      "totalEvents": "{count} events"
+    },
+    "importExport": {
+      "import": "Import YAML",
+      "export": "Export YAML",
+      "exportYaml": "Export YAML",
+      "importTitle": "Import policies from YAML",
+      "importDescription": "Upload a .yaml file or paste one or more PolicySpecV1 documents separated by ---.",
+      "chooseFile": "Choose YAML file",
+      "validateAll": "Validate documents",
+      "pastePlaceholder": "Paste one or more PolicySpecV1 YAML documents (separate multiple policies with ---)...",
+      "textareaLabel": "YAML import input",
+      "emptyInput": "No YAML documents found in the input.",
+      "validBadge": "Valid",
+      "invalidBadge": "Invalid",
+      "importAction": "Import {count} valid",
+      "imported": "Imported {count} policy(ies).",
+      "partialFailure": "Imported {imported} policy(ies) before an error occurred: {reason}"
+    },
+    "crossPage": {
+      "activePolicies": "{count} active policy(ies)",
+      "limitOrBlock": "Limit / Block",
+      "gatewayAnomaly": "{count} policy enforcement alert(s) require attention.",
+      "viewPolicies": "View policies"
     }
   },
   "states": {

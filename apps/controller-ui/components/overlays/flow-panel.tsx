@@ -1,9 +1,11 @@
 "use client";
 
+import { ShieldCheck } from "lucide-react";
 import { useTranslations } from "use-intl";
 import { LookupValue } from "@/components/network/lookup-value";
 import { PropertyRow, SidePanel } from "@/components/overlays/side-panel";
 import { StatusBadge } from "@/components/network/status-badge";
+import { buttonVariants } from "@/components/ui/button";
 import {
   FlowDirection,
   type FlowDirectionType,
@@ -17,6 +19,11 @@ import {
   formatPercent,
   formatTimestamp,
 } from "@/lib/formatters";
+import { Link } from "@/lib/navigation";
+import {
+  buildPolicyCreateHref,
+  isPolicyTargetableApplication,
+} from "@/lib/policy-links";
 import type { FlowSummary } from "@/lib/network-types";
 import { useTopologyLabels } from "@/hooks/use-topology-labels";
 
@@ -68,6 +75,7 @@ export function FlowPanel({
   onClose: () => void;
 }) {
   const t = useTranslations("flows.panel");
+  const tPolicies = useTranslations("policies");
   const tStatus = useTranslations("common.status");
   const topologyLabels = useTopologyLabels();
 
@@ -109,6 +117,28 @@ export function FlowPanel({
           status={flow.ended_at ? "offline" : "online"}
           label={flow.ended_at ? tStatus("ended") : tStatus("active")}
         />
+      }
+      footerActions={
+        flow.client_mac || isPolicyTargetableApplication(flow.application) ? (
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            <Link
+              href={buildPolicyCreateHref({
+                client: flow.client_mac,
+                application: isPolicyTargetableApplication(flow.application)
+                  ? flow.application
+                  : undefined,
+                action: "limit",
+                name: isPolicyTargetableApplication(flow.application)
+                  ? `${applicationName} limit`
+                  : `${flow.client_name || flow.client_mac || flow.client_ip} limit`,
+              })}
+              className={buttonVariants({ variant: "outline", size: "sm" })}
+            >
+              <ShieldCheck className="mr-1 size-3.5" />
+              {tPolicies("crossPage.limitOrBlock")}
+            </Link>
+          </div>
+        ) : undefined
       }
     >
       <section>

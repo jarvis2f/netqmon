@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useRouter } from "@/lib/navigation";
-import { Search, X } from "lucide-react";
+import { Search, ShieldCheck, X } from "lucide-react";
 import { useTranslations } from "use-intl";
 import { AppLayout } from "@/components/app-shell/app-layout";
 import { DataTable, type ColumnDef } from "@/components/data/data-table";
@@ -24,6 +24,13 @@ import {
   formatPackets,
   formatTimestamp,
 } from "@/lib/formatters";
+import { extractApiError } from "@/lib/operational-diagnostics";
+import {
+  buildPolicyCreateHref,
+  countActivePoliciesForApplication,
+  isPolicyTargetableApplication,
+  useActivePoliciesSummary,
+} from "@/lib/policy-links";
 import type { ApiEnvelope, ApplicationSummary } from "@/lib/network-types";
 
 const RANGE_MS: Record<Exclude<TimeRangeValue, "custom" | "15m">, number> = {
@@ -60,7 +67,9 @@ export function ApplicationsDashboard({
   initialTo?: string;
 }) {
   const t = useTranslations("applications");
+  const tPolicies = useTranslations("policies");
   const tNav = useTranslations("navigation");
+  const { policies: activePolicies } = useActivePoliciesSummary();
   const tStatus = useTranslations("common.status");
   const tA11y = useTranslations("accessibility");
   const router = useRouter();
@@ -99,8 +108,11 @@ export function ApplicationsDashboard({
         >;
         if (!response.ok)
           throw new Error(
-            envelope.error?.message ??
+            extractApiError(
+              envelope,
+              response.status,
               `Applications request failed (${response.status})`,
+            ).message,
           );
         setItems(envelope.data);
         setError(null);
@@ -193,17 +205,39 @@ export function ApplicationsDashboard({
     {
       id: "application",
       header: t("columns.application"),
-      cell: (row) => (
-        <ApplicationIdentity
-          id={row.application_id}
-          name={row.name}
-          category={row.category_id}
-          icon={row.icon}
-          showProtocolDescription={false}
-          hideUnknownCategory
-          unknownUsesCategory
-        />
-      ),
+      cell: (row) => {
+        const policyCount = countActivePoliciesForApplication(
+          activePolicies,
+          row.application_id,
+          row.category_id,
+        );
+        return (
+          <div className="flex items-center gap-2">
+            <ApplicationIdentity
+              id={row.application_id}
+              name={row.name}
+              category={row.category_id}
+              icon={row.icon}
+              showProtocolDescription={false}
+              hideUnknownCategory
+              unknownUsesCategory
+            />
+            {policyCount > 0 && (
+              <Link
+                href="/policies"
+                onClick={(event) => event.stopPropagation()}
+                title={tPolicies("crossPage.activePolicies", {
+                  count: policyCount,
+                })}
+                className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-accent/30 bg-accent-soft px-1.5 py-0.5 text-[10px] font-semibold text-accent hover:opacity-80"
+              >
+                <ShieldCheck className="size-3" aria-hidden="true" />
+                {policyCount}
+              </Link>
+            )}
+          </div>
+        );
+      },
     },
     {
       id: "organization",
@@ -367,7 +401,20 @@ export function ApplicationsDashboard({
         }
         footerActions={
           selected && (
-            <div className="ml-auto">
+            <div className="ml-auto flex flex-wrap items-center gap-2">
+              {isPolicyTargetableApplication(selected.application_id) && (
+                <Link
+                  href={buildPolicyCreateHref({
+                    application: selected.application_id,
+                    action: "limit",
+                    name: `${selected.name || formatIdentifier(selected.application_id)} limit`,
+                  })}
+                  className={buttonVariants({ variant: "outline", size: "sm" })}
+                >
+                  <ShieldCheck className="mr-1 size-3.5" />
+                  {tPolicies("crossPage.limitOrBlock")}
+                </Link>
+              )}
               <Link
                 href={fullDetailsHref(selected)}
                 className={buttonVariants({ size: "sm" })}

@@ -2603,27 +2603,17 @@ impl StoreQueries {
         respond(result.map(api_ok))
     }
 
-    pub(crate) fn policy_named_options(
+    pub(crate) fn policy_named_ids(
         &self,
         gateway_id: &str,
         kind: &str,
-        search: &str,
-        page: u32,
-        page_size: u32,
-    ) -> Result<Value, String> {
-        let offset = usize::try_from(i64::from(page.saturating_sub(1)) * i64::from(page_size))
-            .unwrap_or(usize::MAX);
+    ) -> Result<BTreeSet<String>, String> {
         let Some(gw_id) = self
             .backend
             .dictionary_id(DictionaryKind::Gateway, gateway_id)
             .map(GatewayId)
         else {
-            return Ok(json!({
-                "items": [],
-                "page": page,
-                "page_size": page_size,
-                "total": 0,
-            }));
+            return Ok(BTreeSet::new());
         };
         let rollup = self
             .rollup(
@@ -2639,46 +2629,78 @@ impl StoreQueries {
                 ApiError::Query(e) => e.to_string(),
                 ApiError::Metadata(e) => e.to_string(),
             })?;
-        let search_lower = search.to_ascii_lowercase();
         let mut ids = BTreeSet::new();
         for row in rollup.rows {
             let (eff_app, proto_fallback) = self
                 .application_id(row.traffic.key)
                 .map_err(|error| format!("{error:?}"))?;
             let id = match kind {
-                "applications" => eff_app.into_owned(),
+                "applications" => {
+                    if proto_fallback {
+                        continue;
+                    }
+                    eff_app.into_owned()
+                }
                 "categories" => {
                     if proto_fallback {
-                        "unknown".to_owned()
-                    } else {
-                        self.resolve(DictionaryKind::Category, row.category.unwrap().0)
-                            .map_err(|error| format!("{error:?}"))?
-                            .to_owned()
+                        continue;
                     }
+                    self.resolve(DictionaryKind::Category, row.category.unwrap().0)
+                        .map_err(|error| format!("{error:?}"))?
+                        .to_owned()
                 }
                 _ => return Err("unsupported option kind".to_owned()),
             };
-            if !crate::policy::is_named_selector(&id) {
-                continue;
+            if crate::policy::is_named_selector(&id) {
+                ids.insert(id);
             }
-            if !search_lower.is_empty() && !id.to_ascii_lowercase().contains(&search_lower) {
-                continue;
-            }
-            ids.insert(id);
         }
-        let total = u64::try_from(ids.len()).unwrap_or(u64::MAX);
-        let items: Vec<_> = ids
-            .into_iter()
-            .skip(offset)
-            .take(page_size as usize)
-            .map(|id| json!({ "id": id, "name": id }))
-            .collect();
-        Ok(json!({
-            "items": items,
-            "page": page,
-            "page_size": page_size,
-            "total": total,
-        }))
+        Ok(ids)
+    }
+
+    pub(crate) fn policy_application_categories(
+        &self,
+        gateway_id: &str,
+    ) -> Result<HashMap<String, HashSet<String>>, String> {
+        let Some(gw_id) = self
+            .backend
+            .dictionary_id(DictionaryKind::Gateway, gateway_id)
+            .map(GatewayId)
+        else {
+            return Ok(HashMap::new());
+        };
+        let rollup = self
+            .rollup(
+                None,
+                Dimension::ApplicationProtocol,
+                RollupProjection {
+                    gateway_id: Some(gw_id),
+                    application_category: true,
+                    ..RollupProjection::default()
+                },
+            )
+            .map_err(|error| match error {
+                ApiError::Query(e) => e.to_string(),
+                ApiError::Metadata(e) => e.to_string(),
+            })?;
+        let mut map = HashMap::<String, HashSet<String>>::new();
+        for row in rollup.rows {
+            let (eff_app, proto_fallback) = self
+                .application_id(row.traffic.key)
+                .map_err(|error| format!("{error:?}"))?;
+            if proto_fallback || !crate::policy::is_named_selector(&eff_app) {
+                continue;
+            }
+            let eff_cat = self
+                .resolve(DictionaryKind::Category, row.category.unwrap().0)
+                .map_err(|error| format!("{error:?}"))?;
+            if crate::policy::is_named_selector(eff_cat) {
+                map.entry(eff_app.into_owned())
+                    .or_default()
+                    .insert(eff_cat.to_owned());
+            }
+        }
+        Ok(map)
     }
 
     pub(crate) fn policy_known_selectors(
@@ -2716,7 +2738,7 @@ impl StoreQueries {
             let (eff_app, proto_fallback) = self
                 .application_id(row.traffic.key)
                 .map_err(|error| format!("{error:?}"))?;
-            if wanted_apps.contains(eff_app.as_ref()) {
+            if !proto_fallback && wanted_apps.contains(eff_app.as_ref()) {
                 known_apps.insert(eff_app.into_owned());
             }
             let eff_cat = if proto_fallback {

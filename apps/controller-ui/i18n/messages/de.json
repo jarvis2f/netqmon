@@ -1903,7 +1903,32 @@
       "limits": "Passende Begrenzungen",
       "selected": "Ausgewählt",
       "noMatches": "Keine aktivierte Anwendungsrichtlinie passte zu diesen Eingaben.",
-      "unsupported": "Funktions- oder Abdeckungsgrenzen"
+      "unsupported": "Funktions- oder Abdeckungsgrenzen",
+      "modeLabel": "Vorschaumodus",
+      "applicationMode": "Anwendungsfluss",
+      "clientMode": "Nur Client-Ebene",
+      "testTime": "Auswertungszeitpunkt",
+      "useCurrentTime": "Aktuelle Zeit verwenden",
+      "draftBannerTitle": "Vorschau eines ungespeicherten Entwurfs: {name}",
+      "draftBannerHelp": "Der ungespeicherte Entwurf wird als aktiviert zusammen mit gespeicherten Richtlinien ausgewertet.",
+      "unnamedDraft": "Unbenannte Richtlinie",
+      "draftTag": "Entwurf",
+      "clientVerdict": "Ausgewähltes Client-Urteil",
+      "clientMatches": "Passende Client-Richtlinien",
+      "clientLimits": "Passende Client-Limits",
+      "explanations": {
+        "unsupported_scope": "Anwendungsrichtlinien gelten nur für Internetflüsse.",
+        "application_id_unknown_fail_open": "Die Anwendung ist unbekannt; Anwendungsrichtlinien lassen den Verkehr durch.",
+        "no_match": "Keine aktivierte Anwendungsrichtlinie passt zu Client, Anwendung, Konfidenz und Zeitfenster.",
+        "unsupported_capability": "Eine Richtlinie passt, aber das Gateway hat keine verifizierte Anwendungsfluss-Durchsetzung.",
+        "block_selected": "Die gewählte Anwendungsrichtlinie blockiert diesen erkannten Fluss nach der Klassifizierung.",
+        "allow_selected": "Die gewählte Erlaubnisregel hebt eine Anwendungssperre auf; Client-Regeln gelten weiter.",
+        "limit_only_match": "Eine Anwendungsrichtlinie passt, wählt aber weder Blockieren noch Erlauben.",
+        "client_only_no_match": "Keine aktivierte Client-Richtlinie passt zu diesem Client und Zeitfenster.",
+        "client_block_selected": "Eine Client-Sperrrichtlinie greift für diesen Client im gewählten Zeitfenster.",
+        "client_limit_selected": "Ein oder mehrere Client-Ratenlimits greifen für diesen Client im gewählten Zeitfenster.",
+        "client_only_matched": "Client-Richtlinien stimmen mit diesem Client überein."
+      }
     },
     "capabilities": {
       "client_block": "Client-Sperre",
@@ -2056,7 +2081,50 @@
       "agent_offline": "Der Collector ist nicht mit dem Agent verbunden.",
       "client_block_available": "Client-Sperre ist verfügbar.",
       "client_block_has_coverage_gaps": "Client-Sperre weist Abdeckungslücken auf.",
-      "client_block_unsupported": "Client-Sperre wird von diesem Agent oder dieser Topologie nicht unterstützt."
+      "client_block_unsupported": "Client-Sperre wird von diesem Agent oder dieser Topologie nicht unterstützt.",
+      "priority_backend_failed": "Das dedizierte Client-Gesamtlimit-Backend konnte die Richtlinie nicht anwenden.",
+      "priority_class_cleanup_failed": "Veraltete Prioritäts-Shaping-Klassen konnten nicht bereinigt werden.",
+      "priority_class_slots_exhausted": "Keine freien Prioritäts-Shaping-Slots mehr für weitere Clients verfügbar.",
+      "priority_gateway_mismatch": "Das Richtlinien-Gateway stimmt nicht mit dem Prioritäts-Backend überein.",
+      "priority_identity_invalid": "Mindestens eine Client-Identität ist für das Prioritäts-Backend ungültig.",
+      "priority_policy_shape_not_verified": "Diese Richtlinienform wird vom verifizierten Prioritäts-Backend nicht unterstützt.",
+      "priority_snapshot_required": "Vor dem Prioritäts-Shaping ist ein gültiger Richtlinien-Snapshot erforderlich.",
+      "unsupported_scope": "Dieser Netzwerkbereich wird für diesen Richtlinientyp nicht unterstützt.",
+      "unsupported_selector": "Mindestens ein Selektor ist ungültig oder nicht unterstützt.",
+      "application_id_unknown_fail_open": "Unbekannte Anwendung — Anwendungsrichtlinien lassen den Fluss durch.",
+      "invalid_application_confidence": "Die Anwendungskonfidenz muss zwischen 0 und 1 liegen.",
+      "application_client_selector_required": "Anwendungsrichtlinien erfordern mindestens einen Client-Selektor.",
+      "unsupported_application_block": "Dieses Gateway unterstützt kein anwendungsbasiertes Blockieren.",
+      "limit_overlap_unsupported": "Aktivierte Anwendungslimits dürfen sich für denselben Client, dasselbe Ziel und Zeitfenster nicht überschneiden.",
+      "revision_conflict": "Die Gateway-Richtlinien-Revision wurde gleichzeitig geändert.",
+      "policy_limit_exceeded": "Das Limit von 256 Richtlinien für dieses Gateway wurde erreicht.",
+      "schedule_complexity_exceeded": "Die kombinierte Zeitplanprojektion überschreitet das Komplexitätslimit.",
+      "enforcement_available": "Richtliniendurchsetzung ist auf diesem Agent verfügbar.",
+      "enforcement_degraded": "Richtliniendurchsetzung ist mit eingeschränkter Abdeckung verfügbar.",
+      "enforcement_unsupported": "Dieser Agent unterstützt derzeit keine Richtliniendurchsetzung.",
+      "partial_alias_coverage": "Nur einige Fluss-Aliase wurden installiert; der Collector wiederholt automatisch.",
+      "alias_direction_unknown": "Die Richtung des Fluss-Alias konnte nicht bestimmt werden.",
+      "alias_tuple_unverified": "Das beobachtete Fluss-Tupel konnte nicht gegen die aktive Verbindung geprüft werden.",
+      "application_class_unresolved": "Keine aktive Anwendungs-Shaping-Klasse passte zu diesem Flussbefehl.",
+      "application_enforcement_unavailable": "Die Anwendungsfluss-Durchsetzung ist auf dem Agent derzeit nicht verfügbar.",
+      "application_policy_disabled": "Die referenzierte Anwendungsrichtlinie ist derzeit deaktiviert.",
+      "bpf_map_write_failed": "Schreiben des Flussurteils in die Kernel-BPF-Map fehlgeschlagen.",
+      "bpf_map_write_failure": "Schreiben des Flussurteils in die Kernel-BPF-Map fehlgeschlagen.",
+      "classification_or_command_late": "Klassifizierung oder Befehl traf erst nach Ende des Flusses ein.",
+      "flow_command_backpressure": "Die Flussbefehls-Warteschlange des Agents ist voll.",
+      "flow_command_rejected": "Der Agent hat den Flussdurchsetzungsbefehl abgelehnt.",
+      "flow_identity_or_alias_mismatch": "Die Flussbefehls-Identität passte zu keinem aktiven Kernel-Alias.",
+      "flow_identity_partial": "Nur ein Teil der Client-Flussidentität konnte im Kernel zugeordnet werden.",
+      "flow_identity_unresolved": "Die Flussidentität konnte keiner aktiven Kernel-Verbindung zugeordnet werden.",
+      "ifb_filter_conflict": "Vorhandene IFB-Eingangsfilter stehen im Konflikt mit dem Shaping.",
+      "invalid_flow_operation": "Die Flussbefehlsoperation ist ungültig.",
+      "invalid_flow_ttl": "Die Lebensdauer des Flussbefehls ist ungültig oder abgelaufen.",
+      "invalid_policy_reference": "Der Flussbefehl verweist auf eine unbekannte oder inaktive Richtlinie.",
+      "proxy_alias_capacity_exceeded": "Die Kapazität für Proxy-Alias-Verfolgung wurde überschritten.",
+      "revision_mismatch": "Die Befehlsrevision stimmt nicht mit der aktiven Revision des Agents überein.",
+      "stale_flow_command": "Der Flussbefehl wurde durch einen neueren Befehl oder eine neuere Revision ersetzt.",
+      "stale_flow_command_snapshot": "Der Flussbefehl gehört zu einem veralteten Snapshot.",
+      "expired": "Der Flussbefehl ist vor der Anwendung abgelaufen."
     },
     "weekdays": {
       "mon": "Mo",
@@ -2113,7 +2181,10 @@
       "deleteTitle": "Richtlinie löschen?",
       "deleteRisk": "„{name}“ löschen? Die aktualisierte Konfiguration wird eingereiht, um die Regel vom Agent zu entfernen.",
       "saveRisk": "Diese Änderungen speichern? Die aktualisierte Richtlinie wird für den Agent eingereiht und kann den Internetzugang beeinflussen.",
-      "reloadConflict": "Ihren Entwurf durch die neueste Serverversion ersetzen? Ihre aktuellen Änderungen werden verworfen."
+      "reloadConflict": "Ihren Entwurf durch die neueste Serverversion ersetzen? Ihre aktuellen Änderungen werden verworfen.",
+      "discardTitle": "Ungespeicherte Änderungen verwerfen?",
+      "discardDescription": "Beim Schließen des Editors gehen Ihre ungespeicherten Änderungen verloren.",
+      "discardAction": "Änderungen verwerfen"
     },
     "editor": {
       "createTitle": "Verkehrsrichtlinie erstellen",
@@ -2127,7 +2198,9 @@
       "validate": "Validieren",
       "working": "Wird verarbeitet…",
       "notAppliedWarning": "Durch das Speichern wird diese Richtlinie für den Agent eingereiht. Die Durchsetzung hängt von Agent-Topologie, Offload und aktueller Client-Identitätsunterstützung ab.",
-      "validating": "Prüfe diese Richtlinie gegen aktuelle Gateway-Metadaten…"
+      "validating": "Prüfe diese Richtlinie gegen aktuelle Gateway-Metadaten…",
+      "previewDraft": "Entwurf testen",
+      "validateAndSave": "Prüfen & Speichern"
     },
     "fields": {
       "name": "Richtlinienname",
@@ -2164,14 +2237,26 @@
       "days": "Wochentage",
       "start": "Startzeit",
       "end": "Endzeit",
-      "crossMidnightHelp": "Zeitfenster über Mitternacht werden abgelehnt. Teilen Sie sie im erweiterten YAML in getrennte Wochentagsfenster auf.",
+      "crossMidnightHelp": "Unterstützt mehrere Zeitfenster, 24:00 und Über-Nacht-Fenster (z. B. 22:00–07:00) ohne Lücke um Mitternacht.",
       "desiredEnabled": "In Soll-Konfiguration aktivieren",
       "desiredEnabledHelp": "Durch das Speichern wird die aktivierte Konfiguration an den Agent gesendet. Prüfen Sie den vom Agent gemeldeten Ausführungsstatus zur Bestätigung.",
       "searchOption": "{name} suchen",
       "searchOptionPlaceholder": "Suchen",
       "removeOption": "{name} entfernen",
       "noOptions": "Keine passenden vorhandenen Metadaten",
-      "optionsCapped": "{shown} von {total} angezeigt. Suchen Sie, um die Liste einzugrenzen."
+      "optionsCapped": "{shown} von {total} angezeigt. Suchen Sie, um die Liste einzugrenzen.",
+      "minApplicationConfidence": "Minimale Anwendungskonfidenz",
+      "minApplicationConfidenceHelp": "Mindestkonfidenz (0,80–1,00), bevor eine Anwendungs- oder Kategorierichtlinie greift.",
+      "confidenceRangeError": "Geben Sie einen Konfidenzwert zwischen 0.80 und 1.00 ein.",
+      "priorityRequired": "Geben Sie eine ganzzahlige Priorität zwischen 0 und 1000 ein.",
+      "priorityRangeError": "Die Priorität muss eine Ganzzahl zwischen 0 und 1000 sein.",
+      "rateUnit": "Rateneinheit",
+      "kbpsHelp": "1 Kbps = 1.000 bps (64–1.000.000 Kbps). Leer lassen für unbegrenzt.",
+      "windowNumber": "Zeitfenster {index}",
+      "addWindow": "Zeitfenster hinzufügen",
+      "removeWindow": "Entfernen",
+      "endOfDay": "Tagesende (24:00)",
+      "overnightBadge": "Über Nacht → nächster Tag {end}"
     },
     "yaml": {
       "title": "PolicySpecV1 YAML",
@@ -2182,11 +2267,20 @@
       "lineError": "Zeile {line}, Spalte {column}: {message}",
       "visualUnsupported": "Diese Richtlinie kann nicht in der visuellen Konfiguration dargestellt werden ({path}). Bearbeiten Sie sie im erweiterten YAML weiter.",
       "invalidShape": "Das YAML entspricht nicht PolicySpecV1.",
-      "visualOnly": "Diese Regel kann nur im erweiterten YAML bearbeitet werden."
+      "visualOnly": "Diese Regel kann nur im erweiterten YAML bearbeitet werden.",
+      "errors": {
+        "tooLarge": "YAML-Eingabe überschreitet die maximal zulässige Größe.",
+        "nestingTooDeep": "YAML-Verschachtelung überschreitet 32 Ebenen.",
+        "plainOnly": "Nur einfache YAML-Zuordnungen und skalare Werte werden unterstützt.",
+        "unsafeKey": "Unsicherer Schlüssel: {key}",
+        "indentationTooDeep": "YAML-Einrückung überschreitet 64 Leerzeichen.",
+        "anchorsUnsupported": "YAML-Anker werden nicht unterstützt.",
+        "aliasesUnsupported": "YAML-Aliase werden nicht unterstützt.",
+        "customTagsUnsupported": "Benutzerdefinierte YAML-Tags werden nicht unterstützt."
+      }
     },
     "validation": {
-      "validTitle": "Richtlinie ist gültig",
-      "notEffective": "Gespeicherte Richtlinien bleiben in dieser Phase unverteilt."
+      "validTitle": "Richtlinie ist gültig"
     },
     "conflict": {
       "title": "Gleichzeitige Bearbeitung erkannt",
@@ -2195,7 +2289,9 @@
       "yourDraft": "Ihr Entwurf",
       "serverVersion": "Serverversion",
       "reload": "Serverversion neu laden",
-      "refreshList": "Aktualisieren Sie die Liste und öffnen Sie diese Richtlinie erneut, um Änderungen zu vergleichen."
+      "refreshList": "Aktualisieren Sie die Liste und öffnen Sie diese Richtlinie erneut, um Änderungen zu vergleichen.",
+      "createRetryDescription": "Die Gateway-Revision wurde während der Bearbeitung aktualisiert. Ihr Entwurf bleibt erhalten.",
+      "retryCreate": "Mit neuester Revision erneut speichern"
     },
     "detail": {
       "title": "Richtliniendetails",
@@ -2222,14 +2318,94 @@
       "revision": "Gateway-Revision {revision}",
       "beforeSnapshot": "Vorher-Snapshot",
       "afterSnapshot": "Nachher-Snapshot",
-      "noAudit": "Noch keine Audit-Ereignisse."
+      "noAudit": "Noch keine Audit-Ereignisse.",
+      "executionReason": "Ausführungsdiagnose",
+      "sampledAt": "Erfasst: {time}"
     },
     "audit": {
       "create": "Richtlinie erstellt",
       "update": "Richtlinie aktualisiert",
       "enable": "Soll-Zustand aktiviert",
       "disable": "Soll-Zustand deaktiviert",
-      "delete": "Richtlinie gelöscht"
+      "delete": "Richtlinie gelöscht",
+      "republish": "Gateway-Richtlinien neu veröffentlicht"
+    },
+    "executionFilter": "Nach Ausführungsstatus filtern",
+    "allExecutionStates": "Alle Status",
+    "duplicate": "Duplizieren",
+    "copySuffix": "Kopie",
+    "banners": {
+      "regionLabel": "Richtlinien-Warnungen",
+      "emergencyDisabledTitle": "Richtliniendurchsetzung ist auf dem Agent notfallmäßig deaktiviert",
+      "emergencyDisabledDescription": "Der Agent hat die lokale Notfallmarkierung erkannt und alle Durchsetzungen pausiert. Entfernen Sie die Markierungsdatei auf dem Gateway, um fortzufahren.",
+      "copyCommand": "Befehl kopieren",
+      "copied": "Kopiert",
+      "rollbackTitle": "Rücksprung der Richtlinien-Revision erkannt",
+      "rollbackDescription": "Der Agent speichert eine neuere Revision als die Collector-Datenbank. Veröffentlichen Sie die Richtlinien erneut, um die Revision zu synchronisieren.",
+      "capabilityTitle": "Durchsetzungsfunktionen sind auf diesem Gateway eingeschränkt",
+      "agentOfflineTitle": "Agent offline — Änderungen warten in der Warteschlange"
+    },
+    "flowEnforcement": {
+      "title": "Anwendungsfluss-Durchsetzung",
+      "lastAck": "Letztes FlowAck: {time}",
+      "activeFlows": "Aktive erzwungene Flüsse",
+      "appliedAcks": "Angewandte FlowAcks",
+      "partialAlias": "Teilweise Alias-Abdeckung",
+      "failedAcks": "Fehlgeschlagen / nicht unterstützt",
+      "expiredAcks": "Abgelaufen",
+      "inFlight": "In Übertragung",
+      "failureBreakdown": "Fehleraufschlüsselung"
+    },
+    "batch": {
+      "barLabel": "Stapelaktionen für Richtlinien",
+      "selectedCount": "{count} ausgewählt",
+      "selectAll": "Alle Richtlinien auf dieser Seite auswählen",
+      "selectPolicy": "{name} auswählen",
+      "clear": "Auswahl aufheben",
+      "confirmTitle": {
+        "enable": "{count} ausgewählte Richtlinien aktivieren?",
+        "disable": "{count} ausgewählte Richtlinien deaktivieren?",
+        "delete": "{count} ausgewählte Richtlinien löschen?"
+      },
+      "confirmDescription": {
+        "enable": "Alle {count} ausgewählten Richtlinien werden aktiviert und an den Agent gesendet.",
+        "disable": "Alle {count} ausgewählten Richtlinien werden deaktiviert und an den Agent gesendet.",
+        "delete": "Alle {count} ausgewählten Richtlinien werden dauerhaft entfernt."
+      },
+      "completed": {
+        "enable": "{count} Richtlinie(n) aktiviert.",
+        "disable": "{count} Richtlinie(n) deaktiviert.",
+        "delete": "{count} Richtlinie(n) gelöscht."
+      }
+    },
+    "gatewayAudit": {
+      "open": "Audit-Protokoll",
+      "title": "Gateway-Richtlinien-Audit-Protokoll",
+      "subtitle": "Alle Änderungen dieses Gateways inkl. Löschungen und Neuveröffentlichungen",
+      "totalEvents": "{count} Ereignisse"
+    },
+    "importExport": {
+      "import": "YAML importieren",
+      "export": "YAML exportieren",
+      "exportYaml": "YAML exportieren",
+      "importTitle": "Richtlinien aus YAML importieren",
+      "importDescription": "Laden Sie eine .yaml-Datei hoch oder fügen Sie ein oder mehrere mit --- getrennte PolicySpecV1-Dokumente ein.",
+      "chooseFile": "YAML-Datei wählen",
+      "validateAll": "Dokumente prüfen",
+      "pastePlaceholder": "Ein oder mehrere PolicySpecV1-YAML-Dokumente einfügen (mehrere mit --- trennen)...",
+      "textareaLabel": "YAML-Importeingabe",
+      "emptyInput": "Keine YAML-Dokumente in der Eingabe gefunden.",
+      "validBadge": "Gültig",
+      "invalidBadge": "Ungültig",
+      "importAction": "{count} gültige importieren",
+      "imported": "{count} Richtlinie(n) importiert.",
+      "partialFailure": "{imported} Richtlinie(n) importiert, dann trat ein Fehler auf: {reason}"
+    },
+    "crossPage": {
+      "activePolicies": "{count} aktive Richtlinie(n)",
+      "limitOrBlock": "Begrenzen / Blockieren",
+      "gatewayAnomaly": "{count} Richtlinien-Durchsetzungswarnung(en) erfordern Aufmerksamkeit.",
+      "viewPolicies": "Richtlinien anzeigen"
     }
   },
   "states": {

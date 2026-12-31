@@ -31,6 +31,7 @@ import { EmptyState } from "@/components/states/empty-state";
 import { ErrorState } from "@/components/states/error-state";
 import { SkeletonBox } from "@/components/states/loading-state";
 import { formatBytes, formatPercent, formatTimestamp } from "@/lib/formatters";
+import { extractApiError } from "@/lib/operational-diagnostics";
 import { Link } from "@/lib/navigation";
 import type {
   ApiEnvelope,
@@ -365,8 +366,11 @@ export function InsightsDashboard({ username }: { username: string }) {
         const envelope = (await response.json()) as ApiEnvelope<Insight[]>;
         if (!response.ok)
           throw new Error(
-            envelope.error?.message ??
+            extractApiError(
+              envelope,
+              response.status,
               `Insights request failed (${response.status})`,
+            ).message,
           );
         setItems(envelope.data);
         setError(null);

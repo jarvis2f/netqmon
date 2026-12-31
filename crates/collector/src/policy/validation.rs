@@ -1,11 +1,42 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
-use chrono::{Datelike, Duration, NaiveTime, Utc};
+use chrono::{Datelike, Duration, TimeZone, Utc};
 use chrono_tz::Tz;
 use serde::Serialize;
 
 use super::model::{ActionKind, PolicySpecV1};
+
+pub(crate) const STANDARD_POLICY_CATEGORIES: &[&str] = &[
+    "adult",
+    "advertising",
+    "ai",
+    "analytics",
+    "cdn",
+    "cloud",
+    "communication",
+    "development",
+    "education",
+    "encrypted_dns",
+    "file_transfer",
+    "finance",
+    "gaming",
+    "iot",
+    "malware",
+    "media",
+    "news",
+    "p2p",
+    "productivity",
+    "proxy",
+    "security",
+    "shopping",
+    "social",
+    "streaming",
+    "system",
+    "travel",
+    "vpn",
+    "web",
+];
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct ValidationIssue {
@@ -244,7 +275,7 @@ fn validate_action(spec: &PolicySpecV1, issues: &mut Vec<ValidationIssue>) {
 }
 
 pub(crate) fn is_named_selector(id: &str) -> bool {
-    !matches!(id, "" | "unknown")
+    !matches!(id, "" | "unknown") && !id.starts_with("protocol:")
 }
 
 fn validate_ids(
@@ -262,15 +293,25 @@ fn validate_ids(
             &format!("at most {max} selectors are allowed"),
         );
     }
+    let is_application_path = path == "selectors.applications";
     let mut seen = HashSet::new();
     for (index, value) in values.iter_mut().enumerate() {
         *value = value.trim().to_owned();
+        let mut rejected_protocol_fallback = false;
         if value.is_empty() || value.chars().count() > 128 || value.chars().any(char::is_control) {
             issue(
                 issues,
                 &format!("{path}[{index}]"),
                 "unsupported_selector",
                 "selector ID must be non-empty and at most 128 characters",
+            );
+        } else if is_application_path && value.starts_with("protocol:") {
+            rejected_protocol_fallback = true;
+            issue(
+                issues,
+                &format!("{path}[{index}]"),
+                "unsupported_selector",
+                "protocol fallback identifiers (protocol:*) cannot be used as application policy selectors; select an identified application or category instead",
             );
         } else if !seen.insert(value.clone()) {
             issue(
@@ -280,7 +321,8 @@ fn validate_ids(
                 "duplicate selector IDs are not allowed",
             );
         }
-        if let Some(known_values) = known_values
+        if !rejected_protocol_fallback
+            && let Some(known_values) = known_values
             && (!is_named_selector(value) || !known_values.contains(value))
         {
             issue(
@@ -343,21 +385,21 @@ fn validate_schedule(schedule: &mut super::model::Schedule, issues: &mut Vec<Val
             }
         }
         window.days.sort_unstable();
-        let start = parse_time(&window.start);
-        let end = parse_time(&window.end);
+        let start = parse_schedule_minute(&window.start, false);
+        let end = parse_schedule_minute(&window.end, true);
         match (start, end) {
-            (Some(start), Some(end)) if start < end => {}
+            (Some(start), Some(end)) if start != end => {}
             (Some(_), Some(_)) => issue(
                 issues,
                 &format!("schedule.windows[{index}]"),
                 "invalid_spec",
-                "start must be before end; split cross-midnight windows into two windows",
+                "start and end times must differ",
             ),
             _ => issue(
                 issues,
                 &format!("schedule.windows[{index}]"),
                 "invalid_spec",
-                "times must use 24-hour HH:mm format",
+                "times must use 24-hour HH:mm format (end may also be 24:00)",
             ),
         }
     }
@@ -369,7 +411,7 @@ fn validate_schedule(schedule: &mut super::model::Schedule, issues: &mut Vec<Val
     });
 }
 
-fn parse_time(value: &str) -> Option<NaiveTime> {
+pub(crate) fn parse_schedule_minute(value: &str, allow_end_of_day: bool) -> Option<u32> {
     if value.len() != 5
         || !value.is_ascii()
         || value.as_bytes().get(2) != Some(&b':')
@@ -380,7 +422,16 @@ fn parse_time(value: &str) -> Option<NaiveTime> {
     {
         return None;
     }
-    NaiveTime::parse_from_str(value, "%H:%M").ok()
+    let hours: u32 = value[0..2].parse().ok()?;
+    let minutes: u32 = value[3..5].parse().ok()?;
+    if allow_end_of_day && hours == 24 && minutes == 0 {
+        return Some(24 * 60);
+    }
+    if hours < 24 && minutes < 60 {
+        Some(hours * 60 + minutes)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn normalize_mac(value: &str) -> Option<String> {
@@ -395,12 +446,23 @@ pub(crate) fn normalize_mac(value: &str) -> Option<String> {
     Some(parts.join(":").to_ascii_uppercase())
 }
 
+#[cfg(test)]
 pub(crate) fn application_limits_overlap(left: &PolicySpecV1, right: &PolicySpecV1) -> bool {
-    if left.gateway_id != right.gateway_id
+    application_limits_overlap_with_catalog(left, right, None)
+}
+
+pub(crate) fn application_limits_overlap_with_catalog(
+    left: &PolicySpecV1,
+    right: &PolicySpecV1,
+    app_categories: Option<&HashMap<String, HashSet<String>>>,
+) -> bool {
+    if !left.enabled
+        || !right.enabled
+        || left.gateway_id != right.gateway_id
         || left.action.kind != ActionKind::Limit
         || right.action.kind != ActionKind::Limit
-        || left.selectors.applications.is_empty() && left.selectors.categories.is_empty()
-        || right.selectors.applications.is_empty() && right.selectors.categories.is_empty()
+        || (left.selectors.applications.is_empty() && left.selectors.categories.is_empty())
+        || (right.selectors.applications.is_empty() && right.selectors.categories.is_empty())
     {
         return false;
     }
@@ -410,6 +472,9 @@ pub(crate) fn application_limits_overlap(left: &PolicySpecV1, right: &PolicySpec
         .iter()
         .any(|client| right.selectors.clients.contains(client));
     if !clients_overlap {
+        return false;
+    }
+    if !schedules_can_overlap(left, right) {
         return false;
     }
 
@@ -423,10 +488,103 @@ pub(crate) fn application_limits_overlap(left: &PolicySpecV1, right: &PolicySpec
         .categories
         .iter()
         .any(|category| right.selectors.categories.contains(category));
-    let cross_dimension_overlap_is_unknown = !left.selectors.applications.is_empty()
-        && !right.selectors.categories.is_empty()
-        || !left.selectors.categories.is_empty() && !right.selectors.applications.is_empty();
-    applications_overlap || categories_overlap || cross_dimension_overlap_is_unknown
+    let cross_dimension_overlaps = apps_overlap_categories(
+        &left.selectors.applications,
+        &right.selectors.categories,
+        app_categories,
+    ) || apps_overlap_categories(
+        &right.selectors.applications,
+        &left.selectors.categories,
+        app_categories,
+    );
+    applications_overlap || categories_overlap || cross_dimension_overlaps
+}
+
+fn apps_overlap_categories(
+    applications: &[String],
+    categories: &[String],
+    app_categories: Option<&HashMap<String, HashSet<String>>>,
+) -> bool {
+    if applications.is_empty() || categories.is_empty() {
+        return false;
+    }
+    for application in applications {
+        let Some(known_categories) = app_categories
+            .and_then(|catalog| catalog.get(application))
+            .filter(|set| !set.is_empty())
+        else {
+            // Without known category membership for this application, assume overlap conservatively.
+            return true;
+        };
+        if known_categories
+            .iter()
+            .any(|category| categories.contains(category))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn schedules_can_overlap(left: &PolicySpecV1, right: &PolicySpecV1) -> bool {
+    if left.schedule.is_none() || right.schedule.is_none() {
+        return true;
+    }
+    const TWO_WEEKS_MS: i64 = 14 * 24 * 60 * 60 * 1_000;
+    const FIVE_WEEKS_MS: i64 = 35 * 24 * 60 * 60 * 1_000;
+    // Check winter, summer, and 5-week spring/fall DST windows (Mar 2..Apr 6 and Oct 1..Nov 5)
+    // so US, EU, and Southern Hemisphere DST transitions cannot hide a schedule overlap.
+    let probes = [
+        (
+            Utc.with_ymd_and_hms(2026, 1, 5, 0, 0, 0).unwrap(),
+            TWO_WEEKS_MS,
+        ),
+        (
+            Utc.with_ymd_and_hms(2026, 3, 2, 0, 0, 0).unwrap(),
+            FIVE_WEEKS_MS,
+        ),
+        (
+            Utc.with_ymd_and_hms(2026, 7, 6, 0, 0, 0).unwrap(),
+            TWO_WEEKS_MS,
+        ),
+        (
+            Utc.with_ymd_and_hms(2026, 10, 1, 0, 0, 0).unwrap(),
+            FIVE_WEEKS_MS,
+        ),
+    ];
+    for (start, span_ms) in probes {
+        let from_ms = start.timestamp_millis();
+        let until_ms = from_ms + span_ms;
+        let (Ok(left_intervals), Ok(right_intervals)) = (
+            super::compiler::expand_schedule(left, from_ms, until_ms),
+            super::compiler::expand_schedule(right, from_ms, until_ms),
+        ) else {
+            return true;
+        };
+        if intervals_intersect(&left_intervals, &right_intervals) {
+            return true;
+        }
+    }
+    false
+}
+
+fn intervals_intersect(
+    left: &[netqmon_protocol::policy::PolicyScheduleInterval],
+    right: &[netqmon_protocol::policy::PolicyScheduleInterval],
+) -> bool {
+    let mut i = 0;
+    let mut j = 0;
+    while i < left.len() && j < right.len() {
+        if left[i].start_ms < right[j].end_ms && right[j].start_ms < left[i].end_ms {
+            return true;
+        }
+        if left[i].end_ms <= right[j].start_ms {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    false
 }
 
 pub(crate) fn schedule_projection_cost(spec: &PolicySpecV1) -> u64 {
@@ -633,14 +791,14 @@ mod tests {
     }
 
     #[test]
-    fn schedule_validates_iana_timezone_and_rejects_cross_midnight() {
+    fn schedule_validates_iana_timezone_supports_overnight_and_end_of_day() {
         let mut value = spec(ActionKind::Block, vec!["AA:BB:CC:DD:EE:FF".to_owned()]);
         value.schedule = Some(crate::policy::model::Schedule {
             timezone: "Not/AZone".to_owned(),
             windows: vec![crate::policy::model::ScheduleWindow {
                 days: vec![Weekday::Mon],
                 start: "23:00".to_owned(),
-                end: "01:00".to_owned(),
+                end: "23:00".to_owned(),
             }],
         });
         let errors = normalize_and_validate(&mut value, None);
@@ -648,17 +806,155 @@ mod tests {
         assert!(
             errors
                 .iter()
-                .any(|error| error.message.contains("split cross-midnight"))
+                .any(|error| error.message.contains("start and end times must differ"))
+        );
+
+        value.schedule = Some(crate::policy::model::Schedule {
+            timezone: "UTC".to_owned(),
+            windows: vec![
+                crate::policy::model::ScheduleWindow {
+                    days: vec![Weekday::Mon],
+                    start: "22:00".to_owned(),
+                    end: "24:00".to_owned(),
+                },
+                crate::policy::model::ScheduleWindow {
+                    days: vec![Weekday::Tue],
+                    start: "22:00".to_owned(),
+                    end: "07:00".to_owned(),
+                },
+            ],
+        });
+        assert!(normalize_and_validate(&mut value, None).is_empty());
+
+        value.schedule.as_mut().unwrap().windows[0].start = "24:00".to_owned();
+        let errors = normalize_and_validate(&mut value, None);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.path == "schedule.windows[0]")
         );
     }
 
     #[test]
-    fn application_limit_overlap_uses_stable_client_and_selector_semantics() {
-        let left = spec(ActionKind::Limit, vec!["AA:BB:CC:DD:EE:FF".to_owned()]);
+    fn protocol_fallback_application_selectors_are_rejected() {
+        let mut value = spec(ActionKind::Block, vec!["AA:BB:CC:DD:EE:FF".to_owned()]);
+        value.selectors.applications = vec!["protocol:quic".to_owned(), "protocol:tls".to_owned()];
+        let errors = normalize_and_validate(&mut value, None);
+        assert_eq!(errors.len(), 2);
+        assert!(errors.iter().all(|error| {
+            error.code == "unsupported_selector"
+                && error.message.contains("protocol fallback identifiers")
+        }));
+    }
+
+    #[test]
+    fn application_limit_overlap_respects_enabled_schedule_and_category_catalog() {
+        let mut left = spec(ActionKind::Limit, vec!["AA:BB:CC:DD:EE:FF".to_owned()]);
+        left.enabled = true;
         let mut right = left.clone();
         right.selectors.applications = vec!["youtube".to_owned()];
         assert!(application_limits_overlap(&left, &right));
+
+        // Disabled policies do not overlap.
+        right.enabled = false;
+        assert!(!application_limits_overlap(&left, &right));
+        right.enabled = true;
+
+        // Different clients do not overlap.
         right.selectors.clients = vec!["00:11:22:33:44:55".to_owned()];
         assert!(!application_limits_overlap(&left, &right));
+        right.selectors.clients = vec!["AA:BB:CC:DD:EE:FF".to_owned()];
+
+        // Disjoint schedules do not overlap.
+        left.schedule = Some(crate::policy::model::Schedule {
+            timezone: "UTC".to_owned(),
+            windows: vec![crate::policy::model::ScheduleWindow {
+                days: vec![Weekday::Mon],
+                start: "09:00".to_owned(),
+                end: "12:00".to_owned(),
+            }],
+        });
+        right.schedule = Some(crate::policy::model::Schedule {
+            timezone: "UTC".to_owned(),
+            windows: vec![crate::policy::model::ScheduleWindow {
+                days: vec![Weekday::Mon],
+                start: "12:00".to_owned(),
+                end: "18:00".to_owned(),
+            }],
+        });
+        assert!(!application_limits_overlap(&left, &right));
+
+        // Overnight schedule overlaps next day's early morning window.
+        left.schedule = Some(crate::policy::model::Schedule {
+            timezone: "UTC".to_owned(),
+            windows: vec![crate::policy::model::ScheduleWindow {
+                days: vec![Weekday::Mon],
+                start: "22:00".to_owned(),
+                end: "07:00".to_owned(),
+            }],
+        });
+        right.schedule = Some(crate::policy::model::Schedule {
+            timezone: "UTC".to_owned(),
+            windows: vec![crate::policy::model::ScheduleWindow {
+                days: vec![Weekday::Tue],
+                start: "06:00".to_owned(),
+                end: "08:00".to_owned(),
+            }],
+        });
+        assert!(application_limits_overlap(&left, &right));
+
+        // App vs unrelated category is allowed when catalog proves disjointness.
+        left.schedule = None;
+        right.schedule = None;
+        left.selectors.applications = vec!["github".to_owned()];
+        right.selectors.applications.clear();
+        right.selectors.categories = vec!["streaming".to_owned()];
+        let mut catalog = HashMap::new();
+        catalog.insert(
+            "github".to_owned(),
+            ["development".to_owned()].into_iter().collect(),
+        );
+        catalog.insert(
+            "youtube".to_owned(),
+            ["streaming".to_owned()].into_iter().collect(),
+        );
+        assert!(!application_limits_overlap_with_catalog(
+            &left,
+            &right,
+            Some(&catalog)
+        ));
+
+        left.selectors.applications = vec!["youtube".to_owned()];
+        assert!(application_limits_overlap_with_catalog(
+            &left,
+            &right,
+            Some(&catalog)
+        ));
+
+        // Southern Hemisphere DST shift (Australia/Sydney moves to UTC+11 in early October while
+        // Europe/Berlin is still on UTC+2, shifting local offset by 1h before EU falls back).
+        // 08:00-09:00 UTC is 18:00-19:00 AEST (UTC+10) in July, and 19:00-20:00 AEDT (UTC+11) in
+        // early October. Comparing UTC 08:00-09:00 vs Australia/Sydney 19:30-20:30 overlaps only
+        // during AEDT (Oct..Apr) and is caught by the widened Oct 1..Nov 5 probe.
+        left.selectors.applications = vec!["youtube".to_owned()];
+        right.selectors.applications = vec!["youtube".to_owned()];
+        right.selectors.categories.clear();
+        left.schedule = Some(crate::policy::model::Schedule {
+            timezone: "UTC".to_owned(),
+            windows: vec![crate::policy::model::ScheduleWindow {
+                days: vec![Weekday::Wed],
+                start: "08:00".to_owned(),
+                end: "09:00".to_owned(),
+            }],
+        });
+        right.schedule = Some(crate::policy::model::Schedule {
+            timezone: "Australia/Sydney".to_owned(),
+            windows: vec![crate::policy::model::ScheduleWindow {
+                days: vec![Weekday::Wed],
+                start: "19:30".to_owned(),
+                end: "20:30".to_owned(),
+            }],
+        });
+        assert!(application_limits_overlap(&left, &right));
     }
 }
