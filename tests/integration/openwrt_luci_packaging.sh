@@ -370,4 +370,89 @@ diff -u "${ROOT_DIR}/packaging/openwrt/files/etc/config/netqmon" "${ROOT_DIR}/pa
 diff -u "${ROOT_DIR}/packaging/openwrt/files/etc/init.d/netqmon" "${ROOT_DIR}/packaging/openwrt/netqmon/files/etc/init.d/netqmon" ||
     fail "OpenWrt init script copies drifted"
 
+mkdir -p "${work_dir}/installer-bin"
+cat > "${work_dir}/installer-bin/jsonfilter" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+expr=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -e) expr="$2"; shift 2 ;;
+        -i) shift 2 ;;
+        *) shift ;;
+    esac
+done
+case "$expr" in
+    '@.channels.stable.version')
+        if [[ "${MOCK_HAS_STABLE:-1}" = "1" ]]; then
+            printf '1.2.2\n'
+        fi
+        ;;
+    '@.channels.beta.version')
+        printf '1.2.2-beta.1\n'
+        ;;
+    "@.channels.stable.packages[@.name='netqmon-agent' && @.package_format='apk'].openwrt_arch")
+        printf 'aarch64_cortex-a53\nmipsel_24kc\naarch64_cortex-a53\n'
+        ;;
+    "@.channels.stable.packages[@.name='netqmon-agent' && @.openwrt_arch='aarch64_cortex-a53' && @.package_format='apk'].url")
+        printf 'https://example.invalid/agent.apk\n'
+        ;;
+    *)
+        ;;
+esac
+EOF
+chmod +x "${work_dir}/installer-bin/jsonfilter"
+sed -n '/^install_openwrt_packages() {/,/^}/p' "$INSTALLER" > "${work_dir}/install-function.sh"
+
+if PATH="${work_dir}/installer-bin:${PATH}" TMPDIR="${work_dir}/tmp" sh -c '
+    . "$1"
+    first_existing_file() { return 1; }
+    download_file() { : > "$2"; }
+    release_download_base_url() { printf "https://example.invalid"; }
+    SCRIPT_DIR="$2/none"
+    PACKAGE_MANAGER=apk
+    PACKAGE_FORMAT=apk
+    TARGET_ARCH=mips
+    install_openwrt_packages
+' -- "${work_dir}/install-function.sh" "${work_dir}" >"${work_dir}/installer-arch.out" 2>"${work_dir}/installer-arch.err"; then
+    fail "install_openwrt_packages unexpectedly succeeded for unsupported architecture mips"
+fi
+grep -Fq "Error: no prebuilt netqmon-agent apk package found for architecture 'mips'." "${work_dir}/installer-arch.err" ||
+    fail "missing unsupported-architecture error: $(cat "${work_dir}/installer-arch.err")"
+grep -Fq "Available apk architectures in this release: aarch64_cortex-a53 mipsel_24kc" "${work_dir}/installer-arch.err" ||
+    fail "missing available architectures list: $(cat "${work_dir}/installer-arch.err")"
+
+if PATH="${work_dir}/installer-bin:${PATH}" TMPDIR="${work_dir}/tmp" MOCK_HAS_STABLE=0 sh -c '
+    . "$1"
+    first_existing_file() { return 1; }
+    download_file() { : > "$2"; }
+    release_download_base_url() { printf "https://example.invalid"; }
+    SCRIPT_DIR="$2/none"
+    PACKAGE_MANAGER=apk
+    PACKAGE_FORMAT=apk
+    TARGET_ARCH=aarch64_cortex-a53
+    NETQMON_RELEASE_TAG=v1.2.2
+    install_openwrt_packages
+' -- "${work_dir}/install-function.sh" "${work_dir}" >"${work_dir}/installer-channel.out" 2>"${work_dir}/installer-channel.err"; then
+    fail "install_openwrt_packages unexpectedly succeeded when stable channel is missing"
+fi
+grep -Fq "Error: release manifest has no stable channel entry." "${work_dir}/installer-channel.err" ||
+    fail "missing channel error: $(cat "${work_dir}/installer-channel.err")"
+
+if PATH="${work_dir}/installer-bin:${PATH}" TMPDIR="${work_dir}/tmp" sh -c '
+    . "$1"
+    first_existing_file() { return 1; }
+    download_file() { : > "$2"; }
+    release_download_base_url() { printf "https://example.invalid"; }
+    SCRIPT_DIR="$2/none"
+    PACKAGE_MANAGER=apk
+    PACKAGE_FORMAT=apk
+    TARGET_ARCH=aarch64_cortex-a53
+    install_openwrt_packages
+' -- "${work_dir}/install-function.sh" "${work_dir}" >"${work_dir}/installer-luci.out" 2>"${work_dir}/installer-luci.err"; then
+    fail "install_openwrt_packages unexpectedly succeeded when luci package is missing"
+fi
+grep -Fq "Error: no prebuilt luci-app-netqmon apk package found for architecture 'aarch64_cortex-a53'." "${work_dir}/installer-luci.err" ||
+    fail "missing luci package error: $(cat "${work_dir}/installer-luci.err")"
+
 echo "OpenWrt LuCI packaging checks passed."

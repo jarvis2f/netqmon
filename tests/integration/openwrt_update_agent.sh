@@ -202,8 +202,19 @@ done
 unset NETQMON_RELEASE_TAG
 install_openwrt_packages >/dev/null
 NETQMON_RELEASE_TAG=v1.1.1
-if install_openwrt_packages >/dev/null; then
+if install_openwrt_packages >/dev/null 2>"$work/installer-channel.err"; then
     printf 'FAIL: stable tag unexpectedly accepted a beta-only manifest\n' >&2
     exit 1
 fi
+grep -q "release manifest has no stable channel entry" "$work/installer-channel.err"
+unset NETQMON_RELEASE_TAG
+TARGET_ARCH=mips
+PACKAGE_MANAGER=apk
+PACKAGE_FORMAT=apk
+if install_openwrt_packages >/dev/null 2>"$work/installer-arch.err"; then
+    printf 'FAIL: unsupported architecture unexpectedly succeeded\n' >&2
+    exit 1
+fi
+grep -q "no prebuilt netqmon-agent apk package found for architecture 'mips'" "$work/installer-arch.err"
+grep -q "Available apk architectures in this release: aarch64_cortex-a53" "$work/installer-arch.err"
 printf 'OpenWrt update and installer checks passed (real jsonfilter, opkg and apk).\n'

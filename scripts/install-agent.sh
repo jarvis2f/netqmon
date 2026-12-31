@@ -117,7 +117,7 @@ install_openwrt_packages() {
     [ "${NETQMON_INSTALL_IPK:-1}" = "1" ] || return 1
     [ -n "$PACKAGE_MANAGER" ] || return 1
 
-    local tmp_dir base_url manifest manifest_channel tag stable_version beta_version agent_pkg luci_pkg agent_url luci_url agent_sha luci_sha actual luci_arch
+    local tmp_dir base_url manifest manifest_channel tag stable_version beta_version agent_pkg luci_pkg agent_url luci_url agent_sha luci_sha actual luci_arch supported_archs
     tmp_dir="${TMPDIR:-/tmp}/netqmon-install"
     base_url="${NETQMON_RELEASE_BASE_URL:-$(release_download_base_url)}"
     mkdir -p "$tmp_dir"
@@ -145,39 +145,67 @@ install_openwrt_packages() {
     if [ -z "$agent_pkg" ] || [ -z "$luci_pkg" ]; then
         manifest="$tmp_dir/openwrt-agent-manifest.json"
         echo "Downloading release manifest from ${base_url}/openwrt-agent-manifest.json..."
-        download_file "${base_url}/openwrt-agent-manifest.json" "$manifest" || return 1
+        download_file "${base_url}/openwrt-agent-manifest.json" "$manifest" || {
+            echo "Error: failed to download release manifest from ${base_url}/openwrt-agent-manifest.json." >&2
+            return 1
+        }
 
-        if command -v jsonfilter >/dev/null 2>&1; then
-            tag="${NETQMON_RELEASE_TAG:-${NETQMON_DEFAULT_RELEASE_TAG:-}}"
-            stable_version="$(jsonfilter -i "$manifest" -e '@.channels.stable.version' 2>/dev/null | head -n 1)"
-            beta_version="$(jsonfilter -i "$manifest" -e '@.channels.beta.version' 2>/dev/null | head -n 1)"
-            case "$tag" in
-                *-*) manifest_channel=beta ;;
-                ?*) manifest_channel=stable ;;
-                *)
-                    manifest_channel=stable
-                    [ -n "$stable_version" ] || manifest_channel=beta
-                    ;;
-            esac
-            case "$manifest_channel" in
-                stable) [ -n "$stable_version" ] || return 1 ;;
-                beta) [ -n "$beta_version" ] || return 1 ;;
-            esac
-            agent_url="$(jsonfilter -i "$manifest" -e "@.channels.${manifest_channel}.packages[@.name='netqmon-agent' && @.openwrt_arch='${TARGET_ARCH}' && @.package_format='${PACKAGE_FORMAT}'].url" 2>/dev/null | head -n 1)"
-            agent_sha="$(jsonfilter -i "$manifest" -e "@.channels.${manifest_channel}.packages[@.name='netqmon-agent' && @.openwrt_arch='${TARGET_ARCH}' && @.package_format='${PACKAGE_FORMAT}'].sha256" 2>/dev/null | head -n 1)"
-            luci_url="$(jsonfilter -i "$manifest" -e "@.channels.${manifest_channel}.packages[@.name='luci-app-netqmon' && @.openwrt_arch='${luci_arch}' && @.package_format='${PACKAGE_FORMAT}'].url" 2>/dev/null | head -n 1)"
-            luci_sha="$(jsonfilter -i "$manifest" -e "@.channels.${manifest_channel}.packages[@.name='luci-app-netqmon' && @.openwrt_arch='${luci_arch}' && @.package_format='${PACKAGE_FORMAT}'].sha256" 2>/dev/null | head -n 1)"
+        if ! command -v jsonfilter >/dev/null 2>&1; then
+            echo "Error: jsonfilter is required to parse the OpenWrt release manifest." >&2
+            return 1
         fi
 
-        [ -n "${agent_url:-}" ] || return 1
-        [ -n "${luci_url:-}" ] || return 1
+        tag="${NETQMON_RELEASE_TAG:-${NETQMON_DEFAULT_RELEASE_TAG:-}}"
+        stable_version="$(jsonfilter -i "$manifest" -e '@.channels.stable.version' 2>/dev/null | head -n 1)"
+        beta_version="$(jsonfilter -i "$manifest" -e '@.channels.beta.version' 2>/dev/null | head -n 1)"
+        case "$tag" in
+            *-*) manifest_channel=beta ;;
+            ?*) manifest_channel=stable ;;
+            *)
+                manifest_channel=stable
+                [ -n "$stable_version" ] || manifest_channel=beta
+                ;;
+        esac
+        case "$manifest_channel" in
+            stable) [ -n "$stable_version" ] || {
+                echo "Error: release manifest has no stable channel entry." >&2
+                return 1
+            } ;;
+            beta) [ -n "$beta_version" ] || {
+                echo "Error: release manifest has no beta channel entry." >&2
+                return 1
+            } ;;
+        esac
+        agent_url="$(jsonfilter -i "$manifest" -e "@.channels.${manifest_channel}.packages[@.name='netqmon-agent' && @.openwrt_arch='${TARGET_ARCH}' && @.package_format='${PACKAGE_FORMAT}'].url" 2>/dev/null | head -n 1)"
+        agent_sha="$(jsonfilter -i "$manifest" -e "@.channels.${manifest_channel}.packages[@.name='netqmon-agent' && @.openwrt_arch='${TARGET_ARCH}' && @.package_format='${PACKAGE_FORMAT}'].sha256" 2>/dev/null | head -n 1)"
+        luci_url="$(jsonfilter -i "$manifest" -e "@.channels.${manifest_channel}.packages[@.name='luci-app-netqmon' && @.openwrt_arch='${luci_arch}' && @.package_format='${PACKAGE_FORMAT}'].url" 2>/dev/null | head -n 1)"
+        luci_sha="$(jsonfilter -i "$manifest" -e "@.channels.${manifest_channel}.packages[@.name='luci-app-netqmon' && @.openwrt_arch='${luci_arch}' && @.package_format='${PACKAGE_FORMAT}'].sha256" 2>/dev/null | head -n 1)"
+
+        if [ -z "${agent_url:-}" ]; then
+            echo "Error: no prebuilt netqmon-agent ${PACKAGE_FORMAT} package found for architecture '${TARGET_ARCH}'." >&2
+            supported_archs="$(jsonfilter -i "$manifest" -e "@.channels.${manifest_channel}.packages[@.name='netqmon-agent' && @.package_format='${PACKAGE_FORMAT}'].openwrt_arch" 2>/dev/null | awk 'NF && !seen[$0]++ { out = (out ? out " " : "") $0 } END { print out }')"
+            if [ -n "${supported_archs:-}" ]; then
+                echo "Available ${PACKAGE_FORMAT} architectures in this release: ${supported_archs}" >&2
+            fi
+            return 1
+        fi
+        if [ -z "${luci_url:-}" ]; then
+            echo "Error: no prebuilt luci-app-netqmon ${PACKAGE_FORMAT} package found for architecture '${luci_arch}'." >&2
+            return 1
+        fi
         agent_pkg="$tmp_dir/netqmon-agent_${TARGET_ARCH}.${PACKAGE_FORMAT}"
         luci_pkg="$tmp_dir/luci-app-netqmon_${luci_arch}.${PACKAGE_FORMAT}"
 
         echo "Downloading netqmon-agent package..."
-        download_file "$agent_url" "$agent_pkg" || return 1
+        download_file "$agent_url" "$agent_pkg" || {
+            echo "Error: failed to download netqmon-agent package from ${agent_url}." >&2
+            return 1
+        }
         echo "Downloading luci-app-netqmon package..."
-        download_file "$luci_url" "$luci_pkg" || return 1
+        download_file "$luci_url" "$luci_pkg" || {
+            echo "Error: failed to download luci-app-netqmon package from ${luci_url}." >&2
+            return 1
+        }
 
         if [ -n "${agent_sha:-}" ]; then
             actual="$(sha256_file "$agent_pkg")"
