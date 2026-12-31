@@ -45,28 +45,47 @@ RUN ARCH=$(uname -m) && \
 WORKDIR /usr/src/netqmon
 
 ARG NETQMON_AGENT_FEATURES=""
-ARG NETQMON_BUILD_PRIORITY_BINARY="0"
+ARG NETQMON_BUILD_PRIORITY_BINARY="1"
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY bpf ./bpf
 
-RUN if [ -n "$NETQMON_AGENT_FEATURES" ]; then \
+RUN mkdir -p /out && \
+    if [ -n "$NETQMON_AGENT_FEATURES" ]; then \
         cargo build --release --package netqmon-agent --features "$NETQMON_AGENT_FEATURES"; \
     else \
         cargo build --release --package netqmon-agent; \
     fi && \
     cp /tmp/target/release/netqmon-agent /netqmon-agent && \
+    cp /tmp/target/release/netqmon-agent /out/netqmon-agent && \
     file /netqmon-agent && \
     if [ "$NETQMON_BUILD_PRIORITY_BINARY" = "1" ]; then \
         cargo build --release --package netqmon-agent --features qos-client-priority && \
         cp /tmp/target/release/netqmon-agent /netqmon-agent-priority && \
+        cp /tmp/target/release/netqmon-agent /out/netqmon-agent-priority && \
         file /netqmon-agent-priority; \
     fi
 
 
-FROM scratch
+FROM alpine:3.21
 
-COPY --from=builder /netqmon-agent /netqmon-agent
+RUN apk add --no-cache \
+    ca-certificates \
+    ethtool \
+    iproute2 \
+    iproute2-tc \
+    nftables
+
+# Keep real static binaries at /netqmon-agent (and optional /netqmon-agent-priority)
+# for scripts/build-cross.sh compatibility, and symlink them onto PATH.
+# Opt into the Priority QoS backend via:
+#   --entrypoint /netqmon-agent-priority -e NETQMON_POLICY_CLIENT_TOTAL_ENABLED=1
+COPY --from=builder /out/ /
+RUN ln -sf /netqmon-agent /usr/local/bin/netqmon-agent && \
+    if [ -x /netqmon-agent-priority ]; then \
+        ln -sf /netqmon-agent-priority /usr/local/bin/netqmon-agent-priority; \
+    fi
+
 ENTRYPOINT ["/netqmon-agent"]
 
