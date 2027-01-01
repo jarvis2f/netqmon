@@ -86,14 +86,34 @@ pub use types::{
 pub(crate) const FIRST_SEQ: u64 = 0;
 pub(crate) const PROJECTION_VERSION: u32 = 5;
 
-fn compaction_parts_exceeded(
+/// Archives whose manifest part count exceeds the early-compaction trigger.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ArchiveCompactionNeeds {
+    pub traffic: bool,
+    pub sessions: bool,
+    pub contrib: bool,
+}
+
+impl ArchiveCompactionNeeds {
+    /// True when any archive is above the trigger.
+    #[must_use]
+    pub fn any(self) -> bool {
+        self.traffic || self.sessions || self.contrib
+    }
+}
+
+fn compaction_needs_for_counts(
     traffic_parts: usize,
     session_parts: usize,
     contrib_parts: usize,
     max_parts: usize,
-) -> bool {
-    max_parts > 0
-        && (traffic_parts > max_parts || session_parts > max_parts || contrib_parts > max_parts)
+) -> ArchiveCompactionNeeds {
+    let exceeds = |parts: usize| max_parts > 0 && parts > max_parts;
+    ArchiveCompactionNeeds {
+        traffic: exceeds(traffic_parts),
+        sessions: exceeds(session_parts),
+        contrib: exceeds(contrib_parts),
+    }
 }
 
 fn projection_checkpoint_interval_ms() -> u64 {
@@ -958,11 +978,23 @@ impl TrafficEngine {
     /// Same as [`Self::compaction_recommended`] with an explicit part threshold.
     /// A zero threshold disables the count trigger.
     pub fn compaction_recommended_with_limit(&self, max_parts: usize) -> io::Result<bool> {
-        if max_parts == 0 {
-            return Ok(false);
-        }
+        Ok(self.compaction_needs_with_limit(max_parts)?.any())
+    }
+
+    /// Per-archive view of [`Self::compaction_recommended`] so callers can run
+    /// early compaction only for the archives that crossed the threshold.
+    pub fn compaction_needs(&self) -> io::Result<ArchiveCompactionNeeds> {
+        self.compaction_needs_with_limit(COMPACTION_PART_TRIGGER_PARTS)
+    }
+
+    /// Same as [`Self::compaction_needs`] with an explicit part threshold.
+    /// A zero threshold disables the count trigger.
+    pub fn compaction_needs_with_limit(
+        &self,
+        max_parts: usize,
+    ) -> io::Result<ArchiveCompactionNeeds> {
         let (traffic_parts, session_parts, contrib_parts) = self.archive_part_counts()?;
-        Ok(compaction_parts_exceeded(
+        Ok(compaction_needs_for_counts(
             traffic_parts,
             session_parts,
             contrib_parts,

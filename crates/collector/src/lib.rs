@@ -237,6 +237,47 @@ enum CompactionOutcome {
     RetryNextTick,
 }
 
+/// Archives to compact on this maintenance tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CompactionSelection {
+    traffic: bool,
+    sessions: bool,
+    contrib: bool,
+}
+
+impl CompactionSelection {
+    fn any(self) -> bool {
+        self.traffic || self.sessions || self.contrib
+    }
+
+    const ALL: Self = Self {
+        traffic: true,
+        sessions: true,
+        contrib: true,
+    };
+
+    fn early(needs: netqmon_storage::engine::ArchiveCompactionNeeds) -> Self {
+        Self {
+            traffic: needs.traffic,
+            sessions: needs.sessions,
+            contrib: needs.contrib,
+        }
+    }
+}
+
+/// The regular interval compacts every archive; the part-count safety trigger
+/// only compacts the archive(s) that actually crossed the threshold.
+fn compaction_selection(
+    interval_due: bool,
+    needs: netqmon_storage::engine::ArchiveCompactionNeeds,
+) -> CompactionSelection {
+    if interval_due {
+        CompactionSelection::ALL
+    } else {
+        CompactionSelection::early(needs)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct DnsPruneBatch {
     deleted: usize,
@@ -1813,58 +1854,75 @@ impl CollectorState {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let counts = guard.backend.archive_part_counts().ok();
-                let recommended = match guard.backend.compaction_recommended() {
-                    Ok(recommended) => recommended,
+                let needs = match guard.backend.compaction_needs() {
+                    Ok(needs) => needs,
                     Err(error) => {
                         tracing::warn!(%error, "traffic compaction part-count check failed");
-                        false
+                        Default::default()
                     }
                 };
-                (recommended, counts)
+                (needs, counts)
             };
             if let Some((traffic_parts, session_parts, contrib_parts)) = initial_part_counts {
                 self.update_archive_part_counts(traffic_parts, session_parts, contrib_parts);
             }
+            let interval_due = now.saturating_sub(due) >= COMPACTION_INTERVAL_MS;
+            let selection = compaction_selection(interval_due, parts_trigger);
             let mut compaction = CompactionOutcome::NotDue;
-            if now.saturating_sub(due) >= COMPACTION_INTERVAL_MS || parts_trigger {
-                if parts_trigger && now.saturating_sub(due) < COMPACTION_INTERVAL_MS {
-                    tracing::info!(
-                        "running traffic archive compaction early: manifest part count exceeds the query safety threshold"
-                    );
+            if selection.any() {
+                if !interval_due {
+                    for (archive, selected) in [
+                        ("traffic", selection.traffic),
+                        ("sessions", selection.sessions),
+                        ("contrib", selection.contrib),
+                    ] {
+                        if selected {
+                            tracing::info!(
+                                archive,
+                                "running archive compaction early: manifest part count exceeds the query safety threshold"
+                            );
+                        }
+                    }
                 }
                 compaction = CompactionOutcome::Completed;
-                let traffic_result = traffic
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .backend
-                    .compact_archive();
-                if let Err(error) = &traffic_result {
-                    compaction = CompactionOutcome::RetryNextTick;
-                    tracing::warn!(%error, "traffic archive compaction failed");
+                if selection.traffic {
+                    let traffic_result = traffic
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .backend
+                        .compact_archive();
+                    if let Err(error) = &traffic_result {
+                        compaction = CompactionOutcome::RetryNextTick;
+                        tracing::warn!(%error, "traffic archive compaction failed");
+                    }
+                    self.record_compaction_result("traffic", traffic_result.as_ref().err(), now);
                 }
-                self.record_compaction_result("traffic", traffic_result.as_ref().err(), now);
 
-                let sessions_result = traffic
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .backend
-                    .compact_sessions();
-                if let Err(error) = &sessions_result {
-                    compaction = CompactionOutcome::RetryNextTick;
-                    tracing::warn!(%error, "session archive compaction failed");
+                if selection.sessions {
+                    let sessions_result = traffic
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .backend
+                        .compact_sessions();
+                    if let Err(error) = &sessions_result {
+                        compaction = CompactionOutcome::RetryNextTick;
+                        tracing::warn!(%error, "session archive compaction failed");
+                    }
+                    self.record_compaction_result("sessions", sessions_result.as_ref().err(), now);
                 }
-                self.record_compaction_result("sessions", sessions_result.as_ref().err(), now);
 
-                let contrib_result = traffic
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .backend
-                    .compact_contrib();
-                if let Err(error) = &contrib_result {
-                    compaction = CompactionOutcome::RetryNextTick;
-                    tracing::warn!(%error, "contribution archive compaction failed");
+                if selection.contrib {
+                    let contrib_result = traffic
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .backend
+                        .compact_contrib();
+                    if let Err(error) = &contrib_result {
+                        compaction = CompactionOutcome::RetryNextTick;
+                        tracing::warn!(%error, "contribution archive compaction failed");
+                    }
+                    self.record_compaction_result("contrib", contrib_result.as_ref().err(), now);
                 }
-                self.record_compaction_result("contrib", contrib_result.as_ref().err(), now);
 
                 if let Ok((traffic_parts, session_parts, contrib_parts)) = traffic
                     .lock()
@@ -1874,7 +1932,9 @@ impl CollectorState {
                 {
                     self.update_archive_part_counts(traffic_parts, session_parts, contrib_parts);
                 }
-                if compaction == CompactionOutcome::Completed {
+                // Early passes only compact some archives; don't push back the
+                // scheduled full pass for the others.
+                if interval_due && compaction == CompactionOutcome::Completed {
                     self.last_compaction_ms
                         .store(now, std::sync::atomic::Ordering::Relaxed);
                 }

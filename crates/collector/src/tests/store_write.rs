@@ -549,6 +549,28 @@ fn startup_recovers_control_plane_wal() {
 }
 
 #[test]
+fn compaction_only_selects_archives_over_the_threshold() {
+    let needs = netqmon_storage::engine::ArchiveCompactionNeeds {
+        traffic: false,
+        sessions: true,
+        contrib: false,
+    };
+    assert_eq!(
+        super::compaction_selection(false, needs),
+        super::CompactionSelection {
+            traffic: false,
+            sessions: true,
+            contrib: false,
+        }
+    );
+    assert_eq!(
+        super::compaction_selection(true, needs),
+        super::CompactionSelection::ALL
+    );
+    assert!(!super::compaction_selection(false, Default::default()).any());
+}
+
+#[test]
 fn compaction_outcome_respects_interval_between_ticks() {
     let dir = tempdir().unwrap();
     let control_db = dir.path().join("compaction.db");
